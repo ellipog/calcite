@@ -188,7 +188,7 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 ## provider_claim_ops
 
-将此插件的一项 `combat`、`block_rules` 或 `fluid_rules` 声明限制在提供程序的部分操作上。其他操作不调用此插件，继续执行链的其余部分。未设置限制时涵盖全部操作。其他提供程序的声明返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
+将受支持的声明限制为指定操作。未声明的操作继续执行调用链。worldgen 区块声明默认仅覆盖 `stage`；启用 `init` 时必须包含 `stage`，启用 `shutdown` 时必须包含 `init`。出生点和结构定位通过阶段掩码选择。其他受支持的声明默认覆盖全部操作。不支持的提供程序返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

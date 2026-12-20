@@ -13,7 +13,7 @@ import plugin.bundle.{native_ext}
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
 import plugin.clocks.{CPU_MARK, Decision, encode}
 import plugin.host.{MobCall, MobView, PermissionSubject}
-import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, LOAD_BUDGET_MS, NativeTiming, tick_cutoff_ns}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, LOAD_BUDGET_MS, NativeTiming, tick_cutoff_ns}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
 import plugin.permissions.{Answer}
@@ -819,8 +819,8 @@ fn load_clock_replay(run: String, fixtures: String) {
     back.shutdown()
 }
 
-fn wasm_import_deadline(run: String, fixtures: String, wasm: String) {
-    var live = scene_host(run.copy(), fixtures.copy(), "stall", "import-live", some(wasm.copy()), 10, 1000, 60, false)
+fn tick_import_deadline(run: String, fixtures: String, wasm: String?) {
+    var live = scene_host(run.copy(), fixtures.copy(), "stall", "import-live", wasm.copy(), 1000, 1, 60, false)
     let i = live.find("staller")!
     live.record_clocks()
     live.new_tick(tick_cutoff_ns(50000000, 25000000))
@@ -829,15 +829,19 @@ fn wasm_import_deadline(run: String, fixtures: String, wasm: String) {
     live.new_tick(tick_cutoff_ns(50000000, 50000000))
     let healthy = live.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
     assert(healthy.ran and healthy.fault == none and healthy.status != none)
-    live.new_tick(tick_cutoff_ns(50000000, 50000000))
-    live.bindings.stall_ns = 35000000
-    let tripped = live.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    live.new_tick(tick_cutoff_ns(50000000, 65000000))
+    live.bindings.stall_ns = 65000000
+    let tripped = live.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 2, [])
     let kept = live.take_clock(i)
-    assert(tripped.fault!.kind == FaultKind.OverBudget and kept.fault == CLOCK_EPOCH and kept.fuel == -3, "expected first import exit, got {kept.fault} at {kept.fuel}")
+    let point = if wasm != none { -3i64 } else { 2i64 }
+    assert(tripped.ran and tripped.fault == none and tripped.status == none and kept.fault == CLOCK_CUTOFF and kept.fuel == point, "expected cutoff at {point}, got {kept.fault} at {kept.fuel}")
+    live.new_tick()
+    live.bindings.stall_ns = 0
+    assert(live.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, []).status == some(0))
     let tape = live.take_clocks()
     live.shutdown()
 
-    var back = scene_host(run.copy(), fixtures.copy(), "stall", "import-back", some(wasm.copy()), 10, 1000, 60, false)
+    var back = scene_host(run.copy(), fixtures.copy(), "stall", "import-back", wasm, 1000, 1, 60, false)
     let j = back.find("staller")!
     back.replay_clocks(tape)
     back.new_tick()
@@ -846,11 +850,16 @@ fn wasm_import_deadline(run: String, fixtures: String, wasm: String) {
     back.new_tick()
     assert(back.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, []).fault == none)
     back.new_tick()
-    let repeated = back.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
-    assert(repeated.fault!.kind == FaultKind.OverBudget and back.take_clock(j).fuel == kept.fuel)
+    let repeated = back.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 2, [])
+    let replayed_clock = back.take_clock(j)
+    assert(repeated.ran and repeated.fault == none and repeated.status == none and replayed_clock.fault == CLOCK_CUTOFF and replayed_clock.fuel == kept.fuel)
+    back.new_tick()
+    assert(back.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, []).status == some(0))
     assert(back.clocks_unmatched() == (0u64, 0usize))
     back.shutdown()
+}
 
+fn legacy_wasm_fuel(run: String, fixtures: String, wasm: String) {
     var old = scene_host(run, fixtures, "spin", "legacy-wasm-fuel", some(wasm.copy()), 10, 1000, 60, false)
     // CPU mark, call, 1 ms, old fuel verdict, 128 fuel.
     old.replay_clocks([2, 0, 1, 2, 128, 1])
@@ -1218,6 +1227,7 @@ fn exercise(dir: String, runtime: String) {
     let fixtures = join(dir, "fixtures")
     if wasm == none { load_clock_replay(run.copy(), fixtures.copy()) }
     lifecycle_cutoff(run.copy(), fixtures.copy(), wasm.copy())
+    tick_import_deadline(run.copy(), fixtures.copy(), wasm.copy())
     let easy = tight_and_easy(v, run.copy(), fixtures.copy(), wasm)
     old_logs(v, run.copy(), fixtures.copy(), wasm, easy)
     forced_gates(run.copy(), fixtures.copy(), wasm)
@@ -1229,7 +1239,7 @@ fn exercise(dir: String, runtime: String) {
         verdicts_clear_after_return(mut host, i, "staller", 0)
         host.shutdown()
         wasm_stall_backstop(run.copy(), fixtures.copy(), lib.copy())
-        wasm_import_deadline(run.copy(), fixtures.copy(), lib.copy())
+        legacy_wasm_fuel(run.copy(), fixtures.copy(), lib.copy())
         mob_ai_calls_stop_where_recorded(run.copy(), fixtures.copy(), lib.copy())
         wasm_clock_after_reload(run.copy(), fixtures.copy(), lib.copy())
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)

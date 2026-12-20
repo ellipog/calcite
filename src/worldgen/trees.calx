@@ -167,15 +167,15 @@ pub struct Tree {
 
 /// What a tree has set: its roots, logs, leaves and decorations, in sets as vanilla keeps them.
 pub struct Grow {
-    pub roots: JavaHashSet<Pos>
+    pub roots: JavaHashSet<Pos>? = none
     pub trunks: JavaHashSet<Pos>
     pub foliage: JavaHashSet<Pos>
-    pub decorations: JavaHashSet<Pos>
+    pub decorations: JavaHashSet<Pos>? = none
 }
 
 impl Grow {
     pub fn new() -> Grow {
-        return Grow { roots: JavaHashSet<Pos>(), trunks: JavaHashSet<Pos>(), foliage: JavaHashSet<Pos>(), decorations: JavaHashSet<Pos>() }
+        return Grow { trunks: JavaHashSet<Pos>(), foliage: JavaHashSet<Pos>() }
     }
 }
 
@@ -525,9 +525,20 @@ fn set_tracked<T: RandomSource>(e: Env, r: mut Region, rand: mut T, set: mut Jav
     _ = try set_live_block(e, mut r, mut rand, x, y, z, state, TREE_FLAGS)
 }
 
+fn set_tracked_lazy<T: RandomSource>(e: Env, r: mut Region, rand: mut T, slot: mut JavaHashSet<Pos>?, x: i32, y: i32, z: i32, state: u32) ! Thrown {
+    if let set = mut slot {
+        set.insert(Pos { x: x, y: y, z: z })
+    } else {
+        var set = JavaHashSet<Pos>()
+        set.insert(Pos { x: x, y: y, z: z })
+        slot = some(set)
+    }
+    _ = try set_live_block(e, mut r, mut rand, x, y, z, state, TREE_FLAGS)
+}
+
 /// A decorator's `setBlock`: the block set and kept among the decorations.
 pub fn set_decoration<T: RandomSource>(e: Env, r: mut Region, rand: mut T, g: mut Grow, x: i32, y: i32, z: i32, state: u32) ! Thrown {
-    try set_tracked(e, mut r, mut rand, mut g.decorations, x, y, z, state)
+    try set_tracked_lazy(e, mut r, mut rand, mut g.decorations, x, y, z, state)
 }
 
 // The axis a log is turned to, by name.
@@ -792,7 +803,7 @@ fn place_root<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T
     if f.in_set(try r.state(f, x, y, z), root.muddy_in) {
         let s = try get_state(e, ps, r, mut rand, root.muddy, x, y, z)
         let w = try waterlogged_root(f, r, x, y, z, s)
-        try set_tracked(e, mut r, mut rand, mut g.roots, x, y, z, w)
+        try set_tracked_lazy(e, mut r, mut rand, mut g.roots, x, y, z, w)
         return
     }
     if not try can_place_root(f, r, t, root, x, y, z) {
@@ -800,12 +811,12 @@ fn place_root<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T
     }
     let s = try get_state(e, ps, r, mut rand, root.provider, x, y, z)
     let w = try waterlogged_root(f, r, x, y, z, s)
-    try set_tracked(e, mut r, mut rand, mut g.roots, x, y, z, w)
+    try set_tracked_lazy(e, mut r, mut rand, mut g.roots, x, y, z, w)
     if let above = root.above {
         if rand.next_float() < root.above_chance and f.is_air(try r.state(f, x, y + 1, z)) {
             let a = try get_state(e, ps, r, mut rand, above, x, y + 1, z)
             let wa = try waterlogged_root(f, r, x, y + 1, z, a)
-            try set_tracked(e, mut r, mut rand, mut g.roots, x, y + 1, z, wa)
+            try set_tracked_lazy(e, mut r, mut rand, mut g.roots, x, y + 1, z, wa)
         }
     }
 }
@@ -2024,16 +2035,44 @@ fn optional_distance(f: Facts, t: Tree, state: u32) -> i32? {
     if f.in_set(state, t.tags.prevents_decay) {
         return some(0)
     }
-    if f.is_a(f.block(state), "LeavesBlock") {
-        return f.get_int(state, "distance")
+    let d = f.leaf_distance(state)
+    if d >= 0i8 {
+        return some(i32(d))
     }
     return none
+}
+
+fn expand_leaf_pos<T: RandomSource>(
+    e: Env, r: mut Region, rand: mut T, t: Tree, shape: mut Shape,
+    pos: Pos, neighbor_distance: i32, next: mut List<Pos>
+) ! Thrown {
+    let Env { facts: f, .. } = e
+    for d in 0..6 {
+        let nx = pos.x + step_x(d)
+        let ny = pos.y + step_y(d)
+        let nz = pos.z + step_z(d)
+        if not shape.inside(nx, ny, nz) {
+            continue
+        }
+        if shape.full[shape.index(nx, ny, nz)] {
+            continue
+        }
+        let cs = try r.state(f, nx, ny, nz)
+        if let existing = optional_distance(f, t, cs) {
+            if existing >= neighbor_distance {
+                _ = try set_live_block(e, mut r, mut rand, nx, ny, nz, try f.leaf_with_distance(cs, neighbor_distance), TREE_FLAGS)
+                shape.fill(nx, ny, nz)
+                if neighbor_distance + 1 < 7 {
+                    next.push(Pos { x: nx, y: ny, z: nz })
+                }
+            }
+        }
+    }
 }
 
 /// The end of `TreeFeature.place`: the leaves' distances updated through the bounds of what the
 /// tree set, and the shapes at the edge of what it filled. False if it set nothing.
 pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: Grow) -> bool ! Thrown {
-    let Env { facts: f, .. } = e
     var any = false
     var min_x = 0
     var min_y = 0
@@ -2041,14 +2080,16 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
     var max_x = 0
     var max_y = 0
     var max_z = 0
-    for p in g.roots {
-        if not any {
-            min_x = p.x; min_y = p.y; min_z = p.z
-            max_x = p.x; max_y = p.y; max_z = p.z
-            any = true
-        } else {
-            min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
-            max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+    if let roots = g.roots {
+        for p in roots {
+            if not any {
+                min_x = p.x; min_y = p.y; min_z = p.z
+                max_x = p.x; max_y = p.y; max_z = p.z
+                any = true
+            } else {
+                min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
+                max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+            }
         }
     }
     for p in g.trunks {
@@ -2071,14 +2112,16 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
             max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
         }
     }
-    for p in g.decorations {
-        if not any {
-            min_x = p.x; min_y = p.y; min_z = p.z
-            max_x = p.x; max_y = p.y; max_z = p.z
-            any = true
-        } else {
-            min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
-            max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+    if let decs = g.decorations {
+        for p in decs {
+            if not any {
+                min_x = p.x; min_y = p.y; min_z = p.z
+                max_x = p.x; max_y = p.y; max_z = p.z
+                any = true
+            } else {
+                min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
+                max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+            }
         }
     }
     if not any {
@@ -2094,14 +2137,18 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
             shape.fill(p.x, p.y, p.z)
         }
     }
-    for p in g.decorations {
-        if shape.inside(p.x, p.y, p.z) {
-            shape.fill(p.x, p.y, p.z)
+    if let decs = g.decorations {
+        for p in decs {
+            if shape.inside(p.x, p.y, p.z) {
+                shape.fill(p.x, p.y, p.z)
+            }
         }
     }
-    for p in g.roots {
-        if shape.inside(p.x, p.y, p.z) {
-            shape.fill(p.x, p.y, p.z)
+    if let roots = g.roots {
+        for p in roots {
+            if shape.inside(p.x, p.y, p.z) {
+                shape.fill(p.x, p.y, p.z)
+            }
         }
     }
     var blocks_to_check = List<Pos>()
@@ -2110,36 +2157,22 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
     }
     var next_blocks_to_check = List<Pos>()
     var distance: i32 = 0
+    var use_first = true
     while not blocks_to_check.is_empty() or not next_blocks_to_check.is_empty() {
-        if blocks_to_check.is_empty() {
-            for np in next_blocks_to_check {
-                blocks_to_check.push(np)
-            }
-            next_blocks_to_check.clear()
-            distance += 1
-        }
-        let pos = blocks_to_check.pop()!
-        let neighbor_distance = distance + 1
-        for d in 0..6 {
-            let nx = pos.x + step_x(d)
-            let ny = pos.y + step_y(d)
-            let nz = pos.z + step_z(d)
-            if not shape.inside(nx, ny, nz) {
+        if use_first {
+            if blocks_to_check.is_empty() {
+                use_first = false
+                distance += 1
                 continue
             }
-            if shape.full[shape.index(nx, ny, nz)] {
+            try expand_leaf_pos(e, mut r, mut rand, t, mut shape, blocks_to_check.pop()!, distance + 1, mut next_blocks_to_check)
+        } else {
+            if next_blocks_to_check.is_empty() {
+                use_first = true
+                distance += 1
                 continue
             }
-            let cs = try r.state(f, nx, ny, nz)
-            if let existing = optional_distance(f, t, cs) {
-                if existing >= neighbor_distance {
-                    _ = try set_live_block(e, mut r, mut rand, nx, ny, nz, try f.with_int(cs, "distance", neighbor_distance), TREE_FLAGS)
-                    shape.fill(nx, ny, nz)
-                    if neighbor_distance + 1 < 7 {
-                        next_blocks_to_check.push(Pos { x: nx, y: ny, z: nz })
-                    }
-                }
-            }
+            try expand_leaf_pos(e, mut r, mut rand, t, mut shape, next_blocks_to_check.pop()!, distance + 1, mut blocks_to_check)
         }
     }
     // 26.4 `TreeFeature.place`: mark all foliage cells full before `updateShapeAtEdge`.

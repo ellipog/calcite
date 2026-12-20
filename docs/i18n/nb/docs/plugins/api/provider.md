@@ -188,7 +188,7 @@ Returnerer 0 når kallet lykkes.
 
 ## provider_claim_ops
 
-Begrenser en av pluginens registreringer av `combat`, `block_rules` eller `fluid_rules` til enkelte operasjoner. Resten kjører videre i kjeden som om pluginen ikke var der. Uten begrensningen gjelder registreringen alle operasjoner. En registrering av en annen leverandør gir `unsupported`. Tilhører registreringen en annen plugin, får du `stale_handle`.
+Begrenser en støttet registrering til de angitte operasjonene. Andre operasjoner går videre i kjeden. En registrering for chunkgenerering dekker bare `stage` som standard. Ta med `stage` for å velge `init`, og `init` for å velge `shutdown`. Spawnposisjon og strukturoppslag velges separat med trinnmasken. Andre støttede registreringer dekker alle operasjoner som standard. En ustøttet leverandør gir `unsupported`, og en registrering som tilhører en annen plugin gir `stale_handle`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

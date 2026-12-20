@@ -6,7 +6,7 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar}
-import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, WORLDGEN_STAGE_TERRAIN, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -22,10 +22,11 @@ import server.link.{AdoptionStep, Input, Link, LocateAnswer, LocateRequest, Stre
 import server.log.{Entry, Level as LogLevel}
 import server.play.{block_states}
 import server.world_opens.{WorldOpens}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{Kind, copy, copy_dir_all, is_dir, is_file, kind as file_kind, list, make_dir_all, read as read_file, read_text, remove_dir, remove_dir_all, rename, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
+import std.plugin.{Heap, memory}
 import std.pool.{set_workers, workers as pool_workers}
 import std.process.{Command, Stdio, current_exe}
 import std.thread.{sleep}
@@ -52,6 +53,7 @@ import worldgen.pieces.{Start}
 import worldgen.sampler.{Context, sample}
 import worldgen.structures.{Rings}
 import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, RecordedStarts, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_recorded_starts, encode_terrain}
+import worldgen.worker_cache
 
 // Marks the first blocks of the section at Y 304, the second with two more than the dimension
 // type's ID, and sets a biome cell there, logs at the chunks the waves ask for, and fails:
@@ -745,6 +747,122 @@ fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
 }
 "#
 
+const WORKER_CACHE: str = #"
+import calcite.abi
+import calcite.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_STAGE}
+import std.bytes.{u32_le}
+import std.registration
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    if abi.worldgen_claim(ctx, "*", 1, 0, 4, mut claim) != 0 { return -1 }
+    if abi.provider_claim_ops(ctx, claim, 17) >= 0 { return -1 }
+    if not registration.set(1, 42) { return -1 }
+    return abi.provider_claim_ops(ctx, claim, 25)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if registration.get(1) != some(42i64) { return -1 }
+    if abi.invocation_input(ctx, mut input) != i32.wrap(len) or len < 4 { return -1 }
+    let op = u32_le(input, 0)
+    if op == PROVIDER_WORLDGEN_OP_INIT {
+        var stage = List<u8>()
+        var draw = 0u64
+        if len <= 20 or abi.worldgen_stage(ctx, mut stage) >= 0 or abi.random_u64(ctx, mut draw) >= 0 { return -1 }
+        if u32_le(input, 12) != u32.wrap(-64i32) or u32_le(input, 16) != 384 { return -1 }
+        _ = abi.log(ctx, 1, "worker init")
+        return abi.invocation_output(ctx, [2 + (input[4] & 1)])
+    }
+    if len != 5 or input[4] < 2 or input[4] > 3 { return -1 }
+    if op == PROVIDER_WORLDGEN_OP_SHUTDOWN {
+        _ = abi.log(ctx, 1, "worker shutdown")
+        return 0
+    }
+    if op != PROVIDER_WORLDGEN_OP_STAGE { return -1 }
+    var section = List<u8>()
+    if abi.worldgen_section_read(ctx, 19, mut section) != 16648 { return -1 }
+    section[0] = input[4]
+    return abi.worldgen_section_write(ctx, 19, section)
+}
+"#
+
+fn worker_cache_store_pressure(world: World, dir: String, builds: Builds, wasm: String) {
+    if os() != "linux" { return }
+    var host = wasm_host(world, "{dir}/cache-store-pressure", builds, wasm, "ridge_worker_cache", false, true)
+    let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+    let table = world.ctx.table.copy()
+    let source = Chunk.new(table, -64, 24, 0)
+    var occupied = List<Heap>()
+    for _ in memory().1..1023usize { occupied.push(Heap.new(1048576)) }
+    worker_cache.begin()
+    for x in 0..2 {
+        var chunk = source.copy()
+        var vanilla = true
+        let TerrainResult.Replaced(id) = hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, x, 0, table, source, mut chunk, mut vanilla, none, none) else panic("one free slot did not suffice for WASM init and stage")
+        assert(id == "ridge" and not vanilla)
+        assert(chunk.block(0, 304, 0) == 3)
+        if x == 0 { _ = occupied.pop() }
+    }
+    worker_cache.end(false)
+    occupied.clear()
+    host.shutdown()
+}
+
+fn worker_cache_chunks(world: World, dir: String, builds: Builds, wasm: String?) -> Map<i64, Chunk> {
+    let name = "ridge_worker_cache"
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/{name}-{kind}"
+    let ids: List<String> = ["ridge"]
+    if wasm == none { plugins("{dir}/{name}", [("ridge", String(WORKER_CACHE))]) }
+    let asks = row(0)
+    let reordered: List<ChunkPos> = [asks[2], asks[1], asks[0]]
+    var baseline = Map<i64, Chunk>()
+    for workers in [1, 4] {
+        var host = if let fixtures = wasm {
+            wasm_host(world, "{path}/live-{workers}", builds, fixtures, name, false, true)
+        } else {
+            open_host(world, dir, builds, name, "live-{workers}", ids, 40, false)
+        }
+        let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+        let rec = record_waves(world, mut host, some(hook.copy()), "{path}/chunks-{workers}", workers, [asks.copy()], false, false)
+        let rebuilt = record_waves(world, mut host, some(hook), "{path}/rebuilt-{workers}", workers, [reordered.copy()], false, false)
+        for recorded in [rec.copy(), rebuilt.copy()] {
+            let inits = recorded.seen.logs.filter(|line| line == "log ridge worker init").len()
+            let stops = recorded.seen.logs.filter(|line| line == "log ridge worker shutdown").len()
+            assert(inits > 0 and inits <= usize.wrap(workers) and stops == inits, "{kind}/{workers}: {inits} init, {stops} shutdown: {recorded.seen.ticked}")
+        }
+        for p in asks {
+            let k = key(p.x, p.z)
+            let chunk = rec.chunks[k].copy()
+            let expected = u32.wrap(2 + (u64.wrap(world.setup.seed) & 1))
+            let actual = chunk.block(0, 19 * 16, 0)
+            assert(actual == expected, "{kind}/{workers}: stage wrote {actual}, expected {expected}: {rec.seen.ticked}")
+            same(chunk, rebuilt.chunks[k], "{kind}/{workers}: rebuilt cache")
+            if workers == 1 { baseline.insert(k, chunk) } else { same(baseline[k], chunk, "{kind}: worker pools") }
+        }
+        host.shutdown()
+
+        let original = unsafe { pool_workers() }
+        set_workers(usize.wrap(workers))
+        var replay = if let fixtures = wasm {
+            wasm_host(world, "{path}/replay-{workers}", builds, fixtures, name, true, true)
+        } else {
+            open_host(world, dir, builds, name, "replay-{workers}", ids, 40, true)
+        }
+        let selected = replay.replay_terrain(0, 3, world.type_id, world.setup.seed, -64, 384)
+        assert(selected == some(ids.copy()))
+        let back = replay_log(world, rec.log, mut replay, selected, asks.copy())
+        matches(rec, back, asks, "{kind} cache replay at pool {workers}")
+        assert(replay.settle_terrain(skip_empty: true).is_empty(), "{kind}: replay ran terrain hooks")
+        replay.shutdown()
+        set_workers(original)
+    }
+    return baseline
+}
+
 fn density_source(legacy: bool) -> String {
     return if legacy {
         String(DENSITY).replace("CLAIM", "abi.provider_claim(ctx, 0, \"*\", 1, 0, mut claim)").replace("FINISH", "_ = target\n    return 0")
@@ -771,11 +889,11 @@ fn plugins(dir: String, providers: List<(str, String)>) {
 // A host of the plugins in `set`, recording or replaying, as the server makes it then. Each host
 // builds its plugins in a cache of its own, `name`: a library loaded again from the same file is
 // the one already started, which another host can't bind.
-fn open_host(world: World, dir: String, builds: Builds, set: str, name: String, trusted: List<String>, limit: i32, replays: bool, count: usize = 3) -> PluginHost {
+fn open_host(world: World, dir: String, builds: Builds, set: str, name: String, trusted: List<String>, limit: i32, replays: bool, count: usize = 3, terrain_inputs: bool = true) -> PluginHost {
     var h = PluginHost.before_packs(Settings {
         dir: "{dir}/{set}/plugins", cache: builds.cache_at("{dir}/{set}/{name}/cache"), reports: "{dir}/{set}/reports", universe: "{dir}/{set}",
         compile_source: true, trusted_source: trusted.copy(), calx: builds.calx.copy(), live_terrain: true, fault_limit: limit,
-        terrain_inputs: true, replays: replays,
+        terrain_inputs: terrain_inputs, replays: replays,
     })
     h.bind_registries(world.regs)
     var dimensions = List<(u64, String)>()
@@ -2557,7 +2675,9 @@ fn all_replay_sources() -> List<(str, String)> {
     sources.push(("ridge", String(PASS_THROUGH)))
     sources.push(("ridge", density_source(false)))
     sources.push(("ridge", density_source(true)))
+    sources.push(("ridge", String(WORKER_CACHE)))
     sources.push(("ridge", String(LIFECYCLE)))
+    sources.extend(cache_review_sources())
     return sources
 }
 
@@ -2786,11 +2906,105 @@ fn exercise_slow_open(world: World, dir: String, builds: Builds, wasm: String?) 
 }
 
 fn stage_sources() -> List<(str, String)> {
-    return [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH)), ("ridge_lifecycle", String(LIFECYCLE)), ("ridge_density", density_source(false)), ("ridge_density_legacy", density_source(true))]
+    return [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH)), ("ridge_lifecycle", String(LIFECYCLE)), ("ridge_density", density_source(false)), ("ridge_density_legacy", density_source(true)), ("ridge_worker_cache", String(WORKER_CACHE))]
 }
 
 fn lifecycle_sources() -> List<(str, String)> {
-    return [("ridge", density_source(false)), ("ridge", density_source(true)), ("ridge", String(LIFECYCLE))]
+    var sources: List<(str, String)> = [("ridge", density_source(false)), ("ridge", density_source(true)), ("ridge", String(LIFECYCLE))]
+    sources.extend(cache_review_sources())
+    return sources
+}
+
+fn failing_init_source() -> String {
+    return String(WORKER_CACHE).replace("abi.worldgen_claim(ctx, \"*\", 1, 0, 4, mut claim)", "abi.provider_claim(ctx, 0, \"*\", 1, 0, mut claim)").replace("return abi.invocation_output(ctx, [2 + (input[4] & 1)])", "return -1")
+}
+
+fn legacy_init_fault(world: World, dir: String, builds: Builds) {
+    plugins("{dir}/legacy-init-fault", [("ridge", failing_init_source())])
+    var host = open_host(world, dir, builds, "legacy-init-fault", "live", ["ridge"], 2, false, terrain_inputs: false)
+    let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+    let table = world.ctx.table.copy()
+    var chunk = Chunk.new(table, -64, 24, 0)
+    for count in 1usize..3 {
+        worker_cache.begin()
+        let TerrainResult.Vanilla = hook.value.dispatch(0, 0, table, mut chunk, none, none) else panic("failed init did not fall back")
+        worker_cache.end(false)
+        host.collect_terrain()
+        let faults = host.take_notices().filter(|notice| match notice { Notice.Faulted(_) => true, _ => false })
+        assert(faults.len() == 1, "expected one init fault: {faults}")
+        let Notice.Faulted(f) = faults[0] else panic("expected a fault")
+        assert(f.handler == "worldgen.init" and f.count == count and f.disabled == (count == 2), "wrong init fault: {f}")
+        assert(hook.value.active() == (count == 1))
+    }
+    host.shutdown()
+}
+
+const CACHE_WRAPPER: str = #"
+import calcite.abi
+import std.bytes.{i32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.worldgen_claim(ctx, "*", 0, 0, 4, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) != 4 { return -1 }
+    var info = List<u8>()
+    if abi.worldgen_stage(ctx, mut info) < 0 { return -1 }
+    if i32_le(info, 16) == 1 { return 0 }
+    var out = List<u8>()
+    let status = abi.provider_call_next(ctx, target, input, mut out)
+    if status < 0 { return status }
+    var section = List<u8>()
+    if abi.worldgen_section_read(ctx, 19, mut section) != 16648 or section[0] != 3 { return -1 }
+    section[4] = 4
+    return abi.worldgen_section_write(ctx, 19, section)
+}
+"#
+
+fn slow_init_source() -> String {
+    return String(WORKER_CACHE).replace("_ = abi.log(ctx, 1, \"worker init\")", #"
+        var work = u32_le(input, 4)
+        for _ in 0..50000000 {
+            work = (work ^ (work >> 13)).wrapping_mul(1664525) + 1013904223
+        }
+        if work == 0 { return -1 }
+        _ = abi.log(ctx, 1, "worker init {work}")
+    "#)
+}
+
+fn cache_review_sources() -> List<(str, String)> {
+    return [("ridge", failing_init_source()), ("ridge", slow_init_source()), ("valley", String(CACHE_WRAPPER))]
+}
+
+fn wrapper_init_budget(world: World, dir: String, builds: Builds) {
+    let set = "wrapper-init-budget"
+    plugins("{dir}/{set}", [("ridge", slow_init_source()), ("valley", String(CACHE_WRAPPER))])
+    write_text("{dir}/{set}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\nworldgen-budget-ms = 3000\n[plugins.valley]\ngrant = [\"providers\"]\nworldgen-budget-ms = 10\n")!
+    var host = open_host(world, dir, builds, set, "live", ["ridge", "valley"], 40, false, terrain_inputs: false)
+    let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+    let table = world.ctx.table.copy()
+    let source = Chunk.new(table, -64, 24, 0)
+    let before = host.plugins[0].guard.metrics().busy_ns
+    worker_cache.begin()
+    var chunk = source.copy()
+    var vanilla = true
+    let TerrainResult.Replaced(skipped) = hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, 1, 0, table, source, mut chunk, mut vanilla, none, none) else panic("wrapper did not skip the downstream provider")
+    assert(skipped == "valley" and chunk.block(0, 304, 0) == 0)
+    host.collect_terrain()
+    assert(host.plugins[0].guard.metrics().busy_ns == before, "uncalled provider initialized")
+    let TerrainResult.Replaced(id) = hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, 0, 0, table, source, mut chunk, mut vanilla, none, none) else panic("slow downstream init lost wrapper output")
+    assert(id == "valley" and not vanilla and chunk.block(0, 304, 0) == 3 and chunk.block(1, 304, 0) == 4)
+    worker_cache.end(false)
+    host.collect_terrain()
+    let elapsed = host.plugins[0].guard.metrics().busy_ns - before
+    assert(elapsed > 10000000, "fixture init did not exceed the wrapper's 10 ms budget")
+    assert(host.plugins[1].guard.faults == 0)
+    host.shutdown()
 }
 
 pub fn run_replay_core() {
@@ -2813,6 +3027,8 @@ pub fn run_replay_lifecycle() {
         return
     }
     if let (dir, builds) = child_builds(lifecycle_sources()) {
+        legacy_init_fault(make_world_only(), dir, builds)
+        wrapper_init_budget(make_world_only(), dir, builds)
         for legacy in [false, true] { density_chunks(make_world_only(), dir, builds, none, legacy) }
         exercise_lifecycle(make_world_only(), dir, builds, none)
         exercise_slow_open(make_world_only(), dir, builds, none)
@@ -2833,8 +3049,12 @@ pub fn run_replay_stages_wasm() {
         return
     }
     let stages = stage_sources()
-    if let (dir, builds) = child_builds([]) {
+    if let (dir, builds) = child_builds([("ridge", String(WORKER_CACHE))]) {
+        let native_cache = worker_cache_chunks(make_world_only(), dir, builds, none)
         if let wasm = wasm_builds(dir, builds, stages) {
+            worker_cache_store_pressure(make_world_only(), dir, builds, wasm)
+            let wasm_cache = worker_cache_chunks(make_world_only(), dir, builds, some(wasm.copy()))
+            for (pos, chunk) in native_cache { same(chunk, wasm_cache[pos], "native and WASM worker cache") }
             live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))
             pass_through_chunks(make_world_only(), dir, builds, some(wasm.copy()))
             for legacy in [false, true] { density_chunks(make_world_only(), dir, builds, some(wasm.copy()), legacy) }
