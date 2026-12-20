@@ -67,9 +67,19 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `path_malus_set(target, path_type, malus)` | Nothing. Sets a mob type's malus for a path type, as [Path costs](#path-costs) says. | `missing_capability` without `providers`. `unsupported` for a type that isn't a mob. `bad_argument` for `*` or a target that isn't a namespaced ID, a path type that isn't one, or a malus that isn't finite or is under -1. `conflict` for a malus an earlier edit set. `wrong_phase` after load. |
 | `path_block_type_set(state, path_type)` | Nothing. Gives a block state a path type. | `missing_capability` without `providers`. `bad_argument` for a state no block has, or a path type a block can't have of itself. `conflict` for a state an earlier edit typed. `wrong_phase` after load. |
 
-One plugin with `providers` and `auth` may claim `auth` in replace mode with an empty target. The `login` operation runs only for direct offline-mode logins, not for Mojang authentication or Velocity forwarding. Call `auth_complete` before returning, or return 1 and pass the login's `token` to `auth_complete` from a later global callback, such as an HTTP or SQLite completion. A refusal sends the supplied reason. A missing decision, a fault, or a timeout denies entry. An accepted profile still goes through bans, the whitelist, capacity and duplicate checks.
+## Authentication
+
+One plugin with `providers` and `auth` may claim `auth` in replace mode. An empty target or `*` handles direct offline logins only. Use `local:identity` for a bridge that authenticates players on the same machine.
+
+To opt in, add the plugin ID to `trusted-plugins` and set `local-identity-provider` to that ID in `calcite.properties`. An empty setting disables the bridge. Keep `velocity-forwarding=false` in `calcite.properties`. Set `online-mode=true` in `server.properties`. Leave `server-ip` empty or set it to `127.0.0.1` or `0.0.0.0`. Calcite must open the listener directly, without a proxy, gate or handoff. When the provider is active and the port is known, `server_started` includes the Java TCP port in `game_port`.
+
+Calcite routes a login to the bridge only if the name starts with a period (`.`), the peer is `127.0.0.1` or its IPv4-mapped address, and the source port is nonzero. Ordinary Java logins still use Mojang authentication. For a local login, `login` adds `bridge=1`, `bridge_id` and `peer_port`. Check the one-use `bridge_id`, name and source port against a session the bridge authenticated. A loopback address alone proves no identity.
+
+Call [`auth_complete`](api/net.md#auth_complete) with `connection` before returning, or return 1 and use `token` in a later global callback. To approve, supply an unnamed NBT compound with `name`, `uuid` (four ints) and a `properties` list. A local profile must keep the exact login name and have a UUID with zero high 64 bits and nonzero low 64 bits. A refusal sends the supplied `reason`. A missing decision, a fault or a timeout denies either kind of login. Local logins also fail if the provider is unavailable. Bans, the whitelist, capacity and duplicate checks still apply.
 
 `plugin-auth-timeout-ticks` in `calcite.properties` defaults to 100 ticks (five seconds at 20 TPS). Deferring never extends the normal login timeout.
+
+Only an authenticated local bridge without a Java chat session can send nonblank literal UTF-8 text on `calcite:local_chat_v1` (1–256 UTF-16 code units). It cannot supply a command, sender or signature. The usual chat refusal, filtering, `player_chat` and spam checks apply. Translated chat carries the `[Bridge]` label by default (set `local-identity-chat-tag=false` in `calcite.properties` to hide it) and has no Java player signature.
 
 ## Permission checks
 
@@ -409,7 +419,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"loot"` | `providers` | 0 `roll` | Loot table rolls. |
 | `"recipes"` | `providers` | 0 `match` | Recipe matching and results. |
 | `"trades"` | `providers` | 0 `offers` | Villager and wandering trader offers. |
-| `"auth"` | `providers`, `auth` | 0 `login` | Custom identity for direct offline-mode logins. |
+| `"auth"` | `providers`, `auth` | 0 `login` | [Direct offline logins and trusted local identities](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Permission checks. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | What each player is sent, for per-player blocks and disguises. |
 

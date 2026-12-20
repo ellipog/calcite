@@ -81,7 +81,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-19 种能力中有 9 种在申请后即授予，例如 `files`。另外 10 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
+21 种能力中有 9 种在申请后即授予，例如 `files`。另外 12 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.notes]

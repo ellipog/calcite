@@ -128,6 +128,7 @@ export const signInTo = (returnTo: string) => `${SIGN_IN}?return_to=${encodeURIC
  *  TypeError. */
 export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, token?: string, body?: unknown): Promise<T> {
 	const headers: Record<string, string> = {};
+	if (typeof document !== 'undefined' && document.documentElement.lang) headers['Accept-Language'] = document.documentElement.lang;
 	const file = body instanceof Blob;
 	if (method !== 'GET') {
 		headers['Content-Type'] = file ? 'application/octet-stream' : 'application/json';
@@ -234,7 +235,9 @@ export function deliveryStatus(status: number | null, text: { failed: string; qu
 /** A Unix time in UTC, as "14 Dec 2026, 09:05 UTC" in the reader's language. */
 export function utc(intl: string, seconds: number): string {
 	const f = new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' });
-	return `${f.format(seconds * 1000)} UTC`;
+	// ICU versions disagree on the en-US separator (" at " or ", "). Keep the compact timestamp stable.
+	const stamp = f.format(seconds * 1000);
+	return `${intl === 'en-US' ? stamp.replace(' at ', ', ') : stamp} UTC`;
 }
 
 export const SHELVES_MAX = 12;
@@ -261,6 +264,7 @@ export function shelfProblems(shelves: Shelf[]): ShelfProblem[] {
 		else if (ids.has(s.id)) out.push({ kind: 'duplicateId', shelf, id: s.id });
 		ids.add(s.id);
 		for (const locale of LOCALES) {
+			if (locale === 'nb' && s.title.nb === undefined) continue;
 			const n = [...(s.title[locale] ?? '')].length;
 			if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', shelf, locale });
 		}
@@ -285,6 +289,7 @@ export type EventProblem =
 export function eventProblems(e: StoreEvent): EventProblem[] {
 	const out: EventProblem[] = [];
 	for (const locale of LOCALES) {
+		if (locale === 'nb' && e.title.nb === undefined) continue;
 		const n = [...(e.title[locale] ?? '')].length;
 		if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', locale });
 	}

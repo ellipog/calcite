@@ -322,6 +322,10 @@ pub struct Log {
     // Whether what's logged is held back, `hold`, and what is, in order, till `release`.
     holding: bool = false
     held: List<Held> = List<Held>()
+    batching: bool = false
+    stdout_buf: String = String()
+    file_buf: String = String()
+    file_buf_at: Timestamp = Timestamp { unix_ms: 0 }
 }
 
 // What was logged while the log was held, as it was to be logged.
@@ -469,10 +473,49 @@ impl Log {
     /// how Calcite's shows it, and to the log file as vanilla's line. Each is printed at once, or
     /// handed to the dashboard's thread where it's drawn, so the console and anything reading it
     /// see it as it happens, and sent to the file's thread.
+    pub fn buffered_stdout_len(self) -> usize {
+        return self.stdout_buf.len()
+    }
+
+    pub fn flush_buffered(mut self) {
+        if not self.stdout_buf.is_empty() {
+            print(self.stdout_buf)
+            flush()
+            self.stdout_buf.clear()
+        }
+        if not self.file_buf.is_empty() {
+            if let to = self.file.take() {
+                var s = to
+                s.send(ToFile.Line(FileLine { at: self.file_buf_at, text: self.file_buf.copy() }))
+                self.file = some(s)
+            }
+            self.file_buf.clear()
+        }
+    }
+
+    pub fn begin_batch(mut self) {
+        self.batching = true
+    }
+
+    pub fn end_batch(mut self) {
+        self.batching = false
+        self.flush_buffered()
+    }
+
+    pub fn end_batch_or_hold(mut self, flush_now: bool) {
+        self.batching = false
+        if flush_now {
+            self.flush_buffered()
+        }
+    }
+
     pub fn write(mut self, thread: String, level: Level, message: String, look: Look) {
         if self.holding {
             self.held.push(Held.Write(thread.copy(), level, message.copy(), look.copy()))
             return
+        }
+        if not self.batching and (not self.stdout_buf.is_empty() or not self.file_buf.is_empty()) {
+            self.flush_buffered()
         }
         let now = unsafe { Timestamp.now() }
         let sec = now.unix_ms / 1000
@@ -489,6 +532,22 @@ impl Log {
                     self.show(shown)
                 }
             },
+        }
+        if self.batching and self.file != none {
+            if self.file_buf.is_empty() {
+                self.file_buf_at = now
+            } else if (now.unix_ms + i64(offset) * 1000).floor_div(86400000) != (self.file_buf_at.unix_ms + i64(offset) * 1000).floor_div(86400000) {
+                if let to = self.file.take() {
+                    var s = to
+                    s.send(ToFile.Line(FileLine { at: self.file_buf_at, text: self.file_buf.copy() }))
+                    self.file = some(s)
+                }
+                self.file_buf.clear()
+                self.file_buf_at = now
+            }
+            self.file_buf.push_str(text)
+            self.file_buf.push_str("\n")
+            return
         }
         if let to = self.file.take() {
             var s = to
@@ -521,6 +580,11 @@ impl Log {
             self.screen = some(s)
             return
         }
+        if self.batching {
+            self.stdout_buf.push_str(text)
+            self.stdout_buf.push_str("\n")
+            return
+        }
         println(text)
         flush()
     }
@@ -528,6 +592,7 @@ impl Log {
     /// Waits, up to 5 seconds, for every line logged so far to be in the file, for a program
     /// about to end at once, as the watchdog ends it (CAL-507).
     pub fn flush(mut self) {
+        self.flush_buffered()
         if let to = self.file.take() {
             var s = to
             var done = Receiver<bool>()
@@ -541,8 +606,10 @@ impl Log {
     /// every line logged so far to be in the file, and for its archives to be compressed, if this
     /// `Log` opened it. Lines that other handles log after this go to the console alone.
     pub fn close(own self) {
-        var screen = self.screen
-        var drawer = self.drawer
+        var me = self
+        me.flush_buffered()
+        var screen = me.screen
+        var drawer = me.drawer
         if let d = drawer.take() {
             if let to = screen.take() {
                 var s = to
@@ -550,8 +617,8 @@ impl Log {
             }
             d.join()
         }
-        var file = self.file
-        var writer = self.writer
+        var file = me.file
+        var writer = me.writer
         if let t = writer.take() {
             if let to = file.take() {
                 var s = to

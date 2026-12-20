@@ -41,6 +41,216 @@ import worldgen.terrain.{Filled, padded}
 /// `Block.UPDATE_KNOWN_SHAPE`: a set with this flag doesn't mark its block for post-processing.
 pub const UPDATE_KNOWN_SHAPE: i32 = 16
 
+unsafe fn scan_non_air_sections(
+    states: *const u16, sections: usize,
+    air_u16: u16, air_is_zero: bool,
+    entries: *const u32, air_flag: u32,
+    non_air_out: *i32, non_air_mask_out: *u64
+) -> usize {
+    var mask = 0u64
+    var kept = 0usize
+    var has_solid = false
+    var vsolid = u16x16.zero()
+    let vzero = u16x16.zero()
+    unsafe {
+        for s in 0usize..sections {
+            let sp = states.add(s << 12)
+            var n: i32 = 0
+            var plain = true
+            if air_is_zero {
+                var i = 0usize
+                while i < 4096usize {
+                    let v = u16x16.load(sp.add(i))
+                    if v.eq(vzero).all() {
+                        i += 16usize
+                        continue
+                    }
+                    plain = false
+                    if has_solid and v.eq(vsolid).all() {
+                        n += 16
+                        i += 16usize
+                        continue
+                    }
+                    let b0 = sp.read_at(i)
+                    if b0 != 0u16 {
+                        let vb0 = u16x16.splat(b0)
+                        if v.eq(vb0).all() {
+                            if (entries.read_at(usize(b0)) & air_flag) == 0u32 {
+                                vsolid = vb0
+                                has_solid = true
+                                n += 16
+                            }
+                            i += 16usize
+                            continue
+                        }
+                    }
+                    for k in 0usize..16usize {
+                        let b = sp.read_at(i + k)
+                        if b != 0u16 and (entries.read_at(usize(b)) & air_flag) == 0u32 {
+                            n += 1
+                            if not has_solid {
+                                vsolid = u16x16.splat(b)
+                                has_solid = true
+                            }
+                        }
+                    }
+                    i += 16usize
+                }
+            } else {
+                for i in 0usize..4096usize {
+                    let v = sp.read_at(i)
+                    if v != air_u16 { plain = false }
+                    if (entries.read_at(usize(v)) & air_flag) == 0u32 { n += 1 }
+                }
+            }
+            non_air_out.write_at(s, n)
+            if n > 0 and s < 64usize {
+                mask |= 1u64 << u64(s)
+            }
+            if not plain {
+                kept = s + 1usize
+            }
+        }
+        non_air_mask_out.write(mask)
+    }
+    return kept
+}
+
+unsafe fn prime_one_heightmap(
+    states: *const u16, states_len: usize, non_air: *const i32,
+    top_sec: i32, min_y: i32, entries: *const u32, mask: u32,
+    air_u16: u16, out_h: *i32
+) {
+    var rem: [u64; 4] = [~0u64; 4]
+    var rem_cnt: i32 = 256
+    let vair = u16x16.splat(air_u16)
+    unsafe {
+        var sec = top_sec - 1
+        while sec >= 0 and rem_cnt > 0 {
+            if non_air.read_at(usize.wrap(sec)) == 0 {
+                sec -= 1
+                continue
+            }
+            let ry_base = sec * 16
+            var ly = 15
+            while ly >= 0 and rem_cnt > 0 {
+                let ry = ry_base + ly
+                let row_off = usize.wrap(ry) << 8
+                if row_off < states_len {
+                    let row = states.add(row_off)
+                    let row_avail = states_len - row_off
+                    let val = min_y + ry + 1
+                    for g in 0usize..4usize {
+                        var m = rem[g]
+                        if m == 0u64 { continue }
+                        let gbase = g << 6
+                        for k in 0usize..4usize {
+                            var m16 = u32.wrap((m >> u32.wrap(k * 16usize)) & 0xFFFFu64)
+                            if m16 == 0u32 { continue }
+                            let base = gbase + k * 16usize
+                            if base + 16usize <= row_avail {
+                                if u16x16.load(row.add(base)).eq(vair).all() {
+                                    continue
+                                }
+                            }
+                            while m16 != 0u32 {
+                                let b = usize.wrap(m16.trailing_zeros())
+                                m16 &= m16 - 1u32
+                                let col = base + b
+                                if col < row_avail {
+                                    let st = row.read_at(col)
+                                    if st != air_u16 and (entries.read_at(usize(st)) & mask) != 0u32 {
+                                        out_h.write_at(col, val)
+                                        m &= ~(1u64 << u32.wrap(k * 16usize + b))
+                                        rem_cnt -= 1
+                                    }
+                                }
+                            }
+                        }
+                        rem[g] = m
+                    }
+                }
+                ly -= 1
+            }
+            sec -= 1
+        }
+    }
+}
+
+unsafe fn prime_four_heightmaps(
+    states: *const u16, states_len: usize, non_air: *const i32,
+    top_sec: i32, min_y: i32, entries: *const u32,
+    want_bits: u32, m_ws: u32, m_of: u32, m_mb: u32, m_mn: u32,
+    air_u16: u16, h_ws: *i32, h_of: *i32, h_mb: *i32, h_mn: *i32
+) {
+    var col_rem: [u32; 256] = [want_bits; 256]
+    var active: [u64; 4] = [~0u64; 4]
+    var active_cnt: i32 = 256
+    let vair = u16x16.splat(air_u16)
+    unsafe {
+        var sec = top_sec - 1
+        while sec >= 0 and active_cnt > 0 {
+            if non_air.read_at(usize.wrap(sec)) == 0 {
+                sec -= 1
+                continue
+            }
+            let ry_base = sec * 16
+            var ly = 15
+            while ly >= 0 and active_cnt > 0 {
+                let ry = ry_base + ly
+                let row_off = usize.wrap(ry) << 8
+                if row_off < states_len {
+                    let row = states.add(row_off)
+                    let row_avail = states_len - row_off
+                    let val = min_y + ry + 1
+                    for g in 0usize..4usize {
+                        var m = active[g]
+                        if m == 0u64 { continue }
+                        let gbase = g << 6
+                        for k in 0usize..4usize {
+                            var m16 = u32.wrap((m >> u32.wrap(k * 16usize)) & 0xFFFFu64)
+                            if m16 == 0u32 { continue }
+                            let base = gbase + k * 16usize
+                            if base + 16usize <= row_avail {
+                                if u16x16.load(row.add(base)).eq(vair).all() {
+                                    continue
+                                }
+                            }
+                            while m16 != 0u32 {
+                                let b = usize.wrap(m16.trailing_zeros())
+                                m16 &= m16 - 1u32
+                                let col = base + b
+                                if col < row_avail {
+                                    let st = row.read_at(col)
+                                    if st != air_u16 {
+                                        var r = col_rem[col]
+                                        let hit = entries.read_at(usize(st)) & r
+                                        if hit != 0u32 {
+                                            if (hit & m_ws) != 0u32 { h_ws.write_at(col, val) }
+                                            if (hit & m_of) != 0u32 { h_of.write_at(col, val) }
+                                            if (hit & m_mb) != 0u32 { h_mb.write_at(col, val) }
+                                            if (hit & m_mn) != 0u32 { h_mn.write_at(col, val) }
+                                            r &= ~hit
+                                            col_rem[col] = r
+                                            if r == 0u32 {
+                                                m &= ~(1u64 << u32.wrap(k * 16usize + b))
+                                                active_cnt -= 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        active[g] = m
+                    }
+                }
+                ly -= 1
+            }
+            sec -= 1
+        }
+    }
+}
+
 /// A scheduled tick, as `SavedTick` keeps it in a chunk being generated: the block or fluid by
 /// its registry ID, where, and its priority.
 pub struct Tick {
@@ -231,7 +441,7 @@ impl RegionChunk {
         let sections = self.non_air.len()
         let states_len = self.filled.state_len()
         var top_sec = sections
-        if not air_counts {
+        if not air_counts and not self.filled.is_wide() {
             while top_sec > 0 and self.non_air[top_sec - 1] == 0 {
                 top_sec -= 1
             }
@@ -241,6 +451,17 @@ impl RegionChunk {
                 self.refresh_all_primed()
                 return
             }
+            unsafe {
+                prime_one_heightmap(
+                    self.filled.states.as_ptr(), states_len, self.non_air.as_ptr(),
+                    i32.wrap(top_sec), min_y, facts.table.entries_ptr(), mask,
+                    u16.wrap(facts.ids.air_state), heights.as_mut_ptr()
+                )
+            }
+            self.finals[usize.wrap(kind)] = heights
+            self.primed[usize.wrap(kind)] = true
+            self.refresh_all_primed()
+            return
         }
         let max_y = min_y + i32.wrap(top_sec) * 16 - 1
         unsafe {
@@ -324,49 +545,61 @@ impl RegionChunk {
             top_sec -= 1
         }
         if top_sec > 0 {
-            let max_y = min_y + i32.wrap(top_sec) * 16 - 1
-            let states_len = self.filled.state_len()
-            unsafe {
-                let sp = self.filled.state_reader()
-                for col in 0..256usize {
-                    var rem = want
-                    var y = max_y
-                    while y >= min_y and rem != 0 {
-                        let sec = usize.wrap((y - min_y) >> 4)
-                        if self.non_air[sec] == 0 {
-                            y = ((y - min_y) & ~15) + min_y - 1
-                            continue
-                        }
-                        let sec_bottom = ((y - min_y) & ~15) + min_y
-                        let idx_top = usize.wrap((y - min_y) << 8) | col
-                        if idx_top >= states_len {
-                            y = sec_bottom - 1
-                            continue
-                        }
-                        var idx = idx_top
-                        var cy = y
-                        while cy >= sec_bottom {
-                            let st = sp.at(idx)
-                            let hit = facts.table.entry(st) & rem
-                            if hit != 0 {
-                                let v = cy + 1
-                                if (hit & m_ws) != 0 { h_ws[col] = v }
-                                if (hit & m_of) != 0 { h_of[col] = v }
-                                if (hit & m_mb) != 0 { h_mb[col] = v }
-                                if (hit & m_mn) != 0 { h_mn[col] = v }
-                                rem = rem & ~hit
-                                if rem == 0 {
+            if self.filled.is_wide() {
+                let max_y = min_y + i32.wrap(top_sec) * 16 - 1
+                let states_len = self.filled.state_len()
+                unsafe {
+                    let sp = self.filled.state_reader()
+                    for col in 0..256usize {
+                        var rem = want
+                        var y = max_y
+                        while y >= min_y and rem != 0 {
+                            let sec = usize.wrap((y - min_y) >> 4)
+                            if self.non_air[sec] == 0 {
+                                y = ((y - min_y) & ~15) + min_y - 1
+                                continue
+                            }
+                            let sec_bottom = ((y - min_y) & ~15) + min_y
+                            let idx_top = usize.wrap((y - min_y) << 8) | col
+                            if idx_top >= states_len {
+                                y = sec_bottom - 1
+                                continue
+                            }
+                            var idx = idx_top
+                            var cy = y
+                            while cy >= sec_bottom {
+                                let st = sp.at(idx)
+                                let hit = facts.table.entry(st) & rem
+                                if hit != 0 {
+                                    let v = cy + 1
+                                    if (hit & m_ws) != 0 { h_ws[col] = v }
+                                    if (hit & m_of) != 0 { h_of[col] = v }
+                                    if (hit & m_mb) != 0 { h_mb[col] = v }
+                                    if (hit & m_mn) != 0 { h_mn[col] = v }
+                                    rem = rem & ~hit
+                                    if rem == 0 {
+                                        break
+                                    }
+                                }
+                                if cy == sec_bottom {
                                     break
                                 }
+                                idx -= 256
+                                cy -= 1
                             }
-                            if cy == sec_bottom {
-                                break
-                            }
-                            idx -= 256
-                            cy -= 1
+                            y = sec_bottom - 1
                         }
-                        y = sec_bottom - 1
                     }
+                }
+            } else {
+                let states_len = self.filled.states.len()
+                unsafe {
+                    prime_four_heightmaps(
+                        self.filled.states.as_ptr(), states_len, self.non_air.as_ptr(),
+                        i32.wrap(top_sec), min_y, facts.table.entries_ptr(),
+                        want, m_ws, m_of, m_mb, m_mn, u16.wrap(facts.ids.air_state),
+                        h_ws.as_mut_ptr(), h_of.as_mut_ptr(), h_mb.as_mut_ptr(), h_mn.as_mut_ptr()
+                    )
                 }
             }
         }
@@ -874,12 +1107,11 @@ impl RegionChunk {
     pub fn of(facts: Facts, given: own Filled) -> RegionChunk {
         var f = given
         let air = u16.wrap(facts.ids.air_state)
-        let air_is_zero = air == 0u16 and (facts.table.entry(0u32) & AIR) != 0
+        let sections = f.state_len() / 4096
         var non_air = List<i32>()
+        non_air.reserve(sections)
         var non_air_mask: u64 = 0u64
         var kept: usize = 0
-        let sections = f.state_len() / 4096
-        non_air.reserve(sections)
         if f.is_wide() {
             for s in 0..sections {
                 let base = s * 4096
@@ -894,86 +1126,20 @@ impl RegionChunk {
                 if n > 0 and s < 64usize { non_air_mask = non_air_mask | (1u64 << u64(s)) }
                 if not plain { kept = s + 1 }
             }
-        } else { unsafe {
-            let sp = f.states.as_ptr()
-            let ep = facts.table.entries_ptr()
-            var solid_u16: u16 = 0u16
-            var has_solid = false
-            for s in 0..sections {
-                var n = 0
-                var plain = true
-                let base = s * 4096
-                if air_is_zero {
-                    var i = base
-                    let end = base + 4096
-                    while i < end {
-                        let p = sp.add(i)
-                        var any: u16 = 0u16
-                        for k in 0..16usize {
-                            any = any | p.add(k).read()
-                        }
-                        if any == 0u16 {
-                            i += 16usize
-                            continue
-                        }
-                        plain = false
-                        if has_solid {
-                            var diff: u16 = 0u16
-                            for k in 0..16usize {
-                                diff = diff | (p.add(k).read() ^ solid_u16)
-                            }
-                            if diff == 0u16 {
-                                n += 16
-                                i += 16usize
-                                continue
-                            }
-                        }
-                        var j: usize = 0
-                        while j < 16usize {
-                            let b0 = p.add(j).read()
-                            let b1 = p.add(j + 1).read()
-                            let b2 = p.add(j + 2).read()
-                            let b3 = p.add(j + 3).read()
-                            if (b0 | b1 | b2 | b3) != 0u16 {
-                                if b0 == b1 and b0 == b2 and b0 == b3 {
-                                    if has_solid and b0 == solid_u16 {
-                                        n += 4
-                                    } else if (ep.add(usize(b0)).read() & AIR) == 0 {
-                                        n += 4
-                                        solid_u16 = b0
-                                        has_solid = true
-                                    }
-                                } else {
-                                    if b0 != 0u16 and (ep.add(usize(b0)).read() & AIR) == 0 { n += 1 }
-                                    if b1 != 0u16 and (ep.add(usize(b1)).read() & AIR) == 0 { n += 1 }
-                                    if b2 != 0u16 and (ep.add(usize(b2)).read() & AIR) == 0 { n += 1 }
-                                    if b3 != 0u16 and (ep.add(usize(b3)).read() & AIR) == 0 { n += 1 }
-                                }
-                            }
-                            j += 4usize
-                        }
-                        i += 16usize
-                    }
-                } else {
-                    for i in base..base + 4096 {
-                        let v = sp.add(i).read()
-                        if v != air {
-                            plain = false
-                        }
-                        if (ep.add(usize(v)).read() & AIR) == 0 {
-                            n += 1
-                        }
-                    }
-                }
-                non_air.push(n)
-                if n > 0 and s < 64usize {
-                    non_air_mask = non_air_mask | (1u64 << u64(s))
-                }
-                if not plain {
-                    kept = s + 1
-                }
+        } else {
+            let air_is_zero = air == 0u16 and (facts.table.entry(0u32) & AIR) != 0
+            var mask_out = [0u64]
+            kept = unsafe {
+                non_air.set_len(sections)
+                scan_non_air_sections(
+                    f.states.as_ptr(), sections,
+                    air, air_is_zero,
+                    facts.table.entries_ptr(), AIR,
+                    non_air.as_mut_ptr(), mask_out.as_mut_ptr()
+                )
             }
-        } }
+            non_air_mask = mask_out[0]
+        }
         if kept < sections and f.is_wide() {
             f.truncate_wide(kept * 4096)
         } else if kept < sections {
@@ -982,11 +1148,7 @@ impl RegionChunk {
             if need > 0 {
                 shrunk.reserve(need)
                 unsafe {
-                    let src = f.states.as_ptr()
-                    let dst = shrunk.as_mut_ptr()
-                    for i in 0..need {
-                        dst.add(i).write(src.add(i).read())
-                    }
+                    shrunk.as_mut_ptr().copy_from(f.states.as_ptr(), need)
                     shrunk.set_len(need)
                 }
             }
@@ -1120,6 +1282,19 @@ pub struct Region {
     pub place_pos: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
     pub place_idx: List<usize> = List<usize>()
     pub place_mod: List<(i32, i32, i32)>? = none
+    /// Flat cached 3x3 chunk pointers & non-air masks for direct C predicates/ore placement (`chunk_reach == 1 && height <= 1024`).
+    pub c_fast9: bool = false
+    pub c_states_ptrs: List<usize> = List<usize>()
+    pub c_states_lens: List<usize> = List<usize>()
+    pub c_non_air_masks: List<u64> = List<u64>()
+    pub c_non_air_ptrs: List<usize> = List<usize>()
+    pub c_imposters: List<u8> = List<u8>()
+    pub c_hm_ptrs: List<usize> = List<usize>()
+    pub c_bio_single: List<i32> = List<i32>()
+    pub c_bio_n_sec: i32 = 0
+    pub c_reg_desc: List<usize> = List<usize>()
+    pub c_place_stk: List<i32> = List<i32>()
+    pub c_place_stk_top: i32 = 0
     /// How many stacks each block a placement into the running level breaks drops, in the order
     /// it breaks them, as the level rolled them, so `destroy_block` draws `popResource`'s doubles
     /// for them from the placing's random where vanilla does (CAL-754); and how many it's broken.
@@ -1280,7 +1455,76 @@ impl Region {
     pub fn around(cx: i32, cz: i32, chunks: own List<RegionChunk>, zoom: own Zoom, seed: i64, sea_level: i32, random: own AnyRandom) -> Region {
         let min_y = chunks[0].filled.min_y
         let height = chunks[0].filled.height
-        return Region { cx: cx, cz: cz, min_y: min_y, height: height, chunks: chunks, zoom: zoom, seed: seed, sea_level: sea_level, poi: List<PoiChange>(), sub_ticks: 0, random: random }
+        var r = Region { cx: cx, cz: cz, min_y: min_y, height: height, chunks: chunks, zoom: zoom, seed: seed, sea_level: sea_level, poi: List<PoiChange>(), sub_ticks: 0, random: random }
+        r.init_c_fast9()
+        return r
+    }
+
+    pub fn init_c_fast9(mut self) {
+        if self.chunk_reach == 1 and self.chunks.len() == 9usize and self.height <= 1024 and not self.chunks.any(|ch| ch.filled.is_wide()) {
+            var sp: List<usize> = [0usize; 9usize]
+            var sl: List<usize> = [0usize; 9usize]
+            var nm: List<u64> = [0u64; 9usize]
+            var np: List<usize> = [0usize; 9usize]
+            var im: List<u8> = [0u8; 9usize]
+            var hm: List<usize> = [0usize; 54usize]
+            unsafe {
+                for c in 0usize..9usize {
+                    sp[c] = (self.chunks[c].filled.states.as_ptr()).addr()
+                    sl[c] = self.chunks[c].filled.states.len()
+                    nm[c] = self.chunks[c].non_air_mask
+                    np[c] = (self.chunks[c].non_air.as_ptr()).addr()
+                    im[c] = if self.chunks[c].imposter { 1u8 } else { 0u8 }
+                    hm[c * 6usize] = (self.chunks[c].filled.world_surface.as_ptr()).addr()
+                    hm[c * 6usize + 2usize] = (self.chunks[c].filled.ocean_floor.as_ptr()).addr()
+                    for k in [1usize, 3usize, 4usize, 5usize] {
+                        if self.chunks[c].primed[k] {
+                            hm[c * 6usize + k] = (self.chunks[c].finals[k].as_ptr()).addr()
+                        }
+                    }
+                }
+            }
+            self.c_states_ptrs = sp
+            self.c_states_lens = sl
+            self.c_non_air_masks = nm
+            self.c_non_air_ptrs = np
+            self.c_imposters = im
+            self.c_hm_ptrs = hm
+            let n_sec = usize.wrap(self.height >> 4)
+            var bs: List<i32> = [-1; 9usize * n_sec]
+            for c in 0usize..9usize {
+                if self.chunks[c].upscaled_biomes.len() == n_sec {
+                    let base = c * n_sec
+                    for sec in 0usize..n_sec {
+                        bs[base + sec] = self.chunks[c].upscaled_biomes[sec].single_biome()
+                    }
+                }
+            }
+            self.c_bio_single = bs
+            self.c_bio_n_sec = i32.wrap(n_sec)
+            var rd: List<usize> = [0usize; 11usize]
+            unsafe {
+                rd[0usize] = (self.c_states_ptrs.as_ptr()).addr()
+                rd[1usize] = (self.c_states_lens.as_ptr()).addr()
+                rd[2usize] = (self.c_non_air_masks.as_ptr()).addr()
+                rd[3usize] = (self.c_imposters.as_ptr()).addr()
+                rd[4usize] = (self.c_hm_ptrs.as_ptr()).addr()
+                rd[5usize] = if n_sec > 0usize { (self.c_bio_single.as_ptr()).addr() } else { 0usize }
+                rd[6usize] = n_sec
+                rd[7usize] = usize.wrap(i64(self.cx))
+                rd[8usize] = usize.wrap(i64(self.cz))
+                rd[9usize] = usize.wrap(i64(self.min_y))
+                rd[10usize] = usize.wrap(i64(self.height))
+            }
+            self.c_reg_desc = rd
+            if self.c_place_stk.len() < 1024usize {
+                self.c_place_stk = [0; 1024usize]
+            }
+            self.c_place_stk_top = 0
+            self.c_fast9 = true
+        } else {
+            self.c_fast9 = false
+        }
     }
 
     /// The structures with a piece at x, y, z, by their names, each once, of those the center
@@ -1431,17 +1675,24 @@ impl Region {
         self.reach(c, i, facts.ids.air_state)
         let old = self.chunks[c].filled.state_at(i)
         self.chunks[c].filled.set_state(i, state)
+        if self.c_fast9 and self.chunks[c].filled.is_wide() {
+            self.c_fast9 = false
+        }
         let section = usize.wrap((y - self.min_y) >> 4)
         if facts.is_air(old) and not facts.is_air(state) {
             self.chunks[c].non_air[section] += 1
             if section < 64usize {
-                self.chunks[c].non_air_mask = self.chunks[c].non_air_mask | (1u64 << u64(section))
+                let nm = self.chunks[c].non_air_mask | (1u64 << u64(section))
+                self.chunks[c].non_air_mask = nm
+                if self.c_fast9 and c < 9usize { self.c_non_air_masks[c] = nm }
             }
         } else if not facts.is_air(old) and facts.is_air(state) {
             let rem = self.chunks[c].non_air[section] - 1
             self.chunks[c].non_air[section] = rem
             if rem == 0 and section < 64usize {
-                self.chunks[c].non_air_mask = self.chunks[c].non_air_mask & ~(1u64 << u64(section))
+                let nm = self.chunks[c].non_air_mask & ~(1u64 << u64(section))
+                self.chunks[c].non_air_mask = nm
+                if self.c_fast9 and c < 9usize { self.c_non_air_masks[c] = nm }
             }
         }
     }
@@ -1711,6 +1962,9 @@ impl Region {
             self.chunks[c].filled.set_state(i, state)
             before
         }
+        if self.c_fast9 and self.chunks[c].filled.is_wide() {
+            self.c_fast9 = false
+        }
         if old != state and c < 16usize {
             self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
@@ -1722,13 +1976,17 @@ impl Region {
         if old_air and not new_air {
             self.chunks[c].non_air[section] += 1
             if section < 64usize {
-                self.chunks[c].non_air_mask = self.chunks[c].non_air_mask | (1u64 << u64(section))
+                let nm = self.chunks[c].non_air_mask | (1u64 << u64(section))
+                self.chunks[c].non_air_mask = nm
+                if self.c_fast9 and c < 9usize { self.c_non_air_masks[c] = nm }
             }
         } else if not old_air and new_air {
             let rem = self.chunks[c].non_air[section] - 1
             self.chunks[c].non_air[section] = rem
             if rem == 0 and section < 64usize {
-                self.chunks[c].non_air_mask = self.chunks[c].non_air_mask & ~(1u64 << u64(section))
+                let nm = self.chunks[c].non_air_mask & ~(1u64 << u64(section))
+                self.chunks[c].non_air_mask = nm
+                if self.c_fast9 and c < 9usize { self.c_non_air_masks[c] = nm }
             }
         }
         // The final heightmaps: each kept one updated, the others made now, after the block.
@@ -1753,6 +2011,15 @@ impl Region {
                 self.update_height_entry(facts, c, MOTION_BLOCKING_NO_LEAVES, col, x, y, z, new_entry)
             }
             self.chunks[c].prime_missing(facts)
+            if self.c_fast9 and c < 9usize {
+                unsafe {
+                    for k in [1usize, 3usize, 4usize, 5usize] {
+                        if self.chunks[c].primed[k] {
+                            self.c_hm_ptrs[c * 6usize + k] = (self.chunks[c].finals[k].as_ptr()).addr()
+                        }
+                    }
+                }
+            }
         }
         return some(old)
     }
@@ -1782,11 +2049,18 @@ impl Region {
                     k += 1
                 }
                 self.chunks[c].filled.states.set_len(to)
+                if self.c_fast9 and c < 9usize {
+                    self.c_states_lens[c] = to
+                }
             }
             return
         }
         let grown = grown_states(self.chunks[c].filled.states, to, air16)
         self.chunks[c].filled.states = grown
+        if self.c_fast9 and c < 9usize {
+            self.c_states_ptrs[c] = unsafe { (self.chunks[c].filled.states.as_ptr()).addr() }
+            self.c_states_lens[c] = to
+        }
     }
 
     // `Heightmap.update` of a kept heightmap using pre-fetched state table entry and column index.
@@ -1837,6 +2111,12 @@ impl Region {
     // `Heightmap.primeHeightmaps` for one kind of the chunk `c` of the nine.
     fn prime(mut self, facts: Facts, c: usize, kind: i32) {
         self.chunks[c].prime(facts, kind)
+        if self.c_fast9 and c < 9usize {
+            let ku = usize.wrap(kind)
+            if ku < 6usize and self.chunks[c].primed[ku] {
+                self.c_hm_ptrs[c * 6usize + ku] = unsafe { (self.chunks[c].finals[ku].as_ptr()).addr() }
+            }
+        }
     }
 
     /// `WorldGenRegion.getHeight`: one above the highest block the heightmap counts in the
@@ -2368,7 +2648,9 @@ impl BlockAccess for Region {
             return facts.ids.void_air_state
         }
         let section = usize.wrap(ry >> 4)
-        let empty = if section < 64usize {
+        let empty = if self.c_fast9 and section < 64usize {
+            (unsafe { self.c_non_air_masks.as_ptr().add(c).read() } & (1u64 << u64(section))) == 0u64
+        } else if section < 64usize {
             (self.chunks[c].non_air_mask & (1u64 << u64(section))) == 0u64
         } else {
             self.chunks[c].non_air[section] == 0
