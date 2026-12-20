@@ -1539,7 +1539,8 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
 
         // Send each packet twice before the next tick. The first uses the
         // current state. It changes the state even for a cancelled swap, so
-        // the second must resync without firing a second button action.
+        // the second must resync without firing a second button action
+        // or invalidating the revision sent for the first.
         for (slot, button, action) in [(0i16, 0i8, 0), (0i16, 0i8, 1), (0i16, 0i8, 2), (0i16, 8i8, 2), (0i16, 40i8, 2), (0i16, 2i8, 3), (0i16, 0i8, 4), (0i16, 1i8, 4), (-999i16, 0i8, 5), (1i16, 1i8, 5), (-999i16, 2i8, 5), (-999i16, 4i8, 5), (1i16, 5i8, 5), (-999i16, 6i8, 5), (0i16, 0i8, 6), (i16.wrap(own_slots + 27), 1i8, 6), (-999i16, 1i8, 0), (0i16, 0i8, 0)] {
             let before = kept_count(rig, at)
             let state = rig.clients[at].state_id
@@ -1557,8 +1558,8 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
                 if names[usize.wrap(kind)] != "container_set_content" { continue }
                 var rd = Reader.new(bytes)
                 assert(rd.varint()! == id)
-                latest = (latest + 1) & 32767
-                assert(rd.varint()! == latest, "{runtime}: wrong virtual revision")
+                if synced == 0 { latest = (latest + 1) & 32767 }
+                assert(rd.varint()! == latest, "{runtime}: stale click advanced the virtual revision")
                 assert(rd.varint()! == own_slots + 36)
                 for n in 0..own_slots + 36 {
                     let item = read_sent(mut client, mut rd, "virtual menu slot")
@@ -1575,6 +1576,15 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
             }
             assert(synced == 2 and rig.clients[at].state_id == latest, "{runtime}: expected both virtual replies, got {synced}")
         }
+        // The next distinct click can arrive before the duplicate's reply.
+        let current = rig.clients[at].state_id
+        rig.send(at, click_slot(id, current, 0i16, 0i8, 0))
+        rig.send(at, click_slot(id, current, 0i16, 0i8, 0))
+        rig.send(at, click_slot(id, (current + 1) & 32767, 1i16, 0i8, 0))
+        rig.tick()
+        let actions = lines(mut rig)
+        assert(actions == ["virtual click {own_slots + 36} 0 0 0", "virtual click {own_slots + 36} 1 0 0"], "lost a later click: {actions}")
+        assert(rig.clients[at].state_id == ((current + 2) & 32767))
         // Reject invalid swaps, drag stages and action IDs even with a
         // current state. No callback or virtual button may run for them.
         for (slot, button, action) in [(0i16, 9i8, 2), (0i16, 0i8, 5), (-999i16, 1i8, 5), (0i16, 3i8, 5), (0i16, 0i8, 7), (-2i16, 0i8, 0)] {
@@ -1793,9 +1803,35 @@ fn drop_cases(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
     assert(saved(mut rig, 0).contains("minecraft:stone"))
     rig.console("item replace entity Steve weapon.mainhand with minecraft:stick 2")
     rig.tick()
+    // A drop sent just as a virtual menu opens changes its real hotbar.
+    // Even a stale click must see a newer revision for that change.
+    rig.send(at, use_on(BlockPos { x: 2, y: -60, z: 2 }, 22))
+    rig.tick()
+    let menu = rig.clients[at].container
+    let state = rig.clients[at].state_id
+    assert(menu > 0 and lines(mut rig).is_empty())
+    let before_stick = kept_count(rig, at)
     rig.send(at, drop_action(DROP_ITEM))
+    rig.send(at, click_slot(menu, (state + 32767) & 32767, 0i16, 0i8, 0))
     rig.tick()
     expect_drop(mut rig, String("drop minecraft:stick 1"))
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let updates = rig.clients[at].play_bytes.copy()!
+    var refreshed = false
+    for i in before_stick..updates.len() {
+        let (kind, bytes) = updates[i].copy()
+        if names[usize.wrap(kind)] != "container_set_content" { continue }
+        var rd = Reader.new(bytes)
+        assert(rd.varint()! == menu and rd.varint()! == ((state + 1) & 32767))
+        assert(rd.varint()! == 63)
+        for _ in 0..54 { _ = read_sent(mut client, mut rd, "virtual drop") }
+        let item = read_sent(mut client, mut rd, "hotbar after drop")
+        assert(item == some(parse(#"{id:"minecraft:stick",count:1}"#)!))
+        refreshed = true
+    }
+    assert(refreshed)
+    send_close(mut rig, at, menu)
+    assert(lines(mut rig) == ["closed 27 minecraft:gold_ingot denied"])
     assert(saved(mut rig, 0).contains("minecraft:stick"))
     let stick = answer(mut rig, #"data get entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stick"}},limit=1] Item"#)
     assert(stick.contains("minecraft:stick"), "{runtime}: the unchanged stack was not spawned")
@@ -2010,7 +2046,7 @@ fn present(ctx: RegionCtx, player: Player, which: i32) ! AbiError {
         try ctx.inventory_set(top, 13, icon(false))
         return
     }
-    let key = if which == 0 or which == 6 { 0i64 } else if which == 3 { 73i64 } else if which == 5 { 74i64 } else { 4294967297i64 }
+    let key = if which == 0 or which == 6 { 0i64 } else if which == 3 { 73i64 } else if which == 5 { 74i64 } else if which < 0 { 4294967297i64 - i64(which) } else { 4294967297i64 }
     let view = try ctx.inventory_track_virtual(top, key)
     if view <= 0 { fail AbiError { code: -1 } }
     let err(again) = ctx.inventory_track_virtual(top, 7) else fail AbiError { code: -1 }
@@ -2058,6 +2094,13 @@ pub fn menu_changed(ctx: RegionCtx, event: Event) ! AbiError {
     if let p = event.player("player") {
         let viewer_name = try ctx.player_name(p)
         if viewer_name != "Steve" and not (viewer_name == "Alex" and key == 0) { fail AbiError { code: -1 } }
+        if phase == 2 and key > 4294967297i64 {
+            // Closing the first view must not release the second view's pending edit.
+            let peer = try ctx.player_by_name("Alex")
+            let err(close) = ctx.inventory_close_virtual(peer, key - 4294967297i64) else fail AbiError { code: -1 }
+            if close.code != STATUS_CONFLICT { fail close }
+            try ctx.log(LOG_LEVEL_INFO, "pending peer")
+        }
         if phase == 2 and key == 73 {
             var to = try ctx.player_location(p)
             to.x = 4.5
@@ -2119,6 +2162,11 @@ pub fn menu_changed(ctx: RegionCtx, event: Event) ! AbiError {
         try ctx.inventory_set(top, 14, icon(true))
     } else if slot == 22 and action == 0 and button == 0 {
         try ctx.inventory_close_virtual(player, view)
+        if key > 4294967297i64 {
+            let peer = try ctx.player_by_name("Alex")
+            let other = try ctx.inventory_edit_virtual(peer, key - 4294967297i64)
+            try ctx.inventory_set(other, 13, icon(false))
+        }
     }
 }
 @on("virtual_menu", priority: Priority.Late)
@@ -2184,7 +2232,12 @@ pub fn check_click(ctx: RegionCtx, event: Event) ! AbiError {
     let Tag.Int(slot) = event.fields["slot"] else fail AbiError { code: -1 }
     let Tag.Int(button) = event.fields["button"] else fail AbiError { code: -1 }
     let Tag.Int(action) = event.fields["action"] else fail AbiError { code: -1 }
-    if (slot == 20 or slot == 54) and action == 1 {
+    if slot == 0 and action == 1 {
+        let player = event.player("player") else fail AbiError { code: -1 }
+        var to = try ctx.player_location(player)
+        to.x = 14.5
+        try ctx.player_teleport(player, to)
+    } else if (slot == 20 or slot == 54) and action == 1 {
         let player = event.player("player") else fail AbiError { code: -1 }
         let menu = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x3"))
         let title = to_bytes(Tag.String(String("Next")))
@@ -2307,7 +2360,7 @@ fn panel_open(rig: mut Rig, at: usize, which: i32, trace: mut List<String>, solo
     let got = panel_command(mut rig, at, "board {which}", mut trace)
     let issued = line(got, "pending")
     let view = i64.parse(issued.split(" ")[0]) ?? panic(issued)
-    let key = if which == 0 { 0i64 } else if which == 3 { 73i64 } else if which == 5 { 74i64 } else { 4294967297i64 }
+    let key = if which == 0 { 0i64 } else if which == 3 { 73i64 } else if which == 5 { 74i64 } else if which < 0 { 4294967297i64 - i64(which) } else { 4294967297i64 }
     let size = if which == 1 { 18 } else { 27 }
     let phase = if which == 1 { 3 } else { 0 }
     let result = panel_phase(phase, view, key, size, true, rig.clients[at].name == "Alex")
@@ -2352,6 +2405,7 @@ fn panel_input(rig: mut Rig, at: usize, view: i64, key: i64, slot: i16, button: 
         }
         if slot == 11 and button == 1 and action == 0 { expected.push("retry 11") }
         if slot == 22 and button == 0 and action == 0 {
+            if key > 4294967297i64 { expected.push("pending peer") }
             expected.push(panel_phase(2, view, key, 27, true, rig.clients[at].name == "Alex"))
         }
     }
@@ -2425,6 +2479,32 @@ fn panel_replacement(rig: mut Rig, at: usize, trace: mut List<String>) {
         send_close(mut rig, at, id)
         assert(lines(mut rig).is_empty() and answer(mut rig, "data get entity Steve Inventory") == before)
     }
+    // A same-world teleport can invalidate a chest without replacing its window.
+    rig.console("item replace block 3 -60 2 container.0 with minecraft:apple 3")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 55))
+    rig.tick()
+    let id = rig.clients[at].container
+    let opened = lines(mut rig)
+    assert(id > 0 and opened == ["opening 27"], "chest did not reopen: {opened}")
+    trace.extend(opened)
+    let chest = answer(mut rig, "data get block 3 -60 2 Items")
+    let inventory = answer(mut rig, "data get entity Steve Inventory")
+    assert(chest.contains("minecraft:apple") and not inventory.contains("minecraft:apple"))
+    let displayed = rig.clients[at].state_id
+    rig.send(at, click_slot(id, displayed, 0i16, 0i8, 1))
+    rig.tick()
+    let moved = lines(mut rig)
+    assert(moved == ["checked 0 0 1"] and rig.server.player_awaiting_teleport(String("Steve")) != none, "teleport: {moved}")
+    trace.extend(moved)
+    rig.accept_pending(at)
+    rig.tick()
+    assert(answer(mut rig, "data get block 3 -60 2 Items") == chest, "took a stack from a chest after leaving its range")
+    assert(answer(mut rig, "data get entity Steve Inventory") == inventory)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(at)
+    rig.tick()
 }
 
 fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
@@ -2522,6 +2602,7 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
         assert(current == ((latest + 1) & 32767) and current != prior, "untracked revision reused")
         panel_contents(mut c, rig, at, from, false)
     }
+    var peer_view = 0i64
     if not solo {
         assert(panel_command(mut rig, at, "panelprobe {first}", mut trace) == ["denied {first}"])
         // Two simultaneous screens with the same owner, key and contents.
@@ -2538,7 +2619,7 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
         rig.tick()
         assert(lines(mut rig).is_empty())
         let peer_start = kept_count(rig, other)
-        let peer_view = panel_open(mut rig, other, 0, mut trace, false)
+        peer_view = panel_open(mut rig, other, 0, mut trace, false)
         assert(peer_view != first)
         panel_contents(mut c, rig, other, peer_start, false)
         assert(panel_command(mut rig, other, "oldpanel {first}", mut trace) == ["stale {first}"])
@@ -2570,8 +2651,10 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
         let id = rig.clients[at].container
         let old_state = panel_slot_revision(mut rig, at)
         let before = kept_count(rig, at)
-        active = panel_open(mut rig, at, 2, mut trace, false, some(panel_phase(2, first, 0, 27, true)))
-        key = 4294967297i64
+        // The test command carries Alex's view in the replacement menu's key.
+        assert(peer_view > 0 and peer_view <= 2147483647i64)
+        active = panel_open(mut rig, at, -i32.wrap(peer_view), mut trace, false, some(panel_phase(2, first, 0, 27, true)))
+        key = 4294967297i64 + peer_view
         assert(active != first and active != refused and rig.clients[at].container != id)
         assert(rig.clients[at].state_id == ((old_state + 1) & 32767), "replacement reused an earlier screen revision")
         panel_contents(mut c, rig, at, before, false)
@@ -2584,7 +2667,13 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
         rig.tick()
         assert(lines(mut rig).is_empty() and rig.clients[at].state_id == fresh, "old packets reached the replacement")
     }
+    let peer_start = if solo { 0usize } else { kept_count(rig, other) }
     let before_close = panel_input(mut rig, at, active, key, 22i16, 0i8, 0, mut trace, solo)
+    if not solo {
+        panel_contents(mut c, rig, other, peer_start, false)
+        let next = panel_input(mut rig, other, peer_view, 0, 13i16, 0i8, 0, mut trace, false)
+        panel_contents(mut c, rig, other, next, true)
+    }
     let restored = seen(mut c, rig, at, before_close, "owner close")
     assert(restored.cursor == some(stone.copy()), "owner close lost the cursor")
     for slot in 0..46 {
@@ -2721,13 +2810,87 @@ fn panel_restart(rig: mut Rig, at: usize, folder: String, runtime: String) {
     println("{runtime} virtual menu: saved the carried stack before reopening")
 }
 
+// A refused reload keeps the current view alive. A successful one retires
+// the old owner's view even when both versions use the same ID and key.
+fn panel_reload(rig: mut Rig, scene: String) {
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.console("gamemode survival Steve")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond 2")
+    rig.console("item replace entity Steve hotbar.7 with minecraft:stone 4")
+    rig.tick()
+    var c = vanilla_client()
+    let stone = parse(#"{id:"minecraft:stone",count:4}"#)!
+    let initial = rig.clients[at].state_id
+    rig.send(at, click(c, initial, 43i16, none, some(stone.copy())))
+    rig.tick()
+    assert(lines(mut rig).is_empty())
+    var trace = List<String>()
+    let view = panel_open(mut rig, at, 0, mut trace, false)
+    let id = rig.clients[at].container
+    let owner = rig.server.driver.value!.host.find("panel")!
+    let epoch = rig.server.driver.value!.host.plugins[owner].reload_epoch
+
+    // Only change the candidate manifest in this live fixture's own copy.
+    let path = join(scene, "plugins/panel.toml")
+    let original = read_text(path.copy())!!
+    write_text(path.copy(), "reloadable = false\n{original}")!
+    let refused = reload_plugin(mut rig, "panel")
+    write_text(path, original)!
+    assert(refused.any(|n| match n {
+        Notice.NotReloaded(name, _, Problem.ReloadRestart) => name == "panel",
+        _ => false,
+    }) and texts(refused).is_empty(), "{refused}")
+    assert(rig.server.driver.value!.host.menu_owner_live(owner, epoch))
+    let changed = panel_input(mut rig, at, view, 0, 13i16, 0i8, 0, mut trace, false)
+    assert(rig.clients[at].container == id)
+    panel_contents(mut c, rig, at, changed, true)
+    let prior = rig.clients[at].state_id
+
+    let from = kept_count(rig, at)
+    let swapped = reload_plugin(mut rig, "panel")
+    assert(swapped.any(reloaded) and texts(swapped).is_empty(), "{swapped}")
+    assert(not rig.server.driver.value!.host.menu_owner_live(owner, epoch))
+    assert(rig.server.driver.value!.host.menu_owner_live(owner, epoch + 1))
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let packets = rig.clients[at].play_bytes.copy()!
+    var closed = 0
+    for i in from..packets.len() {
+        let (kind, bytes) = packets[i].copy()
+        assert(names[usize.wrap(kind)] != "open_screen", "reload reopened the old view")
+        if names[usize.wrap(kind)] != "container_close" { continue }
+        var rd = Reader.new(bytes)
+        assert(rd.varint()! == id)
+        closed += 1
+    }
+    let restored = seen(mut c, rig, at, from, "reloaded owner")
+    assert(closed == 1 and restored.cursor == some(stone) and restored.slots[43] == none)
+    let next = panel_open(mut rig, at, 0, mut trace, false)
+    let active = rig.clients[at].container
+    let shown = rig.clients[at].state_id
+    assert(next != view and active != id and shown != prior)
+    assert(panel_command(mut rig, at, "oldpanel {view}", mut trace) == ["stale {view}"])
+    rig.send(at, click_slot(id, prior, 13i16, 0i8, 0))
+    rig.tick()
+    assert(lines(mut rig).is_empty() and rig.clients[at].state_id == shown)
+    let late = kept_count(rig, at)
+    rig.send(at, click_slot(active, prior, 13i16, 0i8, 0))
+    rig.tick()
+    assert(lines(mut rig).is_empty())
+    panel_contents(mut c, rig, at, late, false)
+    let fresh = panel_input(mut rig, at, next, 0, 13i16, 0i8, 0, mut trace, false)
+    panel_contents(mut c, rig, at, fresh, true)
+}
+
 fn tracked_menus(dir: String, runtime: String, step: String) {
     let solo = step.starts_with("solo")
-    let variant = if solo { "solo" } else { "guarded" }
+    let variant = if solo { "solo" } else if step == "reload" { "reload" } else { "guarded" }
     let scene = join(dir.copy(), "tracked-{variant}")
     let tape = join(scene.copy(), "menu.inputs")
     let expected = join(scene.copy(), "menu.events")
-    if step == "record" or step == "solo" {
+    if step == "record" or step == "solo" or step == "reload" {
         let from = join(dir, "plugins/tracked-fixture/plugins")
         let dest = join(scene.copy(), "plugins")
         make_dir_all(dest.copy())!
@@ -2741,11 +2904,18 @@ fn tracked_menus(dir: String, runtime: String, step: String) {
         write_text(join(dest, "capabilities.toml"), "[plugins.panel]\ngrant = [\"virtual\"]\n[plugins.turnstile]\ngrant = [\"virtual\"]\n")!
         let (host, v) = panel_host(scene.copy(), runtime.copy(), false, solo)
         let net = Net.new()!
-        var server = open_server_on(v, Link.record(net), join(scene.copy(), "world"), true)
+        let link = if step == "reload" { Link.live(net) } else { Link.record(net) }
+        var server = open_server_on(v, link, join(scene.copy(), "world"), true)
         server.install_plugins(host)
         let port = server.listen("127.0.0.1", 0)!
         var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
         _ = rig.server.take_logs()
+        if step == "reload" {
+            panel_reload(mut rig, scene)
+            stopped(mut rig)
+            println("{runtime} tracked menus: refused and successful owner reload")
+            return
+        }
         let (trace, other) = panel_play(mut rig, solo)
         write_text(expected, trace.join("\n"))!
         _ = rig.server.take_logs()
@@ -3366,9 +3536,9 @@ fn downloads(push: ClientboundResourcePackPush, asset: str) {
     assert(large.wait()!.status == 431)
 }
 
-fn reload_pack(rig: mut Rig) -> List<Notice> {
+fn reload_plugin(rig: mut Rig, id: str) -> List<Notice> {
     if let d = mut rig.server.driver.value {
-        let ReloadAsked.Readying(_) = d.host.ask_reload(some(["pictures"]), false) else panic("not readying")
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some([String(id)]), false) else panic("not readying {id}")
     }
     let began = unsafe { Instant.now() }
     while rig.server.driver.value!.host.reloading() {
@@ -3461,12 +3631,12 @@ fn resource_pack_case(dir: String, runtime: String, again: bool) {
         assert(read_text(hash_file)!! == joined[0].hash, "pack hash changed after restarting")
         var from = kept_count(rig, at)
         pack_bundle(dir.copy(), runtime.copy(), "first", "original", 1)
-        let same = reload_pack(mut rig)
+        let same = reload_plugin(mut rig, "pictures")
         assert(same.any(reloaded), "{same}")
         assert(offers(rig, at, from) == ([], []), "same assets resent the pack")
         from = kept_count(rig, at)
         pack_bundle(dir.copy(), runtime.copy(), "second", "original", 2)
-        let changed = reload_pack(mut rig)
+        let changed = reload_plugin(mut rig, "pictures")
         assert(changed.any(reloaded), "{changed}")
         let (new, removed) = offers(rig, at, from)
         assert(new.len() == 1 and removed.len() == 1 and removed[0].pack == some(pack_id()) and new[0].hash != joined[0].hash)
@@ -3475,7 +3645,7 @@ fn resource_pack_case(dir: String, runtime: String, again: bool) {
         assert(expired.status == 404)
         from = kept_count(rig, at)
         pack_bundle(dir.copy(), runtime.copy(), "third", "changed", 3)
-        let refused = reload_pack(mut rig)
+        let refused = reload_plugin(mut rig, "pictures")
         assert(refused.any(|n| match n {
             Notice.NotReloaded(_, _, Problem.ReloadPacks) => true,
             _ => false,
@@ -3621,7 +3791,7 @@ pub fn main() {
         let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
         assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
         print(child.text())
-        for step in ["record", "1", "4", "solo", "solo1", "solo4"] {
+        for step in ["record", "1", "4", "solo", "solo1", "solo4", "reload"] {
             let menus = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_TRACKED_MENUS", String(step)).output()!
             assert(menus.status.success(), "{runtime} tracked menus {step}: {menus.text()}{menus.error_text()}")
             print(menus.text())

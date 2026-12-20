@@ -34089,12 +34089,18 @@ impl Network {
         let opens = if let d = mut self.driver.value {
             let queued = d.host.virtual_inventory_opens.copy()
             d.host.virtual_inventory_opens.clear()
-            d.host.bindings.pending_views.clear()
             queued
         } else { List<VirtualInventoryOpen>() }
         if opens.is_empty() { return }
         self.applying_menus = true
         for queued_open in opens {
+            // A close can run another callback. Keep later edits reserved
+            // until their turn, even when an earlier viewer has left.
+            if queued_open.op != VirtualMenuOp.Open and not queued_open.failed {
+                if let target = queued_open.tracked {
+                    if let d = mut self.driver.value { d.host.bindings.pending_views.remove(target.view) }
+                }
+            }
             let slot = self.plugin_slot(queued_open.player) else {
                 if let view = queued_open.tracked {
                     if queued_open.op == VirtualMenuOp.Open { self.virtual_menu_gone(view, VIRTUAL_MENU_PHASE_REJECTED) }
@@ -41743,8 +41749,8 @@ impl Network {
             for n in 0..MENU_SLOTS { contents.push(con.player.inventory.menu_slot(n)) }
             let menu = menu_identity(con)
             let cancelled = self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents)
-            if menu_identity(con) != menu { return true }
-            if cancelled {
+            if menu_identity(con) != menu or con.closing or con.gone { return true }
+            if cancelled or not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator {
                 con.player.menu.reset_quickcraft()
                 self.send_inventory(mut con)
                 return true
@@ -43552,10 +43558,13 @@ impl Network {
         return input
     }
 
-    fn send_container(mut self, con: mut Connection) {
+    fn send_container(mut self, con: mut Connection, stale: bool = false) {
         let slots = self.container_slots(con)
         var open = con.player.container.take() else return
-        open.state = next_container_state(open.state, open.virtual_slots != none, mut con.virtual_state)
+        // Do not keep a fast client one revision behind just for retrying.
+        if not stale or open.virtual_slots == none or not open.menu.same_display(slots) {
+            open.state = next_container_state(open.state, open.virtual_slots != none, mut con.virtual_state)
+        }
         open.menu.sent_all(slots)
         var items = List<SentStack>()
         for n in 0..open.menu.slots() {
@@ -43756,7 +43765,11 @@ impl Network {
             for n in 0..size { contents.push(stack_in(slots, n)) }
             let menu = menu_identity(con)
             cancelled = self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents)
-            if menu_identity(con) != menu { return true }
+            if menu_identity(con) != menu or con.closing or con.gone { return true }
+            // A handler can move the viewer or change the block without
+            // replacing the window. Recheck reach before moving any stacks.
+            if not self.container_valid(con) { return true }
+            if not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator { cancelled = true }
         }
         if valid and not cancelled {
             if let view = menu_view {
@@ -43779,7 +43792,7 @@ impl Network {
             if let open = mut con.player.container {
                 open.menu.reset_quickcraft()
             }
-            self.send_container(mut con)
+            self.send_container(mut con, stale: virtual_menu and c.state_id != shown)
             return true
         }
         let who = clicker(con)
@@ -100467,9 +100480,12 @@ impl Network {
         // `containerMenu.findSlot`: the container's menu's, where one's open (CAL-144).
         if let open = con.player.container.take() {
             var now = open
-            let first = if let top = now.virtual_slots { top.value.len() } else { now.opening.slots() }
-            let n = first + 27 + usize.wrap(con.player.selected)
-            now.menu.set_remote(n, left)
+            // A virtual screen needs an authoritative revision for the hotbar
+            // change even if the drop was sent just before it opened.
+            if now.virtual_slots == none {
+                let n = now.opening.slots() + 27 + usize.wrap(con.player.selected)
+                now.menu.set_remote(n, left)
+            }
             con.player.container = some(now)
         } else {
             con.player.menu.set_remote(slot, left)
