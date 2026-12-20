@@ -471,6 +471,8 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_SPAWN_POSITION 1u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE 2u
+#define CALCITE_V1_PROVIDER_WORLDGEN_OP_INIT 3u
+#define CALCITE_V1_PROVIDER_WORLDGEN_OP_SHUTDOWN 4u
 #define CALCITE_V1_PROVIDER_CHUNK_STORAGE 1u
 #define CALCITE_V1_PROVIDER_CHUNK_STORAGE_OP_LOAD 0u
 #define CALCITE_V1_PROVIDER_CHUNK_STORAGE_OP_SAVE 1u
@@ -1997,10 +1999,11 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
-/* Limits one of this plugin's `combat`, `block_rules` or `fluid_rules` claims to some of the
- * provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it
- * weren't there. Without it a claim covers every op. Another provider's claim returns
- * `unsupported`, and one that isn't this plugin's returns `stale_handle`. (ID 161)
+/* Limits a supported claim to the named ops. Unclaimed ops run the rest of the chain. A worldgen
+ * chunk claim defaults to `stage` only; include `stage` when opting into `init`, and include
+ * `init` to opt into `shutdown`. Worldgen spawn and locate are selected separately by the stage
+ * mask. Other supported claim kinds default to all their ops. An unsupported provider returns
+ * `unsupported`, and a claim not owned by this plugin returns `stale_handle`. (ID 161)
  */
 CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
 /* Reads every section of the chunk stage in one call, including the stage's pending writes. (ID

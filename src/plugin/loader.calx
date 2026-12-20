@@ -66,17 +66,18 @@ import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, Plug
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
-import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
 import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+import worldgen.worker_cache
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
@@ -87,7 +88,7 @@ import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmIns
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
-import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_LOCATE, WORLDGEN_TARGETS}
+import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
@@ -543,6 +544,66 @@ struct TerrainChoice {
     pool: TerrainPool
 }
 
+impl worker_cache.CacheOwner for TerrainChoice {
+    fn close(self, bytes: Shared<List<u8>>) {
+        let slot = self.slot.copy()
+        if slot.value.ops & WORLDGEN_SHUTDOWN == 0 or self.pool.account.disabled() { return }
+        var permit = self.pool.permits.value.share()
+        var back = permit.sender()
+        let active = permit.wait()!
+        if active and not self.pool.account.disabled() {
+            if let guard = Guard.new(slot.value.id.copy(), slot.value.budgets, slot.value.limit, slot.value.seconds, native: slot.value.native()) {
+                var worker = slot.value.worker(guard, none, none)
+                match self.lifecycle(mut worker, PROVIDER_WORLDGEN_OP_SHUTDOWN, some(bytes.copy()), none) {
+                    ok(_) | err(_) => {},
+                }
+            }
+        }
+        back.send(active)
+    }
+}
+
+impl TerrainChoice {
+    fn lifecycle(self, worker: mut TerrainWorker, op: u32, cache: Shared<List<u8>>?, store: WasmInstance?) -> Shared<List<u8>>? ! i32 {
+        if self.slot.value.terrain_inputs { worker.guard.input_time(0) }
+        let (out, logs) = try worker.lifecycle(op, cache, store, self.pool.account.next_invocation())
+        self.publish_lifecycle(worker, out, logs, none)
+        if out.fault != none or out.code() < 0 { return none }
+        return some(Shared(out.output.copy()))
+    }
+
+    fn publish_lifecycle(self, worker: TerrainWorker, out: Outcome, logs: own List<LogLine>, report: own FaultReport?) {
+        let slot = self.slot.copy()
+        var fault = if slot.value.terrain_inputs or worker.guard.stages != none { out.fault.copy() } else if let f = out.fault { some(self.pool.account.count_worker_fault(f.copy())) } else { none }
+        if let f = mut fault { worker.guard.publish_report(mut f, report) }
+        self.pool.account.publish(out, StageReport { world: slot.value.info.world, x: 0, z: 0, logs: logs, fault: fault }, heap: worker.guard.heap_peak())
+    }
+
+    fn cached(self, worker: mut TerrainWorker) -> bool ! i32 {
+        if self.slot.value.ops & WORLDGEN_INIT == 0 { return true }
+        if not worker_cache.active() { return false }
+        let claim = self.slot.value.claim.raw
+        let world = self.slot.value.info.world
+        let (found, bytes) = worker_cache.get(claim, world)
+        if found {
+            worker.cache = bytes.copy()
+            return worker.cache != none
+        }
+        worker.cache = try self.lifecycle(mut worker, PROVIDER_WORLDGEN_OP_INIT, none, none)
+        worker_cache.put(claim, world, worker.cache.copy(), self.copy())
+        return worker.cache != none
+    }
+}
+
+fn credit_init(init_clock: u64, wall: u64, cpu: u64, fuel: i64) {
+    if init_clock == 0 { return }
+    let timer = CallClock {}
+    if fuel >= 0 { unsafe { cx_fuel_set(fuel) } }
+    let cpu_clock = fault_cpu_clock(init_clock)
+    set_clock(cpu_clock, clock_ns(cpu_clock) + timer.cpu_now().saturating_sub(cpu))
+    set_clock(init_clock, clock_ns(init_clock) + timer.now().saturating_sub(wall))
+}
+
 struct TerrainChain {
     choices: List<TerrainChoice>
     starts: List<TerrainChoice>
@@ -557,6 +618,7 @@ struct TerrainChain {
 
 struct StageChain {
     at: u64
+    init_clock: u64
     index: usize
     vanilla: List<u8>
     base: Chunk? = none
@@ -574,7 +636,10 @@ struct StageInvocation {
     choice: TerrainChoice
     worker: TerrainWorker?
     serial: u64
+    init_serial: u64? = none
     store: WasmInstance?
+    init: (Outcome, List<LogLine>, FaultReport?)? = none
+    report: FaultReport? = none
     outcome: (Outcome, List<LogLine>)? = none
     heap: usize = 0
     vanilla: bool = false
@@ -638,8 +703,10 @@ impl StageChain {
         }
         var worker = frame.value.calls[i].worker.take()!
         let serial = frame.value.calls[i].serial
+        let init_serial = frame.value.calls[i].init_serial
         var store = frame.value.calls[i].store.take()
-        let id = frame.value.calls[i].choice.slot.value.id.copy()
+        let choice = frame.value.calls[i].choice.copy()
+        let id = choice.slot.value.id.copy()
         let x = frame.value.x
         let z = frame.value.z
         let states = frame.value.states.copy()
@@ -647,21 +714,43 @@ impl StageChain {
         unsafe { _ = frame.into_ptr() }
         var next = self.copy()
         next.index += 1
-        worker.bindings.worldgen = some(WorldgenCall.new(worker.claim, next))
-        let (status, out, logs) = match worker.run_ready(x, z, states, mut chunk, serial, mut store) {
+        worker.bindings.worldgen = some(WorldgenCall.new(worker.claim, next.copy()))
+        var init: (Outcome, List<LogLine>, FaultReport?)? = none
+        if let init_id = init_serial {
+            let timer = CallClock {}
+            let wall = timer.now()
+            let cpu = timer.cpu_now()
+            let fuel = unsafe { cx_fuel_left() }
+            if fuel >= 0 { unsafe { cx_fuel_set(-1) } }
+            match worker.lifecycle(PROVIDER_WORLDGEN_OP_INIT, none, store, init_id) {
+                ok((out, logs)) => {
+                    if out.fault == none and out.code() >= 0 { worker.cache = some(Shared(out.output.copy())) }
+                    init = some((out, logs, worker.guard.take_report()))
+                },
+                err(_) => {},
+            }
+            credit_init(self.init_clock, wall, cpu, fuel)
+        }
+        let ready = choice.slot.value.ops & WORLDGEN_INIT == 0 or worker.cache != none
+        let (status, out, logs): (i32, Outcome?, List<LogLine>) = if not ready {
+            (STATUS_SERVICE_FAILED, none, List<LogLine>())
+        } else { match worker.run_ready(x, z, states, mut chunk, serial, mut store, self.init_clock) {
             ok((outcome, lines)) => (if outcome.fault != none { STATUS_SERVICE_FAILED } else { outcome.code() }, some(outcome), lines),
             err(code) => (code, none, List<LogLine>()),
-        }
+        } }
         var returned = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
         let bytes = if let outcome = out {
             if outcome.output.is_empty() { returned.value.calls[i].continued_output.copy() } else { outcome.output.copy() }
         } else { [] }
         returned.value.calls[i].store = store
+        returned.value.calls[i].init = init
+        returned.value.calls[i].report = worker.guard.take_report()
         returned.value.calls[i].heap = worker.guard.heap_peak()
         if let outcome = out { returned.value.calls[i].outcome = some((outcome.copy(), logs.copy())) }
         returned.value.calls[i].worker = some(worker)
         let vanilla = returned.value.calls[i].vanilla
         unsafe { _ = returned.into_ptr() }
+        if not ready { return next.run() }
         return some(StageAnswer { status: status, output: StartOutput { id: id, bytes: bytes }, chunk: chunk, vanilla: vanilla })
     }
 }
@@ -709,7 +798,14 @@ impl StagePlan {
                     return none
                 }
             }
-            frame.value.calls.push(StageInvocation { choice: choice.copy(), serial: slot.value.account.next_invocation(), worker: some(worker), store: store })
+            worker.guard.defer_report = true
+            var init_serial: u64? = none
+            if slot.value.ops & WORLDGEN_INIT != 0 and worker_cache.active() {
+                let (found, bytes) = worker_cache.get(slot.value.claim.raw, slot.value.info.world)
+                worker.cache = bytes
+                if not found { init_serial = some(slot.value.account.next_invocation()) }
+            }
+            frame.value.calls.push(StageInvocation { choice: choice.copy(), serial: slot.value.account.next_invocation(), init_serial: init_serial, worker: some(worker), store: store })
         }
         var ordered = List<StageInvocation>()
         for choice in self.choices {
@@ -722,7 +818,9 @@ impl StagePlan {
         }
         frame.value.calls = ordered
         let addr = unsafe { u64(frame.into_ptr().addr()) }
-        let chain = StageChain { at: addr, index: 0, vanilla: self.vanilla.copy(), base: self.base.copy() }
+        var clock: [u64; 5] = [0; 5]
+        let init_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
+        let chain = StageChain { at: addr, init_clock: init_clock, index: 0, vanilla: self.vanilla.copy(), base: self.base.copy() }
         let answer = chain.run()
         let cell: [u64; 1] = [addr]
         var finished = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
@@ -733,12 +831,19 @@ impl StagePlan {
     fn release(self, frame: mut StageFrame) {
         for call in mut frame.calls {
             let slot = call.choice.slot.copy()
+            if let (out, logs, report) = call.init.take() {
+                let worker = call.worker.take()!
+                call.choice.publish_lifecycle(worker, out, logs, report)
+                worker_cache.put(slot.value.claim.raw, slot.value.info.world, worker.cache.copy(), call.choice.copy())
+                call.worker = some(worker)
+            }
             if let store = call.store.take() {
                 if let StageRunner.Wasm(stores) = slot.value.runner { stores.give(store) }
             }
             if let report = call.outcome.take() {
                 let (out, logs) = report
-                let fault = self.counted_fault(call.choice, out.fault)
+                var fault = self.counted_fault(call.choice, out.fault)
+                if let f = mut fault { call.worker!.guard.publish_report(mut f, call.report.take()) }
                 slot.value.account.publish(out, StageReport { world: slot.value.info.world, x: self.x, z: self.z, logs: logs, fault: fault }, heap: call.heap)
             }
             var back = call.choice.pool.permits.value.sender()
@@ -755,6 +860,12 @@ impl StagePlan {
 }
 
 impl TerrainProvider for TerrainChain {
+    fn worker_cache(self) -> bool {
+        for group in [self.choices.copy(), self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
+            if group.any(|c| c.slot.value.ops & WORLDGEN_INIT != 0) { return true }
+        }
+        return false
+    }
     fn capacity(self) -> bool {
         return TerrainScratch.capacity() or not self.accounts.any(|c| not c.pool.account.disabled())
     }
@@ -849,7 +960,7 @@ impl TerrainChain {
             // permit before propagating one to the generator's normal retry.
             // Only a native stage took a scratch heap to give back.
             let native = choice.slot.value.native()
-            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk, registries, density)) {
+            let result = match isolate(|| choice.slot.value.run_stage(choice, self.scratch, x, z, states, chunk, registries, density)) {
                 ok(generated) => generated,
                 err(p) => {
                     if native { self.scratch.release() }
@@ -1191,6 +1302,7 @@ pub struct TerrainSlot {
     owner: TerrainOwner? = none
     terrain_inputs: bool
     claim: AbiHandle
+    ops: u32 = 0
     account: StageAccount
     targets: List<u8>
     id: String
@@ -1214,6 +1326,7 @@ pub struct TerrainSlot {
 }
 
 pub struct TerrainWorker {
+    cache: Shared<List<u8>>? = none
     owner: TerrainOwner? = none
     claim: AbiHandle
     account: StageAccount
@@ -1248,7 +1361,7 @@ impl TerrainSlot {
         }
     }
 
-    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: DensitySource?) -> (i32, Chunk, List<u8>)? {
+    fn run_stage(self, choice: TerrainChoice, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: DensitySource?) -> (i32, Chunk, List<u8>)? {
         // A WASM stage runs in its store's own memory, with no scratch heap.
         let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
         let guard = acquired else return none
@@ -1256,6 +1369,11 @@ impl TerrainSlot {
         worker.guard.stages = some(self.account.copy())
         if self.terrain_inputs { worker.guard.input_time(0) }
         var candidate = chunk.copy()
+        match choice.cached(mut worker) {
+            ok(true) => {},
+            err(STORE_UNAVAILABLE) => return none,
+            _ => return some((STATUS_SERVICE_FAILED, candidate, [])),
+        }
         let (out, logs) = match worker.run(x, z, states, mut candidate) {
             ok(result) => result,
             err(code) => {
@@ -1299,6 +1417,58 @@ impl TerrainSlot {
 }
 
 impl TerrainWorker {
+    fn lifecycle(mut self, op: u32, cache: Shared<List<u8>>?, store: WasmInstance?, serial: u64) -> (Outcome, List<LogLine>) ! i32 {
+        let init = op == PROVIDER_WORLDGEN_OP_INIT
+        let handler = if init { "worldgen.init" } else { "worldgen.shutdown" }
+        var input = List<u8>()
+        put_u32_le(mut input, op)
+        if init {
+            let worlds = self.bindings.worlds else fail STATUS_BAD_HANDLE
+            put_u64_le(mut input, u64.wrap(self.seed))
+            put_u32_le(mut input, u32.wrap(self.info.min_y))
+            put_u32_le(mut input, u32.wrap(self.info.height))
+            for (handle, key) in worlds.value {
+                if handle == self.info.world {
+                    input.extend(key.to_bytes())
+                    break
+                }
+            }
+        } else if let bytes = cache {
+            input.extend(bytes.value)
+        }
+        var bindings = Bindings.empty(none)
+        bindings.terrain_lifecycle = true
+        let state = self.host.attach(bindings)
+        let len = u32.wrap(input.len())
+        let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
+        var out = if let stores = self.stores() {
+            match stores.fresh(store) {
+                ok(some(inst)) => {
+                    var ready = inst
+                    wasm_worker_call(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String(handler))
+                },
+                ok(none) => {
+                    self.host.end()
+                    fail STORE_UNAVAILABLE
+                },
+                err(e) => unmade_store(mut self.guard, e),
+            }
+        } else {
+            self.run_native(handler, state, token, len)
+        }
+        if init and out.fault == none and out.code() >= 0 { out.output = self.host.output() }
+        self.host.end()
+        return (out, self.host.take_logs())
+    }
+
+    fn run_native(mut self, handler: str, state: u64, token: u64, len: u32, init_clock: u64 = 0) -> Outcome {
+        let (setter, entry) = self.native_call()
+        let target = self.claim.raw
+        let at = unsafe { u64(self.table.as_ptr().addr()) }
+        return self.guard.run(handler, Budget.Worldgen, true, || {
+            if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, len) }
+        }, state, service_clock: init_clock)
+    }
     // A WASM plugin's stores, none for a native plugin's stage.
     fn stores(self) -> WasmStores? {
         return match self.runner {
@@ -1346,7 +1516,7 @@ impl TerrainWorker {
         return (out, logs)
     }
 
-    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, serial: u64, reserved: mut WasmInstance?) -> (Outcome, List<LogLine>) ! i32 {
+    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, serial: u64, reserved: mut WasmInstance?, init_clock: u64 = 0) -> (Outcome, List<LogLine>) ! i32 {
         var info = self.info
         info.chunk_x = x
         info.chunk_z = z
@@ -1359,15 +1529,17 @@ impl TerrainWorker {
         let state = self.host.attach(bindings)
         var input = List<u8>()
         put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
+        if let cache = self.cache { input.extend(cache.value) }
+        let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
         var out = if let inst = mut reserved {
-            wasm_worker_call(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, 4, String("worldgen.stage"))
+            wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, len, String("worldgen.stage"), init_clock)
         } else if let stores = self.stores() {
             let api = self.host.wasm_host()
             match stores.take() {
                 ok(some(inst)) => {
                     var ready = inst
-                    let called = wasm_worker_call(mut self.guard, api, mut ready, state, token, target, 4, String("worldgen.stage"))
+                    let called = wasm_worker_call(mut self.guard, api, mut ready, state, token, target, len, String("worldgen.stage"))
                     stores.give(ready)
                     called
                 },
@@ -1381,11 +1553,7 @@ impl TerrainWorker {
                 },
             }
         } else {
-            let (setter, entry) = self.native_call()
-            let at = unsafe { u64(self.table.as_ptr().addr()) }
-            self.guard.run("worldgen.stage", Budget.Worldgen, true, || {
-                if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, 4) }
-            }, state)
+            self.run_native("worldgen.stage", state, token, len, init_clock)
         }
         if out.fault == none and out.code() >= 0 and info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS {
             out.output = self.host.output()
@@ -4214,6 +4382,7 @@ impl PluginHost {
     }
 
     fn terrain_choice(mut self, i: usize, claim: AbiHandle, info: StageInfo, seed: i64) -> TerrainChoice? {
+        let ops = self.generation_policy.for_stage(info.stage, self.stage_claims).claim_ops(claim)
         var b = Bindings.empty(none)
         b.vanilla = self.bindings.vanilla.copy()
         b.items = self.bindings.items.copy()
@@ -4221,7 +4390,8 @@ impl PluginHost {
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
         b.worlds = some(Shared(self.dimensions.copy()))
-        let slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
+        var slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
+        slot.ops = ops
         if self.plugins[i].pool == none {
             if self.settings.terrain_inputs { self.plugins[i].guard.input_time(0) }
             let pool = TerrainPool { permits: Shared(Receiver<bool>()), account: slot.account.copy() }
@@ -6539,6 +6709,10 @@ fn unmade_store(guard: mut Guard, e: WasmError) -> Outcome {
 // scratch heap: what it came to, with what it wrote kept only if
 // it returned a status of 0 or more within its budget, and rejected as a native stage's is.
 fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String) -> Outcome {
+    return wasm_worker_call_with_clock(mut guard, api, mut inst, state, token, target, bytes, handler, 0)
+}
+
+fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String, init_clock: u64) -> Outcome {
     let ms = guard.call_ms(Budget.Worldgen)
     if ms <= 0 {
         return Outcome { status: none, fault: none, micros: 0 }
@@ -6547,6 +6721,9 @@ fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstanc
     // On the guard's clock, as a native stage's call is, judged on the thread's CPU time
     // (CAL-1967).
     let start = guard.begin_call(Budget.Worldgen)
+    let nested = clock_ns(init_clock)
+    let cpu_clock = fault_cpu_clock(init_clock)
+    let cpu_before = clock_ns(cpu_clock)
     var host: (dyn HostV1)? = some(api)
     var returned: i32? = none
     var stop: Stop? = none
@@ -6558,6 +6735,7 @@ fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstanc
         none => -1,
     }
     inst.time_by_fuel(forced != none, fuel)
+    inst.excluded_time(init_clock, cpu_clock)
     var epoch = false
     match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, u64(bytes)], u32.wrap(ms)) {
         ok(status) => returned = some(status),
@@ -6567,11 +6745,12 @@ fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstanc
         },
     }
     inst.time_by_fuel(false, -1)
+    inst.excluded_time(0, 0)
     guard.end_call()
     let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
-    let ns = guard.took(start)
+    let ns = own_ns(guard.took(start), init_clock, nested)
     pop_context()
-    var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch)
+    var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch, excluded_cpu: clock_ns(cpu_clock).saturating_sub(cpu_before))
     if out.fault == none and out.code() >= 0 { out.effects = effects }
     return out
 }

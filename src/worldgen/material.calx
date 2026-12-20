@@ -2170,6 +2170,77 @@ struct FlatSurface {
     b: FlatSurfBufs
 }
 
+fn eval_noise3_subrange(rules: Rules, cur: mut Cursor, ctx: mut Context, base: i32, nid: usize, bx: i32, bz: i32, lo: i32, hi: i32) {
+    if lo > hi {
+        return
+    }
+    let len_y = hi - lo + 1
+    let len_u = usize.wrap(len_y)
+    var tmp = ctx.take_f32(len_u)
+    unsafe {
+        tmp.as_mut_ptr().zero(len_u)
+    }
+    let v = Volume { size_x: 1, size_y: len_y, size_z: 1, min_x: bx, min_y: lo, min_z: bz }
+    rules.stacks[nid].add_to_volume(mut tmp, v, 1.0, 1.0, 1.0f32, List<u8>())
+    unsafe {
+        let dst = cur.noise3[nid].as_mut_ptr().add(usize.wrap(lo - base))
+        let src = tmp.as_ptr()
+        for k in 0..len_u {
+            dst.write_at(k, src.read_at(k))
+        }
+    }
+    ctx.put_f32(tmp)
+}
+
+fn fill_flat_noise3(
+    rules: Rules, cur: mut Cursor, ctx: mut Context,
+    base: i32, level_height: usize,
+    nid: usize, col_key: i32, bx: i32, bz: i32, rlo: i32, rhi: i32,
+    n3_ptrs: mut List<usize>, n3_col: mut List<i32>, n3_lo: mut List<i32>, n3_hi: mut List<i32>
+) {
+    while cur.noise3.len() <= nid {
+        cur.noise3.push(List<f32>())
+        cur.noise3_at.push(List<i64>())
+    }
+    if cur.noise3[nid].len() < level_height {
+        cur.noise3[nid] = ctx.take_f32(level_height)
+        cur.noise3_at[nid] = [-1; level_height]
+    } else if n3_col.is_empty() or n3_col[nid] != col_key {
+        let len_at = cur.noise3_at[nid].len()
+        if len_at > 0usize {
+            var ai = 0usize
+            while ai < len_at {
+                cur.noise3_at[nid][ai] = -1
+                ai += 1usize
+            }
+        }
+    }
+    if n3_ptrs.is_empty() {
+        let ns = rules.stacks.len()
+        n3_ptrs = [0usize; ns]
+        n3_col = [-1; ns]
+        n3_lo = [i32.MAX; ns]
+        n3_hi = [i32.MIN; ns]
+    }
+    let same_col = n3_col[nid] == col_key
+    let want_lo = if same_col and n3_lo[nid] < rlo { n3_lo[nid] } else { rlo }
+    let want_hi = if same_col and n3_hi[nid] > rhi { n3_hi[nid] } else { rhi }
+    if not same_col {
+        eval_noise3_subrange(rules, mut cur, mut ctx, base, nid, bx, bz, want_lo, want_hi)
+    } else {
+        if rlo < n3_lo[nid] {
+            eval_noise3_subrange(rules, mut cur, mut ctx, base, nid, bx, bz, rlo, n3_lo[nid] - 1)
+        }
+        if rhi > n3_hi[nid] {
+            eval_noise3_subrange(rules, mut cur, mut ctx, base, nid, bx, bz, n3_hi[nid] + 1, rhi)
+        }
+    }
+    n3_col[nid] = col_key
+    n3_lo[nid] = want_lo
+    n3_hi[nid] = want_hi
+    n3_ptrs[nid] = unsafe { (cur.noise3[nid].as_ptr()).addr() }
+}
+
 fn compile_flat_cond(rules: Rules, mat: Materials, c: Compiled, fs: mut FlatSurface, ci: usize) -> i32 {
     if ci < fs.b.cond_map.len() and fs.b.cond_map[ci] >= 0 {
         return fs.b.cond_map[ci]
@@ -2224,25 +2295,8 @@ fn compile_flat_cond(rules: Rules, mat: Materials, c: Compiled, fs: mut FlatSurf
             l1 = hi
         },
         Condition.Threshold { noise, min, max, three_d } => {
-            if three_d {
-                return -1
-            }
-            var gi: usize = 0
-            var found = false
-            for k in 0..fs.b.t2d_noise_ids.len() {
-                if fs.b.t2d_noise_ids[k] == noise {
-                    gi = k
-                    found = true
-                    break
-                }
-            }
-            if not found {
-                gi = fs.b.t2d_noise_ids.len()
-                fs.b.t2d_noise_ids.push(noise)
-                fs.b.t2d_ptrs.push(0usize)
-            }
-            op = 7u8
-            a = u32.wrap(gi)
+            op = if three_d { 11u8 } else { 7u8 }
+            a = u32.wrap(noise)
             d0 = min
             d1 = max
         },
@@ -2255,9 +2309,43 @@ fn compile_flat_cond(rules: Rules, mat: Materials, c: Compiled, fs: mut FlatSurf
         Condition.Biomes(set) => {
             op = 9u8
             fs.uses_biomes = true
-            a = u32.wrap(fs.b.biome_sets.len())
-            for b in set {
-                fs.b.biome_sets.push(if b { 1u8 } else { 0u8 })
+            let start = fs.b.biome_sets.len()
+            a = u32.wrap(start)
+            let n = set.len()
+            let nbytes = (n + 7usize) >> 3usize
+            if nbytes > 0usize {
+                fs.b.biome_sets.reserve(nbytes)
+                unsafe {
+                    let src = set.as_ptr()
+                    let dst = fs.b.biome_sets.as_mut_ptr().add(start)
+                    var bi = 0usize
+                    var wi = 0usize
+                    while bi + 8usize <= n {
+                        var byte: u8 = 0u8
+                        if src.read_at(bi) { byte |= 1u8 }
+                        if src.read_at(bi + 1usize) { byte |= 2u8 }
+                        if src.read_at(bi + 2usize) { byte |= 4u8 }
+                        if src.read_at(bi + 3usize) { byte |= 8u8 }
+                        if src.read_at(bi + 4usize) { byte |= 16u8 }
+                        if src.read_at(bi + 5usize) { byte |= 32u8 }
+                        if src.read_at(bi + 6usize) { byte |= 64u8 }
+                        if src.read_at(bi + 7usize) { byte |= 128u8 }
+                        dst.write_at(wi, byte)
+                        bi += 8usize
+                        wi += 1usize
+                    }
+                    if bi < n {
+                        var byte: u32 = 0u32
+                        var sh: u32 = 1u32
+                        while bi < n {
+                            if src.read_at(bi) { byte |= sh }
+                            sh = sh << 1u32
+                            bi += 1usize
+                        }
+                        dst.write_at(wi, u8.wrap(byte))
+                    }
+                    fs.b.biome_sets.set_len(start + nbytes)
+                }
             }
         },
         Condition.Temperature => {
@@ -2289,6 +2377,14 @@ fn compile_flat_surface(rules: Rules, tree: List<Rule>, mat: Materials, c: Compi
     fs.b.r_op.reserve(n)
     fs.b.r_a.reserve(n)
     fs.b.r_b.reserve(n)
+    let n_stacks = rules.stacks.len()
+    if n_stacks > 0usize {
+        fs.b.t2d_ptrs.reserve(n_stacks)
+        unsafe {
+            fs.b.t2d_ptrs.as_mut_ptr().zero(n_stacks)
+            fs.b.t2d_ptrs.set_len(n_stacks)
+        }
+    }
     for i in 0..n {
         match tree[i] {
             Rule.Block(state) => {
@@ -2627,6 +2723,10 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
     }
     var tree_has_fluid = true
     var flat_surf = FlatSurface { b: ctx.surf_flat.take() ?? FlatSurfBufs {} }
+    var n3_ptrs = List<usize>()
+    var n3_col = List<i32>()
+    var n3_lo = List<i32>()
+    var n3_hi = List<i32>()
     var fs_desc: [usize; 21] = [0usize; 21]
     var col_biomes = ctx.surf_col_biomes.take() ?? List<i32>()
     var col_rule_marks = ctx.surf_col_marks.take() ?? List<i32>()
@@ -2682,10 +2782,9 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
             compile_flat_surface(rules, tree, mat, c, root, mut flat_surf)
             pruned = true
             if flat_surf.ready and root != NOTHING {
-                for gi in 0..flat_surf.b.t2d_noise_ids.len() {
-                    let nid = flat_surf.b.t2d_noise_ids[gi]
+                for nid in 0..flat_surf.b.t2d_ptrs.len() {
                     if not cur.noise2_grids[nid].is_empty() {
-                        flat_surf.b.t2d_ptrs[gi] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
+                        flat_surf.b.t2d_ptrs[nid] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
                     }
                 }
                 unsafe {
@@ -2736,7 +2835,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         unc_addr = unsafe { if cd.uncarvable.is_empty() { 0usize } else { (cd.uncarvable.as_ptr()).addr() } }
                     }
                 }
-                var c_ptrs: [usize; 22] = [0usize; 22]
+                var c_ptrs: [usize; 26] = [0usize; 26]
                 unsafe {
                     c_ptrs[0usize] = (f.states.as_mut_ptr()).addr()
                     c_ptrs[1usize] = (col.made.as_mut_ptr()).addr()
@@ -2756,7 +2855,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                     c_ptrs[18usize] = if has_aq_fast != 0 and aq_pu_c != 0 { (aquifer.band_level_ptr()).addr() } else { (dummy_i32.as_ptr()).addr() }
                     c_ptrs[19usize] = if has_aq_fast != 0 and aq_pu_c != 0 { (aquifer.band_fluid_ptr()).addr() } else { (dummy_u32.as_ptr()).addr() }
                 }
-                let c_ints: [i32; 38] = [
+                var c_ints: [i32; 39] = [
                     cx, cz, level_min, f.height,
                     noise_low, noise_height, w_low, w_high,
                     i32.wrap(root), if flat_surf.uses_biomes { 1 } else { 0 }, if tree_has_fluid { 1 } else { 0 }, i32.wrap(FLUID),
@@ -2765,7 +2864,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                     n_unc_i, i32.wrap(dirt_blk_u),
                     has_aq_fast, aq_en_c, aq_sk_c, aq_pu_c,
                     c_sea, i32.wrap(c_lava), i32.wrap(c_df), c_fw, c_lg,
-                    aq_mgx, aq_mgy, aq_mgz, aq_sx, aq_sy, aq_sz, 0
+                    aq_mgx, aq_mgy, aq_mgz, aq_sx, aq_sy, aq_sz, 0, 0
                 ]
                 var io_state: [i32; 16] = [0; 16]
                 let c_temp_v = 0.0f32
@@ -2780,7 +2879,12 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         c_ptrs[14usize] = if not cur.clay_grid.is_empty() { (cur.clay_grid.as_ptr()).addr() } else { 0usize }
                         c_ptrs[20usize] = if has_temp_grid { (temp_grid.as_ptr()).addr() } else { 0usize }
                         c_ptrs[21usize] = if has_frozen_grid { (frozen_grid.as_ptr()).addr() } else { 0usize }
+                        c_ptrs[22usize] = if not n3_ptrs.is_empty() { (n3_ptrs.as_ptr()).addr() } else { 0usize }
+                        c_ptrs[23usize] = if not n3_col.is_empty() { (n3_col.as_ptr()).addr() } else { 0usize }
+                        c_ptrs[24usize] = if not n3_lo.is_empty() { (n3_lo.as_ptr()).addr() } else { 0usize }
+                        c_ptrs[25usize] = if not n3_hi.is_empty() { (n3_hi.as_ptr()).addr() } else { 0usize }
                     }
+                    c_ints[37usize] = i32.wrap(n3_ptrs.len())
                     let st = unsafe {
                         build_surface_chunk(
                             fs_desc.as_ptr(),
@@ -2815,10 +2919,10 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         cur.preliminary = buffer
                         cur.preliminary_filled = true
                     } else if st == -2 {
-                        cur.secondary_grid = [0.0f32; 256]
+                        cur.secondary_grid = ctx.take_f32(256usize)
                         mat.secondary.eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut cur.secondary_grid)
                     } else if st == -5 {
-                        cur.clay_grid = [0.0f32; 256]
+                        cur.clay_grid = ctx.take_f32(256usize)
                         mat.clay.eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut cur.clay_grid)
                     } else if st == -6 {
                         let base_x = cx << 4
@@ -2838,13 +2942,24 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                             }
                         }
                         has_frozen_grid = true
-                    } else if st <= -100 and st != -200 {
-                        let gi = usize.wrap(-(st + 100))
-                        let nid = flat_surf.b.t2d_noise_ids[gi]
-                        var g: List<f32> = [0.0f32; 256]
-                        rules.stacks[nid].eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut g)
-                        cur.noise2_grids[nid] = g
-                        flat_surf.b.t2d_ptrs[gi] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
+                    } else if st == -9 {
+                        let ci_n3 = io_state[0]
+                        let bx_n3 = (cx << 4) + (ci_n3 >> 4)
+                        let bz_n3 = (cz << 4) + (ci_n3 & 15)
+                        fill_flat_noise3(
+                            rules, mut cur, mut ctx,
+                            level_min, usize.wrap(f.height),
+                            usize.wrap(io_state[12]), ci_n3, bx_n3, bz_n3, io_state[13], io_state[14],
+                            mut n3_ptrs, mut n3_col, mut n3_lo, mut n3_hi
+                        )
+                    } else if st <= -1000 {
+                        let nid = usize.wrap(-(st + 1000))
+                        if cur.noise2_grids[nid].is_empty() {
+                            var g = ctx.take_f32(256usize)
+                            rules.stacks[nid].eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut g)
+                            cur.noise2_grids[nid] = g
+                        }
+                        flat_surf.b.t2d_ptrs[nid] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
                     } else if st == -200 {
                         let ci = io_state[0]
                         let px = ci >> 4
@@ -3209,10 +3324,9 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                     tree_has_fluid = tree_outputs_fluid(tree, rules, mat, states) or f.provider_materials
                     compile_flat_surface(rules, tree, mat, c, root, mut flat_surf)
                     if flat_surf.ready {
-                        for gi in 0..flat_surf.b.t2d_noise_ids.len() {
-                            let nid = flat_surf.b.t2d_noise_ids[gi]
+                        for nid in 0..flat_surf.b.t2d_ptrs.len() {
                             if not cur.noise2_grids[nid].is_empty() {
-                                flat_surf.b.t2d_ptrs[gi] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
+                                flat_surf.b.t2d_ptrs[nid] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
                             }
                         }
                         unsafe {
@@ -3263,6 +3377,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                             bio_hi = c_hi
                         }
                         var req_y: [i32; 2] = [0; 2]
+                        var n3_req: [i32; 3] = [0; 3]
                         var has_temp_v = 0
                         var col_temp_v = 0.0f32
                         var has_frozen = 0
@@ -3277,6 +3392,10 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                                 let sec_p = if has_sec != 0 { cur.secondary_grid.as_ptr() } else { dummy_f32.as_ptr() }
                                 let pre_p = if has_pre != 0 { cur.preliminary.as_ptr() } else { dummy_f32.as_ptr() }
                                 let bio_p = if bio_lo <= bio_hi { col_biomes.as_ptr() } else { dummy_i32.as_ptr() }
+                                let n3p_p = if not n3_ptrs.is_empty() { n3_ptrs.as_ptr() } else { dummy_uz.as_ptr() }
+                                let n3c_p = if not n3_col.is_empty() { n3_col.as_ptr() } else { dummy_i32.as_ptr() }
+                                let n3l_p = if not n3_lo.is_empty() { n3_lo.as_ptr() } else { dummy_i32.as_ptr() }
+                                let n3h_p = if not n3_hi.is_empty() { n3_hi.as_ptr() } else { dummy_i32.as_ptr() }
                                 apply_surface_col(
                                     fs_desc.as_ptr(),
                                     u32.wrap(root),
@@ -3287,6 +3406,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                                     bio_p, bio_lo, bio_hi, req_y.as_mut_ptr(),
                                     has_clay, clay_off,
                                     has_temp_v, col_temp_v, has_frozen, col_frozen_warm,
+                                    n3p_p, n3c_p, n3l_p, n3h_p, i32.wrap(n3_ptrs.len()), n3_req.as_mut_ptr(),
                                     col_meta.as_ptr()
                                 )
                             }
@@ -3316,7 +3436,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                                 cur.preliminary = buffer
                                 cur.preliminary_filled = true
                             } else if st == -2 {
-                                cur.secondary_grid = [0.0f32; 256]
+                                cur.secondary_grid = ctx.take_f32(256usize)
                                 mat.secondary.eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut cur.secondary_grid)
                             } else if st == -3 {
                                 if col_biomes.len() < usize.wrap(f.height) {
@@ -3337,7 +3457,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                                 bio_lo = want_lo
                                 bio_hi = want_hi
                             } else if st == -5 {
-                                cur.clay_grid = [0.0f32; 256]
+                                cur.clay_grid = ctx.take_f32(256usize)
                                 mat.clay.eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut cur.clay_grid)
                             } else if st == -6 {
                                 col_temp_v = mat.temps.temp_noise_at(bx, bz)
@@ -3345,13 +3465,21 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                             } else if st == -7 {
                                 col_frozen_warm = if mat.temps.is_frozen_warm_at(bx, bz) { 1 } else { 0 }
                                 has_frozen = 1
-                            } else if st <= -100 {
-                                let gi = usize.wrap(-(st + 100))
-                                let nid = flat_surf.b.t2d_noise_ids[gi]
-                                var g: List<f32> = [0.0f32; 256]
-                                rules.stacks[nid].eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut g)
-                                cur.noise2_grids[nid] = g
-                                flat_surf.b.t2d_ptrs[gi] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
+                            } else if st == -9 {
+                                fill_flat_noise3(
+                                    rules, mut cur, mut ctx,
+                                    col.base, usize.wrap(f.height),
+                                    usize.wrap(n3_req[0]), col_xz_i, bx, bz, n3_req[1], n3_req[2],
+                                    mut n3_ptrs, mut n3_col, mut n3_lo, mut n3_hi
+                                )
+                            } else if st <= -1000 {
+                                let nid = usize.wrap(-(st + 1000))
+                                if cur.noise2_grids[nid].is_empty() {
+                                    var g = ctx.take_f32(256usize)
+                                    rules.stacks[nid].eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut g)
+                                    cur.noise2_grids[nid] = g
+                                }
+                                flat_surf.b.t2d_ptrs[nid] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
                             } else {
                                 break
                             }
@@ -3692,6 +3820,22 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
     ctx.put_f32(depth_noise)
     if cur.preliminary_filled {
         ctx.put_f32(cur.preliminary)
+    }
+    if not cur.secondary_grid.is_empty() {
+        ctx.put_f32(cur.secondary_grid)
+    }
+    if not cur.clay_grid.is_empty() {
+        ctx.put_f32(cur.clay_grid)
+    }
+    while let g = cur.noise2_grids.pop() {
+        if not g.is_empty() {
+            ctx.put_f32(g)
+        }
+    }
+    while let g = cur.noise3.pop() {
+        if not g.is_empty() {
+            ctx.put_f32(g)
+        }
     }
     var compiled_out = c
     while let ob = compiled_out.ores.pop() {
