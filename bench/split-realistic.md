@@ -33,6 +33,10 @@ CALCITE_REALISTIC_SERVER_CPUS=0-15 CALCITE_REALISTIC_BOT_CPUS=16-31 \
   calx run --release bench/split_realistic.calx -- run "$out/timing-32cpu" "$out/fixture" "$out/bench-server" "$out/swarm"
 ```
 
+Use `ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]` to compare two builds of the benchmark executable in one mode, `split-4` by default. Each of the five default blocks runs base, head, head and base legs. `timings.csv` lists each leg. `summary.txt` gives each build's median mean, p50 and p95, and the median of the per-block deltas (the head legs' average minus the base legs'). Each leg's world copy is deleted once the leg has run.
+
+`prepare FIXTURE SERVER [RADIUS] flat` makes a flat world instead, with random tick speed 48. Set `CALCITE_REALISTIC_VIEW` to a view and simulation distance from 2 to 10. A smaller distance puts a larger share of each region's chunks on its border.
+
 Use `smoke OUT FIXTURE BENCH_SERVER SWARM MODE` for one leg without a timing CSV. For example, set `CALCITE_REALISTIC_BOTS=8` and use `split-16` to check that the harness launches the 16-worker mode before starting the full benchmark.
 
 The benchmark executable sets the Calx worker count and caps packet encoding at three threads in every mode. Timing runs do not record inputs or dump packets. The separate profile runs enable Calcite's local profiler after warmup. Parity records WHOLE with the benchmark executable and replays it on the unwrapped server, then records split at pool 4 and replays at pool 1. Each comparison checks the replay result and raw packet bytes. See D21 and D52 in [the decisions](../docs/decisions.md).
