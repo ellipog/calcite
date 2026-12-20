@@ -24,7 +24,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | いいえ | ping を送った接続。 |
-| `protocol` | `u32` | いいえ | クライアントが使用すると申告したプロトコルバージョン。 |
+| `protocol` | `u32` | はい | クライアントが使用すると申告したプロトコルバージョン。 |
 | `motd` | `text` | はい | サーバーの MOTD。 |
 | `online` | `i32` | はい | 表示されるプレイヤー数。 |
 | `max_players` | `i32` | はい | 表示される最大人数。 |

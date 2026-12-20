@@ -266,3 +266,233 @@ int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uin
 | `on` | `bool` | 是否拦截其数据包。 |
 
 成功时返回 0。
+
+## connection_translate
+
+在握手包调用期间独占接管当前连接的原始帧转换。接管后，status、login、configuration 和 play 中的所有入站帧都会在 Calcite 解码前以 `frame` 调用交给该插件，Calcite 发出的所有出站帧也会在编码后以 `frame` 调用交给该插件（包括仅观察包和状态切换包）。在 `PRIORITY_OBSERVE` 返回 `denied`，握手外返回 `wrong_phase`，协议号非正或标志未知返回 `bad_argument`，已被其他插件接管返回 `conflict`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 206 | 1.3 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_translate(uint64_t ctx, uint64_t connection, int32_t client_protocol, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 当前连接。 |
+| `client_protocol` | `i32` | 客户端使用的协议版本号（正整数）。 |
+| `flags` | [`enum:TranslateFlag`](types.md#translateflag) | `TranslateFlag` 位掩码（标准转换传 0）。 |
+
+成功时返回 0。
+
+## frame_replace
+
+同时替换当前 `frame` 调用的数据包 ID 和包体。入站替换会按新 ID 由 Calcite 解码；出站替换直接写入客户端连接，不受仅观察限制或服务端包 ID 表限制。在收发 `frame` 调用外返回 `wrong_phase`，ID 超过 `0x7FFFFFFF` 或包体超过 2 MiB 返回 `bad_argument`，超出 8 MiB 修改上限返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 207 | 1.3 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `packet` | `u32` | 替换后的线上包 ID。 |
+| `data` | `bytes` | 不含长度与包 ID 的替换包体。 |
+
+成功时返回 0。
+
+## frame_emit
+
+在通过 `connection_translate` 接管的连接上发送一条原始协议帧。`clientbound` 帧按调用顺序与 `connection_set_encryption`、`connection_set_compression` 一起直接写入客户端；`serverbound` 帧直接送入 Calcite 入站包处理，不再重入 `frame`。在 `global` 作用域调用会在网络线程上应用。未接管或在 `PRIORITY_OBSERVE` 返回 `denied`，在 `closed` 或认证提供程序调用返回 `wrong_phase`，方向、ID 或大小无效返回 `bad_argument`，连接已关闭返回 `stale_handle`，超过 8 MiB 返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 208 | 1.3 | net, global | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 已接管的连接。 |
+| `direction` | [`enum:Direction`](types.md#direction) | 向 Calcite 注入服务端包或向客户端发送数据包。 |
+| `packet` | `u32` | 线上包 ID。 |
+| `data` | `bytes` | 不含长度与包 ID 的包体。 |
+
+成功时返回 0。
+
+## connection_state_read
+
+读取此插件保存在 `connection` 上的私有每连接字节缓冲区；未设置时返回空字节。状态按插件隔离，连接关闭时自动释放。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 209 | 1.3 | net, region, global | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 目标连接。 |
+
+结果： `bytes`. 已保存的字节，未设置时为空。
+
+## connection_state_write
+
+将此插件的私有每连接字节缓冲区写入 `connection`（最多 256 KiB；传空则清除）。对同一次调用的后续读取立即可见，并在多次调用间持续保存直到连接断开。在 `closed` 或认证提供程序调用返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 210 | 1.3 | net, region, global | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 目标连接。 |
+| `data` | `bytes` | 要保存的字节（最多 256 KiB；为空则清除）。 |
+
+成功时返回 0。
+
+## connection_protocol_set
+
+设置当前连接记录的客户端协议版本号，供 `connection_info` 返回并在正版模式登录时用于 X25519 会话密钥派生。在 `PRIORITY_OBSERVE` 或已被其他插件接管返回 `denied`，协议号非正返回 `bad_argument`，在 `closed`、认证提供程序调用、加密启动后或 configuration/play 中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 211 | 1.3 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, int32_t protocol);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 当前连接。 |
+| `protocol` | `i32` | 客户端协议版本号（正整数）。 |
+
+成功时返回 0。
+
+## connection_info
+
+以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String)、`port` (Int)、`peer_ip` (String) 和 `peer_port` (Int)。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 212 | 1.3 | net, region, global | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 目标连接。 |
+
+结果： `bytes`. 包含连接与服务端协议元数据的无名二进制 NBT 复合标签。
+
+## connection_disconnect
+
+以 `reason` 正常断开 `connection`，按当前状态发送对应断开包（握手 login/transfer 或 login 发送 `login_disconnect`，configuration/play 发送 `disconnect`，status 或未收到握手时直接关闭）。在 `PRIORITY_OBSERVE` 返回 `denied`，在 `closed`、认证提供程序调用或正在转换断开包时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 213 | 1.3 | net, global | `raw_packets` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 要断开的连接。 |
+| `reason` | `bytes` | NBT 文本组件格式的断开原因，为空时使用默认消息。 |
+
+成功时返回 0。
+
+## connection_set_encryption
+
+在通过 `connection_translate` 接管的连接上启用 AES-128-CFB8 传输加密，与 `frame_emit` 保持精确调用顺序。26.4 之前的对称密钥传 16 字节（`in_key = in_iv = out_key = out_iv = secret`），26.4 及以上分离密钥传 64 字节（`in_key`, `in_iv`, `out_key`, `out_iv`）。未接管返回 `denied`，长度不符返回 `bad_argument`，不在 login 或已加密返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 214 | 1.3 | net, global | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 已接管的连接。 |
+| `keys` | `bytes` | 16 字节（对称密钥）或 64 字节（`in_key`, `in_iv`, `out_key`, `out_iv`）。 |
+
+成功时返回 0。
+
+## connection_set_compression
+
+在通过 `connection_translate` 接管的连接上设置 zlib 压缩，与 `frame_emit` 保持精确调用顺序。非负字节数启用压缩，-1 禁用压缩。未接管返回 `denied`，小于 -1 返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 215 | 1.3 | net, global | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 已接管的连接。 |
+| `threshold` | `i32` | 压缩阈值（字节），或 -1 表示禁用。 |
+
+成功时返回 0。
+
+## connection_login_complete
+
+完成通过 `connection_translate` 与 `TRANSLATE_FLAG_OWN_LOGIN` 接管的连接登录。不发送 26.4.1 登录包，直接执行 Calcite 的常规准入检查（`pre_auth`、封禁、白名单、人数上限、`player_login` 事件与重复登录处理），然后默认立即进入 configuration，或在 `enter_configuration` 为 0 时等待 `login_acknowledged`。未以 `own_login` 接管或在 `PRIORITY_OBSERVE` 返回 `denied`，不在 login、在 `closed` 或已开始完成流程返回 `wrong_phase`，资料复合标签无效返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 216 | 1.3 | net, global | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 已接管的连接。 |
+| `profile` | `bytes` | 无名二进制 NBT 复合标签，包含必填 `name` (String)、可选 `uuid`（带或不带连字符的 String 或长度为 4 的 IntArray）、可选 `properties`（最多 16 个 `{name, value, signature?}` 列表）和可选 `enter_configuration`（Byte 或 Int，默认 1）。 |
+
+成功时返回 0。
+
+## registry_remap_fallback
+
+为当前连接的某个注册表设置多对一出站回退映射，允许多个服务端 ID 映射到同一个客户端 ID（例如将新方块映射为石头）。会替换该注册表上已有的双射或回退映射。`block` 使用 `(server_block_state_id, client_block_state_id)` 对，其余注册表使用 `(server_id, client_id)` 对。空映射仅清除回退而不影响双射 `registry_remap`。在 `PRIORITY_OBSERVE` 返回 `denied`，在非握手数据包钩子、`closed` 或认证提供程序调用返回 `wrong_phase`，参数无效返回 `bad_argument`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 217 | 1.3 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 当前连接。 |
+| `registry` | [`enum:Registry`](types.md#registry) | 目标注册表。 |
+| `mapping` | `bytes` | 小端 `u32` 成对列表：服务端 ID（`block` 为方块状态 ID），后接客户端回退 ID。 |
+
+成功时返回 0。

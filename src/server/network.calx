@@ -54,8 +54,8 @@ import pack.repository.{Found, Repository, Setup as PackSetup, Source as PackSou
 import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
-import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{ConnHooks, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
+import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
@@ -77,7 +77,7 @@ import plugin.escape.{escaped as escape_log_text}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{NetCall, NetSubject, Post}
+import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile}
 import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{PacketFx}
@@ -1479,6 +1479,7 @@ struct MobAiFrame {
     mobs: Shared<List<MobView>>
     index: Shared<Map<u64, usize>>
     directory: Shared<List<OnlinePlayer>>
+    conn_snapshots: Shared<Map<u64, ConnSnapshot>>
     owners: Shared<Owners>?
     worlds: Shared<List<(u64, String)>>
     profiles: Shared<Profiles>
@@ -1535,6 +1536,7 @@ fn bind_mob_ai(host: mut PluginHost, frame: MobAiFrame, world: u64) {
     host.bindings.owners = frame.owners.copy()
     host.bindings.profiles = some(frame.profiles.copy())
     host.bindings.online = some(frame.directory.copy())
+    host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
     host.bindings.region_world = world
 }
 
@@ -1545,6 +1547,7 @@ struct GoalFrame {
     mobs: Shared<List<MobView>>
     index: Shared<Map<u64, usize>>
     directory: Shared<List<OnlinePlayer>>
+    conn_snapshots: Shared<Map<u64, ConnSnapshot>>
     owners: Shared<Owners>?
     worlds: Shared<List<(u64, String)>>
     profiles: Shared<Profiles>
@@ -1555,6 +1558,7 @@ struct GoalFrame {
 /// called in the tick, as a goal frame is, and dropped as the next tick starts.
 struct CallbackFrame {
     directory: Shared<List<OnlinePlayer>>
+    conn_snapshots: Shared<Map<u64, ConnSnapshot>>
     owners: Shared<Owners>?
     worlds: Shared<List<(u64, String)>>
     profiles: Shared<Profiles>
@@ -1581,7 +1585,6 @@ struct GoalTurn {
 
 struct PhysicsCaller {
     at: u64
-    lent: LentLevel
     d: usize
     seed: u64
     time: i64
@@ -1592,7 +1595,6 @@ struct PhysicsCaller {
 
 struct PathCaller {
     at: u64
-    lent: LentLevel
     d: usize
     seed: u64
     time: i64
@@ -1664,7 +1666,7 @@ fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot:
     dr.host.bindings.owners = some(caller.owners.copy())
     dr.host.bindings.region = region
     dr.host.bindings.region_world = caller.world
-    dr.host.bindings.blocks = some(caller.lent)
+    dr.host.bindings.blocks = some(LentLevel { at: subject.here })
     var index = Map<u64, usize>()
     index.insert(entity, 0)
     let views: List<MobView> = [MobView { snapshot: snapshot, region: region, owned: false }]
@@ -1679,16 +1681,16 @@ fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot:
 }
 
 impl TravelCalls for PhysicsCaller {
-    fn move(self, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
+    fn move(self, here: u64, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
         let chain = self.kinds.value.find(subject.kind) else return none
         var turn = unsafe { turn_at(self.at) }
-        let answer = physics_call(mut turn.value.driver, self, chain, subject, wanted)
+        let answer = physics_call(mut turn.value.driver, self, here, chain, subject, wanted)
         unsafe { _ = turn.into_ptr() }
         return answer
     }
 }
 
-fn physics_call(dr: mut Driver, caller: PhysicsCaller, chain: List<(usize, u64)>, subject: Victim, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
+fn physics_call(dr: mut Driver, caller: PhysicsCaller, here: u64, chain: List<(usize, u64)>, subject: Victim, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
     let (i, claim) = chain[0]
     if not dr.host.plugins[i].enabled { return none }
     if dr.physics_time != caller.time {
@@ -1712,7 +1714,7 @@ fn physics_call(dr: mut Driver, caller: PhysicsCaller, chain: List<(usize, u64)>
     dr.host.bindings.owners = some(caller.owners.copy())
     dr.host.bindings.region = region
     dr.host.bindings.region_world = caller.world
-    dr.host.bindings.blocks = some(caller.lent)
+    dr.host.bindings.blocks = some(LentLevel { at: here })
     var index = Map<u64, usize>()
     index.insert(entity, 0)
     let views: List<MobView> = [MobView { snapshot: snapshot, region: region, owned: false }]
@@ -1728,19 +1730,18 @@ fn physics_call(dr: mut Driver, caller: PhysicsCaller, chain: List<(usize, u64)>
 /// The calls of plugin goals for one entity's turn, on the server's thread (CAL-1853): set in its
 /// level right before the turn and taken away right after it, however it ends. `at` is where its
 /// `GoalTurn` is, the only entry of the network's `goal_turn`, which nothing else touches until
-/// the turn ends; `lent` the level the calls read, the one whose entity is having its turn.
+/// the turn ends.
 struct GoalCaller {
     at: u64
-    lent: LentLevel
     d: usize
     seed: u64
     time: i64
 }
 
 impl GoalCalls for GoalCaller {
-    fn call(self, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+    fn call(self, here: u64, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
         var turn = unsafe { turn_at(self.at) }
-        let answer = goal_call(mut turn.value, self, mob, goal, phase)
+        let answer = goal_call(mut turn.value, self, here, mob, goal, phase)
         unsafe { _ = turn.into_ptr() }
         return answer
     }
@@ -1758,7 +1759,7 @@ unsafe fn turn_at(addr: u64) -> Box<GoalTurn> {
 // plugin is disabled, as it is from a fault in an earlier call: a goal answers false to that in
 // `can_use` and `can_continue`, and does nothing in `start` and `tick`, and in `stop` lets go of
 // what its controls hold, without the plugin.
-fn goal_call(turn: mut GoalTurn, c: GoalCaller, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+fn goal_call(turn: mut GoalTurn, c: GoalCaller, here: u64, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
     let i = usize(goal.plugin)
     if i >= turn.driver.host.plugins.len() { return none }
     // Only a turn lent with a goal frame sets goal calls.
@@ -1771,7 +1772,7 @@ fn goal_call(turn: mut GoalTurn, c: GoalCaller, mob: Mob, goal: PluginGoal, phas
     rest.extend(live.encode())
     let acting = phase >= GOAL_PHASE_START
     bind_goals(mut turn.driver.host, frame, frame.worlds.value[c.d].0)
-    turn.driver.host.bindings.blocks = some(c.lent)
+    turn.driver.host.bindings.blocks = some(LentLevel { at: here })
     turn.driver.host.bindings.region = if let o = frame.owners { o.value.of(c.d, cx, cz) } else { GLOBAL }
     turn.driver.host.bindings.mob = some(MobCall { entity: live.entity, acting: acting, goal: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(c.seed, "{turn.driver.host.plugins[i].manifest.id}\0mob {s.id} {c.time} {PROVIDER_MOB_AI_OP_GOAL} {phase} {goal.handle}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
     // A replay decides each call as the recording's clock did (CAL-1568).
@@ -1816,18 +1817,18 @@ fn bind_goals(host: mut PluginHost, frame: GoalFrame, world: u64) {
     host.bindings.owners = frame.owners.copy()
     host.bindings.profiles = some(frame.profiles.copy())
     host.bindings.online = some(frame.directory.copy())
+    host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
     host.bindings.region_world = world
 }
 
-// The level of a world whose `mob_ai` calls read its blocks: its address at its place in the
-// network's list of levels, which the call reads in place, no copy made. It's only in a call's
-// bindings while the call runs on the tick thread, where nothing else runs to change or move the
-// level until it returns, however it returns (CAL-1832). It only reads: should `sense` calls ever
-// run on several threads at once, as their ABI doc allows, nothing may write the level meanwhile.
-// world_create must append to Network.levels at the barrier, never inside a plugin call, because
-// an append can reallocate the list under a held slot address; same for dry_run's remove and
-// insert. A `block_rules` call's is the address the asking level takes of its own view as it asks,
-// so the call's reads go through the view the level is running under (CAL-2203).
+// Read-only access on the tick thread, only for the synchronous call. State and box reads use
+// the level's build bounds, void-air state, full-chunk tracking and column headers and buffers;
+// height reads use the same full-chunk and column storage. Power also reads the environment
+// and the block access it uses for vanilla power. These are not independent of the Level view.
+// Calls inside Level must therefore use an address derived from the active receiver, not the
+// list slot: a mut view can be restrict or working on local copies (D48, D159, CAL-2214).
+// Network calls with no active Level view can borrow the slot; appends and removals wait until
+// after the call (including world creation and dry runs).
 struct LentLevel {
     at: u64
 }
@@ -2064,6 +2065,7 @@ fn unbind_mob_ai(host: mut PluginHost) {
     host.bindings.region = 0
     host.bindings.region_world = 0
     host.bindings.online = none
+    host.bindings.conn_snapshots = none
     host.bindings.profiles = none
     host.bindings.owners = none
     host.bindings.worlds = none
@@ -2090,6 +2092,7 @@ struct CombatFrame {
     mobs: Shared<List<MobView>>
     index: Shared<Map<u64, usize>>
     directory: Shared<List<OnlinePlayer>>
+    conn_snapshots: Shared<Map<u64, ConnSnapshot>>
     owners: Shared<Owners>?
     worlds: Shared<List<(u64, String)>>
     profiles: Shared<Profiles>
@@ -2120,24 +2123,23 @@ impl CombatChains {
 
 /// The `combat` calls of a level's hurts on the server's thread (CAL-2186): set in the level with
 /// the turn they're made in and taken away with it, as `GoalCaller` is, `at` where its `GoalTurn`
-/// is; `lent` the level whose blocks they read.
+/// is.
 struct CombatCaller {
     at: u64
-    lent: LentLevel
     d: usize
     seed: u64
     time: i64
 }
 
 impl CombatCalls for CombatCaller {
-    fn damage(self, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32? {
+    fn damage(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32? {
         var turn = unsafe { turn_at(self.at) }
         var answer: f32? = none
         let entity = mob_handle(victim.id)
         if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_DAMAGE) {
             let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
             let input = damage_input(snapshot, hit_source(frame, d, types), r)
-            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
             if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_DAMAGE, entity, victim.x, victim.z, input) { answer = damage_answer(out) }
         }
@@ -2145,14 +2147,14 @@ impl CombatCalls for CombatCaller {
         return answer
     }
 
-    fn cooldown(self, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)? {
+    fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)? {
         var turn = unsafe { turn_at(self.at) }
         var answer: (u32, i32)? = none
         let entity = mob_handle(victim.id)
         if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_COOLDOWN) {
             let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
             let input = cooldown_input(snapshot, hit_source(frame, d, types), damage, last_hurt, cooldown)
-            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
             if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_COOLDOWN, entity, victim.x, victim.z, input) { answer = cooldown_answer(out, damage, last_hurt) }
         }
@@ -2160,14 +2162,14 @@ impl CombatCalls for CombatCaller {
         return answer
     }
 
-    fn knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
+    fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
         var turn = unsafe { turn_at(self.at) }
         var answer: (f64, f64, f64)? = none
         let entity = mob_handle(victim.id)
         if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_KNOCKBACK) {
             let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
             let input = knockback_input(snapshot, hit_source(frame, d, types), k)
-            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
             if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_KNOCKBACK, entity, victim.x, victim.z, input) { answer = knockback_answer(out) }
         }
@@ -2255,6 +2257,7 @@ fn combat_call(dr: mut Driver, frame: CombatFrame, at: CombatAt, chain: List<(us
     dr.host.bindings.owners = frame.owners.copy()
     dr.host.bindings.profiles = some(frame.profiles.copy())
     dr.host.bindings.online = some(frame.directory.copy())
+    dr.host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
     dr.host.bindings.region_world = frame.worlds.value[at.d].0
     dr.host.bindings.blocks = some(at.lent)
     dr.host.bindings.region = if let o = frame.owners { o.value.of(at.d, cx, cz) } else { GLOBAL }
@@ -2278,6 +2281,7 @@ struct RuleFrame {
     mobs: Shared<List<MobView>>
     index: Shared<Map<u64, usize>>
     directory: Shared<List<OnlinePlayer>>
+    conn_snapshots: Shared<Map<u64, ConnSnapshot>>
     owners: Shared<Owners>?
     worlds: Shared<List<(u64, String)>>
     profiles: Shared<Profiles>
@@ -2370,6 +2374,7 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     dr.host.bindings.levels = some(LentLevels { at: here, count: 1, first: c.d })
     dr.host.bindings.owners = c.frame.owners.copy()
     dr.host.bindings.online = some(c.frame.directory.copy())
+    dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     let client = dr.host.client
     dr.host.client = 0
@@ -2395,6 +2400,7 @@ fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: Block
     dr.host.bindings.levels = some(LentLevels { at: here, count: 1, first: c.d })
     dr.host.bindings.owners = c.frame.owners.copy()
     dr.host.bindings.online = some(c.frame.directory.copy())
+    dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     let client = dr.host.client
     dr.host.client = 0
@@ -2497,6 +2503,7 @@ fn rule_call(dr: mut Driver, c: RuleCaller, ask: RuleAsk, lent: LentLevel, time:
     dr.host.bindings.owners = c.frame.owners.copy()
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     dr.host.bindings.online = some(c.frame.directory.copy())
+    dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
     dr.host.bindings.region_world = world
     dr.host.bindings.blocks = some(lent)
     dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, x >> 4, z >> 4) } else { GLOBAL }
@@ -2708,6 +2715,7 @@ struct FluidCaller {
     mobs: Shared<List<MobView>>
     index: Shared<Map<u64, usize>>
     directory: Shared<List<OnlinePlayer>>
+    conn_snapshots: Shared<Map<u64, ConnSnapshot>>
     owners: Shared<Owners>?
     worlds: Shared<List<(u64, String)>>
     profiles: Shared<Profiles>
@@ -2760,6 +2768,7 @@ impl FluidCaller {
         dr.host.bindings.owners = self.owners.copy()
         dr.host.bindings.profiles = some(self.profiles.copy())
         dr.host.bindings.online = some(self.directory.copy())
+        dr.host.bindings.conn_snapshots = some(self.conn_snapshots.copy())
         dr.host.bindings.region_world = self.world
         dr.host.bindings.blocks = some(LentLevel { at: here })
         dr.host.bindings.region = if let o = self.owners { o.value.of(self.d, at.x >> 4, at.z >> 4) } else { GLOBAL }
@@ -9289,6 +9298,15 @@ impl Network {
         if not self.deferred_worlds.is_empty() {
             return some(String("pending pinned-world recovery requires a cold restart"))
         }
+        for slot in 0..self.connections.len() {
+            if let cx_cb = self.connections[slot] {
+                if let con = cx_cb.value {
+                    if not con.gone and not con.closing and (con.hooks.translator != none or con.hooks.remap.has_any_fallback()) {
+                        return some(String("connections translated by a plugin require transfer restart"))
+                    }
+                }
+            }
+        }
         return none
     }
 
@@ -12068,6 +12086,7 @@ impl Network {
                 self.loop_swept = self.loop_tick
             },
             Input.Clock(t) => self.set_clock(t),
+            Input.GateSettle => self.settle(),
             Input.Command(line) => self.command(line),
             Input.Rcon(line) => self.rcon(line),
             Input.Halt => self.halt(),
@@ -12900,15 +12919,15 @@ impl Network {
             self.link.tell(c, "stopping\n")
         }
         self.server_stopping()
-        self.stop_plugins(false)
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))
         self.logs.push(Entry.info(String("Saving players")).calcite(Look.Quiet))
         self.save_players()
-        // Tell every playing client the server closed and close their connections first, then run
-        // `PlayerList.removeAll()`'s disconnect/removal cleanup in join order before saving and
-        // closing chunks, POIs, entities and `scoreboard.dat` (CAL-1416).
+        // Tell every playing client the server closed and close their connections first (while
+        // translator plugins are still enabled so farewell disconnects translate to the client's
+        // protocol and `close` delivers `FRAME_DIRECTION_CLOSED`), then shut down plugins before
+        // `PlayerList.removeAll()`'s disconnect/removal cleanup and world save (CAL-1416).
         for i in self.by_joining() {
             if not self.playing(i) {
                 continue
@@ -12921,6 +12940,14 @@ impl Network {
             }
             self.put_conn(i, con)
         }
+        for slot in 0..self.connections.len() {
+            var con = self.take_conn(slot) else continue
+            if con.hooks.translator != none and not con.hooks.close_notified {
+                self.notify_translator_closed(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+        self.stop_plugins(false)
         var journal_fresh = false
         for i in self.by_joining() {
             if not self.playing(i) {
@@ -15304,7 +15331,10 @@ impl Network {
         }
         if not self.halted {
             self.light_done()
+            // This pass can ask chunks, POIs and light for work outside a recorded tick or sweep.
+            self.link.gate_settle()
             self.settle()
+            self.record_starts()
         }
         let away = self.work_away()
         let (held, note) = self.work_gate.held(away, now)
@@ -17905,9 +17935,10 @@ impl Network {
         let slots = self.by_joining()
         let (directory, owners) = self.player_directory(slots, false, mut joined, true)
         let (mobs, index) = self.mob_frame(d, owners.copy())
+        let conn_snaps = Shared(self.all_conn_snapshots())
         return some(FluidCaller {
             driver_addr: at, d: d, world: AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, seed: u64.wrap(self.world.seed),
-            chains: chains, mobs: mobs, index: index, directory: directory, owners: owners, worlds: Shared(self.plugin_worlds()),
+            chains: chains, mobs: mobs, index: index, directory: directory, conn_snapshots: conn_snaps, owners: owners, worlds: Shared(self.plugin_worlds()),
             profiles: self.users.profiles_snapshot(self.clock.unix_ms), time: self.levels[d].game_time,
         })
     }
@@ -17923,6 +17954,11 @@ impl Network {
             if not stepped { break }
             self.flush_level_work(d)
         }
+    }
+
+    fn track_level_block_changes(mut self, d: usize, has_players: bool, has_mobs: bool) {
+        self.levels[d].track_broadcasts = has_players or self.levels[d].has_xray() or self.dry != none or self.link.checks_sent()
+        self.levels[d].track_sent = has_mobs or self.dry != none
     }
 
     fn tick_level(mut self, d: usize) {
@@ -18111,8 +18147,7 @@ impl Network {
                 }
             }
         }
-        self.levels[d].track_broadcasts = dim_has_players or self.levels[d].has_xray() or self.dry != none or self.link.recording()
-        self.levels[d].track_sent = dim_has_mobs or self.dry != none
+        self.track_level_block_changes(d, dim_has_players, dim_has_mobs)
         // What the level's block ticks read of it this tick, random and scheduled (D338, D339).
         if not dim_inactive_empty {
             self.levels[d].place = self.tick_place(d)
@@ -27051,40 +27086,47 @@ impl Network {
                     var play_rest: bool? = none
                     var keep_wp_cache = false
                     if open {
-                        journal_fresh = false
-                        match con.phase {
-                            Phase.Login => {
-                                self.clear_waypoint_defaults()
-                                self.tick_login(mut con)
-                            },
-                            Phase.Configuration => {
-                                self.clear_waypoint_defaults()
-                                self.tick_configuration(mut con, now)
-                            },
-                            Phase.Play => {
-                                if con.registry_configuring {
+                        if not con.hooks.injected_in.is_empty() {
+                            if not self.drain_injected_in(mut con, now) {
+                                self.close(mut con)
+                            }
+                        }
+                        if not con.closing {
+                            journal_fresh = false
+                            match con.phase {
+                                Phase.Login => {
                                     self.clear_waypoint_defaults()
-                                    _ = self.keep_alive(mut con, now)
-                                } else if not con.carried.reconfiguring {
-                                    let wp_dim = con.player.dim
-                                    let wp_attr_ver = con.player.attributes.version()
-                                    if con.rejoin.remount != none {
+                                    self.tick_login(mut con)
+                                },
+                                Phase.Configuration => {
+                                    self.clear_waypoint_defaults()
+                                    self.tick_configuration(mut con, now)
+                                },
+                                Phase.Play => {
+                                    if con.registry_configuring {
                                         self.clear_waypoint_defaults()
+                                        _ = self.keep_alive(mut con, now)
+                                    } else if not con.carried.reconfiguring {
+                                        let wp_dim = con.player.dim
+                                        let wp_attr_ver = con.player.attributes.version()
+                                        if con.rejoin.remount != none {
+                                            self.clear_waypoint_defaults()
+                                        } else {
+                                            self.waypoint_defaults_valid = true
+                                        }
+                                        self.sequences_to(con.player.dim)
+                                        self.playing_slot = some(i)
+                                        play_rest = self.tick_play(mut con, now)
+                                        self.playing_slot = none
+                                        keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
                                     } else {
-                                        self.waypoint_defaults_valid = true
+                                        self.clear_waypoint_defaults()
                                     }
-                                    self.sequences_to(con.player.dim)
-                                    self.playing_slot = some(i)
-                                    play_rest = self.tick_play(mut con, now)
-                                    self.playing_slot = none
-                                    keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
-                                } else {
+                                },
+                                _ => {
                                     self.clear_waypoint_defaults()
-                                }
-                            },
-                            _ => {
-                                self.clear_waypoint_defaults()
-                            },
+                                },
+                            }
                         }
                     }
                     if not keep_wp_cache {
@@ -27478,7 +27520,7 @@ impl Network {
     fn sync_fast_send(mut self, slot: usize, con: Connection) {
         self.ensure_fast_send(slot)
         let (can_raw, idle_raw, thr, is_gated) = con.out.is_fast_plain()
-        let can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and not con.registry_configuring and not con.registry_join_waiting
+        let can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
         let no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
         self.fast_send[slot].entity_id = con.player.entity_id
         self.fast_send[slot].conn = some(con.conn)
@@ -27538,7 +27580,7 @@ impl Network {
             if let con = cx_cb.value {
                 present = true
                 let (can_raw, ir, t, g) = con.out.is_fast_plain()
-                can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and not con.registry_configuring and not con.registry_join_waiting
+                can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
                 no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
                 idle_raw = ir
                 thr = t
@@ -28297,6 +28339,7 @@ impl Network {
             return
         }
         self.drop_deferred_auth(mut con)
+        self.notify_translator_closed(mut con)
         con.closing = true
         con.out.end()
         self.list(mut con)
@@ -28310,6 +28353,7 @@ impl Network {
             return
         }
         self.drop_deferred_auth(mut con)
+        self.notify_translator_closed(mut con)
         con.closing = true
         con.out.end_lingering()
         self.list(mut con)
@@ -28737,6 +28781,17 @@ impl Network {
     // it only at debug level, so it's dropped there. Later the client is told.
     fn decode(mut self, con: mut Connection, now: u64) -> bool {
         loop {
+            if con.closing or con.gone {
+                return false
+            }
+            if not con.hooks.injected_in.is_empty() and not con.held and con.pending_handshake == none {
+                if not self.drain_injected_in(mut con, now) {
+                    return false
+                }
+            }
+            if con.closing or con.gone {
+                return false
+            }
             if con.held or con.pending_handshake != none or self.deferred(con) {
                 return true
             }
@@ -28760,6 +28815,60 @@ impl Network {
     // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener. Plugins
     // that intercept a packet see it before it's read (CAL-2071).
     fn packet(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
+        if con.phase != Phase.Handshake and con.hooks.translator != none {
+            let state = phase_protocol_state(con.phase)
+            let was_own_login = con.hooks.own_login() and con.phase == Phase.Login and con.login != LoginState.ProtocolSwitching
+            var tr = Reader.new(body.copy())
+            let pid_i32 = match tr.varint() {
+                ok(v) => v,
+                err(_) => return self.packet_inner(mut con, body, now),
+            }
+            let payload = tr.rest()
+            con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+            let prev_info = self.bind_net_conn(con)
+            let prev_client = self.swap_plugins_client(plugin_client(con, state))
+            let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, state, DIRECTION_SERVERBOUND, u32.wrap(pid_i32), payload)
+            _ = self.swap_plugins_client(prev_client)
+            self.restore_net_conn(prev_info)
+            if not self.apply_frame_ops(mut con, now) {
+                return false
+            }
+            self.flush_hooks(mut con)
+            if con.closing {
+                return false
+            }
+            match res {
+                FrameResult.Disabled => return false,
+                FrameResult.Dropped => {
+                    con.received += 1
+                    return self.drain_injected_in(mut con, now)
+                },
+                FrameResult.Replaced(new_pid, new_body) => {
+                    if not was_own_login {
+                        if not self.packet_inner(mut con, packet_bytes(new_pid, new_body), now) {
+                            return false
+                        }
+                    } else {
+                        con.received += 1
+                    }
+                    return self.drain_injected_in(mut con, now)
+                },
+                FrameResult.Pass(_) => {
+                    if was_own_login {
+                        con.received += 1
+                        return self.drain_injected_in(mut con, now)
+                    }
+                    if not self.packet_inner(mut con, body, now) {
+                        return false
+                    }
+                    return self.drain_injected_in(mut con, now)
+                },
+            }
+        }
+        return self.packet_inner(mut con, body, now)
+    }
+
+    fn packet_inner(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
         var r = Reader.new(body)
         let first = r.peek_varint() ?? -1
         con.last_received = (phase_state(con.phase), first)
@@ -28780,7 +28889,7 @@ impl Network {
             },
             Phase.Status => {
                 if self.net_hooks.intercepted(PROTOCOL_STATE_STATUS, first) and not self.intercept(mut con, PROTOCOL_STATE_STATUS, mut r) {
-                    return true
+                    return not con.closing
                 }
                 let decoded = match isolate_owned(r, decode_status) {
                     ok(d) => d,
@@ -28797,6 +28906,7 @@ impl Network {
                         // Past the tick's `NET_EVENTS_PER_TICK`, the server's own status, as with
                         // no plugin (D2315).
                         let json = if self.plugins_listen(EVENT_STATUS_PING) and self.net_pings < NET_EVENTS_PER_TICK { self.pinged(mut con) } else { self.status_json.copy() }
+                        if con.closing { return false }
                         let answer = ClientboundStatusResponse { json: json }
                         self.send(mut con, answer, State.Status)
                         return true
@@ -28822,7 +28932,7 @@ impl Network {
             },
             Phase.Configuration => {
                 if self.net_hooks.intercepted(PROTOCOL_STATE_CONFIGURATION, first) and not self.intercept(mut con, PROTOCOL_STATE_CONFIGURATION, mut r) {
-                    return true
+                    return not con.closing
                 }
                 let decoded = match isolate_owned(r, decode_configuration) {
                     ok(d) => d,
@@ -28867,7 +28977,7 @@ impl Network {
                     return true
                 }
                 if self.net_hooks.intercepted(PROTOCOL_STATE_PLAY, first) and not self.intercept(mut con, PROTOCOL_STATE_PLAY, mut r) {
-                    return true
+                    return not con.closing
                 }
                 // A packet Calcite doesn't read yet is skipped whole. One whose ID doesn't read,
                 // cut short or too big, fails as its read does (CAL-1148).
@@ -28939,7 +29049,8 @@ impl Network {
         var current = r.rest()
         // A connection a restart handed over starts in play, past where the handle is set.
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-        self.plugins_client(plugin_client(con, state))
+        let prev_info = self.bind_net_conn(con)
+        let prev_client = self.swap_plugins_client(plugin_client(con, state))
         var next = 0usize
         var replaced = false
         var cancelled = false
@@ -28960,8 +29071,17 @@ impl Network {
                 },
             }
         }
-        self.plugins_client(0)
+        _ = self.swap_plugins_client(prev_client)
+        self.restore_net_conn(prev_info)
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) {
+            self.close(mut con)
+            return false
+        }
         self.flush_hooks(mut con)
+        if con.closing {
+            return false
+        }
         if cancelled {
             con.received += 1
             return false
@@ -29023,6 +29143,7 @@ impl Network {
 
     // Plugins see and may change the handshake before it's read (CAL-1565).
     fn handshake(mut self, con: mut Connection, p: ClientIntention, now: u64) -> bool {
+        con.hooks.client_protocol = p.protocol_version
         if not self.net_hooks.active() { return self.intention(mut con, p, now) }
         if self.net_hooks.has_handshake() { self.net_handshakes += 1 }
         // Installation precedes usercache.json and the first clock reading.
@@ -29033,10 +29154,18 @@ impl Network {
             }
         }
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-        self.plugins_client(plugin_client(con, 0))
+        let prev_info = self.bind_net_handshake(con, p)
+        let prev_client = self.swap_plugins_client(plugin_client(con, 0))
         let changed = self.net_hooks.handshake_with(mut self.driver.value, mut con.hooks, p)
-        self.plugins_client(0)
-        return self.intention(mut con, changed, now)
+        _ = self.swap_plugins_client(prev_client)
+        self.restore_net_conn(prev_info)
+        if not self.apply_frame_ops(mut con, now) {
+            return false
+        }
+        if not self.intention(mut con, changed, now) {
+            return false
+        }
+        return self.drain_injected_in(mut con, now)
     }
 
     // The handshake, as `ServerHandshakePacketListenerImpl.handleIntention`.
@@ -29123,6 +29252,7 @@ impl Network {
             return false
         }
         con.phase = Phase.Login
+        con.outbound = State.Login
         con.transferred = transferred
         // Where the client says it connected to, where a restart by transfer sends it back
         // (CAL-910). Strip any 26.4 `?query` suffix so we keep the bare host.
@@ -29133,6 +29263,7 @@ impl Network {
 
     // The handshake's refusal of a login, which vanilla sends without logging it.
     fn refuse(mut self, con: mut Connection, reason: Component) {
+        con.outbound = State.Login
         self.send(mut con, ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login)
     }
 
@@ -29146,16 +29277,21 @@ impl Network {
         }
         let handle = connection_handle(con.conn.slot(), con.accepted).raw
         var outcome = EventOutcome { cancelled: cancelled }
+        let snap = self.conn_snapshot(con)
         if let d = mut self.driver.value {
             // As at a handshake: until gameplay starts, profiles expire at the event's time.
             if not self.net_tick_started {
                 d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             }
+            let prev_info = d.host.bindings.net_info.take()
+            let prev_client = d.host.client
             d.host.bindings.net = NetCall { connection: handle, state: state, kind: CALL_KIND_EVENT, target: u64(event) }
+            d.host.bindings.net_info = some(snap)
             d.host.client = plugin_client(con, state)
             outcome = d.host.dispatch_from(event, SCOPE_NET, input, cancelled)
-            d.host.client = 0
+            d.host.client = prev_client
             d.host.bindings.net = NetCall()
+            d.host.bindings.net_info = prev_info
             // The receive loop expires what a plugin disabled here had changed.
             if outcome.disabled { d.disabled_during_dispatch = true }
         }
@@ -29164,6 +29300,11 @@ impl Network {
         for (plugin, actions) in outcome.actions {
             self.net_hooks.apply_settings(mut con.hooks, u32.wrap(plugin), actions)
             _ = self.net_hooks.apply(mut con.hooks, u32.wrap(plugin), state, actions)
+        }
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) {
+            self.close(mut con)
+            return outcome
         }
         self.flush_hooks(mut con)
         return outcome
@@ -29175,7 +29316,8 @@ impl Network {
         self.net_pings += 1
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
-        fields.insert(String("protocol"), Tag.Int(con.status_protocol))
+        let ping_proto = if con.hooks.client_protocol != 0 { con.hooks.client_protocol } else { con.status_protocol }
+        fields.insert(String("protocol"), Tag.Int(ping_proto))
         fields.insert(String("motd"), self.status.status.description.to_nbt())
         fields.insert(String("online"), Tag.Int(self.status.status.online))
         fields.insert(String("max_players"), Tag.Int(self.status.status.max_players))
@@ -29189,6 +29331,9 @@ impl Network {
         if let Tag.Int(n) = outcome.field("online") ?? Tag.End { shown.online = n }
         if let Tag.Int(n) = outcome.field("max_players") ?? Tag.End { shown.max_players = n }
         if let Tag.Str(s) = outcome.field("version_name") ?? Tag.End { shown.version_name = s.copy() }
+        if outcome.touched.contains(String("protocol")) {
+            if let Tag.Int(proto) = outcome.field("protocol") ?? Tag.End { shown.protocol = proto }
+        }
         return shown.to_json()
     }
 
@@ -29207,6 +29352,7 @@ impl Network {
         let given = Component.translatable("multiplayer.disconnect.generic", [])
         fields.insert(String("reason"), given.to_nbt())
         let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_PRE_AUTH, fields)
+        if con.closing { return PreAuthTurn.Refused }
         if outcome.skipped { return self.pre_auth_later(mut con) }
         if not outcome.cancelled { return PreAuthTurn.Go }
         var reason = given
@@ -29246,7 +29392,13 @@ impl Network {
                 let turn = if self.plugins_listen(EVENT_PRE_AUTH) { self.pre_auth(mut con) } else { PreAuthTurn.Go }
                 match turn {
                     PreAuthTurn.Go => {
-                        if let profile = con.forwarded.take() { self.forwarded_on(mut con, profile) } else { self.hello_on(mut con, now) }
+                        if con.hooks.own_login() {
+                            self.complete_translator_login_verified(mut con)
+                        } else if let profile = con.forwarded.take() {
+                            self.forwarded_on(mut con, profile)
+                        } else {
+                            self.hello_on(mut con, now)
+                        }
                     },
                     PreAuthTurn.Refused => self.close(mut con),
                     PreAuthTurn.Waits => {},
@@ -29283,6 +29435,7 @@ impl Network {
         }
         let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_PLAYER_LOGIN, fields, told != none)
         if let d = mut self.driver.value { d.host.bindings.net_subject = none }
+        if con.closing { return LoginTurn.Throttled }
         if outcome.skipped { return self.player_login_later(mut con) }
         if not outcome.cancelled { return LoginTurn.Go }
         var reason = given
@@ -29528,13 +29681,18 @@ impl Network {
             put_u32_le(mut input, PROVIDER_AUTH_OP_LOGIN)
             input.extend(bytes)
             let client = plugin_client(con, PROTOCOL_STATE_LOGIN)
+            let auth_snap = self.conn_snapshot(con)
             if let d = mut self.driver.value {
                 let claim = AbiHandle.make(HANDLE_PROVIDER, plugin, AUTH_CLAIM)
+                let prev_info = d.host.bindings.net_info.take()
+                let prev_client = d.host.client
                 d.host.bindings.net = NetCall { connection: handle, state: PROTOCOL_STATE_LOGIN, kind: CALL_KIND_PROVIDER, target: claim.raw, auth: true }
+                d.host.bindings.net_info = some(auth_snap)
                 d.host.client = client
                 let out = d.host.call(usize(plugin), "auth.login", SCOPE_NET, PluginBudget.Client, CALL_KIND_PROVIDER, claim.raw, input)
-                d.host.client = 0
+                d.host.client = prev_client
                 d.host.bindings.net = NetCall()
+                d.host.bindings.net_info = prev_info
                 if let fault = out.fault {
                     if fault.disabled {
                         d.disabled_during_dispatch = true
@@ -29662,7 +29820,8 @@ impl Network {
             return false
         }
         let name = con.name.copy() ?? String()
-        let keys = SessionKeys.derive(PROTOCOL_VERSION, con.login_salt, true, true, server_key, String("server"), p.client_key, name) else {
+        let key_protocol = if con.hooks.client_protocol != 0 { con.hooks.client_protocol } else { PROTOCOL_VERSION }
+        let keys = SessionKeys.derive(key_protocol, con.login_salt, true, true, server_key, String("server"), p.client_key, name) else {
             self.fault(mut con, protocol_error)
             return false
         }
@@ -29924,6 +30083,27 @@ impl Network {
             },
             none => {},
         }
+        if con.hooks.own_login() {
+            let profile_id = match con.profile {
+                some(p) => some(p.id),
+                none => none,
+            }
+            if let u = profile_id {
+                let dupes = self.in_world_with(u)
+                for slot in dupes.copy() {
+                    var other = self.take_conn(slot) else continue
+                    self.disconnect(mut other, Component.translatable("multiplayer.disconnect.duplicate_login", []))
+                    self.close(mut other)
+                    self.put_conn(slot, other)
+                }
+                if not dupes.is_empty() {
+                    con.login = LoginState.WaitingForDupe
+                    return
+                }
+            }
+            self.finish_login(mut con)
+            return
+        }
         let threshold = self.settings.compression_threshold
         if threshold >= 0 {
             con.requested_compression = threshold
@@ -29971,6 +30151,23 @@ impl Network {
 
     // `finishLoginAndWaitForClient`: the client sent its profile, to acknowledge.
     fn finish_login(mut self, con: mut Connection) {
+        if con.hooks.own_login() {
+            if con.hooks.login_enter_config {
+                con.login = LoginState.Accepted
+                con.phase = Phase.Configuration
+                if self.registry_join_gate {
+                    con.outbound = State.Configuration
+                    con.registry_join_waiting = true
+                    con.held = true
+                    return
+                }
+                let now = self.handed_at
+                self.configure(mut con, now)
+            } else {
+                con.login = LoginState.ProtocolSwitching
+            }
+            return
+        }
         con.login = LoginState.ProtocolSwitching
         let session = self.session_id()
         let options: u8 = if con.requested_compression >= 0 { FLAG_COMPRESSION } else { 0u8 }
@@ -30037,10 +30234,18 @@ impl Network {
             },
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
-                self.plugins_client(plugin_client(con, PROTOCOL_STATE_CONFIGURATION))
+                con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+                let prev_info = self.bind_net_conn(con)
+                let prev_client = self.swap_plugins_client(plugin_client(con, PROTOCOL_STATE_CONFIGURATION))
                 let step = self.net_hooks.next_task_with(mut self.driver.value, mut con.hooks, now_ms)
-                self.plugins_client(0)
+                _ = self.swap_plugins_client(prev_client)
+                self.restore_net_conn(prev_info)
                 self.expire_network_changes()
+                let now = self.handed_at
+                if not self.apply_frame_ops(mut con, now) {
+                    self.close(mut con)
+                    return
+                }
                 self.plugin_step(mut con, step)
             },
             Task.CodeOfConduct => {
@@ -31195,6 +31400,7 @@ impl Network {
         let entities = if regional or not joined.is_empty() { some(self.region_entities_view(snapshot.copy())) } else { none }
         let draws = if entities != none { some(self.lend_draws()) } else { none }
         let bans = if phase == PluginPhase.Global { self.plugin_ban_frame() } else { none }
+        let conn_snaps = self.all_conn_snapshots()
         var drawn: EntityDraws? = none
         if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(worlds))
@@ -31214,6 +31420,7 @@ impl Network {
             }
             d.host.bindings.profiles = some(profiles)
             d.host.bindings.online = some(directory.copy())
+            d.host.bindings.conn_snapshots = some(Shared(conn_snaps))
             for c in completed { d.host.complete_io(c) }
             if phase == PluginPhase.Packet { d.host.packet_services() }
             for i in joined {
@@ -31240,6 +31447,7 @@ impl Network {
             d.host.bindings.worlds = none
             d.host.bindings.levels = none
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
@@ -31292,6 +31500,7 @@ impl Network {
         let lent: EntityDraws? = if suggesting { none } else { some(self.lend_draws()) }
         let entities: Shared<List<RegionEntity>>? = if call.global or suggesting { none } else { some(self.region_entities_view(snapshot.copy(), world)) }
         let bans = if call.global and not suggesting { self.plugin_ban_frame() } else { none }
+        let conn_snaps = Shared(self.all_conn_snapshots())
         var drawn: EntityDraws? = none
         if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(view.worlds.copy()))
@@ -31305,6 +31514,7 @@ impl Network {
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory)
+            d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.bindings.bans = bans
             d.host.bindings.region = region
             d.host.bindings.region_world = world
@@ -31330,6 +31540,7 @@ impl Network {
             d.host.bindings.region_entities = none
             d.host.bindings.inventories = none
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
@@ -31517,7 +31728,7 @@ impl Network {
         let followers = self.goal_followers(d)
         var shared: GoalFrame? = none
         if let f = self.mob_ai_frames.find(d) {
-            shared = some(GoalFrame { mobs: f.mobs.copy(), index: f.index.copy(), directory: f.directory.copy(), owners: f.owners.copy(), worlds: f.worlds.copy(), profiles: f.profiles.copy(), followers: followers.copy() })
+            shared = some(GoalFrame { mobs: f.mobs.copy(), index: f.index.copy(), directory: f.directory.copy(), conn_snapshots: f.conn_snapshots.copy(), owners: f.owners.copy(), worlds: f.worlds.copy(), profiles: f.profiles.copy(), followers: followers.copy() })
         }
         if let frame = shared.take() {
             self.goal_frames.insert(d, frame)
@@ -31538,7 +31749,7 @@ impl Network {
             mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region, owned: s.owned })
         }
         let frame = GoalFrame {
-            mobs: Shared(mobs), index: Shared(index), directory: directory, owners: owners,
+            mobs: Shared(mobs), index: Shared(index), directory: directory, conn_snapshots: Shared(self.all_conn_snapshots()), owners: owners,
             worlds: Shared(view.worlds.copy()), profiles: self.users.profiles_snapshot(self.clock.unix_ms),
             followers: followers,
         }
@@ -31636,16 +31847,16 @@ impl Network {
         let at = unsafe { u64(self.goal_turn.as_ptr().addr()) }
         let seed = u64.wrap(self.world.seed)
         let time = self.world.game_time
-        if with_goals { self.levels[d].plugin_goals = some(GoalCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
-        if with_combat { self.levels[d].plugin_combat = some(CombatCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
+        if with_goals { self.levels[d].plugin_goals = some(GoalCaller { at: at, d: d, seed: seed, time: time }) }
+        if with_combat { self.levels[d].plugin_combat = some(CombatCaller { at: at, d: d, seed: seed, time: time }) }
         if let active = kinds {
             let world = self.plugin_world_handle(d)
-            self.levels[d].plugin_physics = some(PhysicsCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active })
+            self.levels[d].plugin_physics = some(PhysicsCaller { at: at, d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active })
         }
         if let subjects = paths {
             if let active = self.pathfinding_types.copy() {
                 let world = self.plugin_world_handle(d)
-                self.levels[d].plugin_paths = some(PathCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active, subjects: subjects.copy() })
+                self.levels[d].plugin_paths = some(PathCaller { at: at, d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active, subjects: subjects.copy() })
             }
         }
         // The levels' `block_rules` calls go through the turn while it has the driver: no level
@@ -31690,7 +31901,7 @@ impl Network {
         var joined = List<usize>()
         let slots = self.by_joining()
         let (directory, owners) = self.player_directory(slots, false, mut joined, true)
-        let frame = CallbackFrame { directory: directory, owners: owners, worlds: Shared(view.worlds.copy()), profiles: self.users.profiles_snapshot(self.clock.unix_ms) }
+        let frame = CallbackFrame { directory: directory, conn_snapshots: Shared(self.all_conn_snapshots()), owners: owners, worlds: Shared(view.worlds.copy()), profiles: self.users.profiles_snapshot(self.clock.unix_ms) }
         self.tick_callbacks = some(frame.copy())
         return frame
     }
@@ -31727,6 +31938,7 @@ impl Network {
             dr.host.bindings.owners = frame.owners.copy()
             dr.host.bindings.profiles = some(frame.profiles.copy())
             dr.host.bindings.online = some(frame.directory.copy())
+            dr.host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
             dr.host.bindings.region_entities = some(entities)
             dr.host.bindings.draws = draws
             dr.host.bindings.region_world = frame.worlds.value[d].0
@@ -32019,10 +32231,10 @@ impl Network {
             }
             combat.push(found)
         }
-        var reads: (Shared<List<OnlinePlayer>>, Shared<Owners>?, Shared<List<(u64, String)>>, Shared<Profiles>)? = none
+        var reads: (Shared<List<OnlinePlayer>>, Shared<Map<u64, ConnSnapshot>>, Shared<Owners>?, Shared<List<(u64, String)>>, Shared<Profiles>)? = none
         for c in combat {
             if let f = c {
-                reads = some((f.directory.copy(), f.owners.copy(), f.worlds.copy(), f.profiles.copy()))
+                reads = some((f.directory.copy(), f.conn_snapshots.copy(), f.owners.copy(), f.worlds.copy(), f.profiles.copy()))
                 break
             }
         }
@@ -32030,13 +32242,13 @@ impl Network {
             var joined = List<usize>()
             let slots = self.by_joining()
             let (online, held) = self.player_directory(slots, false, mut joined, true)
-            reads = some((online, held, Shared(self.plugin_worlds()), self.users.profiles_snapshot(self.clock.unix_ms)))
+            reads = some((online, Shared(self.all_conn_snapshots()), held, Shared(self.plugin_worlds()), self.users.profiles_snapshot(self.clock.unix_ms)))
         }
-        let (directory, owners, worlds, profiles) = reads ?? panic("the players were just read")
+        let (directory, conn_snaps, owners, worlds, profiles) = reads ?? panic("the players were just read")
         for d in 0..self.levels.len() {
             let (seen, index) = if let f = combat[d] { (f.mobs.copy(), f.index.copy()) } else { self.mob_frame(d, owners.copy()) }
             self.rule_frames.insert(d, RuleFrame {
-                chains: chains.copy(), mobs: seen, index: index, directory: directory.copy(), owners: owners.copy(), worlds: worlds.copy(),
+                chains: chains.copy(), mobs: seen, index: index, directory: directory.copy(), conn_snapshots: conn_snaps.copy(), owners: owners.copy(), worlds: worlds.copy(),
                 profiles: profiles.copy(), states: states,
             })
         }
@@ -32282,6 +32494,7 @@ impl Network {
         var joined = List<usize>()
         let slots = self.by_joining()
         let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let conn_snaps = Shared(self.all_conn_snapshots())
         let worlds = Shared(self.plugin_worlds())
         let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let shared = Shared(chains)
@@ -32297,7 +32510,7 @@ impl Network {
                 mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region, owned: s.owned })
             }
             self.combat_frames.insert(d, CombatFrame {
-                chains: shared.copy(), mobs: Shared(mobs), index: Shared(index), directory: directory.copy(), owners: owners.copy(),
+                chains: shared.copy(), mobs: Shared(mobs), index: Shared(index), directory: directory.copy(), conn_snapshots: conn_snaps.copy(), owners: owners.copy(),
                 worlds: worlds.copy(), profiles: profiles.copy(), host: self.plugin_hosts,
             })
         }
@@ -32558,7 +32771,7 @@ impl Network {
         let shared = Shared(mobs)
         let indexed = Shared(index)
         var frame = MobAiFrame {
-            claims: species, states: Map<i32, List<u8>>(), mobs: shared.copy(), index: indexed.copy(), directory: directory, owners: owners,
+            claims: species, states: Map<i32, List<u8>>(), mobs: shared.copy(), index: indexed.copy(), directory: directory, conn_snapshots: Shared(self.all_conn_snapshots()), owners: owners,
             worlds: Shared(view.worlds.copy()), profiles: self.users.profiles_snapshot(self.clock.unix_ms),
         }
         // A replay decides each call as the recording's clock did (CAL-1568).
@@ -32952,6 +33165,7 @@ impl Network {
         let entities = self.region_entities_view(owners.copy(), worlds.value[d].0)
         var draws = self.lend_draws()
         let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
+        let conn_snaps = Shared(self.all_conn_snapshots())
         let levels = LentLevels.of(self.levels)
         let at = self.driver_at()
         self.bind_player_inventories(directory.value)
@@ -32977,6 +33191,7 @@ impl Network {
                     dr.host.bindings.region_entities = some(entities.copy())
                     dr.host.bindings.draws = some(draws)
                     dr.host.bindings.online = some(directory.copy())
+                    dr.host.bindings.conn_snapshots = some(conn_snaps.copy())
                     dr.host.bindings.profiles = some(profiles.copy())
                     dr.host.bindings.region_world = world
                     dr.host.bindings.region = if let o = owners { o.value.of(d, pos.x >> 4, pos.z >> 4) } else { GLOBAL }
@@ -32989,6 +33204,7 @@ impl Network {
                     dr.host.bindings.levels = none
                     dr.host.bindings.owners = none
                     dr.host.bindings.online = none
+                    dr.host.bindings.conn_snapshots = none
                     dr.host.bindings.profiles = none
                 }
             }
@@ -33033,8 +33249,13 @@ impl Network {
 
     // Says whose packet the plugins' net calls that follow are for, `plugin_client`'s, which they
     // run on the budget for clients for; 0 for the server's own (CAL-2019).
-    fn plugins_client(mut self, client: u64) {
-        if let d = mut self.driver.value { d.host.client = client }
+    fn swap_plugins_client(mut self, client: u64) -> u64 {
+        if let d = mut self.driver.value {
+            let prev = d.host.client
+            d.host.client = client
+            return prev
+        }
+        return 0
     }
 
     // Whether what's left of what `con` sent waits for the next tick, as the host defers its
@@ -33069,7 +33290,7 @@ impl Network {
     }
 
     fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
-        if con.player.join_refused or not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
+        if self.halted or con.player.join_refused or not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
         let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, some(message))
         // A previous disconnect's snapshot predates any transfer to a survivor.
         if changed { journal_fresh = false }
@@ -33101,6 +33322,7 @@ impl Network {
         var said = message
         var pending = List<(usize, PlayerChange)>()
         var changed = false
+        let conn_snaps = Shared(self.all_conn_snapshots(some(mine)))
         if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(worlds))
             d.host.bindings.levels = some(LentLevels.of(self.levels))
@@ -33109,6 +33331,7 @@ impl Network {
             d.host.bindings.draws = some(draws)
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory.copy())
+            d.host.bindings.conn_snapshots = some(conn_snaps)
             for player in directory.value {
                 if player.info.player != leaving { continue }
                 if event == EVENT_HOT_RESTART_ADOPT {
@@ -33122,6 +33345,7 @@ impl Network {
             d.host.bindings.region_entities = none
             drawn = d.host.bindings.draws.take()
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
@@ -33209,6 +33433,7 @@ impl Network {
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
         var pending = List<(usize, PlayerChange)>()
+        let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             for p in directory.value {
                 if p.info.player != raw { continue }
@@ -33218,6 +33443,7 @@ impl Network {
                 d.host.bindings.region_entities = some(entities)
                 d.host.bindings.draws = some(draws)
                 d.host.bindings.online = some(directory.copy())
+                d.host.bindings.conn_snapshots = some(conn_snaps)
                 d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
@@ -33238,6 +33464,7 @@ impl Network {
                 d.host.bindings.region_entities = none
                 drawn = d.host.bindings.draws.take()
                 d.host.bindings.online = none
+                d.host.bindings.conn_snapshots = none
                 d.host.bindings.profiles = none
                 d.host.bindings.owners = none
                 d.host.bindings.worlds = none
@@ -33299,17 +33526,20 @@ impl Network {
             var joined = List<usize>()
             let (directory, snapshot) = self.player_directory(slots, false, mut joined)
             let worlds = Shared(self.plugin_worlds())
+            let conn_snaps = Shared(self.all_conn_snapshots())
             var result = EventOutcome()
             if let d = mut self.driver.value {
                 d.host.bindings.worlds = some(worlds)
                 d.host.bindings.levels = some(LentLevels.of(self.levels))
                 d.host.bindings.online = some(directory)
+                d.host.bindings.conn_snapshots = some(conn_snaps)
                 d.host.bindings.owners = snapshot
                 d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
                 result = d.host.dispatch_fields(EVENT_COMMAND_PREPROCESS, SCOPE_GLOBAL, frame)
                 d.host.bindings.profiles = none
                 d.host.bindings.owners = none
                 d.host.bindings.online = none
+                d.host.bindings.conn_snapshots = none
                 d.host.bindings.levels = none
                 d.host.bindings.worlds = none
             }
@@ -33331,6 +33561,7 @@ impl Network {
         var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK }
+        let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             for p in directory.value {
                 if p.info.player != plugin_player(con) { continue }
@@ -33353,6 +33584,7 @@ impl Network {
                 d.host.bindings.region_entities = some(entities)
                 d.host.bindings.draws = some(draws)
                 d.host.bindings.online = some(directory.copy())
+                d.host.bindings.conn_snapshots = some(conn_snaps)
                 d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
                 // The miner's session, in which async work its handlers start is answered (CAL-1682).
                 d.host.bindings.region_player = p.info.player
@@ -33370,6 +33602,7 @@ impl Network {
                 d.host.bindings.region_entities = none
                 drawn = d.host.bindings.draws.take()
                 d.host.bindings.online = none
+                d.host.bindings.conn_snapshots = none
                 d.host.bindings.profiles = none
                 d.host.bindings.owners = none
                 d.host.bindings.worlds = none
@@ -33432,6 +33665,7 @@ impl Network {
         var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
+        let conn_snaps = Shared(self.all_conn_snapshots())
         if let driver = mut self.driver.value {
             driver.host.bindings.region = if let o = owners { o.value.of(d, i32.saturate(entity.x.floor()) >> 4, i32.saturate(entity.z.floor()) >> 4) } else { GLOBAL }
             driver.host.bindings.region_world = worlds.value[d].0
@@ -33441,6 +33675,7 @@ impl Network {
             driver.host.bindings.region_entities = some(entities)
             driver.host.bindings.draws = some(draws)
             driver.host.bindings.online = some(directory)
+            driver.host.bindings.conn_snapshots = some(conn_snaps)
             driver.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             driver.host.client = client
             let target = EventEntity { snapshot: entity, region: driver.host.bindings.region, world: driver.host.bindings.region_world }
@@ -33450,6 +33685,7 @@ impl Network {
             drawn = driver.host.bindings.draws.take()
             driver.host.bindings.inventories = none
             driver.host.bindings.online = none
+            driver.host.bindings.conn_snapshots = none
             driver.host.bindings.profiles = none
             driver.host.bindings.owners = none
             driver.host.bindings.worlds = none
@@ -33473,6 +33709,7 @@ impl Network {
         var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
+        let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             for p in directory.value {
                 if p.info.player != plugin_player(con) { continue }
@@ -33487,6 +33724,7 @@ impl Network {
                 d.host.bindings.owners = owners
                 d.host.bindings.draws = draws
                 d.host.bindings.online = some(directory.copy())
+                d.host.bindings.conn_snapshots = some(conn_snaps)
                 d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
@@ -33496,6 +33734,7 @@ impl Network {
                 d.host.clear_region()
                 drawn = d.host.bindings.draws.take()
                 d.host.bindings.online = none
+                d.host.bindings.conn_snapshots = none
                 d.host.bindings.profiles = none
                 d.host.bindings.owners = none
                 d.host.bindings.worlds = none
@@ -34267,15 +34506,21 @@ impl Network {
             }
             return
         }
+        let active_translators = self.active_translator_plugins()
         let swapped = if self.allowed() {
             if let taken = self.driver.value.take() {
                 var driver = taken
+                driver.host.bindings.active_translators = active_translators
                 let swapped = driver.host.reloading() and driver.host.finish_reloads_with(mut self)
+                driver.host.bindings.active_translators.clear()
                 self.driver.value = some(driver)
                 swapped
             } else { false }
         } else if let d = mut self.driver.value {
-            d.host.reloading() and d.host.finish_reloads()
+            d.host.bindings.active_translators = active_translators
+            let swapped = d.host.reloading() and d.host.finish_reloads()
+            d.host.bindings.active_translators.clear()
+            swapped
         } else { false }
         let assets_changed = if let d = mut self.driver.value {
             let changed = d.host.assets_changed
@@ -35729,8 +35974,15 @@ impl Network {
                 Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
                 Post.Packet(connection, packet) => self.plugin_packet(connection, packet.copy()),
                 Post.Intercept(plugin, subscription, connection, on) => self.intercept_for(plugin, subscription, connection, on),
+                Post.FrameEmit(plugin, connection, direction, raw) => self.post_frame_emit(plugin, connection, direction, raw.copy()),
+                Post.ConnState(plugin, connection, data) => self.post_conn_state(plugin, connection, data.copy()),
+                Post.Disconnect(plugin, connection, reason) => self.post_disconnect(plugin, connection, reason.copy()),
+                Post.SetEncryption(plugin, connection, in_k, in_iv, out_k, out_iv) => self.post_set_encryption(plugin, connection, in_k.copy(), in_iv.copy(), out_k.copy(), out_iv.copy()),
+                Post.SetCompression(plugin, connection, threshold) => self.post_set_compression(plugin, connection, threshold),
+                Post.LoginComplete(plugin, connection, profile) => self.post_login_complete(plugin, connection, profile.copy()),
             }
         }
+        self.flush()
     }
 
     // Turns off the clientbound interceptions of plugins disabled since, and brings what each
@@ -35782,8 +36034,307 @@ impl Network {
         }
     }
 
+    fn conn_snapshot(self, con: Connection) -> ConnSnapshot {
+        let handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let state = phase_protocol_state(con.phase)
+        let proto = if con.hooks.client_protocol != 0 { con.hooks.client_protocol } else { con.status_protocol }
+        let host = if let hs = con.hooks.handshake { hs.host.copy() } else { con.rejoin.host.copy() }
+        let port = if let hs = con.hooks.handshake { hs.port } else { con.rejoin.port }
+        let peer_port = if let peer = con.peer { peer.port } else { 0u16 }
+        return ConnSnapshot {
+            handle: handle,
+            protocol: proto,
+            server_protocol: PROTOCOL_VERSION,
+            server_version: game_version(),
+            state: state,
+            online_mode: self.settings.online_mode,
+            velocity_forwarding: self.settings.velocity_secret != none,
+            compression_threshold: self.settings.compression_threshold,
+            encrypted: con.codec.is_encrypted(),
+            compressed: con.codec.is_compressed(),
+            translator: con.hooks.translator,
+            translate_flags: con.hooks.translate_flags,
+            host: host,
+            port: port,
+            peer_ip: con.ip.copy(),
+            peer_port: peer_port,
+            login_ready: con.phase == Phase.Login and con.login == LoginState.Hello,
+            disconnecting: con.hooks.disconnecting,
+            plugin_state: if con.hooks.plugin_state.is_empty() { Map<u32, List<u8>>() } else { con.hooks.plugin_state.copy() },
+        }
+    }
+
+    fn all_conn_snapshots(self, leaving: usize? = none) -> Map<u64, ConnSnapshot> {
+        var out = Map<u64, ConnSnapshot>()
+        for slot in 0..self.connections.len() {
+            if let cx_cb = self.connections[slot] {
+                if let con = cx_cb.value {
+                    if leaving == some(slot) or (not con.gone and not con.closing) {
+                        let snap = self.conn_snapshot(con)
+                        out.insert(snap.handle, snap)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fn bind_net_conn(mut self, con: Connection) -> ConnSnapshot? {
+        let snap = self.conn_snapshot(con)
+        if let d = mut self.driver.value {
+            let prev = d.host.bindings.net_info.take()
+            d.host.bindings.net_info = some(snap)
+            return prev
+        }
+        return none
+    }
+
+    fn bind_net_handshake(mut self, con: Connection, p: ClientIntention) -> ConnSnapshot? {
+        var snap = self.conn_snapshot(con)
+        let hs = HandshakeInfo.of(p)
+        snap.host = hs.host
+        snap.port = hs.port
+        if let d = mut self.driver.value {
+            let prev = d.host.bindings.net_info.take()
+            d.host.bindings.net_info = some(snap)
+            return prev
+        }
+        return none
+    }
+
+    fn restore_net_conn(mut self, prev: own ConnSnapshot?) {
+        if let d = mut self.driver.value {
+            d.host.bindings.net_info = prev
+        }
+    }
+
+    fn write_wire_frame(mut self, con: mut Connection, raw: own List<u8>) {
+        if self.dry != none or con.gone or con.closing { return }
+        self.drain_fast_send(mut con)
+        self.link.sent(con.conn, raw)
+        if self.sending.contain_test or not con.out.push_plain(raw) {
+            con.out.packet(raw)
+            Network.gate_records(mut con)
+        }
+        self.list(mut con)
+    }
+
+    fn apply_frame_ops(mut self, con: mut Connection, now: u64) -> bool {
+        let ops = con.hooks.take_frame_ops()
+        for op in ops {
+            if con.closing or con.gone { return false }
+            match op {
+                FrameOp.EmitOut(raw) => self.write_wire_frame(mut con, raw.copy()),
+                FrameOp.EmitIn(raw) => con.hooks.injected_in.push(raw.copy()),
+                FrameOp.SetEncryption(in_k, in_iv, out_k, out_iv) => {
+                    if con.phase == Phase.Login and not con.codec.is_encrypted() {
+                        con.codec.start_encryption(in_k.copy(), in_iv.copy())
+                        con.out.start_encryption(out_k, out_iv, in_k, in_iv)
+                        self.list(mut con)
+                    }
+                },
+                FrameOp.SetCompression(threshold) => {
+                    con.codec.start_compression(threshold)
+                    con.out.start_compression(threshold)
+                    self.list(mut con)
+                },
+                FrameOp.Disconnect(reason_bytes) => {
+                    self.disconnect_with_reason_bytes(mut con, reason_bytes)
+                    return false
+                },
+                FrameOp.CompleteLogin(profile_bytes) => {
+                    self.complete_translator_login(mut con, profile_bytes, now)
+                    if con.closing { return false }
+                },
+            }
+        }
+        return not con.closing
+    }
+
+    fn drain_injected_in(mut self, con: mut Connection, now: u64) -> bool {
+        while not con.hooks.injected_in.is_empty() {
+            if con.closing or con.gone or con.held { return not con.closing }
+            let raw = con.hooks.injected_in.remove(0)
+            if not self.packet_inner(mut con, raw, now) {
+                return false
+            }
+        }
+        return not con.closing
+    }
+
+    fn active_translator_plugins(self) -> Set<u32> {
+        var out = Set<u32>()
+        for slot in 0..self.connections.len() {
+            if let cx_cb = self.connections[slot] {
+                if let con = cx_cb.value {
+                    if not con.gone and not con.closing {
+                        if let plugin = con.hooks.translator {
+                            out.insert(plugin)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fn disconnect_with_reason_bytes(mut self, con: mut Connection, reason_bytes: List<u8>) {
+        if con.hooks.disconnecting {
+            return
+        }
+        con.hooks.disconnecting = true
+        if con.phase == Phase.Status {
+            return
+        }
+        let reason = decode_disconnect_reason(reason_bytes)
+        if con.phase == Phase.Handshake {
+            let refuse = if let hs = con.hooks.handshake { hs.intention != ClientIntent.Status } else { false }
+            if refuse {
+                self.refuse(mut con, reason)
+            }
+            return
+        }
+        self.disconnect(mut con, reason)
+    }
+
+    fn complete_translator_login(mut self, con: mut Connection, profile_bytes: List<u8>, _now: u64) {
+        if con.phase != Phase.Login or not con.hooks.own_login() or con.login != LoginState.Hello { return }
+        let ok((profile, enter_config)) = parse_login_profile(profile_bytes) else return
+        con.login = LoginState.PreAuth
+        con.name = some(profile.name.copy())
+        con.profile = some(profile.copy())
+        con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+        con.hooks.login_enter_config = enter_config
+        self.logs.push(Entry.info("UUID of player {profile.name} is {profile.id.to_string()}"))
+        self.rpc_activity()
+        if self.plugins_listen(EVENT_PRE_AUTH) {
+            match self.pre_auth(mut con) {
+                PreAuthTurn.Go => {},
+                PreAuthTurn.Refused => {
+                    self.close(mut con)
+                    return
+                },
+                PreAuthTurn.Waits => return,
+            }
+        }
+        self.complete_translator_login_verified(mut con)
+    }
+
+    fn complete_translator_login_verified(mut self, con: mut Connection) {
+        if con.closing or con.gone or con.phase != Phase.Login or not con.hooks.own_login() or con.login != LoginState.PreAuth { return }
+        con.login = LoginState.Verifying
+        self.verify(mut con)
+    }
+
+    fn notify_translator_closed(mut self, con: mut Connection) {
+        if con.hooks.translator == none or con.hooks.close_notified {
+            con.hooks.plugin_state.clear()
+            return
+        }
+        con.hooks.close_notified = true
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let state = phase_protocol_state(con.phase)
+        let prev_info = self.bind_net_conn(con)
+        let prev_client = self.swap_plugins_client(plugin_client(con, state))
+        self.net_hooks.translate_closed_with(mut self.driver.value, con.hooks, state)
+        _ = self.swap_plugins_client(prev_client)
+        self.restore_net_conn(prev_info)
+        con.hooks.plugin_state.clear()
+    }
+
+    fn post_frame_emit(mut self, plugin: u32, connection: u64, direction: u32, raw: own List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) {
+                if direction == DIRECTION_SERVERBOUND {
+                    con.hooks.injected_in.push(raw)
+                    let now = self.handed_at
+                    if not self.drain_injected_in(mut con, now) {
+                        self.close(mut con)
+                    }
+                } else {
+                    self.write_wire_frame(mut con, raw)
+                }
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
+    fn post_conn_state(mut self, plugin: u32, connection: u64, data: List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        if let cx_cb = mut self.connections[slot] {
+            if let con = mut cx_cb.value {
+                if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone {
+                    con.hooks.set_state(plugin, data)
+                }
+            }
+        }
+    }
+
+    fn post_disconnect(mut self, plugin: u32, connection: u64, reason: List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone {
+                self.disconnect_with_reason_bytes(mut con, reason)
+                self.close(mut con)
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
+    fn post_set_encryption(mut self, plugin: u32, connection: u64, in_k: List<u8>, in_iv: List<u8>, out_k: List<u8>, out_iv: List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) and con.phase == Phase.Login and not con.codec.is_encrypted() {
+                con.codec.start_encryption(in_k.copy(), in_iv.copy())
+                con.out.start_encryption(out_k, out_iv, in_k, in_iv)
+                self.list(mut con)
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
+    fn post_set_compression(mut self, plugin: u32, connection: u64, threshold: i32) {
+        if not self.plugin_enabled(usize(plugin)) { return }
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) {
+                con.codec.start_compression(threshold)
+                con.out.start_compression(threshold)
+                self.list(mut con)
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
+    fn post_login_complete(mut self, plugin: u32, connection: u64, profile: List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) and con.hooks.own_login() and con.phase == Phase.Login and con.login == LoginState.Hello {
+                let now = self.handed_at
+                self.complete_translator_login(mut con, profile, now)
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
     /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
-    /// connection `connection`, a `connection` handle, in its state. Gives `bad_handle` for a
     /// non-connection handle, `stale_handle` for a slot or generation that doesn't match a live
     /// connection, `wrong_phase` in handshake, status or a protocol switch, and what
     /// `NetHooks.can_send` gives for the channel (CAL-1565).
@@ -35867,11 +36418,18 @@ impl Network {
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
         // A connection a restart handed over starts in play, past where the handle is set.
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-        self.plugins_client(plugin_client(con, state))
+        let prev_info = self.bind_net_conn(con)
+        let prev_client = self.swap_plugins_client(plugin_client(con, state))
         let result = self.net_hooks.payload_with(mut self.driver.value, mut con.hooks, state, c.channel, c.payload, now_ms)
-        self.plugins_client(0)
+        _ = self.swap_plugins_client(prev_client)
+        self.restore_net_conn(prev_info)
         // Decoding continues on this player before the receive loop restores its slot.
         if state == PROTOCOL_STATE_PLAY { self.expire_player_change(mut con) }
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) {
+            self.close(mut con)
+            return
+        }
         if let step = result {
             self.plugin_step(mut con, step)
         } else {
@@ -35883,11 +36441,19 @@ impl Network {
     // asked. Its payload is there when its first byte says so (CAL-1565).
     fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
         let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
-        self.plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let prev_info = self.bind_net_conn(con)
+        let prev_client = self.swap_plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
         let answered = self.net_hooks.login_answer_with(mut self.driver.value, mut con.hooks, a.transaction_id, payload)
-        self.plugins_client(0)
+        _ = self.swap_plugins_client(prev_client)
+        self.restore_net_conn(prev_info)
         if not answered {
             return false
+        }
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) {
+            self.close(mut con)
+            return true
         }
         self.flush_hooks(mut con)
         return true
@@ -35895,34 +36461,40 @@ impl Network {
 
     // Sends what plugins queued for `con` in its current protocol state, dropping entries for any
     // other state or made during a protocol switch (CAL-1565). No interception sees them, as
-    // they're the plugins' own (CAL-2072).
+    // they're the plugins' own (CAL-2072). Loops while a translator's outbound frame call queues
+    // further outbox packets, bounded to prevent runaway recursion.
     fn flush_hooks(mut self, con: mut Connection) {
-        let allowed = plugin_state(con)
-        for o in con.hooks.take_outbox() {
-            let state = allowed else continue
-            if o.state != state {
-                continue
-            }
-            // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
-            if o.packet {
+        var rounds: usize = 0
+        while not con.hooks.outbox.is_empty() and not con.closing and not con.gone and rounds < 16 {
+            rounds += 1
+            let allowed = plugin_state(con)
+            for o in con.hooks.take_outbox() {
+                if con.closing or con.gone { return }
+                let state = allowed else continue
+                if o.state != state {
+                    continue
+                }
+                // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
+                if o.packet {
+                    self.plugin_bytes = true
+                    self.send_bytes(mut con, o.payload.copy())
+                    self.plugin_bytes = false
+                    continue
+                }
+                let id = match Identifier.parse(o.channel) {
+                    ok(i) => i,
+                    err(_) => continue,
+                }
                 self.plugin_bytes = true
-                self.send_bytes(mut con, o.payload.copy())
+                if o.state == PROTOCOL_STATE_LOGIN {
+                    self.send(mut con, ClientboundCustomQuery { transaction_id: o.transaction, channel: id, payload: o.payload.copy() }, State.Login)
+                } else if o.state == PROTOCOL_STATE_CONFIGURATION {
+                    self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Configuration)
+                } else if o.state == PROTOCOL_STATE_PLAY {
+                    self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
+                }
                 self.plugin_bytes = false
-                continue
             }
-            let id = match Identifier.parse(o.channel) {
-                ok(i) => i,
-                err(_) => continue,
-            }
-            self.plugin_bytes = true
-            if o.state == PROTOCOL_STATE_LOGIN {
-                self.send(mut con, ClientboundCustomQuery { transaction_id: o.transaction, channel: id, payload: o.payload.copy() }, State.Login)
-            } else if o.state == PROTOCOL_STATE_CONFIGURATION {
-                self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Configuration)
-            } else if o.state == PROTOCOL_STATE_PLAY {
-                self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
-            }
-            self.plugin_bytes = false
         }
     }
 
@@ -35973,7 +36545,7 @@ impl Network {
             }
         }
         let threshold = self.settings.compression_threshold
-        let can_fast = self.dry == none and not self.sending.contain_test and threshold >= 0 and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored()
+        let can_fast = self.dry == none and not self.sending.contain_test and threshold >= 0 and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.carried.adopting and not con.player.stats.has_scored()
         if can_fast {
             self.configuration.ensure_compressed(known, threshold)
         }
@@ -84257,6 +84829,9 @@ impl Network {
     fn reads_entity_type(self, con: Connection, kind: i32) -> bool {
         let id = u32.wrap(kind)
         if con.hooks.remap.has(REGISTRY_ENTITY_TYPE) {
+            if con.hooks.remap.is_fallback(REGISTRY_ENTITY_TYPE) {
+                return false
+            }
             return con.hooks.remap.gives(REGISTRY_ENTITY_TYPE, id)
         }
         return self.net_hooks.server_remap.gives(REGISTRY_ENTITY_TYPE, id)
@@ -99405,6 +99980,7 @@ impl Network {
                 var joined = List<usize>()
                 let (directory, snapshot) = self.player_directory(slots, false, mut joined)
                 let worlds = Shared(self.plugin_worlds())
+                let conn_snaps = Shared(self.all_conn_snapshots())
                 var changes = List<(usize, PlayerChange)>()
                 if let d = mut self.driver.value {
                     let id = d.host.plugins[owner].manifest.id.copy()
@@ -99413,6 +99989,7 @@ impl Network {
                     d.host.bindings.worlds = some(worlds)
                     d.host.bindings.levels = some(LentLevels.of(self.levels))
                     d.host.bindings.online = some(directory)
+                    d.host.bindings.conn_snapshots = some(conn_snaps)
                     d.host.bindings.owners = snapshot
                     d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
                     _ = d.host.dispatch_owned_event(EVENT_PLAYER_BREAK_RESULT, SCOPE_GLOBAL, input, id)
@@ -99420,6 +99997,7 @@ impl Network {
                     d.host.bindings.profiles = none
                     d.host.bindings.owners = none
                     d.host.bindings.online = none
+                    d.host.bindings.conn_snapshots = none
                     d.host.bindings.levels = none
                     d.host.bindings.worlds = none
                     changes = d.host.player_changes.copy()
@@ -101326,7 +101904,7 @@ impl Network {
                 // they go through `send_bytes` as plain packets, never left to a codec thread to
                 // send nor taken from a copy translated for another client. Asked again for each
                 // chunk, as a call for what was sent before it may have turned one on (CAL-2072).
-                let hooked_chunks = self.net_hooks.out_version != 0 and self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play))
+                let hooked_chunks = con.hooks.translator != none or (self.net_hooks.out_version != 0 and self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play)))
                 let private_chunk = private_chunks or hooked_chunks or faked
                 // A client sent custom blocks as vanilla ones, with no IDs of its own, is sent the
                 // copy the first such client's packet was translated to, while it's kept.
@@ -131876,6 +132454,7 @@ impl Network {
         var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
         var by: u32? = none
+        let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(worlds))
             d.host.bindings.levels = some(LentLevels.of(self.levels))
@@ -131884,6 +132463,7 @@ impl Network {
             d.host.bindings.draws = some(draws)
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory.copy())
+            d.host.bindings.conn_snapshots = some(conn_snaps)
             for player in directory.value {
                 if player.info.player != raw { continue }
                 d.host.bindings.region = player.region
@@ -131903,6 +132483,7 @@ impl Network {
             d.host.bindings.region_entities = none
             drawn = d.host.bindings.draws.take()
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
@@ -147672,6 +148253,7 @@ impl Network {
     }
 
     fn lost_with(mut self, con: mut Connection, journal_fresh: bool) -> bool {
+        self.notify_translator_closed(mut con)
         if con.handled {
             return journal_fresh
         }
@@ -148228,7 +148810,14 @@ impl Network {
             match self.intercept_out(mut con, sent_now.1, shown, client_ids) {
                 some(kept) => kept,
                 none => {
-                    // What the plugins sent goes in its place.
+                    // What the plugins sent goes in its place, after any frame ops.
+                    if not con.hooks.frame_ops.is_empty() {
+                        let now = self.handed_at
+                        if not self.apply_frame_ops(mut con, now) {
+                            self.close(mut con)
+                            return
+                        }
+                    }
                     self.flush_hooks(mut con)
                     return
                 },
@@ -148239,6 +148828,13 @@ impl Network {
                 // A custom block entity's that a vanilla client isn't sent, with what an
                 // interception sent in its place.
                 ok(bytes) => if bytes.is_empty() {
+                    if not con.hooks.frame_ops.is_empty() {
+                        let now = self.handed_at
+                        if not self.apply_frame_ops(mut con, now) {
+                            self.close(mut con)
+                            return
+                        }
+                    }
                     if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
                         self.flush_hooks(mut con)
                     }
@@ -148250,12 +148846,26 @@ impl Network {
                     // A plugin's replacement the client's IDs can't be put in: the packet as it
                     // was, said once per interception.
                     let original = unhooked else {
+                        if not con.hooks.frame_ops.is_empty() {
+                            let now = self.handed_at
+                            if not self.apply_frame_ops(mut con, now) {
+                                self.close(mut con)
+                                return
+                            }
+                        }
                         self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
                         return
                     }
                     if let state = out_state(con) { self.net_hooks.unmapped(mut self.driver.value, state, u32.wrap(sent_now.1)) }
                     match client_packet(con.hooks, self.net_hooks, con.outbound, original, self.packet_items, self.streams) {
                         ok(bytes) => if bytes.is_empty() {
+                            if not con.hooks.frame_ops.is_empty() {
+                                let now = self.handed_at
+                                if not self.apply_frame_ops(mut con, now) {
+                                    self.close(mut con)
+                                    return
+                                }
+                            }
                             if not con.hooks.outbox.is_empty() {
                                 self.flush_hooks(mut con)
                             }
@@ -148264,6 +148874,13 @@ impl Network {
                             bytes
                         },
                         err(again) => {
+                            if not con.hooks.frame_ops.is_empty() {
+                                let now = self.handed_at
+                                if not self.apply_frame_ops(mut con, now) {
+                                    self.close(mut con)
+                                    return
+                                }
+                            }
                             self.unwritten(mut con, sent_now.0, sent_now.1, again.message)
                             return
                         },
@@ -148280,15 +148897,50 @@ impl Network {
                 if reset.objective == none { reset_holder = some(reset.owner) }
             }
         }
-        if not unreplayed {
-            self.link.sent(con.conn, outgoing)
+        var wire_out = outgoing
+        var translated_drop = false
+        var ran_translator = false
+        if con.hooks.translator != none and not unreplayed {
+            var tr = Reader.new(wire_out.copy())
+            if let ok(pid_i32) = tr.varint() {
+                let state = out_frame_state(con)
+                let body = tr.rest()
+                con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+                let prev_info = self.bind_net_conn(con)
+                let prev_client = self.swap_plugins_client(plugin_client(con, state))
+                let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, state, DIRECTION_CLIENTBOUND, u32.wrap(pid_i32), body)
+                _ = self.swap_plugins_client(prev_client)
+                self.restore_net_conn(prev_info)
+                ran_translator = true
+                match res {
+                    FrameResult.Disabled => {
+                        self.close(mut con)
+                        return
+                    },
+                    FrameResult.Dropped => translated_drop = true,
+                    FrameResult.Replaced(new_pid, new_body) => wire_out = packet_bytes(new_pid, new_body),
+                    FrameResult.Pass(_) => {},
+                }
+            }
         }
-        con.last_sent = sent_now
-        if self.sending.contain_test or not con.out.push_plain(outgoing) {
-            con.out.packet(outgoing)
-            Network.gate_records(mut con)
+        if not translated_drop and not con.hooks.has_disconnect_op() {
+            if not unreplayed {
+                self.link.sent(con.conn, wire_out)
+            }
+            con.last_sent = sent_now
+            if self.sending.contain_test or not con.out.push_plain(wire_out) {
+                con.out.packet(wire_out)
+                Network.gate_records(mut con)
+            }
+            self.list(mut con)
         }
-        self.list(mut con)
+        if ran_translator or not con.hooks.frame_ops.is_empty() {
+            let now = self.handed_at
+            if not self.apply_frame_ops(mut con, now) {
+                self.close(mut con)
+                return
+            }
+        }
         if not display_blocks.is_empty() { self.changed_type_blocks(mut con, display_blocks) }
         if let key = display_evicted {
             match key {
@@ -148296,8 +148948,8 @@ impl Network {
                 DisplayKey.Entity(id) => self.sync_type_entity(mut con, id),
             }
         }
-        // What an interception sent, after the packet (CAL-2072).
-        if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
+        // What an interception or translator sent, after the packet (CAL-2072).
+        if (self.net_hooks.out_version != 0 or ran_translator) and not plugins_own and not con.hooks.outbox.is_empty() {
             self.flush_hooks(mut con)
         }
         if let who = reset_holder {
@@ -148331,7 +148983,10 @@ impl Network {
         }
         let body = r.rest()
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-        let kept = self.net_hooks.intercept_out_with(mut self.driver.value, mut con.hooks, state, u32.wrap(pid), body) else return none
+        let prev_info = self.bind_net_conn(con)
+        let kept_opt = self.net_hooks.intercept_out_with(mut self.driver.value, mut con.hooks, state, u32.wrap(pid), body)
+        self.restore_net_conn(prev_info)
+        let kept = kept_opt else return none
         if not self.net_hooks.replaced_last() {
             return some((packet, none))
         }
@@ -148459,10 +149114,16 @@ impl Network {
             values.insert("fields", PluginTag.Compound(fields))
             var input = List<u8>()
             encode_plugin_tag(PluginTag.Compound(values), mut input)
+            var conn_snaps = self.all_conn_snapshots()
+            let cur_snap = self.conn_snapshot(con)
+            conn_snaps.insert(cur_snap.handle, cur_snap)
+            let shared_snaps = Shared(conn_snaps)
             if let d = mut self.driver.value {
+                d.host.bindings.conn_snapshots = some(shared_snaps)
                 d.host.client = player
                 _ = d.host.call(owner, "dialog", SCOPE_GLOBAL, PluginBudget.Client, CALL_KIND_DIALOG, object_handle(id).raw, input)
                 d.host.client = 0
+                d.host.bindings.conn_snapshots = none
             }
             return
         }
@@ -155242,11 +155903,14 @@ impl Network {
                 if let ok(bytes) = frame_event(fields) { input = bytes }
             }
         }
+        let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             let client = d.host.client
             d.host.client = 0
+            d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.new_tick()
             _ = d.host.dispatch_event(event, SCOPE_GLOBAL, input)
+            d.host.bindings.conn_snapshots = none
             d.host.client = client
         }
         self.queue_plugin_writes()
@@ -155969,12 +156633,14 @@ impl Admin for Network {
         var skipped = false
         var plugin = String()
         var pending = List<(usize, PlayerChange)>()
+        let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             plugin = d.host.plugins[owner].manifest.id.copy()
             d.host.bindings.worlds = some(Shared(view.worlds.copy()))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory)
+            d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.client = RPC_CLIENT | u64(u32.wrap(client))
             let out = d.host.call(owner, String("rpc"), SCOPE_GLOBAL, PluginBudget.Client, CALL_KIND_RPC, handle, input, slot: SLOT_RPC)
             d.host.client = 0
@@ -155986,6 +156652,7 @@ impl Admin for Network {
             }
             d.host.bindings.inventories = none
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
@@ -156435,7 +157102,6 @@ impl Network {
             return
         }
         self.server_stopping()
-        self.stop_plugins(false)
         self.halted = true
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))
@@ -156464,7 +157130,18 @@ impl Network {
             con.handled = true
             self.put_conn(slot, con)
         }
+        // Send restart cookies, transfers and disconnect notices while translator plugins are
+        // still enabled so they translate cleanly to each client's protocol, then notify any
+        // remaining un-notified translated connections and stop plugins before saving the world.
         _ = self.restart_transfers(reason, target)
+        for slot in 0..self.connections.len() {
+            var con = self.take_conn(slot) else continue
+            if con.hooks.translator != none and not con.hooks.close_notified {
+                self.notify_translator_closed(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+        self.stop_plugins(false)
         // The world saved as `stop` saves it, without the players, who went with what they
         // ride and their pearls.
         if self.pregen_touched {
@@ -157134,6 +157811,9 @@ fn removed_entity_ids(packet: List<u8>) -> List<i32> {
 // Whether a plugin's interception on for `con` intercepts the packet `pid` it's sent now, which
 // `send_bytes` runs it on (CAL-2072). With no clientbound interception, one test.
 fn hooked_out(hooks: NetHooks, con: Connection, pid: i32) -> bool {
+    if con.hooks.translator != none {
+        return true
+    }
     if hooks.out_version == 0 {
         return false
     }
@@ -157150,6 +157830,39 @@ fn out_state(con: Connection) -> u32? {
         State.Play => some(PROTOCOL_STATE_PLAY),
         _ => none,
     }
+}
+
+fn phase_protocol_state(phase: Phase) -> u32 {
+    return match phase {
+        Phase.Handshake => PROTOCOL_STATE_HANDSHAKE,
+        Phase.Status => PROTOCOL_STATE_STATUS,
+        Phase.Login => PROTOCOL_STATE_LOGIN,
+        Phase.Configuration => PROTOCOL_STATE_CONFIGURATION,
+        Phase.Play => PROTOCOL_STATE_PLAY,
+    }
+}
+
+fn out_frame_state(con: Connection) -> u32 {
+    return match con.outbound {
+        State.Status => PROTOCOL_STATE_STATUS,
+        State.Login => PROTOCOL_STATE_LOGIN,
+        State.Configuration => PROTOCOL_STATE_CONFIGURATION,
+        State.Play => PROTOCOL_STATE_PLAY,
+        State.Handshake => phase_protocol_state(con.phase),
+    }
+}
+
+fn decode_disconnect_reason(reason_bytes: List<u8>) -> Component {
+    if not reason_bytes.is_empty() {
+        var at: usize = 0
+        var accounter = Accounter.new(2097152, 512)
+        if let ok(tag) = read_any(reason_bytes, mut at, mut accounter) {
+            if let ok(c) = Component.from_nbt(tag) {
+                return c
+            }
+        }
+    }
+    return Component.translatable("multiplayer.disconnect.generic", [])
 }
 
 // Whether `con` is the connection of one of `viewers`.
@@ -158974,6 +159687,25 @@ fn plugin_rank_and_signed_chat() {
     assert(server.world.scoreboard.team("Steve") == none)
     server.player_change(0, PlayerChange.Remove("blue"))
     assert(not server.world.scoreboard.teams.contains("blue"))
+}
+
+@test
+fn replay_keeps_block_updates_from_an_empty_dimension() {
+    let net = Net.new()!
+    var recording = Link.record(net)
+    let tape = recording.take_log()
+    let pos = ChunkPos { x: 2, z: -2 }
+    var links: List<(Link, bool)> = [(Link.replay(tape)!, true), (recording, true), (Link.live(net), false)]
+    while let (link, retained) = links.pop() {
+        let (fixture, _, _) = connected_server(net)
+        var server = fixture
+        server.link = link
+        server.track_level_block_changes(1, false, false)
+        assert(not server.levels[1].has_held_changes())
+        assert(not server.levels[1].sendable(pos))
+        server.levels[1].block_updated_from_air(32, 38, -31)
+        assert(server.levels[1].has_held_changes() == retained, "recording and replay must both retain unwatched block updates")
+    }
 }
 
 @test

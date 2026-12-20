@@ -20,7 +20,7 @@ const STATUS_INTERNAL: i32 = -19
 /// anything else and refuses another major version (D35).
 @export_c("calcite_v1_plugin_abi")
 fn plugin_abi() -> u32 {
-    return 0x10002
+    return 0x10003
 }
 
 fn wire_bool(b: bool) -> u32 {
@@ -1644,7 +1644,7 @@ pub fn virtual_destroy(ctx: u64, object: u64) -> i32 {
 extern "C" fn calcite_v1_async_http(ctx: u64, request_ptr: *const u8, request_len: usize, callback: u32, out: *u64) -> i32
 
 /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
-/// callback may start one.
+/// callback and a translator plugin's login `frame` calls (excluding `closed`) may start one.
 pub fn async_http(ctx: u64, request: List<u8>, callback: u32, out: mut u64) -> i32 {
     var cell: [u64; 1] = [0]
     let status = unsafe { calcite_v1_async_http(ctx, request.as_ptr(), request.len(), callback, cell.as_mut_ptr()) }
@@ -1673,7 +1673,8 @@ pub fn async_file(ctx: u64, op: u32, path: String, data: List<u8>, callback: u32
 extern "C" fn calcite_v1_async_sql(ctx: u64, sql_ptr: *const u8, sql_len: usize, params_ptr: *const u8, params_len: usize, callback: u32, out: *u64) -> i32
 
 /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth
-/// provider's login callback may start one.
+/// provider's login callback and a translator plugin's login `frame` calls (excluding `closed`) may
+/// start one.
 pub fn async_sql(ctx: u64, sql: String, params: List<u8>, callback: u32, out: mut u64) -> i32 {
     var cell: [u64; 1] = [0]
     let status = unsafe { calcite_v1_async_sql(ctx, sql.as_ptr(), sql.len(), params.as_ptr(), params.len(), callback, cell.as_mut_ptr()) }
@@ -2807,4 +2808,191 @@ pub fn try_break_as_player(ctx: u64, player: u64, world: u64, pos: List<u8>, exp
         out = cell[0]
     }
     return status
+}
+
+/// The raw import of `connection_translate`.
+@import_module("calcite_v1", "connection_translate")
+extern "C" fn calcite_v1_connection_translate(ctx: u64, connection: u64, client_protocol: i32, flags: u32) -> i32
+
+/// Claims exclusive raw-frame translation for the current connection during its handshake packet
+/// call. Once claimed, every inbound frame in status, login, configuration and play goes to this
+/// plugin as a `frame` call before Calcite decodes it, and every outbound frame Calcite sends goes
+/// to this plugin as a `frame` call after encoding (including observe-only and state-transition
+/// packets). Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` outside a handshake packet call,
+/// `bad_argument` for a non-positive protocol or unknown flag bit, `conflict` if another plugin
+/// already claimed the connection, and `stale_handle` for another connection.
+pub fn connection_translate(ctx: u64, connection: u64, client_protocol: i32, flags: u32) -> i32 {
+    return unsafe { calcite_v1_connection_translate(ctx, connection, client_protocol, flags) }
+}
+
+/// The raw import of `frame_replace`.
+@import_module("calcite_v1", "frame_replace")
+extern "C" fn calcite_v1_frame_replace(ctx: u64, packet: u32, data_ptr: *const u8, data_len: usize) -> i32
+
+/// Replaces both the packet ID and body of the current `frame` call's packet. Inbound replacements
+/// are decoded by Calcite as a serverbound packet of the new ID; outbound replacements are written
+/// directly to the client wire without observe-only or server packet-ID restrictions. Returns
+/// `wrong_phase` outside a serverbound or clientbound `frame` call, `bad_argument` for a packet ID
+/// over `0x7FFFFFFF` or a body over 2 MiB, and `budget_exceeded` past the call's 8 MiB change
+/// limit.
+pub fn frame_replace(ctx: u64, packet: u32, data: List<u8>) -> i32 {
+    return unsafe { calcite_v1_frame_replace(ctx, packet, data.as_ptr(), data.len()) }
+}
+
+/// The raw import of `frame_emit`.
+@import_module("calcite_v1", "frame_emit")
+extern "C" fn calcite_v1_frame_emit(ctx: u64, connection: u64, direction: u32, packet: u32, data_ptr: *const u8, data_len: usize) -> i32
+
+/// Emits a raw protocol frame on a connection this plugin claimed with `connection_translate`.
+/// `clientbound` frames go directly to the client wire in call order with
+/// `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed
+/// directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope,
+/// the frame is applied on the network thread. Returns `denied` if this plugin did not claim the
+/// connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider calls,
+/// `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB,
+/// `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change
+/// limit.
+pub fn frame_emit(ctx: u64, connection: u64, direction: u32, packet: u32, data: List<u8>) -> i32 {
+    return unsafe { calcite_v1_frame_emit(ctx, connection, direction, packet, data.as_ptr(), data.len()) }
+}
+
+/// The raw import of `connection_state_read`.
+@import_module("calcite_v1", "connection_state_read")
+extern "C" fn calcite_v1_connection_state_read(ctx: u64, connection: u64, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Reads this plugin's private per-connection byte buffer stored on `connection`, or returns empty
+/// bytes if none has been written. State is isolated per plugin and freed automatically when the
+/// connection closes.
+pub fn connection_state_read(ctx: u64, connection: u64, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_connection_state_read(ctx, connection, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `connection_state_write`.
+@import_module("calcite_v1", "connection_state_write")
+extern "C" fn calcite_v1_connection_state_write(ctx: u64, connection: u64, data_ptr: *const u8, data_len: usize) -> i32
+
+/// Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB; empty
+/// clears it). Visible immediately to later reads in the same call and persists across calls on
+/// that connection until disconnected. Returns `wrong_phase` on `closed` or auth-provider calls.
+pub fn connection_state_write(ctx: u64, connection: u64, data: List<u8>) -> i32 {
+    return unsafe { calcite_v1_connection_state_write(ctx, connection, data.as_ptr(), data.len()) }
+}
+
+/// The raw import of `connection_protocol_set`.
+@import_module("calcite_v1", "connection_protocol_set")
+extern "C" fn calcite_v1_connection_protocol_set(ctx: u64, connection: u64, protocol: i32) -> i32
+
+/// Sets the client protocol version recorded on the current connection, which `connection_info`
+/// reports and online-mode X25519 session key derivation uses in login. Returns `denied` in
+/// `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`,
+/// `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, auth-provider calls,
+/// after login encryption starts, or in configuration/play, and `stale_handle` for another
+/// connection.
+pub fn connection_protocol_set(ctx: u64, connection: u64, protocol: i32) -> i32 {
+    return unsafe { calcite_v1_connection_protocol_set(ctx, connection, protocol) }
+}
+
+/// The raw import of `connection_info`.
+@import_module("calcite_v1", "connection_info")
+extern "C" fn calcite_v1_connection_info(ctx: u64, connection: u64, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the
+/// live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int),
+/// `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte),
+/// `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if
+/// disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port`
+/// (Int), `peer_ip` (String) and `peer_port` (Int).
+pub fn connection_info(ctx: u64, connection: u64, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_connection_info(ctx, connection, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `connection_disconnect`.
+@import_module("calcite_v1", "connection_disconnect")
+extern "C" fn calcite_v1_connection_disconnect(ctx: u64, connection: u64, reason_ptr: *const u8, reason_len: usize) -> i32
+
+/// Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet
+/// (`login_disconnect` in handshake login/transfer or login, `disconnect` in configuration or play,
+/// or closing cleanly in status or before a handshake arrives). Allows plugins to replace Calcite's
+/// default incompatible-version refusal. Returns `denied` in `PRIORITY_OBSERVE` and `wrong_phase`
+/// on `closed`, auth-provider calls, or while already translating a disconnect packet.
+pub fn connection_disconnect(ctx: u64, connection: u64, reason: List<u8>) -> i32 {
+    return unsafe { calcite_v1_connection_disconnect(ctx, connection, reason.as_ptr(), reason.len()) }
+}
+
+/// The raw import of `connection_set_encryption`.
+@import_module("calcite_v1", "connection_set_encryption")
+extern "C" fn calcite_v1_connection_set_encryption(ctx: u64, connection: u64, keys_ptr: *const u8, keys_len: usize) -> i32
+
+/// Activates AES-128-CFB8 transport encryption on a connection this plugin claimed with
+/// `connection_translate`, in exact call order with `frame_emit`. Pass 16 bytes for symmetric
+/// pre-26.4 encryption (`in_key = in_iv = out_key = out_iv = secret`), or 64 bytes (`in_key[16] ||
+/// in_iv[16] || out_key[16] || out_iv[16]`) for split-key 26.4+ encryption. Returns `denied` if
+/// this plugin did not claim the connection, `bad_argument` for any other length, and `wrong_phase`
+/// outside login or if encryption is already active.
+pub fn connection_set_encryption(ctx: u64, connection: u64, keys: List<u8>) -> i32 {
+    return unsafe { calcite_v1_connection_set_encryption(ctx, connection, keys.as_ptr(), keys.len()) }
+}
+
+/// The raw import of `connection_set_compression`.
+@import_module("calcite_v1", "connection_set_compression")
+extern "C" fn calcite_v1_connection_set_compression(ctx: u64, connection: u64, threshold: i32) -> i32
+
+/// Sets zlib wire compression on a connection this plugin claimed with `connection_translate`, in
+/// exact call order with `frame_emit`. Pass a nonnegative byte threshold to enable compression, or
+/// -1 to disable it. Returns `denied` if this plugin did not claim the connection and
+/// `bad_argument` for a threshold below -1.
+pub fn connection_set_compression(ctx: u64, connection: u64, threshold: i32) -> i32 {
+    return unsafe { calcite_v1_connection_set_compression(ctx, connection, threshold) }
+}
+
+/// The raw import of `connection_login_complete`.
+@import_module("calcite_v1", "connection_login_complete")
+extern "C" fn calcite_v1_connection_login_complete(ctx: u64, connection: u64, profile_ptr: *const u8, profile_len: usize) -> i32
+
+/// Completes login for a connection this plugin claimed with `connection_translate` and
+/// `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (`pre_auth`, bans, whitelist,
+/// max players, `player_login` event and duplicate-login handling) without sending 26.4.1 login
+/// packets, then enters configuration immediately (default) or waits in `ProtocolSwitching` for
+/// `login_acknowledged` when `enter_configuration` is 0. Returns `denied` if this plugin did not
+/// claim the connection with `own_login` or in `PRIORITY_OBSERVE`, `wrong_phase` outside login, on
+/// `closed`, or if login completion was already started, and `bad_argument` for an invalid profile
+/// compound (over 1 MiB, invalid username, over 16 properties, or property
+/// `name`/`value`/`signature` over 64/32767/1024 UTF-16 units).
+pub fn connection_login_complete(ctx: u64, connection: u64, profile: List<u8>) -> i32 {
+    return unsafe { calcite_v1_connection_login_complete(ctx, connection, profile.as_ptr(), profile.len()) }
+}
+
+/// The raw import of `registry_remap_fallback`.
+@import_module("calcite_v1", "registry_remap_fallback")
+extern "C" fn calcite_v1_registry_remap_fallback(ctx: u64, connection: u64, registry: u32, mapping_ptr: *const u8, mapping_len: usize) -> i32
+
+/// Sets a many-to-one outbound fallback mapping for one registry on the current connection,
+/// allowing multiple server IDs to map onto the same client ID (for example mapping newer blocks to
+/// stone). Replaces any existing bijective or fallback mapping on that registry. For `block`, pairs
+/// are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are
+/// `(server_id, client_id)`. An empty mapping clears an active fallback without disturbing a
+/// bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` in
+/// non-handshake packet hooks, `closed`, or auth-provider calls, `bad_argument` for an unknown
+/// registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and
+/// `stale_handle` for another connection.
+pub fn registry_remap_fallback(ctx: u64, connection: u64, registry: u32, mapping: List<u8>) -> i32 {
+    return unsafe { calcite_v1_registry_remap_fallback(ctx, connection, registry, mapping.as_ptr(), mapping.len()) }
 }
