@@ -293,6 +293,8 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"weather_change"` roda na instância global com o orçamento de tick do servidor antes de a chuva ou o trovão mudar pelo ciclo do clima, por um comando, pelas configurações de mundo de um plugin ou pelo sono. Cancelar mantém os indicadores anteriores; o ciclo natural ainda avança seus temporizadores e consome os mesmos valores aleatórios. `raining` e `thundering` podem ser editados. Mudanças só nos temporizadores não disparam o evento.
 
+`/weather` altera o clima compartilhado e informa o Overworld. Se for cancelado, o comando falha sem mensagem de sucesso e `execute store success` grava `0`. Se um handler trocar tempo limpo com duração definida por chuva ou trovão, o novo clima usa a duração solicitada.
+
 O evento `"piston_move"` roda na região do pistão antes de ele estender ou retrair. `blocks` lista as posições originais dos blocos que o pistão empurraria ou puxaria, não dos que quebraria. Cancelar o evento impede o movimento.
 
 ### Servidor {#server}

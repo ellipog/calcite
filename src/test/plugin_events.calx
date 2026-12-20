@@ -40,7 +40,7 @@ import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import std.time.{Instant}
-import test.support.hostile.{Client, Rig, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.hostile.{Client, Rig, answer as console_answer, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.loopback
 import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
 import test.support.plugin_player_input_events.{input_events, input_events_child}
@@ -48,7 +48,7 @@ import world.digging.{START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
 const MIXED: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -78,8 +78,16 @@ pub fn weather(ctx: GlobalCtx, given: Event) ! AbiError {
     let raining: bool = e.get("raining") ?? false
     let thundering: bool = e.get("thundering") ?? false
     if world == 0 { fail AbiError { code: -1 } }
+    assert((try ctx.world_name(World { raw: world })) == "minecraft:overworld")
     if thundering { try Event.cancel(ctx, true) }
     else if raining { try e.set(ctx, "thundering", true) }
+    else if (try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "clear")).is_empty() {
+        try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "clear", [10, 0])
+    } else {
+        try ctx.data_remove(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "clear")
+        try e.set(ctx, "raining", true)
+        try e.set(ctx, "thundering", true)
+    }
     try ctx.log(LOG_LEVEL_INFO, "weather {raining} {thundering}")
 }
 
@@ -3546,6 +3554,14 @@ fn weather_events(dir: String) {
     _ = logged(mut rig)
     rig.console("weather clear 1t")
     assert(logged(mut rig) == "", "timer-only edit fired weather_change")
+    rig.console("scoreboard objectives add weather_veto dummy")
+    rig.console("scoreboard players set veto weather_veto 99")
+    let veto = console_answer(mut rig, "execute in minecraft:the_nether store success score veto weather_veto run weather thunder 1t")
+    assert(not veto.contains("Set the weather"), veto)
+    let stored = console_answer(mut rig, "scoreboard players get veto weather_veto")
+    assert(stored.contains("has 0"), stored)
+    assert(weather_flags(rig.server) == (false, false), "vetoed Nether command committed")
+    assert(logged(mut rig) == "weather true true", "Nether command did not dispatch for Overworld")
     rig.console("weather thunder 1t")
     assert(weather_flags(rig.server) == (false, false), "cancelled thunder committed")
     assert(logged(mut rig) == "weather true true", "wrong cancelled weather proposal")
@@ -3556,6 +3572,14 @@ fn weather_events(dir: String) {
     let flags = weather_flags(rig.server)
     let notices = logged(mut rig)
     assert(flags == (false, false) and notices == "weather false false", "natural transition: {flags}, {notices}")
+    rig.console("weather rain 10t")
+    assert(weather_flags(rig.server) == (true, true), "weather edit setup did not start thunder")
+    rig.console("execute in minecraft:the_nether run weather clear 3t")
+    assert(weather_flags(rig.server) == (true, true), "timed clear was not edited to thunder")
+    rig.tick_n(2)
+    assert(weather_flags(rig.server) == (true, true), "edited thunder did not retain the requested duration")
+    rig.tick()
+    assert(weather_flags(rig.server) == (false, false), "edited thunder did not expire after the requested duration")
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir, "weather.log"), rig.server.take_log())!
@@ -3717,7 +3741,7 @@ pub fn main() {
             let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
             make_dir_all(plugins.copy())!
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-            build(dir, calx, "zeta", MIXED, "", wasm)
+            build(dir, calx, "zeta", MIXED, "", wasm, "\"events\", \"persistence\"")
             build(dir, calx, "alpha", LEGACY, "[dependencies]\nzeta = \"*\"", wasm)
         }
         if let root = publish {

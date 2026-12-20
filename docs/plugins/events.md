@@ -293,6 +293,8 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"weather_change"` runs in the global instance on the server's tick budget before rain or thunder changes, whether from the weather cycle, a command, a plugin's world settings, or sleeping. Cancelling keeps the previous flags; the natural cycle still advances its timers and consumes the same random draws. Editing `raining` or `thundering` changes the flags applied. Timer-only changes do not fire the event.
 
+`/weather` changes shared weather and reports the Overworld. Cancelling it fails the command without a success message, and `execute store success` stores `0`. If a handler changes a timed clear to rain or thunder, the new weather uses the requested duration.
+
 The `"piston_move"` event runs in the piston's region before an extension or retraction. `blocks` lists the original positions of the blocks the piston would push or pull, not blocks it would break. Cancelling stops the movement.
 
 ### Server
