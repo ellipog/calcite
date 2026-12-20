@@ -379,6 +379,7 @@ pub unsafe fn interpolate_from(
 // Elementwise SIMD volume ops (bit-exact IEEE-754 f32)
 // ============================================================================
 
+@inline
 pub unsafe fn f32_add(dst: *f32, src: *const f32, n: usize) {
     unsafe {
         var i = 0usize
@@ -1489,6 +1490,112 @@ pub unsafe fn sface_read(
             }
         }
         return 1
+    }
+}
+
+pub unsafe fn sface_read4(
+    meta_addr: usize, vals_addr: usize,
+    ny: i32, stride: i32, n: i32,
+    wp: usize, wk: i64,
+    ep: usize, ek: i64,
+    np: usize, nk: i64,
+    sp: usize, sk: i64,
+    out: *f32
+) -> i32 {
+    if n <= 0 or n > 9 or ny <= 0 or ny > 130 { return 0 }
+    unsafe {
+        let meta = meta_addr.to_ptr<u64>()
+        let vals = vals_addr.to_ptr<f32>()
+        let places: [usize; 4] = [wp, ep, np, sp]
+        let keys: [i64; 4] = [wk, ek, nk, sk]
+        let p_places = places.as_ptr()
+        let p_keys = keys.as_ptr()
+        var s1s: [u64; 4] = uninit()
+        let p_s1 = s1s.as_mut_ptr()
+        var cand = 0
+        var d = 0usize
+        while d < 4usize {
+            let m_idx = p_places.read_at(d) << 3usize
+            let s1 = meta.add(m_idx).atomic_load_acquire()
+            if (s1 & 1u64) == 0u64 {
+                let cur_key = i64.wrap(meta.add(m_idx + 1usize).atomic_load_relaxed())
+                let cur_vy = i32.wrap(meta.add(m_idx + 2usize).atomic_load_relaxed())
+                if cur_key == p_keys.read_at(d) and cur_vy >= ny {
+                    p_s1.write_at(d, s1)
+                    cand = cand | (1 << i32.wrap(d))
+                }
+            }
+            d += 1usize
+        }
+        if cand == 0 { return 0 }
+        if n == 1 {
+            if (cand & 1) != 0 {
+                cand = 1
+            } else if (cand & 2) != 0 {
+                cand = 2
+            } else if (cand & 4) != 0 {
+                cand = 4
+            } else {
+                cand = 8
+            }
+        }
+        let per = usize.wrap((4 * n * stride + 15) & (~15))
+        let col = usize.wrap(ny)
+        // Copy each candidate directly into disjoint cells of `out` so a torn
+        // read on one face cannot overwrite a corner belonging to another.
+        if (cand & 1) != 0 {
+            let src = vals.add(wp * per + usize.wrap(n * stride))
+            var z = 0
+            while z < n {
+                out.add(usize.wrap(z * n) * col).copy_from(src.add(usize.wrap(z * stride)), col)
+                z += 1
+            }
+        }
+        if (cand & 2) != 0 {
+            let src = vals.add(ep * per)
+            var z = 0
+            while z < n {
+                out.add(usize.wrap(z * n + (n - 1)) * col).copy_from(src.add(usize.wrap(z * stride)), col)
+                z += 1
+            }
+        }
+        let nx0 = if (cand & 1) != 0 { 1 } else { 0 }
+        let nx1 = if (cand & 2) != 0 { n - 1 } else { n }
+        if (cand & 4) != 0 {
+            let src = vals.add(np * per + usize.wrap(3 * n * stride))
+            var x = nx0
+            while x < nx1 {
+                out.add(usize.wrap(x) * col).copy_from(src.add(usize.wrap(x * stride)), col)
+                x += 1
+            }
+        }
+        if (cand & 8) != 0 {
+            let src = vals.add(sp * per + usize.wrap(2 * n * stride))
+            var x = nx0
+            while x < nx1 {
+                out.add(usize.wrap((n - 1) * n + x) * col).copy_from(src.add(usize.wrap(x * stride)), col)
+                x += 1
+            }
+        }
+        fence_acquire()
+        var valid = 0
+        d = 0usize
+        while d < 4usize {
+            let bit = 1 << i32.wrap(d)
+            if (cand & bit) != 0 {
+                let m_idx = p_places.read_at(d) << 3usize
+                let s2 = meta.add(m_idx).atomic_load_relaxed()
+                if p_s1.read_at(d) == s2 {
+                    valid = valid | bit
+                }
+            }
+            d += 1usize
+        }
+        // If west or east tore, north/south skipped that corner column, so drop them too.
+        if ((cand & 1) != 0 and (valid & 1) == 0) or ((cand & 2) != 0 and (valid & 2) == 0) {
+            valid = valid & (~(4 | 8))
+        }
+        return valid
     }
 }
 

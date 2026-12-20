@@ -61,6 +61,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 有 `world_write` 权限时，全局插件还可修改指定世界的 PvP（`world_set_pvp`）、生物生成规则（`world_set_spawning`）、难度（`world_set_difficulty`）、默认时钟（`world_set_time`）和天气（`world_set_weather`）。这些更改也会在调用成功后的刻屏障处应用。
 
+`terrain_block_get` 和 `terrain_top_y` 可查询调用区域以外的目标。区块尚不完整时返回 `pending`，且不会加载区块。具有 `world_write` 时，`terrain_request` 可在不移动玩家的情况下排入临时加载票据。请在之后的刻重新查询。
+
 ## 方块 {#blocks}
 
 写入接受 [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。

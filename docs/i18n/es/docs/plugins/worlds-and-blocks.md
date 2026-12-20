@@ -61,6 +61,8 @@ Desde un contexto global, usa `world_border(world)` para leer el centro, los di�
 
 Con `world_write`, un plugin global también puede cambiar el combate entre jugadores (`world_set_pvp`), la regla de aparición de criaturas (`world_set_spawning`), la dificultad (`world_set_difficulty`), el reloj predeterminado (`world_set_time`) y el clima (`world_set_weather`) del mundo seleccionado. Los cambios también se aplican en la barrera del tick tras una llamada exitosa.
 
+`terrain_block_get` y `terrain_top_y` pueden consultar un destino fuera de la región de la llamada. Devuelven `pending` hasta que el chunk esté completo, sin cargarlo. Con `world_write`, `terrain_request` encola un ticket temporal sin mover al jugador. Vuelve a consultar en un tick posterior.
+
 ## Bloques {#blocks}
 
 Las escrituras reciben flags [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate), como `setBlock` de vanilla. El valor habitual es `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. Las escrituras requieren `world_write`.

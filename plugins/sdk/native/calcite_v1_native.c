@@ -1823,4 +1823,28 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
     return t->inventory_close_virtual(t->host, ctx, player, view);
 }
 
+int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 224u || (size_t)t->struct_size < offsetof(CalciteHostV1, terrain_block_get) + sizeof(t->terrain_block_get) || t->terrain_block_get == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->terrain_block_get(t->host, ctx, world, pos_ptr, pos_len, out);
+}
+
+int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 225u || (size_t)t->struct_size < offsetof(CalciteHostV1, terrain_top_y) + sizeof(t->terrain_top_y) || t->terrain_top_y == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->terrain_top_y(t->host, ctx, world, x, z, heightmap, out);
+}
+
+int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 226u || (size_t)t->struct_size < offsetof(CalciteHostV1, terrain_request) + sizeof(t->terrain_request) || t->terrain_request == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->terrain_request(t->host, ctx, world, x, z);
+}
+
 #endif

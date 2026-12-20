@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 4u
-#define CALCITE_V1_ABI_VERSION 0x10004u
-#define CALCITE_V1_FN_COUNT 224u
+#define CALCITE_V1_ABI_MINOR 5u
+#define CALCITE_V1_ABI_VERSION 0x10005u
+#define CALCITE_V1_FN_COUNT 227u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1357,6 +1357,9 @@ typedef struct CalciteHostV1 {
     int32_t (*inventory_track_virtual)(void* host, uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
     int32_t (*inventory_edit_virtual)(void* host, uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
     int32_t (*inventory_close_virtual)(void* host, uint64_t ctx, uint64_t player, int64_t view);
+    int32_t (*terrain_block_get)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+    int32_t (*terrain_top_y)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+    int32_t (*terrain_request)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t z);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2291,6 +2294,22 @@ CALCITE_V1_IMPORT("inventory_edit_virtual") int32_t calcite_v1_inventory_edit_vi
  * is still open. (ID 223)
  */
 CALCITE_V1_IMPORT("inventory_close_virtual") int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
+/* Reads one block in a published world's full chunk, including outside the calling region. Returns
+ * pending if the chunk is not full. Never loads terrain. X and Z must be within world bounds; Y
+ * must be within build height. (ID 224)
+ */
+CALCITE_V1_IMPORT("terrain_block_get") int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+/* Reads one live heightmap column in a published world's full chunk, including outside the calling
+ * region. Returns pending if the chunk is not full. Never loads terrain. Worldgen heightmaps are
+ * not accepted. (ID 225)
+ */
+CALCITE_V1_IMPORT("terrain_top_y") int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+/* Queues a temporary loading ticket for one destination chunk after a successful call. Applies on
+ * a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or
+ * terrain_block_get. At most 16 tickets may be pending or active across the server; returns
+ * budget_exceeded when full. (ID 226)
+ */
+CALCITE_V1_IMPORT("terrain_request") int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

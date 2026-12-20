@@ -252,3 +252,22 @@ int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t w
 | `origin` | `i64` | A operação original de um evento `player_mined` direto. |
 
 Resultado: `i64`. Um número de solicitação local ao plugin. Só `player_break_result` confirma se o bloco foi minerado.
+
+## terrain_block_get
+
+Lê um bloco em um chunk completo de um mundo publicado, inclusive fora da região da chamada. Retorna `pending` se o chunk não estiver completo. Não carrega terreno. X e Z devem estar dentro dos limites do mundo, e Y dentro da altura de construção.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 224 | 1.5 | region, global | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo de destino. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição do bloco. |
+
+Resultado: `u32`. O ID de execução do estado do bloco.

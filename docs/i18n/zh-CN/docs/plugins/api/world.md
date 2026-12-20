@@ -374,3 +374,44 @@ int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | 插件的动态 Anvil 世界。 |
 
 成功时返回 0。
+
+## terrain_top_y
+
+读取已发布世界中完整区块的一列高度图，即使目标不在调用者的区域内。区块尚不完整时返回 `pending`。不会加载地形，也不接受生成用高度图。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 225 | 1.5 | region, global | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `x` | `i32` | 世界边界内的方块 X 坐标。 |
+| `z` | `i32` | 世界边界内的方块 Z 坐标。 |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 当前的高度图。 |
+
+结果： `i32`. 最高匹配方块上方的 Y 坐标。
+
+## terrain_request
+
+调用成功后，为一个目标区块排入临时加载票据。票据在之后的刻生效，不会移动玩家。用 `terrain_top_y` 或 `terrain_block_get` 查询区块是否就绪。服务器已排队和生效的票据达到 16 张时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 226 | 1.5 | region, global | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `x` | `i32` | 世界边界内的方块 X 坐标。 |
+| `z` | `i32` | 世界边界内的方块 Z 坐标。 |
+
+成功时返回 0。

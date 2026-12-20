@@ -4,10 +4,15 @@
 module test.technical_opt_parity
 
 import std.crypto.{RsaKey}
+import std.net.{Net}
+import std.text.utf8.{decode_lossy}
 import nbt.tag.{Tag}
+import protocol.play.{ClientboundSetEntityData}
+import protocol.state.{State}
 import registry.builtin.{builtin_entries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
+import server.link.{Link}
 import world.analog_output.{container_id_matches, container_signal_of, slots_signal, text_at}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
@@ -20,7 +25,7 @@ import world.living.{Shown}
 import world.minecart.{Minecart}
 import world.pos.{BlockPos}
 import worldgen.facts.{Facts, NEIGH_DIODE, NEIGH_WIRE}
-import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, open_server_on, stopped}
 
 fn check(rig: mut Rig, x: i32, y: i32, z: i32, block: String) {
     let result = answer(mut rig, "execute if block {x} {y} {z} {block}")
@@ -837,6 +842,42 @@ fn fast_tick_mob_terrain_parity(v: Vanilla, rsa: RsaKey) {
     println("ok fast_tick_mob_terrain_parity")
 }
 
+fn has_cart_timing(packets: List<(i32, List<u8>)>) -> bool {
+    for (id, bytes) in packets {
+        if id == ClientboundSetEntityData.id(State.Play) and decode_lossy(bytes, 0, bytes.len()).contains("tick_10s_avg_ms") {
+            return true
+        }
+    }
+    return false
+}
+
+fn cart_timing_replays(v: Vanilla) {
+    let net = Net.new()!
+    let server = open_server_on(v, Link.record(net), "build/technical-opt-timing", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let client = rig.join("Tester")
+    rig.tick_n(5)
+    rig.clients[client].play_bytes = some([])
+    rig.server.command("setblock 8 -61 0 redstone_block")
+    rig.server.command("setblock 8 -60 0 activator_rail[powered=true]")
+    rig.server.command(#"summon command_block_minecart 8.5 -59.5 0.5 {Command:"mspt xray"}"#)
+    rig.server.tick_took(60000000000)
+    rig.tick_n(8)
+    assert(has_cart_timing(rig.clients[client].play_bytes.take()!), "an existing viewer must receive the changed cart metadata")
+    rig.server.command("gamerule command_blocks_work false")
+    rig.tick_n(1)
+    let second = rig.configure("Viewer")
+    rig.clients[second].play_bytes = some([])
+    rig.finish_join(second)
+    rig.tick_n(5)
+    assert(has_cart_timing(rig.clients[second].play_bytes.take()!), "a new viewer must receive the cached cart metadata")
+    _ = rig.server.take_logs()
+    var replay = open_server_on(v, Link.replay(rig.server.take_log())!, String(), false, false)
+    let report = replay.replay_all()
+    assert(report.same(), "the command minecart replay differs: {report.to_string()}")
+}
+
 pub fn main() {
     slots_signal_parity()
     println("ok slots_signal_parity")
@@ -850,7 +891,9 @@ pub fn main() {
     hopper_reach_parity()
     println("ok cart_tracking_and_hopper_reach_parity")
 
-    let (made, player) = one_player(load_vanilla_data(), RsaKey.generate(1024), String("technical-opt-parity"), String("Tester"))
+    let vanilla = load_vanilla_data()
+    cart_timing_replays(vanilla)
+    let (made, player) = one_player(vanilla, RsaKey.generate(1024), String("technical-opt-parity"), String("Tester"))
     var rig = made
     rig.console(String("gamerule spawn_mobs false"))
     rig.console(String("tp Tester 8.5 -59 8.5"))

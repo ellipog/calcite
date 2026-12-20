@@ -2154,10 +2154,12 @@ fn chunk_host(dir: String, replaying: bool) -> PluginHost {
     return host
 }
 
-fn chunk_events(dir: String) {
+fn chunk_events(dir: String, legacy: bool = false) {
     let net = Net.new()!
     var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
-    server.install_plugins(chunk_host(dir.copy(), false))
+    var host = chunk_host(dir.copy(), false)
+    if legacy { host.hooks = ActiveHooks() }
+    server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let start = unsafe { Instant.now() }
@@ -2170,6 +2172,18 @@ fn chunk_events(dir: String) {
     rig.console("forceload add 1024 0")
     let started = unsafe { Instant.now() }
     var trace = logged(mut rig)
+    if legacy {
+        loop {
+            let (owner, full, _) = rig.server.chunk_lifecycle_for_test(0, 64, 0)
+            if owner != GLOBAL and full { break }
+            assert(unsafe { Instant.now() }.secs_since(started) < 60.0, "legacy recording did not load the region-owned chunk")
+            rig.tick()
+        }
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "chunks-legacy.log"), rig.server.take_log())!
+        return
+    }
     while not trace.contains("load true minecraft:overworld 64 0") {
         assert(unsafe { Instant.now() }.secs_since(started) < 60.0, "chunk load: {trace}")
         rig.tick()
@@ -2234,14 +2248,17 @@ fn startup_chunk_events(dir: String) {
     stopped(mut rig)
 }
 
-fn chunk_replayed(dir: String) {
+fn chunk_replayed(dir: String, legacy: bool = false) {
     let threads = case_workers()
     set_workers(threads)
-    let log = read(join(dir.copy(), "chunks.log"))!
-    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    let log = read(join(dir.copy(), if legacy { "chunks-legacy.log" } else { "chunks.log" }))!
+    let link = Link.replay(log)!
+    assert(link.allows_chunk_events() != legacy)
+    let world = if legacy { "replay-legacy-{threads}" } else { "replay-{threads}" }
+    var server = open_server_on(load_vanilla_data(), link, join(dir.copy(), world), true, false)
     server.install_plugins(chunk_host(dir, true))
     let report = server.replay_all()
-    assert(report.same(), report.to_string())
+    assert(report.ticks > 0 and report.same(), report.to_string())
     if let d = mut server.driver.value {
         let (missing, left) = d.host.clocks_unmatched()
         assert(missing == 0 and left == 0, "chunk replay: {missing} missing and {left} extra clock decisions")
@@ -2276,6 +2293,8 @@ fn chunk_cases(prebuilt: String?, publish: String?) {
             for threads in [1usize, 4] {
                 run_child_on("plugin_events", "CALCITE_CHUNK_REPLAY_DIR", dir.copy(), threads, true)
             }
+            run_child("plugin_events", "CALCITE_LEGACY_CHUNK_EVENTS_DIR", dir.copy(), true)
+            run_child_on("plugin_events", "CALCITE_LEGACY_CHUNK_REPLAY_DIR", dir.copy(), 1, true)
             println("{kind} events and replay ok")
         }
         remove_dir_all(dir)!
@@ -4752,6 +4771,14 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_CHUNK_REPLAY_DIR") {
         chunk_replayed(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LEGACY_CHUNK_EVENTS_DIR") {
+        chunk_events(dir, true)
+        return
+    }
+    if let dir = variable("CALCITE_LEGACY_CHUNK_REPLAY_DIR") {
+        chunk_replayed(dir, true)
         return
     }
     if let dir = variable("CALCITE_WEATHER_EVENT_DIR") {
