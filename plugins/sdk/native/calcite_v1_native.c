@@ -1847,4 +1847,12 @@ int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int3
     return t->terrain_request(t->host, ctx, world, x, z);
 }
 
+int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 227u || (size_t)t->struct_size < offsetof(CalciteHostV1, worldgen_raw_seed) + sizeof(t->worldgen_raw_seed) || t->worldgen_raw_seed == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->worldgen_raw_seed(t->host, ctx, out);
+}
+
 #endif
