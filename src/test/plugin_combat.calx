@@ -40,6 +40,7 @@ import protocol.ids.{packet_names}
 import protocol.play.{ClientboundAnimate, ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerAction, ServerboundUseItem}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
+import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
 import server.i18n.{Locale}
 import server.link.{Link}
@@ -53,7 +54,7 @@ import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import std.toml
 import test.plugin_mob_ai.{build_combat, faults_of, logs_of, mob_host, mob_server, same_lines, tagged_id}
-import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, packet, stopped, with_enchantment_effect}
 import world.chunk.{BlockStates}
 import world.damage.{Damage, DamageTypes}
 import world.digging.{RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK}
@@ -1497,6 +1498,43 @@ fn shield_answers() {
     }
 }
 
+fn stand_sweep(v: Vanilla, dir: String, folder: String, wasm: bool) {
+    let name = if wasm { "stand-sweep-wasm" } else { "stand-sweep" }
+    let enchanted = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:damage", #"[{effect:{type:"minecraft:remove_binomial",chance:0f}}]"#)
+    let net = Net.new()!
+    var server = mob_server(enchanted, Link.live(net), join(dir.copy(), "world-{name}"))
+    let port = server.listen("127.0.0.1", 0)!
+    var host = mob_host(dir, folder, name, 5000, 1000, false, false, wasm: wasm)
+    refused(host.take_notices(), name)
+    host.bind_registries(enchanted.registries.copy())
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("forceload add -16 -16 31 31"))
+    for _ in 0..20 { rig.tick() }
+    let now = rig.game_time()
+    let c = rig.join(String("Fighter"), some(now + 20))
+    rig.console(String("tp Fighter 4.5 -60 2.5 90 0"))
+    rig.accept_pending(c)
+    rig.console(String(#"summon pig 2.5 -60 2.5 {NoAI:1b,PersistenceRequired:1b,Tags:["primary"]}"#))
+    rig.console(String(#"summon armor_stand 2.5 -60 3.5 {Tags:["stand"]}"#))
+    rig.console(String(#"item replace entity Fighter weapon.mainhand with minecraft:stick[minecraft:enchantments={"minecraft:sharpness":1}]"#))
+    rig.console(String("attribute Fighter minecraft:sweeping_damage_ratio base set 0.25"))
+    for _ in 0..10 { rig.tick() }
+    let target = tagged_id(rig.server, "primary")
+    let stand = tagged_id(rig.server, "stand")
+    let before = rig.server.living_turn(0, stand)!.0
+    var vanilla = LegacyRandom.from_raw(before)
+    var overridden = LegacyRandom.from_raw(before)
+    for _ in 0..3 { _ = vanilla.next_float() }
+    for _ in 0..5 { _ = overridden.next_float() }
+    rig.send(c, packet(ServerboundAttack { entity_id: target }, State.Play))
+    rig.tick()
+    let after = rig.server.living_turn(0, stand)!.0
+    assert(after == vanilla.raw_seed(), "{name}: stand RNG {after}, expected three draws ({vanilla.raw_seed()}), not five ({overridden.raw_seed()})")
+    stopped(mut rig)
+}
+
 fn exercise(root: String) {
     ids()
     vanilla_answers()
@@ -1513,8 +1551,12 @@ fn exercise(root: String) {
     worker_waves(v, dir.copy(), plugins.copy())
     knocks(v, dir.copy(), plugins.copy())
     strength_fight(v, dir.copy(), join(plugins.copy(), "combat-strength"), false)
+    stand_sweep(v, dir.copy(), join(plugins.copy(), "combat-strength"), false)
     let wasm = join(plugins.copy(), "combat-strength-wasm")
-    if is_dir(wasm.copy()) { strength_fight(v, dir.copy(), wasm, true) }
+    if is_dir(wasm.copy()) {
+        strength_fight(v, dir.copy(), wasm.copy(), true)
+        stand_sweep(v, dir.copy(), wasm, true)
+    }
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.
     fights(v, dir, plugins)
