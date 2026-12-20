@@ -10,7 +10,7 @@ import { fill } from '@/lib/i18n/store-en';
 import { bundleUrl, type Project, type ProjectRelease } from '@/lib/store/catalogue';
 import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
 import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
-import { loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
+import { listedCapabilities, loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
 import { count, date, size } from '@/lib/store/format';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
 import { Banner, Emblem } from './art';
@@ -226,7 +226,7 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 			<section>
 				<h2>{d.page.capabilities}</h2>
 				<ul>
-					{entry.capabilities.map((c) => (
+					{listedCapabilities(entry).map((c) => (
 						<li key={c}>
 							{d.capabilities[c]}
 							{OWNER_GRANTED.has(c) ? ` ${d.page.ownerGrant}` : GRANTED.has(c) ? ` ${d.page.grant}` : ''}

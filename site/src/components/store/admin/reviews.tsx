@@ -6,6 +6,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { decide, decideMedia, decisions, pendingMedia, publish, REASON_MAX, revoke, takeDown, utc, type Named, type PendingMedia, type ReleaseDetails } from '@/lib/store/admin';
+import { listedCapabilities } from '@/lib/store/directory';
 import { number, size } from '@/lib/store/format';
 import { directoryText, httpsUrl, imageSrc } from '@/lib/store/safe';
 import { useStore } from '../context';
@@ -39,6 +40,7 @@ export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route'
 	const targets = d.targets as Record<string, string>;
 	const badges = d.badges as Record<string, string>;
 	const capabilities = d.capabilities as Record<string, string>;
+	const listed = listedCapabilities(r.entry);
 	const ci = r.ci;
 	const yes = (v: boolean) => (v ? a.yes : a.no);
 	return (
@@ -82,9 +84,9 @@ export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route'
 				{r.entry.provenance_badge && <li>{badges[r.entry.provenance_badge] ?? directoryText(r.entry.provenance_badge)}</li>}
 			</ul>
 			<h3>{a.capabilities}</h3>
-			{r.entry.capabilities?.length ? (
+			{listed.length ? (
 				<ul>
-					{r.entry.capabilities.map((c) => (
+					{listed.map((c) => (
 						<li key={c}>
 							{capabilities[c] ?? c} <code>{c}</code>
 						</li>

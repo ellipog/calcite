@@ -17,7 +17,7 @@ import { session } from '@/lib/store/admin';
 import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
 import { bundleUrl, catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
 import { avatarOf, creatorsOf, displayName, githubAvatar, publisherOf } from '@/lib/store/creators';
-import { buildFor, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
+import { buildFor, listedCapabilities, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { AS_OF, MEDIA_HOST, NEWEST, RELEASES, releasesOf, SHELVES } from '@/lib/store/fixtures/listings';
 import { apiListingOf, eventOf, imageOf, listingOf, objectPosition, shelfOf } from '@/lib/store/listing';
@@ -25,6 +25,13 @@ import { hostOf, httpsUrl, imageSrc } from '@/lib/store/safe';
 import { matches, rank, tagsOf, withEvent } from '@/lib/store/search';
 import { dayRange, tagLabel } from '@/lib/store/format';
 
+test('lists owner-granted capabilities from the optional directory extension', () => {
+	assert.deepEqual(listedCapabilities({ capabilities: ['events'] }), ['events']);
+	assert.deepEqual(
+		listedCapabilities({ capabilities: ['events'], owner_granted_capabilities: ['session_op', 'management_rpc'] }),
+		['events', 'session_op', 'management_rpc'],
+	);
+});
 const entry = (id: string, version: string, targets: Entry['targets']): Entry => ({
 	...INDEX.releases[0].entry,
 	approval: { decision: 'manually_approved', id, version, sha256: `${id}@${version}`.padEnd(64, '0'), size: 1 },
