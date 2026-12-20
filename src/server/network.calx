@@ -2515,20 +2515,32 @@ struct ChunkEventFrame {
 }
 
 impl ChunkEventFrame {
-    fn dispatch(self, here: u64, pos: ChunkPos, generated: bool?) {
+    fn tick_unload(self, level: mut Level, link: mut Link, budget: (Instant, u64)?) {
+        level.tick_unload_with(budget, true, |here, pos| self.dispatch(here, pos, none, mut link))
+    }
+
+    fn save_all_flush(self, level: mut Level, link: mut Link) {
+        level.save_all_flush_with(true, |here, pos| self.dispatch(here, pos, none, mut link))
+    }
+
+    fn take_full_changes(self, level: mut Level, link: mut Link) -> List<(ChunkPos, FullChange)> {
+        return level.take_full_changes_with(true, |here, pos, fresh| self.dispatch(here, pos, some(fresh), mut link))
+    }
+
+    fn dispatch(self, here: u64, pos: ChunkPos, generated: bool?, link: mut Link) {
         let region = self.owners.value.of(self.dim, pos.x, pos.z)
         if region == GLOBAL { return }
         let (world, name) = self.worlds.value[self.dim]
         if world == 0 { return }
         var driver = unsafe { driver_at(self.at) }
         if let d = mut driver.value {
-            dispatch_chunk_event(mut d.host, self, here, region, world, name, pos, generated)
+            dispatch_chunk_event(mut d.host, self, here, region, world, name, pos, generated, mut link)
         }
         unsafe { _ = driver.into_ptr() }
     }
 }
 
-fn dispatch_chunk_event(host: mut PluginHost, frame: ChunkEventFrame, here: u64, region: u32, world: u64, name: String, pos: ChunkPos, generated: bool?) {
+fn dispatch_chunk_event(host: mut PluginHost, frame: ChunkEventFrame, here: u64, region: u32, world: u64, name: String, pos: ChunkPos, generated: bool?, link: mut Link) {
     let event = if generated == none { EVENT_CHUNK_UNLOAD } else { EVENT_CHUNK_LOAD }
     if not host.listens(event) or host.bindings.service_ctx != 0 { return }
     var fields = JavaHashMap<String, Tag>()
@@ -2543,9 +2555,9 @@ fn dispatch_chunk_event(host: mut PluginHost, frame: ChunkEventFrame, here: u64,
     host.bindings.owners = some(frame.owners.copy())
     host.bindings.levels = some(LentLevels { at: here, count: 1, first: frame.dim, unloading: if generated == none { some(pos) } else { none } })
     if generated == none {
-        host.dispatch_chunk_event(EVENT_CHUNK_UNLOAD, input, name, pos.x, pos.z)
+        host.dispatch_chunk_event(EVENT_CHUNK_UNLOAD, input, name, pos.x, pos.z, mut link)
     } else {
-        host.dispatch_chunk_event(EVENT_CHUNK_LOAD, input, name, pos.x, pos.z)
+        host.dispatch_chunk_event(EVENT_CHUNK_LOAD, input, name, pos.x, pos.z, mut link)
     }
     unbind_mob_ai(mut host)
     host.client = client
@@ -18694,7 +18706,7 @@ impl Network {
         self.profiler.add_chunk_sub(d, CHUNK_SUB_POIS, p_unld_0 - p_poi_0)
         if self.plugins_listen(EVENT_CHUNK_UNLOAD) {
             let frame = self.chunk_event_frame(d)
-            self.levels[d].tick_unload_with(self.unload_budget, true, |here, pos| frame.dispatch(here, pos, none))
+            frame.tick_unload(mut self.levels[d], mut self.link, self.unload_budget)
             self.queue_plugin_writes()
         } else {
             self.levels[d].tick_unload(self.unload_budget)
@@ -31426,6 +31438,7 @@ impl Network {
         // (CAL-1737) is recorded, and a replay forces it: a host replacing another carries on
         // with its verdicts and its tape.
         var next = host
+        next.start_chunk_events(mut self.link)
         next.bindings.world_borders = some(self.plugin_border_view())
         let (world_clocks, world_weather) = self.plugin_world_features()
         next.bindings.world_clocks = some(world_clocks)
@@ -33660,7 +33673,7 @@ impl Network {
             return
         }
         let frame = self.chunk_event_frame(d)
-        self.levels[d].save_all_flush_with(true, |here, pos| frame.dispatch(here, pos, none))
+        frame.save_all_flush(mut self.levels[d], mut self.link)
         self.queue_plugin_writes()
     }
 
@@ -35207,6 +35220,7 @@ impl Network {
         // entities as they are now, for the hits after it in the tick (CAL-2186).
         self.frame_combat()
         self.hooks = self.driver.value!.host.hooks
+        if let d = mut self.driver.value { d.host.start_chunk_events(mut self.link) }
         // The rest of the barrier calls the claims of the plugins now in place (CAL-2203).
         self.reframe_rules()
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
@@ -82926,7 +82940,7 @@ impl Network {
         }
         let changes = if self.levels_ready and self.plugins_listen(EVENT_CHUNK_LOAD) {
             let frame = self.chunk_event_frame(d)
-            let changes = self.levels[d].take_full_changes_with(true, |here, pos, fresh| frame.dispatch(here, pos, some(fresh)))
+            let changes = frame.take_full_changes(mut self.levels[d], mut self.link)
             self.queue_plugin_writes()
             changes
         } else {

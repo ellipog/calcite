@@ -13,7 +13,7 @@ module plugin.service_host
 
 import java.uuid.{Uuid}
 import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
-import plugin.carry.{MAX_CHUNK_HANDLES, MAX_EVENT_CHUNK_ID}
+import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
@@ -22,7 +22,7 @@ import plugin.abi_v1.{
     STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
-import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape}
 import plugin.abi_v1.{Uuid as PluginUuid}
 import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
@@ -37,13 +37,44 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.link.{PlayerFileInput, PlayerFileTape}
 import server.saving.{Save, Saving}
+import std.bytes.{u32_le}
+import std.crypto.{random_bytes}
 import std.path.{join}
+
+const MAX_CHUNK_EVENT_SERIAL: u32 = (1 << 23) - 1
 
 pub struct LiveInputs {}
 
 impl IoTape for LiveInputs {
     fn tape_pass(mut self, live: own List<u8>) -> List<u8> { return live }
     fn tape_replays(self) -> bool { return false }
+}
+
+@test
+fn chunk_event_epoch_rolls() {
+    let first = (String("minecraft:overworld"), 4, 5)
+    let second = (String("minecraft:overworld"), 6, 7)
+    var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
+    var recording = MemoryTape.recording()
+    let expired = host.begin_chunk_event(first, mut recording)!
+    host.end_chunk_event()
+    host.last_event_chunk = MAX_CHUNK_EVENT_SERIAL
+    let active = host.begin_chunk_event(second, mut recording)!
+    assert(host.chunk_location(active) == some(second.copy()))
+    assert(host.chunk_location(expired) == none)
+    host.end_chunk_event()
+    assert(host.begin_chunk_event(first, mut recording)!.raw != active.raw)
+    host.end_chunk_event()
+    assert(recording.kept.len() == 2, "record only the startup and replacement epochs")
+
+    var replay = ServiceHost.new(String(), String(), 0, true, Snapshot {})
+    var tape = MemoryTape.replaying(recording.kept)
+    assert(replay.begin_chunk_event(first, mut tape)!.raw == expired.raw)
+    replay.end_chunk_event()
+    replay.last_event_chunk = MAX_CHUNK_EVENT_SERIAL
+    assert(replay.begin_chunk_event(second, mut tape)!.raw == active.raw)
+    assert(replay.chunk_location(expired) == none)
+    replay.end_chunk_event()
 }
 
 // Keep missing, empty and unreadable files distinct on the same input tape as plugin I/O.
@@ -504,7 +535,9 @@ pub struct ServiceHost {
     world: dyn World
     chunks: List<(String, i32, i32)> = []
     chunk_handles: Map<(String, i32, i32), AbiHandle> = Map<(String, i32, i32), AbiHandle>()
-    pub last_event_chunk: u64 = 0
+    event_chunk_epoch: u32? = none
+    event_chunk_epochs: Set<u32> = Set<u32>()
+    last_event_chunk: u32 = 0
     event_chunk: (AbiHandle, (String, i32, i32))? = none
     provider: dyn PermissionProvider?
     plugins: Map<String, Plugin>
@@ -1695,10 +1728,34 @@ impl ServiceHost {
         return some(handle)
     }
 
-    pub fn begin_chunk_event(mut self, location: (String, i32, i32)) -> AbiHandle? {
-        if self.event_chunk != none or self.last_event_chunk == MAX_EVENT_CHUNK_ID { return none }
+    pub fn start_chunk_epoch<T: IoTape>(mut self, tape: mut T) {
+        if self.event_chunk_epoch == none { self.roll_chunk_epoch(mut tape) }
+    }
+
+    fn roll_chunk_epoch<T: IoTape>(mut self, tape: mut T) {
+        var live = List<u8>()
+        if not tape.tape_replays() {
+            live = random_bytes(4)
+            while self.event_chunk_epochs.contains(u32_le(live, 0)) { live = random_bytes(4) }
+        }
+        let bytes = tape.tape_pass(live)
+        if bytes.len() != 4 { return }
+        let epoch = u32_le(bytes, 0)
+        if self.event_chunk_epochs.contains(epoch) { return }
+        self.event_chunk_epochs.insert(epoch)
+        self.event_chunk_epoch = some(epoch)
+        self.last_event_chunk = 0
+    }
+
+    pub fn begin_chunk_event<T: IoTape>(mut self, location: (String, i32, i32), tape: mut T) -> AbiHandle? {
+        if self.event_chunk != none { return none }
+        if self.event_chunk_epoch == none or self.last_event_chunk == MAX_CHUNK_EVENT_SERIAL {
+            self.roll_chunk_epoch(mut tape)
+        }
+        let epoch = self.event_chunk_epoch else return none
+        if self.last_event_chunk == MAX_CHUNK_EVENT_SERIAL { return none }
         self.last_event_chunk += 1
-        let handle = AbiHandle.make(HANDLE_CHUNK, u32.wrap(self.last_event_chunk), u32.wrap(self.last_event_chunk >> 32) | 0x800000)
+        let handle = AbiHandle.make(HANDLE_CHUNK, ((epoch & 0x1ff) << 23) | self.last_event_chunk, (epoch >> 9) | 0x800000)
         self.event_chunk = some((handle, location.copy()))
         return some(handle)
     }
