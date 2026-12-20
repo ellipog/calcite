@@ -890,11 +890,11 @@ fn plugins(dir: String, providers: List<(str, String)>) {
 // A host of the plugins in `set`, recording or replaying, as the server makes it then. Each host
 // builds its plugins in a cache of its own, `name`: a library loaded again from the same file is
 // the one already started, which another host can't bind.
-fn open_host(world: World, dir: String, builds: Builds, set: str, name: String, trusted: List<String>, limit: i32, replays: bool, count: usize = 3) -> PluginHost {
+fn open_host(world: World, dir: String, builds: Builds, set: str, name: String, trusted: List<String>, limit: i32, replays: bool, count: usize = 3, terrain_inputs: bool = true) -> PluginHost {
     var h = PluginHost.before_packs(Settings {
         dir: "{dir}/{set}/plugins", cache: builds.cache_at("{dir}/{set}/{name}/cache"), reports: "{dir}/{set}/reports", universe: "{dir}/{set}",
         compile_source: true, trusted_source: trusted.copy(), calx: builds.calx.copy(), live_terrain: true, fault_limit: limit,
-        terrain_inputs: true, replays: replays,
+        terrain_inputs: terrain_inputs, replays: replays,
     })
     h.bind_registries(world.regs)
     var dimensions = List<(u64, String)>()
@@ -2832,6 +2832,27 @@ fn lifecycle_sources() -> List<(str, String)> {
     return [("ridge", density_source(false)), ("ridge", density_source(true)), ("ridge", String(LIFECYCLE))]
 }
 
+fn legacy_init_fault(world: World, dir: String, builds: Builds) {
+    let source = String(WORKER_CACHE).replace("abi.worldgen_claim(ctx, \"*\", 1, 0, 4, mut claim)", "abi.provider_claim(ctx, 0, \"*\", 1, 0, mut claim)").replace("return abi.invocation_output(ctx, [2 + (input[4] & 1)])", "return -1")
+    plugins("{dir}/legacy-init-fault", [("ridge", source)])
+    var host = open_host(world, dir, builds, "legacy-init-fault", "live", ["ridge"], 2, false, terrain_inputs: false)
+    let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+    let table = world.ctx.table.copy()
+    var chunk = Chunk.new(table, -64, 24, 0)
+    for count in 1usize..3 {
+        worker_cache.begin()
+        let TerrainResult.Vanilla = hook.value.dispatch(0, 0, table, mut chunk, none, none) else panic("failed init did not fall back")
+        worker_cache.end(false)
+        host.collect_terrain()
+        let faults = host.take_notices().filter(|notice| match notice { Notice.Faulted(_) => true, _ => false })
+        assert(faults.len() == 1, "expected one init fault: {faults}")
+        let Notice.Faulted(f) = faults[0] else panic("expected a fault")
+        assert(f.handler == "worldgen.init" and f.count == count and f.disabled == (count == 2), "wrong init fault: {f}")
+        assert(hook.value.active() == (count == 1))
+    }
+    host.shutdown()
+}
+
 pub fn run_replay_core() {
     if not in_child() {
         run_child("plugin_terrain_replay")
@@ -2852,6 +2873,7 @@ pub fn run_replay_lifecycle() {
         return
     }
     if let (dir, builds) = child_builds(lifecycle_sources()) {
+        legacy_init_fault(make_world_only(), dir, builds)
         for legacy in [false, true] { density_chunks(make_world_only(), dir, builds, none, legacy) }
         exercise_lifecycle(make_world_only(), dir, builds, none)
         exercise_slow_open(make_world_only(), dir, builds, none)
