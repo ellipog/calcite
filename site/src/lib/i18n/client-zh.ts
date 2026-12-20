@@ -1,6 +1,26 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_ZH: ClientDict = {
+	profileLanding: {
+		title: '性能报告',
+		ticks: '{n} 游戏刻',
+		drop: '将性能报告拖到这里',
+		release: '松开即可打开',
+		choose: '选择文件',
+		sample: '加载示例报告',
+		privacy: '在浏览器中读取。分享前不会上传任何内容。',
+		commands: '命令',
+		start: '记录游戏刻的各个阶段、实体、方块实体和区块。',
+		stop: '保存性能报告并打开私密链接，关闭标签页后即删除。',
+		share: '改为打开有效期为 24 小时的链接。',
+		spikes: '列出飞行记录器中最近的延迟峰值。',
+		stats: '实时显示 TPS、MSPT 百分位数、CPU、内存和世界统计数据。',
+		replay: '分析回放，以便精确进行 A/B 比较。',
+		loading: '正在加载性能报告',
+		closed: '私密性能报告已删除',
+		unavailable: '性能报告不可用',
+		local: '打开本地性能报告',
+	},
 	profilePlugins: {
 		plugin: '插件',
 		time: '刻内插件耗时',
@@ -195,6 +215,12 @@ export const CLIENT_ZH: ClientDict = {
 	downloads: {
 		thisMachine: '当前设备',
 		minecraft: 'Minecraft',
+		lastUpdated: '上次更新：{date}',
+		updateDateUnknown: '更新日期未知',
+		maintenanceOnly: '仅修复缺陷',
+		noLongerSupported: '不再支持',
+		maintenanceVersionNote: '此版本仅修复缺陷。较新版本运行更快。',
+		unsupportedVersionNote: '此版本不再更新。较新版本运行更快。',
 		system: '系统',
 		architecture: '架构',
 		appleSilicon: 'Apple Silicon',

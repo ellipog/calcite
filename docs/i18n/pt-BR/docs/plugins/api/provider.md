@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `provider` | `provider` | O ID do provedor. |
-| `target` | `str` | O alvo coberto, como `minecraft:overworld` ou `minecraft:zombie`, ou vazio para tudo. |
+| `target` | `str` | O alvo coberto, como `minecraft:overworld` ou `minecraft:zombie`, ou vazio para tudo. Um alvo vazio para `auth` cobre apenas logins diretos offline. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Envolver ou substituir. |
 | `priority` | `i32` | O valor mais alto executa primeiro entre wrappers e vence entre substituições. |
 

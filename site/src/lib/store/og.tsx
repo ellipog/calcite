@@ -1,7 +1,7 @@
 // The Store's link preview cards: the site's card, with a plugin's icon or a creator's avatar
 // beside the name, and the summary or bio under it.
 
-import { isLocale, type Locale } from '@/lib/i18n/config';
+import { openGraphLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { fill } from '@/lib/i18n/store-en';
 import { card } from '@/lib/og-card';
@@ -17,10 +17,6 @@ const JPEG = [0xff, 0xd8, 0xff];
 const ART = 176;
 const FOUND = { 'Cache-Control': 'public, max-age=600' };
 const MISSING = { 'Cache-Control': 'no-store' };
-
-// Bricolage and DM Mono cover Latin scripts (en/es/pt); the CJK locales' cards use English text,
-// while their og:title and og:description stay localized.
-const latin = (locale: string): Locale => (isLocale(locale) && (locale === 'es' || locale === 'pt') ? locale : 'en');
 
 const starts = (b: Uint8Array, sig: number[]) => sig.every((v, i) => b[i] === v);
 
@@ -68,13 +64,13 @@ const art = (src: string) => <img src={src} width={ART} height={ART} alt="" styl
 
 /** The card for a browse page or the creator index, and for a page whose plugin or creator is gone. */
 export function storeCard(locale: string, page: Tab | 'creators', headers?: HeadersInit) {
-	const d = getStoreDict(latin(locale));
+	const d = getStoreDict(openGraphLocale(locale));
 	const title = page === 'plugins' ? d.meta.title : page === 'ports' ? d.tabs.ports : d.creators.title;
 	return card({ title, line: d.meta.description, headers });
 }
 
 export async function projectCard(locale: string, tab: Tab, id: string) {
-	const p = await findProject(tab, id, undefined, latin(locale)).catch(() => undefined);
+	const p = await findProject(tab, id, undefined, openGraphLocale(locale)).catch(() => undefined);
 	if (!p) return storeCard(locale, tab, MISSING);
 	const icon = await iconData(p.listing.icon?.url);
 	return card({ title: p.name, line: p.listing.directory.summary, headers: FOUND, ...(icon ? { art: art(icon) } : {}) });
@@ -84,7 +80,7 @@ export async function creatorCard(locale: string, provider: string, account: str
 	const a = { provider, account_id: account };
 	const publisher = isAccount(provider, account) ? await findPublisher(a).catch(() => null) : null;
 	if (!publisher) return storeCard(locale, 'creators', MISSING);
-	const d = getStoreDict(latin(locale));
+	const d = getStoreDict(openGraphLocale(locale));
 	const name = displayName(d, publisher);
 	return card({ title: name, line: publisher.profile.bio || (publisher.profile.name || publisher.login ? fill(d.byline, { name }) : d.meta.description), headers: FOUND, art: art(avatarData(a)) });
 }

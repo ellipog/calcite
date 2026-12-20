@@ -64,6 +64,15 @@ pub enum LightBody {
     Changed(Chunk, SkySources)
 }
 
+/// Compact 24-byte block edit entry for `LightAsk.Blocks`.
+pub struct LightBlock {
+    pub k: i64
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state: u32
+}
+
 /// What the level tells light, in the order it happens.
 pub enum LightAsk {
     ChunkWait(List<i64>)
@@ -82,6 +91,8 @@ pub enum LightAsk {
     /// The block at `x`, `y`, `z`, in the chunk at `k`, was set to `state`, as the level's
     /// `set_block` set it (D321).
     Block { k: i64, x: i32, y: i32, z: i32, state: u32 }
+    /// Batched block edits in compact 24-byte entries to avoid per-block `LightAsk` enum overhead.
+    Blocks(List<LightBlock>)
     /// Batched body swap for `swap_body`: adopts `chunk` without per-block `set_block` CoW,
     /// forgets cached section bytes, updates empty-section statuses, and checks light-differing blocks.
     Swap { k: i64, chunk: Shared<Chunk>, forget_sections: List<i32>, status_changes: List<(i32, bool)>, light_blocks: List<(i32, i32, i32)> }
@@ -466,6 +477,42 @@ impl LightService {
                         edit_body = some((chunk, sources))
                     }
                 },
+                LightAsk.Blocks(blocks) => {
+                    for b in blocks {
+                        let k = b.k
+                        if let (ch, src) = edit_body.take() {
+                            if k == edit_k {
+                                var chunk = ch
+                                var sources = src
+                                self.apply_block_set(k, mut chunk, mut sources, b.x, b.y, b.z, b.state)
+                                edit_body = some((chunk, sources))
+                            } else {
+                                self.columns.slots.insert(edit_k, LightBody.Changed(ch, src))
+                                if let body = self.columns.slots.remove(k) {
+                                    let (c, s) = owned(body, self.columns.flat)
+                                    var chunk = c
+                                    var sources = s
+                                    self.apply_block_set(k, mut chunk, mut sources, b.x, b.y, b.z, b.state)
+                                    edit_k = k
+                                    edit_body = some((chunk, sources))
+                                }
+                            }
+                        } else if let body = self.columns.slots.remove(k) {
+                            let (c, s) = owned(body, self.columns.flat)
+                            var chunk = c
+                            var sources = s
+                            self.apply_block_set(k, mut chunk, mut sources, b.x, b.y, b.z, b.state)
+                            edit_k = k
+                            edit_body = some((chunk, sources))
+                        }
+                        if self.tasks >= LIGHT_BATCH {
+                            if let (ch, src) = edit_body.take() {
+                                self.columns.slots.insert(edit_k, LightBody.Changed(ch, src))
+                            }
+                            self.run_batch(mut done)
+                        }
+                    }
+                },
                 other => {
                     if let (ch, src) = edit_body.take() {
                         self.columns.slots.insert(edit_k, LightBody.Changed(ch, src))
@@ -577,6 +624,11 @@ impl LightService {
                 }
             },
             LightAsk.Block { k, x, y, z, state } => self.block_set(k, x, y, z, state),
+            LightAsk.Blocks(blocks) => {
+                for b in blocks {
+                    self.block_set(b.k, b.x, b.y, b.z, b.state)
+                }
+            },
             LightAsk.Swap { k, chunk, forget_sections, status_changes, light_blocks } => self.swap_chunk(k, chunk, forget_sections, status_changes, light_blocks),
             LightAsk.SwapDiff { k, was, fresh, sections } => self.swap_diff(k, was, fresh, sections),
             LightAsk.Watch(k) => {

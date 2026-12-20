@@ -21,13 +21,13 @@ Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep tim
    Never use staging keys or data for the official directory. For production, use the offline key steps below instead. Install the files in the [secret layout](../deploy/store/secret-files.md). Register the GitHub OAuth callback at https://SITE/auth/callback/directory and set STORE_ADMINS to comma-separated github:numeric-id values. No email service is used.
 3. For the basic-auth gate, put the username, one space and its bcrypt hash in directory/config/secrets/staging-auth (0600). Generate the hash with Caddy's interactive hash-password command. For the local health check put machine SITE login USER password PASSWORD in monitor.netrc (0600). Do not use the staging password for anything else. MCP on the site hostname and CI upload on the download hostname use their own bearer tokens; downloads and approved media are not protected by the site gate. Keep staging on loopback or a private network.
 4. Generate an age key off the VPS. Put only its public recipient in STORE_BACKUP_RECIPIENT. Set STORE_BACKUP_TARGET to a dedicated rclone remote subdirectory for this one stack, for example backup:calcite-store/vps-1. Put the rclone configuration in rclone.conf (0600) and use credentials limited to that subdirectory. The deploy will create and ship the first backup before reporting success.
-5. Run the bootstrap command again to deploy and enable the service and backup timer. Then run:
+5. Run the bootstrap command again to deploy and enable the service, the backup timer and the [update timer](#automatic-updates). Then run:
 
    ~~~sh
    sudo /usr/local/sbin/calcite-store /opt/calcite-store /var/lib/calcite-store health
    ~~~
 
-   A nonzero exit means unhealthy. It probes Next and the signed index through Caddy and checks the three TLS certificates, backup age and free space. Schedule it from your monitor and alert on failure. Logs: journalctl -u calcite-store -u calcite-store-backup and docker logs for the individual containers. For internal TLS, the deploy exports caddy-root.crt for your staging browser. Do not trust that CA on production clients.
+   A nonzero exit means unhealthy. It probes Next and the signed index through Caddy and checks the three TLS certificates, backup age and free space. Schedule it from your monitor and alert on failure. Logs: journalctl -u calcite-store -u calcite-store-backup -u calcite-store-update and docker logs for the individual containers. For internal TLS, the deploy exports caddy-root.crt for your staging browser. Do not trust that CA on production clients.
 
 ## Shared host with an existing Caddy
 
@@ -51,6 +51,22 @@ Check out the reviewed revision in the operator checkout and run the bootstrap a
 
 For a site-only rollback, use the previous revision without changing directory data. Catalog migrations are one-way. For example, a binary that reads format 2 refuses a catalog after the listing media migration to format 3. There is no downgrade command; do not edit SQLite's `user_version` to bypass the check. To roll back across a catalog format change, restore the pre-upgrade backup to fresh state with the matching revision, not on top of the live directory. Clients that saw a higher signed index sequence will refuse a stale one: before reopening a recovered official directory, reconcile the high-water mark with the offline signing operator. Never erase client rollback state.
 
+### Automatic updates
+
+Set `STORE_DEPLOY_BRANCH=main` in `.env` and run the bootstrap again to have `calcite-store-update.timer` deploy that branch. Every 10 minutes it fetches the branch into the operator checkout. When a file the Store is built from has changed since the live commit, it checks the new commit out and deploys it as the bootstrap does. Those files are `site/`, what the site reads of the rest of the repo (`docs/` except `decisions.md`, `plugins/`, `bench/`, `cases/`, `rig/differences/`, the top-level `README.md` and `src/server/config.calx`), and what the directory is built from (`src/directory/`, `src/plugin/`, `src/java/`, `src/server/i18n.calx` and `calx.toml`). A change to the rest of `src/` goes out with the next change that counts. Deploys are at least an hour apart. Only a change to the directory's files takes a backup before the deploy; the daily backup covers the rest.
+
+After a deploy it probes Next and the signed index, the latter with the probe the bootstrap builds, so an update never runs the branch's code on the host. If the deploy or the probe fails, it checks the live commit out again and starts it. After a deploy that succeeds, it removes the Store's images other than the live and previous revisions', and Docker build cache that hasn't been used for a day. That cache is the host's, not only the Store's.
+
+It deploys nothing, and the service fails until someone runs the bootstrap again, when:
+
+- an update failed;
+- the change touches `deploy/store/` (other than `update_check.calx`, `update_fake.calx`, `smoke.calx` and `secret-files.md`), or `deploy/store/` has changed since the operator tool was built, since the tool, units and templates come from there and only the bootstrap installs them;
+- `CATALOG_FORMAT` in `src/plugin/directory_store.calx` changes, since that migration is one-way;
+- `.env` has changed since the last deploy, other than `STORE_DEPLOY_BRANCH`;
+- the live commit isn't on the branch, or the checkout isn't at the live commit or has local changes.
+
+`health` fails straight after a failed update, and once updates have been held for 3 hours. The backup and health commands wait for an update that's deploying, for up to 2 hours and 10 minutes. Stop `calcite-store-update.timer` during maintenance, and leave `STORE_DEPLOY_BRANCH` empty to turn updates off for longer. Logs: `journalctl -u calcite-store-update`. After changing the update command, run `calx deploy/store/update_check.calx`, which goes through these cases with stand-ins for Docker and the network. It needs Linux with unprivileged user namespaces.
+
 ## Backup and restore
 
 The daily timer stops the directory during the local snapshot and restarts it before upload. Run the operator tool with backup to do it manually. Archives contain SQLite, private staging, approved blobs, deployment metadata and directory configuration, including encrypted copies of its credentials. They do not include the root private key, the age identity, Caddy's TLS keys, profile uploads, or the rclone and monitor credentials. Keep the age identity and transport credentials separately. Limit access to plaintext scratch on the VPS and investigate any scratch directory left after a crash before reusing that disk.
@@ -73,4 +89,4 @@ Rotate the online key before its expiry. Sign a new key list using --previous wi
 
 - After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Caddy allows up to 50 MiB for trailer uploads and 8 MiB for image uploads; the directory also enforces each media kind's limit. Verify trailer range playback through the media hostname.
 - Verify the real production OAuth callback, TLS, publisher workflow audience and reviewed ref/SHA, off-host restore and signed downloads. Follow the [official root key procedure](store-official-root.md) and pin the real official root in the Calcite client before advertising its default download origin.
-- Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Keep `STORE_PRIVATE=1` until launch is approved, then set `STORE_PRIVATE=0`, set `STORE_INDEXED` in `site/src/lib/store/seo.ts` to `true` so search engines index the Store, and run health and the publish/download check again.
+- Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Keep `STORE_PRIVATE=1` until launch is approved, then set `STORE_PRIVATE=0`, which also lets search engines index the Store, deploy, and run health and the publish/download check again.

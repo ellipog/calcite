@@ -26,7 +26,7 @@ import server.log.{Entry}
 import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, bool_or, int_or}
 import world.clip.{clip_collider_sources}
 import world.collision.{CollisionBlocks}
-import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, falling_block_data, FALLING_START}
+import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, falling_block_data, falling_block_data_at}
 import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, touch_block_with}
 import world.pos.{BlockPos}
 import world.living.{FallingHurt, Fell}
@@ -40,7 +40,7 @@ pub struct FallingBlock {
     pub data: EntityData
     /// The block it is, and that as `BlockState.CODEC` writes it, which it saves, `BlockState`.
     pub state: u32
-    pub block: Tag
+    pub block: Shared<Tag>
     /// How many ticks it's fallen, `time`.
     pub time: i32 = 0
     /// Whether it drops as an item where it can't land, `dropItem`; whether it's broken where it
@@ -74,7 +74,7 @@ impl FallingBlock {
     // `Entity`'s fields, its random first, then its UUID, at x, y, z, as the block `state`,
     // `block` as its codec writes it; its collisions' context a falling block's, which powder snow
     // holds up while it has fallen 2.5 or less (CAL-1293).
-    fn made(id: i32, seed: i64, x: f64, y: f64, z: f64, state: u32, block: own Tag) -> FallingBlock {
+    fn made(id: i32, seed: i64, x: f64, y: f64, z: f64, state: u32, block: own Shared<Tag>) -> FallingBlock {
         var body = Body.made(id, seed, x, y, z, 0.98f32, 0.98f32, 0.98f32 * 0.85f32, 0.04)
         body.falling_block = true
         return FallingBlock { body: body, data: falling_block_data(), state: state, block: block }
@@ -84,9 +84,33 @@ impl FallingBlock {
     /// makes it: at the block's middle across and its bottom, still, where it began its block,
     /// `setStartPos(blockPosition())`. The caller takes `waterlogged` off it first.
     pub fn fall(id: i32, seed: i64, x: i32, y: i32, z: i32, state: u32, block: own Tag) -> FallingBlock {
-        var b = FallingBlock.made(id, seed, f64(x) + 0.5, f64(y), f64(z) + 0.5, state, block)
-        b.data.set(FALLING_START, Value.Place(x, y, z))
-        return b
+        return FallingBlock.fall_shared(id, seed, x, y, z, state, Shared(block))
+    }
+
+    /// Same as `fall`, sharing an already-encoded `BlockState` tag across identical blocks.
+    pub fn fall_shared(id: i32, seed: i64, x: i32, y: i32, z: i32, state: u32, block: own Shared<Tag>) -> FallingBlock {
+        var body = Body.made(id, seed, f64(x) + 0.5, f64(y), f64(z) + 0.5, 0.98f32, 0.98f32, 0.98f32 * 0.85f32, 0.04)
+        body.falling_block = true
+        return FallingBlock { body: body, data: falling_block_data_at(x, y, z), state: state, block: block }
+    }
+
+    /// Reconstructs a full `FallingBlock` from a `CompactFalling` entry with exact physics state.
+    pub fn from_compact(id: i32, seed: i64, bx: i32, bz: i32, y: f64, yo: f64, vy: f64, fall: f64, state: u32, start_x: i32, start_y: i32, start_z: i32, time: i32, tick_count: i32, entered: u64, block: own Shared<Tag>, tr_dirty: bool = false) -> FallingBlock {
+        var body = Body.made(id, seed, f64(bx) + 0.5, y, f64(bz) + 0.5, 0.98f32, 0.98f32, 0.98f32 * 0.85f32, 0.04)
+        body.falling_block = true
+        body.yo = yo
+        body.vy = vy
+        body.fall = fall
+        body.tick_count = tick_count
+        body.entered = entered
+        body.on_ground = false
+        body.precise = false
+        var data = falling_block_data_at(start_x, start_y, start_z)
+        if not tr_dirty {
+            data.clear_dirty()
+        }
+        let ts = if tick_count > 0 { some(state) } else { none }
+        return FallingBlock { body: body, data: data, state: state, block: block, time: time, tick_state: ts }
     }
 
     /// Whether it's silent, `isSilent`.
@@ -104,7 +128,113 @@ impl FallingBlock {
     /// concrete powder, `ConcretePowderBlock`: what its level's to do of its landing, in `fell`.
     /// Gone through a portal into the End or out of it, `end` saying its level's the End, it lands
     /// where it was all the same, `forceTickAfterTeleportToDuplicate` (CAL-707).
+    /// Fast path for straight vertical free-fall through plain air (`state == 0`), matching
+    /// `FallingBlock.tick` + `Body.move_by` + `moved_acts` + `blocks_act` + `handlePortal` bit-for-bit.
+    /// Returns `true` if handled, or `false` to fall back to general `tick`.
+    pub fn tick_air_fast<B: CollisionBlocks + Gateways>(mut self, blocks: B, air: bool, concrete: bool, min_y: i32, max_y: i32) -> bool {
+        let (kind, _, _) = self.tick_air_or_land_fast(blocks, air, concrete, false, min_y, max_y)
+        return kind == 1u8
+    }
+
+    /// Fast path for straight vertical free-fall (`1u8`) or plain vertical landing onto a solid
+    /// full block (`2u8`, returning `(2u8, land_y, hit_state)` without mutating `self` yet so the
+    /// caller can verify floor/placement and fall back losslessly to `tick` if needed).
+    /// Returns `(0u8, 0, 0u32)` to fall back to general `tick`.
+    pub fn tick_air_or_land_fast<B: CollisionBlocks + Gateways>(mut self, blocks: B, air: bool, concrete: bool, can_land: bool, min_y: i32, max_y: i32) -> (u8, i32, u32) {
+        if air or concrete or self.body.removed or self.body.no_physics or self.body.no_gravity or self.body.slow_falling {
+            return (0u8, 0, 0u32)
+        }
+        if self.body.vx != 0.0 or self.body.vz != 0.0 {
+            return (0u8, 0, 0u32)
+        }
+        let (stx, sty, stz) = self.body.stuck
+        if stx != 0.0 or sty != 0.0 or stz != 0.0 or not self.body.others.is_empty() {
+            return (0u8, 0, 0u32)
+        }
+        if self.body.portal_process != none or self.body.portal_cooldown != 0 or self.body.vehicle != none or not self.body.passengers.is_empty() {
+            return (0u8, 0, 0u32)
+        }
+        if self.body.fire > 0 or self.body.in_powder_snow or self.body.was_in_powder_snow or not self.body.extras.is_empty() {
+            return (0u8, 0, 0u32)
+        }
+        if self.body.own_box != none or self.body.emits_events or self.body.emits_sounds or not self.body.moves.is_empty() {
+            return (0u8, 0, 0u32)
+        }
+        if blocks.intersections_asked() {
+            return (0u8, 0, 0u32)
+        }
+        let x = self.body.x
+        let y0 = self.body.y
+        let z = self.body.z
+        let bx = i32.saturate(x.floor())
+        let bz = i32.saturate(z.floor())
+        if x - 0.49 <= f64(bx) + 1.0e-6 or x + 0.49 >= f64(bx + 1) - 1.0e-6 {
+            return (0u8, 0, 0u32)
+        }
+        if z - 0.49 <= f64(bz) + 1.0e-6 or z + 0.49 >= f64(bz + 1) - 1.0e-6 {
+            return (0u8, 0, 0u32)
+        }
+        let vy = self.body.vy - self.body.gravity
+        if vy >= -1.0e-7 or vy <= -4.0 {
+            return (0u8, 0, 0u32)
+        }
+        let y1 = y0 + vy
+        let check_lo = i32.saturate((y1 - 1.0e-6).floor())
+        let check_hi = i32.saturate((y0 + 0.98 + 1.0e-6).floor())
+        var iy = check_hi
+        var hit_y = i32.MIN
+        var hit_st: u32 = 0u32
+        while iy >= check_lo {
+            let st_opt = blocks.collision_state(bx, iy, bz)
+            if st_opt != some(0u32) {
+                let st = st_opt else return (0u8, 0, 0u32)
+                hit_y = iy
+                hit_st = st
+                break
+            }
+            iy -= 1
+        }
+        if hit_y != i32.MIN {
+            if can_land and not self.hurt_entities and not self.cancel_drop and self.block_data == none and self.body.bounciness == 0.0 {
+                let top = f64(hit_y + 1)
+                let land_y = hit_y + 1
+                if top <= y0 + 1.0e-7 and y1 <= top - 1.0e-7 and land_y >= min_y and land_y < max_y {
+                    return (2u8, land_y, hit_st)
+                }
+            }
+            return (0u8, 0, 0u32)
+        }
+        self.body.xo = x
+        self.body.yo = y0
+        self.body.zo = z
+        self.body.count_down_unhurt()
+        self.body.tick_count += 1
+        self.tick_state = some(self.state)
+        self.time += 1
+        self.body.y = y1
+        self.body.on_ground = false
+        self.body.horizontal_collision = false
+        self.body.vertical_collision = false
+        self.body.vertical_below = false
+        self.body.support = none
+        self.body.no_blocks = false
+        self.body.hit_ground = none
+        self.body.bounced_on = none
+        self.body.honey_fell = false
+        self.body.fall = self.body.fall - (y1 - y0)
+        let by = i32.saturate(y1.floor())
+        if (self.time > 100 and (by <= min_y or by > max_y)) or self.time > 600 {
+            self.fell = some(Fell { at: (bx, by, bz), stuck: false, expired: true })
+        }
+        self.body.vy = vy * f64(0.98f32)
+        self.body.precise = false
+        return (1u8, 0, 0u32)
+    }
+
     pub fn tick<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, air: bool, concrete: bool, end: bool, min_y: i32, max_y: i32, sounds: mut List<EntitySound>) {
+        if self.tick_air_fast(blocks, air, concrete, min_y, max_y) {
+            return
+        }
         self.body.xo = self.body.x
         self.body.yo = self.body.y
         self.body.zo = self.body.z
@@ -428,7 +558,7 @@ impl FallingBlock {
     pub fn saved(self) -> Tag {
         var t = JavaHashMap<String, Tag>()
         self.body.save_into(mut t, "minecraft:falling_block")
-        t.insert(String("BlockState"), self.block.copy())
+        t.insert(String("BlockState"), self.block.value.copy())
         t.insert(String("Time"), Tag.Int(self.time))
         t.insert(String("DropItem"), Tag.Byte(if self.drop_item { 1i8 } else { 0i8 }))
         t.insert(String("HurtEntities"), Tag.Byte(if self.hurt_entities { 1i8 } else { 0i8 }))
@@ -448,8 +578,9 @@ impl FallingBlock {
     /// it hurts, by default where it's an anvil, `anvil`; and the rest, each its default where
     /// it hasn't it. `none` where it's somewhere that isn't a number, logged in `lines`.
     pub fn loaded(id: i32, seed: i64, tag: JavaHashMap<String, Tag>, state: u32, block: own Tag, anvil: bool, lines: mut List<Entry>) -> FallingBlock? {
-        var p = FallingBlock.made(id, seed, 0.0, 0.0, 0.0, state, block.copy())
-        if not p.load_onto(tag, state, block, anvil, mut lines) {
+        let shared = Shared(block)
+        var p = FallingBlock.made(id, seed, 0.0, 0.0, 0.0, state, shared.copy())
+        if not p.load_onto_shared(tag, state, shared, anvil, mut lines) {
             return none
         }
         return some(p)
@@ -459,6 +590,10 @@ impl FallingBlock {
     /// fresh one. False where it doesn't load, logged in `lines`. It is `state`, written `block`,
     /// as the caller read its `BlockState`, an anvil where `anvil`.
     pub fn load_onto(mut self, tag: JavaHashMap<String, Tag>, state: u32, block: own Tag, anvil: bool, lines: mut List<Entry>) -> bool {
+        return self.load_onto_shared(tag, state, Shared(block), anvil, mut lines)
+    }
+
+    fn load_onto_shared(mut self, tag: JavaHashMap<String, Tag>, state: u32, block: own Shared<Tag>, anvil: bool, lines: mut List<Entry>) -> bool {
         if not self.body.load_from(tag, mut lines) {
             return false
         }

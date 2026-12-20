@@ -29,7 +29,7 @@ import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
 import world.stats.{stat_types}
 
 pub fn mapped(c: ConnHooks, h: NetHooks) -> bool {
-    return c.remap.count != 0 or h.server_remap.count != 0 or h.server_remap.biome_bits != 0 or c.viewed(h) or h.block_view.has_block_entities()
+    return c.remap.count != 0 or c.remap.has_state_fallbacks() or h.server_remap.count != 0 or h.server_remap.biome_bits != 0 or c.viewed(h) or h.block_view.has_block_entities()
 }
 
 // Whether the client's IDs of the registry aren't the server's: a plugin remaps them, or the
@@ -39,7 +39,7 @@ fn has(c: ConnHooks, h: NetHooks, key: u32) -> bool {
         return true
     }
     if key == REGISTRY_BLOCK {
-        return c.viewed(h)
+        return c.viewed(h) or c.remap.has_state_fallbacks()
     } else if key == REGISTRY_BLOCK_ENTITY_TYPE {
         return h.block_view.has_block_entities()
     }
@@ -58,13 +58,13 @@ pub fn mapped_chunks(c: ConnHooks, h: NetHooks) -> bool {
 /// custom blocks as vanilla ones and has no IDs of its own, so every such client's bytes are the
 /// same.
 pub fn shares_view(c: ConnHooks, h: NetHooks) -> bool {
-    return c.remap.count == 0 and c.viewed(h)
+    return c.remap.count == 0 and not c.remap.has_state_fallbacks() and c.viewed(h)
 }
 
 /// Whether a client's chunks differ from the server's only by the custom blocks it's sent as
 /// vanilla ones, so a codec thread can translate them with the block view alone.
 pub fn view_only(c: ConnHooks, h: NetHooks) -> bool {
-    return c.remap.count == 0 and h.server_remap.count == 0 and h.server_remap.biome_bits == 0 and c.viewed(h)
+    return c.remap.count == 0 and not c.remap.has_state_fallbacks() and h.server_remap.count == 0 and h.server_remap.biome_bits == 0 and c.viewed(h)
 }
 
 /// A chunk's packet as a client `view_only` gives is sent it, with custom blocks shown as the
@@ -209,6 +209,9 @@ fn registry_data(c: ConnHooks, h: NetHooks, r: own Reader, w: own Writer) -> Lis
     var out = w
     let name = try Identifier.read(mut rd)
     let key = registry_key(c, h, name, true) else return rd.into_bytes()
+    if c.remap.is_fallback(key) {
+        return rd.into_bytes()
+    }
     let limit = rd.left()
     let n = try rd.count(limit)
     var entries = List<List<u8>>()
@@ -234,12 +237,28 @@ fn registry_data(c: ConnHooks, h: NetHooks, r: own Reader, w: own Writer) -> Lis
     return out.into_bytes()
 }
 
+fn dedup_i32(ids: mut List<i32>) {
+    var seen = Set<i32>()
+    var out = List<i32>()
+    for id in ids {
+        if not seen.contains(id) {
+            seen.insert(id)
+            out.push(id)
+        }
+    }
+    ids = out
+}
+
 fn palette_id(c: ConnHooks, h: NetHooks, key: u32, id: u32) -> u32 ! DecodeError {
     if key != REGISTRY_BLOCK {
         return c.network_id(h, key, id)
     }
+    if let fb = c.remap.get_state_fallback(id) {
+        return fb
+    }
     if c.viewed(h) {
-        return h.block_view.state(id)
+        let shown = h.block_view.state(id)
+        return if shown != id { c.remap.fallback_block_state(shown) } else { shown }
     }
     let mapped_state = if c.remap.has(key) { c.remap.block_state_id(id) } else { h.server_remap.block_state_id(id) }
     let client = mapped_state else fail DecodeError { message: "unknown block state layout for {id}" }
@@ -652,6 +671,20 @@ fn holder_set(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, key: u32?
     if n < 0 or usize.wrap(n - 1) > r.left() {
         fail DecodeError { message: "invalid holder set size {n}" }
     }
+    if let k = key {
+        if c.remap.is_fallback(k) {
+            var out = List<i32>()
+            for _ in 1..n {
+                out.push(translate(c, h, k, try r.varint()))
+            }
+            dedup_i32(mut out)
+            w.varint(i32.wrap(out.len() + 1))
+            for id in out {
+                w.varint(id)
+            }
+            return
+        }
+    }
     w.varint(n)
     for _ in 1..n {
         let id = try r.varint()
@@ -947,6 +980,9 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
                         let old = update.registries[i].tags[j].ids[k]
                         update.registries[i].tags[j].ids[k] = translate(c, h, key, old)
                     }
+                    if c.remap.is_fallback(key) {
+                        dedup_i32(mut update.registries[i].tags[j].ids)
+                    }
                 }
             }
         }
@@ -1125,6 +1161,9 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             var set = try ItemSet.read(mut r)
             for i in 0..set.items.len() {
                 set.items[i] = translate(c, h, REGISTRY_ITEM, set.items[i])
+            }
+            if c.remap.is_fallback(REGISTRY_ITEM) {
+                dedup_i32(mut set.items)
             }
             set.write(mut w)
         }

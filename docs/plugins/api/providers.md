@@ -163,7 +163,7 @@ Villager and wandering trader offers.
 
 ## auth
 
-Custom identity for direct offline-mode logins only, with both the providers and auth capabilities. One plugin may claim the whole provider in replace mode; a second claim conflicts. Mojang authentication and Velocity forwarding never call it. The resulting profile goes through the normal server admission checks.
+One plugin with `providers` and `auth` can claim this provider in replace mode. An empty target or `*` handles only direct offline logins. For local identities, claim `local:identity`. The server must run in online mode without Velocity forwarding, trust the plugin and name it in `local-identity-provider`. Ordinary Java logins still use Mojang authentication in online mode. Normal admission checks apply.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -171,7 +171,7 @@ Custom identity for direct offline-mode logins only, with both the providers and
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` and `token` (longs), `name` and `address` (strings). | Decide with `auth_complete` in this call, or return 1 and complete later from a global callback using the token. Returning without either refuses the login. |
+| `login` | 0 | A direct offline login or a local identity request. The latter requires a name starting with a period and a connection from `127.0.0.1` or its IPv4-mapped form. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` and `token` (longs), `name` and `address` (strings). A local request adds `bridge` (byte 1), `bridge_id` (hello UUID string) and `peer_port` (TCP source port, int). | Decide with `auth_complete` in this call, or return 1 and complete later from a global callback using the token. Returning without either refuses the login. For a local identity, verify the name, request ID and port against a live session once. Return the same name and a stable UUID with the high 64 bits set to zero and a nonzero 64-bit account ID in the low half. |
 
 ## permissions
 
