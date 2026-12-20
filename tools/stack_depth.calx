@@ -48,6 +48,14 @@ struct Args {
     only_file: String?
     /// Compile every module for Windows instead of only those needed by recorded stacks.
     all_frames: bool = false
+    /// Build the instrumented debug suite and emit its C files, then exit without running tests.
+    build_only: bool = false
+    /// Use an already-built instrumented debug suite binary instead of compiling it.
+    prebuilt_suite: String?
+    /// Directory containing prebuilt plugin fixture subdirs (forwarded to src/test/run.calx).
+    plugin_fixtures_dir: String?
+    /// Reuse existing emitted C files under build/stack-depth/linux/c instead of running calx emit-c.
+    reuse_c: bool = false
     /// Check only the tests named, such as play or mob.
     @positional
     only: List<String>
@@ -396,18 +404,28 @@ fn prune_stale_su(su_dir: String, keep: Set<String>) {
 
 /// Compiles each of the suite's modules for Windows with -fstack-usage, those not done already,
 /// `jobs` at once, and gives the .su files of them all.
-fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtime: String, id: String, needed_syms: Set<String>, all_frames: bool) -> List<String> {
+fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtime: String, id: String, needed_syms: Set<String>, all_frames: bool, reuse_c: bool) -> List<String> {
     let c_dir = path.join(work.copy(), "c")
     let su_dir = path.join(work.copy(), "windows-su")
-    if exists(c_dir.copy()) {
-        if let err(e) = remove_dir_all(c_dir.copy()) {
-            die("stack_depth: removing {c_dir}: {e}")
-        }
-    }
     if let err(e) = make_dir_all(su_dir.copy()) {
         die("stack_depth: making {su_dir}: {e}")
     }
-    must(Command.new(calx.copy()).args(["emit-c", "src/test/_suite.calx", "-o", c_dir.copy()]).dir(root()).env(String("CALX_CACHE"), path.join(work.copy(), "bootstrap-cache")), String("calx emit-c src/test/_suite.calx"))
+    let existing_c = if reuse_c and exists(c_dir.copy()) {
+        match glob(path.join(c_dir.copy(), "*.c")) {
+            ok(f) => f,
+            err(_) => [],
+        }
+    } else {
+        []
+    }
+    if existing_c.is_empty() {
+        if exists(c_dir.copy()) {
+            if let err(e) = remove_dir_all(c_dir.copy()) {
+                die("stack_depth: removing {c_dir}: {e}")
+            }
+        }
+        must(Command.new(calx.copy()).args(["emit-c", "src/test/_suite.calx", "-o", c_dir.copy()]).dir(root()).env(String("CALX_CACHE"), path.join(work.copy(), "bootstrap-cache")), String("calx emit-c src/test/_suite.calx"))
+    }
     let sources = match glob(path.join(c_dir.copy(), "*.c")) {
         ok(f) => f,
         err(e) => die("stack_depth: listing {c_dir}: {e}"),
@@ -747,44 +765,82 @@ pub fn main() {
         die("stack_depth: making {reports}: {e}")
     }
 
-    // The hook, named by its source's and the compiler's hash, since calx relinks only when the
-    // link's text changes.
-    let hook_src = under(String("tools/stack_hook.c"))
-    let hook = path.join(work.copy(), "stack_hook-{file_hash(hook_src.copy(), id.copy())[..12]}.o")
-    if not exists(hook.copy()) {
-        must(Command.new(clang.copy()).args(["-c", "-O1", "-fPIC", hook_src.copy(), "-o", hook.copy()]), String("compiling tools/stack_hook.c"))
-    }
-    if let ok(old_hooks) = glob(path.join(work.copy(), "stack_hook-*.o")) {
-        for f in old_hooks {
-            if f != hook {
-                if let err(_) = remove_file(f) {}
-            }
-        }
-    }
-    // The compiler wrapper. Calx keys each object by its compiler's path, size and modified time,
-    // so it's named by the hash of its source and the clang it runs, and given a set time: a
-    // cached object is used again on another run, or another machine, until either changes.
     let bootstrap_cache = path.join(work.copy(), "bootstrap-cache")
-    let cc_src = under(String("tools/stack_cc.calx"))
-    let cc = path.join(work.copy(), "stack-cc-{file_hash(cc_src, id.copy())[..12]}")
-    if not exists(cc.copy()) {
-        must(Command.new(calx.copy()).args(["build", "--release", "tools/stack_cc.calx", "-o", cc.copy()]).dir(root()).env(String("CALX_CACHE"), bootstrap_cache.copy()), String("building tools/stack_cc.calx"))
-    }
-    if let ok(old_ccs) = glob(path.join(work.copy(), "stack-cc-*")) {
-        for f in old_ccs {
-            if f != cc {
-                if let err(_) = remove_file(f) {}
+    let prebuilt = args.prebuilt_suite.copy() ?? String()
+    var hook = String()
+    var cc = String()
+    if prebuilt.is_empty() {
+        // The hook, named by its source's and the compiler's hash, since calx relinks only when the
+        // link's text changes.
+        let hook_src = under(String("tools/stack_hook.c"))
+        hook = path.join(work.copy(), "stack_hook-{file_hash(hook_src.copy(), id.copy())[..12]}.o")
+        if not exists(hook.copy()) {
+            must(Command.new(clang.copy()).args(["-c", "-O1", "-fPIC", hook_src.copy(), "-o", hook.copy()]), String("compiling tools/stack_hook.c"))
+        }
+        if let ok(old_hooks) = glob(path.join(work.copy(), "stack_hook-*.o")) {
+            for f in old_hooks {
+                if f != hook {
+                    if let err(_) = remove_file(f) {}
+                }
             }
         }
-    }
-    if let err(e) = set_modified(cc.copy(), Timestamp { unix_ms: 1767225600000 }) {
-        die("stack_depth: setting {cc}'s time: {e}")
+        // The compiler wrapper. Calx keys each object by its compiler's path, size and modified time,
+        // so it's named by the hash of its source and the clang it runs, and given a set time: a
+        // cached object is used again on another run, or another machine, until either changes.
+        let cc_src = under(String("tools/stack_cc.calx"))
+        cc = path.join(work.copy(), "stack-cc-{file_hash(cc_src, id.copy())[..12]}")
+        if not exists(cc.copy()) {
+            must(Command.new(calx.copy()).args(["build", "--release", "tools/stack_cc.calx", "-o", cc.copy()]).dir(root()).env(String("CALX_CACHE"), bootstrap_cache.copy()), String("building tools/stack_cc.calx"))
+        }
+        if let ok(old_ccs) = glob(path.join(work.copy(), "stack-cc-*")) {
+            for f in old_ccs {
+                if f != cc {
+                    if let err(_) = remove_file(f) {}
+                }
+            }
+        }
+        if let err(e) = set_modified(cc.copy(), Timestamp { unix_ms: 1767225600000 }) {
+            die("stack_depth: setting {cc}'s time: {e}")
+        }
     }
     // src/test/run.calx, built as it is, so only the tests carry the hooks.
     let runner = path.join(work.copy(), "run")
-    must(Command.new(calx.copy()).args(["build", "src/test/run.calx", "-o", runner.copy()]).dir(root()).env(String("CALX_CACHE"), bootstrap_cache), String("building src/test/run.calx"))
+    if prebuilt.is_empty() or not exists(runner.copy()) {
+        must(Command.new(calx.copy()).args(["build", "src/test/run.calx", "-o", runner.copy()]).dir(root()).env(String("CALX_CACHE"), bootstrap_cache.copy()), String("building src/test/run.calx"))
+    }
+
+    if args.build_only {
+        if not prebuilt.is_empty() {
+            die("stack_depth: --build-only cannot be combined with --prebuilt-suite")
+        }
+        println("stack_depth: building instrumented debug suite and emitting C")
+        flush()
+        let built = match Command.new(runner).args([String("--suite"), String("--mode"), String("debug"), String("--no-tests"), String("--no-docs"), String("--no-builds"), String("--no-packets")]).dir(root()).env(String("CALX_CC"), cc).env(String("STACK_REAL_CLANG"), clang.copy()).env(String("STACK_HOOK_OBJ"), hook).status() {
+            ok(s) => s,
+            err(e) => die("stack_depth: building suite via src/test/run.calx: {e}"),
+        }
+        if not built.success() {
+            die("stack_depth: building instrumented debug suite failed")
+        }
+        let c_dir = path.join(work.copy(), "c")
+        if exists(c_dir.copy()) {
+            if let err(e) = remove_dir_all(c_dir.copy()) {
+                die("stack_depth: removing {c_dir}: {e}")
+            }
+        }
+        must(Command.new(calx).args(["emit-c", "src/test/_suite.calx", "-o", c_dir]).dir(root()).env(String("CALX_CACHE"), bootstrap_cache), String("calx emit-c src/test/_suite.calx"))
+        return
+    }
 
     var run_args: List<String> = [String("--suite"), String("--mode"), String("debug"), String("--no-docs"), String("--no-builds"), String("--no-packets"), String("--jobs"), "{jobs}"]
+    if not prebuilt.is_empty() {
+        run_args.push(String("--prebuilt-suite"))
+        run_args.push(prebuilt.copy())
+    }
+    if let fx = args.plugin_fixtures_dir.copy() {
+        run_args.push(String("--plugin-fixtures-dir"))
+        run_args.push(fx)
+    }
     if let shard = args.shard.copy() {
         run_args.push(String("--shard"))
         run_args.push(shard)
@@ -798,7 +854,11 @@ pub fn main() {
     }
     println("stack_depth: running the debug suite with the hooks")
     flush()
-    let ran = match Command.new(runner).args(run_args).dir(root()).env(String("CALX_CC"), cc).env(String("STACK_REAL_CLANG"), clang.copy()).env(String("STACK_HOOK_OBJ"), hook).env(String("STACK_REPORT_DIR"), reports.copy()).status() {
+    var run_cmd = Command.new(runner).args(run_args).dir(root()).env(String("STACK_REPORT_DIR"), reports.copy())
+    if prebuilt.is_empty() {
+        run_cmd = run_cmd.env(String("CALX_CC"), cc).env(String("STACK_REAL_CLANG"), clang.copy()).env(String("STACK_HOOK_OBJ"), hook)
+    }
+    let ran = match run_cmd.status() {
         ok(s) => s,
         err(e) => die("stack_depth: starting src/test/run.calx: {e}"),
     }
@@ -829,7 +889,7 @@ pub fn main() {
     let all_names = symbolize_all(symbolizer.copy(), stacks, jobs)
     let needed_syms = collect_needed_symbols(all_names)
     let all_frames = args.all_frames or (variable(String("STACK_ALL_FRAMES")) ?? String("")) == "1"
-    let windows = frames(windows_frames(clang, calx, work, jobs, runtime, id, needed_syms, all_frames))
+    let windows = frames(windows_frames(clang, calx, work, jobs, runtime, id, needed_syms, all_frames, args.reuse_c))
     var all = List<Estimate>()
     for i in 0..stacks.len() {
         all.push(estimate(stacks[i].copy(), all_names[i].copy(), windows))

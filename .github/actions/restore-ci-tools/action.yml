@@ -1,0 +1,111 @@
+name: Restore CI tools
+description: Restore (and optionally build and cache on main) prebuilt release binaries for Linux CI tools.
+inputs:
+  calcite_dir:
+    description: Path to the Calcite checkout relative to the workspace.
+    required: false
+    default: "."
+  save:
+    description: Build missing tools in parallel and save to cache (enable on main pushes only, after Calx is on PATH).
+    required: false
+    default: "false"
+outputs:
+  dir:
+    description: Directory holding prebuilt CI tool binaries.
+    value: ${{ steps.key.outputs.dir }}
+  hit:
+    description: Whether the prebuilt CI tools cache hit.
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Compute CI tools cache key
+      id: key
+      shell: bash
+      env:
+        CALCITE_DIR: ${{ inputs.calcite_dir }}
+      run: |
+        set -euo pipefail
+        cd "$CALCITE_DIR"
+        files=(
+          calx.toml
+          tools/repo.calx
+          tools/media_layout.calx
+          tools/check_pr.calx
+          tools/check_loopback.calx
+          tools/check_i18n.calx
+          tools/check_plugin_guides.calx
+          tools/ci_suite_groups.calx
+          tools/ci_plan.calx
+          tools/clx585.calx
+          tools/clx585_retry.calx
+          tools/ci_red_main.calx
+          tools/run_inline_tests.calx
+          tools/build_plugin_fixtures.calx
+        )
+        existing=()
+        for f in "${files[@]}"; do
+          if [ -f "$f" ]; then
+            existing+=("$f")
+          fi
+        done
+        hash="$(sha256sum "${existing[@]}" | sha256sum | cut -c1-24)"
+        {
+          echo "hash=$hash"
+          echo "dir=$RUNNER_TEMP/ci-tools"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore prebuilt CI tools
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.key.outputs.dir }}
+        key: ci-tools-v1-linux-${{ steps.key.outputs.hash }}
+
+    - name: Build prebuilt CI tools (main cache warm)
+      if: inputs.save == 'true' && steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        CALCITE_DIR: ${{ inputs.calcite_dir }}
+        OUT_DIR: ${{ steps.key.outputs.dir }}
+      run: |
+        set -euo pipefail
+        cd "$CALCITE_DIR"
+        mkdir -p "$OUT_DIR"
+        tools=(
+          "check_pr:tools/check_pr.calx"
+          "check_loopback:tools/check_loopback.calx"
+          "check_i18n:tools/check_i18n.calx"
+          "check_plugin_guides:tools/check_plugin_guides.calx"
+          "ci_plan:tools/ci_plan.calx"
+          "clx585_retry:tools/clx585_retry.calx"
+          "ci_red_main:tools/ci_red_main.calx"
+          "run_inline_tests:tools/run_inline_tests.calx"
+          "build_plugin_fixtures:tools/build_plugin_fixtures.calx"
+        )
+        pids=()
+        for spec in "${tools[@]}"; do
+          name="${spec%%:*}"
+          src="${spec#*:}"
+          (
+            tmp_cache="$RUNNER_TEMP/ci-tools-build-$name"
+            CALX_CACHE="$tmp_cache" CALX_LTO=0 calx build --release "$src" -o "$OUT_DIR/$name"
+            strip --strip-all "$OUT_DIR/$name"
+            rm -rf -- "$tmp_cache"
+          ) &
+          pids+=("$!")
+          if [ "${#pids[@]}" -ge 4 ]; then
+            wait "${pids[0]}"
+            pids=("${pids[@]:1}")
+          fi
+        done
+        for pid in "${pids[@]}"; do
+          wait "$pid"
+        done
+
+    - name: Save prebuilt CI tools cache
+      if: inputs.save == 'true' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.key.outputs.dir }}
+        key: ci-tools-v1-linux-${{ steps.key.outputs.hash }}

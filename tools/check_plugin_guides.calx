@@ -46,8 +46,9 @@ module tools.check_plugin_guides
 import std.cli.{cli}
 import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, walk, write_text}
 import std.path
-import std.process.{Command, exit}
+import std.process.{Command, exit, processors}
 import std.regex.{Regex}
+import std.thread.{Task}
 import std.toml.{Toml, parse as toml_parse}
 import tools.repo.{die, find_calx, root, under}
 
@@ -160,14 +161,6 @@ impl Schema {
             Kind.Function => self.functions.copy(),
             Kind.Event => self.events.copy(),
             Kind.Provider => self.providers.copy(),
-        }
-    }
-
-    fn has(self, kind: Kind, name: String) -> bool {
-        return match kind {
-            Kind.Function => self.functions.contains(name),
-            Kind.Event => self.events.contains(name),
-            Kind.Provider => self.providers.contains(name),
         }
     }
 }
@@ -402,28 +395,52 @@ pub fn calx_blocks(text: String) -> List<String> {
     return out
 }
 
-/// The items `code` names: functions by identifier outside quotes, events and providers by name in
-/// quotes, each kind in the order they come.
-pub fn items_in(code: String, schema: Schema) -> [List<String>; 3] {
-    var out: [List<String>; 3] = [[], [], []]
-    var quoted_re = regex(String(#""([a-z0-9_:]*)""#))
-    var ident_re = regex(String(#"[A-Za-z_][A-Za-z0-9_]*"#))
-    for caps in quoted_re.captures_all(code.copy()) {
-        let name = caps.get(1) ?? String()
-        if schema.has(Kind.Event, name.copy()) and not out[1].contains(name.copy()) {
-            out[1].push(name.copy())
-        }
-        if schema.has(Kind.Provider, name.copy()) and not out[2].contains(name.copy()) {
-            out[2].push(name)
-        }
+struct SchemaLookup {
+    functions: Set<String>
+    events: Set<String>
+    providers: Set<String>
+}
+
+fn schema_lookup(schema: Schema) -> SchemaLookup {
+    return SchemaLookup {
+        functions: set_of(schema.functions.copy()),
+        events: set_of(schema.events.copy()),
+        providers: set_of(schema.providers.copy()),
     }
-    let bare = quoted_re.replace_all(code, String(" "))
+}
+
+fn items_in_fast(code: String, lookup: SchemaLookup, quoted_re: mut Regex, ident_re: mut Regex) -> [List<String>; 3] {
+    var out: [List<String>; 3] = [[], [], []]
+    if code.trim().is_empty() {
+        return out
+    }
+    var bare = code.copy()
+    if bare.contains("\"") {
+        for caps in quoted_re.captures_all(bare.copy()) {
+            let name = caps.get(1) ?? String()
+            if lookup.events.contains(name.copy()) and not out[1].contains(name.copy()) {
+                out[1].push(name.copy())
+            }
+            if lookup.providers.contains(name.copy()) and not out[2].contains(name.copy()) {
+                out[2].push(name)
+            }
+        }
+        bare = quoted_re.replace_all(bare, String(" "))
+    }
     for m in ident_re.find_all(bare) {
-        if schema.has(Kind.Function, m.text.copy()) and not out[0].contains(m.text.copy()) {
+        if lookup.functions.contains(m.text.copy()) and not out[0].contains(m.text.copy()) {
             out[0].push(m.text.copy())
         }
     }
     return out
+}
+
+/// The items `code` names: functions by identifier outside quotes, events and providers by name in
+/// quotes, each kind in the order they come.
+pub fn items_in(code: String, schema: Schema) -> [List<String>; 3] {
+    var quoted_re = regex(String(#""([a-z0-9_:]*)""#))
+    var ident_re = regex(String(#"[A-Za-z_][A-Za-z0-9_]*"#))
+    return items_in_fast(code, schema_lookup(schema), mut quoted_re, mut ident_re)
 }
 
 fn marker_of(line: String, marks: List<Marker>) -> Marker? {
@@ -456,12 +473,15 @@ fn read_page(text: String, schema: Schema, language: str) -> PageNames {
     var named: [Set<String>; 3] = [Set<String>(), Set<String>(), Set<String>()]
     var status: List<StatusLine> = []
     let marks = markers_for(language)
+    let lookup = schema_lookup(schema)
+    var quoted_re = regex(String(#""([a-z0-9_:]*)""#))
+    var ident_re = regex(String(#"[A-Za-z_][A-Za-z0-9_]*"#))
     let raw_lines = text.lines()
     let in_fence = fenced(text.copy())
     let codes = code_lines(text.copy())
     var i: usize = 0
     while i < codes.len() {
-        let items = items_in(codes[i].copy(), schema.copy())
+        let items = items_in_fast(codes[i].copy(), lookup.copy(), mut quoted_re, mut ident_re)
         for k in kinds() {
             for name in items[k.index()] {
                 named[k.index()].insert(name.copy())
@@ -729,10 +749,66 @@ fn upper(name: String) -> String {
     return name.to_upper_root().replace(":", "_")
 }
 
+fn is_word_byte(b: u8) -> bool {
+    return (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+}
+
+// Replaces quoted strings `"..."` with `""` on one line without regex overhead, then strips `//`.
+fn strip_line_strings_and_comment(raw: String) -> String {
+    let n = raw.len()
+    var has_quote = false
+    var has_comment = false
+    var i: usize = 0
+    while i < n {
+        let b = raw.byte_at(i)
+        if b == 34 {
+            has_quote = true
+        } else if b == 47 and i + 1 < n and raw.byte_at(i + 1) == 47 {
+            has_comment = true
+        }
+        i += 1
+    }
+    if not has_quote and not has_comment {
+        return raw.copy()
+    }
+    var out: List<u8> = []
+    i = 0
+    while i < n {
+        let b = raw.byte_at(i)
+        if b == 34 {
+            var j = i + 1
+            var closed = false
+            while j < n {
+                let c = raw.byte_at(j)
+                if c == 92 and j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if c == 34 {
+                    closed = true
+                    j += 1
+                    break
+                }
+                j += 1
+            }
+            if closed {
+                out.push(34u8)
+                out.push(34u8)
+                i = j
+                continue
+            }
+        } else if b == 47 and i + 1 < n and raw.byte_at(i + 1) == 47 {
+            break
+        }
+        out.push(b)
+        i += 1
+    }
+    return String.from_utf8(out) ?? String()
+}
+
 /// `src` with its comments and imports taken out and its string literals emptied, so that only
 /// code names a constant.
 pub fn bare_code(src: String) -> String {
-    var string_re = regex(String(#""(?:[^"\\]|\\.)*""#))
     var out = String()
     var importing = false
     for raw in src.lines() {
@@ -753,11 +829,29 @@ pub fn bare_code(src: String) -> String {
             out.push('\n')
             continue
         }
-        let line = string_re.replace_all(raw.copy(), String("\"\""))
-        out.push_str(line.split("//")[0].copy())
+        out.push_str(strip_line_strings_and_comment(raw))
         out.push('\n')
     }
     return out
+}
+
+// The byte offset of the first word-bounded `needle` in `text` at or after `from`.
+fn find_word_at(text: String, needle: String, from: usize) -> usize? {
+    let tlen = text.len()
+    let nlen = needle.len()
+    if nlen == 0 or from + nlen > tlen {
+        return none
+    }
+    var pos = from
+    while pos + nlen <= tlen {
+        let rel = text[pos..].find(needle) else return none
+        let at = pos + rel
+        if at == 0 or not is_word_byte(text.byte_at(at - 1)) {
+            return some(at)
+        }
+        pos = at + 1
+    }
+    return none
 }
 
 // The arguments of the call whose `(` is at `open` in `text`, split at its top-level commas.
@@ -794,14 +888,19 @@ fn args_at(text: String, open: usize) -> List<String>? {
 /// The arguments of each call of `callee` in `text`, not counting its definition.
 pub fn calls_of(text: String, callee: String) -> List<List<String>> {
     var out: List<List<String>> = []
-    var call_re = regex("\\b{callee}\\(")
-    for m in call_re.find_all(text.copy()) {
-        if m.start >= 3 and text[m.start - 3..m.start] == "fn " {
-            continue
+    let needle = "{callee}("
+    if not text.contains(needle) {
+        return out
+    }
+    var pos: usize = 0
+    while let at = find_word_at(text, needle, pos) {
+        let open = at + callee.len()
+        if not (at >= 3 and text[at - 3..at] == "fn ") {
+            if let args = args_at(text, open) {
+                out.push(args)
+            }
         }
-        if let args = args_at(text.copy(), m.end - 1) {
-            out.push(args)
-        }
+        pos = open + 1
     }
     return out
 }
@@ -821,6 +920,10 @@ pub fn source_fns(code: String) -> List<SourceFn> {
     let lines = code.lines()
     var i: usize = 0
     while i < lines.len() {
+        if not lines[i].contains("fn ") {
+            i += 1
+            continue
+        }
         let caps = fn_re.captures(lines[i].copy()) else {
             i += 1
             continue
@@ -839,10 +942,8 @@ pub fn source_fns(code: String) -> List<SourceFn> {
             j += 1
         }
         var params: List<String> = []
-        var open_re = regex("\\b{name}\\(")
-        let open_re_matches = open_re.find_all(sig.copy())
-        if not open_re_matches.is_empty() {
-            for p in args_at(sig.copy(), open_re_matches[0].end - 1) ?? List<String>() {
+        if let at = find_word_at(sig, "{name}(", 0) {
+            for p in args_at(sig, at + name.len()) ?? List<String>() {
                 var n = p.split(":")[0].trim().copy()
                 if n.starts_with("mut ") {
                     n = n["mut ".len()..].trim().copy()
@@ -908,34 +1009,29 @@ pub fn without_tests(code: String) -> String {
     return out
 }
 
-/// The events whose `EVENT_` constant reaches a dispatch: passed as the event to the loader's
-/// `dispatch`, `dispatch_event` or `dispatch_fields`, or to a function that passes its own
-/// parameter on as the event, at any depth. Listener checks, imports, comments, strings and `@test`
-/// functions don't count. It follows a constant only as a call's argument: one held in a local, read
-/// from a table or picked in a `match` isn't seen, so wire an event by passing its constant.
-pub fn fired_events(names: List<String>, sources: List<String>) -> Set<String> {
+fn fired_events_clean(names: List<String>, code: List<String>) -> Set<String> {
     var callees: List<String> = [String("dispatch"), String("dispatch_event"), String("dispatch_fields")]
     var at: List<usize> = [0, 0, 0]
-    var code: List<String> = []
+    var seen_callees = set_of(callees.copy())
     var fns: List<SourceFn> = []
-    for src in sources {
-        let b = without_tests(bare_code(src.copy()))
-        for f in source_fns(b.copy()) {
-            fns.push(f.copy())
+    for b in code {
+        for f in source_fns(b) {
+            if not f.params.is_empty() {
+                fns.push(f.copy())
+            }
         }
-        code.push(b)
     }
-    var changed = true
-    while changed {
-        changed = false
+    var frontier: usize = 0
+    while frontier < callees.len() {
+        let wave_end = callees.len()
         for f in fns {
-            if callees.contains(f.name.copy()) {
+            if seen_callees.contains(f.name) {
                 continue
             }
             var found: usize? = none
-            var c: usize = 0
-            while c < callees.len() and found == none {
-                for args in calls_of(f.body.copy(), callees[c].copy()) {
+            var c = frontier
+            while c < wave_end and found == none {
+                for args in calls_of(f.body, callees[c]) {
                     if at[c] < args.len() {
                         var p: usize = 0
                         while p < f.params.len() {
@@ -949,23 +1045,27 @@ pub fn fired_events(names: List<String>, sources: List<String>) -> Set<String> {
                 c += 1
             }
             if let p = found {
+                seen_callees.insert(f.name.copy())
                 callees.push(f.name.copy())
                 at.push(p)
-                changed = true
             }
         }
+        frontier = wave_end
     }
     var want = Map<String, String>()
     for n in names {
-        want.insert("EVENT_{upper(n.copy())}", n.copy())
+        want.insert("EVENT_{upper(n)}", n.copy())
     }
     var out = Set<String>()
     for b in code {
+        if not b.contains("EVENT_") {
+            continue
+        }
         var c: usize = 0
         while c < callees.len() {
-            for args in calls_of(b.copy(), callees[c].copy()) {
+            for args in calls_of(b, callees[c]) {
                 if at[c] < args.len() {
-                    if let n = want.find(args[at[c]].copy()) {
+                    if let n = want.find(args[at[c]]) {
                         out.insert(n.copy())
                     }
                 }
@@ -974,6 +1074,19 @@ pub fn fired_events(names: List<String>, sources: List<String>) -> Set<String> {
         }
     }
     return out
+}
+
+/// The events whose `EVENT_` constant reaches a dispatch: passed as the event to the loader's
+/// `dispatch`, `dispatch_event` or `dispatch_fields`, or to a function that passes its own
+/// parameter on as the event, at any depth. Listener checks, imports, comments, strings and `@test`
+/// functions don't count. It follows a constant only as a call's argument: one held in a local, read
+/// from a table or picked in a `match` isn't seen, so wire an event by passing its constant.
+pub fn fired_events(names: List<String>, sources: List<String>) -> Set<String> {
+    var code: List<String> = []
+    for src in sources {
+        code.push(without_tests(bare_code(src.copy())))
+    }
+    return fired_events_clean(names, code)
 }
 
 /// The `PROVIDER_` constants the live host's `provider_claim` body accepts. A comparison fails when
@@ -1050,11 +1163,14 @@ fn block_after(code: String, from: usize) -> (usize, usize)? {
 /// innermost open bracket must be a `(` with a name before it on the same line that starts with a
 /// letter or `_` and isn't a keyword.
 pub fn serialized_ops(code: String) -> Set<String> {
-    var op_re = regex(String(#"[(,]\s*(?:mut\s+)?(PROVIDER_[A-Z0-9_]+_OP_[A-Z0-9_]+)\s*[),]"#))
     var out = Set<String>()
-    for caps in op_re.captures_all(code.copy()) {
+    if not code.contains("_OP_") {
+        return out
+    }
+    var op_re = regex(String(#"[(,]\s*(?:mut\s+)?(PROVIDER_[A-Z0-9_]+_OP_[A-Z0-9_]+)\s*[),]"#))
+    for caps in op_re.captures_all(code) {
         let whole = caps.groups[0] else continue
-        if not in_call(code.copy(), whole.start) {
+        if not in_call(code, whole.start) {
             continue
         }
         if let c = caps.get(1) {
@@ -1113,16 +1229,12 @@ fn called_name(before: String) -> bool {
     return not keywords.contains(name)
 }
 
-/// The providers the live host routes: its `provider_claim` accepts the `PROVIDER_` constant (see
-/// `accepted_claims`), and the server writes one of the provider's `PROVIDER_<NAME>_OP_` operations
-/// into a call. `@test` functions don't count. A claim decided through a table or a `match`, or an op
-/// held in a local first, isn't seen.
-pub fn routed_providers(names: List<String>, host_src: String, sources: List<String>) -> Set<String> {
+fn routed_providers_clean(names: List<String>, host_src: String, cleaned: List<String>) -> Set<String> {
     let claim = method_body(without_tests(bare_code(host_src)), "impl HostV1 for {LIVE_HOST} \{", "provider_claim") else die("check_plugin_guides: no `provider_claim` in `impl HostV1 for {LIVE_HOST}` in {HOST_MODULE}")
     let accepted = accepted_claims(claim)
     var sent = Set<String>()
-    for src in sources {
-        for op in serialized_ops(without_tests(bare_code(src.copy()))) {
+    for b in cleaned {
+        for op in serialized_ops(b.copy()) {
             sent.insert(op.copy())
         }
     }
@@ -1140,6 +1252,18 @@ pub fn routed_providers(names: List<String>, host_src: String, sources: List<Str
         }
     }
     return out
+}
+
+/// The providers the live host routes: its `provider_claim` accepts the `PROVIDER_` constant (see
+/// `accepted_claims`), and the server writes one of the provider's `PROVIDER_<NAME>_OP_` operations
+/// into a call. `@test` functions don't count. A claim decided through a table or a `match`, or an op
+/// held in a local first, isn't seen.
+pub fn routed_providers(names: List<String>, host_src: String, sources: List<String>) -> Set<String> {
+    var cleaned: List<String> = []
+    for src in sources {
+        cleaned.push(without_tests(bare_code(src.copy())))
+    }
+    return routed_providers_clean(names, host_src, cleaned)
 }
 
 // The server's own sources: src/ without the generated ABI module and the tests.
@@ -1164,10 +1288,14 @@ fn working(repo: String, schema: Schema) -> Working {
     let abi = read_or_die(path.join(repo.copy(), ABI_MODULE))
     let host = read_or_die(path.join(repo.copy(), HOST_MODULE))
     let sources = server_sources(repo)
+    var cleaned: List<String> = []
+    for src in sources {
+        cleaned.push(without_tests(bare_code(src.copy())))
+    }
     return Working {
         functions: working_functions(schema.copy(), abi, host.copy()),
-        events: fired_events(schema.events.copy(), sources.copy()),
-        providers: routed_providers(schema.providers.copy(), host, sources),
+        events: fired_events_clean(schema.events.copy(), cleaned.copy()),
+        providers: routed_providers_clean(schema.providers.copy(), host, cleaned),
     }
 }
 
@@ -1191,6 +1319,52 @@ struct Compiled {
     skipped: usize
 }
 
+struct ExampleJob {
+    index: usize
+    page: String
+    num: usize
+    dir: String
+    example: String
+}
+
+struct ExampleResult {
+    index: usize
+    error: String?
+}
+
+struct ExampleWorker {
+    calx: String
+    manifest: String
+    tasks: Receiver<ExampleJob>
+    out: Sender<ExampleResult>
+}
+
+impl Task for ExampleWorker {
+    fn run(own self) {
+        while let job = self.tasks.wait() {
+            if let err(e) = make_dir_all(job.dir.copy()) {
+                die("check_plugin_guides: making {job.dir}: {e}")
+            }
+            if let err(e) = write_text(path.join(job.dir.copy(), "calx.toml"), self.manifest.copy()) {
+                die("check_plugin_guides: writing {job.dir}/calx.toml: {e}")
+            }
+            if let err(e) = write_text(path.join(job.dir.copy(), "example.calx"), job.example.copy()) {
+                die("check_plugin_guides: writing {job.dir}/example.calx: {e}")
+            }
+            let r = match Command.new(self.calx.copy()).args(["check", "--plugin", "example.calx"]).dir(job.dir.copy()).output() {
+                ok(o) => o,
+                err(e) => die("check_plugin_guides: running {self.calx}: {e}"),
+            }
+            let err_msg: String? = if r.status.success() {
+                none
+            } else {
+                some("{job.page}: Calx example {job.num} doesn't compile:\n{r.text()}{r.error_text()}")
+            }
+            self.out.send(ExampleResult { index: job.index, error: err_msg })
+        }
+    }
+}
+
 // Compiles each English page's plugin examples as a package of its own against plugins/sdk.
 fn compile_examples(repo: String, pages: List<String>) -> Compiled {
     let calx = find_calx()
@@ -1201,30 +1375,48 @@ fn compile_examples(repo: String, pages: List<String>) -> Compiled {
     let sdk = path.join(repo.copy(), SDK).replace("\\", "/")
     let manifest = "[package]\nname = \"example\"\nversion = \"0.1.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[dependencies]\ncalcite = \{ path = \"{sdk}\" \}\n"
     var out = Compiled { errors: [], compiled: 0, skipped: 0 }
+    var jobs: List<ExampleJob> = []
     for page in pages {
         let text = read_or_die(path.join(repo.copy(), page.copy()))
-        out.skipped += calx_blocks(text.copy()).len() - plugin_examples(text.copy()).len()
+        let examples = plugin_examples(text.copy())
+        out.skipped += calx_blocks(text).len() - examples.len()
         var n: usize = 0
-        for example in plugin_examples(text) {
+        for example in examples {
             n += 1
             let dir = path.join(base.copy(), "{page.replace("/", "_").replace(".", "_")}_{n}")
-            if let err(e) = make_dir_all(dir.copy()) {
-                die("check_plugin_guides: making {dir}: {e}")
-            }
-            if let err(e) = write_text(path.join(dir.copy(), "calx.toml"), manifest.copy()) {
-                die("check_plugin_guides: writing {dir}/calx.toml: {e}")
-            }
-            if let err(e) = write_text(path.join(dir.copy(), "example.calx"), example) {
-                die("check_plugin_guides: writing {dir}/example.calx: {e}")
-            }
-            let r = match Command.new(calx.copy()).args(["check", "--plugin", "example.calx"]).dir(dir.copy()).output() {
-                ok(o) => o,
-                err(e) => die("check_plugin_guides: running {calx}: {e}"),
-            }
-            if r.status.success() {
-                out.compiled += 1
+            jobs.push(ExampleJob { index: jobs.len(), page: page.copy(), num: n, dir: dir, example: example.copy() })
+        }
+    }
+    if not jobs.is_empty() {
+        let workers = usize(unsafe { processors() }).min(4).max(1).min(jobs.len())
+        let queue = Receiver<ExampleJob>()
+        var done = Receiver<ExampleResult>()
+        var to_workers = queue.sender()
+        var threads: List<Thread> = []
+        for _ in 0..workers {
+            threads.push(unsafe { Thread.spawn(ExampleWorker { calx: calx.copy(), manifest: manifest.copy(), tasks: queue.share(), out: done.sender() }) })
+        }
+        queue.close()
+        for job in jobs {
+            to_workers.send(job.copy())
+        }
+        to_workers.close()
+        var results: List<ExampleResult> = []
+        var left = jobs.len()
+        while left > 0 {
+            let res = done.wait() ?? die("check_plugin_guides: example workers stopped early")
+            left -= 1
+            results.push(res)
+        }
+        while let t = threads.pop() {
+            t.join()
+        }
+        results.sort_by(|a, b| a.index.cmp(b.index))
+        for res in results {
+            if let e = res.error {
+                out.errors.push(e.copy())
             } else {
-                out.errors.push("{page}: Calx example {n} doesn't compile:\n{r.text()}{r.error_text()}")
+                out.compiled += 1
             }
         }
     }
