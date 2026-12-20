@@ -148,7 +148,7 @@ Las órdenes que se aplican al volver la llamada van en el orden de sus últimas
 
 Cuando ningún plugin reemplaza ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio al empezar el siguiente tick; hasta entonces, un plugin desactivado durante el tick conserva su reclamación, sin órdenes. Un cambio solo en los envoltorios de un tipo no suelta nada, porque sus metas siguen ejecutándose. Los efectos que dio un plugin persisten, como los deja `/effect give`.
 
-`sense` y `act` pueden llamar a [servicios de solo lectura](services.md). Los servicios normales devuelven `denied`.
+`sense` puede llamar a [servicios de solo lectura](services.md). `act` también puede llamar a los servicios de `act_services`, cuyos registros y órdenes se preparan hasta que `act` termina con éxito.
 
 ### Envoltorios {#wraps}
 
@@ -339,7 +339,9 @@ Un golpe pide tres ops:
 - `damage`, la op 0, una vez que el golpe cuenta. Responde con el daño que queda para la absorción y la salud, como un `f32` little-endian.
 - `knockback`, la op 3, cada vez que el golpe empuja a su víctima: el empujón propio de la herida, el empujón extra de un ataque, el de un barrido, el de un proyectil por su arma, y el empujón que recibe un jugador por un golpe que su escudo bloquea en parte. Una explosión también la pide, por cada entidad viva que empuja. El `KnockbackIn` de la entrada dice qué empujón es, con qué fuerza, cuánto resiste la víctima y su dirección, con cualquier dirección que vanilla sortea ya sorteada. Responde con la nueva velocidad de la víctima, como un `Vec3`.
 
-La operación 1, `attack_strength`, solo se ejecuta en los ataques cuerpo a cuerpo de jugadores, antes del procesamiento del daño del objetivo. Usa la cadena `minecraft:player` del atacante, no la del tipo de víctima. `damage` sustituye el daño base calculado, que también se usa al calcular el daño de barrido; el aporte separado de los encantamientos no cambia. `sweep` y `critical` reemplazan las decisiones de activar el barrido y el golpe crítico. Los ataques cuerpo a cuerpo de las criaturas no llaman a esta operación. La [referencia de proveedores](../../../../../docs/plugins/api/providers.md#combat) indica los bytes de entrada y salida de cada op.
+La operación 1, `attack_strength`, se ejecuta en los ataques cuerpo a cuerpo de jugadores y criaturas antes del procesamiento del daño del objetivo. Usa la cadena del tipo del atacante, no la de la víctima. `damage` sustituye el daño base calculado; el aporte separado de los encantamientos no cambia. En jugadores, `sweep` y `critical` reemplazan las decisiones de barrido y golpe crítico, y el barrido usa el daño base sustituido. Las criaturas no toman esas decisiones: ambos campos llegan a cero y se ignoran en la respuesta. La [referencia de proveedores](../../../../../docs/plugins/api/providers.md#combat) indica los bytes de entrada y salida de cada op.
+
+`sweep`, op 5, puede omitir cada objetivo secundario o cambiar su daño base antes de encantamientos y escalado, sin añadir objetivos ni eludir las reglas de equipos o PvP.
 
 La operación 4, `shield`, usa la cadena del jugador que bloquea tras las comprobaciones de elegibilidad y antes del desgaste. Puede cambiar el daño bloqueado y la duración base de la desactivación. El servidor sigue aplicando el desgaste, las respuestas, los empujes, el enfriamiento y los sonidos.
 
@@ -418,7 +420,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | La IA de un tipo de mob, en una fase de solo lectura y otra que modifica, y las metas que añaden los plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Búsquedas de rutas y costes de nodos para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Los spawners naturales y especiales. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield` | Daño, armadura, encantamientos, retroceso, ataques de barrido, escudos y el enfriamiento de daño. Consulta [Combate](#combat). |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Daño, armadura, encantamientos, retroceso, ataques de barrido, escudos y el enfriamiento de daño. Consulta [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Desplazamiento antes de la colisión de las criaturas controladas por el servidor y reclamadas por el proveedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. Consulta [Reglas de bloques](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Propagación programada de agua y lava. Consulta [Reglas de fluidos](#fluid-rules). |
@@ -431,7 +433,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`, `random_tick` y `redstone_power`.
+Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `attack_strength`, `invulnerability`, `knockback`, `shield` y `sweep`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`, `random_tick` y `redstone_power`.
 
 Reclama una categoría como `minecraft:monster` para `natural`, o `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para vanilla. Usa `provider_claim_ops` para activar `caps` y cambiar los límites globales, regionales o locales de una categoría. Reclama `minecraft:spawner` o `minecraft:trial_spawner` para delegar, omitir o sustituir SpawnData en un ciclo o intento. Se excluyen las vagonetas y la generación al crear chunks.
 

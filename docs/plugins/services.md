@@ -221,7 +221,9 @@ A [live reload](reloading.md#services) of the service's plugin keeps the handle 
 
 If a plugin owns a resource for the life of the process, set `reloadable = false` at the top level of `plugin.toml`. It defaults to `true`. If either version sets it to `false`, replacing the plugin requires a restart. The active [local identity provider](providers.md#authentication) always requires a restart.
 
-In `plugin.toml`, list exported names in `query_services = ["lookup"]` to allow `mob_ai` `sense` and `act` to call them. Other services return `denied`. Queries can read and return bytes; host mutations, random draws, nested calls and mob orders return `wrong_phase`. WASM uses a disposable instance with the load registrations, not live guest memory. Trusted native code must not change persistent state outside the host ABI. Replay returns the recorded status and bytes, including budget refusals and late outcomes, without running the service.
+In `plugin.toml`, list exported names in `query_services = ["lookup"]` to allow `mob_ai` `sense` and `act` to call them. Queries can read and return bytes; host mutations, random draws, nested calls and mob orders return `wrong_phase`. WASM uses a disposable instance with the load registrations, not live guest memory. Trusted native code must not change persistent state outside the host ABI. Replay returns the recorded status and bytes, including budget refusals and late outcomes, without running the service.
+
+An exported service listed in `act_services = ["write"]` may also be called from `mob_ai` `act`, but not from `sense`. Such a call can read through the query API, write or remove its own plugin records, and queue orders for the acting mob. It cannot mutate the world directly, call other services, draw random numbers, or perform external I/O. The records and orders commit only when `act` succeeds. A fault or exhausted budget rolls them back. Replay returns the recorded status and bytes and stages the recorded effects without running the service. Guest globals and heap memory are not part of the transaction.
 
 ## Time
 
