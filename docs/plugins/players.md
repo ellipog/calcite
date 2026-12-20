@@ -90,6 +90,10 @@ A handle for a player who is offline but has been seen before works only with `p
 
 Not in the host yet: `player_kick`. It returns `unsupported`.
 
+## Player bans
+
+In global commands and scheduled callbacks, `moderation` lets plugins use `player_ban_create` to ban a player by UUID. A temporary ban lets the first login after expiry proceed to the remaining access checks. Use `player_ban_read` to read the active ban and `player_ban_pardon` with its entry token to remove it only if it is still the same ban.
+
 ## Teams, prefixes and operator levels
 
 These work in a region or the global instance, on any online player.

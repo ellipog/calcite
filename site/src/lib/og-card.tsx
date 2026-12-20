@@ -41,12 +41,15 @@ export async function card({
 	line,
 	cam = 'social',
 	headers,
+	art,
 }: {
 	kicker?: string;
 	title: string;
 	line: string;
 	cam?: keyof typeof CAMS;
 	headers?: HeadersInit;
+	/** A square picture beside the title: a plugin's icon, a creator's avatar. */
+	art?: React.ReactNode;
 }) {
 	const strip = world(cam);
 	const mark = url(bitsToPNG(markBits(32), 32, 32, 2, INK, null));
@@ -67,8 +70,17 @@ export async function card({
 						<div style={{ fontFamily: 'DM Mono', fontSize: 24, letterSpacing: '0.08em', textTransform: 'uppercase', marginLeft: 'auto' }}>{kicker}</div>
 					) : null}
 				</div>
-				<div style={{ display: 'flex', padding: '56px 72px 0', fontFamily: 'Bricolage', fontSize: big, lineHeight: 0.92, letterSpacing: '-0.045em', maxWidth: 1100 }}>{title}</div>
-				<div style={{ display: 'flex', padding: '28px 76px 0', fontFamily: 'DM Mono', fontSize: 26, lineHeight: 1.4, maxWidth: 1080 }}>{snippet(line, 160)}</div>
+				{art ? null : <div style={{ display: 'flex', padding: '56px 72px 0', fontFamily: 'Bricolage', fontSize: big, lineHeight: 0.92, letterSpacing: '-0.045em', maxWidth: 1100 }}>{title}</div>}
+				{art ? null : <div style={{ display: 'flex', padding: '28px 76px 0', fontFamily: 'DM Mono', fontSize: 26, lineHeight: 1.4, maxWidth: 1080 }}>{snippet(line, 160)}</div>}
+				{art ? (
+					<div style={{ display: 'flex', alignItems: 'center', gap: 40, padding: '48px 72px 0' }}>
+						{art}
+						<div style={{ display: 'flex', flexDirection: 'column', maxWidth: 840 }}>
+							<div style={{ display: 'flex', fontFamily: 'Bricolage', fontSize: title.length > 14 ? 64 : 84, lineHeight: 0.92, letterSpacing: '-0.045em' }}>{snippet(title, 40)}</div>
+							<div style={{ display: 'flex', paddingTop: 20, fontFamily: 'DM Mono', fontSize: 24, lineHeight: 1.4 }}>{snippet(line, 140)}</div>
+						</div>
+					</div>
+				) : null}
 			</div>
 		),
 		{ ...CARD, fonts: await cardFonts(), headers },

@@ -11,6 +11,7 @@ import { StudioContext } from '@/components/store/studio/shell';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
+import { STORE_NB } from '@/lib/i18n/store-nb';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { change, csv, daily, dailyActivity, dailyRate, dates, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
@@ -455,7 +456,7 @@ test('every dictionary has the creator pages in full', () => {
 	const keys = (o: object, at = ''): string[] =>
 		Object.entries(o).flatMap(([k, v]) => (v && typeof v === 'object' ? keys(v, `${at}${k}.`) : [`${at}${k}`]));
 	const want = keys(STORE_EN.studio).sort();
-	for (const d of [STORE_ZH, STORE_JA, STORE_ES, STORE_PT] as StoreDict[]) {
+	for (const d of [STORE_ZH, STORE_JA, STORE_ES, STORE_PT, STORE_NB] as StoreDict[]) {
 		assert.deepEqual(keys(d.studio).sort(), want);
 		for (const k of keys(d.studio)) {
 			const v = k.split('.').reduce<unknown>((o, p) => (o as Record<string, unknown>)[p], d.studio);
@@ -469,7 +470,7 @@ test('directory categories match the server list', () => {
 	const block = calx.slice(calx.indexOf('pub const DIRECTORY_CATEGORIES'));
 	const rows = [...block.slice(0, block.indexOf('\n]')).matchAll(/^\s*\(("[^)]*)\),$/gm)].map((m) => JSON.parse(`[${m[1]}]`) as string[]);
 	assert.deepEqual(
-		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt]),
+		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb]),
 		rows,
 	);
 });

@@ -4,6 +4,7 @@ import { INK, PAPER } from '@/lib/dither/math';
 import { CARD, cardFonts, world } from '@/lib/og-card';
 import { bitsToPNG } from '@/lib/png';
 import { profilePreview } from '@/lib/profile-preview';
+import type { Locale } from './i18n/config';
 import type { CalciteProfile } from '@/lib/profile-types';
 
 // A shared profile's card for link previews, laid out as the other cards are: the mark and the
@@ -47,15 +48,16 @@ function Tile({ label, value, unit, first }: { label: string; value: string; uni
 	);
 }
 
-export async function profileCard(profile: CalciteProfile, headers?: HeadersInit) {
-	const v = profilePreview(profile);
+export async function profileCard(profile: CalciteProfile, headers?: HeadersInit, locale: Locale = 'en') {
+	const nb = locale === 'nb';
+	const v = profilePreview(profile, locale);
 	const mark = url(bitsToPNG(markBits(32), 32, 32, 2, INK, null));
 	// the phases come largest first, so the first is the one that took the most time
 	const top = v.phases[0];
 	const tiles = [
-		{ label: 'Mean tick', value: v.mean, unit: 'ms' },
-		{ label: 'Slowest tick', value: v.slowest, unit: 'ms' },
-		...(top ? [{ label: top.label, value: `${Math.round(top.share * 100)}%`, unit: 'of the time' }] : []),
+		{ label: nb ? 'Snitt per tick' : 'Mean tick', value: v.mean, unit: 'ms' },
+		{ label: nb ? 'Tregeste tick' : 'Slowest tick', value: v.slowest, unit: 'ms' },
+		...(top ? [{ label: nb ? top.short : top.label, value: `${Math.round(top.share * 100)}${nb ? ' %' : '%'}`, unit: nb ? 'av tiden' : 'of the time' }] : []),
 	];
 
 	return new ImageResponse(
@@ -68,13 +70,13 @@ export async function profileCard(profile: CalciteProfile, headers?: HeadersInit
 					<img src={mark} width={64} height={64} alt="" />
 					<div style={{ fontFamily: 'Bricolage', fontSize: 64, lineHeight: 0.86, letterSpacing: '-0.05em' }}>calcite</div>
 					<div style={{ display: 'flex', marginLeft: 'auto' }}>
-						<Label>Profile</Label>
+						<Label>{nb ? 'Profil' : 'Profile'}</Label>
 					</div>
 				</div>
 				<div style={{ display: 'flex', alignItems: 'flex-end', gap: 18, padding: `44px ${PAD}px 0` }}>
 					<div style={{ fontFamily: 'Bricolage', fontSize: 112, lineHeight: 0.92, letterSpacing: '-0.045em' }}>{`${v.tps} TPS`}</div>
 					{/* lifted onto the title's baseline, 10px above the foot of its line box */}
-					<div style={{ fontFamily: 'DM Mono', fontSize: 28, lineHeight: 1, marginBottom: 10 }}>{`of ${v.rate}`}</div>
+					<div style={{ fontFamily: 'DM Mono', fontSize: 28, lineHeight: 1, marginBottom: 10 }}>{`${nb ? 'av' : 'of'} ${v.rate}`}</div>
 				</div>
 				<div style={{ display: 'flex', padding: `18px ${PAD + 4}px 0`, fontFamily: 'DM Mono', fontSize: 26, lineHeight: 1.4 }}>{v.facts}</div>
 				<div style={{ display: 'flex', padding: `26px ${PAD}px 0` }}>

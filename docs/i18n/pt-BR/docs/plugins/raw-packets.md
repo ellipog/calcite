@@ -83,13 +83,13 @@ Nenhuma das duas capacidades é concedida mediante solicitação. Uma chamada se
 
 ## IDs de pacote e versões de protocolo {#packet-ids-and-protocol-versions}
 
-Um ID de pacote é o número do pacote na lista de pacotes do seu estado de protocolo, e os números mudam entre versões do Minecraft: o mesmo ID nomeia um pacote diferente em outra versão. O Calcite fala o protocolo 778, Minecraft 26.4. Um plugin que lê, substitui ou monta pacotes lista os protocolos que trata:
+Um ID de pacote é o número do pacote na lista de pacotes do seu estado de protocolo, e os números mudam entre versões do Minecraft: o mesmo ID nomeia um pacote diferente em outra versão. O Calcite fala o protocolo 779, Minecraft 26.4.1. Um plugin que lê, substitui ou monta pacotes lista os protocolos que trata:
 
 ```toml
-protocol = [778]
+protocol = [779]
 ```
 
-O host verifica essa lista no carregamento: um plugin cuja lista não inclui 778 é recusado e não é carregado. Um plugin sem lista é carregado, mas sem o recurso `raw_packets`. Canais, tarefas de configuração e remapeamento de registros nomeiam as coisas pelo ID com namespace, então não precisam da lista `protocol` e continuam funcionando entre versões.
+O host verifica essa lista no carregamento: um plugin cuja lista não inclui 779 é recusado e não é carregado. Um plugin sem lista é carregado, mas sem o recurso `raw_packets`. Canais, tarefas de configuração e remapeamento de registros nomeiam as coisas pelo ID com namespace, então não precisam da lista `protocol` e continuam funcionando entre versões.
 
 ## Interceptar pacotes {#intercepting-packets}
 
@@ -130,6 +130,8 @@ Uma interceptação de um pacote que o servidor envia vê cada pacote do tipo de
 Cada pacote vai para toda interceptação do tipo dele que está ligada para a conexão, como uma chamada `CALL_KIND_PACKET` no escopo net dessa conexão, cujo alvo é a inscrição. As chamadas rodam na thread de rede enquanto o pacote é enviado, na ordem em que o Calcite envia os pacotes a essa conexão, e na mesma ordem não importa quantos workers de região o servidor tenha. Elas rodam por prioridade e depois na ordem de carregamento dos plugins, e cada uma vê o pacote como a anterior o deixou. Um cancelamento descarta o pacote, e nenhuma interceptação seguinte o vê. Uma interceptação em `PRIORITY_OBSERVE` vê o pacote, mas não pode mudá-lo. O que uma chamada envia sai logo depois do pacote, ou no lugar dele se a chamada o descartou.
 
 Os blocos falsos dos plugins são aplicados sobre um pacote primeiro, depois as interceptações rodam, e então o [remapeamento de registros](#registry-remapping) da conexão coloca os IDs do cliente, então uma interceptação lê e escreve os IDs do servidor. Uma substituição sai como foi dada, até 1 MiB. O Calcite não a lê, então um corpo que o cliente não consegue ler desconecta esse cliente, como com `packet_send`. Em uma conexão com remapeamento de registros, no lugar de uma substituição que o remapeamento não consegue ler sai o pacote como estava antes dela, e o log do servidor registra isso na primeira vez que cada interceptação faz isso.
+
+Há três exceções que já usam os IDs do cliente quando a interceptação roda: as partículas e o som em `explode`, o estado do bloco em queda em `add_entity` e os IDs de encantamentos e efeitos do sinalizador em `container_set_data`. Use os IDs do cliente ao substituir esses campos.
 
 Toda interceptação de um pacote que o servidor envia começa ligada para todas as conexões. `packet_intercept_for` a desliga ou liga para todas as conexões ou para uma, então um plugin pode interceptar só as conexões de que precisa. Em uma chamada net, a mudança vale para os pacotes enviados depois que a chamada retorna, e em uma região ou na instância global, a partir do início do próximo tick. Um recarregamento recomeça cada interceptação como o carregamento da nova versão a define, para todas as conexões.
 
@@ -214,5 +216,17 @@ Um cliente cujos mods adicionam entradas de registro pode numerá-las de forma d
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remapeia os IDs de rede de um registro para uma conexão. Funciona em qualquer chamada net, menos em uma chamada de pacote. | `bad_argument` para um registro desconhecido, um comprimento que não é múltiplo de 8, um ID do servidor listado duas vezes, dois IDs do servidor mapeados para um mesmo ID do cliente, um ID do cliente fora do intervalo, ou um registro definido por dados cujos pares não trocam IDs apenas entre si. Para blocos, também `bad_argument` para um ID que não é um bloco, um bloco que não seja ar mapeado para ar (0), ou um bloco mapeado sobre outro com um número diferente de estados, a menos que os blocos troquem IDs em um ciclo. `wrong_phase` em uma chamada de pacote. `stale_handle` para outra conexão. |
+| `registry_remap_fallback(connection, registry, mapping)` | Define um mapeamento de fallback de saída muitos-para-um para uma conexão (por exemplo, mapear estados de blocos mais novos para pedra). Requer `raw_packets`. Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para outros registros, `(server_id, client_id)`. Vazio limpa o mapeamento. | `bad_argument` para um registro desconhecido, comprimento não divisível por 8, ID do servidor duplicado ou ID do cliente fora do intervalo. `stale_handle` para outra conexão. |
+
+## Tradução de protocolo e estado da conexão {#protocol-translation-and-connection-state}
+
+Um plugin tradutor de protocolo pode assumir uma conexão durante a chamada de pacote de handshake com `connection_translate(connection, client_protocol, flags)` (requer `raw_packets`). Após assumir:
+
+- Cada quadro recebido em status, login, configuration e play chega como uma chamada `CALL_KIND_FRAME` antes de o Calcite decodificá-lo, e cada quadro enviado pelo Calcite chega como `CALL_KIND_FRAME` após a codificação (incluindo pacotes somente-observação e de transição de estado).
+- `target` empacota `state = target & 0xFF`, `direction = (target >> 8) & 0xFF` (`FrameDirection`: 0 serverbound, 1 clientbound, 2 fechado; chamadas `closed` são somente leitura) e `packet_id = target >> 16`. Se uma chamada `CALL_KIND_FRAME` falhar, o Calcite falha em modo fechado e desconecta o cliente.
+- `packet_read()` lê o corpo do pacote; `packet_cancel()` descarta o quadro; `packet_replace(data)` substitui o corpo mantendo o ID; `frame_replace(packet, data)` substitui ID e corpo; `frame_emit(connection, direction, packet, data)` emite quadros extras em qualquer direção (inclusive a partir do escopo global).
+- A derivação de chaves de sessão X25519 no modo online usa o protocolo original do handshake do cliente (ou o valor definido por `connection_translate` / `connection_protocol_set`), permitindo que clientes 26.4 (778) entrem em modo online após reescrever o handshake.
+- Durante chamadas `CALL_KIND_FRAME` de login (exceto `closed`), um plugin tradutor pode iniciar operações `async_http` e `async_sql`. Passar `TRANSLATE_FLAG_OWN_LOGIN` entrega toda a troca de rede do login ao plugin: o Calcite encaminha os quadros de login para `CALL_KIND_FRAME` e deixa o plugin controlar `connection_set_encryption`, `connection_set_compression` (aplicadas na ordem exata de chamada com `frame_emit`) e `connection_login_complete`.
+- `connection_state_read` e `connection_state_write` armazenam até 256 KiB de estado privado do plugin por conexão entre chamadas (liberado ao desconectar), `connection_info` retorna metadados da conexão e do protocolo do servidor (incluindo o handle ativo da conexão), `connection_disconnect` envia um pacote de desconexão adequado ao estado (incluindo recusas personalizadas no handshake), `config_read` funciona no escopo net e `status_ping` pode alterar seu campo `protocol`.
 
 Referência (em inglês): [net](../../../../../docs/plugins/api/net.md).

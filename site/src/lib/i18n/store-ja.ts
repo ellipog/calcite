@@ -44,6 +44,7 @@ export const STORE_JA: StoreDict = {
 	card: { downloads: 'ダウンロード数', save: '保存', saved: '保存済み', unsave: '保存を解除', saveNamed: '{name} を保存', more: 'ほか {n} 件', less: '閉じる' },
 	clients: { vanilla: 'バニラクライアント' },
 	port: { unofficial: '非公式', confirmed: '公式と確認済み' },
+	byline: '{name} のプラグインと Mod 移植。',
 	badges: { 'WASM Sandboxed': 'WASM サンドボックス', 'Safe Native Calx': '安全なネイティブ Calx', 'Trusted Native': '信頼済みネイティブ', 'Verified CI Build': '検証済み CI ビルド' },
 	page: {
 		source: 'ソース',
@@ -97,6 +98,7 @@ export const STORE_JA: StoreDict = {
 		trustNative: 'ネイティブコードはサンドボックスなしで実行されます。require-trusted-plugins を有効にした場合など、バイナリを信頼できるときだけ {id} を {setting} に追加してください。',
 		capabilities: '機能',
 		grant: '（信頼リストにないプラグインには許可が必要）',
+		ownerGrant: '（サーバー所有者の許可が必要）',
 	},
 	capabilities: {
 		events: 'ゲームのイベントに反応する',
@@ -117,6 +119,8 @@ export const STORE_JA: StoreDict = {
 		raw_packets: 'プレイヤーが送受信するパケットを読み、変更し、破棄する',
 		auth: 'プレイヤーのログインを処理する',
 		modded_clients: 'Mod 入りのクライアントと通信する',
+		session_op: 'セッション中のオペレーター権限を付与する',
+		management_rpc: 'サーバー管理リクエストを処理する',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

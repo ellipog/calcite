@@ -29,6 +29,8 @@ Every plugin's objects share one total of 128 MiB, so one plugin's objects can l
 
 Opens chest menus (`minecraft:generic_9x1` through `minecraft:generic_9x6`), `minecraft:anvil`, and `minecraft:hopper`. Use the returned handle to fill slots during the opening callback. `inventory_click` provides a read-only snapshot. Clicks never move menu or player items; closing restores the cursor.
 
+In a virtual menu, `inventory_click` requires the current window and menu state. If a second click arrives with the state from before the first click, Calcite resends the contents and cursor without calling the handler again.
+
 A call's changes take effect when it returns, and the players are sent them at the end of the tick. Later calls in the same invocation already see them, so an object can be created, shown and destroyed in one command. If the invocation faults, none of its changes stand.
 
 ## Kinds

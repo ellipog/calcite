@@ -52,6 +52,8 @@ pub struct Ban {
     pub source: String
     pub expires: i64?
     pub reason: String?
+    pub revision: u64 = 0
+    pub allow_login_on_expiry: bool = false
 }
 
 impl Ban {
@@ -120,6 +122,8 @@ pub struct Access {
     whitelist: JavaHashMap<String, String>
     ops: JavaHashMap<String, Op>
     bans: JavaHashMap<String, Ban>
+    ban_revision: u64 = 0
+    ban_view: Shared<JavaHashMap<String, Ban>>? = none
     ip_bans: JavaHashMap<String, Ban>
     // The folder the lists are in, and whether one a command changes is written back there.
     folder: String
@@ -265,6 +269,7 @@ impl Access {
             self.changes.push(Change.Unbanned(Named { id: u, name: b.name.copy() }))
         }
         self.bans.clear()
+        self.ban_view = none
         self.save_bans(false)
     }
 
@@ -360,15 +365,28 @@ impl Access {
         return self.bans.contains(id.to_string())
     }
 
+    pub fn active_ban(self, id: Uuid, now: i64) -> Ban? {
+        return active_entry(self.bans, id, now)
+    }
+
+    pub fn ban_snapshot(mut self) -> Shared<JavaHashMap<String, Ban>> {
+        if self.ban_view == none { self.ban_view = some(Shared(self.bans.copy())) }
+        return self.ban_view!.copy()
+    }
+
     /// `UserBanList.add`: the player banned by `b`, and banned-players.json written (CAL-361);
     /// nothing where their ban is already the same, `StoredUserList.add`.
     pub fn ban(mut self, id: Uuid, b: own Ban) {
         let key = id.to_string()
-        if self.bans.contains(key.copy()) and self.bans[key].same_as(b) {
+        if self.bans.contains(key.copy()) and self.bans[key].same_as(b) and self.bans[key].allow_login_on_expiry == b.allow_login_on_expiry {
             return
         }
-        self.changes.push(Change.Banned(Named { id: id, name: b.name.copy() }, b.copy()))
-        self.bans.insert(id.to_string(), b)
+        self.ban_revision += 1
+        var entry = b
+        entry.revision = self.ban_revision
+        self.changes.push(Change.Banned(Named { id: id, name: entry.name.copy() }, entry.copy()))
+        self.bans.insert(key, entry)
+        self.ban_view = none
         self.save_bans(true)
     }
 
@@ -376,9 +394,15 @@ impl Access {
     /// banned-players.json written (CAL-361).
     pub fn pardon(mut self, id: Uuid) -> bool {
         let b = self.bans.remove(id.to_string()) else return false
+        self.ban_view = none
         self.changes.push(Change.Unbanned(Named { id: id, name: b.name.copy() }))
         self.save_bans(false)
         return true
+    }
+
+    pub fn pardon_if(mut self, id: Uuid, revision: u64, now: i64) -> bool {
+        let b = self.active_ban(id, now) else return false
+        return b.revision == revision and self.pardon(id)
     }
 
     /// Whether the address `ip` is banned, `IpBanList.isBanned`.
@@ -536,7 +560,8 @@ impl Access {
     /// A ban is found as `isBanned` finds it, expired or not; then its reason's asked for with
     /// `get`, which first drops every ban of that list that's expired, `removeExpired`, so one
     /// that has is `null`, and asking for its reason throws (CAL-709). That login fails, and the
-    /// next one goes in. What's dropped is written only as the list's next change writes it.
+    /// next one goes in. A plugin-created temporary player ban opts out of that refusal.
+    /// What's dropped is written only as the list's next change writes it.
     pub fn refusal(mut self, id: Uuid, ip: String, online: usize, max: i32, now: Timestamp) -> Refusal? {
         let (r, _) = self.refusal_of(id, ip, online, max, now, 0) else return none
         return some(r)
@@ -548,17 +573,20 @@ impl Access {
     pub fn refusal_of(mut self, id: Uuid, ip: String, online: usize, max: i32, now: Timestamp, skip: u8) -> (Refusal, u8)? {
         let key = id.to_string()
         if skip & CHECK_BAN == 0 and self.bans.contains(key) {
-            drop_expired(mut self.bans, now)
-            if not self.bans.contains(key) {
+            let allow_on_expiry = self.bans[key].allow_login_on_expiry
+            if drop_expired(mut self.bans, now) { self.ban_view = none }
+            if self.bans.contains(key) {
+                return some((Refusal.Told(banned(self.bans[key], "multiplayer.disconnect.banned")), CHECK_BAN))
+            }
+            if not allow_on_expiry {
                 return some((Refusal.Thrown(String("java.lang.NullPointerException: Cannot invoke \"net.minecraft.server.players.UserBanListEntry.getReasonMessage()\" because \"ban\" is null")), CHECK_BAN))
             }
-            return some((Refusal.Told(banned(self.bans[key], "multiplayer.disconnect.banned")), CHECK_BAN))
         }
         if skip & CHECK_WHITELIST == 0 and self.whitelist_on and not self.ops.contains(key) and not self.whitelist.contains(key) {
             return some((Refusal.Told(Component.translatable("multiplayer.disconnect.not_whitelisted", [])), CHECK_WHITELIST))
         }
         if skip & CHECK_IP_BAN == 0 and self.ip_bans.contains(ip) {
-            drop_expired(mut self.ip_bans, now)
+            _ = drop_expired(mut self.ip_bans, now)
             if not self.ip_bans.contains(ip) {
                 return some((Refusal.Thrown(String("java.lang.NullPointerException: Cannot invoke \"net.minecraft.server.players.IpBanListEntry.getReasonMessage()\" because \"ban\" is null")), CHECK_IP_BAN))
             }
@@ -611,6 +639,9 @@ impl Access {
         for (key, b) in self.bans {
             var m = named_members(key, b.name)
             ban_members(mut m, b)
+            if b.allow_login_on_expiry {
+                m.push(Member { key: String("calcite:allow_login_on_expiry"), value: Json.Bool(true) })
+            }
             items.push(Json.Object(m))
         }
         return items
@@ -684,7 +715,10 @@ fn read_bans(listed: Listed, now: i64, bans: mut JavaHashMap<String, Ban>) ! Str
             some(u) => u.name.copy(),
             none => String(),
         }
-        let b = try ban(o, name, now)
+        var b = try ban(o, name, now)
+        if let Json.Bool(true) = get(o, String("calcite:allow_login_on_expiry")) {
+            b.allow_login_on_expiry = b.expires != none
+        }
         if let u = named {
             bans.insert(u.id.to_string(), b)
         }
@@ -1118,9 +1152,19 @@ fn banned(b: Ban, key: str) -> Component {
     return reason
 }
 
+pub fn active_entry(bans: JavaHashMap<String, Ban>, id: Uuid, now: i64) -> Ban? {
+    let key = id.to_string()
+    if not bans.contains(key) { return none }
+    let b = bans[key].copy()
+    if let at = b.expires {
+        if at < now { return none }
+    }
+    return some(b)
+}
+
 // `StoredUserList.removeExpired`: each ban whose end is before `now`, `hasExpired`, taken out,
 // found in the map's order then taken out in turn (CAL-709).
-fn drop_expired(bans: mut JavaHashMap<String, Ban>, now: Timestamp) {
+fn drop_expired(bans: mut JavaHashMap<String, Ban>, now: Timestamp) -> bool {
     var gone = List<String>()
     for (key, b) in bans {
         if let at = b.expires {
@@ -1132,6 +1176,7 @@ fn drop_expired(bans: mut JavaHashMap<String, Ban>, now: Timestamp) {
     for key in gone {
         _ = bans.remove(key)
     }
+    return not gone.is_empty()
 }
 
 // The date a ban ends, as `PlayerList`'s `yyyy-MM-dd 'at' HH:mm:ss z` writes it, in the

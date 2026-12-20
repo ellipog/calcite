@@ -1,0 +1,495 @@
+/// Wire-packet and simulation parity tests for CAL-2515 (online CompactFalling).
+/// Compares raw clientbound play packet streams byte-for-byte between
+/// `compact_falling_online_enabled = true` and `false` across:
+/// 1. Tall fall + landing (crossing Y-sections, 20-tick periodic sync, landing block/transient/remove,
+///    and the `(0, 0, 0)` zero-start-pos metadata edge case).
+/// 2. Player moving into and out of tracking range while compact falling blocks are mid-air.
+/// 3. Mid-flight promotion (falling onto a torch -> item drop) and mid-flight materialization
+///    (`/kill @e[type=minecraft:falling_block]`).
+/// 4. Live mobs and natural spawning (`spawn_mobs = true` with wandering cow/sheep/zombie)
+///    coexisting with compact falling blocks, including a landing onto a pressure plate.
+/// 5. Player-sent chat command `/kill` while watching (with caller connection taken out of
+///    `connections[slot]`) and dirty fast-landing completing a repeater-to-TNT circuit
+///    (synchronous primed TNT drop + sound ordered before `BlockUpdate`/`AddTransientBlock`/`RemoveEntities`).
+/// 6. Zero-player dimension fall (`tick_compact_falling_trackers_silent`) followed by a
+///    player teleporting into the dimension mid-fall.
+module test.cal_2515
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.wire.{Reader}
+import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundBlockUpdate, ClientboundBundleDelimiter, ClientboundEntityPositionSync, ClientboundMoveEntityPos, ClientboundRemoveEntities, ClientboundSetEntityData, ClientboundSetEntityMotion, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer_fast, chunks_received, load_vanilla_data, one_player, packet, stopped}
+
+fn hex_pkt(pid: i32, body: List<u8>) -> String {
+    var s = "{pid}:"
+    for b in body {
+        s = "{s}{b:02x}"
+    }
+    return s
+}
+
+fn entity_id_of(pid: i32, body: List<u8>) -> i32? {
+    let add_pid = ClientboundAddEntity.id(State.Play)
+    let data_pid = ClientboundSetEntityData.id(State.Play)
+    let mot_pid = ClientboundSetEntityMotion.id(State.Play)
+    let pos_pid = ClientboundMoveEntityPos.id(State.Play)
+    let sync_pid = ClientboundEntityPositionSync.id(State.Play)
+    let rem_pid = ClientboundRemoveEntities.id(State.Play)
+    if pid == add_pid or pid == data_pid or pid == mot_pid or pid == pos_pid or pid == sync_pid {
+        var r = Reader.new(body.copy())
+        if let ok(id) = r.varint() {
+            return some(id)
+        }
+    } else if pid == rem_pid {
+        var r = Reader.new(body.copy())
+        if let ok(cnt) = r.varint() {
+            if cnt == 1 {
+                if let ok(id) = r.varint() {
+                    return some(id)
+                }
+            }
+        }
+    }
+    return none
+}
+
+fn per_entity_streams(pkts: List<(i32, List<u8>)>) -> Map<i32, List<String>> {
+    var by_ent = Map<i32, List<String>>()
+    for (pid, body) in pkts {
+        if let eid = entity_id_of(pid, body) {
+            if not by_ent.contains(eid) {
+                by_ent.insert(eid, List<String>())
+            }
+            by_ent[eid].push(hex_pkt(pid, body))
+        }
+    }
+    return by_ent
+}
+
+fn check_bundles_balanced(label: str, pkts: List<(i32, List<u8>)>) {
+    let b_pid = ClientboundBundleDelimiter.id(State.Play)
+    let add_pid = ClientboundAddEntity.id(State.Play)
+    var in_bundle = false
+    for (pid, _) in pkts {
+        if pid == b_pid {
+            in_bundle = not in_bundle
+        } else if pid == add_pid {
+            assert(in_bundle, "{label}: AddEntity outside BundleDelimiter")
+        }
+    }
+    assert(not in_bundle, "{label}: unbalanced BundleDelimiter")
+}
+
+fn check_packets_equal(label: str, got: List<(i32, List<u8>)>, want: List<(i32, List<u8>)>) {
+    check_bundles_balanced(label, got)
+    check_bundles_balanced(label, want)
+    // 1. Exact multiset of raw packets (entity broadcast order in send_entity_changes follows
+    // Map hash order vs dense list order, while every packet's ID and payload must match 1-to-1).
+    var gs = List<String>()
+    for (pid, body) in got {
+        gs.push(hex_pkt(pid, body))
+    }
+    var ws = List<String>()
+    for (pid, body) in want {
+        ws.push(hex_pkt(pid, body))
+    }
+    gs.sort()
+    ws.sort()
+    let n = gs.len().min(ws.len())
+    for i in 0..n {
+        if gs[i] != ws[i] {
+            panic("{label}: sorted packet mismatch at {i} (got len={gs.len()} {gs[i]}, want len={ws.len()} {ws[i]})")
+        }
+    }
+    if gs.len() != ws.len() {
+        panic("{label}: packet count mismatch (got {gs.len()}, want {ws.len()})")
+    }
+    // 2. Per-entity chronological packet sequence must be 100% identical byte-for-byte.
+    let ge = per_entity_streams(got)
+    let we = per_entity_streams(want)
+    assert(ge.len() == we.len(), "{label}: entity count mismatch ({ge.len()} vs {we.len()})")
+    for (eid, gseq) in ge {
+        let wseq = we.find(eid) else panic("{label}: missing entity {eid} in want")
+        if gseq != wseq {
+            panic("{label}: chronological packet mismatch for entity {eid}: got {gseq} vs want {wseq}")
+        }
+    }
+}
+
+fn count_pid(pkts: List<(i32, List<u8>)>, pid: i32) -> usize {
+    var n: usize = 0usize
+    for (id, _) in pkts {
+        if id == pid {
+            n += 1usize
+        }
+    }
+    return n
+}
+
+fn run_tall_fall_and_zero_origin(v: Vanilla, rsa: RsaKey, compact_on: bool) -> (List<(i32, List<u8>)>, usize) {
+    let tag = if compact_on { "on" } else { "off" }
+    let (made, c) = one_player(v, rsa, "cal-2515-tall-{tag}", String("Watcher"), true)
+    var rig = made
+    rig.server.compact_falling_online_enabled = compact_on
+    rig.server.seed_entities(251501)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("tp Watcher 0.5 -20 -6.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Platform at y=-21 and y=-1 so sand rests first, then drops simultaneously.
+    _ = answer_fast(mut rig, String("fill 0 -21 0 2 -21 2 minecraft:stone"))
+    _ = answer_fast(mut rig, String("fill 0 -20 0 2 -18 2 minecraft:sand"))
+    _ = answer_fast(mut rig, String("setblock 0 -1 0 minecraft:stone"))
+    _ = answer_fast(mut rig, String("setblock 0 0 0 minecraft:sand"))
+    rig.tick_n(2)
+
+    rig.clients[c].play_bytes = some([])
+    // Remove supports so 27 sand blocks at y=-20..-18 and 1 sand block at (0, 0, 0) fall.
+    _ = answer_fast(mut rig, String("fill 0 -21 0 2 -21 2 minecraft:air"))
+    _ = answer_fast(mut rig, String("setblock 0 -1 0 minecraft:air"))
+
+    var peak_compact: usize = 0usize
+    for _ in 0..95 {
+        rig.tick()
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+    let pkts = rig.clients[c].play_bytes.copy()!
+    let rem_live = rig.server.compact_falling_live(0usize)
+    assert(rem_live == 0usize, "tall fall ({tag}): compact falling leaked after landing ({rem_live} left)")
+    stopped(mut rig)
+    return (pkts, peak_compact)
+}
+
+fn run_range_enter_leave(v: Vanilla, rsa: RsaKey, compact_on: bool) -> (List<(i32, List<u8>)>, usize) {
+    let tag = if compact_on { "on" } else { "off" }
+    let (made, c) = one_player(v, rsa, "cal-2515-range-{tag}", String("Mover"), true)
+    var rig = made
+    rig.server.compact_falling_online_enabled = compact_on
+    rig.server.seed_entities(251502)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Mover"))
+    // With view=2, tracking range is min(10*16, 2*16) = 32 blocks while chunk (0,0) stays loaded
+    // and ticking from chunk (2,0) (x=34.5, dist=34 > 32 for x=0.5 and 33 > 32 for x=1.5).
+    rig.console(String("tp Mover 34.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    _ = answer_fast(mut rig, String("fill 0 49 0 1 49 1 minecraft:stone"))
+    _ = answer_fast(mut rig, String("fill 0 50 0 1 51 1 minecraft:sand"))
+    rig.tick_n(2)
+
+    rig.clients[c].play_bytes = some([])
+    _ = answer_fast(mut rig, String("fill 0 49 0 1 49 1 minecraft:air"))
+
+    var mx = 34.5
+    var peak_compact: usize = 0usize
+    for step in 0..120 {
+        if step >= 8 and step < 16 {
+            // Walk inside 32-block tracking range mid-fall (34.5 -> 29.7).
+            mx -= 0.6
+            rig.send(c, packet(ServerboundMovePlayerPos { x: mx, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+            rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+        } else if step >= 22 and step < 30 {
+            // Walk back outside 32-block tracking range mid-fall (29.7 -> 34.5).
+            mx += 0.6
+            rig.send(c, packet(ServerboundMovePlayerPos { x: mx, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+            rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+        } else if step >= 36 and step < 44 {
+            // Walk back inside 32-block tracking range before landing (34.5 -> 29.7).
+            mx -= 0.6
+            rig.send(c, packet(ServerboundMovePlayerPos { x: mx, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+            rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+        }
+        rig.tick()
+        if rig.clients[c].closed {
+            var msgs = String("")
+            for e in rig.server.take_logs() {
+                msgs = "{msgs}\n  {e.message}"
+            }
+            panic("range ({tag}): client closed at step {step}:{msgs}")
+        }
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+    let pkts = rig.clients[c].play_bytes.copy()!
+    let rem_live = rig.server.compact_falling_live(0usize)
+    assert(rem_live == 0usize, "range ({tag}): compact falling leaked ({rem_live} left)")
+    stopped(mut rig)
+    return (pkts, peak_compact)
+}
+
+fn run_promotion_and_kill(v: Vanilla, rsa: RsaKey, compact_on: bool) -> (List<(i32, List<u8>)>, usize) {
+    let tag = if compact_on { "on" } else { "off" }
+    let (made, c) = one_player(v, rsa, "cal-2515-prom-{tag}", String("Killer"), true)
+    var rig = made
+    rig.server.compact_falling_online_enabled = compact_on
+    rig.server.seed_entities(251503)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Killer"))
+    rig.console(String("tp Killer 0.5 -50 -6.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Column A at (0, -52, 0) falls onto a torch at (0, -60, 0) -> promotes & drops item.
+    // Column B at (4, -30, 0) is killed mid-air by /kill -> triggers full materialization.
+    _ = answer_fast(mut rig, String("setblock 0 -60 0 minecraft:torch"))
+    _ = answer_fast(mut rig, String("setblock 0 -53 0 minecraft:stone"))
+    _ = answer_fast(mut rig, String("setblock 0 -52 0 minecraft:sand"))
+    _ = answer_fast(mut rig, String("fill 4 -31 0 5 -31 1 minecraft:stone"))
+    _ = answer_fast(mut rig, String("fill 4 -30 0 5 -29 1 minecraft:sand"))
+    rig.tick_n(2)
+
+    rig.clients[c].play_bytes = some([])
+    _ = answer_fast(mut rig, String("setblock 0 -53 0 minecraft:air"))
+    _ = answer_fast(mut rig, String("fill 4 -31 0 5 -31 1 minecraft:air"))
+
+    var peak_compact: usize = 0usize
+    for step in 0..35 {
+        if step == 14 {
+            _ = answer_fast(mut rig, String("kill @e[type=minecraft:falling_block]"))
+        }
+        rig.tick()
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+    let pkts = rig.clients[c].play_bytes.copy()!
+    assert(rig.server.compact_falling_live(0usize) == 0usize, "promotion/kill ({tag}): compact falling leaked")
+    stopped(mut rig)
+    return (pkts, peak_compact)
+}
+
+fn run_mobs_and_spawning(v: Vanilla, rsa: RsaKey, compact_on: bool) -> (List<(i32, List<u8>)>, usize) {
+    let tag = if compact_on { "on" } else { "off" }
+    let (made, c) = one_player(v, rsa, "cal-2515-mobs-{tag}", String("Shepherd"), false)
+    var rig = made
+    rig.server.compact_falling_online_enabled = compact_on
+    rig.server.seed_entities(251504)
+    rig.console(String("gamemode creative Shepherd"))
+    rig.console(String("tp Shepherd 0.5 -55 -8.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Spawn live mobs (wandering cow/sheep) with default spawn_mobs=true so mob tracking,
+    // natural spawning, navigation spheres, and entity queries run concurrently with falling sand.
+    _ = answer_fast(mut rig, String("summon minecraft:cow 5.5 -60 2.5"))
+    _ = answer_fast(mut rig, String("summon minecraft:sheep -5.5 -60 2.5"))
+    _ = answer_fast(mut rig, String("setblock 3 -60 0 minecraft:stone_pressure_plate"))
+    _ = answer_fast(mut rig, String("fill 0 -45 0 3 -45 1 minecraft:stone"))
+    _ = answer_fast(mut rig, String("fill 0 -44 0 3 -43 1 minecraft:sand"))
+    rig.tick_n(2)
+
+    rig.clients[c].play_bytes = some([])
+    _ = answer_fast(mut rig, String("fill 0 -45 0 3 -45 1 minecraft:air"))
+
+    var peak_compact: usize = 0usize
+    for _ in 0..55 {
+        rig.tick()
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+    let pkts = rig.clients[c].play_bytes.copy()!
+    let rem_live = rig.server.compact_falling_live(0usize)
+    assert(rem_live == 0usize, "mobs ({tag}): compact falling leaked ({rem_live} left)")
+    stopped(mut rig)
+    return (pkts, peak_compact)
+}
+
+fn run_player_chat_kill_and_dirty_land(v: Vanilla, rsa: RsaKey, compact_on: bool) -> (List<(i32, List<u8>)>, usize) {
+    let tag = if compact_on { "on" } else { "off" }
+    let (made, c) = one_player(v, rsa, "cal-2515-chatkill-{tag}", String("ChatKiller"), true)
+    var rig = made
+    rig.server.compact_falling_online_enabled = compact_on
+    rig.server.seed_entities(251505)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative ChatKiller"))
+    rig.console(String("op ChatKiller"))
+    rig.console(String("tp ChatKiller 0.5 -55 -6.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Column A: sand at (0, -56, 0) lands at (0, -60, 0) between a powered repeater at (-1, -60, 0)
+    // and TNT at (1, -60, 0) -> dirty fast-land synchronously primes the TNT (`has_drops()` = true).
+    _ = answer_fast(mut rig, String("setblock -2 -60 0 minecraft:redstone_block"))
+    _ = answer_fast(mut rig, String("setblock -1 -60 0 minecraft:repeater[facing=west,delay=1,powered=true]"))
+    _ = answer_fast(mut rig, String("setblock 1 -60 0 minecraft:tnt"))
+    _ = answer_fast(mut rig, String("setblock 0 -57 0 minecraft:stone"))
+    _ = answer_fast(mut rig, String("setblock 0 -56 0 minecraft:sand"))
+    // Column B: sand falling from y=-20 killed by player-sent chat command mid-flight.
+    _ = answer_fast(mut rig, String("fill 4 -21 0 5 -21 1 minecraft:stone"))
+    _ = answer_fast(mut rig, String("fill 4 -20 0 5 -19 1 minecraft:sand"))
+    rig.tick_n(4)
+
+    rig.clients[c].play_bytes = some([])
+    _ = answer_fast(mut rig, String("setblock 0 -57 0 minecraft:air"))
+    _ = answer_fast(mut rig, String("fill 4 -21 0 5 -21 1 minecraft:air"))
+
+    var peak_compact: usize = 0usize
+    for step in 0..35 {
+        if step == 18 {
+            // Player sends /kill from chat while their Connection is taken out of connections[slot].
+            rig.send(c, packet(ServerboundChatCommand { command: String("kill @e[type=minecraft:falling_block]") }, State.Play))
+            rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+        }
+        rig.tick()
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+    let pkts = rig.clients[c].play_bytes.copy()!
+    assert(rig.server.compact_falling_live(0usize) == 0usize, "chatkill ({tag}): compact falling leaked")
+    stopped(mut rig)
+    return (pkts, peak_compact)
+}
+
+fn run_silent_zero_player_then_enter(v: Vanilla, rsa: RsaKey, compact_on: bool) -> (List<(i32, List<u8>)>, usize) {
+    let tag = if compact_on { "on" } else { "off" }
+    let (made, c) = one_player(v, rsa, "cal-2515-silent-{tag}", String("Traveler"), true)
+    var rig = made
+    rig.server.compact_falling_online_enabled = compact_on
+    rig.server.seed_entities(251506)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Traveler"))
+    rig.console(String("forceload add 0 0"))
+    rig.console(String("tp Traveler 0.5 -20 -6.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    _ = answer_fast(mut rig, String("fill 0 79 0 1 79 1 minecraft:stone"))
+    _ = answer_fast(mut rig, String("fill 0 80 0 1 80 1 minecraft:sand"))
+    rig.tick_n(2)
+
+    // Drop sand while Traveler is in the Overworld so both compact and materialized runs
+    // have active trackers from spawn, then move Traveler to the Nether so the Overworld
+    // runs with 0 players across Y-section crossings and the 20-tick periodic sync.
+    _ = answer_fast(mut rig, String("fill 0 79 0 1 79 1 minecraft:air"))
+    rig.tick_n(3)
+    var peak_compact = rig.server.compact_falling_live(0usize)
+
+    _ = answer_fast(mut rig, String("execute in minecraft:the_nether run tp Traveler 0.5 64 0.5"))
+    rig.accept_pending(c)
+    rig.send(c, chunks_received())
+    for _ in 0..25 {
+        rig.tick()
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+
+    // Re-enter Overworld mid-fall and record all wire packets through landing.
+    rig.clients[c].play_bytes = some([])
+    _ = answer_fast(mut rig, String("execute in minecraft:overworld run tp Traveler 0.5 -20 -6.5"))
+    rig.accept_pending(c)
+    rig.send(c, chunks_received())
+    for step in 0..120 {
+        if step == 1 or step == 3 {
+            rig.send(c, chunks_received())
+        }
+        rig.tick()
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+    let pkts = rig.clients[c].play_bytes.copy()!
+    assert(rig.server.compact_falling_live(0usize) == 0usize, "silent ({tag}): compact falling leaked")
+    stopped(mut rig)
+    return (pkts, peak_compact)
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+
+    let (tall_on, tall_peak) = run_tall_fall_and_zero_origin(v, rsa, true)
+    let (tall_off, tall_off_peak) = run_tall_fall_and_zero_origin(v, rsa, false)
+    assert(tall_peak >= 28usize, "expected >=28 compact falling blocks in tall fall, got {tall_peak}")
+    assert(tall_off_peak == 0usize, "expected 0 compact falling blocks when disabled, got {tall_off_peak}")
+    assert(count_pid(tall_on, ClientboundAddEntity.id(State.Play)) >= 28usize, "expected AddEntity packets")
+    assert(count_pid(tall_on, ClientboundBundleDelimiter.id(State.Play)) >= 56usize, "expected bundle delimiters")
+    assert(count_pid(tall_on, ClientboundSetEntityData.id(State.Play)) >= 27usize, "expected SetEntityData packets")
+    assert(count_pid(tall_on, ClientboundSetEntityMotion.id(State.Play)) >= 28usize, "expected SetEntityMotion packets")
+    assert(count_pid(tall_on, ClientboundMoveEntityPos.id(State.Play)) + count_pid(tall_on, ClientboundEntityPositionSync.id(State.Play)) >= 28usize, "expected MoveEntityPos/PositionSync packets")
+    assert(count_pid(tall_on, ClientboundBlockUpdate.id(State.Play)) >= 28usize, "expected BlockUpdate packets")
+    assert(count_pid(tall_on, ClientboundAddTransientBlock.id(State.Play)) >= 28usize, "expected AddTransientBlock packets")
+    assert(count_pid(tall_on, ClientboundRemoveEntities.id(State.Play)) >= 28usize, "expected RemoveEntities packets")
+    check_packets_equal("tall_fall_and_zero_origin", tall_on, tall_off)
+    println("ok tall_fall_and_zero_origin ({tall_on.len()} wire packets identical, peak compact={tall_peak})")
+
+    let (range_on, range_peak) = run_range_enter_leave(v, rsa, true)
+    let (range_off, range_off_peak) = run_range_enter_leave(v, rsa, false)
+    assert(range_peak >= 8usize, "expected >=8 compact falling blocks in range test, got {range_peak}")
+    assert(range_off_peak == 0usize, "expected 0 compact falling blocks when disabled")
+    let range_adds = count_pid(range_on, ClientboundAddEntity.id(State.Play))
+    let range_rems = count_pid(range_on, ClientboundRemoveEntities.id(State.Play))
+    check_packets_equal("range_enter_leave", range_on, range_off)
+    assert(range_adds >= 16usize, "expected >=16 AddEntity across enter/leave/re-enter, got {range_adds}")
+    assert(range_rems >= 16usize, "expected >=16 RemoveEntities across enter/leave/re-enter, got {range_rems}")
+    println("ok range_enter_leave ({range_on.len()} wire packets identical, peak compact={range_peak}, adds={range_adds}, rems={range_rems})")
+
+    let (prom_on, prom_peak) = run_promotion_and_kill(v, rsa, true)
+    let (prom_off, prom_off_peak) = run_promotion_and_kill(v, rsa, false)
+    assert(prom_peak >= 9usize, "expected >=9 compact falling blocks in promotion/kill test, got {prom_peak}")
+    assert(prom_off_peak == 0usize, "expected 0 compact falling blocks when disabled")
+    check_packets_equal("promotion_and_kill", prom_on, prom_off)
+    println("ok promotion_and_kill ({prom_on.len()} wire packets identical, peak compact={prom_peak})")
+
+    let (mobs_on, mobs_peak) = run_mobs_and_spawning(v, rsa, true)
+    let (mobs_off, mobs_off_peak) = run_mobs_and_spawning(v, rsa, false)
+    assert(mobs_peak >= 16usize, "expected >=16 compact falling blocks with live mobs, got {mobs_peak}")
+    assert(mobs_off_peak == 0usize, "expected 0 compact falling blocks when disabled")
+    check_packets_equal("mobs_and_spawning", mobs_on, mobs_off)
+    println("ok mobs_and_spawning ({mobs_on.len()} wire packets identical, peak compact={mobs_peak})")
+
+    let (ck_on, ck_peak) = run_player_chat_kill_and_dirty_land(v, rsa, true)
+    let (ck_off, ck_off_peak) = run_player_chat_kill_and_dirty_land(v, rsa, false)
+    assert(ck_peak >= 9usize, "expected >=9 compact falling blocks in chatkill/dirty-land test, got {ck_peak}")
+    assert(ck_off_peak == 0usize, "expected 0 compact falling blocks when disabled")
+    check_packets_equal("player_chat_kill_and_dirty_land", ck_on, ck_off)
+    // Verify chronological order on the dirty repeater->sand->TNT landing: the primed TNT
+    // AddEntity must appear before the landed sand's RemoveEntities.
+    let add_pid = ClientboundAddEntity.id(State.Play)
+    let rem_pid = ClientboundRemoveEntities.id(State.Play)
+    var add_count: usize = 0usize
+    var last_add_idx: usize = 0usize
+    var first_rem_idx: usize? = none
+    for i in 0..ck_on.len() {
+        let (pid, _) = ck_on[i]
+        if pid == add_pid {
+            add_count += 1usize
+            last_add_idx = i
+        } else if pid == rem_pid and first_rem_idx == none {
+            first_rem_idx = some(i)
+        }
+    }
+    let first_rem = first_rem_idx ?? panic("expected RemoveEntities in chatkill/dirty-land test")
+    assert(add_count >= 10usize, "expected >=10 AddEntity (9 falling + 1 primed TNT), got {add_count}")
+    assert(last_add_idx < first_rem, "expected dirty-land primed TNT AddEntity before first RemoveEntities ({last_add_idx} vs {first_rem})")
+    println("ok player_chat_kill_and_dirty_land ({ck_on.len()} wire packets identical, peak compact={ck_peak}, adds={add_count})")
+
+    let (sil_on, sil_peak) = run_silent_zero_player_then_enter(v, rsa, true)
+    let (sil_off, sil_off_peak) = run_silent_zero_player_then_enter(v, rsa, false)
+    assert(sil_peak >= 4usize, "expected >=4 compact falling blocks in silent-dim test, got {sil_peak}")
+    assert(sil_off_peak == 0usize, "expected 0 compact falling blocks when disabled")
+    let sil_adds = count_pid(sil_on, ClientboundAddEntity.id(State.Play))
+    let sil_rems = count_pid(sil_on, ClientboundRemoveEntities.id(State.Play))
+    check_packets_equal("silent_zero_player_then_enter", sil_on, sil_off)
+    assert(sil_adds >= 4usize, "expected >=4 AddEntity after re-entering Overworld mid-fall, got {sil_adds}")
+    assert(sil_rems >= 4usize, "expected >=4 RemoveEntities after landing, got {sil_rems}")
+    println("ok silent_zero_player_then_enter ({sil_on.len()} wire packets identical, peak compact={sil_peak}, adds={sil_adds}, rems={sil_rems})")
+    println("ok")
+}

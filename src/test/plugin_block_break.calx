@@ -4,11 +4,14 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.resources.{Pack, Resources}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_DATA_COMPONENT_TYPE, STATUS_OUT_OF_REGION}
-import plugin.loader.{Notice, PluginHost}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
 import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
 import protocol.ids.{DATA_VERSION}
-import protocol.play.{ServerboundPlayerAction}
+import protocol.play.{ServerboundPlayerAction, ServerboundSetCarriedItem}
 import protocol.state.{State}
 import protocol.wire.{Writer}
 import registry.tags.{read_tag_files}
@@ -20,18 +23,19 @@ import server.play.{World, WorldState}
 import server.properties.{ServerProperties}
 import std.crypto.{RsaKey}
 import std.env.{os, variable}
-import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.http.server.{Request, Response, Server}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
+import std.time.{Timestamp}
 import storage.level.{LevelData, REDSTONE_EXPERIMENTS}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag, unpack_root}
 import storage.world_gen.{WorldGenSettings}
-import test.support.hostile.{Client, Rig, Vanilla, answer, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_on, with_registries}
-import test.support.plugin_fixture.{case_workers, closed, fixture_dir, live_server, plugin_host, published, recorded_server, run_child, run_child_on, system_chats}
+import test.support.hostile.{Client, Rig, Vanilla, answer, load_vanilla_data, load_vanilla_data_for, named, open_server, open_server_on, packet, stopped, use_on, with_registries}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_dir, fixture_runtimes, live_server, plugin_host, published, recorded_server, run_child, run_child_on, system_chats}
 import world.advancements.{Advancement, Advancements}
 import world.clocks.{Clocks}
 import world.digging.{Digging, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
@@ -313,6 +317,7 @@ fn notices(rig: mut Rig) -> List<String> {
         for n in driver.host.take_notices() {
             if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
             if let Notice.Faulted(f) = n { lines.push("fault {f.plugin}") }
+            if let Notice.MiningBlocked(id) = n { lines.push("blocked {id}") }
         }
     }
     return lines
@@ -2732,7 +2737,1165 @@ pub fn abort_cases(name: str, cases: List<(str, str, str)>) {
     case_children(name, cases)
 }
 
+const QUARRY: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE, World}
+import calcite.attrs.{Priority, on, plugin, task}
+import calcite.kit.{Event, TaskOn, schedule, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "quarry")
+pub struct Quarry {
+    guard: Guard
+    late: Late
+    mined: Mined
+    second: Second
+    witness: Witness
+    outcome: Outcome
+    paced: Paced
+    resume: Resume
+}
+
+@on("player_break_check")
+pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Long(op) = e.fields["op"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let Tag.Byte(secondary) = e.fields["secondary"] else fail AbiError { code: -1 }
+    if origin <= 0 or op < origin or (secondary == 0) != (op == origin) { fail AbiError { code: -1 } }
+    if pos[0] == -4 { fail AbiError { code: -1 } }
+    if pos[0] == 3 or pos[0] == 4 {
+        try ctx.event_cancel(true)
+        if let err(reason) = ctx.event_cancel(false) {
+            if reason.code == STATUS_DENIED {
+                try ctx.log(LOG_LEVEL_INFO, "veto {pos[0]} {op} {origin}")
+                return
+            }
+        }
+        fail AbiError { code: -1 }
+    }
+}
+
+@on("block_break")
+pub fn late(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[2] == -2 {
+        if pos[0] == -2 { try ctx.event_cancel(true) }
+        else if pos[0] == 2 { try ctx.event_set_field("xp", to_bytes(Tag.Int(0))) }
+        else { try ctx.event_set_field("xp", to_bytes(Tag.Int(11))) }
+        return
+    }
+    if pos[0] == -3 { try ctx.event_cancel(true) }
+}
+
+@on("player_mined")
+pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
+    let actor = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Long(raw) = e.fields["world"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Int(original) = e.fields["state"] else fail AbiError { code: -1 }
+    let Tag.Long(op) = e.fields["op"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let Tag.Byte(secondary) = e.fields["secondary"] else fail AbiError { code: -1 }
+    let world = World { raw: u64.wrap(raw) }
+    let here = BlockPos { x: pos[0], y: pos[1], z: pos[2] }
+    let after = try ctx.block_get(world, here)
+    let tick = try ctx.server_tick()
+    if after == u32.wrap(original) or origin <= 0 or op < origin or (secondary == 0) != (op == origin) {
+        fail AbiError { code: -1 }
+    }
+    if pos[2] < 0 {
+        let Tag.Int(xp) = e.fields["xp"] else fail AbiError { code: -1 }
+        let Tag.Byte(instant) = e.fields["instant_xp"] else fail AbiError { code: -1 }
+        if instant != 0 { fail AbiError { code: -1 } }
+        if let err(problem) = ctx.event_set_field("xp", to_bytes(Tag.Int(900))) {
+            if problem.code != STATUS_DENIED { fail problem }
+        } else { fail AbiError { code: -1 } }
+        let name = try ctx.player_name(actor)
+        if pos[2] == -3 and secondary == 0 {
+            // Ordinary, physical mining orbs. A repair between paced requests
+            // must not make the server mistake this same pick for another.
+            for (x, delay) in [(0, 2u32), (-1, 4u32)] {
+                var capture = e.fields.copy()
+                capture.insert(String("next_x"), Tag.Int(x))
+                _ = try schedule(ctx, TaskOn.Player(actor), delay, 0, Paced.callback(), to_bytes(Tag.Compound(capture)))
+            }
+            try ctx.log(LOG_LEVEL_INFO, "paced {name} {origin} {xp}")
+            return
+        }
+        if pos[2] == -2 {
+            let expected = if pos[0] == 2 { 0 } else { 11 }
+            if xp != expected { fail AbiError { code: -1 } }
+        }
+        if pos[2] != -3 and name == "Steve" {
+            try ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(1)))
+            if pos[2] == -2 and pos[0] == -3 { fail AbiError { code: -1 } }
+            if pos[2] == -2 and pos[0] == -1 {
+                try ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(0)))
+            }
+        }
+        // Collecting sculk XP with an empty hand or stick must not let the
+        // plugin mine even an adjacent, correctly identified block.
+        if secondary == 0 and pos[0] == 2 and pos[2] == -1 and xp == 1 {
+            let adjacent = BlockPos { x: 1, y: pos[1], z: pos[2] }
+            let expected = try ctx.block_get(world, adjacent)
+            let err(reason) = ctx.try_break_as_player(actor, world, adjacent, expected, origin) else fail AbiError { code: -1 }
+            if reason.code != STATUS_CONFLICT { fail reason }
+        }
+        if secondary == 0 and (pos[2] == -1 or pos[0] != 1) {
+            try ctx.log(LOG_LEVEL_INFO, "ore {name} {xp}")
+            return
+        }
+    }
+    if secondary != 0 {
+        if let err(reason) = ctx.try_break_as_player(actor, world, here, after, origin) {
+            if reason.code == STATUS_WRONG_PHASE or reason.code == STATUS_CONFLICT {
+                try ctx.log(LOG_LEVEL_INFO, "child {pos[0]} {op} {origin} {tick}")
+                return
+            }
+        }
+        fail AbiError { code: -1 }
+    }
+    if pos[2] == 1 {
+        let wait = if pos[0] > 0 { 2u32 } else { 202u32 }
+        _ = try schedule(ctx, TaskOn.Player(actor), wait, 0, Resume.callback(), to_bytes(Tag.Compound(e.fields.copy())))
+        try ctx.log(LOG_LEVEL_INFO, "scheduled {pos[0]} {op} {tick}")
+        return
+    }
+    if pos[0] == 0 {
+        try ctx.log(LOG_LEVEL_INFO, "direct {op}")
+        return
+    }
+    let x = if pos[2] == 3 { 12 } else if pos[0] == 2 { 3 } else if pos[0] == -2 { -3 } else { 0 }
+    let other = BlockPos { x: x, y: pos[1], z: pos[2] }
+    let state = try ctx.block_get(world, other)
+    if let err(reason) = ctx.try_break_as_player(actor, world, other, state, origin + 1) {
+        if reason.code != STATUS_CONFLICT { fail reason }
+    } else { fail AbiError { code: -1 } }
+    if let err(reason) = ctx.try_break_as_player(actor, world, other, state + 1, origin) {
+        if reason.code != STATUS_CONFLICT { fail reason }
+    } else { fail AbiError { code: -1 } }
+    if pos[2] == 4 {
+        if let err(reason) = ctx.try_break_as_player(actor, world, other, state, origin) {
+            if reason.code == STATUS_CONFLICT {
+                try ctx.log(LOG_LEVEL_INFO, "retired {op}")
+                return
+            }
+        }
+        fail AbiError { code: -1 }
+    }
+    let ticket = try ctx.try_break_as_player(actor, world, other, state, origin)
+    try ctx.log(LOG_LEVEL_INFO, "root {pos[0]} {op} {ticket} {tick}")
+}
+
+@task
+pub fn resume(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let e = match Event.read(0u32, captures) { ok(value) => value, err(_) => fail AbiError { code: -1 } }
+    let actor = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Long(raw) = e.fields["world"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let world = World { raw: u64.wrap(raw) }
+    let other = BlockPos { x: 0, y: pos[1], z: pos[2] }
+    let state = try ctx.block_get(world, other)
+    let tick = try ctx.server_tick()
+    match ctx.try_break_as_player(actor, world, other, state, origin) {
+        ok(ticket) => try ctx.log(LOG_LEVEL_INFO, "task {pos[0]} {origin} {ticket} {tick}"),
+        err(reason) => {
+            if reason.code != STATUS_CONFLICT { fail reason }
+            try ctx.log(LOG_LEVEL_INFO, "expired {origin} {tick}")
+        },
+    }
+}
+
+// Repeat one request at a different priority. The two handlers agree on one
+// delivery. A handler that faulted after making its edit must leave no request.
+@on("player_mined", priority: Priority.Late)
+pub fn second(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[2] != -2 { return }
+    let Tag.Byte(choice) = e.fields["instant_xp"] else fail AbiError { code: -1 }
+    let actor = e.player("player") else fail AbiError { code: -1 }
+    if pos[0] == -3 or pos[0] == -1 or (try ctx.player_name(actor)) == "Alex" {
+        if choice != 0 { fail AbiError { code: -1 } }
+        return
+    }
+    if choice != 1 { fail AbiError { code: -1 } }
+    try ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(1)))
+}
+
+@on("player_mined", priority: Priority.Observe)
+pub fn witness(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[2] != -2 { return }
+    let err(problem) = ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(1))) else fail AbiError { code: -1 }
+    if problem.code != STATUS_DENIED { fail problem }
+}
+
+@task
+pub fn paced(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let e = match Event.read(0u32, captures) { ok(value) => value, err(_) => fail AbiError { code: -1 } }
+    let actor = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Long(raw) = e.fields["world"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Int(x) = e.fields["next_x"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let world = World { raw: u64.wrap(raw) }
+    let target = BlockPos { x: x, y: pos[1], z: pos[2] }
+    let state = try ctx.block_get(world, target)
+    let tick = try ctx.server_tick()
+    match ctx.try_break_as_player(actor, world, target, state, origin) {
+        ok(ticket) => try ctx.log(LOG_LEVEL_INFO, "task {x} {origin} {ticket} {tick}"),
+        err(reason) => {
+            if reason.code != STATUS_CONFLICT { fail reason }
+            try ctx.log(LOG_LEVEL_INFO, "expired {origin} {tick}")
+        },
+    }
+}
+
+@on("player_break_result")
+pub fn outcome(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Long(op) = e.fields["op"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let Tag.Long(ticket) = e.fields["request"] else fail AbiError { code: -1 }
+    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -1 }
+    let tick = try ctx.server_tick()
+    _ = try ctx.world_by_name(String("minecraft:overworld"))
+    if (try ctx.server_players()).is_empty() { fail AbiError { code: -1 } }
+    if ticket <= 0 or origin <= 0 or (op != 0 and op <= origin) { fail AbiError { code: -1 } }
+    try ctx.log(LOG_LEVEL_INFO, "result {reason} {pos[0]} {op} {origin} {ticket} {tick}")
+}
+"#
+
+fn quarry_data() -> Vanilla {
+    var v = load_vanilla_data()
+    var all = v.advancements.value.all.copy()
+    // A diamond pick's second use, reached by the child but not the first stone.
+    let advance = parse(#"{criteria:{second:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_pickaxe"},durability:1559}}},requirements:[["second"]]}"#)!
+    all.push(Advancement.of("test:second", advance))
+    var lines = List<Entry>()
+    v.advancements = Shared(Advancements.made(all, mut lines))
+    v.world.advancements = some(v.advancements.copy())
+    return v
+}
+
+fn mining_host(dir: String, replaying: bool, id: String = "quarry") -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replaying, trusted: [id.copy()], wasm: some(WasmConfig { allow_download: true }), fault_limit: if id == "quarry" { 3 } else { 2 } }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(plugin_id, problem) = n { panic("{plugin_id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.find(id.copy()) != none, "{id} plugin not loaded")
+    return host
+}
+
+fn quarry_pass(rig: mut Rig, command: String) {
+    let result = answer(mut rig, "execute {command}")
+    assert(result.contains("Test passed"), "{command}: {result}")
+}
+
+fn quarry_pick(rig: mut Rig, name: str, damage: i32) {
+    let stack = answer(mut rig, "data get entity {name} SelectedItem")
+    assert(stack.contains("\"minecraft:damage\": {damage}"), "{name} expected {damage} wear: {stack}")
+}
+
+fn quarry_set(rig: mut Rig, x: i32, target: i32, material: str = "diamond_ore", tool: str = "diamond_pickaxe", z: i32 = 2) {
+    remove_rewards(mut rig)
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:{tool}")
+    rig.console("setblock {x} -60 {z} minecraft:stone")
+    rig.console("setblock {target} -60 {z} minecraft:{material}")
+    rig.tick()
+    let previous = notices(mut rig)
+    assert(previous.is_empty(), "unexpected extra results: {previous}")
+}
+
+// A root queues its request in player_mined. The target must still be there on
+// return, and the guest checks that the operation it received cannot recurse.
+fn quarry_begin(rig: mut Rig, client: usize, x: i32, seq: i32, z: i32 = 2) -> String {
+    dig(mut rig, client, x, START_DESTROY_BLOCK, seq, z)
+    let lines = notices(mut rig)
+    assert(lines.len() == 1 and lines[0].starts_with("root {x} "), "expected only a direct harvest: {lines}")
+    quarry_pass(mut rig, "if block {x} -60 {z} minecraft:air")
+    return lines[0].copy()
+}
+
+fn quarry_result(lines: List<String>, direct: String, reason: str, x: i32) {
+    let root = direct.split(" ")
+    assert(not lines.is_empty(), "no result for {direct}")
+    let reply = lines[lines.len() - 1].copy()
+    let pieces = reply.split(" ")
+    assert(root.len() == 5 and pieces.len() == 7 and reply.starts_with("result {reason} {x} "), "reply to {direct}: {lines}")
+    assert(pieces[4] == root[2] and pieces[5] == root[3], "wrong root or request: {direct} {lines}")
+    let issued = i64.parse(root[4]) ?? panic(direct)
+    let settled = i64.parse(pieces[6]) ?? panic(reply)
+    assert(settled == issued + 1, "request ran on the wrong tick: {direct} {lines}")
+    if reason == "mined" {
+        assert(lines == ["child {x} {pieces[3]} {root[2]} {settled}", reply.copy()], "missing committed child: {lines}")
+    } else if x == 3 {
+        assert(lines == ["veto 3 {pieces[3]} {root[2]}", reply.copy()], "preflight did not veto: {lines}")
+    } else {
+        assert(lines.len() == 1 and (pieces[3] == "0") == (reason != "denied"), "unexpected operation: {lines}")
+    }
+}
+
+fn quarry_points(rig: mut Rig, name: str) -> i32 {
+    let line = answer(mut rig, "data get entity {name} XpTotal")
+    let at = line.find(": ") ?? panic(line)
+    return i32.parse(line[at + 2..]) ?? panic(line)
+}
+
+fn quarry_mended(rig: mut Rig) {
+    let stack = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(stack.contains("minecraft:diamond_pickaxe") and stack.contains("minecraft:mending"), "lost tool: {stack}")
+    assert(not stack.contains("\"minecraft:damage\"") or stack.contains("\"minecraft:damage\": 0"), "not repaired: {stack}")
+}
+
+// A full pick, three diamond ores, one request every two ticks. The first
+// ore makes real orbs. Move those orbs into pickup range between requests
+// to remove travel-time variance. Only the ordinary pickup path can mend it.
+fn quarry_paced(rig: mut Rig, steve: usize, control: i32, seq: i32) {
+    remove_rewards(mut rig)
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments={"minecraft:mending":1}]"#)
+    for x in [-1, 0, 1] { rig.console("setblock {x} -60 -3 minecraft:diamond_ore") }
+    rig.tick()
+    let initial = quarry_points(mut rig, "Steve")
+    dig(mut rig, steve, 1, START_DESTROY_BLOCK, seq, -3)
+    let direct = notices(mut rig)
+    assert(direct.len() == 1 and direct[0].starts_with("paced Steve "), "paced direct: {direct}")
+    let info = direct[0].split(" ")
+    let xp = i32.parse(info[3]) ?? panic(direct[0].copy())
+    let dropped = ore_xp(mut rig)
+    assert(xp >= 3 and xp <= 7 and xp == dropped, "normal ore XP: {direct} / {dropped}")
+    quarry_pick(mut rig, "Steve", 1)
+    rig.console("tp @e[type=minecraft:experience_orb] Steve")
+    var requests = List<String>()
+    var children = List<String>()
+    var replies = List<String>()
+    var tested = false
+    for _ in 0..9 {
+        rig.tick()
+        let messages = notices(mut rig)
+        for line in messages {
+            if line.starts_with("task ") { requests.push(line.copy()) }
+            else if line.starts_with("child ") { children.push(line.copy()) }
+            else if line.starts_with("result ") { replies.push(line.copy()) }
+            else { panic("unexpected paced event: {line}") }
+        }
+        if not tested and replies.len() == 1 {
+            tested = true
+            if control == 1 {
+                for n in [1i16, 0i16] { rig.send(steve, packet(ServerboundSetCarriedItem { slot: n }, State.Play)) }
+            } else if control == 2 {
+                // A byte-identical stack restored after replacing the watched
+                // item must not inherit the old authority on another repair.
+                rig.console("item replace entity Steve hotbar.1 from entity Steve weapon.mainhand")
+                rig.console("item replace entity Steve weapon.mainhand with minecraft:stick")
+                rig.console("item replace entity Steve weapon.mainhand from entity Steve hotbar.1")
+            } else if control == 3 {
+                rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:damage=1,minecraft:enchantments={"minecraft:mending":1,"minecraft:fortune":1}]"#)
+            }
+            rig.console("tp @e[type=minecraft:experience_orb] Steve")
+        }
+    }
+    assert(tested and requests.len() == 2 and replies.len() == 2, "paced results: {requests} {children} {replies}")
+    assert(not children.is_empty() and requests[0].starts_with("task 0 {info[2]} ") and requests[1].starts_with("task -1 {info[2]} "), "paced origin: {direct} {requests} {replies}")
+    quarry_result([children[0].copy(), replies[0].copy()], requests[0].copy(), "mined", 0)
+    let points = quarry_points(mut rig, "Steve")
+    assert(points > initial, "no physical XP pickup: {initial} to {points}")
+    if control == 0 {
+        assert(children.len() == 2, "normal Mending interrupted the chain: {children} {replies}")
+        quarry_result([children[1].copy(), replies[1].copy()], requests[1].copy(), "mined", -1)
+        quarry_pass(mut rig, "if block -1 -60 -3 minecraft:air")
+    } else {
+        assert(children.len() == 1, "replaced pick kept authority: {children}")
+        quarry_result([replies[1].copy()], requests[1].copy(), "tool_changed", -1)
+        quarry_pass(mut rig, "if block -1 -60 -3 minecraft:diamond_ore")
+    }
+    quarry_pass(mut rig, "if block 1 -60 -3 minecraft:air if block 0 -60 -3 minecraft:air")
+}
+
+fn quarry_experience(rig: mut Rig, steve: usize, other: usize) {
+    rig.console("tp Alex 8.5 -60 0.5")
+    rig.accept_pending(other)
+    rig.console("tp Steve 0.5 -60 -0.5")
+    rig.accept_pending(steve)
+    for control in 0..4 { quarry_paced(mut rig, steve, control, 40 + control) }
+
+    // Keep newly dropped orbs out of reach until the assertions below.
+    // A normal pickup on the break tick also changes the player's balance.
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    // A tool exhausted during the break cannot claim even a positive edit.
+    remove_rewards(mut rig)
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:damage=1560]")
+    rig.console("setblock 0 -60 -2 minecraft:diamond_ore")
+    rig.tick()
+    let before_break = quarry_points(mut rig, "Steve")
+    dig(mut rig, steve, 0, START_DESTROY_BLOCK, 44, -2)
+    let broken = notices(mut rig)
+    let fallback = ore_xp(mut rig)
+    let after_break = quarry_points(mut rig, "Steve")
+    assert(broken == ["ore Steve 11"] and fallback == 11 and before_break == after_break, "broken tool: {broken} {fallback}, points {before_break} to {after_break}")
+    quarry_pass(mut rig, "unless items entity Steve weapon.mainhand minecraft:diamond_pickaxe")
+
+    // Sculk needs no tool and awards exactly one point. Neither an empty
+    // hand nor an unchanged stick is a tool that broke during the harvest.
+    // Steve is two blocks away, so a loose orb cannot mask a missed grant.
+    var sculk = List<(i32, i32, bool)>()
+    for seq in 45..47 {
+        remove_rewards(mut rig)
+        rig.console("clear Steve")
+        if seq == 46 { rig.console("item replace entity Steve weapon.mainhand with minecraft:stick") }
+        rig.console("setblock 1 -60 -1 minecraft:stone")
+        rig.console("setblock 2 -60 -1 minecraft:sculk")
+        rig.tick()
+        if seq == 45 { quarry_pass(mut rig, "unless items entity Steve weapon.mainhand *") }
+        else { quarry_pass(mut rig, "if items entity Steve weapon.mainhand minecraft:stick") }
+        let inventory = answer(mut rig, "data get entity Steve Inventory")
+        let prior = quarry_points(mut rig, "Steve")
+        let peer = quarry_points(mut rig, "Alex")
+        dig(mut rig, steve, 2, START_DESTROY_BLOCK, seq, -1)
+        let calls = notices(mut rig)
+        assert(calls == ["ore Steve 1"], "sculk {seq} offers: {calls}")
+        quarry_pass(mut rig, "if block 2 -60 -1 minecraft:air")
+        quarry_pass(mut rig, "if block 1 -60 -1 minecraft:stone")
+        assert(answer(mut rig, "data get entity Steve Inventory") == inventory, "sculk {seq} changed inventory")
+        assert(quarry_points(mut rig, "Alex") == peer, "sculk {seq} paid the wrong player")
+        let gained = quarry_points(mut rig, "Steve") - prior
+        let on_ground = reward_xp(mut rig, [1])
+        let no_orbs = answer(mut rig, "execute unless entity @e[type=minecraft:experience_orb]").contains("Test passed")
+        sculk.push((gained, on_ground, no_orbs))
+    }
+    assert(sculk == [(1, 0, true), (1, 0, true)], "sculk (bare, stick): [gained, loose, no orbs] {sculk}")
+
+    // The edit changes the root and its child to 11 each (7, 3, 1). The
+    // tool has 15 damage after its first use, so Mending spends 7 points.
+    // A single point of damage after the second use costs zero by rounding.
+    quarry_set(mut rig, 1, 0, "diamond_ore", #"diamond_pickaxe[minecraft:damage=14,minecraft:enchantments={"minecraft:mending":1}]"#, -2)
+    rig.console("summon minecraft:experience_orb 6.5 -60 3.5 \{Value:19s,Count:1\}")
+    let start = quarry_points(mut rig, "Steve")
+    let before = quarry_points(mut rig, "Alex")
+    let first = quarry_begin(mut rig, steve, 1, 50, -2)
+    let root = quarry_points(mut rig, "Steve")
+    assert(root == start + 4, "root XP: {root} instead of {start} + 4")
+    quarry_mended(mut rig)
+    rig.tick()
+    quarry_result(notices(mut rig), first, "mined", 0)
+    let child = quarry_points(mut rig, "Steve")
+    assert(child == root + 11, "child XP: {child} instead of {root} + 11")
+    quarry_mended(mut rig)
+    let loose = reward_xp(mut rig, [1, 3, 7, 19])
+    let other_xp = quarry_points(mut rig, "Alex")
+    assert(loose == 19 and before == other_xp, "unrelated XP: {loose}, Alex {before} to {other_xp}")
+
+    // A natural positive reward, silk touch and disabled block drops.
+    for mode in 0..3 {
+        remove_rewards(mut rig)
+        if mode == 1 {
+            rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments={"minecraft:silk_touch":1}]"#)
+        } else {
+            rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe")
+        }
+        if mode == 2 { rig.console("gamerule block_drops false") }
+        rig.console("setblock 1 -60 -1 minecraft:diamond_ore")
+        rig.tick()
+        let prior = quarry_points(mut rig, "Steve")
+        dig(mut rig, steve, 1, START_DESTROY_BLOCK, 51 + mode, -1)
+        let report = notices(mut rig)
+        let earned = quarry_points(mut rig, "Steve") - prior
+        assert(report == ["ore Steve {earned}"], "observed versus given: {report} / {earned}")
+        if mode == 0 { assert(earned >= 3 and earned <= 7) } else { assert(earned == 0) }
+        quarry_pass(mut rig, "unless entity @e[type=minecraft:experience_orb]")
+        if mode == 2 { rig.console("gamerule block_drops true") }
+    }
+
+    // Cancelling the break, editing XP to zero and rescinding the request
+    // are three distinct paths. None gives the player points.
+    for (x, seq) in [(-2, 54), (2, 55), (-1, 56)] {
+        remove_rewards(mut rig)
+        rig.console("setblock {x} -60 -2 minecraft:diamond_ore")
+        rig.tick()
+        let prior = quarry_points(mut rig, "Steve")
+        dig(mut rig, steve, x, START_DESTROY_BLOCK, seq, -2)
+        let report = notices(mut rig)
+        let points = quarry_points(mut rig, "Steve")
+        let dropped = ore_xp(mut rig)
+        assert(prior == points, "unexpected {points} after {prior} at {x}")
+        if x == -2 {
+            assert(report.is_empty() and dropped == 0, "cancelled break: {report} {dropped}")
+            quarry_pass(mut rig, "if block -2 -60 -2 minecraft:diamond_ore")
+        } else if x == 2 {
+            assert(report == ["ore Steve 0"] and dropped == 0, "zeroed: {report} {dropped}")
+        } else {
+            assert(report == ["ore Steve 11"] and dropped == 11, "withdrawn: {report} {dropped}")
+        }
+    }
+
+    // Two players share a world but only Steve selects the option. Alex's
+    // pending child cannot mine or credit Steve after Alex disconnects.
+    remove_rewards(mut rig)
+    rig.console("tp Steve -8.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.console("tp Alex 0.5 -60 0.5")
+    rig.accept_pending(other)
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:diamond_pickaxe")
+    rig.console("setblock 1 -60 -2 minecraft:diamond_ore")
+    rig.console("setblock 0 -60 -2 minecraft:diamond_ore")
+    rig.tick()
+    let saved = quarry_points(mut rig, "Steve")
+    let old = quarry_points(mut rig, "Alex")
+    let pending = quarry_begin(mut rig, other, 1, 57, -2)
+    let untouched = quarry_points(mut rig, "Alex")
+    let normal = ore_xp(mut rig)
+    assert(untouched == old and normal == 11, "Alex's opt-out: {untouched} {normal}")
+    closed(mut rig, other)
+    rig.tick()
+    quarry_result(notices(mut rig), pending, "offline", 0)
+    quarry_pass(mut rig, "if block 0 -60 -2 minecraft:diamond_ore")
+    let kept = quarry_points(mut rig, "Steve")
+    assert(kept == saved, "a disconnect rerouted XP: {saved} to {kept}")
+    rig.console("tp Steve 0.5 -60 -0.5")
+    rig.accept_pending(steve)
+    // A trap after editing the field discards the edit. The later observer's
+    // attempted write is also denied. The whole split must remain in-world.
+    remove_rewards(mut rig)
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe")
+    rig.console("setblock -3 -60 -2 minecraft:diamond_ore")
+    rig.tick()
+    let prior_fault = quarry_points(mut rig, "Steve")
+    dig(mut rig, steve, -3, START_DESTROY_BLOCK, 58, -2)
+    let lost = notices(mut rig)
+    let kept_xp = quarry_points(mut rig, "Steve")
+    let still_loose = ore_xp(mut rig)
+    assert(lost == ["fault quarry"], "expected only the post-commit fault: {lost}")
+    assert(kept_xp == prior_fault and still_loose == 11, "fault changed XP: {prior_fault} to {kept_xp}, orbs {still_loose}")
+    quarry_pass(mut rig, "if block -3 -60 -2 minecraft:air")
+    println("ordinary Mending and instant mining XP checked")
+}
+
+fn quarry_scene(rig: mut Rig) {
+    let steve = steady_join(mut rig, "Steve")
+    let other = steady_join(mut rig, "Alex")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival @a")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Alex -0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.accept_pending(other)
+    for name in ["Steve", "Alex"] {
+        rig.console("attribute {name} minecraft:block_break_speed base set 1024")
+    }
+    rig.tick()
+    _ = notices(mut rig)
+
+    rig.server.set_clock(Timestamp { unix_ms: 1700000000123 })
+    rig.console("scoreboard objectives add used minecraft.used:minecraft.diamond_pickaxe")
+    rig.console("scoreboard objectives add mined minecraft.mined:minecraft.diamond_ore")
+    // Two legitimate actions race one state. Only one extra use of the tool,
+    // one diamond, and the XP of one ore should result, in either player order.
+    quarry_set(mut rig, 1, 0)
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:diamond_pickaxe")
+    rig.console("setblock -1 -60 2 minecraft:stone")
+    for (at, x) in [(steve, 1), (other, -1)] {
+        let pos = BlockPos { x: x, y: -60, z: 2 }
+        rig.send(at, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: 10 }, State.Play))
+    }
+    rig.tick()
+    let roots = notices(mut rig)
+    assert(roots.len() == 2 and roots[0].starts_with("root ") and roots[1].starts_with("root "), "race: {roots}")
+    assert(roots[0].split(" ")[2] != roots[1].split(" ")[2], "operation reused: {roots}")
+    quarry_pass(mut rig, "if block 0 -60 2 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+    quarry_pick(mut rig, "Alex", 1)
+    for name in ["Steve", "Alex"] {
+        quarry_pass(mut rig, "if entity @a[name={name},advancements=\{test:second=false\},nbt=\{foodExhaustionLevel:0.005f\}]")
+    }
+    rig.tick()
+    let race = notices(mut rig)
+    assert(race.len() == 3, "expected one commit and two answers: {race}")
+    quarry_result([race[0].copy(), race[1].copy()], roots[0].copy(), "mined", 0)
+    quarry_result([race[2].copy()], roots[1].copy(), "stale", 0)
+    let first = roots[0].starts_with("root 1 ")
+    quarry_pick(mut rig, "Steve", if first { 2 } else { 1 })
+    quarry_pick(mut rig, "Alex", if first { 1 } else { 2 })
+    quarry_pass(mut rig, "if block 0 -60 2 minecraft:air")
+    let drops = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:diamond",count:1}}]"#)
+    assert(drops.ends_with(": 1"), "diamond drops: {drops}")
+    let xp = ore_xp(mut rig)
+    assert(xp >= 3 and xp <= 7, "diamond ore xp {xp}")
+
+    // The loser now mines that same ore directly using the same second use
+    // of an identical pick. Both paths must account for one stone and one ore.
+    let control = if first { other } else { steve }
+    let manual = if first { "Alex" } else { "Steve" }
+    quarry_pass(mut rig, "if entity @a[name={manual},advancements=\{test:second=false\},nbt=\{foodExhaustionLevel:0.005f\}]")
+    remove_rewards(mut rig)
+    rig.console("setblock 0 -60 2 minecraft:diamond_ore")
+    dig(mut rig, control, 0, START_DESTROY_BLOCK, 11)
+    let control_log = notices(mut rig)
+    assert(control_log.len() == 1 and control_log[0].starts_with("direct "), "direct control: {control_log}")
+    for name in ["Steve", "Alex"] {
+        quarry_pick(mut rig, name, 2)
+        quarry_pass(mut rig, "if entity @a[name={name},advancements=\{test:second=true\},nbt=\{foodExhaustionLevel:0.01f\}]")
+        quarry_pass(mut rig, "if score {name} used matches 2 if score {name} mined matches 1")
+    }
+    let manual_xp = ore_xp(mut rig)
+    assert(manual_xp >= 3 and manual_xp <= 7, "direct ore XP {manual_xp}")
+
+    // The same path must respect both a pre-removal veto and the existing
+    // block_break handler. Neither veto can charge the follow-up tool use.
+    for (x, seq) in [(2, 20), (-2, 21)] {
+        let target = if x > 0 { 3 } else { -3 }
+        quarry_set(mut rig, x, target)
+        let direct = quarry_begin(mut rig, steve, x, seq)
+        rig.tick()
+        quarry_result(notices(mut rig), direct, "denied", target)
+        quarry_pick(mut rig, "Steve", 1)
+        quarry_pass(mut rig, "if block {target} -60 2 minecraft:diamond_ore unless entity @e[type=experience_orb]")
+        quarry_pass(mut rig, #"unless entity @e[type=item,nbt={Item:{id:"minecraft:diamond"}}]"#)
+    }
+
+    quarry_set(mut rig, 1, 0)
+    let swapped = quarry_begin(mut rig, steve, 1, 23)
+    // Back in the original slot with the very same tool is still a switch.
+    for n in [1i16, 0i16] { rig.send(steve, packet(ServerboundSetCarriedItem { slot: n }, State.Play)) }
+    rig.tick()
+    quarry_result(notices(mut rig), swapped, "tool_changed", 0)
+    quarry_pass(mut rig, "if block 0 -60 2 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    quarry_set(mut rig, 1, 0)
+    let stale = quarry_begin(mut rig, steve, 1, 24)
+    rig.console("setblock 0 -60 2 minecraft:gold_ore")
+    rig.tick()
+    quarry_result(notices(mut rig), stale, "stale", 0)
+    quarry_pass(mut rig, "if block 0 -60 2 minecraft:gold_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    quarry_set(mut rig, 1, 0, "bedrock")
+    let hard = quarry_begin(mut rig, steve, 1, 25)
+    rig.tick()
+    quarry_result(notices(mut rig), hard, "not_harvestable", 0)
+    quarry_pass(mut rig, "if block 0 -60 2 minecraft:bedrock")
+    quarry_pick(mut rig, "Steve", 1)
+
+    quarry_set(mut rig, 1, 0, "diamond_ore", "wooden_pickaxe")
+    let wrong = quarry_begin(mut rig, steve, 1, 26)
+    rig.tick()
+    quarry_result(notices(mut rig), wrong, "not_harvestable", 0)
+    quarry_pass(mut rig, "if block 0 -60 2 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    quarry_set(mut rig, 1, 12, z: 3)
+    let far = quarry_begin(mut rig, steve, 1, 27, 3)
+    rig.tick()
+    quarry_result(notices(mut rig), far, "out_of_reach", 12)
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    quarry_set(mut rig, 1, 0, "diamond_ore", "wooden_pickaxe[minecraft:damage=58]", 4)
+    dig(mut rig, steve, 1, START_DESTROY_BLOCK, 28, 4)
+    rig.tick()
+    let retired = notices(mut rig)
+    assert(retired.len() == 1 and retired[0].starts_with("retired "), "broken tool: {retired}")
+    quarry_pass(mut rig, "if block 0 -60 4 minecraft:diamond_ore unless items entity Steve weapon.mainhand *")
+
+    quarry_set(mut rig, 1, 0, "diamond_ore", #"diamond_pickaxe[minecraft:enchantments={"minecraft:silk_touch":1}]"#)
+    let silk = quarry_begin(mut rig, steve, 1, 29)
+    rig.tick()
+    quarry_result(notices(mut rig), silk, "mined", 0)
+    quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:diamond_ore"}}] unless entity @e[type=experience_orb]"#)
+    quarry_pick(mut rig, "Steve", 2)
+
+    // The loot table and the wear roll own the random draws. Neither a
+    // Fortune bonus nor a saved durability point is guaranteed on a given use.
+    quarry_set(mut rig, 1, 0, "diamond_ore", #"diamond_pickaxe[minecraft:enchantments={"minecraft:fortune":3,"minecraft:unbreaking":3}]"#)
+    let enchanted = quarry_begin(mut rig, steve, 1, 30)
+    rig.tick()
+    quarry_result(notices(mut rig), enchanted, "mined", 0)
+    let stack = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(not stack.contains("\"minecraft:damage\"") or stack.contains("\"minecraft:damage\": 1") or stack.contains("\"minecraft:damage\": 2"), stack)
+    var amount = 0
+    for count in 1..5 {
+        let found = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:diamond",count:#{count}}}]"#)
+        if found.ends_with(": 1") { amount += count }
+    }
+    assert(amount >= 1 and amount <= 4, "diamond count {amount}")
+    let enchanted_xp = ore_xp(mut rig)
+    assert(enchanted_xp >= 3 and enchanted_xp <= 7, "enchanted ore xp {enchanted_xp}")
+
+    quarry_set(mut rig, 0, 1)
+    dig(mut rig, steve, 0, START_DESTROY_BLOCK, 31)
+    rig.tick()
+    let plain = notices(mut rig)
+    assert(plain.len() == 1 and plain[0].starts_with("direct "), "unrequested harvest {plain}")
+    quarry_pass(mut rig, "if block 1 -60 2 minecraft:diamond_ore")
+
+    quarry_set(mut rig, 1, 0)
+    let interrupted = quarry_begin(mut rig, steve, 1, 32)
+    rig.console("tp Steve 0.5 -60 -0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+    quarry_result(notices(mut rig), interrupted, "interrupted", 0)
+    quarry_pick(mut rig, "Steve", 1)
+    quarry_pass(mut rig, "if block 0 -60 2 minecraft:diamond_ore")
+
+    // Pace the next action in a player-bound task. The same captured
+    // operation is rejected once its 200-tick lifetime has passed.
+    for (x, seq) in [(1, 34), (-1, 35)] {
+        quarry_set(mut rig, x, 0, z: 1)
+        dig(mut rig, steve, x, START_DESTROY_BLOCK, seq, 1)
+        let scheduled = notices(mut rig)
+        assert(scheduled.len() == 1 and scheduled[0].starts_with("scheduled {x} "), "scheduled root: {scheduled}")
+        let parts = scheduled[0].split(" ")
+        rig.tick_n(if x > 0 { 5 } else { 205 })
+        let ticks = notices(mut rig)
+        if x > 0 {
+            assert(ticks.len() == 3 and ticks[0].starts_with("task 1 {parts[2]} "), "player task: {ticks}")
+            quarry_result([ticks[1].copy(), ticks[2].copy()], ticks[0].copy(), "mined", 0)
+            quarry_pass(mut rig, "if block 0 -60 1 minecraft:air")
+            quarry_pick(mut rig, "Steve", 2)
+        } else {
+            assert(ticks.len() == 1 and ticks[0].starts_with("expired {parts[2]} "), "stale task: {ticks}")
+            quarry_pass(mut rig, "if block 0 -60 1 minecraft:diamond_ore")
+            quarry_pick(mut rig, "Steve", 1)
+        }
+    }
+
+    quarry_experience(mut rig, steve, other)
+
+    // The earlier post-commit fault and these two guard faults disable the
+    // plugin. Further attempts stay blocked without invoking a handler.
+    quarry_set(mut rig, 4, -4, "stone")
+    let before = answer(mut rig, "data get entity Steve SelectedItem")
+    dig(mut rig, steve, 4, START_DESTROY_BLOCK, 59)
+    let denied = notices(mut rig)
+    assert(denied.len() == 1 and denied[0].starts_with("veto 4 "), "veto {denied}")
+    for seq in 60..63 { dig(mut rig, steve, -4, START_DESTROY_BLOCK, seq) }
+    let faults = notices(mut rig)
+    assert(faults.len() == 3 and faults.contains("blocked quarry"), "protection faults: {faults}")
+    assert(not rig.server.driver.value!.host.plugins[0].enabled, "the lone guard should be disabled")
+    quarry_pass(mut rig, "if block 4 -60 2 minecraft:stone if block -4 -60 2 minecraft:stone unless entity @e[type=item]")
+    assert(answer(mut rig, "data get entity Steve SelectedItem") == before)
+}
+
+fn quarry_test(dir: String) {
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\"]\n")!
+    let net = Net.new()!
+    var server = open_server_on(quarry_data(), Link.record(net), "{dir}/record", true)
+    server.install_plugins(mining_host(dir, false))
+    server.reseed_levels(0, 1685)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let runtime = rig.server.driver.value!.host.plugins[0].runtime.copy()
+    quarry_scene(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write("{dir}/quarry.log", rig.server.take_log())!
+    for workers in [1usize, 4usize] {
+        run_child_on("plugin_block_break", "CALCITE_QUARRY_REPLAY", dir.copy(), workers, true)
+    }
+    println("{runtime} player mining checked with 1 and 4 worker replay")
+}
+
+fn quarry_fixtures() {
+    let prebuilt = variable("CALCITE_BREAK_FIXTURES")
+    let publish = "CALCITE_BUILD_BREAK_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["quarry"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "quarry", String(QUARRY), "\"events\", \"mine_as_player\", \"protect_mining\"", runtime == "wasm", "1.4"), "building quarry needs calx")
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_block_break", "CALCITE_QUARRY_DIR", dir)
+        }
+    }
+}
+
+const AUDIT: str = #"
+import calcite.{AbiError, DATA_OWNER_GLOBAL, Entity, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_DENIED, STATUS_WRONG_PHASE}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, from_bytes, to_bytes}
+import std.nbt.{Tag}
+import std.uuid.{Uuid}
+
+@plugin(id: "audit")
+pub struct Audit {
+    observe: Observe
+    protect: Protect
+    override_check: OverrideCheck
+    committed: Committed
+    offer: Offer
+    picked_up: PickedUp
+}
+
+@on("player_break_check", priority: Priority.Observe)
+pub fn observe(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Long(op) = e.fields["op"] else fail AbiError { code: -1 }
+    assert(not e.fields.contains("record") and not e.fields.contains("before_entity"))
+    try ctx.log(LOG_LEVEL_INFO, "public {op}")
+}
+
+@on("block_break_check", priority: Priority.Early)
+pub fn protect(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(m) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = m["pos"] else fail AbiError { code: -1 }
+    let Tag.Long(op) = m["op"] else fail AbiError { code: -1 }
+    let who = e.player("player") else fail AbiError { code: -1 }
+    let profile = try ctx.player_uuid(who)
+    let uuid = Uuid.new(profile.most, profile.least)
+    assert(m["schema"] == Tag.Int(1) and op > 0 and not m.contains("sequence"))
+    assert(m["origin"] == m["op"] and m["secondary"] == Tag.Byte(0))
+    assert(m["actor"] == Tag.String("{uuid}") and (try ctx.player_name(who)) == "Steve")
+    assert(m["world"] == Tag.String("minecraft:overworld"))
+    if pos[2] < 0 {
+        let Tag.String(state) = m["before"] else fail AbiError { code: -1 }
+        assert(not m.contains("before_entity") and not m.contains("after"))
+        if pos[0] == 0 { try Event.cancel(ctx, true) }
+        try ctx.log(LOG_LEVEL_INFO, "gate {op} {pos[0]} {pos[1]} {pos[2]} {state}")
+        return
+    }
+    let err(denied) = ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Denied", to_bytes(Tag.Int(1))) else panic("a check persisted data")
+    assert(denied.code == STATUS_WRONG_PHASE)
+    let Tag.Compound(chest) = m["before_entity"] else fail AbiError { code: -1 }
+    let Tag.List(items) = chest["Items"] else fail AbiError { code: -1 }
+    assert(items.len() == 27)
+    if pos[0] == -2 {
+        try ctx.log(LOG_LEVEL_INFO, "fault gate")
+        fail AbiError { code: -1 }
+    }
+    if pos[0] == 0 { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "gate {pos[0]} {op}")
+}
+
+@on("block_break_check", priority: Priority.Late)
+pub fn override_check(ctx: RegionCtx, _e: Event) ! AbiError {
+    if not (try ctx.event_cancelled()) { return }
+    let err(reason) = Event.cancel(ctx, false) else panic("cleared a protection veto")
+    assert(reason.code == STATUS_DENIED and (try ctx.event_cancelled()))
+    try ctx.log(LOG_LEVEL_INFO, "veto held")
+}
+
+@on("block_break_committed")
+pub fn committed(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(m) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.Long(op) = m["op"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = m["pos"] else fail AbiError { code: -1 }
+    let Tag.String(state) = m["before"] else fail AbiError { code: -1 }
+    if pos[2] < 0 {
+        let Tag.String(after) = m["after"] else fail AbiError { code: -1 }
+        let Tag.Long(seq) = m["sequence"] else fail AbiError { code: -1 }
+        let Tag.List(spills) = m["spills"] else fail AbiError { code: -1 }
+        assert(m["origin"] == m["op"] and m["secondary"] == Tag.Byte(0) and m["name"] == Tag.String("Steve"))
+        assert(not m.contains("before_entity") and not m.contains("after_entity") and spills.is_empty())
+        try ctx.log(LOG_LEVEL_INFO, "broken {op} {pos[0]} {pos[1]} {pos[2]} {state} {after} {seq}")
+        return
+    }
+    let Tag.Compound(chest) = m["before_entity"] else fail AbiError { code: -1 }
+    let Tag.List(items) = chest["Items"] else fail AbiError { code: -1 }
+    let Tag.List(spills) = m["spills"] else fail AbiError { code: -1 }
+    assert(m["name"] == Tag.String("Steve") and pos[0] == 2 and m["sequence"] == Tag.Long(1))
+    assert(state.starts_with("minecraft:chest[") and m["after"] == Tag.String("minecraft:air"))
+    assert(not m.contains("after_entity") and m["complete"] == Tag.Byte(1))
+    assert(items.len() == 27 and spills.len() == 27)
+    var ids = List<String>()
+    for i in 0..spills.len() {
+        let Tag.Compound(row) = spills[i] else fail AbiError { code: -1 }
+        let Tag.String(uuid) = row["uuid"] else fail AbiError { code: -1 }
+        let Tag.Compound(stack) = row["stack"] else fail AbiError { code: -1 }
+        let Tag.Compound(original) = items[i] else fail AbiError { code: -1 }
+        assert(row["slot"] == Tag.Int(i32.wrap(i)) and original["Slot"] == Tag.Byte(i8.wrap(i)))
+        let expected = if i == 0 { 3 } else { 1 }
+        assert(stack["id"] == original["id"])
+        assert(if stack.contains("count") { stack["count"] == Tag.Int(expected) } else { expected == 1 })
+        assert(if original.contains("count") { original["count"] == Tag.Int(expected) } else { expected == 1 })
+        assert(uuid.len() == 36 and not ids.contains(uuid.copy()))
+        ids.push(uuid.copy())
+    }
+    let err(reason) = Event.cancel(ctx, true) else panic("cancelled a receipt")
+    assert(reason.code == STATUS_WRONG_PHASE)
+    let err(directory) = ctx.server_players() else panic("partial directory exposed")
+    assert(directory.code == STATUS_WRONG_PHASE)
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Change", to_bytes(e.fields["record"].copy()))
+    try ctx.log(LOG_LEVEL_INFO, "broken {op} {ids[0]}")
+}
+
+@on("item_pickup")
+pub fn offer(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+    let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
+    let Tag.Long(raw) = e.fields["entity"] else fail AbiError { code: -1 }
+    let target = try ctx.entity_snapshot(Entity { raw: u64.wrap(raw) })
+    let item = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item")
+    assert(target.entity == u64.wrap(raw) and target.kind == item.raw)
+    if id == "minecraft:diamond" { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "offer {id} {count}")
+}
+
+@on("item_pickup_committed")
+pub fn picked_up(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(m) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.Compound(stack) = m["stack"] else fail AbiError { code: -1 }
+    let Tag.Int(gained) = m["gained"] else fail AbiError { code: -1 }
+    let Tag.Int(left) = m["remaining"] else fail AbiError { code: -1 }
+    let Tag.List(slots) = m["slots"] else fail AbiError { code: -1 }
+    let Tag.String(uuid) = m["uuid"] else fail AbiError { code: -1 }
+    let Tag.Long(seq) = m["sequence"] else fail AbiError { code: -1 }
+    assert(m["name"] == Tag.String("Alex") and stack["id"] == Tag.String("minecraft:apple"))
+    let Tag.Compound(change) = try from_bytes(try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Change")) else fail AbiError { code: -1 }
+    let Tag.List(spills) = change["spills"] else fail AbiError { code: -1 }
+    let Tag.Compound(source) = spills[0] else fail AbiError { code: -1 }
+    assert(change["actor"] != m["actor"] and source["uuid"] == m["uuid"] and m["op"] != change["op"])
+    assert(slots.len() == 1 and gained > 0)
+    let Tag.Compound(delta) = slots[0] else fail AbiError { code: -1 }
+    let Tag.Compound(fresh) = delta["after"] else fail AbiError { code: -1 }
+    if seq == 2 {
+        let Tag.Compound(old) = delta["before"] else fail AbiError { code: -1 }
+        assert(old["count"] == Tag.Int(63) and fresh["count"] == Tag.Int(64))
+        assert(gained == 1 and left == 2 and source["stack"] == m["stack"])
+    } else {
+        assert(seq == 3 and gained == 2 and left == 0 and not delta.contains("before"))
+        assert(fresh["count"] == Tag.Int(2))
+    }
+    try ctx.log(LOG_LEVEL_INFO, "linked {uuid} {gained} {left}")
+}
+"#
+
+fn audit_chest() -> String {
+    var items = List<String>()
+    items.push(#"{Slot:0b,id:"minecraft:apple",count:3}"#)
+    for i in 1..27 { items.push(#"{Slot:#{i}b,id:"minecraft:gold_ingot",count:1}"#) }
+    return #"minecraft:chest[facing=north]{Items:[#{items.join(",")}]}"#
+}
+
+// Breaking the upper half in creative can remove the target via its partner.
+// Ice and turtle eggs can change again in playerDestroy. Audit the clicked block
+// once in each case, including the vetoed control before the allowed break.
+fn audit_final_states(rig: mut Rig, steve: usize) -> List<String> {
+    remove_rewards(mut rig)
+    rig.console("clear Steve")
+    var receipts = List<String>()
+    var failures = List<String>()
+    var actions = List<String>()
+    var packet_id = 24
+    var sequence = 4
+    for (before, after, z, silk) in [
+        ("minecraft:sunflower[half=upper]", "minecraft:air", -2, false),
+        ("minecraft:ice", "minecraft:water[level=0]", -3, false),
+        ("minecraft:turtle_egg[eggs=3,hatch=2]", "minecraft:turtle_egg[eggs=2,hatch=2]", -1, false),
+        ("minecraft:ice", "minecraft:air", -3, true),
+    ] {
+        let flower = before == "minecraft:sunflower[half=upper]"
+        let y = if flower { -59 } else { -60 }
+        if flower {
+            rig.console("gamemode creative Steve")
+        } else if silk {
+            rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments={"minecraft:silk_touch":1}]"#)
+        } else {
+            rig.console("gamemode survival Steve")
+            rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe")
+        }
+        for x in [0, 2] {
+            if flower {
+                rig.console("setblock {x} -61 {z} minecraft:dirt")
+                rig.console("setblock {x} -60 {z} minecraft:sunflower[half=lower]")
+            } else if not silk {
+                rig.console("setblock {x} -61 {z} minecraft:stone")
+            }
+            // Retest the same ice positions and supports with Silk Touch.
+            if not silk or x != 0 { rig.console("setblock {x} {y} {z} {before}") }
+            rig.tick()
+            quarry_pass(mut rig, "if block {x} {y} {z} {before}")
+            if not flower { quarry_pass(mut rig, "if block {x} -61 {z} minecraft:stone") }
+            dig(mut rig, steve, x, START_DESTROY_BLOCK, packet_id, z, y)
+            packet_id += 1
+            let lines = notices(mut rig)
+            let left = if x == 0 { before } else { after }
+            quarry_pass(mut rig, "if block {x} {y} {z} {left}")
+            if flower {
+                let bottom: str = if x == 0 { "minecraft:sunflower[half=lower]" } else { "minecraft:air" }
+                quarry_pass(mut rig, "if block {x} -60 {z} {bottom}")
+            }
+            if silk and x != 0 {
+                quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:ice"}}]"#)
+            } else {
+                quarry_pass(mut rig, "unless entity @e[type=minecraft:item]")
+            }
+            if lines.is_empty() or not lines[0].starts_with("public ") or actions.contains(lines[0]) {
+                failures.push("{before} at x={x}: {lines}")
+                continue
+            }
+            actions.push(lines[0].copy())
+            let op = lines[0].replace("public ", "")
+            let target = "{op} {x} {y} {z} {before}"
+            let last = if x == 0 { String("veto held") } else { "broken {target} {after} {sequence}" }
+            if lines != ["public {op}", "gate {target}", last.copy()] {
+                failures.push("{before} at x={x}: expected {last}, saw {lines}")
+            }
+            if x != 0 and lines.len() == 3 { receipts.push(lines[2].copy()) }
+        }
+        sequence += 1
+    }
+    assert(failures.is_empty(), "final block receipts: {failures}")
+    return receipts
+}
+
+fn audit_scene(rig: mut Rig) -> List<String> {
+    let steve = steady_join(mut rig, "Steve")
+    let peer = steady_join(mut rig, "Alex")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival @a")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Alex 8.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.accept_pending(peer)
+    rig.tick_n(2)
+    _ = notices(mut rig)
+    rig.console(#"summon item 0.5 -60 0.5 {Item:{id:"minecraft:diamond",count:2},Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s}"#)
+    rig.console(#"summon item 0.5 -60 0.5 {Item:{id:"minecraft:diamond",count:3},Motion:[0.0d,0.0d,0.0d],PickupDelay:0s,Owner:[I;1,2,3,4]}"#)
+    rig.console(#"summon item 0.5 -60 0.5 {Item:{id:"minecraft:diamond",count:5},Motion:[0.0d,0.0d,0.0d],PickupDelay:0s}"#)
+    rig.tick_n(2)
+    let denied = notices(mut rig)
+    assert(denied == [String("offer minecraft:diamond 5"), String("offer minecraft:diamond 5")], "pickup eligibility: {denied}")
+    quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:diamond",count:5}}]"#)
+    quarry_pass(mut rig, #"unless data entity Steve Inventory[{id:"minecraft:diamond"}]"#)
+    remove_rewards(mut rig)
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.console("give Steve stone 2304")
+    rig.console("give Alex apple 63")
+    rig.console("give Alex stone 2240")
+    for x in [0, -2, 2] { rig.console("setblock {x} -60 2 {audit_chest()}") }
+    rig.tick()
+    let protected = answer(mut rig, "data get block 0 -60 2 Items")
+    let faulted = answer(mut rig, "data get block -2 -60 2 Items")
+    assert(protected.contains("minecraft:apple") and protected.contains("minecraft:gold_ingot") and faulted.contains("minecraft:apple"))
+    dig(mut rig, steve, 0, START_DESTROY_BLOCK, 21)
+    let kept = notices(mut rig)
+    assert(kept.len() == 3 and kept[0].starts_with("public ") and kept[1] == kept[0].replace("public ", "gate 0 ") and kept[2] == "veto held", "{kept}")
+    assert(answer(mut rig, "data get block 0 -60 2 Items") == protected)
+    quarry_pass(mut rig, "unless entity @e[type=minecraft:item]")
+    dig(mut rig, steve, -2, START_DESTROY_BLOCK, 22)
+    let failed = notices(mut rig)
+    assert(failed.contains("fault gate") or failed.contains("fault audit"), "faulting check: {failed}")
+    assert(answer(mut rig, "data get block -2 -60 2 Items") == faulted)
+    quarry_pass(mut rig, "unless entity @e[type=minecraft:item]")
+    dig(mut rig, steve, 2, START_DESTROY_BLOCK, 23)
+    let changed = notices(mut rig)
+    assert(changed.len() == 3 and changed[0].starts_with("public ") and changed[2].starts_with("broken "), "break: {changed}")
+    let fields = changed[2].split(" ")
+    assert(fields.len() == 3 and changed[0] == "public {fields[1]}" and changed[1] == "gate 2 {fields[1]}")
+    quarry_pass(mut rig, "if block 2 -60 2 minecraft:air")
+    quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:apple",count:3}}]"#)
+    // The same entity is offered twice. Between transfers the inventory
+    // is full, so a second contact emits neither an offer nor a receipt.
+    rig.console(#"tp @e[type=item,nbt={Item:{id:"minecraft:apple"}}] Alex"#)
+    rig.tick_n(2)
+    let partial = notices(mut rig)
+    assert(partial == [String("offer minecraft:apple 3"), "linked {fields[2]} 1 2"], "partial transfer: {partial}")
+    quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:apple",count:2}}]"#)
+    quarry_pass(mut rig, #"if data entity Alex Inventory[{id:"minecraft:apple",count:64}]"#)
+    rig.console("clear Alex minecraft:apple")
+    rig.console(#"tp @e[type=item,nbt={Item:{id:"minecraft:apple"}}] Alex"#)
+    rig.tick_n(2)
+    let taken = notices(mut rig)
+    assert(taken == [String("offer minecraft:apple 2"), "linked {fields[2]} 2 0"], "completed transfer: {taken}")
+    quarry_pass(mut rig, #"unless entity @e[type=item,nbt={Item:{id:"minecraft:apple"}}]"#)
+    quarry_pass(mut rig, #"if data entity Alex Inventory[{id:"minecraft:apple",count:2}]"#)
+    rig.console("gamemode creative Alex")
+    rig.console(#"summon item 8.5 -60 0.5 {Item:{id:"minecraft:emerald",count:11},Motion:[0.0d,0.0d,0.0d],PickupDelay:0s,Tags:["overflow"]}"#)
+    rig.tick_n(2)
+    quarry_pass(mut rig, "unless entity @e[tag=overflow]")
+    quarry_pass(mut rig, #"unless data entity Alex Inventory[{id:"minecraft:emerald"}]"#)
+    let overflow = notices(mut rig)
+    assert(overflow == [String("offer minecraft:emerald 11")], "creative overflow: {overflow}")
+    var receipts: List<String> = [changed[2].copy(), partial[1].copy(), taken[1].copy()]
+    receipts.extend(audit_final_states(mut rig, steve))
+    return receipts
+}
+
+fn audit_test(dir: String) {
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.audit]\ngrant = [\"action_audit\"]\n")!
+    let net = Net.new()!
+    let (vanilla, host) = load_vanilla_data_for(mining_host(dir, false, "audit"))
+    var server = open_server_on(vanilla, Link.record(net), "{dir}/record", true)
+    server.install_plugins(host)
+    server.reseed_levels(0, 1685)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let runtime = rig.server.driver.value!.host.plugins[0].runtime.copy()
+    let receipts = audit_scene(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write_text("{dir}/receipts.txt", receipts.join("\n"))!
+    write("{dir}/actions.log", rig.server.take_log())!
+    for workers in [1usize, 4usize] {
+        run_child_on("plugin_block_break", "CALCITE_ACTION_REPLAY", dir.copy(), workers, true)
+    }
+    println("{runtime} break and pickup receipts checked with 1 and 4 worker replay")
+}
+
+fn audit_fixtures() {
+    let prebuilt = if let root = variable("CALCITE_BREAK_FIXTURES") { some(join(root, "audit")) } else { none }
+    let publish = "CALCITE_BUILD_BREAK_FIXTURES"
+    if let root = variable(publish) { make_dir_all(join(root, "audit"))! }
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["audit"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "audit", String(AUDIT), "\"events\", \"action_audit\", \"persistence\"", runtime == "wasm", "1.4"), "building audit needs calx")
+        }
+        let path: str = if runtime == "wasm" { "audit/wasm" } else { "audit/native" }
+        if not published(dir.copy(), publish, path) {
+            run_child("plugin_block_break", "CALCITE_ACTION_DIR", dir)
+        }
+    }
+}
+
 pub fn main() {
+    if let dir = variable("CALCITE_ACTION_REPLAY") {
+        set_workers(case_workers())
+        let (vanilla, host) = load_vanilla_data_for(mining_host(dir, true, "audit"))
+        var server = open_server_on(vanilla, Link.replay(read("{dir}/actions.log")!)!, "{dir}/replay", true, false)
+        server.install_plugins(host)
+        server.reseed_levels(0, 1685)
+        let report = server.replay_all()
+        assert(report.same(), "action replay: {report.to_string()}")
+        var receipts = List<String>()
+        if let d = mut server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Log(_, _, text) = n {
+                    if text.starts_with("broken ") or text.starts_with("linked ") { receipts.push(text.copy()) }
+                }
+            }
+            d.host.shutdown()
+        }
+        assert(receipts.len() == 7 and receipts.join("\n") == read_text("{dir}/receipts.txt")!!, "action replay: {receipts}")
+        return
+    }
+    if let dir = variable("CALCITE_ACTION_DIR") {
+        audit_test(dir)
+        return
+    }
+    if let dir = variable("CALCITE_QUARRY_REPLAY") {
+        set_workers(case_workers())
+        var server = open_server_on(quarry_data(), Link.replay(read("{dir}/quarry.log")!)!, "{dir}/replay", true, false)
+        server.install_plugins(mining_host(dir, true))
+        server.reseed_levels(0, 1685)
+        let report = server.replay_all()
+        assert(report.same(), "mining replay: {report.to_string()}")
+        if let d = mut server.driver.value { d.host.shutdown() }
+        return
+    }
+    if let dir = variable("CALCITE_QUARRY_DIR") {
+        quarry_test(dir)
+        return
+    }
     if let dir = variable("CALCITE_HEART_BREAK_REPLAY") {
         var replay = open_server_on(generated(), Link.replay(read("{dir}/heart.log")!)!, "{dir}/heart-replay", true, false)
         replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
@@ -2801,6 +3964,8 @@ pub fn main() {
         restart_kept_sign(dir)
         return
     }
+    audit_fixtures()
+    quarry_fixtures()
     let dir = miner_dir()
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
     run_child("plugin_block_break", "CALCITE_HEART_BREAK", dir.copy(), true)

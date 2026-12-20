@@ -1,0 +1,253 @@
+/// Exercise the keyed identity claim through the real plugin loader and ABI.
+module test.support.local_identity_claims
+
+import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, HANDLE_PROVIDER, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY}
+import plugin.host.{AUTH_CLAIM}
+import plugin.isolation.{Budget}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import std.fs.{copy, make_dir_all, write_text}
+import std.path.{join}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+const BOTH: str = "[\"providers\", \"auth\"]"
+
+fn manifest(dir: String, id: String, version: str, caps: str, after: String, requirement: str = "*", reloadable: bool = true) {
+    var text = "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.1\"\ncapabilities = {caps}\n"
+    if not reloadable { text.push_str("reloadable = false\n") }
+    if not after.is_empty() {
+        text.push_str("[dependencies]\n{after} = \"{requirement}\"\n")
+    }
+    write_text(join(dir.copy(), "{id}.toml"), text)!
+}
+
+// Every case uses a fresh plugin directory. The testmod binary is built by
+// plugin_boot once for each runtime.
+fn fixture(base: Settings, ext: str, label: String, configured: String, first: String, second: String = String(), trusted: bool = true, caps: str = BOTH, requirement: str = "*", pin_second: bool = false) -> PluginHost {
+    var settings = base.copy()
+    settings.dir = join(base.universe.copy(), "identity-{label}")
+    settings.cache = join(base.universe.copy(), "identity-cache-{label}")
+    settings.local_identity_provider = configured.copy()
+    settings.trusted = []
+    settings.fault_limit = 1
+    make_dir_all(settings.dir.copy())!
+    var grants = String()
+    for id in [first.copy(), second.copy()] {
+        if id.is_empty() { continue }
+        if trusted { settings.trusted.push(id.copy()) }
+        // Explicit capability grants do not confer permission to attest local identities.
+        grants.push_str("[plugins.{id}]\ngrant = [\"providers\", \"auth\"]\n")
+        copy(join(base.dir.copy(), "testmod.{ext}"), join(settings.dir.copy(), "{id}.{ext}"))!
+        let capabilities = if id == "portprobe" { "[\"events\"]" } else { caps }
+        manifest(settings.dir, id, "1.0.0", capabilities, if id == first { String() } else { first.copy() }, requirement, not pin_second or id != second)
+    }
+    write_text(join(settings.dir.copy(), "capabilities.toml"), grants)!
+    return PluginHost.before_packs(settings)
+}
+
+fn owner(host: PluginHost, expected: String, local: bool) {
+    assert(not host.bindings.local_identity_allowed, "load permission leaked outside on_load")
+    assert(host.bindings.local_identity_claimed == local, "wrong claim kind for {expected}")
+    if expected.is_empty() {
+        assert(host.bindings.auth_owner == none, "a rejected claim retained its slot")
+        return
+    }
+    let i = host.find(expected.copy()) else panic("missing owner {expected}")
+    assert(host.plugins[i].enabled, "expected owner {expected} to be enabled")
+    assert(host.bindings.auth_owner == some(u32.wrap(i)), "wrong auth owner for {expected}")
+}
+
+fn refused(host: mut PluginHost, expected: String, code: i32) {
+    let notices = host.take_notices()
+    var matches = 0
+    for notice in notices {
+        if let Notice.Refused(id, problem) = notice {
+            assert(id == expected and problem == Problem.OnLoad(code), "unexpected refusal {notice}")
+            matches += 1
+        }
+    }
+    assert(matches == 1, "expected exactly one refusal of {expected} with {code}, got {notices}")
+    let i = host.find(expected.copy()) else panic("fixture failed before on_load")
+    assert(not host.plugins[i].enabled, "failed plugin stayed enabled")
+}
+
+fn rejected(base: Settings, ext: str, label: String, configured: String, guest: String, code: i32, trusted: bool = true, caps: str = BOTH) {
+    var host = fixture(base, ext, label, configured, guest, trusted: trusted, caps: caps)
+    refused(mut host, guest, code)
+    owner(host, String(), false)
+    host.shutdown()
+}
+
+// Subscribe independently of the provider, as the translator does.
+pub fn port_fixture(base: Settings, ext: str, label: String, configured: String, claimant: String) -> PluginHost {
+    var host = fixture(base, ext, "port-{label}", configured, "portprobe", claimant)
+    if claimant == "claimlocal" and configured != claimant {
+        refused(mut host, claimant, STATUS_DENIED)
+        owner(host, String(), false)
+    } else {
+        owner(host, claimant, claimant == "claimlocal")
+    }
+    return host
+}
+
+fn conflict(base: Settings, ext: str, label: String, first: String, second: String, local: bool) {
+    var host = fixture(base, ext, label, "claimlocal", first, second)
+    refused(mut host, second, STATUS_CONFLICT)
+    owner(host, first, local)
+    host.shutdown()
+}
+
+fn finish(host: mut PluginHost, id: String) {
+    let started = unsafe { Instant.now() }
+    while host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(started) < 60.0, "reload timed out for {id}")
+        _ = host.finish_reloads()
+        unsafe { sleep(5000000) }
+    }
+}
+
+fn reload_owner(base: Settings, ext: str, id: String, local: bool) {
+    var host = fixture(base, ext, "reload-{id}", id, id)
+    owner(host, id, local)
+    _ = host.take_notices()
+    let i = host.find(id.copy())!
+    let epoch = host.plugins[i].reload_epoch
+    let revision = host.auth_revision
+    manifest(host.settings.dir, id, "1.0.1", BOTH, String())
+    let ReloadAsked.Readying(_) = host.ask_reload(some([id.copy()]), false) else panic("unexpected reload outcome for {id}")
+    finish(mut host, id)
+    var outcomes = 0
+    for notice in host.take_notices() {
+        match notice {
+            Notice.NotReloaded(name, from, reason) => {
+                assert(local and name == id and from == "1.0.0" and reason == Problem.ReloadRestart, "{notice}")
+                outcomes += 1
+            },
+            Notice.Reloaded(name, _, _, _, _) => {
+                assert(not local and name == id, "local identity unexpectedly reloaded {notice}")
+                outcomes += 1
+            },
+            _ => {},
+        }
+    }
+    assert(outcomes == 1, "expected one terminal reload result for {id}")
+    owner(host, id, local)
+    let version = "{host.plugins[i].manifest.version}"
+    if local {
+        assert(version == "1.0.0" and host.plugins[i].reload_epoch == epoch, "the old plugin was replaced")
+        assert(host.auth_revision == revision, "a refused reload invalidated pending auth")
+    } else {
+        assert(version == "1.0.1" and host.plugins[i].reload_epoch == epoch + 1, "legacy reload did not commit")
+        assert(host.auth_revision == revision + 1, "legacy reload did not invalidate pending auth")
+    }
+    host.shutdown()
+}
+
+// The new local manifest could use v2, but will not be installed. Judge the
+// dependency against the pinned, still-running provider's v1 requirement.
+fn pinned_dependency(base: Settings, ext: str) {
+    var host = fixture(base, ext, "cascade", "claimlocal", "claimbase", "claimlocal", requirement: "^1.0.0")
+    owner(host, "claimlocal", true)
+    _ = host.take_notices()
+    let revision = host.auth_revision
+    manifest(host.settings.dir, "claimbase", "2.0.0", BOTH, String())
+    manifest(host.settings.dir, "claimlocal", "1.0.1", BOTH, "claimbase", "^2.0.0")
+    let ReloadAsked.Readying(ids) = host.ask_reload(some([String("claimbase")]), true) else panic("cascade did not start")
+    assert(ids == [String("claimbase"), String("claimlocal")], "provider not included in cascade")
+    finish(mut host, "cascade")
+    var dependency = false
+    var provider = false
+    for notice in host.take_notices() {
+        match notice {
+            Notice.NotReloaded(id, _, Problem.ReloadDependent(affected, _, _)) => {
+                assert(id == "claimbase" and affected == "claimlocal", "{notice}")
+                dependency = true
+            },
+            Notice.NotReloaded(id, _, Problem.ReloadRestart) => {
+                assert(id == "claimlocal", "{notice}")
+                provider = true
+            },
+            Notice.Reloaded(_, _, _, _, _) => panic("incompatible cascade was installed"),
+            _ => {},
+        }
+    }
+    assert(dependency and provider, "missing rejection for pinned provider or dependency")
+    for id in ids {
+        let i = host.find(id.copy())!
+        assert(host.plugins[i].enabled and host.plugins[i].reload_epoch == 0, "changed live plugin {id}")
+        assert("{host.plugins[i].manifest.version}" == "1.0.0")
+    }
+    owner(host, "claimlocal", true)
+    assert(host.auth_revision == revision, "a refused cascade invalidated pending auth")
+    host.shutdown()
+}
+
+// A separate launcher depends on the identity owner. Replacing its library
+// would lose the listener without another server_started event.
+fn restart_only(base: Settings, ext: str, pin_old: bool) {
+    let id = String("claimbase")
+    var host = fixture(base, ext, "restart-{pin_old}", "claimlocal", "claimlocal", id, pin_second: pin_old)
+    owner(host, "claimlocal", true)
+    let i = host.find(id.copy())!
+    let epoch = host.plugins[i].reload_epoch
+    let revision = host.auth_revision
+    _ = host.take_notices()
+    manifest(host.settings.dir, id, "1.0.1", BOTH, "claimlocal", reloadable: pin_old)
+    let ReloadAsked.Readying(_) = host.ask_reload(some([id.copy()]), false) else panic("launcher reload did not start")
+    finish(mut host, id)
+    var blocked = false
+    for notice in host.take_notices() {
+        match notice {
+            Notice.NotReloaded(name, from, reason) => {
+                assert(name == id and from == "1.0.0" and reason == Problem.ReloadRestart, "{notice}")
+                blocked = true
+            },
+            Notice.Reloaded(_, _, _, _, _) => panic("restart-only plugin reloaded"),
+            _ => {},
+        }
+    }
+    assert(blocked and host.plugins[i].enabled and host.plugins[i].reload_epoch == epoch)
+    assert(host.auth_revision == revision and "{host.plugins[i].manifest.version}" == "1.0.0")
+    owner(host, "claimlocal", true)
+    host.shutdown()
+}
+
+fn disabled(base: Settings, ext: str) {
+    var host = fixture(base, ext, "disabled", "claimlocal", "claimlocal")
+    owner(host, "claimlocal", true)
+    let i = host.find("claimlocal")!
+    let claim = AbiHandle.make(HANDLE_PROVIDER, u32.wrap(i), AUTH_CLAIM)
+    // The existing plugin_boot provider rejects an empty request. Use a real
+    // failed callback to trigger the host's one-fault limit.
+    host.new_tick()
+    let failed = host.call(i, "auth.login", SCOPE_NET, Budget.Client, CALL_KIND_PROVIDER, claim.raw, [])
+    let fault = failed.fault else panic("empty auth callback did not fault")
+    assert(fault.disabled and not host.plugins[i].enabled, "fault did not disable the provider")
+    let calls = host.plugins[i].guard.calls
+    host.new_tick()
+    let skipped = host.call(i, "auth.login", SCOPE_NET, Budget.Client, CALL_KIND_PROVIDER, claim.raw, [])
+    assert(skipped.status == none and skipped.fault == none and skipped.effects.auth == none, "disabled provider answered")
+    assert(calls == host.plugins[i].guard.calls, "disabled provider ran")
+    let ReloadAsked.Unknown(_) = host.ask_reload(some([String("claimlocal")]), false) else panic("disabled plugin can reload")
+    host.shutdown()
+}
+
+pub fn run(base: Settings, ext: str) {
+    rejected(base, ext, "unset", "", "claimlocal", STATUS_DENIED)
+    rejected(base, ext, "wrong", "someoneelse", "claimlocal", STATUS_DENIED)
+    rejected(base, ext, "untrusted", "claimlocal", "claimlocal", STATUS_DENIED, trusted: false)
+    rejected(base, ext, "noauth", "claimlocal", "claimlocal", STATUS_DENIED, caps: "[\"providers\"]")
+    rejected(base, ext, "noproviders", "claimlocal", "claimlocal", STATUS_MISSING_CAPABILITY, caps: "[\"auth\"]")
+    rejected(base, ext, "invalid", "claimtypo", "claimtypo", STATUS_BAD_ARGUMENT)
+    rejected(base, ext, "rollback", "claimrollback", "claimrollback", -77)
+    conflict(base, ext, "local-first", "claimlocal", "claimstar", true)
+    conflict(base, ext, "legacy-first", "claimempty", "claimlocal", false)
+    reload_owner(base, ext, "claimlocal", true)
+    reload_owner(base, ext, "claimfallback", true)
+    reload_owner(base, ext, "claimempty", false)
+    reload_owner(base, ext, "claimstar", false)
+    pinned_dependency(base, ext)
+    restart_only(base, ext, true)
+    restart_only(base, ext, false)
+    disabled(base, ext)
+}

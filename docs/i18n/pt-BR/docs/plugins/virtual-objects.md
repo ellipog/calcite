@@ -29,6 +29,8 @@ Os objetos de todos os plugins dividem um total de 128 MiB, então os objetos de
 
 Abre menus de baú (`minecraft:generic_9x1` a `minecraft:generic_9x6`), `minecraft:anvil` e `minecraft:hopper`. Use o identificador retornado para preencher os espaços durante a chamada de abertura. `inventory_click` fornece um instantâneo somente para leitura. Os cliques não movem itens do menu nem do jogador; fechar restaura o cursor.
 
+Em um menu virtual, `inventory_click` exige que a janela e o estado do menu sejam os atuais. Se um segundo clique chegar com o estado anterior ao primeiro clique, o Calcite reenvia o conteúdo e o item no cursor sem chamar o manipulador outra vez.
+
 As mudanças de uma chamada valem quando ela retorna, e são enviadas aos jogadores no fim do tick. As chamadas seguintes na mesma invocação já as veem, então um objeto pode ser criado, mostrado e destruído num só comando. Se a invocação falhar, nenhuma das mudanças dela fica.
 
 ## Tipos {#kinds}

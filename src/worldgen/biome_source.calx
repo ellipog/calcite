@@ -12,7 +12,7 @@ import worldgen.climate.{Parameter, Point, Target, Tree, point_of, quantize, tar
 import worldgen.density.{Functions, data_json}
 import worldgen.interval.{Thrown}
 import worldgen.presets.{Entry, nether, overworld}
-import worldgen.sampler.{Context, Program, fill, is_xz_only, point_matches_volume, sample, volume}
+import worldgen.sampler.{Context, Program, fill, is_xz_only, point_matches_volume, sample, sample5_2d, volume}
 
 /// `NoiseRouter.createClimateSampler`: the samplers of a router's six climate fields.
 pub struct ClimateSampler {
@@ -121,6 +121,216 @@ impl BiomeSource {
                 return try self.find(t, mut last)
             },
         }
+    }
+
+    /// `biome_at` backed by a caller-owned 512-entry direct-mapped 2D climate cache for
+    /// `(temperature, humidity, continentalness, erosion, weirdness)` when all 5 are XZ-only.
+    pub fn biome_at_cached(self, p: Program, ctx: mut Context, c: ClimateSampler, qx: i32, qy: i32, qz: i32, last: mut i32, c2d_key: mut List<i64>, c2d_q: mut List<i64>, c2d_ok: mut u8) -> i32 ! Thrown {
+        match self.kind {
+            Kind.Multi => {},
+            _ => return try self.biome_at(p, mut ctx, c, qx, qy, qz, mut last),
+        }
+        if c2d_ok == 0u8 {
+            if is_xz_only(p, c.temperature) and is_xz_only(p, c.humidity) and is_xz_only(p, c.continentalness) and is_xz_only(p, c.erosion) and is_xz_only(p, c.weirdness) {
+                c2d_ok = 1u8
+                if c2d_key.len() < 2048usize {
+                    c2d_key = [i64.MIN; 2048usize]
+                    c2d_q = [0i64; 10240usize]
+                }
+            } else {
+                c2d_ok = 2u8
+            }
+        }
+        if c2d_ok != 1u8 {
+            return try self.biome_at(p, mut ctx, c, qx, qy, qz, mut last)
+        }
+        let x = qx << 2
+        let y = qy << 2
+        let z = qz << 2
+        let key = (i64(qx) << 32) | (i64(qz) & 0xFFFFFFFF)
+        let slot = usize.wrap(((qx * 73856093) ^ (qz * 19349663)) & 2047)
+        let base = slot * 5usize
+        var qt: i64 = 0
+        var qh: i64 = 0
+        var qc: i64 = 0
+        var qe: i64 = 0
+        var qw: i64 = 0
+        if c2d_key[slot] == key and key != i64.MIN {
+            unsafe {
+                let qp = c2d_q.as_ptr().add(base)
+                qt = qp.read()
+                qh = qp.add(1usize).read()
+                qc = qp.add(2usize).read()
+                qe = qp.add(3usize).read()
+                qw = qp.add(4usize).read()
+            }
+        } else {
+            let (vt, vh, vc, ve, vw) = try sample5_2d(p, mut ctx, c.temperature, c.humidity, c.continentalness, c.erosion, c.weirdness, x, z)
+            qt = quantize(vt)
+            qh = quantize(vh)
+            qc = quantize(vc)
+            qe = quantize(ve)
+            qw = quantize(vw)
+            if key != i64.MIN {
+                c2d_key[slot] = key
+                unsafe {
+                    let qp = c2d_q.as_mut_ptr().add(base)
+                    qp.write(qt)
+                    qp.add(1usize).write(qh)
+                    qp.add(2usize).write(qc)
+                    qp.add(3usize).write(qe)
+                    qp.add(4usize).write(qw)
+                }
+            }
+        }
+        let qd = quantize(try sample(p, mut ctx, c.depth, x, y, z))
+        let t = Target { values: [qt, qh, qc, qe, qd, qw, 0] }
+        return try self.find(t, mut last)
+    }
+
+    /// Checks whether any quart `qy in low..=high` at `(qx, qz)` has a biome in `allowed`,
+    /// preserving exact `last` updates and short-circuit order while batching `depth` and
+    /// skipping redundant surface R-Tree searches via `root_depth_lo`.
+    pub fn valid_in_column_cached(self, p: Program, ctx: mut Context, col_ctx: mut Context, c: ClimateSampler, qx: i32, low: i32, high: i32, qz: i32, allowed: List<i32>, last: mut i32, c2d_key: mut List<i64>, c2d_q: mut List<i64>, c2d_ok: mut u8) -> bool ! Thrown {
+        if high < low {
+            return false
+        }
+        match self.kind {
+            Kind.Multi => {},
+            _ => {
+                for qy in low..high + 1 {
+                    if allowed.contains(try self.biome_at(p, mut ctx, c, qx, qy, qz, mut last)) {
+                        return true
+                    }
+                }
+                return false
+            },
+        }
+        if c2d_ok == 0u8 {
+            if is_xz_only(p, c.temperature) and is_xz_only(p, c.humidity) and is_xz_only(p, c.continentalness) and is_xz_only(p, c.erosion) and is_xz_only(p, c.weirdness) {
+                c2d_ok = 1u8
+                if c2d_key.len() < 2048usize {
+                    c2d_key = [i64.MIN; 2048usize]
+                    c2d_q = [0i64; 10240usize]
+                }
+            } else {
+                c2d_ok = 2u8
+            }
+        }
+        if c2d_ok != 1u8 {
+            for qy in low..high + 1 {
+                if allowed.contains(try self.biome_at(p, mut ctx, c, qx, qy, qz, mut last)) {
+                    return true
+                }
+            }
+            return false
+        }
+        let x = qx << 2
+        let z = qz << 2
+        let key = (i64(qx) << 32) | (i64(qz) & 0xFFFFFFFF)
+        let slot = usize.wrap(((qx * 73856093) ^ (qz * 19349663)) & 2047)
+        let base = slot * 5usize
+        var qt: i64 = 0
+        var qh: i64 = 0
+        var qc: i64 = 0
+        var qe: i64 = 0
+        var qw: i64 = 0
+        if c2d_key[slot] == key and key != i64.MIN {
+            unsafe {
+                let qp = c2d_q.as_ptr().add(base)
+                qt = qp.read()
+                qh = qp.add(1usize).read()
+                qc = qp.add(2usize).read()
+                qe = qp.add(3usize).read()
+                qw = qp.add(4usize).read()
+            }
+        } else {
+            let (vt, vh, vc, ve, vw) = try sample5_2d(p, mut ctx, c.temperature, c.humidity, c.continentalness, c.erosion, c.weirdness, x, z)
+            qt = quantize(vt)
+            qh = quantize(vh)
+            qc = quantize(vc)
+            qe = quantize(ve)
+            qw = quantize(vw)
+            if key != i64.MIN {
+                c2d_key[slot] = key
+                unsafe {
+                    let qp = c2d_q.as_mut_ptr().add(base)
+                    qp.write(qt)
+                    qp.add(1usize).write(qh)
+                    qp.add(2usize).write(qc)
+                    qp.add(3usize).write(qe)
+                    qp.add(4usize).write(qw)
+                }
+            }
+        }
+        let ny = high - low + 1
+        let root_lo4 = self.tree.value.root_depth_lo()
+        var same_leaf: i32 = -1
+        var same_biome: i32 = 0
+        var same_depth: i64 = i64.MIN
+        var low_leaf: i32 = -1
+        var low_biome: i32 = 0
+        var low_depth: i64 = i64.MIN
+        if ny >= 2 and point_matches_volume(p, c.depth) {
+            col_ctx.reset()
+            col_ctx.exact_zero_sign = false
+            let v_col = try volume(1, ny, 1, x, low << 2, z, 4, 4, 4)
+            var dbuf = col_ctx.take_f32(usize.wrap(ny))
+            try fill(p, mut col_ctx, c.depth, mut dbuf, v_col)
+            var hit = false
+            for iy in 0..usize.wrap(ny) {
+                let qd = quantize(dbuf[iy])
+                let t = Target { values: [qt, qh, qc, qe, qd, qw, 0] }
+                var b: i32 = 0
+                if same_leaf >= 0 and last == same_leaf and qd <= same_depth {
+                    b = same_biome
+                } else if low_leaf >= 0 and qd <= low_depth and (last == low_leaf or self.tree.value.can_fast_compare(t)) {
+                    if last == low_leaf {
+                        b = low_biome
+                    } else if self.tree.value.last_beats_or_ties(last, low_leaf, t) {
+                        b = self.biomes.value[usize.wrap(last)]
+                    } else {
+                        last = low_leaf
+                        b = low_biome
+                    }
+                } else {
+                    let prev_last = last
+                    let found = self.tree.value.search(t, mut last)
+                    if found < 0 {
+                        col_ctx.put_f32(dbuf)
+                        fail Thrown { exception: "IllegalStateException", message: "No biome fits the climate target" }
+                    }
+                    b = self.biomes.value[usize.wrap(found)]
+                    if qd <= root_lo4 and self.tree.value.leaf_depth_lo_eq(found, root_lo4) {
+                        if same_leaf < 0 {
+                            same_leaf = found
+                            same_biome = b
+                            same_depth = qd
+                        }
+                        if low_leaf < 0 and found != prev_last {
+                            low_leaf = found
+                            low_biome = b
+                            low_depth = qd
+                        }
+                    }
+                }
+                if allowed.contains(b) {
+                    hit = true
+                    break
+                }
+            }
+            col_ctx.put_f32(dbuf)
+            return hit
+        }
+        for qy in low..high + 1 {
+            let qd = quantize(try sample(p, mut ctx, c.depth, x, qy << 2, z))
+            let t = Target { values: [qt, qh, qc, qe, qd, qw, 0] }
+            let b = try self.find(t, mut last)
+            if allowed.contains(b) {
+                return true
+            }
+        }
+        return false
     }
 
     /// `MultiNoiseBiomeSource.getNoiseBiome(TargetPoint)`: the biome of the entry nearest `t`.

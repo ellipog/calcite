@@ -1,0 +1,598 @@
+/// Pure-Calx SIMD carver tunnel recording and ellipsoid replay kernels.
+module worldgen.carver_fast
+
+import worldgen.noise_simd.{floor_i32}
+
+const SIN_SCALE: f64 = 10430.378350470453
+const HALF_TURN: f32 = 3.1415927f32
+const QUARTER_TURN: f32 = 1.5707964f32
+
+@inline
+fn lcg_next(seed: mut u64, bits: i32) -> i32 {
+    seed = seed.wrapping_mul(25214903917u64).wrapping_add(11u64) & 281474976710655u64
+    return i32.wrap(seed >> u64.wrap(48 - bits))
+}
+
+@inline
+fn lcg_int_below(seed: mut u64, bound: i32) -> i32 {
+    if (bound & 0.wrapping_sub(bound)) == bound {
+        return i32.wrap((i64(bound) * i64(lcg_next(mut seed, 31))) >> 31)
+    }
+    loop {
+        let sample = lcg_next(mut seed, 31)
+        let n = sample % bound
+        if sample.wrapping_sub(n).wrapping_add(bound - 1) >= 0 { return n }
+    }
+}
+
+@inline
+fn lcg_float(seed: mut u64) -> f32 {
+    return f32.nearest(lcg_next(mut seed, 24)) * 5.9604645e-8f32
+}
+
+@inline
+fn lcg_long(seed: mut u64) -> i64 {
+    let high = i64(lcg_next(mut seed, 32)) << 32
+    return high.wrapping_add(i64(lcg_next(mut seed, 32)))
+}
+
+@inline
+fn sat_f64_i64(v: f64) -> i64 {
+    return i64.saturate(v)
+}
+
+@inline
+unsafe fn carver_sin(sin_tbl: *const f32, angle: f64) -> f32 {
+    unsafe {
+        if angle >= 0.0 {
+            let k = sat_f64_i64(angle * SIN_SCALE + 0.5)
+            return sin_tbl.read_at(usize.wrap(k & 65535i64))
+        }
+        let a = -angle
+        let k = sat_f64_i64(a * SIN_SCALE + 0.5)
+        return -sin_tbl.read_at(usize.wrap(k & 65535i64))
+    }
+}
+
+@inline
+unsafe fn carver_sincos(sin_tbl: *const f32, angle: f64) -> (f32, f32) {
+    unsafe {
+        if angle >= 0.0 {
+            let p = angle * SIN_SCALE
+            return (
+                sin_tbl.read_at(usize.wrap(sat_f64_i64(p + 0.5) & 65535i64)),
+                sin_tbl.read_at(usize.wrap(sat_f64_i64(p + 16384.0 + 0.5) & 65535i64))
+            )
+        }
+        let p = (-angle) * SIN_SCALE
+        return (
+            -sin_tbl.read_at(usize.wrap(sat_f64_i64(p + 0.5) & 65535i64)),
+            sin_tbl.read_at(usize.wrap(sat_f64_i64(p + 16384.0 + 0.5) & 65535i64))
+        )
+    }
+}
+
+unsafe fn record_tunnel_rec(
+    sin_tbl: *const f32, seed_raw: i64,
+    x_in: f64, y_in: f64, z_in: f64,
+    horizontal: f64, vertical: f64,
+    thickness: f32, hrot_in: f32, vrot_in: f32,
+    step_in: i32, distance: i32, y_scale: f64,
+    floor_level: f64, is_root: i32,
+    ells_f64: *f64, ells_step: *i32, ell_len: *usize,
+    t_i32: *i32, t_f64: *f64, tun_len: *usize
+) -> i32 {
+    unsafe {
+        var r = (u64.wrap(seed_raw) ^ 25214903917u64) & 281474976710655u64
+        let split = lcg_int_below(mut r, distance / 2) + distance / 4
+        let steep = lcg_int_below(mut r, 6) == 0
+        var y_rota = 0.0f32
+        var x_rota = 0.0f32
+        var x = x_in
+        var y = y_in
+        var z = z_in
+        var horizontal_rotation = hrot_in
+        var vertical_rotation = vrot_in
+        var step = step_in
+        let first = ell_len.read_at(0usize)
+        var min_cx = i32.MAX
+        var max_cx = i32.MIN
+        var min_cz = i32.MAX
+        var max_cz = i32.MIN
+        let dist_f = f32.nearest(distance)
+        while step < distance {
+            let hr_sin = carver_sin(sin_tbl, f64(HALF_TURN * f32.nearest(step) / dist_f))
+            let horizontal_radius = 1.5 + f64(hr_sin * thickness)
+            let vertical_radius = horizontal_radius * y_scale
+            let (sin_x, cos_x) = carver_sincos(sin_tbl, f64(vertical_rotation))
+            let (sin_h, cos_h) = carver_sincos(sin_tbl, f64(horizontal_rotation))
+            x += f64(cos_h * cos_x)
+            y += f64(sin_x)
+            z += f64(sin_h * cos_x)
+            vertical_rotation *= if steep { 0.92f32 } else { 0.7f32 }
+            vertical_rotation += x_rota * 0.1f32
+            horizontal_rotation += y_rota * 0.1f32
+            x_rota *= 0.9f32
+            y_rota *= 0.75f32
+            let a = lcg_float(mut r)
+            let b = lcg_float(mut r)
+            let d = lcg_float(mut r)
+            x_rota += (a - b) * d * 2.0f32
+            let e = lcg_float(mut r)
+            let g = lcg_float(mut r)
+            let h = lcg_float(mut r)
+            y_rota += (e - g) * h * 4.0f32
+            if step == split and thickness > 1.0f32 {
+                let left_seed = lcg_long(mut r)
+                let left_thickness = lcg_float(mut r) * 0.5f32 + 0.5f32
+                let right_seed = lcg_long(mut r)
+                let right_thickness = lcg_float(mut r) * 0.5f32 + 0.5f32
+                let ell_count = ell_len.read_at(0usize) - first
+                let tid = tun_len.read_at(0usize)
+                tun_len.write_at(0usize, tid + 1usize)
+                let ti = t_i32.add(tid * 11usize)
+                ti.write_at(0usize, min_cx); ti.write_at(1usize, max_cx)
+                ti.write_at(2usize, min_cz); ti.write_at(3usize, max_cz)
+                ti.write_at(4usize, distance)
+                ti.write_at(5usize, i32.wrap(thickness.to_bits()))
+                ti.write_at(6usize, i32.wrap(first))
+                ti.write_at(7usize, i32.wrap(ell_count))
+                ti.write_at(8usize, -1)
+                ti.write_at(9usize, -1)
+                ti.write_at(10usize, if is_root != 0 { 1 } else { 0 })
+                t_f64.write_at(tid, floor_level)
+                let split_left = record_tunnel_rec(
+                    sin_tbl, left_seed, x, y, z, horizontal, vertical,
+                    left_thickness, horizontal_rotation - QUARTER_TURN, vertical_rotation / 3.0f32,
+                    step, distance, 1.0, floor_level, 0,
+                    ells_f64, ells_step, ell_len, t_i32, t_f64, tun_len
+                )
+                let split_right = record_tunnel_rec(
+                    sin_tbl, right_seed, x, y, z, horizontal, vertical,
+                    right_thickness, horizontal_rotation + QUARTER_TURN, vertical_rotation / 3.0f32,
+                    step, distance, 1.0, floor_level, 0,
+                    ells_f64, ells_step, ell_len, t_i32, t_f64, tun_len
+                )
+                if split_left >= 0 {
+                    let lt = t_i32.add(usize.wrap(split_left) * 11usize)
+                    if lt.read_at(0usize) < min_cx { min_cx = lt.read_at(0usize) }
+                    if lt.read_at(1usize) > max_cx { max_cx = lt.read_at(1usize) }
+                    if lt.read_at(2usize) < min_cz { min_cz = lt.read_at(2usize) }
+                    if lt.read_at(3usize) > max_cz { max_cz = lt.read_at(3usize) }
+                }
+                if split_right >= 0 {
+                    let rt = t_i32.add(usize.wrap(split_right) * 11usize)
+                    if rt.read_at(0usize) < min_cx { min_cx = rt.read_at(0usize) }
+                    if rt.read_at(1usize) > max_cx { max_cx = rt.read_at(1usize) }
+                    if rt.read_at(2usize) < min_cz { min_cz = rt.read_at(2usize) }
+                    if rt.read_at(3usize) > max_cz { max_cz = rt.read_at(3usize) }
+                }
+                ti.write_at(0usize, min_cx); ti.write_at(1usize, max_cx)
+                ti.write_at(2usize, min_cz); ti.write_at(3usize, max_cz)
+                ti.write_at(8usize, split_left)
+                ti.write_at(9usize, split_right)
+                return i32.wrap(tid)
+            }
+            if lcg_int_below(mut r, 4) != 0 {
+                let hr = horizontal_radius * horizontal
+                let vr = vertical_radius * vertical
+                let ei = ell_len.read_at(0usize)
+                ell_len.write_at(0usize, ei + 1usize)
+                let ep = ells_f64.add(ei * 5usize)
+                ep.write_at(0usize, x); ep.write_at(1usize, y); ep.write_at(2usize, z)
+                ep.write_at(3usize, hr); ep.write_at(4usize, vr)
+                ells_step.write_at(ei, step)
+                let c0 = (floor_i32(x - hr) - 16) >> 4
+                let c1 = (floor_i32(x + hr) + 16) >> 4
+                let c2 = (floor_i32(z - hr) - 16) >> 4
+                let c3 = (floor_i32(z + hr) + 16) >> 4
+                if c0 < min_cx { min_cx = c0 }
+                if c1 > max_cx { max_cx = c1 }
+                if c2 < min_cz { min_cz = c2 }
+                if c3 > max_cz { max_cz = c3 }
+            }
+            step += 1
+        }
+        let ell_count = ell_len.read_at(0usize) - first
+        if ell_count == 0usize { return -1 }
+        let tid = tun_len.read_at(0usize)
+        tun_len.write_at(0usize, tid + 1usize)
+        let ti = t_i32.add(tid * 11usize)
+        ti.write_at(0usize, min_cx); ti.write_at(1usize, max_cx)
+        ti.write_at(2usize, min_cz); ti.write_at(3usize, max_cz)
+        ti.write_at(4usize, distance)
+        ti.write_at(5usize, i32.wrap(thickness.to_bits()))
+        ti.write_at(6usize, i32.wrap(first))
+        ti.write_at(7usize, i32.wrap(ell_count))
+        ti.write_at(8usize, -1)
+        ti.write_at(9usize, -1)
+        ti.write_at(10usize, if is_root != 0 { 1 } else { 0 })
+        t_f64.write_at(tid, floor_level)
+        return i32.wrap(tid)
+    }
+}
+
+pub unsafe fn record_tunnel(
+    sin_tbl: *const f32, seed_raw: i64,
+    x: f64, y: f64, z: f64,
+    horizontal: f64, vertical: f64,
+    thickness: f32, horizontal_rotation: f32, vertical_rotation: f32,
+    step: i32, distance: i32, y_scale: f64,
+    floor_level: f64, is_root: i32,
+    ells_f64: *f64, ells_step: *i32, ell_len_io: *usize,
+    t_i32: *i32, t_f64: *f64, tun_len_io: *usize
+) {
+    unsafe {
+        _ = record_tunnel_rec(
+            sin_tbl, seed_raw, x, y, z, horizontal, vertical,
+            thickness, horizontal_rotation, vertical_rotation,
+            step, distance, y_scale, floor_level, is_root,
+            ells_f64, ells_step, ell_len_io, t_i32, t_f64, tun_len_io
+        )
+    }
+}
+
+@inline
+unsafe fn carve_canyon_col(
+    col_bits: *u64, w_stack: *const f64, yd_stack: *const f64,
+    xz2: f64, base_ry: i32, ny_c: i32
+) -> i32 {
+    unsafe {
+        let vxz2 = f64x4.splat(xz2)
+        let vone = f64x4.splat(1.0)
+        var carved = 0
+        var k = 0
+        while k + 4 <= ny_c {
+            let ku = usize.wrap(k)
+            let vs = vxz2 * f64x4.load(w_stack.add(ku)) + f64x4.load(yd_stack.add(ku))
+            let pm = vs.lt(vone).movemask()
+            if pm != 0u32 {
+                let ry0 = u32.wrap(base_ry + k)
+                let wi = usize(ry0 >> 6u32)
+                let bit = u64(ry0 & 63u32)
+                col_bits.write_at(wi, col_bits.read_at(wi) | (u64(pm) << bit))
+                if bit > 60u64 {
+                    col_bits.write_at(wi + 1usize, col_bits.read_at(wi + 1usize) | (u64(pm) >> (64u64 - bit)))
+                }
+                carved = 1
+            }
+            k += 4
+        }
+        while k < ny_c {
+            let ku = usize.wrap(k)
+            if xz2 * w_stack.read_at(ku) + yd_stack.read_at(ku) < 1.0 {
+                let ry = usize.wrap(base_ry + k)
+                let wi = ry >> 6usize
+                col_bits.write_at(wi, col_bits.read_at(wi) | (1u64 << u64(ry & 63usize)))
+                carved = 1
+            }
+            k += 1
+        }
+        return carved
+    }
+}
+
+@inline
+unsafe fn carve_cave_ybounds(
+    zd2_p: *const f64, count: i32, xd2: f64, y_half: f64, vr: f64,
+    lo_out: *i32, hi_out: *i32, xz2_out: *f64
+) {
+    unsafe {
+        let vxd2 = f64x4.splat(xd2)
+        let vone = f64x4.splat(1.0)
+        let vzero = f64x4.splat(0.0)
+        let vvr = f64x4.splat(vr)
+        let vy = f64x4.splat(y_half)
+        var k = 0
+        while k + 4 <= count {
+            let ku = usize.wrap(k)
+            let vxz2 = vxd2 + f64x4.load(zd2_p.add(ku))
+            vxz2.store(xz2_out.add(ku))
+            let vrem = vvr * vzero.fast_max(vone - vxz2).sqrt()
+            let vlo = (vy - vrem).floor().trunc_i32x4()
+            let vhi = (vy + vrem).floor().trunc_i32x4()
+            vlo.store(lo_out.add(ku))
+            vhi.store(hi_out.add(ku))
+            k += 4
+        }
+        while k < count {
+            let ku = usize.wrap(k)
+            let xz2 = xd2 + zd2_p.read_at(ku)
+            xz2_out.write_at(ku, xz2)
+            if xz2 < 1.0 {
+                let y_rem = vr * (1.0 - xz2).sqrt()
+                lo_out.write_at(ku, floor_i32(y_half - y_rem))
+                hi_out.write_at(ku, floor_i32(y_half + y_rem))
+            }
+            k += 1
+        }
+    }
+}
+
+pub unsafe fn carve_ellipsoid(
+    bits: *u64, chunk_x: i32, chunk_z: i32,
+    m_min_y: i32, m_max_y: i32, wpc: usize,
+    x: f64, y: f64, z: f64, hr: f64, vr: f64,
+    is_canyon: i32, floor_level: f64,
+    widths: *const f32, gen_min_y: i32
+) -> i32 {
+    unsafe {
+        let min_x = chunk_x << 4
+        let min_z = chunk_z << 4
+        let max_delta = 16.0 + hr * 2.0
+        let dx_m = x - f64(min_x + 8)
+        let dz_m = z - f64(min_z + 8)
+        if (if dx_m < 0.0 { -dx_m } else { dx_m }) > max_delta or (if dz_m < 0.0 { -dz_m } else { dz_m }) > max_delta {
+            return 0
+        }
+        var min_xi = floor_i32(x - hr) - min_x - 1
+        if min_xi < 0 { min_xi = 0 }
+        var max_xi = floor_i32(x + hr) - min_x
+        if max_xi > 15 { max_xi = 15 }
+        var min_y = floor_i32(y - vr) - 1
+        if min_y < m_min_y { min_y = m_min_y }
+        var max_y = floor_i32(y + vr) + 1
+        if max_y > m_max_y { max_y = m_max_y }
+        var min_zi = floor_i32(z - hr) - min_z - 1
+        if min_zi < 0 { min_zi = 0 }
+        var max_zi = floor_i32(z + hr) - min_z
+        if max_zi > 15 { max_zi = 15 }
+        if min_xi > max_xi or min_zi > max_zi or max_y <= min_y { return 0 }
+
+        let fx = x - f64(min_x) - 0.5
+        let fz = z - f64(min_z) - 0.5
+        var cx_d = if fx < f64(min_xi) { f64(min_xi) } else if fx > f64(max_xi) { f64(max_xi) } else { (fx + 0.5).floor() }
+        var cz_d = if fz < f64(min_zi) { f64(min_zi) } else if fz > f64(max_zi) { f64(max_zi) } else { (fz + 0.5).floor() }
+        if cx_d < f64(min_xi) { cx_d = f64(min_xi) }
+        if cx_d > f64(max_xi) { cx_d = f64(max_xi) }
+        if cz_d < f64(min_zi) { cz_d = f64(min_zi) }
+        if cz_d > f64(max_zi) { cz_d = f64(max_zi) }
+        let mxd = (cx_d - fx) / hr
+        let mzd = (cz_d - fz) / hr
+        if mxd * mxd + mzd * mzd >= 1.0 { return 0 }
+
+        var zd2 = [0.0; 16]
+        var zc = min_zi
+        while zc <= max_zi {
+            let zd = (f64(min_z + zc) + 0.5 - z) / hr
+            zd2[usize.wrap(zc)] = zd * zd
+            zc += 1
+        }
+        var carved = 0
+        if is_canyon == 0 {
+            let fl_y = floor_i32(y + 0.5 + floor_level * vr)
+            let min_y_clamp = if fl_y > min_y + 1 { fl_y } else { min_y + 1 }
+            let ny_cave = max_y - min_y
+            var yd_c = [0.0; 64]
+            var yd2_c = [0.0; 64]
+            let use_yd = ny_cave > 0 and ny_cave <= 64
+            var yd_ready = false
+            var xz2_b = [0.0; 16]
+            var lo_b = [0; 16]
+            var hi_b = [0; 16]
+            var xi = min_xi
+            while xi <= max_xi {
+                let xd = (f64(min_x + xi) + 0.5 - x) / hr
+                let xd2 = xd * xd
+                if xd2 >= 1.0 { xi += 1; continue }
+                var zlo = min_zi
+                var zhi = max_zi
+                if max_zi - min_zi >= 4 {
+                    let hz = hr * (1.0 - xd2).sqrt()
+                    let zl = floor_i32(fz - hz) - 1
+                    let zh = floor_i32(fz + hz) + 1
+                    if zl > zlo { zlo = zl }
+                    if zh < zhi { zhi = zh }
+                    if zlo > zhi { xi += 1; continue }
+                }
+                let zcnt = zhi - zlo + 1
+                let batched = zcnt >= 4
+                if batched {
+                    carve_cave_ybounds(zd2.as_ptr().add(usize.wrap(zlo)), zcnt, xd2, y + 0.5, vr, lo_b.as_mut_ptr(), hi_b.as_mut_ptr(), xz2_b.as_mut_ptr())
+                }
+                var zk = 0
+                while zk < zcnt {
+                    let zi = zlo + zk
+                    let xz2 = if batched { xz2_b[usize.wrap(zk)] } else { xd2 + zd2[usize.wrap(zi)] }
+                    if xz2 >= 1.0 { zk += 1; continue }
+                    if use_yd and not yd_ready {
+                        for k in 0..usize.wrap(ny_cave) {
+                            let wy = min_y + 1 + i32.wrap(k)
+                            let yd = (f64(wy) - 0.5 - y) / vr
+                            yd_c[k] = yd
+                            yd2_c[k] = yd * yd
+                        }
+                        yd_ready = true
+                    }
+                    var wy_lo = 0
+                    var wy_hi = 0
+                    if batched {
+                        wy_lo = lo_b[usize.wrap(zk)] - 1
+                        wy_hi = hi_b[usize.wrap(zk)] + 1
+                    } else {
+                        let y_rem = vr * (1.0 - xz2).sqrt()
+                        wy_lo = floor_i32(y + 0.5 - y_rem) - 1
+                        wy_hi = floor_i32(y + 0.5 + y_rem) + 1
+                    }
+                    if wy_lo < min_y_clamp { wy_lo = min_y_clamp }
+                    if wy_hi > max_y { wy_hi = max_y }
+                    if use_yd {
+                        while wy_lo <= wy_hi {
+                            let yi = usize.wrap(wy_lo - (min_y + 1))
+                            if yd_c[yi] <= floor_level or xz2 + yd2_c[yi] >= 1.0 { wy_lo += 1 } else { break }
+                        }
+                        while wy_hi >= wy_lo {
+                            let yi = usize.wrap(wy_hi - (min_y + 1))
+                            if yd_c[yi] <= floor_level or xz2 + yd2_c[yi] >= 1.0 { wy_hi -= 1 } else { break }
+                        }
+                    } else {
+                        while wy_lo <= wy_hi {
+                            let yd = (f64(wy_lo) - 0.5 - y) / vr
+                            if yd <= floor_level or xz2 + yd * yd >= 1.0 { wy_lo += 1 } else { break }
+                        }
+                        while wy_hi >= wy_lo {
+                            let yd = (f64(wy_hi) - 0.5 - y) / vr
+                            if yd <= floor_level or xz2 + yd * yd >= 1.0 { wy_hi -= 1 } else { break }
+                        }
+                    }
+                    if wy_lo <= wy_hi {
+                        let col_base = usize.wrap(zi + (xi << 4)) * wpc
+                        var r0 = usize.wrap(wy_lo - m_min_y)
+                        let r1 = usize.wrap(wy_hi - m_min_y)
+                        while r0 <= r1 {
+                            let wi = r0 >> 6usize
+                            let bit_lo = r0 & 63usize
+                            let word_end = ((wi + 1usize) << 6usize) - 1usize
+                            let r_end = if r1 < word_end { r1 } else { word_end }
+                            let len = r_end - r0 + 1usize
+                            let mask_bits = if len >= 64usize { u64.MAX } else { ((1u64 << u64(len)) - 1u64) << u64(bit_lo) }
+                            bits.write_at(col_base + wi, bits.read_at(col_base + wi) | mask_bits)
+                            r0 = r_end + 1usize
+                        }
+                        carved = 1
+                    }
+                    zk += 1
+                }
+                xi += 1
+            }
+            return carved
+        }
+        let g_min_y = gen_min_y + 1
+        let ny_c = max_y - min_y
+        var yd_stack = [0.0; 128]
+        var w_stack = [0.0; 128]
+        let use_yd_s = ny_c <= 128
+        var yd_s_ready = false
+        var xi = min_xi
+        while xi <= max_xi {
+            let xd = (f64(min_x + xi) + 0.5 - x) / hr
+            let xd2 = xd * xd
+            if xd2 >= 1.0 { xi += 1; continue }
+            var zlo = min_zi
+            var zhi = max_zi
+            if max_zi - min_zi >= 4 {
+                let hz = hr * (1.0 - xd2).sqrt()
+                let zl = floor_i32(fz - hz) - 1
+                let zh = floor_i32(fz + hz) + 1
+                if zl > zlo { zlo = zl }
+                if zh < zhi { zhi = zh }
+                if zlo > zhi { xi += 1; continue }
+            }
+            var zi = zlo
+            while zi <= zhi {
+                let xz2 = xd2 + zd2[usize.wrap(zi)]
+                if xz2 >= 1.0 { zi += 1; continue }
+                if use_yd_s and not yd_s_ready {
+                    for k in 0..usize.wrap(ny_c) {
+                        let wy = min_y + 1 + i32.wrap(k)
+                        let yd = (f64(wy) - 0.5 - y) / vr
+                        yd_stack[k] = (yd * yd) / 6.0
+                        w_stack[k] = f64(widths.read_at(usize.wrap(wy - g_min_y)))
+                    }
+                    yd_s_ready = true
+                }
+                let col_base = usize.wrap(zi + (xi << 4)) * wpc
+                if use_yd_s {
+                    if ny_c >= 4 {
+                        if carve_canyon_col(bits.add(col_base), w_stack.as_ptr(), yd_stack.as_ptr(), xz2, (min_y + 1) - m_min_y, ny_c) != 0 {
+                            carved = 1
+                        }
+                        zi += 1
+                        continue
+                    }
+                    for k in 0..usize.wrap(ny_c) {
+                        if xz2 * w_stack[k] + yd_stack[k] < 1.0 {
+                            let ry = usize.wrap((min_y + 1 + i32.wrap(k)) - m_min_y)
+                            let wi = col_base + (ry >> 6usize)
+                            bits.write_at(wi, bits.read_at(wi) | (1u64 << u64(ry & 63usize)))
+                            carved = 1
+                        }
+                    }
+                } else {
+                    var wy = max_y
+                    while wy > min_y {
+                        let yd = (f64(wy) - 0.5 - y) / vr
+                        if xz2 * f64(widths.read_at(usize.wrap(wy - g_min_y))) + (yd * yd) / 6.0 < 1.0 {
+                            let ry = usize.wrap(wy - m_min_y)
+                            let wi = col_base + (ry >> 6usize)
+                            bits.write_at(wi, bits.read_at(wi) | (1u64 << u64(ry & 63usize)))
+                            carved = 1
+                        }
+                        wy -= 1
+                    }
+                }
+                zi += 1
+            }
+            xi += 1
+        }
+        return carved
+    }
+}
+
+unsafe fn replay_tunnel_rec(
+    bits: *u64, chunk_x: i32, chunk_z: i32,
+    m_min_y: i32, m_max_y: i32, wpc: usize, gen_min_y: i32,
+    ells_f64: *const f64, ells_step: *const i32,
+    t_i32: *const i32, t_f64: *const f64,
+    width_ptrs: *const usize, tid: usize
+) -> i32 {
+    unsafe {
+        let ti = t_i32.add(tid * 11usize)
+        if chunk_x < ti.read_at(0usize) or chunk_x > ti.read_at(1usize) or chunk_z < ti.read_at(2usize) or chunk_z > ti.read_at(3usize) { return 0 }
+        let dist = ti.read_at(4usize)
+        let thick = f32.from_bits(u32.wrap(ti.read_at(5usize)))
+        let first = usize.wrap(ti.read_at(6usize))
+        let cnt = usize.wrap(ti.read_at(7usize))
+        let split_left = ti.read_at(8usize)
+        let split_right = ti.read_at(9usize)
+        let flags = ti.read_at(10usize)
+        let is_canyon = if (flags & 2) != 0 { 1 } else { 0 }
+        let widths = if is_canyon != 0 { width_ptrs.read_at(usize.wrap(flags >> 2)).to_ptr<f32>() } else { 0usize.to_ptr<f32>() }
+        let floor_level = t_f64.read_at(tid)
+        let cx_mid = f64((chunk_x << 4) + 8)
+        let cz_mid = f64((chunk_z << 4) + 8)
+        let rr = f64(thick + 2.0f32 + 16.0f32)
+        let rr2 = rr * rr
+        var any = 0
+        for i in first..(first + cnt) {
+            let ep = ells_f64.add(i * 5usize)
+            let step = ells_step.read_at(i)
+            if step >= 0 {
+                let dx = ep.read_at(0usize) - cx_mid
+                let dz = ep.read_at(2usize) - cz_mid
+                let rem = f64(dist - step)
+                if not (dx * dx + dz * dz - rem * rem <= rr2) { return any }
+            }
+            if carve_ellipsoid(bits, chunk_x, chunk_z, m_min_y, m_max_y, wpc, ep.read_at(0usize), ep.read_at(1usize), ep.read_at(2usize), ep.read_at(3usize), ep.read_at(4usize), is_canyon, floor_level, widths, gen_min_y) != 0 {
+                any = 1
+            }
+        }
+        if split_left >= 0 {
+            if replay_tunnel_rec(bits, chunk_x, chunk_z, m_min_y, m_max_y, wpc, gen_min_y, ells_f64, ells_step, t_i32, t_f64, width_ptrs, usize.wrap(split_left)) != 0 { any = 1 }
+        }
+        if split_right >= 0 {
+            if replay_tunnel_rec(bits, chunk_x, chunk_z, m_min_y, m_max_y, wpc, gen_min_y, ells_f64, ells_step, t_i32, t_f64, width_ptrs, usize.wrap(split_right)) != 0 { any = 1 }
+        }
+        return any
+    }
+}
+
+pub unsafe fn replay_carve_slot(
+    bits: *u64, chunk_x: i32, chunk_z: i32,
+    m_min_y: i32, m_max_y: i32, wpc: usize, gen_min_y: i32,
+    ells_f64: *const f64, ells_step: *const i32,
+    t_i32: *const i32, t_f64: *const f64, n_tunnels: usize,
+    width_ptrs: *const usize
+) -> i32 {
+    unsafe {
+        var any = 0
+        for i in 0..n_tunnels {
+            if (t_i32.read_at(i * 11usize + 10usize) & 1) != 0 {
+                if replay_tunnel_rec(bits, chunk_x, chunk_z, m_min_y, m_max_y, wpc, gen_min_y, ells_f64, ells_step, t_i32, t_f64, width_ptrs, i) != 0 {
+                    any = 1
+                }
+            }
+        }
+        return any
+    }
+}

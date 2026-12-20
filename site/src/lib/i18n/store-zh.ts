@@ -44,6 +44,7 @@ export const STORE_ZH: StoreDict = {
 	card: { downloads: '下载次数', save: '收藏', saved: '已收藏', unsave: '取消收藏', saveNamed: '收藏 {name}', more: '还有 {n} 个', less: '收起' },
 	clients: { vanilla: '原版客户端' },
 	port: { unofficial: '非官方', confirmed: '已确认为官方' },
+	byline: '{name} 发布的插件和模组移植。',
 	badges: { 'WASM Sandboxed': 'WASM 沙盒', 'Safe Native Calx': '安全原生 Calx', 'Trusted Native': '受信任原生', 'Verified CI Build': '已验证 CI 构建' },
 	page: {
 		source: '源代码',
@@ -97,6 +98,7 @@ export const STORE_ZH: StoreDict = {
 		trustNative: '原生代码不在沙箱中运行。仅在信任此二进制文件时才将 {id} 加入 {setting}，例如启用了 require-trusted-plugins 时。',
 		capabilities: '能力',
 		grant: '（未列入信任列表的插件需要授权）',
+		ownerGrant: '（必须由服务器所有者授权）',
 	},
 	capabilities: {
 		events: '响应游戏事件',
@@ -117,6 +119,8 @@ export const STORE_ZH: StoreDict = {
 		raw_packets: '读取、修改和丢弃玩家收发的数据包',
 		auth: '处理玩家登录',
 		modded_clients: '与模组客户端通信',
+		session_op: '授予会话管理员权限',
+		management_rpc: '处理服务器管理请求',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

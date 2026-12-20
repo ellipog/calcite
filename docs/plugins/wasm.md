@@ -96,7 +96,7 @@ The [configuration guide](../guide/configuration.md#plugins) explains `trusted-p
 
 ## Capabilities
 
-A WASM plugin requests capabilities in `plugin.toml` and is granted them by the same rules as a native one: those granted on request, plus what `plugins/capabilities.toml` grants (see [Features and capabilities](../../plugins/api/HOST_API.md#features-and-capabilities)). An ID in `trusted-plugins` gets every capability it requests except `session_op`, on WASM as natively.
+A WASM plugin requests capabilities in `plugin.toml` and is granted them by the same rules as a native one: those granted on request, plus what `plugins/capabilities.toml` grants (see [Features and capabilities](../../plugins/api/HOST_API.md#features-and-capabilities)). An ID in `trusted-plugins` gets every capability it requests except `session_op`, `mine_as_player`, and `protect_mining`, on WASM as natively.
 
 ## Wasmtime
 

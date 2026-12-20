@@ -39,6 +39,8 @@ export interface StoreDict {
 	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
 	port: { unofficial: string; confirmed: string };
+	/** A creator's description when their profile has no bio. */
+	byline: string;
 	badges: Record<Badge | 'Verified CI Build', string>;
 	page: {
 		downloads: string;
@@ -87,6 +89,7 @@ export interface StoreDict {
 		trustNative: string;
 		capabilities: string;
 		grant: string;
+		ownerGrant: string;
 	};
 	capabilities: Record<Capability, string>;
 	targets: Record<Target, string>;
@@ -408,6 +411,7 @@ export const STORE_EN: StoreDict = {
 	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
 	port: { unofficial: 'Unofficial', confirmed: 'Confirmed official' },
+	byline: 'Plugins and mod ports by {name}.',
 	badges: { 'WASM Sandboxed': 'WASM Sandboxed', 'Safe Native Calx': 'Safe Native Calx', 'Trusted Native': 'Trusted Native', 'Verified CI Build': 'Verified CI Build' },
 	page: {
 		source: 'Source',
@@ -461,6 +465,7 @@ export const STORE_EN: StoreDict = {
 		trustNative: 'Native code runs without a sandbox. Add {id} to {setting} only if you trust this binary, for example when require-trusted-plugins is enabled.',
 		capabilities: 'Capabilities',
 		grant: '(grant required for unlisted plugins)',
+		ownerGrant: '(server owner must grant this)',
 	},
 	capabilities: {
 		events: 'Reacts to game events',
@@ -481,6 +486,8 @@ export const STORE_EN: StoreDict = {
 		raw_packets: 'Reads, changes and drops the packets players send and are sent',
 		auth: 'Handles player logins',
 		modded_clients: 'Talks to modded clients',
+		session_op: 'Grants operator access for a session',
+		management_rpc: 'Handles server management requests',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

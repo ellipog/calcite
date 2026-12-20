@@ -162,7 +162,7 @@ Ofertas de aldeões e comerciantes ambulantes.
 
 ## auth
 
-Identidade personalizada apenas para logins diretos no modo offline, com as capacidades `providers` e `auth`. Somente um plugin pode reivindicar todo o provedor no modo de substituição. A autenticação da Mojang e o encaminhamento do Velocity não o chamam. O perfil passa pelas verificações normais de admissão.
+Um único plugin com `providers` e `auth` pode reivindicar este provedor no modo de substituição. Um alvo vazio ou `*` cobre apenas logins diretos offline. Para identidades locais, reivindique `local:identity`. O servidor deve operar no modo online sem encaminhamento do Velocity, confiar no plugin e indicar o ID dele em `local-identity-provider`. Os logins comuns do Java no modo online ainda usam a autenticação da Mojang. As verificações normais de admissão se aplicam.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -170,7 +170,7 @@ Identidade personalizada apenas para logins diretos no modo offline, com as capa
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` e `token` (long), `name` e `address` (strings). | Decida com `auth_complete` nesta chamada ou retorne 1 e conclua depois em um callback global usando o token. Retornar sem fazer nenhuma das duas coisas recusa o login. |
+| `login` | 0 | Login direto offline ou solicitação de identidade local. A segunda opção exige um nome que comece com um ponto e uma conexão de `127.0.0.1` ou sua forma IPv4 mapeada em IPv6. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` e `token` (long), `name` e `address` (strings). Uma solicitação local acrescenta `bridge` (byte 1), `bridge_id` (UUID da saudação como string) e `peer_port` (porta TCP de origem, int). | Decida com `auth_complete` nesta chamada ou retorne 1 e conclua depois em um callback global usando o token. Retornar sem fazer nenhuma das duas coisas recusa o login. Para uma identidade local, confira o nome, o ID da solicitação e a porta uma única vez com uma sessão ativa. Retorne o mesmo nome e um UUID estável com os 64 bits superiores zerados e um ID de conta diferente de zero nos 64 bits inferiores. |
 
 ## permissions
 
