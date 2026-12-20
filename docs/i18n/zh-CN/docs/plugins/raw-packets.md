@@ -83,13 +83,13 @@ fn announced(data: List<u8>, channel: str) -> bool {
 
 ## 数据包 ID 和协议版本 {#packet-ids-and-protocol-versions}
 
-数据包 ID 是该数据包在其协议状态的数据包列表中的编号，而这些编号会随 Minecraft 版本变化：同一个 ID 在另一个版本中指代不同的数据包。Calcite 使用协议 778，即 Minecraft 26.4。读取、替换或构建数据包的插件要列出它所处理的协议：
+数据包 ID 是该数据包在其协议状态的数据包列表中的编号，而这些编号会随 Minecraft 版本变化：同一个 ID 在另一个版本中指代不同的数据包。Calcite 使用协议 779，即 Minecraft 26.4.1。读取、替换或构建数据包的插件要列出它所处理的协议：
 
 ```toml
-protocol = [778]
+protocol = [779]
 ```
 
-宿主在加载时检查该列表：列表中不含 778 的插件会被拒绝，不会加载。没有该列表的插件可以加载，但不会获得 `raw_packets` 功能。通道、配置任务和注册表重映射按命名空间 ID 指定内容，因此不需要 `protocol` 列表，并能跨版本继续工作。
+宿主在加载时检查该列表：列表中不含 779 的插件会被拒绝，不会加载。没有该列表的插件可以加载，但不会获得 `raw_packets` 功能。通道、配置任务和注册表重映射按命名空间 ID 指定内容，因此不需要 `protocol` 列表，并能跨版本继续工作。
 
 ## 拦截数据包 {#intercepting-packets}
 
@@ -214,5 +214,17 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。对于方块，ID 不是方块、空气以外的方块映射到空气（0），或方块映射到状态数量不同的方块时，也返回 `bad_argument`，除非这些方块在一个循环中交换 ID。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
+| `registry_remap_fallback(connection, registry, mapping)` | 为一个连接设置多对一的出站回退映射（例如将较新的方块状态映射到石头）。需要 `raw_packets`。对于 `block`，每对为 `(server_block_state_id, client_block_state_id)`；其他注册表为 `(server_id, client_id)`。传入空映射会清除。 | 注册表未知、长度不能被 8 整除、服务器 ID 重复或客户端 ID 超出范围时返回 `bad_argument`。其他连接返回 `stale_handle`。 |
+
+## 协议转换与连接状态 {#protocol-translation-and-connection-state}
+
+协议转换插件可在握手数据包调用中使用 `connection_translate(connection, client_protocol, flags)` 接管连接（需要 `raw_packets`）。接管后：
+
+- status、login、configuration 和 play 中的每一帧入站数据都会在 Calcite 解码前作为 `CALL_KIND_FRAME` 传入，Calcite 发送的每一帧出站数据也会在编码后作为 `CALL_KIND_FRAME` 传入（包括仅观察数据包和状态转换数据包）。
+- `target` 打包了 `state = target & 0xFF`、`direction = (target >> 8) & 0xFF`（0 为服务端方向、1 为客户端方向、2 为关闭）以及 `packet_id = target >> 16`。
+- `packet_read()` 读取数据包正文；`packet_cancel()` 丢弃该帧；`packet_replace(data)` 在保持 ID 不变的情况下替换正文；`frame_replace(packet, data)` 同时替换 ID 与正文；`frame_emit(connection, direction, packet, data)` 可沿任一方向发送额外帧（也可从全局作用域调用）。
+- 在线模式的 X25519 会话密钥派生使用客户端原始握手协议号（或通过 `connection_translate` / `connection_protocol_set` 设置的值），因此重写握手后的 26.4 (778) 客户端也能以在线模式加入。
+- 传入 `TRANSLATE_FLAG_OWN_LOGIN` 会把整个登录交互交给插件：Calcite 将登录帧转发给 `CALL_KIND_FRAME`，在登录帧调用中允许 `http_request`，并由插件控制 `connection_set_encryption`、`connection_set_compression`（按与 `frame_emit` 的准确调用顺序生效）以及 `connection_login_complete`。
+- `connection_state_read` 与 `connection_state_write` 可跨调用为每个连接保存最多 256 KiB 的插件私有状态（断开连接时释放）；`connection_info` 返回连接与服务器协议元数据（含连接的实时句柄）；`connection_disconnect` 发送与当前状态匹配的断开数据包（包括握手阶段的自定义拒绝）；`config_read` 可在 net 作用域使用；`status_ping` 可修改其 `protocol` 字段。
 
 参考文档（英文）：[net](../../../../../docs/plugins/api/net.md)。

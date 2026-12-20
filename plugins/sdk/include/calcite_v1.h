@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 2u
-#define CALCITE_V1_ABI_VERSION 0x10002u
-#define CALCITE_V1_FN_COUNT 206u
+#define CALCITE_V1_ABI_MINOR 3u
+#define CALCITE_V1_ABI_VERSION 0x10003u
+#define CALCITE_V1_FN_COUNT 218u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -280,6 +280,8 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_CALLBACK 11u
 #define CALCITE_V1_CALL_KIND_DIALOG 12u
 #define CALCITE_V1_CALL_KIND_SERVICE_UNDO 13u
+#define CALCITE_V1_CALL_KIND_FRAME 14u
+#define CALCITE_V1_TRANSLATE_FLAG_OWN_LOGIN 1u
 #define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
 #define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
 #define CALCITE_V1_BLOCK_CALLBACK_RANDOM_TICK 4u
@@ -1322,6 +1324,18 @@ typedef struct CalciteHostV1 {
     int32_t (*player_ban_read)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_ban_pardon)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
     int32_t (*try_break_as_player)(void* host, uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
+    int32_t (*connection_translate)(void* host, uint64_t ctx, uint64_t connection, int32_t client_protocol, uint32_t flags);
+    int32_t (*frame_replace)(void* host, uint64_t ctx, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*frame_emit)(void* host, uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*connection_state_read)(void* host, uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*connection_state_write)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*connection_protocol_set)(void* host, uint64_t ctx, uint64_t connection, int32_t protocol);
+    int32_t (*connection_info)(void* host, uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*connection_disconnect)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
+    int32_t (*connection_set_encryption)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
+    int32_t (*connection_set_compression)(void* host, uint64_t ctx, uint64_t connection, int32_t threshold);
+    int32_t (*connection_login_complete)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
+    int32_t (*registry_remap_fallback)(void* host, uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2133,6 +2147,94 @@ CALCITE_V1_IMPORT("player_ban_pardon") int32_t calcite_v1_player_ban_pardon(uint
  * request never mines the block. (ID 205)
  */
 CALCITE_V1_IMPORT("try_break_as_player") int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
+/* Claims exclusive raw-frame translation for the current connection during its handshake packet
+ * call. Once claimed, every inbound frame in status, login, configuration and play goes to this
+ * plugin as a `frame` call before Calcite decodes it, and every outbound frame Calcite sends goes
+ * to this plugin as a `frame` call after encoding (including observe-only and state-transition
+ * packets). Returns `wrong_phase` outside a handshake packet call, `bad_argument` for a
+ * non-positive protocol or unknown flag bit, `conflict` if another plugin already claimed the
+ * connection, and `stale_handle` for another connection. (ID 206)
+ */
+CALCITE_V1_IMPORT("connection_translate") int32_t calcite_v1_connection_translate(uint64_t ctx, uint64_t connection, int32_t client_protocol, uint32_t flags);
+/* Replaces both the packet ID and body of the current `frame` call's packet. Inbound replacements
+ * are decoded by Calcite as a serverbound packet of the new ID; outbound replacements are written
+ * directly to the client wire without observe-only or server packet-ID restrictions. Returns
+ * `wrong_phase` outside a serverbound or clientbound `frame` call, `bad_argument` for a packet ID
+ * over `0x7FFFFFFF` or a body over 2 MiB, and `budget_exceeded` past the call's 8 MiB change
+ * limit. (ID 207)
+ */
+CALCITE_V1_IMPORT("frame_replace") int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+/* Emits a raw protocol frame on a connection this plugin claimed with `connection_translate`.
+ * `clientbound` frames go directly to the client wire in call order with
+ * `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed
+ * directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope,
+ * the frame is applied on the network thread. Returns `denied` if this plugin did not claim the
+ * connection, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2
+ * MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB
+ * change limit. (ID 208)
+ */
+CALCITE_V1_IMPORT("frame_emit") int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+/* Reads this plugin's private per-connection byte buffer stored on `connection`, or returns empty
+ * bytes if none has been written. State is isolated per plugin and freed automatically when the
+ * connection closes. (ID 209)
+ */
+CALCITE_V1_IMPORT("connection_state_read") int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+/* Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB; empty
+ * clears it). In a net call it is visible immediately to later reads in the same call and persists
+ * across calls on that connection until disconnected. (ID 210)
+ */
+CALCITE_V1_IMPORT("connection_state_write") int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
+/* Sets the client protocol version recorded on the current connection, which `connection_info`
+ * reports and online-mode X25519 session key derivation uses in login. Returns `bad_argument` for
+ * a non-positive protocol, `wrong_phase` after login encryption starts or in configuration/play,
+ * and `stale_handle` for another connection. (ID 211)
+ */
+CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, int32_t protocol);
+/* Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the
+ * live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int),
+ * `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte),
+ * `velocity_forwarding` (Byte), `compression_threshold` (Int, -1 if disabled), `encrypted` (Byte),
+ * `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) and
+ * `peer_port` (Int). (ID 212)
+ */
+CALCITE_V1_IMPORT("connection_info") int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+/* Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet
+ * (`login_disconnect` in handshake login/transfer or login, `disconnect` in configuration or play,
+ * or closing cleanly in status). Allows plugins to replace Calcite's default incompatible-version
+ * refusal. (ID 213)
+ */
+CALCITE_V1_IMPORT("connection_disconnect") int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
+/* Activates AES-128-CFB8 transport encryption on a connection this plugin claimed with
+ * `connection_translate`, in exact call order with `frame_emit`. Pass 16 bytes for symmetric
+ * pre-26.4 encryption (`in_key = in_iv = out_key = out_iv = secret`), or 64 bytes (`in_key[16] ||
+ * in_iv[16] || out_key[16] || out_iv[16]`) for split-key 26.4+ encryption. Returns `denied` if
+ * this plugin did not claim the connection, `bad_argument` for any other length, and `wrong_phase`
+ * outside login or if encryption is already active. (ID 214)
+ */
+CALCITE_V1_IMPORT("connection_set_encryption") int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
+/* Sets zlib wire compression on a connection this plugin claimed with `connection_translate`, in
+ * exact call order with `frame_emit`. Pass a nonnegative byte threshold to enable compression, or
+ * -1 to disable it. Returns `denied` if this plugin did not claim the connection and
+ * `bad_argument` for a threshold below -1. (ID 215)
+ */
+CALCITE_V1_IMPORT("connection_set_compression") int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
+/* Completes login for a connection this plugin claimed with `connection_translate` and
+ * `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (bans, whitelist, max players,
+ * `player_login` event and duplicate-login handling) without sending 26.4 login packets, then
+ * enters configuration immediately (default) or waits in `ProtocolSwitching` for
+ * `login_acknowledged` when `enter_configuration` is 0. Returns `denied` if this plugin did not
+ * claim the connection with `own_login`, `wrong_phase` outside login, and `bad_argument` for an
+ * invalid profile compound. (ID 216)
+ */
+CALCITE_V1_IMPORT("connection_login_complete") int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
+/* Sets a many-to-one outbound fallback mapping for one registry on the current connection,
+ * allowing multiple server IDs to map onto the same client ID (for example mapping newer blocks to
+ * stone). For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for all other
+ * registries, pairs are `(server_id, client_id)`. An empty mapping clears the fallback. Returns
+ * `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an
+ * out-of-range client ID, and `stale_handle` for another connection. (ID 217)
+ */
+CALCITE_V1_IMPORT("registry_remap_fallback") int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -261,6 +261,15 @@ Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela �
 | `callback` | 11 | Um callback de um bloco personalizado ou tipo de entidade personalizado, indicado em `callbacks`. É chamado no plugin que registrou o tipo. O alvo é o handle da entrada do tipo no registro. A entrada é o bit de `BlockCallback` ou `EntityCallback` em um u32 little-endian, seguido do layout indicado pelo callback. Executa na thread do tick, na região do bloco ou da entidade e dentro do orçamento do tick. `use`, `break` e `interact` executam quando o jogador age, o `tick` da entidade no fim do seu turno e `neighbor`, `place`, `tick` e `random_tick` do bloco no fim da etapa que os provocou, na ordem em que ocorreram. Pode ler os blocos da região com `block_get`, `blocks_read` e `world_top_y`. A resposta pode ser vazia. Para `use` e `interact`, pode retornar um byte: 1 indica que o plugin tratou a ação, então o código do modelo não roda. Para `neighbor`, `tick`, `random_tick` e `place`, pode retornar um u32 little-endian com um atraso de 1 a 72000 ticks para agendar um tick naquela posição, se o bloco continuar no mesmo estado. Qualquer outra resposta é uma falha. Uma chamada que falha não faz mais nada. |
 | `dialog` | 12 | A primeira resposta válida do jogador a um diálogo virtual é enviada apenas ao plugin proprietário e processada no orçamento do cliente. O alvo é o handle do objeto virtual. A entrada é um composto NBT com `player` (um Long com o handle do jogador), `button` (um Int com índice a partir de zero) e `fields` (um composto de Strings não confiáveis). O retorno é um status, não um pacote. |
 | `service_undo` | 13 | Uma chamada a um serviço que optou pela notificação foi desfeita. O aviso é entregue após a chamada externa terminar, no escopo da chamada original, com seu handle de serviço e sua entrada. |
+| `frame` | 14 | Um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`, ou seu aviso de fechamento. `target` empacota o estado do protocolo (`target & 0xFF`), a direção (`(target >> 8) & 0xFF`: 0 servidor, 1 cliente, 2 fechada) e o ID do pacote na rede (`target >> 16`, ou 0 no fechamento). A entrada (`packet_read` ou `invocation_input`) é o corpo do pacote sem comprimento nem ID (vazio no fechamento). Use `packet_cancel` para descartar, `packet_replace` para manter o mesmo ID com novo corpo, `frame_replace` para trocar ID e corpo, e `frame_emit` para emitir quadros extras em qualquer direção. |
+
+### TranslateFlag
+
+Opções passadas para `connection_translate` ao reivindicar uma conexão para tradução de quadros brutos. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `own_login` | 1 | O plugin assume a troca de login na rede no lugar do fluxo X25519 26.4 do Calcite. O Calcite encaminha todos os quadros de login recebidos para chamadas `frame` e aguarda `connection_login_complete` ou `connection_disconnect`. |
 
 ### BlockCallback
 

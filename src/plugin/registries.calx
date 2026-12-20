@@ -254,6 +254,10 @@ pub struct RemapTable {
     synced_counts: Map<u32, u32> = Map<u32, u32>()
     // Width of a global wire palette when the plugin suffix widens the biome registry.
     pub biome_bits: u8 = 0
+    // Many-to-one outbound block-state fallback mapping (`registry_remap_fallback`).
+    state_fallbacks: Map<u32, u32> = Map<u32, u32>()
+    // Bitmask of registries whose current map came from `set_fallback_for_client` (many-to-one).
+    fallback_mask: u32 = 0
 }
 
 impl RemapTable {
@@ -333,6 +337,40 @@ impl RemapTable {
         if registry == REGISTRY_BLOCK {
             self.starts = server.starts.copy()
         }
+        if registry < 32u32 {
+            self.fallback_mask = self.fallback_mask & (u32.MAX ^ (1u32 << registry))
+        }
+        self.install(registry, map)
+        return STATUS_OK
+    }
+
+    /// Installs a many-to-one outbound fallback mapping for one client connection.
+    /// For `REGISTRY_BLOCK`, pairs are `(server_block_state_id, client_block_state_id)`.
+    pub fn set_fallback_for_client(mut self, registry: u32, mapping: List<u8>) -> i32 {
+        let map = decode_fallback(registry, mapping) else return STATUS_BAD_ARGUMENT
+        if registry == REGISTRY_BLOCK {
+            let had = self.has(REGISTRY_BLOCK)
+            self.state_fallbacks = map
+            if self.state_fallbacks.is_empty() {
+                self.fallback_mask = self.fallback_mask & (u32.MAX ^ (1u32 << registry))
+            } else {
+                self.fallback_mask = self.fallback_mask | (1u32 << registry)
+            }
+            let now = self.has(REGISTRY_BLOCK)
+            if now and not had {
+                self.count += 1
+            } else if had and not now {
+                self.count -= 1
+            }
+            return STATUS_OK
+        }
+        if registry < 32u32 {
+            if map.is_empty() {
+                self.fallback_mask = self.fallback_mask & (u32.MAX ^ (1u32 << registry))
+            } else {
+                self.fallback_mask = self.fallback_mask | (1u32 << registry)
+            }
+        }
         self.install(registry, map)
         return STATUS_OK
     }
@@ -341,17 +379,17 @@ impl RemapTable {
         while self.maps.len() < usize(REGISTRY_COUNT) {
             self.maps.push(none)
         }
-        let had = self.maps[usize(registry)] != none
+        let had = self.has(registry)
         if map.is_empty() {
             self.maps[usize(registry)] = none
-            if had {
-                self.count -= 1
-            }
         } else {
             self.maps[usize(registry)] = some(map)
-            if not had {
-                self.count += 1
-            }
+        }
+        let now = self.has(registry)
+        if now and not had {
+            self.count += 1
+        } else if had and not now {
+            self.count -= 1
         }
         if registry == REGISTRY_BLOCK {
             self.index_states()
@@ -396,6 +434,9 @@ impl RemapTable {
     }
 
     pub fn block_state_id(self, state: u32) -> u32? {
+        if let fb = self.state_fallbacks.get(state) {
+            return some(fb)
+        }
         if self.client_starts.is_empty() {
             return some(state)
         }
@@ -428,7 +469,15 @@ impl RemapTable {
 
     /// Whether the registry has a map.
     pub fn has(self, registry: u32) -> bool {
+        if registry == REGISTRY_BLOCK and not self.state_fallbacks.is_empty() {
+            return true
+        }
         return usize(registry) < self.maps.len() and self.maps[usize(registry)] != none
+    }
+
+    /// Whether the registry's map came from `set_fallback_for_client` (many-to-one).
+    pub fn is_fallback(self, registry: u32) -> bool {
+        return registry < 32u32 and (self.fallback_mask & (1u32 << registry)) != 0u32
     }
 
     /// Whether the registry's map maps the server's `id`, so the client has an entry for it.
@@ -445,6 +494,28 @@ impl RemapTable {
 
 // Cycles reorder whole blocks. A sparse alias leaves the target's own ID in use,
 // so it can only reuse existing state ranges, not resize or shift them.
+/// Validates a many-to-one outbound fallback mapping (`registry_remap_fallback`).
+/// Multiple server IDs may map onto the same client ID; duplicate server IDs are rejected.
+pub fn decode_fallback(registry: u32, mapping: List<u8>) -> Map<u32, u32>? {
+    if registry >= REGISTRY_COUNT or mapping.len() % 8 != 0 {
+        return none
+    }
+    let limit = if registry == REGISTRY_ENCHANTMENT or registry == REGISTRY_MOB_EFFECT { i32(i16.MAX) } else { i32.MAX }
+    let max_id = if registry == REGISTRY_SOUND_EVENT or registry == REGISTRY_MOB_EFFECT { limit - 1 } else { limit }
+    var map = Map<u32, u32>()
+    var at: usize = 0
+    while at < mapping.len() {
+        let from = le_u32(mapping, at)
+        let to = le_u32(mapping, at + 4)
+        if to > u32.wrap(max_id) or map.contains(from) {
+            return none
+        }
+        map.insert(from, to)
+        at += 8
+    }
+    return some(map)
+}
+
 fn valid_blocks(starts: List<u32>, map: Map<u32, u32>, targets: Set<u32>) -> bool {
     let count = starts.len() - 1
     for (from, to) in map {

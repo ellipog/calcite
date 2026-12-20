@@ -261,6 +261,15 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `callback` | 11 | `callbacks` で指定されたカスタムブロックまたはエンティティ型のコールバック。この型を登録したプラグインで呼ばれる。ターゲットは型のレジストリエントリのハンドル。入力は `BlockCallback` または `EntityCallback` のビットを表すリトルエンディアン u32 と、そのコールバックが指定するレイアウト。ブロックまたはエンティティのリージョン内で、ティックスレッド上でティックの予算内で動く。プレイヤーが操作したときに `use`、`break`、`interact`、エンティティのターン終了時に `tick`、きっかけとなる処理の終了時にブロックの `neighbor`、`place`、`tick`、`random_tick` を発生順に実行する。`block_get`、`blocks_read`、`world_top_y` でリージョン内のブロックを読める。応答は空でもよい。`use` と `interact` は 1 バイトを返せる。値が 1 ならプラグインが処理済みで、テンプレート自身の処理は走らない。`neighbor`、`tick`、`random_tick`、`place` は 1 から 72000 ティックまでの遅延をリトルエンディアン u32 で返せる。その位置のブロックが同じ状態のままならティックを予約する。それ以外の応答は失敗となり、以降は何もしない。 |
 | `dialog` | 12 | 仮想ダイアログに対するプレイヤーの最初の有効な回答は、所有するプラグインだけに送られ、クライアント予算内で処理されます。ターゲットは仮想オブジェクトのハンドルです。入力は `player` (プレイヤーハンドルを表す Long)、`button` (0 始まりの Int)、`fields` (信頼できない String を含むコンパウンド) を持つ NBT コンパウンドです。戻り値はパケットではなくステータスです。 |
 | `service_undo` | 13 | 通知を有効にしたサービス呼び出しが取り消されました。最外の呼び出しが終了した後、元の呼び出しのスコープで、元のサービスハンドルと入力を渡します。 |
+| `frame` | 14 | `connection_translate` でこのプラグインが取得した接続の生プロトコルフレーム、または切断通知。`target` にはプロトコル状態 (`target & 0xFF`)、方向 (`(target >> 8) & 0xFF`: 0=サーバー向け、1=クライアント向け、2=切断)、パケットID (`target >> 16`、切断時は0) が入ります。入力 (`packet_read` または `invocation_input`) は長さとIDを除いたパケット本体です（切断時は空）。`packet_cancel` で破棄、`packet_replace` で同じIDのまま本体置換、`frame_replace` でIDと本体の両方置換、`frame_emit` で任意方向にフレームを追加送信できます。 |
+
+### TranslateFlag
+
+`connection_translate` で生フレーム変換の所有権を取得する際のオプション。 ビット集合です。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `own_login` | 1 | Calcite の 26.4 X25519 ログイン処理の代わりにプラグインがログイン通信全体を制御します。ログイン中の全受信フレームが `frame` 呼び出しに渡され、`connection_login_complete` または `connection_disconnect` を待ちます。 |
 
 ### BlockCallback
 

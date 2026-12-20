@@ -54,8 +54,8 @@ import pack.repository.{Found, Repository, Setup as PackSetup, Source as PackSou
 import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
-import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{ConnHooks, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
+import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
@@ -77,7 +77,7 @@ import plugin.escape.{escaped as escape_log_text}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{NetCall, NetSubject, Post}
+import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile}
 import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{PacketFx}
@@ -7455,6 +7455,9 @@ pub struct Network {
     // The next packet `send_bytes` queues is one a plugin built, which no interception sees
     // (CAL-2072).
     plugin_bytes: bool = false
+    // The next packet written directly to the wire is a translator plugin's own `frame_emit`,
+    // which must not re-enter `CALL_KIND_FRAME`.
+    translator_bytes: bool = false
     // What `send_bytes` queues is sent live alone, as a replay doesn't send it: the tick-time
     // monitor's alerts and the report of a profile that stops by itself, which `tick_took` sends.
     // No interception sees it, a recording doesn't check it, and what's waiting to be sent before
@@ -26996,6 +26999,12 @@ impl Network {
                     var play_rest: bool? = none
                     var keep_wp_cache = false
                     if open {
+                        if not con.hooks.injected_in.is_empty() {
+                            if not self.drain_injected_in(mut con, now) {
+                                self.close(mut con)
+                            }
+                        }
+                        if not con.closing {
                         journal_fresh = false
                         match con.phase {
                             Phase.Login => {
@@ -27030,6 +27039,7 @@ impl Network {
                             _ => {
                                 self.clear_waypoint_defaults()
                             },
+                        }
                         }
                     }
                     if not keep_wp_cache {
@@ -27423,7 +27433,7 @@ impl Network {
     fn sync_fast_send(mut self, slot: usize, con: Connection) {
         self.ensure_fast_send(slot)
         let (can_raw, idle_raw, thr, is_gated) = con.out.is_fast_plain()
-        let can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and not con.registry_configuring and not con.registry_join_waiting
+        let can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
         let no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
         self.fast_send[slot].entity_id = con.player.entity_id
         self.fast_send[slot].conn = some(con.conn)
@@ -27483,7 +27493,7 @@ impl Network {
             if let con = cx_cb.value {
                 present = true
                 let (can_raw, ir, t, g) = con.out.is_fast_plain()
-                can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and not con.registry_configuring and not con.registry_join_waiting
+                can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
                 no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
                 idle_raw = ir
                 thr = t
@@ -28242,6 +28252,7 @@ impl Network {
             return
         }
         self.drop_deferred_auth(mut con)
+        self.notify_translator_closed(mut con)
         con.closing = true
         con.out.end()
         self.list(mut con)
@@ -28255,6 +28266,7 @@ impl Network {
             return
         }
         self.drop_deferred_auth(mut con)
+        self.notify_translator_closed(mut con)
         con.closing = true
         con.out.end_lingering()
         self.list(mut con)
@@ -28682,6 +28694,11 @@ impl Network {
     // it only at debug level, so it's dropped there. Later the client is told.
     fn decode(mut self, con: mut Connection, now: u64) -> bool {
         loop {
+            if not con.hooks.injected_in.is_empty() and not con.held and con.pending_handshake == none {
+                if not self.drain_injected_in(mut con, now) {
+                    return false
+                }
+            }
             if con.held or con.pending_handshake != none or self.deferred(con) {
                 return true
             }
@@ -28705,6 +28722,56 @@ impl Network {
     // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener. Plugins
     // that intercept a packet see it before it's read (CAL-2071).
     fn packet(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
+        if con.phase != Phase.Handshake and con.hooks.translator != none {
+            let state = phase_protocol_state(con.phase)
+            let was_own_login = con.hooks.own_login() and con.phase == Phase.Login
+            var tr = Reader.new(body.copy())
+            let pid_i32 = match tr.varint() {
+                ok(v) => v,
+                err(_) => return self.packet_inner(mut con, body, now),
+            }
+            let payload = tr.rest()
+            con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+            self.bind_net_conn(con)
+            self.plugins_client(plugin_client(con, state))
+            let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, state, DIRECTION_SERVERBOUND, u32.wrap(pid_i32), payload)
+            self.plugins_client(0)
+            self.flush_hooks(mut con)
+            if not self.apply_frame_ops(mut con, now) {
+                return false
+            }
+            match res {
+                FrameResult.Disabled => return false,
+                FrameResult.Dropped => {
+                    con.received += 1
+                    return self.drain_injected_in(mut con, now)
+                },
+                FrameResult.Replaced(new_pid, new_body) => {
+                    if not was_own_login {
+                        if not self.packet_inner(mut con, packet_bytes(new_pid, new_body), now) {
+                            return false
+                        }
+                    } else {
+                        con.received += 1
+                    }
+                    return self.drain_injected_in(mut con, now)
+                },
+                FrameResult.Pass(_) => {
+                    if was_own_login {
+                        con.received += 1
+                        return self.drain_injected_in(mut con, now)
+                    }
+                    if not self.packet_inner(mut con, body, now) {
+                        return false
+                    }
+                    return self.drain_injected_in(mut con, now)
+                },
+            }
+        }
+        return self.packet_inner(mut con, body, now)
+    }
+
+    fn packet_inner(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
         var r = Reader.new(body)
         let first = r.peek_varint() ?? -1
         con.last_received = (phase_state(con.phase), first)
@@ -28884,6 +28951,7 @@ impl Network {
         var current = r.rest()
         // A connection a restart handed over starts in play, past where the handle is set.
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.bind_net_conn(con)
         self.plugins_client(plugin_client(con, state))
         var next = 0usize
         var replaced = false
@@ -28907,6 +28975,11 @@ impl Network {
         }
         self.plugins_client(0)
         self.flush_hooks(mut con)
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) {
+            self.close(mut con)
+            return false
+        }
         if cancelled {
             con.received += 1
             return false
@@ -28968,6 +29041,7 @@ impl Network {
 
     // Plugins see and may change the handshake before it's read (CAL-1565).
     fn handshake(mut self, con: mut Connection, p: ClientIntention, now: u64) -> bool {
+        con.hooks.client_protocol = p.protocol_version
         if not self.net_hooks.active() { return self.intention(mut con, p, now) }
         if self.net_hooks.has_handshake() { self.net_handshakes += 1 }
         // Installation precedes usercache.json and the first clock reading.
@@ -28978,10 +29052,25 @@ impl Network {
             }
         }
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.bind_net_conn(con)
         self.plugins_client(plugin_client(con, 0))
         let changed = self.net_hooks.handshake_with(mut self.driver.value, mut con.hooks, p)
         self.plugins_client(0)
-        return self.intention(mut con, changed, now)
+        for op in con.hooks.take_frame_ops() {
+            match op {
+                FrameOp.Disconnect(reason_bytes) => {
+                    if changed.intention != ClientIntent.Status {
+                        self.refuse(mut con, decode_disconnect_reason(reason_bytes))
+                    }
+                    return false
+                },
+                other => con.hooks.frame_ops.push(other.copy()),
+            }
+        }
+        if not self.intention(mut con, changed, now) {
+            return false
+        }
+        return self.apply_frame_ops(mut con, now)
     }
 
     // The handshake, as `ServerHandshakePacketListenerImpl.handleIntention`.
@@ -29068,6 +29157,7 @@ impl Network {
             return false
         }
         con.phase = Phase.Login
+        con.outbound = State.Login
         con.transferred = transferred
         // Where the client says it connected to, where a restart by transfer sends it back
         // (CAL-910). Strip any 26.4 `?query` suffix so we keep the bare host.
@@ -29091,16 +29181,19 @@ impl Network {
         }
         let handle = connection_handle(con.conn.slot(), con.accepted).raw
         var outcome = EventOutcome { cancelled: cancelled }
+        let snap = self.conn_snapshot(con)
         if let d = mut self.driver.value {
             // As at a handshake: until gameplay starts, profiles expire at the event's time.
             if not self.net_tick_started {
                 d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             }
             d.host.bindings.net = NetCall { connection: handle, state: state, kind: CALL_KIND_EVENT, target: u64(event) }
+            d.host.bindings.net_info = some(snap)
             d.host.client = plugin_client(con, state)
             outcome = d.host.dispatch_from(event, SCOPE_NET, input, cancelled)
             d.host.client = 0
             d.host.bindings.net = NetCall()
+            d.host.bindings.net_info = none
             // The receive loop expires what a plugin disabled here had changed.
             if outcome.disabled { d.disabled_during_dispatch = true }
         }
@@ -29111,6 +29204,8 @@ impl Network {
             _ = self.net_hooks.apply(mut con.hooks, u32.wrap(plugin), state, actions)
         }
         self.flush_hooks(mut con)
+        let now = self.handed_at
+        _ = self.apply_frame_ops(mut con, now)
         return outcome
     }
 
@@ -29134,6 +29229,9 @@ impl Network {
         if let Tag.Int(n) = outcome.field("online") ?? Tag.End { shown.online = n }
         if let Tag.Int(n) = outcome.field("max_players") ?? Tag.End { shown.max_players = n }
         if let Tag.Str(s) = outcome.field("version_name") ?? Tag.End { shown.version_name = s.copy() }
+        if outcome.touched.contains(String("protocol")) {
+            if let Tag.Int(proto) = outcome.field("protocol") ?? Tag.End { shown.protocol = proto }
+        }
         return shown.to_json()
     }
 
@@ -29607,7 +29705,8 @@ impl Network {
             return false
         }
         let name = con.name.copy() ?? String()
-        let keys = SessionKeys.derive(PROTOCOL_VERSION, con.login_salt, true, true, server_key, String("server"), p.client_key, name) else {
+        let key_protocol = if con.hooks.client_protocol != 0 { con.hooks.client_protocol } else { PROTOCOL_VERSION }
+        let keys = SessionKeys.derive(key_protocol, con.login_salt, true, true, server_key, String("server"), p.client_key, name) else {
             self.fault(mut con, protocol_error)
             return false
         }
@@ -29869,6 +29968,27 @@ impl Network {
             },
             none => {},
         }
+        if con.hooks.own_login() {
+            let profile_id = match con.profile {
+                some(p) => some(p.id),
+                none => none,
+            }
+            if let u = profile_id {
+                let dupes = self.in_world_with(u)
+                for slot in dupes.copy() {
+                    var other = self.take_conn(slot) else continue
+                    self.disconnect(mut other, Component.translatable("multiplayer.disconnect.duplicate_login", []))
+                    self.close(mut other)
+                    self.put_conn(slot, other)
+                }
+                if not dupes.is_empty() {
+                    con.login = LoginState.WaitingForDupe
+                    return
+                }
+            }
+            self.finish_login(mut con)
+            return
+        }
         let threshold = self.settings.compression_threshold
         if threshold >= 0 {
             con.requested_compression = threshold
@@ -29916,6 +30036,23 @@ impl Network {
 
     // `finishLoginAndWaitForClient`: the client sent its profile, to acknowledge.
     fn finish_login(mut self, con: mut Connection) {
+        if con.hooks.own_login() {
+            if con.hooks.login_enter_config {
+                con.login = LoginState.Accepted
+                con.phase = Phase.Configuration
+                if self.registry_join_gate {
+                    con.outbound = State.Configuration
+                    con.registry_join_waiting = true
+                    con.held = true
+                    return
+                }
+                let now = self.handed_at
+                self.configure(mut con, now)
+            } else {
+                con.login = LoginState.ProtocolSwitching
+            }
+            return
+        }
         con.login = LoginState.ProtocolSwitching
         let session = self.session_id()
         let options: u8 = if con.requested_compression >= 0 { FLAG_COMPRESSION } else { 0u8 }
@@ -29982,10 +30119,17 @@ impl Network {
             },
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
+                con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+                self.bind_net_conn(con)
                 self.plugins_client(plugin_client(con, PROTOCOL_STATE_CONFIGURATION))
                 let step = self.net_hooks.next_task_with(mut self.driver.value, mut con.hooks, now_ms)
                 self.plugins_client(0)
                 self.expire_network_changes()
+                let now = self.handed_at
+                if not self.apply_frame_ops(mut con, now) {
+                    self.close(mut con)
+                    return
+                }
                 self.plugin_step(mut con, step)
             },
             Task.CodeOfConduct => {
@@ -31140,6 +31284,7 @@ impl Network {
         let entities = if regional or not joined.is_empty() { some(self.region_entities_view(snapshot.copy())) } else { none }
         let draws = if entities != none { some(self.lend_draws()) } else { none }
         let bans = if phase == PluginPhase.Global { self.plugin_ban_frame() } else { none }
+        let conn_snaps = self.all_conn_snapshots()
         var drawn: EntityDraws? = none
         if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(worlds))
@@ -31159,6 +31304,7 @@ impl Network {
             }
             d.host.bindings.profiles = some(profiles)
             d.host.bindings.online = some(directory.copy())
+            d.host.bindings.conn_snapshots = some(Shared(conn_snaps))
             for c in completed { d.host.complete_io(c) }
             if phase == PluginPhase.Packet { d.host.packet_services() }
             for i in joined {
@@ -31185,6 +31331,7 @@ impl Network {
             d.host.bindings.worlds = none
             d.host.bindings.levels = none
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
@@ -31275,6 +31422,7 @@ impl Network {
             d.host.bindings.region_entities = none
             d.host.bindings.inventories = none
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
@@ -33052,6 +33200,7 @@ impl Network {
             d.host.bindings.region_entities = none
             drawn = d.host.bindings.draws.take()
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
@@ -35659,6 +35808,12 @@ impl Network {
                 Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
                 Post.Packet(connection, packet) => self.plugin_packet(connection, packet.copy()),
                 Post.Intercept(plugin, subscription, connection, on) => self.intercept_for(plugin, subscription, connection, on),
+                Post.FrameEmit(plugin, connection, direction, raw) => self.post_frame_emit(plugin, connection, direction, raw.copy()),
+                Post.ConnState(plugin, connection, data) => self.post_conn_state(plugin, connection, data.copy()),
+                Post.Disconnect(connection, reason) => self.post_disconnect(connection, reason.copy()),
+                Post.SetEncryption(plugin, connection, in_k, in_iv, out_k, out_iv) => self.post_set_encryption(plugin, connection, in_k.copy(), in_iv.copy(), out_k.copy(), out_iv.copy()),
+                Post.SetCompression(plugin, connection, threshold) => self.post_set_compression(plugin, connection, threshold),
+                Post.LoginComplete(plugin, connection, profile) => self.post_login_complete(plugin, connection, profile.copy()),
             }
         }
     }
@@ -35712,8 +35867,235 @@ impl Network {
         }
     }
 
+    fn conn_snapshot(self, con: Connection) -> ConnSnapshot {
+        let handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let state = phase_protocol_state(con.phase)
+        let proto = if con.hooks.client_protocol != 0 { con.hooks.client_protocol } else { con.status_protocol }
+        let host = if let hs = con.hooks.handshake { hs.host.copy() } else { con.rejoin.host.copy() }
+        let port = if let hs = con.hooks.handshake { hs.port } else { con.rejoin.port }
+        let peer_port = if let peer = con.peer { peer.port } else { 0u16 }
+        return ConnSnapshot {
+            handle: handle,
+            protocol: proto,
+            server_protocol: PROTOCOL_VERSION,
+            server_version: game_version(),
+            state: state,
+            online_mode: self.settings.online_mode,
+            velocity_forwarding: self.settings.velocity_secret != none,
+            compression_threshold: self.settings.compression_threshold,
+            encrypted: con.codec.is_encrypted(),
+            compressed: con.codec.is_compressed(),
+            translator: con.hooks.translator,
+            translate_flags: con.hooks.translate_flags,
+            host: host,
+            port: port,
+            peer_ip: con.ip.copy(),
+            peer_port: peer_port,
+            plugin_state: if con.hooks.plugin_state.is_empty() { Map<u32, List<u8>>() } else { con.hooks.plugin_state.copy() },
+        }
+    }
+
+    fn all_conn_snapshots(self) -> Map<u64, ConnSnapshot> {
+        var out = Map<u64, ConnSnapshot>()
+        for slot in 0..self.connections.len() {
+            if let cx_cb = self.connections[slot] {
+                if let con = cx_cb.value {
+                    if not con.gone and not con.closing {
+                        let snap = self.conn_snapshot(con)
+                        out.insert(snap.handle, snap)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fn bind_net_conn(mut self, con: Connection) {
+        let snap = self.conn_snapshot(con)
+        if let d = mut self.driver.value {
+            d.host.bindings.net_info = some(snap)
+        }
+    }
+
+    fn write_wire_frame(mut self, con: mut Connection, raw: own List<u8>) {
+        if self.dry != none or con.gone or con.closing { return }
+        self.drain_fast_send(mut con)
+        self.link.sent(con.conn, raw)
+        if self.sending.contain_test or not con.out.push_plain(raw) {
+            con.out.packet(raw)
+            Network.gate_records(mut con)
+        }
+        self.list(mut con)
+    }
+
+    fn apply_frame_ops(mut self, con: mut Connection, now: u64) -> bool {
+        let ops = con.hooks.take_frame_ops()
+        for op in ops {
+            if con.closing or con.gone { return false }
+            match op {
+                FrameOp.EmitOut(raw) => self.write_wire_frame(mut con, raw.copy()),
+                FrameOp.EmitIn(raw) => con.hooks.injected_in.push(raw.copy()),
+                FrameOp.SetEncryption(in_k, in_iv, out_k, out_iv) => {
+                    if con.phase == Phase.Login and not con.codec.is_encrypted() {
+                        con.codec.start_encryption(in_k.copy(), in_iv.copy())
+                        con.out.start_encryption(out_k, out_iv, in_k, in_iv)
+                    }
+                },
+                FrameOp.SetCompression(threshold) => {
+                    con.codec.start_compression(threshold)
+                    con.out.start_compression(threshold)
+                },
+                FrameOp.Disconnect(reason_bytes) => {
+                    self.disconnect_with_reason_bytes(mut con, reason_bytes)
+                    return false
+                },
+                FrameOp.CompleteLogin(profile_bytes) => {
+                    self.complete_translator_login(mut con, profile_bytes, now)
+                    if con.closing { return false }
+                },
+            }
+        }
+        return not con.closing
+    }
+
+    fn drain_injected_in(mut self, con: mut Connection, now: u64) -> bool {
+        while not con.hooks.injected_in.is_empty() {
+            if con.closing or con.gone or con.held { return not con.closing }
+            let batch = con.hooks.take_injected_in()
+            for raw in batch {
+                if con.closing or con.gone { return false }
+                if not self.packet_inner(mut con, raw.copy(), now) {
+                    return false
+                }
+                if con.held { break }
+            }
+        }
+        return not con.closing
+    }
+
+    fn disconnect_with_reason_bytes(mut self, con: mut Connection, reason_bytes: List<u8>) {
+        if con.phase == Phase.Status {
+            return
+        }
+        let reason = decode_disconnect_reason(reason_bytes)
+        if con.phase == Phase.Handshake {
+            self.refuse(mut con, reason)
+            return
+        }
+        self.disconnect(mut con, reason)
+    }
+
+    fn complete_translator_login(mut self, con: mut Connection, profile_bytes: List<u8>, _now: u64) {
+        if con.phase != Phase.Login or not con.hooks.own_login() { return }
+        let ok((profile, enter_config)) = parse_login_profile(profile_bytes) else return
+        con.name = some(profile.name.copy())
+        con.profile = some(profile)
+        con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+        con.hooks.login_enter_config = enter_config
+        con.login = LoginState.Verifying
+        if not self.asks_restart_cookie(mut con) {
+            self.verify(mut con)
+        }
+    }
+
+    fn notify_translator_closed(mut self, con: mut Connection) {
+        if con.hooks.translator == none or con.hooks.close_notified {
+            con.hooks.plugin_state.clear()
+            return
+        }
+        con.hooks.close_notified = true
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let state = phase_protocol_state(con.phase)
+        self.bind_net_conn(con)
+        self.net_hooks.translate_closed_with(mut self.driver.value, con.hooks, state)
+        con.hooks.plugin_state.clear()
+    }
+
+    fn post_frame_emit(mut self, plugin: u32, connection: u64, direction: u32, raw: own List<u8>) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) {
+                if direction == DIRECTION_SERVERBOUND {
+                    con.hooks.injected_in.push(raw)
+                    let now = self.handed_at
+                    if not self.drain_injected_in(mut con, now) {
+                        self.close(mut con)
+                    }
+                } else {
+                    self.write_wire_frame(mut con, raw)
+                }
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
+    fn post_conn_state(mut self, plugin: u32, connection: u64, data: List<u8>) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        if let cx_cb = mut self.connections[slot] {
+            if let con = mut cx_cb.value {
+                if connection_handle(slot, con.accepted).raw == connection and not con.gone {
+                    con.hooks.set_state(plugin, data)
+                }
+            }
+        }
+    }
+
+    fn post_disconnect(mut self, connection: u64, reason: List<u8>) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone {
+                self.disconnect_with_reason_bytes(mut con, reason)
+                self.close(mut con)
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
+    fn post_set_encryption(mut self, plugin: u32, connection: u64, in_k: List<u8>, in_iv: List<u8>, out_k: List<u8>, out_iv: List<u8>) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) and con.phase == Phase.Login and not con.codec.is_encrypted() {
+                con.codec.start_encryption(in_k.copy(), in_iv.copy())
+                con.out.start_encryption(out_k, out_iv, in_k, in_iv)
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
+    fn post_set_compression(mut self, plugin: u32, connection: u64, threshold: i32) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) {
+                con.codec.start_compression(threshold)
+                con.out.start_compression(threshold)
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
+    fn post_login_complete(mut self, plugin: u32, connection: u64, profile: List<u8>) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) and con.hooks.own_login() and con.phase == Phase.Login {
+                let now = self.handed_at
+                self.complete_translator_login(mut con, profile, now)
+            }
+        }
+        if let h = held { self.put_conn(slot, h) }
+    }
+
     /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
-    /// connection `connection`, a `connection` handle, in its state. Gives `bad_handle` for a
     /// non-connection handle, `stale_handle` for a slot or generation that doesn't match a live
     /// connection, `wrong_phase` in handshake, status or a protocol switch, and what
     /// `NetHooks.can_send` gives for the channel (CAL-1565).
@@ -35797,6 +36179,7 @@ impl Network {
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
         // A connection a restart handed over starts in play, past where the handle is set.
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.bind_net_conn(con)
         self.plugins_client(plugin_client(con, state))
         let result = self.net_hooks.payload_with(mut self.driver.value, mut con.hooks, state, c.channel, c.payload, now_ms)
         self.plugins_client(0)
@@ -35807,12 +36190,18 @@ impl Network {
         } else {
             self.flush_hooks(mut con)
         }
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) {
+            self.close(mut con)
+        }
     }
 
     // The answer to a plugin's login query, which goes to its plugin; false for one no plugin
     // asked. Its payload is there when its first byte says so (CAL-1565).
     fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
         let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.bind_net_conn(con)
         self.plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
         let answered = self.net_hooks.login_answer_with(mut self.driver.value, mut con.hooks, a.transaction_id, payload)
         self.plugins_client(0)
@@ -35820,6 +36209,10 @@ impl Network {
             return false
         }
         self.flush_hooks(mut con)
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) {
+            self.close(mut con)
+        }
         return true
     }
 
@@ -35903,7 +36296,7 @@ impl Network {
             }
         }
         let threshold = self.settings.compression_threshold
-        let can_fast = self.dry == none and not self.sending.contain_test and threshold >= 0 and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored()
+        let can_fast = self.dry == none and not self.sending.contain_test and threshold >= 0 and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.carried.adopting and not con.player.stats.has_scored()
         if can_fast {
             self.configuration.ensure_compressed(known, threshold)
         }
@@ -101249,7 +101642,7 @@ impl Network {
                 // they go through `send_bytes` as plain packets, never left to a codec thread to
                 // send nor taken from a copy translated for another client. Asked again for each
                 // chunk, as a call for what was sent before it may have turned one on (CAL-2072).
-                let hooked_chunks = self.net_hooks.out_version != 0 and self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play))
+                let hooked_chunks = con.hooks.translator != none or (self.net_hooks.out_version != 0 and self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play)))
                 let private_chunk = private_chunks or hooked_chunks or faked
                 // A client sent custom blocks as vanilla ones, with no IDs of its own, is sent the
                 // copy the first such client's packet was translated to, while it's kept.
@@ -131820,6 +132213,7 @@ impl Network {
             d.host.bindings.region_entities = none
             drawn = d.host.bindings.draws.take()
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
@@ -147589,6 +147983,7 @@ impl Network {
     }
 
     fn lost_with(mut self, con: mut Connection, journal_fresh: bool) -> bool {
+        self.notify_translator_closed(mut con)
         if con.handled {
             return journal_fresh
         }
@@ -148197,15 +148592,47 @@ impl Network {
                 if reset.objective == none { reset_holder = some(reset.owner) }
             }
         }
-        if not unreplayed {
-            self.link.sent(con.conn, outgoing)
+        var wire_out = outgoing
+        var translated_drop = false
+        var ran_translator = false
+        if con.hooks.translator != none and not self.translator_bytes and not unreplayed {
+            var tr = Reader.new(wire_out.copy())
+            if let ok(pid_i32) = tr.varint() {
+                let state = out_frame_state(con)
+                let body = tr.rest()
+                con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+                self.bind_net_conn(con)
+                let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, state, DIRECTION_CLIENTBOUND, u32.wrap(pid_i32), body)
+                ran_translator = true
+                match res {
+                    FrameResult.Disabled => {
+                        self.close(mut con)
+                        return
+                    },
+                    FrameResult.Dropped => translated_drop = true,
+                    FrameResult.Replaced(new_pid, new_body) => wire_out = packet_bytes(new_pid, new_body),
+                    FrameResult.Pass(_) => {},
+                }
+            }
         }
-        con.last_sent = sent_now
-        if self.sending.contain_test or not con.out.push_plain(outgoing) {
-            con.out.packet(outgoing)
-            Network.gate_records(mut con)
+        if not translated_drop {
+            if not unreplayed {
+                self.link.sent(con.conn, wire_out)
+            }
+            con.last_sent = sent_now
+            if self.sending.contain_test or not con.out.push_plain(wire_out) {
+                con.out.packet(wire_out)
+                Network.gate_records(mut con)
+            }
+            self.list(mut con)
         }
-        self.list(mut con)
+        if ran_translator {
+            let now = self.handed_at
+            if not self.apply_frame_ops(mut con, now) {
+                self.close(mut con)
+                return
+            }
+        }
         if not display_blocks.is_empty() { self.changed_type_blocks(mut con, display_blocks) }
         if let key = display_evicted {
             match key {
@@ -148248,6 +148675,7 @@ impl Network {
         }
         let body = r.rest()
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.bind_net_conn(con)
         let kept = self.net_hooks.intercept_out_with(mut self.driver.value, mut con.hooks, state, u32.wrap(pid), body) else return none
         if not self.net_hooks.replaced_last() {
             return some((packet, none))
@@ -155903,6 +156331,7 @@ impl Admin for Network {
             }
             d.host.bindings.inventories = none
             d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
@@ -157051,6 +157480,9 @@ fn removed_entity_ids(packet: List<u8>) -> List<i32> {
 // Whether a plugin's interception on for `con` intercepts the packet `pid` it's sent now, which
 // `send_bytes` runs it on (CAL-2072). With no clientbound interception, one test.
 fn hooked_out(hooks: NetHooks, con: Connection, pid: i32) -> bool {
+    if con.hooks.translator != none {
+        return true
+    }
     if hooks.out_version == 0 {
         return false
     }
@@ -157067,6 +157499,39 @@ fn out_state(con: Connection) -> u32? {
         State.Play => some(PROTOCOL_STATE_PLAY),
         _ => none,
     }
+}
+
+fn phase_protocol_state(phase: Phase) -> u32 {
+    return match phase {
+        Phase.Handshake => PROTOCOL_STATE_HANDSHAKE,
+        Phase.Status => PROTOCOL_STATE_STATUS,
+        Phase.Login => PROTOCOL_STATE_LOGIN,
+        Phase.Configuration => PROTOCOL_STATE_CONFIGURATION,
+        Phase.Play => PROTOCOL_STATE_PLAY,
+    }
+}
+
+fn out_frame_state(con: Connection) -> u32 {
+    return match con.outbound {
+        State.Status => PROTOCOL_STATE_STATUS,
+        State.Login => PROTOCOL_STATE_LOGIN,
+        State.Configuration => PROTOCOL_STATE_CONFIGURATION,
+        State.Play => PROTOCOL_STATE_PLAY,
+        State.Handshake => phase_protocol_state(con.phase),
+    }
+}
+
+fn decode_disconnect_reason(reason_bytes: List<u8>) -> Component {
+    if not reason_bytes.is_empty() {
+        var at: usize = 0
+        var accounter = Accounter.new(2097152, 512)
+        if let ok(tag) = read_any(reason_bytes, mut at, mut accounter) {
+            if let ok(c) = Component.from_nbt(tag) {
+                return c
+            }
+        }
+    }
+    return Component.translatable("multiplayer.disconnect.generic", [])
 }
 
 // Whether `con` is the connection of one of `viewers`.

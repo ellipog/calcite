@@ -83,13 +83,13 @@ Ingen av rettighetene gis automatisk på forespørsel. Et kall uten nødvendig r
 
 ## Pakke-ID-er og protokollversjoner {#packet-ids-and-protocol-versions}
 
-En pakke-ID er pakkenummeret i pakkelisten for protokolltilstanden. Numrene endres mellom Minecraft-versjoner, så samme ID kan vise til en annen pakke i en annen versjon. Calcite bruker protokoll 778 for Minecraft 26.4. En plugin som leser, erstatter eller lager pakker, lister opp protokollene den håndterer.
+En pakke-ID er pakkenummeret i pakkelisten for protokolltilstanden. Numrene endres mellom Minecraft-versjoner, så samme ID kan vise til en annen pakke i en annen versjon. Calcite bruker protokoll 779 for Minecraft 26.4.1. En plugin som leser, erstatter eller lager pakker, lister opp protokollene den håndterer.
 
 ```toml
-protocol = [778]
+protocol = [779]
 ```
 
-Hosten kontrollerer listen ved innlasting. En plugin med en liste som mangler 778, avvises. En plugin uten liste lastes inn uten funksjonen `raw_packets`. Kanaler, konfigurasjonsoppgaver og tilordning av register-ID-er bruker ID-er med navnerom. De trenger derfor ingen `protocol`-liste og fungerer på tvers av versjoner.
+Hosten kontrollerer listen ved innlasting. En plugin med en liste som mangler 779, avvises. En plugin uten liste lastes inn uten funksjonen `raw_packets`. Kanaler, konfigurasjonsoppgaver og tilordning av register-ID-er bruker ID-er med navnerom. De trenger derfor ingen `protocol`-liste og fungerer på tvers av versjoner.
 
 ## Fange opp pakker {#intercepting-packets}
 
@@ -214,5 +214,17 @@ En klient med mods som legger til registeroppføringer, kan nummerere dem annerl
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Tilordner nye nettverks-ID-er i et register for én tilkobling. Fungerer i alle nettverkskall unntatt pakkekall. | `bad_argument` for et ukjent register, en lengde som ikke er delelig med 8, en gjentatt server-ID, to server-ID-er tilordnet samme klient-ID, en klient-ID utenfor området eller et datadrevet register der parene ikke bytter ID-er seg imellom. For blokker gis også `bad_argument` for en ID som ikke viser til en blokk, en annen blokk enn luft tilordnet luft (0) eller en blokk tilordnet en med et annet antall tilstander, med mindre blokkene bytter ID-er i en syklus. `wrong_phase` i et pakkekall. `stale_handle` for en annen tilkobling. |
+| `registry_remap_fallback(connection, registry, mapping)` | Setter en utgående mange-til-en-reservetilordning for én tilkobling (for eksempel nyere blokktilstander til stein). Krever `raw_packets`. For `block` er parene `(server_block_state_id, client_block_state_id)`; for andre registre `(server_id, client_id)`. Tomt fjerner den. | `bad_argument` for et ukjent register, en lengde som ikke er delelig med 8, en gjentatt server-ID eller en klient-ID utenfor området. `stale_handle` for en annen tilkobling. |
+
+## Protokolloversettelse og tilkoblingstilstand {#protocol-translation-and-connection-state}
+
+En plugin for protokolloversettelse kan overta en tilkobling under handshake-pakkekallet med `connection_translate(connection, client_protocol, flags)` (krever `raw_packets`). Etter overtakelse:
+
+- Hver innkommende ramme i status, login, configuration og play kommer som et `CALL_KIND_FRAME`-kall før Calcite dekoder den, og hver utgående ramme fra Calcite kommer som et `CALL_KIND_FRAME`-kall etter koding (inkludert kun-observasjon-pakker og tilstandsoverganger).
+- `target` pakker `state = target & 0xFF`, `direction = (target >> 8) & 0xFF` (0 mot server, 1 mot klient, 2 lukket) og `packet_id = target >> 16`.
+- `packet_read()` leser pakkekroppen, `packet_cancel()` forkaster rammen, `packet_replace(data)` bytter kroppen med samme ID, `frame_replace(packet, data)` bytter både ID og kropp, og `frame_emit(connection, direction, packet, data)` sender ekstra rammer i begge retninger (også fra globalt omfang).
+- Utledning av X25519-sesjonsnøkler i online-modus bruker klientens opprinnelige handshake-protokoll (eller verdien satt med `connection_translate` / `connection_protocol_set`), slik at 26.4 (778)-klienter kan koble til i online-modus etter omskriving av handshake.
+- Med `TRANSLATE_FLAG_OWN_LOGIN` overlates hele login-utvekslingen til pluginen: Calcite videresender login-rammer til `CALL_KIND_FRAME`, tillater `http_request` under login-rammekall, og lar pluginen styre `connection_set_encryption`, `connection_set_compression` (utført i nøyaktig kallrekkefølge med `frame_emit`) og `connection_login_complete`.
+- `connection_state_read` og `connection_state_write` lagrer opptil 256 KiB privat plugintilstand per tilkobling mellom kall (frigjøres ved frakobling), `connection_info` returnerer tilkoblings- og serverprotokollmetadata (inkludert tilkoblingens aktive handle), `connection_disconnect` sender en tilstandstilpasset frakoblingspakke (inkludert egendefinerte avslag i handshake), `config_read` fungerer i net-omfang, og `status_ping` kan endre feltet `protocol`.
 
 Se [nettverk](../../../../../docs/plugins/api/net.md).

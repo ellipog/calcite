@@ -24,7 +24,7 @@ Um cliente consultou o estado do servidor na lista. Alterar os campos muda a res
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | não | A conexão que consultou o estado. |
-| `protocol` | `u32` | não | A versão do protocolo que o cliente informou usar. |
+| `protocol` | `u32` | sim | A versão do protocolo que o cliente informou usar. |
 | `motd` | `text` | sim | A mensagem do dia. |
 | `online` | `i32` | sim | O número de jogadores exibido. |
 | `max_players` | `i32` | sim | O limite de jogadores exibido. |

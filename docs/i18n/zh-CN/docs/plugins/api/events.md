@@ -24,7 +24,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | 否 | 发出探测请求的连接。 |
-| `protocol` | `u32` | 否 | 客户端声明使用的协议版本。 |
+| `protocol` | `u32` | 是 | 客户端声明使用的协议版本。 |
 | `motd` | `text` | 是 | 服务器的每日消息。 |
 | `online` | `i32` | 是 | 显示的玩家人数。 |
 | `max_players` | `i32` | 是 | 显示的人数上限。 |
