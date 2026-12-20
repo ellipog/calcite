@@ -7,7 +7,7 @@
 /// `SECONDS`, then prints what happened as one line of JSON, with times in milliseconds since
 /// it started:
 ///
-///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee]
+///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee] [--roam=N] [--use-item]
 ///
 /// `VIEW` is the server's view distance, which gives the chunks each player should have. It's
 /// the same each run, so runs can be compared, and isn't a test: bench/run.py runs it.
@@ -78,6 +78,37 @@ fn reason_of(r: mut Reader) -> String {
     }
 }
 
+struct Roam {
+    radius: u64
+    length: f64 = 0.0
+    offset: f64 = 0.0
+    direction: f64 = 1.0
+}
+
+impl Roam {
+    fn step(mut self) -> f64 {
+        if self.radius == 0 { return 1.0 }
+        if (self.offset + self.direction * self.length).abs() > f64.nearest(self.radius) {
+            self.direction = -self.direction
+        }
+        self.offset += self.direction * self.length
+        return self.direction
+    }
+}
+
+@test
+fn roam_reverses_within_radius() {
+    var roam = Roam { radius: 1, length: 0.6 }
+    assert(roam.step() == 1.0)
+    assert(roam.step() == -1.0)
+    for _ in 0..20 {
+        _ = roam.step()
+        assert(roam.offset.abs() <= 1.0)
+    }
+    var straight = Roam { radius: 0, length: 2.0 }
+    assert(straight.step() == 1.0)
+}
+
 struct Bot {
     index: u64
     melee: bool = false
@@ -101,6 +132,10 @@ struct Bot {
     z: f64 = 0.0
     dx: f64 = 0.0
     dz: f64 = 0.0
+    roam: Roam = Roam { radius: 0 }
+    use_item: bool = false
+    use_sequence: i32 = 0
+    next_use: u64 = 0
     chunks: u64 = 0
     chats: u64 = 0
     next_chat: u64 = 0
@@ -165,6 +200,8 @@ impl Bot {
                         self.x = r.f64()!
                         self.y = r.f64()!
                         self.z = r.f64()!
+                        self.roam.offset = 0.0
+                        self.roam.direction = 1.0
                         let accept = packet(ServerboundAcceptTeleportation { teleport_id: teleport, x: self.x, y: self.y, z: self.z, y_rot: 0.0, x_rot: 0.0 }, State.Play)
                         // As in the session rig, wait for the first batch so vanilla has
                         // reset the player's initial position before handling the reply.
@@ -224,8 +261,9 @@ impl Bot {
                 self.send(net, packet(ServerboundPlayerLoaded {}, State.Play))
                 self.sent_loaded = true
             }
-            self.x += self.dx
-            self.z += self.dz
+            let direction = self.roam.step()
+            self.x += direction * self.dx
+            self.z += direction * self.dz
             let step = ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: ON_GROUND }
             self.send(net, packet(step, State.Play))
         }
@@ -240,6 +278,12 @@ impl Bot {
             self.send(net, packet(ServerboundUseItem { hand: 1, sequence: 0, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
         }
         if self.loaded_at != none {
+            if self.use_item and now >= self.next_use {
+                self.next_use = now + 5 * SECOND + self.index * 10000000
+                self.use_sequence += 1
+                let use = ServerboundUseItem { hand: 0, sequence: self.use_sequence, y_rot: 0.0, x_rot: 0.0 }
+                self.send(net, packet(use, State.Play))
+            }
             if now >= self.next_chat {
                 self.next_chat += 10 * SECOND
                 let said = ServerboundChat { message: "hello from bot {self.index}", time_stamp: i64.wrap(now / 1000000), salt: 0, signature: none, last_seen: LastSeenUpdate.empty() }
@@ -253,7 +297,7 @@ impl Bot {
 pub fn main() {
     let given = args()
     if given.len() < 5 {
-        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee]")
+        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee] [--roam=N] [--use-item]")
     }
     let port = u16.wrap(number(given[0]))
     let count = number(given[1])
@@ -264,6 +308,8 @@ pub fn main() {
     var speed: f64 = 1.0
     var walk_at_once = false
     var melee = false
+    var roam = 0u64
+    var use_item = false
     var wait_for_view: u64 = 0
     var stop_file: String? = none
     for i in 5..given.len() {
@@ -276,6 +322,10 @@ pub fn main() {
             walk_at_once = true
         } else if flag == "--melee" {
             melee = true
+        } else if flag.starts_with("--roam=") {
+            roam = number(flag[7..])
+        } else if flag == "--use-item" {
+            use_item = true
         } else if flag.starts_with("--wait-for-view=") {
             wait_for_view = number(flag[16..])
         } else if flag.starts_with("--stop-file=") {
@@ -303,7 +353,8 @@ pub fn main() {
             let angle = GOLDEN * f64.nearest(i)
             let attacker = melee and i == 0
             let step = if attacker { 0.0 } else { speed * WALK }
-            bots.push(Bot { index: i, melee: attacker, conn: conn, codec: Codec.new(), state: State.Login, closed: false, connected_at: now, dx: step * cos(angle), dz: step * sin(angle) })
+            assert(roam == 0 or step <= f64.nearest(roam), "--roam must be at least one step")
+            bots.push(Bot { index: i, melee: attacker, conn: conn, codec: Codec.new(), state: State.Login, closed: false, connected_at: now, dx: step * cos(angle), dz: step * sin(angle), roam: Roam { radius: roam, length: step }, use_item: use_item })
             let at = bots.len() - 1
             bots[at].send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
             bots[at].send(net, packet(ServerboundHello { name: "bot{i}", profile_id: Uuid.new(0, 0) }, State.Login))
