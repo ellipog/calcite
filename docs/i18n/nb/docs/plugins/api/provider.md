@@ -381,3 +381,45 @@ int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | Et relativt filnavn. |
 
 Resultat: `u64`. Størrelsen i byte.
+
+## brain_sensor_edit
+
+Fjerner eller flytter en navngitt innebygd sensor for en hjernestyrt mobtype. Endringene brukes i registreringsrekkefølge. Hvis oppføringen mangler eller posisjonen er utenfor listen, endres ikke hjernen. Målstyrte typer støttes ikke.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 228 | 1.5 | global, bare i innlastingsfasen | `providers` | `providers` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `target` | `str` | Mobtypen, for eksempel `minecraft:villager`. |
+| `sensor` | `str` | Navnet på den innebygde sensoren, for eksempel `nearest_living_entities`. |
+| `order` | `i32` | Posisjonen i sensorlisten, med telling fra null, eller -1 for å fjerne oppføringen. |
+
+Returnerer 0 når kallet lykkes.
+
+## brain_behavior_edit
+
+Fjerner eller flytter en navngitt innebygd atferd i en aktivitet for en hjernestyrt mobtype. Endringene brukes i registreringsrekkefølge. Hvis oppføringen mangler eller posisjonen er utenfor listen, endres ikke hjernen. Målstyrte typer støttes ikke.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 229 | 1.5 | global, bare i innlastingsfasen | `providers` | `providers` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `target` | `str` | Mobtypen, for eksempel `minecraft:villager`. |
+| `activity` | `str` | Navnet på den innebygde aktiviteten, for eksempel `core`. |
+| `behavior` | `str` | Navnet på den innebygde atferden, for eksempel `move_to_target`. |
+| `occurrence` | `u32` | Forekomsten av navnet i aktiviteten, med telling fra null. |
+| `order` | `i32` | Posisjonen i aktiviteten, med telling fra null, eller -1 for å fjerne oppføringen. |
+
+Returnerer 0 når kallet lykkes.

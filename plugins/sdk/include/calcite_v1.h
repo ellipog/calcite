@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 5u
 #define CALCITE_V1_ABI_VERSION 0x10005u
-#define CALCITE_V1_FN_COUNT 227u
+#define CALCITE_V1_FN_COUNT 230u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1360,6 +1360,9 @@ typedef struct CalciteHostV1 {
     int32_t (*terrain_block_get)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
     int32_t (*terrain_top_y)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
     int32_t (*terrain_request)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t z);
+    int32_t (*worldgen_raw_seed)(void* host, uint64_t ctx, int64_t* out);
+    int32_t (*brain_sensor_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+    int32_t (*brain_behavior_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2310,6 +2313,21 @@ CALCITE_V1_IMPORT("terrain_top_y") int32_t calcite_v1_terrain_top_y(uint64_t ctx
  * budget_exceeded when full. (ID 226)
  */
 CALCITE_V1_IMPORT("terrain_request") int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
+/* The unmodified seed of the world being generated. Vanilla dimensions share the world seed;
+ * dynamic worlds use their own configured seed. Unlike `worldgen_seed`, this value does not depend
+ * on the plugin, chunk or stage. (ID 227)
+ */
+CALCITE_V1_IMPORT("worldgen_raw_seed") int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
+/* Removes or reorders a named native sensor in a Brain-driven mob type. Edits are applied in
+ * registration order. An edit with no matching entry or an out-of-range destination has no effect
+ * on that Brain. Goal-driven types are unsupported. (ID 228)
+ */
+CALCITE_V1_IMPORT("brain_sensor_edit") int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+/* Removes or reorders a named native behavior within one activity of a Brain-driven mob type.
+ * Edits are applied in registration order. An edit with no matching entry or an out-of-range
+ * destination has no effect on that Brain. Goal-driven types are unsupported. (ID 229)
+ */
+CALCITE_V1_IMPORT("brain_behavior_edit") int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

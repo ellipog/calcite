@@ -205,3 +205,17 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `stages` | `u32` | 每个 `WorldgenStage` 对应一位，第 7 位表示出生点，第 8 位表示结构查找。第 4 位不代表单独的阶段。零值和未知位无效。同一插件对同一目标中已声明的阶段或操作再次声明时会发生冲突。 |
 
 结果： [`handle:provider`](README.md#handles). 声明句柄。
+
+## worldgen_raw_seed
+
+正在生成的世界的原始种子。原版各维度共享世界种子；动态世界使用各自配置的种子。与 `worldgen_seed` 不同，此值不依赖插件、区块或阶段。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 227 | 1.5 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
+```
+
+结果： `i64`. 有符号 64 位世界种子。

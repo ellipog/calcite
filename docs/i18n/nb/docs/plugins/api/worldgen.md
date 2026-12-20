@@ -205,3 +205,17 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `stages` | `u32` | Én bit per `WorldgenStage`, bit 7 for spawnpunkt og bit 8 for strukturoppslag. Bit 4 er ikke et eget trinn. Null og ukjente bit er ugyldige. Hvis pluginen reserverer samme trinn eller operasjon for samme mål på nytt, oppstår det en konflikt. |
 
 Resultat: [`handle:provider`](README.md#handles). Registreringen.
+
+## worldgen_raw_seed
+
+Det uendrede seedet til verdenen som genereres. Vanilla-dimensjoner deler verdensseedet, mens dynamiske verdener bruker sitt eget konfigurerte seed. I motsetning til `worldgen_seed` avhenger ikke denne verdien av pluginen, chunken eller trinnet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 227 | 1.5 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
+```
+
+Resultat: `i64`. Verdensseedet som et 64-biters heltall med fortegn.
