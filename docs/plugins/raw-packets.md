@@ -83,13 +83,13 @@ Neither capability is granted on request. A call without its capability fails wi
 
 ## Packet IDs and protocol versions
 
-A packet ID is the packet's number in its protocol state's packet list, and the numbers move between Minecraft versions: the same ID names a different packet in another version. Calcite speaks protocol 778, Minecraft 26.4. A plugin that reads, replaces or builds packets lists the protocols it handles:
+A packet ID is the packet's number in its protocol state's packet list, and the numbers move between Minecraft versions: the same ID names a different packet in another version. Calcite speaks protocol 779, Minecraft 26.4.1. A plugin that reads, replaces or builds packets lists the protocols it handles:
 
 ```toml
-protocol = [778]
+protocol = [779]
 ```
 
-The host checks that list at load: a plugin whose list doesn't include 778 is refused and not loaded. A plugin with no list loads, but without the `raw_packets` feature. Channels, configuration tasks and registry remapping name things by namespaced ID, so they need no `protocol` list and keep working across versions.
+The host checks that list at load: a plugin whose list doesn't include 779 is refused and not loaded. A plugin with no list loads, but without the `raw_packets` feature. Channels, configuration tasks and registry remapping name things by namespaced ID, so they need no `protocol` list and keep working across versions.
 
 ## Intercepting packets
 
@@ -130,6 +130,8 @@ An interception of a packet the server sends sees each packet of its type that C
 Each packet goes to every interception of its type that is on for the connection, as a `CALL_KIND_PACKET` call in the net scope for that connection, whose target is the subscription. The calls run on the network thread as the packet is sent, in the order Calcite sends that connection its packets, and in the same order however many region workers the server runs. They run by priority, then in plugin load order, and each sees the packet as the one before left it. A cancel drops the packet, and no interception after sees it. An interception at `PRIORITY_OBSERVE` sees the packet but can't change it. What a call sends goes out right after the packet, or in its place if the call dropped it.
 
 The plugins' fake blocks are laid over a packet first, then the interceptions run, and then the connection's [registry remapping](#registry-remapping) puts in the client's IDs, so an interception reads and writes the server's IDs. A replacement goes out as given, up to 1 MiB. Calcite doesn't read it, so a body the client can't read disconnects that client, as with `packet_send`. On a connection with registry remapping, a replacement the remapping can't read goes out as the packet was before it, and the server log says so the first time each interception does it.
+
+Three exceptions are already in the client's ID space when the interception runs: the particles and sound in `explode`, the block state in a falling block's `add_entity`, and the enchantment and beacon effect IDs in `container_set_data`. Use the client's IDs when replacing those fields.
 
 Every interception of a packet the server sends starts on for every connection. `packet_intercept_for` turns it off or on for every connection or for one, so a plugin can intercept only the connections it needs. From a net call the change applies to the packets sent after the call returns, and from a region or the global instance from the start of the next tick. A reload starts each interception again as the new version's load sets it, for every connection.
 
@@ -214,5 +216,17 @@ A client whose mods add registry entries may number them differently from the se
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remaps a registry's network IDs for one connection. Works in any net call but a packet call. | `bad_argument` for an unknown registry, a length that isn't a multiple of 8, a server ID listed twice, two server IDs mapped to one client ID, a client ID out of range, or a data-driven registry whose pairs don't swap IDs among themselves. For blocks, also `bad_argument` for an ID that isn't a block, a block other than air mapped to air (0), or a block mapped onto one with a different number of states, unless the blocks swap IDs in a cycle. `wrong_phase` in a packet call. `stale_handle` for another connection. |
+| `registry_remap_fallback(connection, registry, mapping)` | Sets a many-to-one outbound fallback mapping for one connection (for example mapping newer block states to stone). Requires `raw_packets`. For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for other registries, `(server_id, client_id)`. Empty clears it. | `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID. `stale_handle` for another connection. |
+
+## Protocol translation and connection state
+
+A protocol translator plugin can claim a connection during its handshake packet call with `connection_translate(connection, client_protocol, flags)` (requiring `raw_packets`). Once claimed:
+
+- Every inbound frame in status, login, configuration and play arrives as a `CALL_KIND_FRAME` call before Calcite decodes it, and every outbound frame Calcite sends arrives as a `CALL_KIND_FRAME` call after encoding (including observe-only and state-transition packets).
+- `target` packs `state = target & 0xFF`, `direction = (target >> 8) & 0xFF` (`FrameDirection`: 0 serverbound, 1 clientbound, 2 closed; `closed` calls are read-only) and `packet_id = target >> 16`. If a `CALL_KIND_FRAME` call fails, Calcite fails closed and disconnects the client.
+- `packet_read()` returns the packet body; `packet_cancel()` drops the frame; `packet_replace(data)` replaces the body with the same ID; `frame_replace(packet, data)` replaces both ID and body; `frame_emit(connection, direction, packet, data)` emits extra frames in either direction (including from global scope).
+- Online-mode X25519 session key derivation uses the client's original handshake protocol (or the value set by `connection_translate` / `connection_protocol_set`), so 26.4 (778) clients can join in online mode after rewriting the handshake.
+- During login `CALL_KIND_FRAME` calls (excluding `closed`), a translator plugin may start `async_http` and `async_sql` operations. Passing `TRANSLATE_FLAG_OWN_LOGIN` hands the entire login wire exchange to the plugin: Calcite forwards login frames to `CALL_KIND_FRAME` and lets the plugin control `connection_set_encryption`, `connection_set_compression` (applied in exact call order with `frame_emit`) and `connection_login_complete`.
+- `connection_state_read` and `connection_state_write` store up to 256 KiB of plugin-private state per connection across calls (freed on disconnect), `connection_info` returns connection and server protocol metadata (including the live connection handle), `connection_disconnect` sends a state-appropriate disconnect packet (including custom handshake refusals), `config_read` works in net scope, and `status_ping` can modify its `protocol` field.
 
 Reference: [net](api/net.md).

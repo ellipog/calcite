@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `provider` | `provider` | The provider's ID. |
-| `target` | `str` | What it covers, such as `minecraft:overworld` or `minecraft:zombie`, or empty for everything. |
+| `target` | `str` | What it covers, such as `minecraft:overworld` or `minecraft:zombie`, or empty for everything. An empty `auth` target covers direct offline logins only. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Wrap or replace. |
 | `priority` | `i32` | Higher runs first among wraps, and wins among replacements. |
 
@@ -188,7 +188,7 @@ Returns 0 on success.
 
 ## provider_claim_ops
 
-Limits one of this plugin's `combat`, `block_rules` or `fluid_rules` claims to some of the provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it weren't there. Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this plugin's returns `stale_handle`.
+Limits a supported claim to the named ops. Unclaimed ops run the rest of the chain. A worldgen chunk claim defaults to `stage` only; include `stage` when opting into `init`, and include `init` to opt into `shutdown`. Worldgen spawn and locate are selected separately by the stage mask. Other supported claim kinds default to all their ops. An unsupported provider returns `unsupported`, and a claim not owned by this plugin returns `stale_handle`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -321,44 +321,63 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 
 Returns 0 on success.
 
-## brain_sensor_edit
+## storage_file_read_at
 
-Removes or reorders a named native sensor in a Brain-driven mob type. Edits are applied in registration order. An edit with no matching entry or an out-of-range destination has no effect on that Brain. Goal-driven types are unsupported.
+Reads up to `len` bytes from a regular store file at `offset`. A missing file returns not_found.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 202 | 1.1 | global, load phase only | `providers` | `providers` | version-resilient |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
-int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:villager`. |
-| `sensor` | `str` | The native sensor name, such as `nearest_living_entities`. |
-| `order` | `i32` | Zero-based destination in the sensor list, or -1 to remove. |
+| `store` | `u64` | The live store handle from open. |
+| `name` | `str` | A relative file name. |
+| `offset` | `u64` | The first byte to read. |
+| `len` | `u32` | The maximum number of bytes to read, up to 16 MiB. |
 
-Returns 0 on success.
+Result: `bytes`. The bytes read, empty at or past the end of the file.
 
-## brain_behavior_edit
+## storage_file_write_at
 
-Removes or reorders a named native behavior within one activity of a Brain-driven mob type. Edits are applied in registration order. An edit with no matching entry or an out-of-range destination has no effect on that Brain. Goal-driven types are unsupported.
+Writes at `offset` without truncating the file. Creates a missing file and fills gaps with zeros. The write is not atomic or synced.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 203 | 1.1 | global, load phase only | `providers` | `providers` | version-resilient |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
-int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:villager`. |
-| `activity` | `str` | The native activity name, such as `core`. |
-| `behavior` | `str` | The native behavior name, such as `move_to_target`. |
-| `occurrence` | `u32` | Zero-based occurrence of the name in that activity. |
-| `order` | `i32` | Zero-based destination within the activity, or -1 to remove. |
+| `store` | `u64` | The live store handle from open. |
+| `name` | `str` | A relative file name. |
+| `offset` | `u64` | The first byte to write. |
+| `data` | `bytes` | The bytes to write, up to 16 MiB. |
 
 Returns 0 on success.
+
+## storage_file_size
+
+Returns the size of a regular store file. A missing file returns not_found.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `store` | `u64` | The live store handle from open. |
+| `name` | `str` | A relative file name. |
+
+Result: `u64`. The size in bytes.

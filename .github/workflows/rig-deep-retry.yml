@@ -25,7 +25,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
-      issues: write
     steps:
       - name: Request and record retry
         env:
@@ -48,6 +47,20 @@ jobs:
           if ! [[ "$title" =~ ^rig-deep\ [0-9a-f]{40}\ \(main\)\ rig:[0-9]+$ ]]; then exit 0; fi
 
           conclusion=$(jq -er '.conclusion' <<< "$run")
+          # A run cancelled by concurrency coalescing when a newer main deep run started must not
+          # be retried, or the two runs would cancel each other in a loop.
+          if [ "$conclusion" = "cancelled" ]; then
+            newer=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs?event=workflow_run&per_page=100" \
+              | jq -r --argjson cur "$RUN_ID" '
+                  [.workflow_runs[]
+                    | select(.id > $cur and (.display_title | test("^rig-deep [0-9a-f]{40} \\(main\\) rig:[0-9]+$")))
+                  ] | length')
+            if [ "$newer" -gt 0 ]; then
+              echo "Skipping retry for superseded cancelled Rig-deep run $RUN_ID ($newer newer main run(s))."
+              exit 0
+            fi
+          fi
+
           scope="unsuccessful jobs and their dependents"
           if ! gh api --method POST "$run_api/rerun-failed-jobs"; then
             # An interrupted run may not have a failed job for GitHub to rerun.
@@ -64,12 +77,3 @@ jobs:
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
           note="Requested the one automatic retry for [Rig-deep run $RUN_ID]($url/attempts/1): \`$conclusion\`, retrying $scope."
           printf '%s\n' "$note" | tee -a "$GITHUB_STEP_SUMMARY"
-          log_title="[ci-red-main] Rig-deep automatic retries"
-          issue=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=ci-red-main&per_page=100" \
-            --jq ".[] | select(.pull_request == null and .title == \"$log_title\") | .number" | tail -1)
-          if [ -z "$issue" ]; then
-            issue_url=$(gh issue create --repo "$GITHUB_REPOSITORY" --label ci-red-main \
-              --title "$log_title" --body "Automatic retries of unsuccessful main Rig-deep runs are recorded here.")
-            issue="${issue_url##*/}"
-          fi
-          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$note"

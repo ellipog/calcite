@@ -1,0 +1,1641 @@
+/// Pure-Calx SIMD ore-vein, flat predicate, environment scan, and placement chain kernels.
+module worldgen.features_fast
+
+import worldgen.noise_simd.{floor_i32}
+
+pub unsafe fn ore_vein_gen_xoro(
+    data: *f64, size: i32,
+    x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64,
+    sin_tbl: *const f32, xoro_io: *u64, is_worldgen: bool, out_max_rad: *f64
+) {
+    unsafe {
+        var lo = xoro_io.read_at(0usize)
+        var hi = xoro_io.read_at(1usize)
+        let dx01 = x1 - x0
+        let dy01 = y1 - y0
+        let dz01 = z1 - z0
+        let size_div16 = f64(size) / 16.0
+        let size_f = f32.nearest(size)
+        var max_rad = 0.0
+        for i in 0..usize.wrap(size) {
+            let step = f32.nearest(i32.wrap(i)) / size_f
+            let sd = f64(step)
+            let xx = x0 + sd * dx01
+            let yy = y0 + sd * dy01
+            let zz = z0 + sd * dz01
+            let rnd = if is_worldgen {
+                let s0a = lo
+                var s1a = hi
+                let suma = s0a.wrapping_add(s1a)
+                let rawa = ((suma << 17u64) | (suma >> 47u64)).wrapping_add(s0a)
+                s1a ^= s0a
+                lo = ((s0a << 49u64) | (s0a >> 15u64)) ^ s1a ^ (s1a << 21u64)
+                hi = (s1a << 28u64) | (s1a >> 36u64)
+                let s0b = lo
+                var s1b = hi
+                let sumb = s0b.wrapping_add(s1b)
+                let rawb = ((sumb << 17u64) | (sumb >> 47u64)).wrapping_add(s0b)
+                s1b ^= s0b
+                lo = ((s0b << 49u64) | (s0b >> 15u64)) ^ s1b ^ (s1b << 21u64)
+                hi = (s1b << 28u64) | (s1b >> 36u64)
+                let high = i64.wrap(rawa >> 38u64) << 27
+                f64.nearest(high + i64.wrap(rawb >> 37u64)) * 1.1102230246251565e-16
+            } else {
+                let s0 = lo
+                var s1 = hi
+                let sum = s0.wrapping_add(s1)
+                let raw = ((sum << 17u64) | (sum >> 47u64)).wrapping_add(s0)
+                s1 ^= s0
+                lo = ((s0 << 49u64) | (s0 >> 15u64)) ^ s1 ^ (s1 << 21u64)
+                hi = (s1 << 28u64) | (s1 >> 36u64)
+                f64.nearest(raw >> 11u64) * 1.1102230246251565e-16
+            }
+            let ss = rnd * size_div16
+            let angle = f64(3.1415927f32 * step)
+            let sv = sin_tbl.read_at(usize.wrap(i64.saturate(angle * 10430.378350470453 + 0.5) & 65535i64))
+            let radius = (f64(sv + 1.0f32) * ss + 1.0) / 2.0
+            let dst = data.add(i * 4usize)
+            dst.write_at(0usize, xx); dst.write_at(1usize, yy)
+            dst.write_at(2usize, zz); dst.write_at(3usize, radius)
+            if radius > max_rad { max_rad = radius }
+        }
+        xoro_io.write_at(0usize, lo)
+        xoro_io.write_at(1usize, hi)
+        out_max_rad.write_at(0usize, max_rad)
+    }
+}
+
+unsafe fn prune_ore_spheres(data: *f64, size: i32, step_dist: f64, max_radius: f64) {
+    if size <= 1 { return }
+    unsafe {
+        if step_dist == 0.0 {
+            var best_r = -1.0
+            for i in 0..usize.wrap(size) {
+                let r = data.read_at(i * 4usize + 3usize)
+                if r > best_r { best_r = r }
+            }
+            if best_r > 0.0 {
+                for i in 0..usize.wrap(size) {
+                    let r = data.read_at(i * 4usize + 3usize)
+                    if r > 0.0 and r < best_r { data.write_at(i * 4usize + 3usize, -1.0) }
+                }
+            }
+            return
+        }
+        if size <= 256 and step_dist > 0.0 {
+            var rads = [0.0; 256]
+            var kill = [0u8; 256]
+            for i in 0..usize.wrap(size) {
+                rads[i] = data.read_at(i * 4usize + 3usize)
+            }
+            let eps = 1.0e-9 * (max_radius + f64(size) * step_dist + 1.0)
+            var ambig = false
+            var max_right = -1.0e300
+            for i in 0..usize.wrap(size) {
+                let ri = rads[i]
+                if not (ri <= 0.0) {
+                    let right = f64(i32.wrap(i)) * step_dist + ri
+                    let diff = max_right - right
+                    if diff > eps {
+                        kill[i] = 1u8
+                    } else if diff < -eps {
+                        max_right = right
+                    } else {
+                        ambig = true
+                        break
+                    }
+                }
+            }
+            if not ambig {
+                var min_left = 1.0e300
+                var i = size - 1
+                while i >= 0 {
+                    let iu = usize.wrap(i)
+                    let ri = rads[iu]
+                    if not (ri <= 0.0) {
+                        let left = f64(i) * step_dist - ri
+                        let diff = left - min_left
+                        if diff > eps {
+                            kill[iu] = 1u8
+                        } else if diff < -eps {
+                            min_left = left
+                        } else {
+                            ambig = true
+                            break
+                        }
+                    }
+                    i -= 1
+                }
+            }
+            if not ambig {
+                for i in 0..usize.wrap(size) {
+                    if kill[i] != 0u8 { data.write_at(i * 4usize + 3usize, -1.0) }
+                }
+                return
+            }
+        }
+        if size <= 128 {
+            var rads = [0.0; 128]
+            for i in 0..usize.wrap(size) { rads[i] = data.read_at(i * 4usize + 3usize) }
+            let max_di_all = if step_dist > 0.0 { i32.saturate(max_radius / step_dist) + 2 } else { size }
+            let inv_step = if step_dist > 0.0 { 1.0 / step_dist } else { 0.0 }
+            var i1 = 0
+            while i1 < size - 1 {
+                let ra = rads[usize.wrap(i1)]
+                if not (ra <= 0.0) {
+                    let rem_r = max_radius - ra
+                    let max_d = if ra > rem_r { ra } else { rem_r }
+                    var max_di = if step_dist > 0.0 { i32.saturate(max_d * inv_step) + 2 } else { max_di_all }
+                    if max_di > max_di_all { max_di = max_di_all }
+                    var lim = i1 + max_di
+                    if lim > size { lim = size }
+                    var dist = step_dist
+                    var i2 = i1 + 1
+                    while i2 < lim {
+                        let rb = rads[usize.wrap(i2)]
+                        if not (rb <= 0.0) {
+                            let dr = ra - rb
+                            if dr * dr > dist * dist {
+                                if not (dr > 0.0) {
+                                    rads[usize.wrap(i1)] = -1.0
+                                    data.write_at(usize.wrap(i1) * 4usize + 3usize, -1.0)
+                                    break
+                                }
+                                rads[usize.wrap(i2)] = -1.0
+                                data.write_at(usize.wrap(i2) * 4usize + 3usize, -1.0)
+                            }
+                        }
+                        dist += step_dist
+                        i2 += 1
+                    }
+                }
+                i1 += 1
+            }
+            return
+        }
+        let max_di = if step_dist > 0.0 { i32.saturate(max_radius / step_dist) + 2 } else { size }
+        var i1 = 0
+        while i1 < size - 1 {
+            let a = usize.wrap(i1) * 4usize
+            let ra = data.read_at(a + 3usize)
+            if not (ra <= 0.0) {
+                var lim = i1 + max_di
+                if lim > size { lim = size }
+                var i2 = i1 + 1
+                while i2 < lim {
+                    let b = usize.wrap(i2) * 4usize
+                    let rb = data.read_at(b + 3usize)
+                    if not (rb <= 0.0) {
+                        let dist = f64(i2 - i1) * step_dist
+                        let dr = ra - rb
+                        if dr * dr > dist * dist {
+                            if not (dr > 0.0) {
+                                data.write_at(a + 3usize, -1.0)
+                                break
+                            }
+                            data.write_at(b + 3usize, -1.0)
+                        }
+                        if dist > max_radius { break }
+                    }
+                    i2 += 1
+                }
+            }
+            i1 += 1
+        }
+    }
+}
+
+pub unsafe fn ore_vein_bounds(
+    data: *f64, size: i32, step_dist: f64, max_radius: f64,
+    x_start: i32, z_start: i32, size_xz: i32,
+    lowest_y: i32, highest_y: i32,
+    col_min: *i32, col_max: *i32,
+    touched_out: *i32
+) {
+    unsafe {
+        prune_ore_spheres(data, size, step_dist, max_radius)
+        let grid_max_x = x_start + size_xz - 1
+        let grid_max_z = z_start + size_xz - 1
+        var t_min_x = size_xz
+        var t_max_x = -1
+        var t_min_z = size_xz
+        var t_max_z = -1
+        let vzero = f64x4.splat(0.0)
+        let vm1 = f64x4.splat(-1.0)
+        let vstep = f64x4.load_array([0.0, 1.0, 2.0, 3.0])
+        let vguard = f64x4.splat(1.000001)
+        let vlow_y = i32x4.splat(lowest_y)
+        let vhigh_y = i32x4.splat(highest_y)
+        let vone_i = i32x4.splat(1)
+        for i in 0..usize.wrap(size) {
+            let sp = data.add(i * 4usize)
+            let rad = sp.read_at(3usize)
+            if rad < 0.0 { continue }
+            let xx = sp.read_at(0usize)
+            let yy = sp.read_at(1usize)
+            let zz = sp.read_at(2usize)
+            let yy_m = yy - 0.5
+            if yy_m + rad <= f64(lowest_y) or yy_m - rad >= f64(highest_y) { continue }
+            var x_min = floor_i32(xx - rad)
+            var x_max = floor_i32(xx + rad)
+            if x_max < x_min { x_max = x_min }
+            if x_max < x_start or x_min > grid_max_x { continue }
+            if x_min < x_start { x_min = x_start }
+            if x_max > grid_max_x { x_max = grid_max_x }
+            var z_min = floor_i32(zz - rad)
+            var z_max = floor_i32(zz + rad)
+            if z_max < z_min { z_max = z_min }
+            if z_max < z_start or z_min > grid_max_z { continue }
+            if z_min < z_start { z_min = z_start }
+            if z_max > grid_max_z { z_max = grid_max_z }
+            if x_min - x_start < t_min_x { t_min_x = x_min - x_start }
+            if x_max - x_start > t_max_x { t_max_x = x_max - x_start }
+            if z_min - z_start < t_min_z { t_min_z = z_min - z_start }
+            if z_max - z_start > t_max_z { t_max_z = z_max - z_start }
+            let r_sq = rad * rad
+            let z_bias = 0.5 - zz
+            let vyy_m = f64x4.splat(yy_m)
+            var x = x_min
+            while x <= x_max {
+                let dx = f64(x) + 0.5 - xx
+                let rem_x = r_sq - dx * dx
+                if rem_x <= 0.0 { x += 1; continue }
+                var zlo = z_min
+                var zhi = z_max
+                if z_max - z_min >= 8 {
+                    let hz = rem_x.sqrt()
+                    zlo = floor_i32(zz - 0.5 - hz) - 1
+                    zhi = floor_i32(zz - 0.5 + hz) + 1
+                    if zlo < z_min { zlo = z_min }
+                    if zhi > z_max { zhi = z_max }
+                }
+                let row_off = (x - x_start) * size_xz - z_start
+                let vrem_x = f64x4.splat(rem_x)
+                var z = zlo
+                while z + 4 <= zhi + 1 {
+                    let vdz = f64x4.splat(f64(z) + z_bias) + vstep
+                    let vrem = vrem_x - vdz * vdz
+                    let vpos = vrem.gt(vzero)
+                    if not vpos.any() { z += 4; continue }
+                    let idx_u = usize.wrap(row_off + z)
+                    let cmin_p = col_min.add(idx_u)
+                    let cmax_p = col_max.add(idx_u)
+                    let vcmin = i32x4.load(cmin_p)
+                    let vcmax = i32x4.load(cmax_p)
+                    let vrem_g = vrem * vguard
+                    let vd_lo = vyy_m - (vcmin - vone_i).to_f64x4()
+                    let vlo_skip = vd_lo.gt(vzero) & (vd_lo * vd_lo).gt(vrem_g)
+                    let vd_hi = (vcmax + vone_i).to_f64x4() - vyy_m
+                    let vhi_skip = vd_hi.gt(vzero) & (vd_hi * vd_hi).gt(vrem_g)
+                    let vneed = vpos & ~(vlo_skip & vhi_skip)
+                    if not vneed.any() { z += 4; continue }
+                    let vhalf = vpos.select(vrem, vzero).sqrt()
+                    let vlo_d = vyy_m - vhalf
+                    let vhi_d = vyy_m + vhalf
+                    let vlo_i = (vlo_d.floor().trunc_i32x4() + vone_i).max(vlow_y)
+                    let vhi_i = (vhi_d.ceil().trunc_i32x4() - vone_i).min(vhigh_y)
+                    let vpos32 = vpos.select(vm1, vzero).trunc_i32x4()
+                    let vvalid = (vhi_i + vone_i).gt(vlo_i) & vpos32
+                    let nmin = vcmin.min(vlo_i)
+                    let nmax = vcmax.max(vhi_i)
+                    vvalid.select(nmin, vcmin).store(cmin_p)
+                    vvalid.select(nmax, vcmax).store(cmax_p)
+                    z += 4
+                }
+                while z <= zhi {
+                    let dz = f64(z) + z_bias
+                    let rem = rem_x - dz * dz
+                    if rem <= 0.0 { z += 1; continue }
+                    let idx = usize.wrap(row_off + z)
+                    let cur_min = col_min.read_at(idx)
+                    let cur_max = col_max.read_at(idx)
+                    if cur_min != i32.MAX {
+                        let rem_guard = rem * 1.000001
+                        var lo_ok = cur_min <= lowest_y
+                        if not lo_ok {
+                            let d_lo = yy_m - f64(cur_min - 1)
+                            lo_ok = d_lo > 0.0 and d_lo * d_lo > rem_guard
+                        }
+                        if lo_ok {
+                            var hi_ok = cur_max >= highest_y
+                            if not hi_ok {
+                                let d_hi = f64(cur_max + 1) - yy_m
+                                hi_ok = d_hi > 0.0 and d_hi * d_hi > rem_guard
+                            }
+                            if hi_ok { z += 1; continue }
+                        }
+                    }
+                    let half_span = rem.sqrt()
+                    let lo_d = yy_m - half_span
+                    let hi_d = yy_m + half_span
+                    var y_lo = floor_i32(lo_d) + 1
+                    if y_lo < lowest_y { y_lo = lowest_y }
+                    let hi_i = floor_i32(hi_d)
+                    var y_hi = if f64(hi_i) < hi_d { hi_i } else { hi_i - 1 }
+                    if y_hi > highest_y { y_hi = highest_y }
+                    if y_lo <= y_hi {
+                        if y_lo < cur_min { col_min.write_at(idx, y_lo) }
+                        if y_hi > cur_max { col_max.write_at(idx, y_hi) }
+                    }
+                    z += 1
+                }
+                x += 1
+            }
+        }
+        touched_out.write_at(0usize, t_min_x)
+        touched_out.write_at(1usize, t_max_x)
+        touched_out.write_at(2usize, t_min_z)
+        touched_out.write_at(3usize, t_max_z)
+    }
+}
+
+@inline
+unsafe fn ore_xoro_next_float(xoro_io: *u64) -> f32 {
+    unsafe {
+        let s0 = xoro_io.read_at(0usize)
+        let s1 = xoro_io.read_at(1usize)
+        let sum = s0.wrapping_add(s1)
+        let res = ((sum << 17u64) | (sum >> 47u64)).wrapping_add(s0)
+        let t = s1 ^ s0
+        xoro_io.write_at(0usize, ((s0 << 49u64) | (s0 >> 15u64)) ^ t ^ (t << 21u64))
+        xoro_io.write_at(1usize, (t << 28u64) | (t >> 36u64))
+        return f32.nearest(i32.wrap(res >> 40u64)) * 5.9604645e-8f32
+    }
+}
+
+@inline
+unsafe fn ore_chunk_idx_is_air(
+    states_ptrs: *const usize, states_lens: *const usize,
+    flag_bits: *const u32, air_flag: u32,
+    cu: usize, idx: usize
+) -> bool {
+    unsafe {
+        if idx >= states_lens.read_at(cu) { return true }
+        let p = states_ptrs.read_at(cu).to_ptr<u16>()
+        return (flag_bits.read_at(usize(p.read_at(idx))) & air_flag) != 0u32
+    }
+}
+
+@inline
+unsafe fn ore_adj_air(
+    height: i32,
+    states_ptrs: *const usize, states_lens: *const usize,
+    flag_bits: *const u32, air_flag: u32,
+    cu: usize, sp: *const u16, cur_len: usize,
+    ry: i32, s_idx: usize, xl: usize, zl: usize
+) -> bool {
+    unsafe {
+        if ry <= 0 { return true }
+        if (flag_bits.read_at(usize(sp.read_at(s_idx - 256usize))) & air_flag) != 0u32 { return true }
+        if ry + 1 >= height { return true }
+        if s_idx + 256usize >= cur_len or (flag_bits.read_at(usize(sp.read_at(s_idx + 256usize))) & air_flag) != 0u32 { return true }
+        let ry_sh = usize.wrap(ry) << 8usize
+        if zl > 0usize {
+            if (flag_bits.read_at(usize(sp.read_at(s_idx - 16usize))) & air_flag) != 0u32 { return true }
+        } else if ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu - 3usize, ry_sh | (15usize << 4usize) | xl) {
+            return true
+        }
+        if zl < 15usize {
+            if s_idx + 16usize >= cur_len or (flag_bits.read_at(usize(sp.read_at(s_idx + 16usize))) & air_flag) != 0u32 { return true }
+        } else if ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu + 3usize, ry_sh | xl) {
+            return true
+        }
+        if xl > 0usize {
+            if (flag_bits.read_at(usize(sp.read_at(s_idx - 1usize))) & air_flag) != 0u32 { return true }
+        } else if ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu - 1usize, ry_sh | (zl << 4usize) | 15usize) {
+            return true
+        }
+        if xl < 15usize {
+            if s_idx + 1usize >= cur_len or (flag_bits.read_at(usize(sp.read_at(s_idx + 1usize))) & air_flag) != 0u32 { return true }
+        } else if ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu + 1usize, ry_sh | (zl << 4usize)) {
+            return true
+        }
+        return false
+    }
+}
+
+pub unsafe fn ore_vein_place(
+    col_min: *i32, col_max: *i32,
+    x_start: i32, z_start: i32, size_xz: i32,
+    t_min_x: i32, t_max_x: i32, t_min_z: i32, t_max_z: i32,
+    r_cx: i32, r_cz: i32, min_y: i32, height: i32,
+    states_ptrs: *const usize, states_lens: *const usize,
+    non_air_masks: *u64, non_air_ptrs: *const usize,
+    blocks_of: *const u16, blocks_of_len: usize,
+    flag_bits: *const u32, air_flag: u32,
+    n_targets: i32,
+    t_kind: *const u8, t_id: *const u32,
+    t_words_ptrs: *const usize, t_words_lens: *const usize,
+    t_state: *const u16, t_is_air: *const u8,
+    discard: f32, xoro_io: *u64, any_air_target: i32,
+    dirty_chunks_io: *u16
+) -> i32 {
+    unsafe {
+        var last_state = 0xFFFFFFFFu32
+        var last_hit = -1
+        var last_target_state = 0u16
+        var last_state_air = false
+        var last_target_air = false
+        var placed = 0
+        var dirty = dirty_chunks_io.read_at(0usize)
+
+        var gx = t_min_x
+        while gx <= t_max_x {
+            let x = x_start + gx
+            let cdx = u32.wrap((x >> 4) - r_cx + 1)
+            let row_off = gx * size_xz
+            if cdx >= 3u32 {
+                var gz = t_min_z
+                while gz <= t_max_z {
+                    let idx = usize.wrap(row_off + gz)
+                    if col_min.read_at(idx) != i32.MAX {
+                        col_min.write_at(idx, i32.MAX)
+                        col_max.write_at(idx, i32.MIN)
+                    }
+                    gz += 1
+                }
+                gx += 1
+                continue
+            }
+            let xl = usize.wrap(x & 15)
+            var gz = t_min_z
+            while gz <= t_max_z {
+                let idx = usize.wrap(row_off + gz)
+                let y_min = col_min.read_at(idx)
+                if y_min == i32.MAX { gz += 1; continue }
+                let y_max = col_max.read_at(idx)
+                col_min.write_at(idx, i32.MAX)
+                col_max.write_at(idx, i32.MIN)
+                let z = z_start + gz
+                let cdz = u32.wrap((z >> 4) - r_cz + 1)
+                if cdz >= 3u32 { gz += 1; continue }
+                let cu = usize(cdz * 3u32 + cdx)
+                let cur_len = states_lens.read_at(cu)
+                let sp = states_ptrs.read_at(cu).to_ptr<u16>()
+                var mask = non_air_masks.read_at(cu)
+                let na = non_air_ptrs.read_at(cu).to_ptr<i32>()
+                let zl = usize.wrap(z & 15)
+                let xz_off = (zl << 4usize) | xl
+                var col_placed = 0
+                var y = y_min
+                while y <= y_max {
+                    var ry = y - min_y
+                    let sec = u32.wrap(ry >> 4)
+                    if any_air_target == 0 and (mask & (1u64 << u64(sec))) == 0u64 {
+                        y = min_y + ((ry >> 4) + 1) * 16
+                        continue
+                    }
+                    var sec_end = min_y + ((ry >> 4) + 1) * 16 - 1
+                    if sec_end > y_max { sec_end = y_max }
+                    var s_idx = (usize.wrap(ry) << 8usize) | xz_off
+                    if s_idx >= cur_len {
+                        y = sec_end + 1
+                        continue
+                    }
+                    let sec_u = usize(sec)
+                    while y <= sec_end {
+                        if s_idx >= cur_len { break }
+                        let st = u32(sp.read_at(s_idx))
+                        if st != last_state {
+                            last_state = st
+                            last_hit = -1
+                            let blk = if usize(st) < blocks_of_len { u32(blocks_of.read_at(usize(st))) } else { 0xFFFFFFFFu32 }
+                            for ti in 0..usize.wrap(n_targets) {
+                                let tk = t_kind.read_at(ti)
+                                var matched = false
+                                if tk == 0u8 { matched = true }
+                                else if tk == 1u8 { matched = blk == t_id.read_at(ti) }
+                                else if tk == 2u8 { matched = st == t_id.read_at(ti) }
+                                else if tk == 3u8 {
+                                    let w = usize(blk >> 6u32)
+                                    if w < t_words_lens.read_at(ti) {
+                                        let wp = t_words_ptrs.read_at(ti).to_ptr<u64>()
+                                        matched = (wp.read_at(w) & (1u64 << u64(blk & 63u32))) != 0u64
+                                    }
+                                }
+                                if matched {
+                                    last_hit = i32.wrap(ti)
+                                    last_target_state = t_state.read_at(ti)
+                                    last_state_air = (flag_bits.read_at(usize(st)) & air_flag) != 0u32
+                                    last_target_air = t_is_air.read_at(ti) != 0u8
+                                    break
+                                }
+                            }
+                        }
+                        if last_hit >= 0 {
+                            var skip_air = false
+                            if discard > 0.0f32 {
+                                let check_air = discard >= 1.0f32 or ore_xoro_next_float(xoro_io) < discard
+                                if check_air and ore_adj_air(height, states_ptrs, states_lens, flag_bits, air_flag, cu, sp, cur_len, ry, s_idx, xl, zl) {
+                                    skip_air = true
+                                }
+                            }
+                            if not skip_air {
+                                sp.write_at(s_idx, last_target_state)
+                                if last_state_air and not last_target_air {
+                                    na.write_at(sec_u, na.read_at(sec_u) + 1)
+                                    mask |= 1u64 << u64(sec)
+                                } else if not last_state_air and last_target_air {
+                                    let rem = na.read_at(sec_u) - 1
+                                    na.write_at(sec_u, rem)
+                                    if rem == 0 { mask &= ~(1u64 << u64(sec)) }
+                                }
+                                col_placed += 1
+                            }
+                        }
+                        y += 1
+                        ry += 1
+                        s_idx += 256usize
+                    }
+                }
+                if col_placed > 0 {
+                    non_air_masks.write_at(cu, mask)
+                    dirty |= u16.wrap(1u32 << u32.wrap(cu))
+                    placed += col_placed
+                }
+                gz += 1
+            }
+            gx += 1
+        }
+        dirty_chunks_io.write_at(0usize, dirty)
+        return placed
+    }
+}
+
+struct PredRegionCtx {
+    r_cx: i32
+    r_cz: i32
+    r_min_y: i32
+    r_height: i32
+    ctx_min_y: i32
+    ctx_depth: i32
+    ctx_sea: i32
+    air_state: u32
+    void_air_state: u32
+    states_ptrs: *const usize
+    states_lens: *const usize
+    non_air_masks: *const u64
+    imposters: *const u8
+    hm_ptrs: *const usize
+    blocks_of: *const u16
+    blocks_of_len: usize
+    facts: *const u32
+    state_entries: *const u32
+    fluids: *const u8
+    solid_flag: u32
+    replaceable_flag: u32
+    fluid_source_flag: u32
+}
+
+struct PredProg {
+    ops: *const u8
+    dxs: *const i32
+    dys: *const i32
+    dzs: *const i32
+    as_p: *const i32
+    bs_p: *const i32
+    cs_p: *const i32
+    ds_p: *const i32
+    kids: *const u32
+    set_ptrs: *const usize
+    set_lens: *const usize
+}
+
+@inline
+unsafe fn pred_read_state(rc: PredRegionCtx, bx: i32, by: i32, bz: i32) -> (bool, u32) {
+    let cdx = u32.wrap((bx >> 4) - rc.r_cx + 1)
+    let cdz = u32.wrap((bz >> 4) - rc.r_cz + 1)
+    if cdx >= 3u32 or cdz >= 3u32 { return (false, 0u32) }
+    let ry = by - rc.r_min_y
+    if u32.wrap(ry) >= u32.wrap(rc.r_height) {
+        return (true, rc.void_air_state)
+    }
+    let c = usize(cdz * 3u32 + cdx)
+    let sec = u32.wrap(ry >> 4)
+    unsafe {
+        if (rc.non_air_masks.read_at(c) & (1u64 << u64(sec))) == 0u64 {
+            return (true, rc.air_state)
+        }
+        let idx = (usize.wrap(ry) << 8usize) | (usize.wrap(bz & 15) << 4usize) | usize.wrap(bx & 15)
+        if idx >= rc.states_lens.read_at(c) {
+            return (true, rc.air_state)
+        }
+        let sp = rc.states_ptrs.read_at(c).to_ptr<u16>()
+        return (true, u32(sp.read_at(idx)))
+    }
+}
+
+@inline
+unsafe fn pred_in_set(rc: PredRegionCtx, st: u32, words_ptr: usize, words_len: usize) -> bool {
+    if usize(st) >= rc.blocks_of_len { return false }
+    unsafe {
+        let blk = u32(rc.blocks_of.read_at(usize(st)))
+        let w = usize(blk >> 6u32)
+        if w >= words_len { return false }
+        let wp = words_ptr.to_ptr<u64>()
+        return (wp.read_at(w) & (1u64 << u64(blk & 63u32))) != 0u64
+    }
+}
+
+@inline
+fn pred_resolve_anchor(rc: PredRegionCtx, kind: i32, val: i32) -> i32 {
+    if kind == 0 { return val }
+    if kind == 1 { return rc.ctx_min_y + val }
+    if kind == 2 { return rc.ctx_depth - 1 + rc.ctx_min_y - val }
+    return rc.ctx_sea + val
+}
+
+@inline
+unsafe fn pred_eval_leaf(rc: PredRegionCtx, pp: PredProg, node: u32, op: u8, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let nu = usize(node)
+        if op == 1u8 {
+            let (ok_r, st) = pred_read_state(rc, x + pp.dxs.read_at(nu), y + pp.dys.read_at(nu), z + pp.dzs.read_at(nu))
+            if not ok_r { return -1 }
+            let cw = pp.cs_p.read_at(nu)
+            if cw >= 0 {
+                if usize(st) >= rc.blocks_of_len { return 0 }
+                let blk = u32(rc.blocks_of.read_at(usize(st)))
+                if i32.wrap(blk >> 6u32) != cw { return 0 }
+                let mask = u64(u32.wrap(pp.bs_p.read_at(nu))) | (u64(u32.wrap(pp.ds_p.read_at(nu))) << 32u64)
+                return if (mask & (1u64 << u64(blk & 63u32))) != 0u64 { 1 } else { 0 }
+            }
+            if cw == -2 { return 0 }
+            let si = usize(u32.wrap(pp.as_p.read_at(nu)))
+            return if pred_in_set(rc, st, pp.set_ptrs.read_at(si), pp.set_lens.read_at(si)) { 1 } else { 0 }
+        }
+        if op == 2u8 {
+            let (ok_r, st) = pred_read_state(rc, x + pp.dxs.read_at(nu), y + pp.dys.read_at(nu), z + pp.dzs.read_at(nu))
+            if not ok_r { return -1 }
+            return if (rc.facts.read_at(usize(st)) & rc.replaceable_flag) != 0u32 { 1 } else { 0 }
+        }
+        if op == 3u8 {
+            let (ok_r, st) = pred_read_state(rc, x + pp.dxs.read_at(nu), y + pp.dys.read_at(nu), z + pp.dzs.read_at(nu))
+            if not ok_r { return -1 }
+            return if (rc.facts.read_at(usize(st)) & rc.solid_flag) != 0u32 { 1 } else { 0 }
+        }
+        if op == 0u8 { return 1 }
+        if op == 4u8 { return if u32.wrap(y + pp.dys.read_at(nu) - rc.r_min_y) < u32.wrap(rc.r_height) { 1 } else { 0 } }
+        let lo = pred_resolve_anchor(rc, pp.dxs.read_at(nu), pp.dys.read_at(nu))
+        let hi = pred_resolve_anchor(rc, pp.dzs.read_at(nu), pp.as_p.read_at(nu))
+        return if y >= lo and y <= hi { 1 } else { 0 }
+    }
+}
+
+@inline
+unsafe fn pred_eval_inline(rc: PredRegionCtx, pp: PredProg, node: u32, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let op = pp.ops.read_at(usize(node))
+        if op <= 5u8 { return pred_eval_leaf(rc, pp, node, op, x, y, z) }
+        return pred_eval_rec(rc, pp, node, x, y, z)
+    }
+}
+
+unsafe fn pred_eval_rec(rc: PredRegionCtx, pp: PredProg, node: u32, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let nu = usize(node)
+        let op = pp.ops.read_at(nu)
+        if op <= 5u8 { return pred_eval_leaf(rc, pp, node, op, x, y, z) }
+        if op == 6u8 {
+            let ch = u32.wrap(pp.as_p.read_at(nu))
+            let cop = pp.ops.read_at(usize(ch))
+            let r = if cop <= 5u8 { pred_eval_leaf(rc, pp, ch, cop, x, y, z) } else { pred_eval_rec(rc, pp, ch, x, y, z) }
+            if r < 0 { return r }
+            return if r == 0 { 1 } else { 0 }
+        }
+        if op == 7u8 {
+            let off = usize(u32.wrap(pp.as_p.read_at(nu)))
+            let len = usize(u32.wrap(pp.bs_p.read_at(nu)))
+            let kp = pp.kids.add(off)
+            for i in 0..len {
+                let ch = kp.read_at(i)
+                let cop = pp.ops.read_at(usize(ch))
+                let r = if cop <= 5u8 { pred_eval_leaf(rc, pp, ch, cop, x, y, z) } else { pred_eval_rec(rc, pp, ch, x, y, z) }
+                if r <= 0 { return r }
+            }
+            return 1
+        }
+        if op == 8u8 {
+            let off = usize(u32.wrap(pp.as_p.read_at(nu)))
+            let len = usize(u32.wrap(pp.bs_p.read_at(nu)))
+            let kp = pp.kids.add(off)
+            for i in 0..len {
+                let ch = kp.read_at(i)
+                let cop = pp.ops.read_at(usize(ch))
+                let r = if cop <= 5u8 { pred_eval_leaf(rc, pp, ch, cop, x, y, z) } else { pred_eval_rec(rc, pp, ch, x, y, z) }
+                if r != 0 { return r }
+            }
+            return 0
+        }
+        if op == 9u8 {
+            let min_x = pp.dxs.read_at(nu)
+            let min_y = pp.dys.read_at(nu)
+            let min_z = pp.dzs.read_at(nu)
+            let max_x = pp.as_p.read_at(nu)
+            let max_y = pp.bs_p.read_at(nu)
+            let max_z = pp.cs_p.read_at(nu)
+            let child = u32.wrap(pp.ds_p.read_at(nu))
+            let chu = usize(child)
+            let cop = pp.ops.read_at(chu)
+            if cop == 1u8 or cop == 2u8 {
+                let bx0 = x + min_x + pp.dxs.read_at(chu)
+                let bx1 = x + max_x + pp.dxs.read_at(chu)
+                let bz0 = z + min_z + pp.dzs.read_at(chu)
+                let bz1 = z + max_z + pp.dzs.read_at(chu)
+                let by0 = y + min_y + pp.dys.read_at(chu)
+                let by1 = y + max_y + pp.dys.read_at(chu)
+                if u32.wrap((bx0 >> 4) - rc.r_cx + 1) < 3u32 and u32.wrap((bx1 >> 4) - rc.r_cx + 1) < 3u32 and u32.wrap((bz0 >> 4) - rc.r_cz + 1) < 3u32 and u32.wrap((bz1 >> 4) - rc.r_cz + 1) < 3u32 {
+                    let si = usize(u32.wrap(pp.as_p.read_at(chu)))
+                    let air_ok = if cop == 1u8 { pred_in_set(rc, rc.air_state, pp.set_ptrs.read_at(si), pp.set_lens.read_at(si)) } else { (rc.facts.read_at(usize(rc.air_state)) & rc.replaceable_flag) != 0u32 }
+                    let void_ok = if cop == 1u8 { pred_in_set(rc, rc.void_air_state, pp.set_ptrs.read_at(si), pp.set_lens.read_at(si)) } else { (rc.facts.read_at(usize(rc.void_air_state)) & rc.replaceable_flag) != 0u32 }
+                    var bx = bx0
+                    while bx <= bx1 {
+                        let cdx = u32.wrap((bx >> 4) - rc.r_cx + 1)
+                        let xl = usize.wrap(bx & 15)
+                        var bz = bz0
+                        while bz <= bz1 {
+                            let cdz = u32.wrap((bz >> 4) - rc.r_cz + 1)
+                            let c = usize(cdz * 3u32 + cdx)
+                            let mask = rc.non_air_masks.read_at(c)
+                            let cur_len = rc.states_lens.read_at(c)
+                            let sp = rc.states_ptrs.read_at(c).to_ptr<u16>()
+                            let xz_off = (usize.wrap(bz & 15) << 4usize) | xl
+                            var by = by0
+                            while by <= by1 {
+                                let ry = by - rc.r_min_y
+                                if u32.wrap(ry) >= u32.wrap(rc.r_height) {
+                                    if not void_ok { return 0 }
+                                } else {
+                                    let sec = u32.wrap(ry >> 4)
+                                    if (mask & (1u64 << u64(sec))) == 0u64 {
+                                        if not air_ok { return 0 }
+                                    } else {
+                                        let idx = (usize.wrap(ry) << 8usize) | xz_off
+                                        let st = if idx < cur_len { u32(sp.read_at(idx)) } else { rc.air_state }
+                                        let matched = if cop == 1u8 { pred_in_set(rc, st, pp.set_ptrs.read_at(si), pp.set_lens.read_at(si)) } else { (rc.facts.read_at(usize(st)) & rc.replaceable_flag) != 0u32 }
+                                        if not matched { return 0 }
+                                    }
+                                }
+                                by += 1
+                            }
+                            bz += 1
+                        }
+                        bx += 1
+                    }
+                    return 1
+                }
+            }
+            var ox = min_x
+            while ox <= max_x {
+                var oz = min_z
+                while oz <= max_z {
+                    var oy = min_y
+                    while oy <= max_y {
+                        let r = pred_eval_rec(rc, pp, child, x + ox, y + oy, z + oz)
+                        if r <= 0 { return r }
+                        oy += 1
+                    }
+                    oz += 1
+                }
+                ox += 1
+            }
+            return 1
+        }
+        if op == 10u8 {
+            let cdx = u32.wrap((x >> 4) - rc.r_cx + 1)
+            let cdz = u32.wrap((z >> 4) - rc.r_cz + 1)
+            if cdx >= 3u32 or cdz >= 3u32 { return -1 }
+            let c = usize(cdz * 3u32 + cdx)
+            let col = usize.wrap((x & 15) + (z & 15) * 16)
+            let kind = pp.as_p.read_at(nu)
+            let hptr = rc.hm_ptrs.read_at(c * 6usize + usize.wrap(kind))
+            if hptr != 0usize {
+                return if y < hptr.to_ptr<i32>().read_at(col) { 1 } else { 0 }
+            }
+            if rc.imposters.read_at(c) != 0u8 { return -1 }
+            let hmask = 1u32 << (24u32 + u32.wrap(kind))
+            if (rc.state_entries.read_at(usize(rc.air_state)) & hmask) != 0u32 { return -1 }
+            let mask = rc.non_air_masks.read_at(c)
+            if mask == 0u64 { return if y < rc.r_min_y { 1 } else { 0 } }
+            var top_sec = 63 - mask.leading_zeros()
+            let max_sec = (rc.r_height >> 4) - 1
+            if top_sec > max_sec { top_sec = max_sec }
+            let sp = rc.states_ptrs.read_at(c).to_ptr<u16>()
+            let cur_len = rc.states_lens.read_at(c)
+            let xz_off = (usize.wrap(z & 15) << 4usize) | usize.wrap(x & 15)
+            var h = rc.r_min_y
+            var sec = top_sec
+            while sec >= 0 {
+                if (mask & (1u64 << u64.wrap(sec))) == 0u64 { sec -= 1; continue }
+                let ry_top = sec * 16 + 15
+                var idx = (usize.wrap(ry_top) << 8usize) | xz_off
+                if idx >= cur_len { sec -= 1; continue }
+                var k = 15
+                while k >= 0 {
+                    let st = u32(sp.read_at(idx))
+                    if (rc.state_entries.read_at(usize(st)) & hmask) != 0u32 {
+                        h = rc.r_min_y + sec * 16 + k + 1
+                        return if y < h { 1 } else { 0 }
+                    }
+                    if k > 0 { idx -= 256usize }
+                    k -= 1
+                }
+                sec -= 1
+            }
+            return if y < h { 1 } else { 0 }
+        }
+        if op == 11u8 {
+            let (ok_r, st) = pred_read_state(rc, x + pp.dxs.read_at(nu), y + pp.dys.read_at(nu), z + pp.dzs.read_at(nu))
+            if not ok_r { return -1 }
+            let fb = rc.fluids.read_at(usize(st))
+            let fl = (u32(fb) >> 4u32) & 7u32
+            if (u32.wrap(pp.as_p.read_at(nu)) & (1u32 << fl)) == 0u32 { return 0 }
+            let flags = pp.bs_p.read_at(nu)
+            if (flags & 1) != 0 { return 0 }
+            if (flags & 2) != 0 and fl == 0u32 { return 0 }
+            if (flags & 4) != 0 {
+                let is_src = (u32(fb) & rc.fluid_source_flag) != 0u32
+                let want_src = (flags & 8) != 0
+                if is_src != want_src { return 0 }
+            }
+            let amt = i32(fb & 15u8)
+            if (flags & 16) != 0 and amt < pp.cs_p.read_at(nu) { return 0 }
+            if (flags & 32) != 0 and amt > pp.ds_p.read_at(nu) { return 0 }
+            return 1
+        }
+        return -1
+    }
+}
+
+pub unsafe fn test_pred_region(
+    r_cx: i32, r_cz: i32, r_min_y: i32, r_height: i32,
+    ctx_min_y: i32, ctx_depth: i32, ctx_sea: i32,
+    air_state: u32, void_air_state: u32,
+    states_ptrs: *const usize, states_lens: *const usize,
+    non_air_masks: *const u64, imposters: *const u8,
+    hm_ptrs: *const usize,
+    blocks_of: *const u16, blocks_of_len: usize,
+    facts: *const u32, state_entries: *const u32, fluids: *const u8,
+    solid_flag: u32, replaceable_flag: u32, fluid_source_flag: u32,
+    ops: *const u8, dxs: *const i32, dys: *const i32, dzs: *const i32,
+    as_p: *const i32, bs_p: *const i32, cs_p: *const i32, ds_p: *const i32,
+    kids: *const u32, set_ptrs: *const usize, set_lens: *const usize,
+    root: u32, x: i32, y: i32, z: i32
+) -> i32 {
+    unsafe {
+        let rc = PredRegionCtx {
+            r_cx: r_cx, r_cz: r_cz, r_min_y: r_min_y, r_height: r_height,
+            ctx_min_y: ctx_min_y, ctx_depth: ctx_depth, ctx_sea: ctx_sea,
+            air_state: air_state, void_air_state: void_air_state,
+            states_ptrs: states_ptrs, states_lens: states_lens,
+            non_air_masks: non_air_masks, imposters: imposters, hm_ptrs: hm_ptrs,
+            blocks_of: blocks_of, blocks_of_len: blocks_of_len,
+            facts: facts, state_entries: state_entries, fluids: fluids,
+            solid_flag: solid_flag, replaceable_flag: replaceable_flag, fluid_source_flag: fluid_source_flag,
+        }
+        let pp = PredProg {
+            ops: ops, dxs: dxs, dys: dys, dzs: dzs,
+            as_p: as_p, bs_p: bs_p, cs_p: cs_p, ds_p: ds_p,
+            kids: kids, set_ptrs: set_ptrs, set_lens: set_lens,
+        }
+        return pred_eval_inline(rc, pp, root, x, y, z)
+    }
+}
+
+unsafe fn pred_air_summary(rc: PredRegionCtx, pp: PredProg, node: u32, min_dy: mut i32, max_dy: mut i32) -> i32 {
+    unsafe {
+        let nu = usize(node)
+        let op = pp.ops.read_at(nu)
+        if op == 0u8 { return 1 }
+        if op <= 3u8 {
+            if pp.dxs.read_at(nu) != 0 or pp.dzs.read_at(nu) != 0 { return -1 }
+            let dy = pp.dys.read_at(nu)
+            if dy < min_dy { min_dy = dy }
+            if dy > max_dy { max_dy = dy }
+            if op == 1u8 {
+                let si = usize(u32.wrap(pp.as_p.read_at(nu)))
+                return if pred_in_set(rc, rc.air_state, pp.set_ptrs.read_at(si), pp.set_lens.read_at(si)) { 1 } else { 0 }
+            }
+            if op == 2u8 { return if (rc.facts.read_at(usize(rc.air_state)) & rc.replaceable_flag) != 0u32 { 1 } else { 0 } }
+            return if (rc.facts.read_at(usize(rc.air_state)) & rc.solid_flag) != 0u32 { 1 } else { 0 }
+        }
+        if op == 6u8 {
+            let r = pred_air_summary(rc, pp, u32.wrap(pp.as_p.read_at(nu)), mut min_dy, mut max_dy)
+            return if r < 0 { -1 } else if r == 0 { 1 } else { 0 }
+        }
+        if op == 7u8 {
+            let off = usize(u32.wrap(pp.as_p.read_at(nu)))
+            let len = usize(u32.wrap(pp.bs_p.read_at(nu)))
+            let kp = pp.kids.add(off)
+            var all_t = 1
+            for i in 0..len {
+                let r = pred_air_summary(rc, pp, kp.read_at(i), mut min_dy, mut max_dy)
+                if r < 0 { return -1 }
+                if r == 0 { all_t = 0 }
+            }
+            return all_t
+        }
+        if op == 8u8 {
+            let off = usize(u32.wrap(pp.as_p.read_at(nu)))
+            let len = usize(u32.wrap(pp.bs_p.read_at(nu)))
+            let kp = pp.kids.add(off)
+            var any_t = 0
+            for i in 0..len {
+                let r = pred_air_summary(rc, pp, kp.read_at(i), mut min_dy, mut max_dy)
+                if r < 0 { return -1 }
+                if r != 0 { any_t = 1 }
+            }
+            return any_t
+        }
+        return -1
+    }
+}
+
+@inline
+unsafe fn col_read_st(
+    by_val: i32, r_min_y: i32, r_height: i32,
+    void_air_state: u32, air_state: u32,
+    mask: u64, cur_len: usize, xz_off: usize, sp: *const u16
+) -> u32 {
+    let ry = by_val - r_min_y
+    if u32.wrap(ry) >= u32.wrap(r_height) { return void_air_state }
+    if (mask & (1u64 << u64.wrap(ry >> 4))) == 0u64 { return air_state }
+    let idx = (usize.wrap(ry) << 8usize) | xz_off
+    unsafe { return if idx < cur_len { u32(sp.read_at(idx)) } else { air_state } }
+}
+
+@inline
+unsafe fn col_test(
+    rc: PredRegionCtx, op: u8, wp: usize, wl: usize,
+    st: u32, last_s: mut u32, last_o: mut i32
+) -> i32 {
+    if op == 0u8 { return 1 }
+    if st == last_s { return last_o }
+    unsafe {
+        let res = if op == 1u8 {
+            if pred_in_set(rc, st, wp, wl) { 1 } else { 0 }
+        } else if op == 2u8 {
+            if (rc.facts.read_at(usize(st)) & rc.replaceable_flag) != 0u32 { 1 } else { 0 }
+        } else {
+            if (rc.facts.read_at(usize(st)) & rc.solid_flag) != 0u32 { 1 } else { 0 }
+        }
+        last_s = st
+        last_o = res
+        return res
+    }
+}
+
+unsafe fn env_scan_core(
+    rc: PredRegionCtx,
+    pa: PredProg, a_root: u32,
+    pt: PredProg, t_root: u32,
+    x: i32, y: i32, z: i32, direction: i32, max_steps: i32,
+    out_y: *i32
+) -> i32 {
+    unsafe {
+        let a_ru = usize(a_root)
+        let t_ru = usize(t_root)
+        let a_op = pa.ops.read_at(a_ru)
+        let t_op = pt.ops.read_at(t_ru)
+        if a_op <= 3u8 and t_op <= 3u8 and (direction == 1 or direction == -1) {
+            let a_dx = if a_op == 0u8 { 0 } else { pa.dxs.read_at(a_ru) }
+            let a_dz = if a_op == 0u8 { 0 } else { pa.dzs.read_at(a_ru) }
+            let t_dx = if t_op == 0u8 { 0 } else { pt.dxs.read_at(t_ru) }
+            let t_dz = if t_op == 0u8 { 0 } else { pt.dzs.read_at(t_ru) }
+            if a_dx == 0 and a_dz == 0 and t_dx == 0 and t_dz == 0 {
+                let cdx = u32.wrap((x >> 4) - rc.r_cx + 1)
+                let cdz = u32.wrap((z >> 4) - rc.r_cz + 1)
+                if cdx < 3u32 and cdz < 3u32 {
+                    let c = usize(cdz * 3u32 + cdx)
+                    let sp = rc.states_ptrs.read_at(c).to_ptr<u16>()
+                    let cur_len = rc.states_lens.read_at(c)
+                    let mask = rc.non_air_masks.read_at(c)
+                    let xz_off = (usize.wrap(z & 15) << 4usize) | usize.wrap(x & 15)
+                    let a_dy = if a_op == 0u8 { 0 } else { pa.dys.read_at(a_ru) }
+                    let t_dy = if t_op == 0u8 { 0 } else { pt.dys.read_at(t_ru) }
+                    let a_wp = if a_op == 1u8 { pa.set_ptrs.read_at(usize(u32.wrap(pa.as_p.read_at(a_ru)))) } else { 0usize }
+                    let a_wl = if a_op == 1u8 { pa.set_lens.read_at(usize(u32.wrap(pa.as_p.read_at(a_ru)))) } else { 0usize }
+                    let t_wp = if t_op == 1u8 { pt.set_ptrs.read_at(usize(u32.wrap(pt.as_p.read_at(t_ru)))) } else { 0usize }
+                    let t_wl = if t_op == 1u8 { pt.set_lens.read_at(usize(u32.wrap(pt.as_p.read_at(t_ru)))) } else { 0usize }
+                    let a_air_ok = if a_op == 0u8 { 1 } else if a_op == 1u8 { if pred_in_set(rc, rc.air_state, a_wp, a_wl) { 1 } else { 0 } } else if a_op == 2u8 { if (rc.facts.read_at(usize(rc.air_state)) & rc.replaceable_flag) != 0u32 { 1 } else { 0 } } else { if (rc.facts.read_at(usize(rc.air_state)) & rc.solid_flag) != 0u32 { 1 } else { 0 } }
+                    let t_air_ok = if t_op == 0u8 { 1 } else if t_op == 1u8 { if pred_in_set(rc, rc.air_state, t_wp, t_wl) { 1 } else { 0 } } else if t_op == 2u8 { if (rc.facts.read_at(usize(rc.air_state)) & rc.replaceable_flag) != 0u32 { 1 } else { 0 } } else { if (rc.facts.read_at(usize(rc.air_state)) & rc.solid_flag) != 0u32 { 1 } else { 0 } }
+                    var last_sa = rc.air_state
+                    var last_st = rc.air_state
+                    var last_oa = a_air_ok
+                    var last_ot = t_air_ok
+                    var py = y
+                    var ra = 1
+                    if a_op != 0u8 {
+                        let st = col_read_st(py + a_dy, rc.r_min_y, rc.r_height, rc.void_air_state, rc.air_state, mask, cur_len, xz_off, sp)
+                        ra = col_test(rc, a_op, a_wp, a_wl, st, mut last_sa, mut last_oa)
+                    }
+                    if ra <= 0 { return ra }
+                    var step = 0
+                    while step < max_steps {
+                        if a_air_ok != 0 and t_air_ok == 0 {
+                            let rya = py + a_dy - rc.r_min_y
+                            let ryt = py + t_dy - rc.r_min_y
+                            if u32.wrap(rya) < u32.wrap(rc.r_height) and u32.wrap(ryt) < u32.wrap(rc.r_height) and (a_op == 0u8 or (mask & (1u64 << u64.wrap(rya >> 4))) == 0u64) and (mask & (1u64 << u64.wrap(ryt >> 4))) == 0u64 {
+                                let ryp = py - rc.r_min_y
+                                if u32.wrap(ryp) < u32.wrap(rc.r_height) {
+                                    var skip = max_steps - step
+                                    let rem_t = if direction == 1 { 15 - (ryt & 15) } else { ryt & 15 }
+                                    if rem_t < skip { skip = rem_t }
+                                    if a_op != 0u8 {
+                                        let rem_a = if direction == 1 { 15 - (rya & 15) } else { rya & 15 }
+                                        if rem_a < skip { skip = rem_a }
+                                    }
+                                    let rem_h = if direction == 1 { rc.r_height - 1 - ryp } else { ryp }
+                                    if rem_h < skip { skip = rem_h }
+                                    if skip >= 1 {
+                                        py += direction * skip
+                                        step += skip
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        var rt = 1
+                        if t_op != 0u8 {
+                            let st = col_read_st(py + t_dy, rc.r_min_y, rc.r_height, rc.void_air_state, rc.air_state, mask, cur_len, xz_off, sp)
+                            rt = col_test(rc, t_op, t_wp, t_wl, st, mut last_st, mut last_ot)
+                        }
+                        if rt > 0 {
+                            out_y.write_at(0usize, py)
+                            return 1
+                        }
+                        py += direction
+                        if u32.wrap(py - rc.r_min_y) >= u32.wrap(rc.r_height) { return 0 }
+                        if a_op != 0u8 {
+                            let st = col_read_st(py + a_dy, rc.r_min_y, rc.r_height, rc.void_air_state, rc.air_state, mask, cur_len, xz_off, sp)
+                            ra = col_test(rc, a_op, a_wp, a_wl, st, mut last_sa, mut last_oa)
+                            if ra == 0 { break }
+                        }
+                        step += 1
+                    }
+                    var rt = 1
+                    if t_op != 0u8 {
+                        let st = col_read_st(py + t_dy, rc.r_min_y, rc.r_height, rc.void_air_state, rc.air_state, mask, cur_len, xz_off, sp)
+                        rt = col_test(rc, t_op, t_wp, t_wl, st, mut last_st, mut last_ot)
+                    }
+                    if rt > 0 {
+                        out_y.write_at(0usize, py)
+                        return 1
+                    }
+                    return 0
+                }
+            }
+        }
+        var can_air_skip = false
+        var air_min_dy = 0
+        var air_max_dy = 0
+        var air_mask = 0u64
+        if direction == 1 or direction == -1 {
+            let cdx = u32.wrap((x >> 4) - rc.r_cx + 1)
+            let cdz = u32.wrap((z >> 4) - rc.r_cz + 1)
+            if cdx < 3u32 and cdz < 3u32 {
+                var mdy = 0
+                var xdy = 0
+                let aa = pred_air_summary(rc, pa, a_root, mut mdy, mut xdy)
+                let tt = pred_air_summary(rc, pt, t_root, mut mdy, mut xdy)
+                if aa == 1 and tt == 0 and (xdy - mdy) <= 15 {
+                    can_air_skip = true
+                    air_min_dy = mdy
+                    air_max_dy = xdy
+                    air_mask = rc.non_air_masks.read_at(usize(cdz * 3u32 + cdx))
+                }
+            }
+        }
+        var py = y
+        var ra = pred_eval_inline(rc, pa, a_root, x, py, z)
+        if ra <= 0 { return ra }
+        var step = 0
+        while step < max_steps {
+            if can_air_skip {
+                let rlo = py + air_min_dy - rc.r_min_y
+                let rhi = py + air_max_dy - rc.r_min_y
+                let ryp = py - rc.r_min_y
+                if u32.wrap(rlo) < u32.wrap(rc.r_height) and u32.wrap(rhi) < u32.wrap(rc.r_height) and u32.wrap(ryp) < u32.wrap(rc.r_height) {
+                    let s0 = u32.wrap(rlo >> 4)
+                    let s1 = u32.wrap(rhi >> 4)
+                    if (air_mask & (1u64 << u64(s0))) == 0u64 and (air_mask & (1u64 << u64(s1))) == 0u64 {
+                        var skip = max_steps - step
+                        let rem_b = if direction == 1 { 15 - (rhi & 15) } else { rlo & 15 }
+                        let rem_h = if direction == 1 { rc.r_height - 1 - ryp } else { ryp }
+                        if rem_b < skip { skip = rem_b }
+                        if rem_h < skip { skip = rem_h }
+                        if skip >= 1 {
+                            py += direction * skip
+                            step += skip
+                            continue
+                        }
+                    }
+                }
+            }
+            let rt = pred_eval_inline(rc, pt, t_root, x, py, z)
+            if rt < 0 { return -1 }
+            if rt > 0 {
+                out_y.write_at(0usize, py)
+                return 1
+            }
+            py += direction
+            if u32.wrap(py - rc.r_min_y) >= u32.wrap(rc.r_height) { return 0 }
+            ra = pred_eval_inline(rc, pa, a_root, x, py, z)
+            if ra < 0 { return -1 }
+            if ra == 0 { break }
+            step += 1
+        }
+        let rt = pred_eval_inline(rc, pt, t_root, x, py, z)
+        if rt < 0 { return -1 }
+        if rt > 0 {
+            out_y.write_at(0usize, py)
+            return 1
+        }
+        return 0
+    }
+}
+
+pub unsafe fn env_scan_region(
+    r_cx: i32, r_cz: i32, r_min_y: i32, r_height: i32,
+    ctx_min_y: i32, ctx_depth: i32, ctx_sea: i32,
+    air_state: u32, void_air_state: u32,
+    states_ptrs: *const usize, states_lens: *const usize,
+    non_air_masks: *const u64, imposters: *const u8,
+    hm_ptrs: *const usize,
+    blocks_of: *const u16, blocks_of_len: usize,
+    facts: *const u32, state_entries: *const u32, fluids: *const u8,
+    solid_flag: u32, replaceable_flag: u32, fluid_source_flag: u32,
+    a_ops: *const u8, a_dxs: *const i32, a_dys: *const i32, a_dzs: *const i32,
+    a_as: *const i32, a_bs: *const i32, a_cs: *const i32, a_ds: *const i32,
+    a_kids: *const u32, a_set_ptrs: *const usize, a_set_lens: *const usize, a_root: u32,
+    t_ops: *const u8, t_dxs: *const i32, t_dys: *const i32, t_dzs: *const i32,
+    t_as: *const i32, t_bs: *const i32, t_cs: *const i32, t_ds: *const i32,
+    t_kids: *const u32, t_set_ptrs: *const usize, t_set_lens: *const usize, t_root: u32,
+    x: i32, y: i32, z: i32, direction: i32, max_steps: i32,
+    out_y: *i32
+) -> i32 {
+    unsafe {
+        let rc = PredRegionCtx {
+            r_cx: r_cx, r_cz: r_cz, r_min_y: r_min_y, r_height: r_height,
+            ctx_min_y: ctx_min_y, ctx_depth: ctx_depth, ctx_sea: ctx_sea,
+            air_state: air_state, void_air_state: void_air_state,
+            states_ptrs: states_ptrs, states_lens: states_lens,
+            non_air_masks: non_air_masks, imposters: imposters, hm_ptrs: hm_ptrs,
+            blocks_of: blocks_of, blocks_of_len: blocks_of_len,
+            facts: facts, state_entries: state_entries, fluids: fluids,
+            solid_flag: solid_flag, replaceable_flag: replaceable_flag, fluid_source_flag: fluid_source_flag,
+        }
+        let pa = PredProg {
+            ops: a_ops, dxs: a_dxs, dys: a_dys, dzs: a_dzs,
+            as_p: a_as, bs_p: a_bs, cs_p: a_cs, ds_p: a_ds,
+            kids: a_kids, set_ptrs: a_set_ptrs, set_lens: a_set_lens,
+        }
+        let pt = PredProg {
+            ops: t_ops, dxs: t_dxs, dys: t_dys, dzs: t_dzs,
+            as_p: t_as, bs_p: t_bs, cs_p: t_cs, ds_p: t_ds,
+            kids: t_kids, set_ptrs: t_set_ptrs, set_lens: t_set_lens,
+        }
+        return env_scan_core(rc, pa, a_root, pt, t_root, x, y, z, direction, max_steps, out_y)
+    }
+}
+
+@inline
+fn place_xoro_next_raw(lo: mut u64, hi: mut u64) -> u64 {
+    let s0 = lo
+    var s1 = hi
+    let sum = s0.wrapping_add(s1)
+    let res = ((sum << 17u64) | (sum >> 47u64)).wrapping_add(s0)
+    s1 ^= s0
+    lo = ((s0 << 49u64) | (s0 >> 15u64)) ^ s1 ^ (s1 << 21u64)
+    hi = (s1 << 28u64) | (s1 >> 36u64)
+    return res
+}
+
+@inline
+fn place_bits_int_below(lo: mut u64, hi: mut u64, bound: i32) -> i32 {
+    if (bound & 0.wrapping_sub(bound)) == bound {
+        let n31 = i32.wrap(place_xoro_next_raw(mut lo, mut hi) >> 33u64)
+        return i32.wrap((i64(bound) * i64(n31)) >> 31)
+    }
+    loop {
+        let sample = i32.wrap(place_xoro_next_raw(mut lo, mut hi) >> 33u64)
+        let n = sample % bound
+        if i32.wrap(u32.wrap(sample).wrapping_sub(u32.wrap(n)).wrapping_add(u32.wrap(bound - 1))) >= 0 { return n }
+    }
+}
+
+@inline
+fn place_bits_float(lo: mut u64, hi: mut u64) -> f32 {
+    return f32.nearest(i32.wrap(place_xoro_next_raw(mut lo, mut hi) >> 40u64)) * 5.9604645e-8f32
+}
+
+@inline
+fn place_next_in(lo: mut u64, hi: mut u64, mn: i32, mx: i32) -> i32 {
+    if mn >= mx { return mn }
+    return place_bits_int_below(mut lo, mut hi, i32.wrap(u32.wrap(mx).wrapping_sub(u32.wrap(mn)).wrapping_add(1u32))) + mn
+}
+
+unsafe fn place_sample_ip(
+    ip_op: *const u8, ip_a: *const i32, ip_b: *const i32, ip_c: *const i32,
+    idx: u32, lo: mut u64, hi: mut u64
+) -> (bool, i32) {
+    unsafe {
+        let iu = usize(idx)
+        let op = ip_op.read_at(iu)
+        let a = ip_a.read_at(iu)
+        let b = ip_b.read_at(iu)
+        let c = ip_c.read_at(iu)
+        if op == 0u8 { return (true, a) }
+        if op == 1u8 {
+            let bound = i32.wrap(u32.wrap(b).wrapping_sub(u32.wrap(a)).wrapping_add(1u32))
+            if bound <= 0 { return (false, 0) }
+            return (true, place_bits_int_below(mut lo, mut hi, bound) + a)
+        }
+        if op == 2u8 {
+            let bound = i32.wrap(u32.wrap(b).wrapping_sub(u32.wrap(a)).wrapping_add(1u32))
+            if bound <= 0 { return (false, 0) }
+            let inner = place_bits_int_below(mut lo, mut hi, bound)
+            if inner + 1 <= 0 { return (false, 0) }
+            return (true, a + place_bits_int_below(mut lo, mut hi, inner + 1))
+        }
+        if op == 3u8 {
+            let bound = i32.wrap(u32.wrap(b).wrapping_sub(u32.wrap(a)).wrapping_add(1u32))
+            if bound <= 0 { return (false, 0) }
+            let v1 = place_bits_int_below(mut lo, mut hi, bound)
+            if v1 + 1 <= 0 { return (false, 0) }
+            let v2 = place_bits_int_below(mut lo, mut hi, v1 + 1)
+            if v2 + 1 <= 0 { return (false, 0) }
+            return (true, a + place_bits_int_below(mut lo, mut hi, v2 + 1))
+        }
+        if op == 4u8 {
+            if c == 0 and b == -a {
+                if b + 1 <= 0 { return (false, 0) }
+                let v1 = place_bits_int_below(mut lo, mut hi, b + 1)
+                return (true, v1 - place_bits_int_below(mut lo, mut hi, b + 1))
+            }
+            let range = b - a
+            if c == range {
+                let bound = range + 1
+                if bound <= 0 { return (false, 0) }
+                return (true, place_bits_int_below(mut lo, mut hi, bound) + a)
+            }
+            let start = (range - c) / 2
+            let end = range - start
+            if end + 1 <= 0 or start + 1 <= 0 { return (false, 0) }
+            let v1 = place_bits_int_below(mut lo, mut hi, end + 1)
+            return (true, a + v1 + place_bits_int_below(mut lo, mut hi, start + 1))
+        }
+        if op == 5u8 {
+            let (ok_s, sv) = place_sample_ip(ip_op, ip_a, ip_b, ip_c, u32.wrap(a), mut lo, mut hi)
+            if not ok_s { return (false, 0) }
+            var v = sv
+            if v < b { v = b }
+            if v > c { v = c }
+            return (true, v)
+        }
+        return (false, 0)
+    }
+}
+
+pub unsafe fn place_step(
+    reg_d: *const usize,
+    env_d: *const usize,
+    fp_d: *const usize,
+    placed_idx: usize, top_i: i32,
+    xoro_io: *u64,
+    stk: *i32, stk_len_io: *i32, stk_cap: i32,
+    wg_mask_out: *u32,
+    out_state: *i32
+) -> i32 {
+    unsafe {
+        var wg_mask = 0u32
+        let r_cx = i32.wrap(reg_d.read_at(7usize))
+        let r_cz = i32.wrap(reg_d.read_at(8usize))
+        let r_min_y = i32.wrap(reg_d.read_at(9usize))
+        let r_height = i32.wrap(reg_d.read_at(10usize))
+        let hm_ptrs = reg_d.read_at(4usize).to_ptr<usize>()
+        let bio_single = reg_d.read_at(5usize).to_ptr<i32>()
+        let bio_n_sec = i32.wrap(reg_d.read_at(6usize))
+        let bio_bits = reg_d.read_at(11usize).to_ptr<u8>()
+        let bio_is_global = reg_d.read_at(12usize).to_ptr<u8>()
+        let bio_longs = reg_d.read_at(13usize).to_ptr<usize>()
+        let bio_pal = reg_d.read_at(14usize).to_ptr<usize>()
+
+        let in_biome_bits = env_d.read_at(13usize).to_ptr<u64>()
+        let in_biome_words = env_d.read_at(14usize)
+        let in_biome_count = env_d.read_at(15usize)
+
+        let c_min_y = i32.wrap(env_d.read_at(0usize))
+        let c_depth = i32.wrap(env_d.read_at(1usize))
+        let c_sea = i32.wrap(env_d.read_at(2usize))
+
+        let rc = PredRegionCtx {
+            r_cx: r_cx, r_cz: r_cz, r_min_y: r_min_y, r_height: r_height,
+            ctx_min_y: c_min_y, ctx_depth: c_depth, ctx_sea: c_sea,
+            air_state: u32.wrap(env_d.read_at(3usize)),
+            void_air_state: u32.wrap(env_d.read_at(4usize)),
+            states_ptrs: reg_d.read_at(0usize).to_ptr<usize>(),
+            states_lens: reg_d.read_at(1usize).to_ptr<usize>(),
+            non_air_masks: reg_d.read_at(2usize).to_ptr<u64>(),
+            imposters: reg_d.read_at(3usize).to_ptr<u8>(),
+            hm_ptrs: hm_ptrs,
+            blocks_of: env_d.read_at(5usize).to_ptr<u16>(),
+            blocks_of_len: env_d.read_at(6usize),
+            facts: env_d.read_at(7usize).to_ptr<u32>(),
+            state_entries: env_d.read_at(8usize).to_ptr<u32>(),
+            fluids: env_d.read_at(9usize).to_ptr<u8>(),
+            solid_flag: u32.wrap(env_d.read_at(10usize)),
+            replaceable_flag: u32.wrap(env_d.read_at(11usize)),
+            fluid_source_flag: u32.wrap(env_d.read_at(12usize)),
+        }
+        let pp = PredProg {
+            ops: fp_d.read_at(11usize).to_ptr<u8>(),
+            dxs: fp_d.read_at(12usize).to_ptr<i32>(),
+            dys: fp_d.read_at(13usize).to_ptr<i32>(),
+            dzs: fp_d.read_at(14usize).to_ptr<i32>(),
+            as_p: fp_d.read_at(15usize).to_ptr<i32>(),
+            bs_p: fp_d.read_at(16usize).to_ptr<i32>(),
+            cs_p: fp_d.read_at(17usize).to_ptr<i32>(),
+            ds_p: fp_d.read_at(18usize).to_ptr<i32>(),
+            kids: fp_d.read_at(19usize).to_ptr<u32>(),
+            set_ptrs: fp_d.read_at(20usize).to_ptr<usize>(),
+            set_lens: fp_d.read_at(21usize).to_ptr<usize>(),
+        }
+
+        let m_ops = fp_d.read_at(0usize).to_ptr<u8>()
+        let m_a = fp_d.read_at(1usize).to_ptr<i32>()
+        let m_b = fp_d.read_at(2usize).to_ptr<i32>()
+        let m_c = fp_d.read_at(3usize).to_ptr<i32>()
+        let m_d = fp_d.read_at(4usize).to_ptr<i32>()
+        let m_f = fp_d.read_at(5usize).to_ptr<f32>()
+        let n_mods = i32.wrap(fp_d.read_at(6usize))
+        let ip_op = fp_d.read_at(7usize).to_ptr<u8>()
+        let ip_a = fp_d.read_at(8usize).to_ptr<i32>()
+        let ip_b = fp_d.read_at(9usize).to_ptr<i32>()
+        let ip_c = fp_d.read_at(10usize).to_ptr<i32>()
+
+        var lo = xoro_io.read_at(0usize)
+        var hi = xoro_io.read_at(1usize)
+        var slen = stk_len_io.read_at(0usize)
+        let p_word = placed_idx >> 6usize
+        let p_bit = 1u64 << u64(placed_idx & 63usize)
+        var have_cur = out_state.read_at(5usize)
+        var px = out_state.read_at(0usize)
+        var py = out_state.read_at(1usize)
+        var pz = out_state.read_at(2usize)
+        var mi = out_state.read_at(3usize)
+        let max_y_r = r_min_y + r_height - 1
+
+        var paused = false
+        loop {
+            if have_cur == 0 {
+                if slen <= 0 {
+                    xoro_io.write_at(0usize, lo); xoro_io.write_at(1usize, hi)
+                    stk_len_io.write_at(0usize, 0)
+                    wg_mask_out.write_at(0usize, wg_mask)
+                    out_state.write_at(5usize, 0)
+                    return 0
+                }
+                slen -= 1
+                let e = stk.add(usize.wrap(slen) * 4usize)
+                px = e.read_at(0usize); py = e.read_at(1usize)
+                pz = e.read_at(2usize); mi = e.read_at(3usize)
+                have_cur = 1
+            }
+            var drop_item = false
+            while mi < n_mods {
+                let miu = usize.wrap(mi)
+                let op = m_ops.read_at(miu)
+                if op == 1u8 {
+                    px += i32.wrap(place_xoro_next_raw(mut lo, mut hi) >> 60u64)
+                    pz += i32.wrap(place_xoro_next_raw(mut lo, mut hi) >> 60u64)
+                    mi += 1
+                    if mi < n_mods and m_ops.read_at(usize.wrap(mi)) == 6u8 {
+                        let cdx = u32.wrap((px >> 4) - r_cx + 1)
+                        let cdz = u32.wrap((pz >> 4) - r_cz + 1)
+                        if cdx >= 3u32 or cdz >= 3u32 { paused = true; break }
+                        let c = usize(cdz * 3u32 + cdx)
+                        let kind = m_a.read_at(usize.wrap(mi))
+                        let hptr = hm_ptrs.read_at(c * 6usize + usize.wrap(kind))
+                        if hptr == 0usize { paused = true; break }
+                        if kind == 2 { wg_mask |= 1u32 << u32.wrap(c) }
+                        else if kind == 0 { wg_mask |= 1u32 << (9u32 + u32.wrap(c)) }
+                        let h = hptr.to_ptr<i32>().read_at(usize.wrap((px & 15) + (pz & 15) * 16))
+                        if h > r_min_y { py = h; mi += 1 } else { drop_item = true; break }
+                    }
+                } else if op == 2u8 {
+                    if top_i == 0 or p_word >= in_biome_words or bio_n_sec <= 0 { paused = true; break }
+                    let cdx = u32.wrap((px >> 4) - r_cx + 1)
+                    let cdz = u32.wrap((pz >> 4) - r_cz + 1)
+                    if cdx >= 3u32 or cdz >= 3u32 { paused = true; break }
+                    var cy = py
+                    if cy < r_min_y { cy = r_min_y } else if cy > max_y_r { cy = max_y_r }
+                    let c = usize(cdz * 3u32 + cdx)
+                    let sec = usize.wrap((cy - r_min_y) >> 4)
+                    let b_slot = c * usize.wrap(bio_n_sec) + sec
+                    var b = bio_single.read_at(b_slot)
+                    if b < 0 {
+                        let bits = bio_bits.read_at(b_slot)
+                        if bits == 0u8 { paused = true; break }
+                        let bi_idx = usize.wrap(((((cy & 15) << 4) | (pz & 15)) << 4) | (px & 15))
+                        let bw = i32(bits)
+                        let bper = usize.wrap(64 / bw)
+                        let bcell = bi_idx / bper
+                        let bshift = i32.wrap((bi_idx - bcell * bper) * usize(bits))
+                        let bmask = if bw == 32 { 0xFFFFFFFFu32 } else { (1u32 << u32.wrap(bw)) - 1u32 }
+                        let blp = bio_longs.read_at(b_slot).to_ptr<i64>()
+                        let braw = u32.wrap(blp.read_at(bcell) >>> bshift) & bmask
+                        if bio_is_global.read_at(b_slot) != 0u8 {
+                            b = i32.wrap(braw)
+                        } else {
+                            let bpp = bio_pal.read_at(b_slot).to_ptr<u32>()
+                            b = i32.wrap(bpp.read_at(usize(braw)))
+                        }
+                    }
+                    if b < 0 or usize.wrap(b) >= in_biome_count { paused = true; break }
+                    if (in_biome_bits.read_at(usize.wrap(b) * in_biome_words + p_word) & p_bit) != 0u64 {
+                        mi += 1
+                    } else {
+                        drop_item = true
+                        break
+                    }
+                } else if op == 3u8 {
+                    let res = pred_eval_inline(rc, pp, u32.wrap(m_a.read_at(miu)), px, py, pz)
+                    if res < 0 { paused = true; break }
+                    if res > 0 { mi += 1 } else { drop_item = true; break }
+                } else if op == 4u8 or op == 5u8 {
+                    if place_bits_float(mut lo, mut hi) < m_f.read_at(miu) { mi += 1 } else { drop_item = true; break }
+                } else if op == 6u8 {
+                    let cdx = u32.wrap((px >> 4) - r_cx + 1)
+                    let cdz = u32.wrap((pz >> 4) - r_cz + 1)
+                    if cdx >= 3u32 or cdz >= 3u32 { paused = true; break }
+                    let c = usize(cdz * 3u32 + cdx)
+                    let kind = m_a.read_at(miu)
+                    let hptr = hm_ptrs.read_at(c * 6usize + usize.wrap(kind))
+                    if hptr == 0usize { paused = true; break }
+                    if kind == 2 { wg_mask |= 1u32 << u32.wrap(c) }
+                    else if kind == 0 { wg_mask |= 1u32 << (9u32 + u32.wrap(c)) }
+                    let h = hptr.to_ptr<i32>().read_at(usize.wrap((px & 15) + (pz & 15) * 16))
+                    if h > r_min_y { py = h; mi += 1 } else { drop_item = true; break }
+                } else if op == 7u8 {
+                    let packed = m_a.read_at(miu)
+                    let hk = packed & 15
+                    let lk = (packed >> 4) & 3
+                    let uk = (packed >> 6) & 3
+                    let lv = m_b.read_at(miu)
+                    let low = if lk == 0 { lv } else if lk == 1 { c_min_y + lv } else if lk == 2 { c_depth - 1 + c_min_y - lv } else { c_sea + lv }
+                    if hk == 0 {
+                        py = low
+                        mi += 1
+                    } else {
+                        let uv = m_c.read_at(miu)
+                        let high = if uk == 0 { uv } else if uk == 1 { c_min_y + uv } else if uk == 2 { c_depth - 1 + c_min_y - uv } else { c_sea + uv }
+                        if hk == 1 {
+                            if low > high {
+                                py = low
+                            } else {
+                                let bound = i32.wrap(u32.wrap(high).wrapping_sub(u32.wrap(low)).wrapping_add(1u32))
+                                if bound <= 0 { paused = true; break }
+                                py = place_bits_int_below(mut lo, mut hi, bound) + low
+                            }
+                            mi += 1
+                        } else {
+                            let aux = m_d.read_at(miu)
+                            if hk == 2 {
+                                let span = high - low - aux + 1
+                                if span <= 0 {
+                                    py = low
+                                } else {
+                                    let limit = place_bits_int_below(mut lo, mut hi, span)
+                                    if limit + aux <= 0 { paused = true; break }
+                                    py = place_bits_int_below(mut lo, mut hi, limit + aux) + low
+                                }
+                                mi += 1
+                            } else if hk == 3 {
+                                let span = high - low - aux + 1
+                                if span <= 0 {
+                                    py = low
+                                } else {
+                                    let upper = place_next_in(mut lo, mut hi, low + aux, high)
+                                    let biased = place_next_in(mut lo, mut hi, low, upper - 1)
+                                    py = place_next_in(mut lo, mut hi, low, biased - 1 + aux)
+                                }
+                                mi += 1
+                            } else if hk == 4 {
+                                if low > high {
+                                    py = low
+                                } else {
+                                    let range = high - low
+                                    if aux >= range {
+                                        let bound = range + 1
+                                        if bound <= 0 { paused = true; break }
+                                        py = place_bits_int_below(mut lo, mut hi, bound) + low
+                                    } else {
+                                        let start = (range - aux) / 2
+                                        let end = range - start
+                                        if end + 1 <= 0 or start + 1 <= 0 { paused = true; break }
+                                        let a = place_bits_int_below(mut lo, mut hi, end + 1)
+                                        py = low + a + place_bits_int_below(mut lo, mut hi, start + 1)
+                                    }
+                                }
+                                mi += 1
+                            } else {
+                                paused = true
+                                break
+                            }
+                        }
+                    }
+                } else if op == 8u8 {
+                    px += m_a.read_at(miu); py += m_b.read_at(miu); pz += m_c.read_at(miu)
+                    mi += 1
+                } else if op == 9u8 {
+                    let (ok_x, dx) = place_sample_ip(ip_op, ip_a, ip_b, ip_c, u32.wrap(m_a.read_at(miu)), mut lo, mut hi)
+                    if not ok_x { paused = true; break }
+                    let (ok_y, dy) = place_sample_ip(ip_op, ip_a, ip_b, ip_c, u32.wrap(m_b.read_at(miu)), mut lo, mut hi)
+                    if not ok_y { paused = true; break }
+                    let (ok_z, dz) = place_sample_ip(ip_op, ip_a, ip_b, ip_c, u32.wrap(m_c.read_at(miu)), mut lo, mut hi)
+                    if not ok_z { paused = true; break }
+                    px += dx; py += dy; pz += dz
+                    mi += 1
+                } else if op == 10u8 {
+                    let cdx = u32.wrap((px >> 4) - r_cx + 1)
+                    let cdz = u32.wrap((pz >> 4) - r_cz + 1)
+                    if cdx >= 3u32 or cdz >= 3u32 { paused = true; break }
+                    let c = usize(cdz * 3u32 + cdx)
+                    let kind = m_a.read_at(miu)
+                    let hptr = hm_ptrs.read_at(c * 6usize + usize.wrap(kind))
+                    if hptr == 0usize { paused = true; break }
+                    if kind == 2 { wg_mask |= 1u32 << u32.wrap(c) }
+                    else if kind == 0 { wg_mask |= 1u32 << (9u32 + u32.wrap(c)) }
+                    let surf = i64(hptr.to_ptr<i32>().read_at(usize.wrap((px & 15) + (pz & 15) * 16)))
+                    let py64 = i64(py)
+                    if surf + i64(m_b.read_at(miu)) <= py64 and py64 <= surf + i64(m_c.read_at(miu)) { mi += 1 } else { drop_item = true; break }
+                } else if op == 11u8 {
+                    let cdx = u32.wrap((px >> 4) - r_cx + 1)
+                    let cdz = u32.wrap((pz >> 4) - r_cz + 1)
+                    if cdx >= 3u32 or cdz >= 3u32 { paused = true; break }
+                    let c = usize(cdz * 3u32 + cdx)
+                    let op_ptr = hm_ptrs.read_at(c * 6usize + 3usize)
+                    let sp_ptr = hm_ptrs.read_at(c * 6usize + 1usize)
+                    if op_ptr == 0usize or sp_ptr == 0usize { paused = true; break }
+                    let col = usize.wrap((px & 15) + (pz & 15) * 16)
+                    let ocean = op_ptr.to_ptr<i32>().read_at(col)
+                    let surf = sp_ptr.to_ptr<i32>().read_at(col)
+                    if surf - ocean <= m_a.read_at(miu) { mi += 1 } else { drop_item = true; break }
+                } else if op == 12u8 {
+                    let (ok_c, cnt) = place_sample_ip(ip_op, ip_a, ip_b, ip_c, u32.wrap(m_a.read_at(miu)), mut lo, mut hi)
+                    if not ok_c { paused = true; break }
+                    if cnt <= 0 {
+                        drop_item = true
+                        break
+                    } else if cnt == 1 {
+                        mi += 1
+                    } else if slen + cnt - 1 <= stk_cap {
+                        let nmi = mi + 1
+                        var k = 1
+                        while k < cnt {
+                            let e = stk.add(usize.wrap(slen) * 4usize)
+                            e.write_at(0usize, px); e.write_at(1usize, py)
+                            e.write_at(2usize, pz); e.write_at(3usize, nmi)
+                            slen += 1
+                            k += 1
+                        }
+                        mi = nmi
+                    } else {
+                        xoro_io.write_at(0usize, lo); xoro_io.write_at(1usize, hi)
+                        stk_len_io.write_at(0usize, slen)
+                        wg_mask_out.write_at(0usize, wg_mask)
+                        out_state.write_at(0usize, px); out_state.write_at(1usize, py)
+                        out_state.write_at(2usize, pz); out_state.write_at(3usize, mi)
+                        out_state.write_at(4usize, cnt); out_state.write_at(5usize, 0)
+                        return 3
+                    }
+                } else if op == 13u8 {
+                    var ny = [0]
+                    let res = env_scan_core(rc, pp, u32.wrap(m_c.read_at(miu)), pp, u32.wrap(m_d.read_at(miu)), px, py, pz, m_a.read_at(miu), m_b.read_at(miu), ny.as_mut_ptr())
+                    if res < 0 { paused = true; break }
+                    if res > 0 { py = ny[0usize]; mi += 1 } else { drop_item = true; break }
+                } else {
+                    paused = true
+                    break
+                }
+            }
+            if paused { break }
+            if drop_item { have_cur = 0; continue }
+            xoro_io.write_at(0usize, lo); xoro_io.write_at(1usize, hi)
+            stk_len_io.write_at(0usize, slen)
+            wg_mask_out.write_at(0usize, wg_mask)
+            out_state.write_at(0usize, px); out_state.write_at(1usize, py)
+            out_state.write_at(2usize, pz); out_state.write_at(3usize, mi)
+            out_state.write_at(5usize, 0)
+            return 1
+        }
+        xoro_io.write_at(0usize, lo); xoro_io.write_at(1usize, hi)
+        stk_len_io.write_at(0usize, slen)
+        wg_mask_out.write_at(0usize, wg_mask)
+        out_state.write_at(0usize, px); out_state.write_at(1usize, py)
+        out_state.write_at(2usize, pz); out_state.write_at(3usize, mi)
+        out_state.write_at(5usize, 0)
+        return 2
+    }
+}

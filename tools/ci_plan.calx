@@ -17,10 +17,10 @@ import std.json.{Json, parse as parse_json}
 import std.path
 import std.process.{Command}
 import std.regex.{Regex}
-import std.thread
-import std.time.{Instant, Timestamp}
+import std.time.{Timestamp}
 import tools.ci_suite_groups.{classify_all_test_groups, packet_check_tests, parse_module_source, plugin_fixture_tests, test_group}
 import tools.repo.{die, root, under}
+import tools.run_inline_tests.{find_tests}
 
 struct Graph {
     // file path (repo-relative, `/` separators) -> module name
@@ -157,7 +157,7 @@ fn is_plugin_abi_path(p: String) -> bool {
     if p == "tools/gen_plugin_abi.calx" or p.starts_with("plugins/api/v1/") or p.starts_with("plugins/sdk/") or p.starts_with("docs/plugins/api/") {
         return true
     }
-    for locale in ["zh-CN", "ja", "es", "pt-BR"] {
+    for locale in ["zh-CN", "ja", "es", "pt-BR", "nb"] {
         if p.starts_with("docs/i18n/{locale}/docs/plugins/api/") {
             return true
         }
@@ -211,23 +211,30 @@ fn provider_showcase_test(p: String) -> str? {
     return none
 }
 
-/// Whether a module in `affected`, a changed one or one that imports it, is a source file under
-/// src/ outside src/test/ with `@test` functions, which tools/run_inline_tests.calx runs in the
-/// Rig gate (CAL-2207).
-fn inline_tests_affected(repo_dir: String, g: Graph, affected: Set<String>) -> bool {
+/// Repo-relative paths of affected source files under src/ outside src/test/ that contain `@test`
+/// functions (run by tools/run_inline_tests.calx).
+fn affected_inline_test_files(repo_dir: String, g: Graph, affected: Set<String>) -> List<String> {
+    var out: List<String> = []
     for m in affected {
         if not g.mod_to_file.contains(m) { continue }
         let p = g.mod_to_file[m].copy()
         if not p.starts_with("src/") or p.starts_with("src/test/") { continue }
-        if let ok(some(text)) = read_text(path.join(repo_dir.copy(), p)) {
-            if text.contains("@test") { return true }
+        if let ok(some(text)) = read_text(path.join(repo_dir.copy(), p.copy())) {
+            if text.contains("@test") and not find_tests(text).is_empty() {
+                out.push(p)
+            }
         }
     }
-    return false
+    out.sort()
+    return out
+}
+
+fn inline_tests_affected(repo_dir: String, g: Graph, affected: Set<String>) -> bool {
+    return not affected_inline_test_files(repo_dir, g, affected).is_empty()
 }
 
 fn is_global_trigger(p: String) -> bool {
-    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx" or p == "tools/run_inline_tests.calx"
+    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == ".github/actions/setup-calx/action.yml" or p == ".github/actions/restore-ci-tools/action.yml" or p == ".github/actions/windows-calx-toolchain/action.yml" or p == ".github/actions/windows-calx-toolchain/install.sh" or p == ".github/actions/retry-test-shard.sh" or p == ".github/actions/test-retry-test-shard.calx" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/build_plugin_fixtures.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx" or p == "tools/run_inline_tests.calx"
 }
 
 /// The test a fixture beside it belongs to: `src/test/<stem>.json` is `test.<stem>`'s, where
@@ -526,6 +533,9 @@ struct Plan {
     run_tests: bool
     test_scope: String
     tests: List<String>
+    run_inline_tests: bool
+    inline_test_scope: String
+    inline_tests: List<String>
     run_docs: bool
     run_packets: bool
     run_oracle_tests: bool
@@ -581,7 +591,7 @@ fn plan_need_plugin_fixtures(g: Graph, run_tests: bool, test_scope: String, test
 }
 
 fn is_compiler_dependent_test(stem: String) -> bool {
-    return stem == "plugin_abi" or stem == "plugin_bundle_packs" or stem == "plugin_chatfilter" or stem == "plugin_loader" or stem == "plugin_mob_ai_showcase" or stem == "plugin_modded_showcase" or stem == "plugin_sdk" or stem == "plugin_supplydrop" or stem == "plugin_tpa" or stem == "plugin_wasm" or stem == "plugin_wasm_bundle" or stem == "plugin_wasm_forced_replay" or stem == "plugin_worldgen_showcase" or stem == "plugin_zombieheart"
+    return stem == "plugin_abi" or stem == "plugin_bans" or stem == "plugin_bundle_packs" or stem == "plugin_chatfilter" or stem == "plugin_loader" or stem == "plugin_mob_ai_showcase" or stem == "plugin_modded_showcase" or stem == "plugin_sdk" or stem == "plugin_supplydrop" or stem == "plugin_tpa" or stem == "plugin_wasm" or stem == "plugin_wasm_bundle" or stem == "plugin_wasm_forced_replay" or stem == "plugin_worldgen_showcase" or stem == "plugin_zombieheart"
 }
 
 fn plan_need_compiler_tests(run_tests: bool, test_scope: String, tests: List<String>) -> bool {
@@ -683,6 +693,9 @@ fn full_plan(reason: own String) -> Plan {
         run_tests: true,
         test_scope: String("all"),
         tests: [],
+        run_inline_tests: true,
+        inline_test_scope: String("all"),
+        inline_tests: [],
         run_docs: true,
         run_packets: true,
         run_oracle_tests: true,
@@ -714,6 +727,9 @@ fn empty_plan(reason: own String) -> Plan {
         run_tests: false,
         test_scope: String("none"),
         tests: [],
+        run_inline_tests: false,
+        inline_test_scope: String("none"),
+        inline_tests: [],
         run_docs: false,
         run_packets: false,
         run_oracle_tests: false,
@@ -759,6 +775,9 @@ fn apply_pr_policy(plan: own Plan, changed: List<String>) -> Plan {
         run_tests: plan.run_tests,
         test_scope: plan.test_scope,
         tests: plan.tests,
+        run_inline_tests: plan.run_inline_tests,
+        inline_test_scope: plan.inline_test_scope,
+        inline_tests: plan.inline_tests,
         run_docs: plan.run_docs,
         run_packets: plan.run_packets,
         run_oracle_tests: plan.run_oracle_tests,
@@ -1148,8 +1167,10 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
     let adapter_changed = intersects(adapter_mods, changed_mods)
     let session_mods = reachable_modules(g, String("rig.session"))
     let session_changed = intersects(session_mods, changed_mods)
-    // A source file's own tests run in the gate even where nothing the server or rig builds reaches it.
-    let run_build_checks = server_changed or adapter_changed or inline_tests_affected(repo_dir.copy(), g, affected)
+    let selected_inline_tests = affected_inline_test_files(repo_dir.copy(), g, affected)
+    let run_inline_tests = not selected_inline_tests.is_empty()
+    let inline_test_scope = if run_inline_tests { String("subset") } else { String("none") }
+    let run_build_checks = server_changed or adapter_changed
     let run_bot_build = session_changed
 
     let run_oracle_tests = oracle_changed or oracle_tests_flag
@@ -1214,7 +1235,7 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
         }
     }
 
-    let run_ci = run_tests or run_docs or run_packets or run_oracle_tests or run_rig_tests or run_score or run_lockstep or run_signals or run_build_checks or run_bot_build or run_stack
+    let run_ci = run_tests or run_inline_tests or run_docs or run_packets or run_oracle_tests or run_rig_tests or run_score or run_lockstep or run_signals or run_build_checks or run_bot_build or run_stack
     if not run_ci {
         return empty_plan("no runnable targets affected ({changed.len()} files)")
     }
@@ -1225,15 +1246,19 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
     let release_shards = plan_release_shards(run_tests, String("smart"), test_scope.copy(), selected_tests.len())
 
     let tests_desc = if test_scope == "all" { String("all tests") } else { "{selected_tests.len()} tests" }
+    let inline_desc = if not run_inline_tests { String("") } else if inline_test_scope == "all" { String(", all inline") } else { ", {selected_inline_tests.len()} inline" }
     let probes_desc = if score_scope == "all" { String("all probes") } else { "{selected_probes.len()} probes" }
     let bot_desc = if run_bot_build { String(", bot build") } else { String("") }
     return Plan {
         run_ci: true,
         mode: String("smart"),
-        reason: "{changed.len()} files -> {tests_desc}, {probes_desc}{bot_desc}",
+        reason: "{changed.len()} files -> {tests_desc}{inline_desc}, {probes_desc}{bot_desc}",
         run_tests: run_tests,
         test_scope: test_scope,
         tests: selected_tests,
+        run_inline_tests: run_inline_tests,
+        inline_test_scope: inline_test_scope,
+        inline_tests: selected_inline_tests,
         run_docs: run_docs,
         run_packets: run_packets,
         run_oracle_tests: run_oracle_tests,
@@ -1698,50 +1723,6 @@ struct PlanLogSummary {
     calx_baseline_refresh: bool
 }
 
-struct DeepQueueCandidate {
-    id: i64
-    head_sha: String
-    branch: String
-    conclusion: String
-    created_at: String
-    created_ms: i64
-    has_inline_deep: bool
-    mode: String
-    calx_sha: String
-}
-
-fn is_deep_target_branch(branch: String) -> bool {
-    if branch == "main" {
-        return true
-    }
-    if not branch.starts_with("26.") {
-        return false
-    }
-    let rest = branch[3..].copy()
-    if rest.is_empty() {
-        return false
-    }
-    var saw_digit = false
-    var prev_dot = false
-    var i: usize = 0
-    while i < rest.len() {
-        let b = rest.byte_at(i)
-        if b >= 48 and b <= 57 {
-            saw_digit = true
-            prev_dot = false
-        } else if b == 46 {
-            if not saw_digit or prev_dot {
-                return false
-            }
-            prev_dot = true
-        } else {
-            return false
-        }
-        i += 1
-    }
-    return saw_digit and not prev_dot
-}
-
 fn parse_workflow_runs_json(raw_json: String, before_as_of: String?) -> List<WorkflowRunSummary> ! String {
     var cutoff_ms: i64? = none
     if let ts = before_as_of {
@@ -1908,7 +1889,7 @@ fn job_has_plan_step(obj: LinkedMap<String, Json>) -> bool {
     for s in steps {
         let Json.Object(sobj) = s else continue
         let sname = json_str_field(sobj, String("name")) ?? String()
-        if sname == "Compute smart CI plan" or sname == "Resolve Calx commit and baseline" {
+        if sname == "Compute smart CI plan" or sname == "Resolve Calx commit and baseline" or sname == "Resolve Calx and compute smart PR plan" {
             return true
         }
     }
@@ -2738,1229 +2719,6 @@ fn run_resolve_calx_baseline(args: Args) {
     write_kv_output(kv, args.github_output)
 }
 
-fn run_inspect_rig_run(args: Args) {
-    let repo = args.repo.copy() else fail_plan(String("ci_plan: --inspect-rig-run requires --repo OWNER/NAME"))
-    let run_id = args.run_id.copy() else fail_plan(String("ci_plan: --inspect-rig-run requires --run-id ID"))
-    if not is_digits(run_id.copy()) {
-        fail_plan("ci_plan: --run-id must be numeric: '{run_id}'")
-    }
-    var gate_passed = false
-    var mode = String("unknown")
-    var calx_sha = String()
-    var has_inline_deep = false
-    var inline_deep_passed = false
-    if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{run_id}/jobs?per_page=100") {
-        if let ok(info) = inspect_rig_run_jobs(raw_jobs) {
-            gate_passed = info.gate_passed
-            has_inline_deep = info.has_inline_deep
-            inline_deep_passed = info.inline_deep_passed
-            if let pid = info.plan_job_id {
-                if let ApiValue.Ok(log) = gh_api_job_log(repo, pid) {
-                    let summary = parse_plan_log_summary(log)
-                    if not summary.mode.is_empty() {
-                        mode = summary.mode
-                    }
-                    calx_sha = summary.calx_sha
-                }
-            }
-        }
-    }
-    let kv: List<String> = [
-        "gate_passed={bstr(gate_passed)}",
-        "mode={mode}",
-        "calx_sha={calx_sha}",
-        "has_inline_deep={bstr(has_inline_deep)}",
-        "inline_deep_passed={bstr(inline_deep_passed)}",
-    ]
-    write_kv_output(kv, args.github_output)
-}
-
-enum PeerPollState {
-    Missing(String)
-    Pending(String)
-    Ready(i64)
-    Failed(String)
-}
-
-struct PeerPlanMarkers {
-    calx_sha: String
-    mode: String
-    inline_release: String
-    build_server_suite: String
-    build_unit_suite: String
-}
-
-fn evaluate_peer_jobs_json(jobs_json: String, peer_job_name: String, self_job_name: String) -> PeerPollState {
-    let parsed = match parse_json(jobs_json) {
-        ok(v) => v,
-        err(e) => return PeerPollState.Failed("failed to parse attempt jobs JSON: {e}"),
-    }
-    let Json.Object(root_obj) = parsed else return PeerPollState.Failed(String("attempt jobs JSON is not an object"))
-    let jobs_val = root_obj.find(String("jobs")) else return PeerPollState.Failed(String("attempt jobs JSON missing jobs array"))
-    let Json.Array(items) = jobs_val else return PeerPollState.Failed(String("attempt jobs field is not an array"))
-    if let tc = json_int_field(root_obj, String("total_count")) {
-        if tc > i64.wrap(items.len()) {
-            return PeerPollState.Failed("attempt jobs response truncated ({items.len()} of {tc})")
-        }
-    }
-
-    var peer_count: i64 = 0
-    var peer_id: i64 = 0
-    var peer_pending = false
-    var peer_status_note = String()
-    var other_pending = false
-    var other_pending_name = String()
-
-    for item in items {
-        let Json.Object(obj) = item else return PeerPollState.Failed(String("malformed job entry in attempt jobs JSON"))
-        let name = json_str_field(obj.copy(), String("name")) else return PeerPollState.Failed(String("job entry missing string name"))
-        let id = json_int_field(obj.copy(), String("id")) else return PeerPollState.Failed(String("job entry missing integer id"))
-        if id <= 0 {
-            return PeerPollState.Failed("job entry '{name}' has non-positive id {id}")
-        }
-        let status = json_str_field(obj.copy(), String("status")) ?? String()
-        let conclusion = json_str_field(obj, String("conclusion")) ?? String()
-
-        if name == self_job_name {
-            continue
-        }
-        if name == peer_job_name {
-            peer_count += 1
-            if peer_count > 1 {
-                return PeerPollState.Failed("multiple peer jobs named '{peer_job_name}'")
-            }
-            if status != "completed" {
-                peer_pending = true
-                peer_status_note = if status.is_empty() { String("unknown") } else { status }
-            } else if conclusion == "success" {
-                peer_id = id
-            } else {
-                return PeerPollState.Failed("peer job '{peer_job_name}' concluded '{conclusion}' (expected 'success')")
-            }
-            continue
-        }
-        if name == "Rig gate (sharded)" or name == "Rig gate (ignored label)" {
-            if status == "completed" and conclusion != "skipped" and conclusion != "success" {
-                return PeerPollState.Failed("gate sibling '{name}' concluded '{conclusion}'")
-            }
-            continue
-        }
-        if status == "completed" {
-            if conclusion != "skipped" and conclusion != "success" {
-                return PeerPollState.Failed("sibling job '{name}' concluded '{conclusion}'")
-            }
-        } else {
-            other_pending = true
-            if other_pending_name.is_empty() {
-                other_pending_name = "{name} ({status})"
-            }
-        }
-    }
-
-    if peer_count == 0 {
-        return PeerPollState.Missing("waiting for peer job '{peer_job_name}' to appear")
-    }
-    if peer_pending {
-        return PeerPollState.Pending("peer job '{peer_job_name}' is {peer_status_note}")
-    }
-    if other_pending {
-        return PeerPollState.Pending("sibling job still active: {other_pending_name}")
-    }
-    return PeerPollState.Ready(peer_id)
-}
-
-fn parse_peer_plan_markers(log: String) -> PeerPlanMarkers {
-    var calx_sha = String()
-    var mode = String()
-    var inline_release = String()
-    var build_server_suite = String()
-    var build_unit_suite = String()
-    for raw_line in log.lines() {
-        let rest = strip_gh_timestamp(raw_line.copy()).trim().copy()
-        if calx_sha.is_empty() and rest.starts_with("calx-commit=") and rest.len() == 52 {
-            let cand = rest[12..].copy()
-            if is_hex_sha(cand.copy()) {
-                calx_sha = cand
-            }
-        } else if mode.is_empty() and (rest == "mode=full" or rest == "mode=smart" or rest == "mode=skip") {
-            mode = rest[5..].copy()
-        } else if inline_release.is_empty() and (rest == "inline_release=true" or rest == "inline_release=false") {
-            inline_release = rest[15..].copy()
-        } else if build_server_suite.is_empty() and (rest == "build_server_suite=true" or rest == "build_server_suite=false") {
-            build_server_suite = rest[19..].copy()
-        } else if build_unit_suite.is_empty() and (rest == "build_unit_suite=true" or rest == "build_unit_suite=false") {
-            build_unit_suite = rest[17..].copy()
-        }
-    }
-    return PeerPlanMarkers {
-        calx_sha: calx_sha,
-        mode: mode,
-        inline_release: inline_release,
-        build_server_suite: build_server_suite,
-        build_unit_suite: build_unit_suite,
-    }
-}
-
-enum PeerLogCheck {
-    Ok(String)
-    Incomplete(String)
-    Mismatch(String)
-}
-
-fn classify_peer_log_check(
-    log: String,
-    expected_calx_sha: String,
-    expected_mode: String,
-    expected_inline: String,
-    expected_suites: String,
-) -> PeerLogCheck {
-    if not is_hex_sha(expected_calx_sha.copy()) {
-        return PeerLogCheck.Mismatch("invalid expected Calx SHA: '{expected_calx_sha}'")
-    }
-    if expected_mode != "full" and expected_mode != "smart" and expected_mode != "skip" {
-        return PeerLogCheck.Mismatch("invalid expected CI plan mode: '{expected_mode}'")
-    }
-    if expected_inline != "true" and expected_inline != "false" {
-        return PeerLogCheck.Mismatch("invalid expected inline_release value: '{expected_inline}'")
-    }
-    let suite_parts = expected_suites.split("/")
-    if suite_parts.len() != 2 or (suite_parts[0] != "true" and suite_parts[0] != "false") or (suite_parts[1] != "true" and suite_parts[1] != "false") {
-        return PeerLogCheck.Mismatch("invalid expected suites value: '{expected_suites}'")
-    }
-    if log.is_empty() {
-        return PeerLogCheck.Incomplete(String("empty job log response"))
-    }
-    let markers = parse_peer_plan_markers(log)
-    if not markers.calx_sha.is_empty() and markers.calx_sha != expected_calx_sha {
-        return PeerLogCheck.Mismatch("Linux and Windows resolved different Calx commits (expected={expected_calx_sha}, peer={markers.calx_sha})")
-    }
-    if not markers.mode.is_empty() and markers.mode != expected_mode {
-        return PeerLogCheck.Mismatch("Linux and Windows computed different CI plan modes (expected={expected_mode}, peer={markers.mode})")
-    }
-    if not markers.inline_release.is_empty() and markers.inline_release != expected_inline {
-        return PeerLogCheck.Mismatch("Linux and Windows computed different inline execution flags (expected={expected_inline}, peer={markers.inline_release})")
-    }
-    if not markers.build_server_suite.is_empty() and markers.build_server_suite != suite_parts[0] {
-        return PeerLogCheck.Mismatch("Linux and Windows planned different release suites (server/unit: expected={expected_suites}, peer={markers.build_server_suite}/{markers.build_unit_suite})")
-    }
-    if not markers.build_unit_suite.is_empty() and markers.build_unit_suite != suite_parts[1] {
-        return PeerLogCheck.Mismatch("Linux and Windows planned different release suites (server/unit: expected={expected_suites}, peer={markers.build_server_suite}/{markers.build_unit_suite})")
-    }
-    if markers.calx_sha.is_empty() or markers.mode.is_empty() or markers.inline_release.is_empty() or markers.build_server_suite.is_empty() or markers.build_unit_suite.is_empty() {
-        return PeerLogCheck.Incomplete(String("peer job log missing plan markers (calx/mode/inline/suites)"))
-    }
-    let peer_suites = "{markers.build_server_suite}/{markers.build_unit_suite}"
-    return PeerLogCheck.Ok("calx={markers.calx_sha[..9]}, mode={markers.mode}, inline={markers.inline_release}, suites={peer_suites}")
-}
-
-fn verify_peer_plan_parity(
-    markers: PeerPlanMarkers,
-    expected_calx_sha: String,
-    expected_mode: String,
-    expected_inline: String,
-    expected_suites: String,
-) -> String ! String {
-    let synthetic = "calx-commit={markers.calx_sha}\nmode={markers.mode}\ninline_release={markers.inline_release}\nbuild_server_suite={markers.build_server_suite}\nbuild_unit_suite={markers.build_unit_suite}\n"
-    match classify_peer_log_check(synthetic, expected_calx_sha, expected_mode, expected_inline, expected_suites) {
-        PeerLogCheck.Ok(summary) => return summary,
-        PeerLogCheck.Mismatch(reason) => fail reason,
-        PeerLogCheck.Incomplete(reason) => fail reason,
-    }
-}
-
-fn run_verify_peer_job(args: Args) {
-    let repo = args.repo.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --repo OWNER/NAME"))
-    let run_id = args.run_id.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --run-id ID"))
-    if not is_digits(run_id.copy()) {
-        fail_plan("ci_plan: --run-id must be numeric: '{run_id}'")
-    }
-    let attempt = args.run_attempt.copy() ?? String("1")
-    if not is_digits(attempt.copy()) {
-        fail_plan("ci_plan: --run-attempt must be numeric: '{attempt}'")
-    }
-    let peer_job = args.peer_job.copy() ?? String("Build release (windows-latest)")
-    let self_job = args.self_job.copy() ?? String("Rig gate")
-    let expected_calx_sha = args.expected_calx_sha.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --expected-calx-sha SHA"))
-    let expected_mode = args.expected_mode.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --expected-mode MODE"))
-    let expected_inline = args.expected_inline.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --expected-inline BOOL"))
-    let expected_suites = args.expected_suites.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --expected-suites SERVER/UNIT"))
-
-    let endpoint = "repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
-    let start = unsafe { Instant.now() }
-    let max_wait_secs = 1500.0
-    let missing_grace_secs = 180.0
-    var consecutive_api_errors: i64 = 0
-    var last_note = String()
-    var peer_job_id: i64 = 0
-
-    loop {
-        let elapsed = unsafe { Instant.now() }.secs_since(start)
-        if elapsed >= max_wait_secs {
-            fail_plan("ci_plan: timed out after {i64.saturate(elapsed)}s waiting for peer job '{peer_job}' in run {run_id} attempt {attempt}")
-        }
-        match gh_api_raw(endpoint.copy()) {
-            ApiValue.Err(e) => {
-                consecutive_api_errors += 1
-                if consecutive_api_errors >= 6 {
-                    fail_plan("ci_plan: failed polling {endpoint} after {consecutive_api_errors} attempts: {e}")
-                }
-                println("Transient error polling peer job ({consecutive_api_errors}/6): {e}")
-            }
-            ApiValue.Ok(raw_jobs) => {
-                consecutive_api_errors = 0
-                match evaluate_peer_jobs_json(raw_jobs, peer_job.copy(), self_job.copy()) {
-                    PeerPollState.Ready(id) => {
-                        peer_job_id = id
-                        break
-                    }
-                    PeerPollState.Failed(reason) => fail_plan("Rig gate failed: {reason}"),
-                    PeerPollState.Missing(note) => {
-                        if elapsed >= missing_grace_secs {
-                            fail_plan("Rig gate failed: peer job '{peer_job}' never appeared after {i64.saturate(elapsed)}s")
-                        }
-                        if note != last_note {
-                            println("Waiting for peer job: {note}")
-                            last_note = note
-                        }
-                    }
-                    PeerPollState.Pending(note) => {
-                        if note != last_note {
-                            println("Waiting for peer job: {note}")
-                            last_note = note
-                        }
-                    }
-                }
-            }
-        }
-        unsafe { thread.sleep(5000000000) }
-    }
-
-    var last_log_err = String()
-    var try_num: i64 = 0
-    while try_num < 12 {
-        match gh_api_job_log(repo.copy(), peer_job_id) {
-            ApiValue.Ok(text) => {
-                match classify_peer_log_check(text, expected_calx_sha.copy(), expected_mode.copy(), expected_inline.copy(), expected_suites.copy()) {
-                    PeerLogCheck.Ok(summary) => {
-                        println("Rig gate verified peer '{peer_job}' (job {peer_job_id}) succeeded with matching plan ({summary}).")
-                        return
-                    }
-                    PeerLogCheck.Mismatch(reason) => fail_plan("Rig gate failed: {reason}"),
-                    PeerLogCheck.Incomplete(reason) => {
-                        last_log_err = reason
-                    }
-                }
-            }
-            ApiValue.Err(e) => {
-                last_log_err = e
-            }
-        }
-        try_num += 1
-        if try_num < 12 {
-            unsafe { thread.sleep(3000000000) }
-        }
-    }
-    fail_plan("Rig gate failed: could not verify completed peer job {peer_job_id} log for parity check: {last_log_err}")
-}
-
-fn parse_pos_i64(s: String) -> i64? {
-    if not is_digits(s.copy()) {
-        return none
-    }
-    var acc: i64 = 0
-    var i: usize = 0
-    while i < s.len() {
-        let d = i64(s.byte_at(i) - 48)
-        if acc > (9223372036854775807i64 - d) / 10i64 {
-            return none
-        }
-        acc = acc * 10i64 + d
-        i += 1
-    }
-    if acc <= 0 {
-        return none
-    }
-    return some(acc)
-}
-
-fn has_i64(items: List<i64>, needle: i64) -> bool {
-    for v in items {
-        if v == needle {
-            return true
-        }
-    }
-    return false
-}
-
-fn parse_deep_log_rig_run_id(log: String) -> i64? {
-    for raw_line in log.lines() {
-        let line = strip_gh_timestamp(raw_line.copy()).trim().copy()
-        if line.starts_with("trigger-rig-run=") {
-            let val = line[16..].copy()
-            if let id = parse_pos_i64(val) {
-                return some(id)
-            }
-        }
-    }
-    return none
-}
-
-struct DeepRunExecInfo {
-    plan_job_id: i64?
-    plan_observed: bool
-    plan_succeeded: bool
-    plan_failed: bool
-    deep_tests_ran: bool
-}
-
-fn unknown_deep_run_exec_info() -> DeepRunExecInfo {
-    return DeepRunExecInfo {
-        plan_job_id: none,
-        plan_observed: false,
-        plan_succeeded: false,
-        plan_failed: false,
-        deep_tests_ran: false,
-    }
-}
-
-fn inspect_deep_run_execution(jobs_json: String) -> DeepRunExecInfo {
-    let parsed = match parse_json(jobs_json) {
-        ok(v) => v,
-        err(_) => return unknown_deep_run_exec_info(),
-    }
-    let Json.Object(root_obj) = parsed else return unknown_deep_run_exec_info()
-    let jobs_val = root_obj.find(String("jobs")) else return unknown_deep_run_exec_info()
-    let Json.Array(items) = jobs_val else return unknown_deep_run_exec_info()
-    var plan_job_id: i64? = none
-    var plan_observed = false
-    var plan_succeeded = false
-    var plan_failed = false
-    var deep_tests_ran = false
-    for item in items {
-        let Json.Object(obj) = item else continue
-        let name = json_str_field(obj.copy(), String("name")) else continue
-        let conclusion = json_str_field(obj.copy(), String("conclusion")) ?? String()
-        if name == "Plan deep checks" {
-            var valid_id = false
-            if let id = json_int_field(obj, String("id")) {
-                if id > 0 {
-                    plan_job_id = some(id)
-                    valid_id = true
-                }
-            }
-            if valid_id and not conclusion.is_empty() {
-                plan_observed = true
-                if conclusion == "success" {
-                    plan_succeeded = true
-                } else if conclusion == "failure" or conclusion == "timed_out" or conclusion == "startup_failure" {
-                    plan_failed = true
-                }
-            }
-        } else if name.starts_with("Debug (") or name.starts_with("Stack depth (") {
-            if conclusion == "success" or conclusion == "failure" or conclusion == "timed_out" {
-                deep_tests_ran = true
-            }
-        }
-    }
-    return DeepRunExecInfo {
-        plan_job_id: plan_job_id,
-        plan_observed: plan_observed,
-        plan_succeeded: plan_succeeded,
-        plan_failed: plan_failed,
-        deep_tests_ran: deep_tests_ran,
-    }
-}
-
-fn count_i64(items: List<i64>, needle: i64) -> i64 {
-    var n: i64 = 0
-    for v in items {
-        if v == needle {
-            n += 1
-        }
-    }
-    return n
-}
-
-fn record_deep_run_outcome(
-    rid: i64,
-    exec: DeepRunExecInfo,
-    plan_mode: String,
-    processed: List<i64>,
-    pre_exec_fails: List<i64>,
-) -> (List<i64>, List<i64>) {
-    var next_proc = processed.copy()
-    var next_fails = pre_exec_fails.copy()
-    if not exec.plan_observed {
-        return (next_proc, next_fails)
-    }
-    if exec.plan_succeeded and (exec.deep_tests_ran or plan_mode == "skip") {
-        if not has_i64(next_proc.copy(), rid) {
-            next_proc.push(rid)
-        }
-        return (next_proc, next_fails)
-    }
-    if not exec.plan_failed and not exec.plan_succeeded {
-        return (next_proc, next_fails)
-    }
-    // Confirmed pre-execution failure (observed failed plan, or succeeded plan whose
-    // compiler build failed before Debug/Stack depth ran): allow one automatic retry,
-    // then suppress at >= 2 confirmed pre-execution failures to prevent loops.
-    next_fails.push(rid)
-    if count_i64(next_fails.copy(), rid) >= 2 and not has_i64(next_proc.copy(), rid) {
-        next_proc.push(rid)
-    }
-    return (next_proc, next_fails)
-}
-
-fn parse_display_title_rig_run_id(title: String) -> i64? {
-    // Matches `rig:<digits>` token embedded by rig-deep.yml's run-name for both
-    // `workflow_run` and queue-drain `workflow_dispatch` runs.
-    let needle = String("rig:")
-    var pos: usize = 0
-    while pos + needle.len() <= title.len() {
-        let matched_prefix = title[pos..(pos + needle.len())].copy() == "rig:"
-        let boundary_ok = pos == 0 or title.byte_at(pos - 1) == 32 or title.byte_at(pos - 1) == 40
-        if matched_prefix and boundary_ok {
-            let start = pos + needle.len()
-            var end = start
-            while end < title.len() and title.byte_at(end) >= 48 and title.byte_at(end) <= 57 {
-                end += 1
-            }
-            let end_ok = end > start and (end == title.len() or title.byte_at(end) == 32 or title.byte_at(end) == 41)
-            if end_ok {
-                if let id = parse_pos_i64(title[start..end].copy()) {
-                    return some(id)
-                }
-            }
-        }
-        pos += 1
-    }
-    return none
-}
-
-fn parse_deep_log_watermark_ms(log: String) -> i64? {
-    let prefix = String("queue-watermark-ms=")
-    for raw_line in log.lines() {
-        let line = strip_gh_timestamp(raw_line.trim().copy())
-        if line.starts_with(prefix.copy()) {
-            let rest = line[prefix.len()..].copy().trim().copy()
-            if let v = parse_pos_i64(rest) {
-                return some(v)
-            }
-        }
-    }
-    return none
-}
-
-fn resolve_deep_run_rig_id(plan_log: String, log_ok: bool, display_title: String, exec: DeepRunExecInfo, fallback_hint: i64?) -> i64? {
-    if not exec.plan_observed or not log_ok {
-        return none
-    }
-    if let id = parse_deep_log_rig_run_id(plan_log) {
-        return some(id)
-    }
-    // Only fall back to display_title / dispatch hint when we OBSERVED `Plan deep checks` fail
-    // with a valid job ID AND successfully downloaded its log confirming `trigger-rig-run=`
-    // was never printed. Missing job IDs, unreadable metadata, log-fetch failures, and clean
-    // skips (`plan_succeeded` without marker) never fall back to display_title.
-    if not exec.plan_failed {
-        return none
-    }
-    if let id = parse_display_title_rig_run_id(display_title) {
-        return some(id)
-    }
-    return fallback_hint
-}
-
-fn select_deep_runs_for_window(
-    fetched: List<WorkflowRunSummary>,
-    min_ms: i64,
-    seen_deep_ids: List<i64>,
-    exclude_deep: i64?,
-) -> List<WorkflowRunSummary> {
-    var ready: List<WorkflowRunSummary> = []
-    for dr in fetched {
-        if dr.created_ms < min_ms {
-            continue
-        }
-        if dr.conclusion == "cancelled" or dr.event == "pull_request" {
-            continue
-        }
-        if let exd = exclude_deep {
-            if dr.id == exd {
-                continue
-            }
-        }
-        if has_i64(seen_deep_ids.copy(), dr.id) {
-            continue
-        }
-        ready.push(dr.copy())
-    }
-    return ready
-}
-
-fn compute_next_queue_watermark_ms(
-    prev_watermark_ms: i64?,
-    scan_complete: bool,
-    incomplete_complete: bool,
-    earliest_incomplete_ms: i64?,
-    picked_created_ms: i64?,
-    newest_rig_ms: i64?,
-) -> i64? {
-    // Fail-closed: never advance the watermark if pagination or incomplete-run queries were
-    // truncated or hit API errors.
-    if not scan_complete or not incomplete_complete {
-        return prev_watermark_ms
-    }
-    var raw_bound: i64? = match picked_created_ms {
-        some(ms) => some(ms),
-        none => newest_rig_ms,
-    }
-    if let inc = earliest_incomplete_ms {
-        raw_bound = match raw_bound {
-            none => some(inc),
-            some(cur) => if inc < cur { some(inc) } else { some(cur) },
-        }
-    }
-    let bound = raw_bound else return prev_watermark_ms
-    // 10-minute safety overlap guards against webhook registration delay or clock skew.
-    let margin_ms: i64 = 600000i64
-    if bound <= margin_ms {
-        return prev_watermark_ms
-    }
-    let cand = bound - margin_ms
-    if let prev = prev_watermark_ms {
-        if cand < prev {
-            return some(prev)
-        }
-    }
-    return some(cand)
-}
-
-fn parse_single_workflow_run_json(raw_json: String) -> WorkflowRunSummary? {
-    let parsed = match parse_json(raw_json) {
-        ok(v) => v,
-        err(_) => return none,
-    }
-    let Json.Object(obj) = parsed else return none
-    let id = json_int_field(obj.copy(), String("id")) else return none
-    if id <= 0 {
-        return none
-    }
-    let status = json_str_field(obj.copy(), String("status")) ?? String()
-    if status != "completed" {
-        return none
-    }
-    let created = json_str_field(obj.copy(), String("created_at")) else return none
-    let created_ms = match parse_iso_utc(created.copy()) {
-        ok(ms) => ms,
-        err(_) => return none,
-    }
-    let updated = json_str_field(obj.copy(), String("updated_at")) ?? String()
-    let updated_ms = if updated.is_empty() {
-        created_ms
-    } else {
-        match parse_iso_utc(updated.copy()) {
-            ok(ms) => ms,
-            err(_) => created_ms,
-        }
-    }
-    let head_sha = json_str_field(obj.copy(), String("head_sha")) ?? String()
-    let head_branch = json_str_field(obj.copy(), String("head_branch")) ?? String()
-    let conclusion = json_str_field(obj.copy(), String("conclusion")) ?? String()
-    let event = json_str_field(obj.copy(), String("event")) ?? String()
-    let display_title = json_str_field(obj, String("display_title")) ?? String()
-    return some(WorkflowRunSummary {
-        id: id,
-        head_sha: head_sha,
-        head_branch: head_branch,
-        status: status,
-        conclusion: conclusion,
-        event: event,
-        display_title: display_title,
-        created_at: created,
-        created_ms: created_ms,
-        updated_at: updated,
-        updated_ms: updated_ms,
-    })
-}
-
-fn select_next_deep_rig_run(candidates: List<DeepQueueCandidate>, processed_rig_runs: List<i64>, exclude_rig_run: i64?) -> DeepQueueCandidate? {
-    var best: DeepQueueCandidate? = none
-    for cand in candidates {
-        if not is_deep_target_branch(cand.branch.copy()) {
-            continue
-        }
-        if cand.conclusion == "cancelled" {
-            continue
-        }
-        if cand.has_inline_deep {
-            continue
-        }
-        if cand.mode == "skip" {
-            continue
-        }
-        if has_i64(processed_rig_runs.copy(), cand.id) {
-            continue
-        }
-        if let ex = exclude_rig_run {
-            if cand.id == ex {
-                continue
-            }
-        }
-        let is_older = match best.copy() {
-            none => true,
-            some(cur) => cand.created_ms < cur.created_ms or (cand.created_ms == cur.created_ms and cand.id < cur.id),
-        }
-        if is_older {
-            best = some(cand.copy())
-        }
-    }
-    return best
-}
-
-fn run_next_deep_rig_run(args: Args) {
-    let repo = args.repo.copy() else fail_plan(String("ci_plan: --next-deep-rig-run requires --repo OWNER/NAME"))
-    var hint_rig: i64? = none
-    if let h_str = args.run_id.copy() {
-        if not h_str.is_empty() {
-            let v = parse_pos_i64(h_str.copy()) else fail_plan("ci_plan: --run-id must be numeric: '{h_str}'")
-            hint_rig = some(v)
-        }
-    }
-    var exclude_rig: i64? = none
-    if let ex_str = args.exclude_run_id.copy() {
-        if not ex_str.is_empty() {
-            let v = parse_pos_i64(ex_str.copy()) else fail_plan("ci_plan: --exclude-run-id must be numeric: '{ex_str}'")
-            exclude_rig = some(v)
-        }
-    }
-    var exclude_deep: i64? = none
-    if let exd_str = args.exclude_deep_run_id.copy() {
-        if not exd_str.is_empty() {
-            let v = parse_pos_i64(exd_str.copy()) else fail_plan("ci_plan: --exclude-deep-run-id must be numeric: '{exd_str}'")
-            exclude_deep = some(v)
-        }
-    }
-    var current_deep: i64? = none
-    if let cur_str = args.current_deep_run_id.copy() {
-        if not cur_str.is_empty() {
-            let v = parse_pos_i64(cur_str.copy()) else fail_plan("ci_plan: --current-deep-run-id must be numeric: '{cur_str}'")
-            current_deep = some(v)
-        }
-    }
-
-    // Snapshot currently incomplete rig.yml push runs BEFORE scanning completed history.
-    // Because GitHub Actions run status transitions monotonically forward into `completed`,
-    // any slow push that completes between this snapshot and the completed-run scan below is
-    // guaranteed to appear in at least one of the two reads (never lost in the gap).
-    // Query in forward lifecycle order (`requested -> pending -> waiting -> queued -> in_progress`)
-    // before scanning `status=completed` so runs advancing forward cannot slip between queries.
-    var incomplete_snapshot_ok = true
-    var earliest_incomplete_ms: i64? = none
-    let active_statuses: List<String> = [
-        String("requested"),
-        String("pending"),
-        String("waiting"),
-        String("queued"),
-        String("in_progress"),
-    ]
-    for st in active_statuses {
-        let raw_inc = match gh_api_raw("repos/{repo}/actions/workflows/rig.yml/runs?event=push&status={st}&per_page=100") {
-            ApiValue.Ok(s) => s,
-            ApiValue.Err(_) => {
-                incomplete_snapshot_ok = false
-                break
-            }
-        }
-        let inc_runs = match parse_workflow_runs_json(raw_inc, none) {
-            ok(v) => v,
-            err(_) => {
-                incomplete_snapshot_ok = false
-                break
-            }
-        }
-        if inc_runs.len() >= 100 {
-            incomplete_snapshot_ok = false
-            break
-        }
-        for ir in inc_runs {
-            if not is_deep_target_branch(ir.head_branch.copy()) {
-                continue
-            }
-            let upd = match earliest_incomplete_ms {
-                none => true,
-                some(cur) => ir.created_ms < cur,
-            }
-            if upd {
-                earliest_incomplete_ms = some(ir.created_ms)
-            }
-        }
-    }
-
-    // Collect processed rig_run_ids from completed rig-deep runs (paginating without discarding
-    // unconsumed runs when rig.yml pagination extends oldest_ms) plus the currently finalizing
-    // rig-deep run when --current-deep-run-id is provided.
-    var processed: List<i64> = []
-    var pre_exec_fails: List<i64> = []
-    var seen_deep_ids: List<i64> = []
-    var prev_watermark_ms: i64? = none
-    var deep_api_error = false
-    if let cur_id = current_deep {
-        seen_deep_ids.push(cur_id)
-        var cur_title = String()
-        if let ApiValue.Ok(raw_cur_run) = gh_api_raw("repos/{repo}/actions/runs/{cur_id}") {
-            if let ok(Json.Object(cur_obj)) = parse_json(raw_cur_run) {
-                cur_title = json_str_field(cur_obj, String("display_title")) ?? String()
-            }
-        }
-        var cur_exec = unknown_deep_run_exec_info()
-        var cur_log = String()
-        var cur_log_ok = false
-        if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{cur_id}/jobs?per_page=100") {
-            cur_exec = inspect_deep_run_execution(raw_jobs)
-            if let plan_jid = cur_exec.plan_job_id {
-                if let ApiValue.Ok(log) = gh_api_job_log(repo.copy(), plan_jid) {
-                    cur_log = log
-                    cur_log_ok = true
-                }
-            }
-        }
-        if not cur_exec.plan_observed or not cur_log_ok {
-            deep_api_error = true
-        } else {
-            if cur_exec.plan_succeeded {
-                if let wm = parse_deep_log_watermark_ms(cur_log.copy()) {
-                    prev_watermark_ms = some(wm)
-                }
-            }
-            if let rid = resolve_deep_run_rig_id(cur_log.copy(), cur_log_ok, cur_title, cur_exec, hint_rig) {
-                let summary = parse_plan_log_summary(cur_log)
-                let (p2, f2) = record_deep_run_outcome(rid, cur_exec, summary.mode, processed, pre_exec_fails)
-                processed = p2
-                pre_exec_fails = f2
-            }
-        }
-    }
-
-    // Paginate completed rig.yml pushes up to a TRUE monotonic boundary:
-    //   1) end of rig.yml push history (< 100 runs on page),
-    //   2) the pre-split inline-deep migration boundary on main (`has_inline_deep == true`), or
-    //   3) a previously emitted `queue-watermark-ms` (guaranteed <= earliest pending AND <=
-    //      earliest incomplete rig.yml push run at the time it was computed).
-    // Retain all fetched rig-deep runs across pages so extending oldest_ms never loses records.
-    var filtered: List<WorkflowRunSummary> = []
-    var seen_rig_ids: List<i64> = []
-    var oldest_ms: i64? = none
-    var newest_rig_ms: i64? = none
-    var fetched_deep_runs: List<WorkflowRunSummary> = []
-    var fetched_deep_ids: List<i64> = []
-    var fetched_deep_oldest_ms: i64? = none
-    var deep_page: i64 = 1
-    var deep_exhausted = false
-    var scan_complete = false
-
-    var rig_page: i64 = 1
-    while rig_page <= 10 {
-        let raw_rig = match gh_api_raw("repos/{repo}/actions/workflows/rig.yml/runs?event=push&status=completed&per_page=100&page={rig_page}") {
-            ApiValue.Ok(s) => s,
-            ApiValue.Err(e) => fail_plan("ci_plan: listing rig.yml runs (page {rig_page}): {e}"),
-        }
-        let rig_runs = match parse_workflow_runs_json(raw_rig, none) {
-            ok(r) => r,
-            err(e) => fail_plan("ci_plan: parsing rig.yml runs (page {rig_page}): {e}"),
-        }
-        if rig_runs.is_empty() {
-            scan_complete = true
-            break
-        }
-        var page_oldest_main: WorkflowRunSummary? = none
-        var page_oldest_any_ms: i64? = none
-        for r in rig_runs {
-            let upd_any = match page_oldest_any_ms {
-                none => true,
-                some(cur) => r.created_ms < cur,
-            }
-            if upd_any {
-                page_oldest_any_ms = some(r.created_ms)
-            }
-            if not is_deep_target_branch(r.head_branch.copy()) {
-                continue
-            }
-            let upd_new = match newest_rig_ms {
-                none => true,
-                some(cur) => r.created_ms > cur,
-            }
-            if upd_new {
-                newest_rig_ms = some(r.created_ms)
-            }
-            if r.conclusion == "cancelled" {
-                continue
-            }
-            if let ex = exclude_rig {
-                if r.id == ex {
-                    continue
-                }
-            }
-            if has_i64(seen_rig_ids.copy(), r.id) {
-                continue
-            }
-            seen_rig_ids.push(r.id)
-            filtered.push(r.copy())
-            if r.head_branch == "main" {
-                let is_older_main = match page_oldest_main.copy() {
-                    none => true,
-                    some(cur) => r.created_ms < cur.created_ms or (r.created_ms == cur.created_ms and r.id < cur.id),
-                }
-                if is_older_main {
-                    page_oldest_main = some(r.copy())
-                }
-            }
-            let upd = match oldest_ms {
-                none => true,
-                some(cur) => r.created_ms < cur,
-            }
-            if upd {
-                oldest_ms = some(r.created_ms)
-            }
-        }
-
-        // Fetch any additional rig-deep pages needed to cover down to oldest_ms, keeping all
-        // fetched records in fetched_deep_runs for future rig pages.
-        if let min_ms = oldest_ms {
-            while not deep_exhausted and deep_page <= 10 {
-                let already_covered = match fetched_deep_oldest_ms {
-                    some(old) => old < min_ms,
-                    none => false,
-                }
-                if already_covered {
-                    break
-                }
-                let raw_deep = match gh_api_raw("repos/{repo}/actions/workflows/rig-deep.yml/runs?status=completed&per_page=100&page={deep_page}") {
-                    ApiValue.Ok(s) => s,
-                    ApiValue.Err(_) => {
-                        deep_api_error = true
-                        deep_exhausted = true
-                        break
-                    }
-                }
-                let deep_runs = match parse_workflow_runs_json(raw_deep, none) {
-                    ok(r) => r,
-                    err(_) => {
-                        deep_api_error = true
-                        deep_exhausted = true
-                        break
-                    }
-                }
-                if deep_runs.is_empty() {
-                    deep_exhausted = true
-                    break
-                }
-                for dr in deep_runs {
-                    if not has_i64(fetched_deep_ids.copy(), dr.id) {
-                        fetched_deep_ids.push(dr.id)
-                        fetched_deep_runs.push(dr.copy())
-                    }
-                    let upd_d = match fetched_deep_oldest_ms {
-                        none => true,
-                        some(cur) => dr.created_ms < cur,
-                    }
-                    if upd_d {
-                        fetched_deep_oldest_ms = some(dr.created_ms)
-                    }
-                }
-                if deep_runs.len() < 100 {
-                    deep_exhausted = true
-                    break
-                }
-                deep_page += 1
-            }
-
-            let to_consume = select_deep_runs_for_window(fetched_deep_runs.copy(), min_ms, seen_deep_ids.copy(), exclude_deep)
-            for dr in to_consume {
-                seen_deep_ids.push(dr.id)
-                var exec = unknown_deep_run_exec_info()
-                var log = String()
-                var log_ok = false
-                if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{dr.id}/jobs?per_page=100") {
-                    exec = inspect_deep_run_execution(raw_jobs)
-                    if let plan_jid = exec.plan_job_id {
-                        if let ApiValue.Ok(s) = gh_api_job_log(repo.copy(), plan_jid) {
-                            log = s
-                            log_ok = true
-                        }
-                    }
-                }
-                if not exec.plan_observed or not log_ok {
-                    deep_api_error = true
-                    continue
-                }
-                if prev_watermark_ms == none and exec.plan_succeeded {
-                    if let wm = parse_deep_log_watermark_ms(log.copy()) {
-                        prev_watermark_ms = some(wm)
-                    }
-                }
-                if let rid = resolve_deep_run_rig_id(log.copy(), log_ok, dr.display_title.copy(), exec, none) {
-                    let summary = parse_plan_log_summary(log)
-                    let (p2, f2) = record_deep_run_outcome(rid, exec, summary.mode, processed, pre_exec_fails)
-                    processed = p2
-                    pre_exec_fails = f2
-                }
-            }
-        }
-
-        if rig_runs.len() < 100 {
-            scan_complete = true
-            break
-        }
-        // Durable monotonic boundary check: stop ONLY when we have passed the proven
-        // queue-watermark-ms, OR reached the pre-split inline-deep migration boundary on main.
-        var hit_boundary = false
-        if let wm = prev_watermark_ms {
-            if let po = page_oldest_any_ms {
-                if po < wm {
-                    hit_boundary = true
-                }
-            }
-        }
-        if not hit_boundary {
-            if let om = page_oldest_main {
-                if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{om.id}/jobs?per_page=100") {
-                    if let ok(info) = inspect_rig_run_jobs(raw_jobs) {
-                        if info.has_inline_deep {
-                            hit_boundary = true
-                        }
-                    }
-                }
-            }
-        }
-        if hit_boundary {
-            scan_complete = true
-            break
-        }
-        rig_page += 1
-    }
-
-    // Also include an explicitly hinted --run-id directly if it fell outside the scanned pages,
-    // and extend deep-run coverage down to its created_ms before checking whether it was processed.
-    if let hid = hint_rig {
-        let not_excluded = match exclude_rig {
-            some(ex) => hid != ex,
-            none => true,
-        }
-        if not_excluded and not has_i64(seen_rig_ids.copy(), hid) {
-            if let ApiValue.Ok(raw_one) = gh_api_raw("repos/{repo}/actions/runs/{hid}") {
-                if let hr = parse_single_workflow_run_json(raw_one) {
-                    if hr.event == "push" and hr.conclusion != "cancelled" and is_deep_target_branch(hr.head_branch.copy()) {
-                        let need_extend = match oldest_ms {
-                            none => true,
-                            some(cur) => hr.created_ms < cur,
-                        }
-                        if need_extend {
-                            let min_ms = hr.created_ms
-                            oldest_ms = some(min_ms)
-                            while not deep_exhausted and deep_page <= 10 {
-                                let already_covered = match fetched_deep_oldest_ms {
-                                    some(old) => old < min_ms,
-                                    none => false,
-                                }
-                                if already_covered {
-                                    break
-                                }
-                                let raw_deep = match gh_api_raw("repos/{repo}/actions/workflows/rig-deep.yml/runs?status=completed&per_page=100&page={deep_page}") {
-                                    ApiValue.Ok(s) => s,
-                                    ApiValue.Err(_) => {
-                                        deep_api_error = true
-                                        deep_exhausted = true
-                                        break
-                                    }
-                                }
-                                let deep_runs = match parse_workflow_runs_json(raw_deep, none) {
-                                    ok(r) => r,
-                                    err(_) => {
-                                        deep_api_error = true
-                                        deep_exhausted = true
-                                        break
-                                    }
-                                }
-                                if deep_runs.is_empty() {
-                                    deep_exhausted = true
-                                    break
-                                }
-                                for dr in deep_runs {
-                                    if not has_i64(fetched_deep_ids.copy(), dr.id) {
-                                        fetched_deep_ids.push(dr.id)
-                                        fetched_deep_runs.push(dr.copy())
-                                    }
-                                    let upd_d = match fetched_deep_oldest_ms {
-                                        none => true,
-                                        some(cur) => dr.created_ms < cur,
-                                    }
-                                    if upd_d {
-                                        fetched_deep_oldest_ms = some(dr.created_ms)
-                                    }
-                                }
-                                if deep_runs.len() < 100 {
-                                    deep_exhausted = true
-                                    break
-                                }
-                                deep_page += 1
-                            }
-                            let to_consume = select_deep_runs_for_window(fetched_deep_runs.copy(), min_ms, seen_deep_ids.copy(), exclude_deep)
-                            for dr in to_consume {
-                                seen_deep_ids.push(dr.id)
-                                var exec = unknown_deep_run_exec_info()
-                                var log = String()
-                                var log_ok = false
-                                if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{dr.id}/jobs?per_page=100") {
-                                    exec = inspect_deep_run_execution(raw_jobs)
-                                    if let plan_jid = exec.plan_job_id {
-                                        if let ApiValue.Ok(s) = gh_api_job_log(repo.copy(), plan_jid) {
-                                            log = s
-                                            log_ok = true
-                                        }
-                                    }
-                                }
-                                if not exec.plan_observed or not log_ok {
-                                    deep_api_error = true
-                                    continue
-                                }
-                                if let rid = resolve_deep_run_rig_id(log.copy(), log_ok, dr.display_title.copy(), exec, none) {
-                                    let summary = parse_plan_log_summary(log)
-                                    let (p2, f2) = record_deep_run_outcome(rid, exec, summary.mode, processed, pre_exec_fails)
-                                    processed = p2
-                                    pre_exec_fails = f2
-                                }
-                            }
-                        }
-                        seen_rig_ids.push(hr.id)
-                        filtered.push(hr)
-                    }
-                }
-            }
-        }
-    }
-
-    // Walk unprocessed candidates newest-first so we stop immediately at the pre-split inline-deep
-    // boundary on main (avoiding dozens of API calls over legacy runs), then pick the OLDEST
-    // eligible split candidate (strict FIFO).
-    var pending: List<WorkflowRunSummary> = []
-    for r in filtered {
-        if not has_i64(processed.copy(), r.id) {
-            pending.push(r.copy())
-        }
-    }
-    var i: usize = 0
-    while i < pending.len() {
-        var j: usize = i + 1
-        while j < pending.len() {
-            if pending[j].created_ms > pending[i].created_ms or (pending[j].created_ms == pending[i].created_ms and pending[j].id > pending[i].id) {
-                let tmp = pending[i].copy()
-                pending[i] = pending[j].copy()
-                pending[j] = tmp
-            }
-            j += 1
-        }
-        i += 1
-    }
-
-    var rig_jobs_api_error = false
-    var candidates: List<DeepQueueCandidate> = []
-    for r in pending {
-        let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{r.id}/jobs?per_page=100") {
-            ApiValue.Ok(s) => s,
-            ApiValue.Err(_) => {
-                rig_jobs_api_error = true
-                continue
-            }
-        }
-        let info = match inspect_rig_run_jobs(raw_jobs) {
-            ok(v) => v,
-            err(_) => {
-                rig_jobs_api_error = true
-                continue
-            }
-        }
-        if info.has_inline_deep {
-            if r.head_branch == "main" {
-                break
-            }
-            continue
-        }
-        var mode = String("unknown")
-        var calx_sha = String()
-        if let pid = info.plan_job_id {
-            if let ApiValue.Ok(log) = gh_api_job_log(repo.copy(), pid) {
-                let summary = parse_plan_log_summary(log)
-                if not summary.mode.is_empty() {
-                    mode = summary.mode
-                }
-                calx_sha = summary.calx_sha
-            }
-        }
-        candidates.push(DeepQueueCandidate {
-            id: r.id,
-            head_sha: r.head_sha.copy(),
-            branch: r.head_branch.copy(),
-            conclusion: r.conclusion.copy(),
-            created_at: r.created_at.copy(),
-            created_ms: r.created_ms,
-            has_inline_deep: info.has_inline_deep,
-            mode: mode,
-            calx_sha: calx_sha,
-        })
-    }
-    let picked = select_next_deep_rig_run(candidates, processed, exclude_rig)
-
-    // Combine the pre-scan incomplete snapshot with scan error flags so the emitted
-    // queue-watermark-ms never advances past a slow push that completed mid-scan.
-    let incomplete_complete = incomplete_snapshot_ok and not deep_api_error and not rig_jobs_api_error
-    let picked_ms: i64? = match picked.copy() {
-        some(c) => some(c.created_ms),
-        none => none,
-    }
-    let next_wm = compute_next_queue_watermark_ms(
-        prev_watermark_ms,
-        scan_complete,
-        incomplete_complete,
-        earliest_incomplete_ms,
-        picked_ms,
-        newest_rig_ms,
-    )
-    let wm_str = match next_wm {
-        some(v) => "{v}",
-        none => String(),
-    }
-
-    if let c = picked {
-        let kv: List<String> = [
-            "found=true",
-            "rig_run_id={c.id}",
-            "target_sha={c.head_sha}",
-            "target_branch={c.branch}",
-            "target_ref=refs/heads/{c.branch}",
-            "mode={c.mode}",
-            "calx_sha={c.calx_sha}",
-            "created_at={c.created_at}",
-            "watermark_ms={wm_str}",
-        ]
-        write_kv_output(kv, args.github_output)
-    } else {
-        let kv: List<String> = [
-            "found=false",
-            "rig_run_id=",
-            "target_sha=",
-            "target_branch=",
-            "target_ref=",
-            "mode=skip",
-            "calx_sha=",
-            "created_at=",
-            "watermark_ms={wm_str}",
-        ]
-        write_kv_output(kv, args.github_output)
-    }
-}
-
 fn gh_api_jq(endpoint: String, jq_expr: String) -> ApiValue {
     let out = match Command.new("gh").args(["api", endpoint.copy(), "--jq", jq_expr.copy()]).output() {
         ok(o) => o,
@@ -4542,19 +3300,13 @@ struct Args {
     check_calx_refresh: bool = false
     /// Verify at rig.yml receiver time that a refresh_baseline dispatch is still current and non-duplicate.
     verify_refresh_target: bool = false
-    /// Inspect a rig.yml workflow run's Rig gate status, plan mode, and Calx commit.
-    inspect_rig_run: bool = false
-    /// Poll and verify the peer OS job and plan parity for a folded PR Rig gate run.
-    verify_peer_job: bool = false
-    /// Find the oldest untested split rig.yml push run on main/26.* for rig-deep.yml FIFO draining.
-    next_deep_rig_run: bool = false
     /// Force baseline refresh dispatch or bypass receiver completed-run suppression.
     force: bool = false
     /// Path to GitHub releases JSON for ellipog/calx (used with --resolve-calx).
     releases_json: String?
     /// Optional ISO-8601 UTC cutoff timestamp (YYYY-MM-DDTHH:MM:SSZ) for deterministic resolution.
     as_of: String?
-    /// GitHub repository (owner/name) for --resolve-calx-baseline / --inspect-rig-run / --verify-peer-job / --next-deep-rig-run.
+    /// GitHub repository (owner/name) for --resolve-calx-baseline / --verify-refresh-target.
     repo: String?
     /// Branch name for --resolve-calx-baseline.
     branch: String?
@@ -4562,32 +3314,14 @@ struct Args {
     sha: String?
     /// Deprecated CLI compatibility no-op (baseline lookup now uses branch + created_at floor).
     base_sha: String?
-    /// Expected 40-hex Calx commit SHA for --verify-refresh-target / --verify-peer-job.
+    /// Expected 40-hex Calx commit SHA for --verify-refresh-target.
     expected_calx_sha: String?
     /// Expected 40-hex main commit SHA bound at dispatch time for --verify-refresh-target.
     expected_main_sha: String?
     /// Emit a canonical mode=skip plan with the given reason without inspecting git diffs.
     skip_reason: String?
-    /// Workflow run ID for --inspect-rig-run / --verify-peer-job.
+    /// Workflow run ID for --verify-refresh-target.
     run_id: String?
-    /// Workflow run attempt number for --verify-peer-job (defaults to 1).
-    run_attempt: String?
-    /// Peer job name to wait on for --verify-peer-job (defaults to Build release (windows-latest)).
-    peer_job: String?
-    /// Current job name to skip when polling --verify-peer-job (defaults to Rig gate).
-    self_job: String?
-    /// Expected CI plan mode (smart/full/skip) for --verify-peer-job parity check.
-    expected_mode: String?
-    /// Expected inline_release flag (true/false) for --verify-peer-job parity check.
-    expected_inline: String?
-    /// Expected release suites pair (server/unit) for --verify-peer-job parity check.
-    expected_suites: String?
-    /// Optional rig.yml run ID to exclude in --next-deep-rig-run (e.g. currently finalizing run).
-    exclude_run_id: String?
-    /// Optional rig-deep.yml run ID to exclude in --next-deep-rig-run (e.g. current GITHUB_RUN_ID during plan).
-    exclude_deep_run_id: String?
-    /// Optional currently finalizing rig-deep.yml run ID whose jobs should be inspected in --next-deep-rig-run.
-    current_deep_run_id: String?
     /// Optional workflow_dispatch Calx ref override (used with --resolve-calx).
     calx_ref: String?
     /// Path to the optional minimum Calx commit floor file (defaults to .github/calx-min-commit).
@@ -4614,6 +3348,8 @@ struct Args {
     summary: String?
     /// Write selected test stems (one per line) to this path.
     tests_out: String?
+    /// Write selected inline source test paths (one per line) to this path.
+    inline_tests_out: String?
 }
 
 fn plan_from_args(args: Args) -> Plan {
@@ -4672,18 +3408,6 @@ pub fn main() {
         run_verify_refresh_target(args)
         return
     }
-    if args.inspect_rig_run {
-        run_inspect_rig_run(args)
-        return
-    }
-    if args.verify_peer_job {
-        run_verify_peer_job(args)
-        return
-    }
-    if args.next_deep_rig_run {
-        run_next_deep_rig_run(args)
-        return
-    }
     let plan = plan_from_args(args)
 
     if let out_path = args.tests_out {
@@ -4697,6 +3421,20 @@ pub fn main() {
         let body = if plan.tests.is_empty() { String("") } else { "{plan.tests.join("\n")}\n" }
         if let err(e) = write_text(out_path.copy(), body) {
             die("ci_plan: writing {out_path}: {e}")
+        }
+    }
+
+    if let inline_out_path = args.inline_tests_out {
+        if let parent = path.parent_dir(inline_out_path.copy()) {
+            if not parent.is_empty() {
+                if let err(e) = make_dir_all(parent) {
+                    die("ci_plan: making {parent}: {e}")
+                }
+            }
+        }
+        let body = if plan.inline_tests.is_empty() { String("") } else { "{plan.inline_tests.join("\n")}\n" }
+        if let err(e) = write_text(inline_out_path.copy(), body) {
+            die("ci_plan: writing {inline_out_path}: {e}")
         }
     }
 
@@ -4715,6 +3453,9 @@ pub fn main() {
         "test_scope={plan.test_scope}",
         "tests={plan.tests.join(" ")}",
         "test_count={plan.tests.len()}",
+        "run_inline_tests={bstr(plan.run_inline_tests)}",
+        "inline_test_scope={plan.inline_test_scope}",
+        "inline_tests={plan.inline_tests.join(" ")}",
         "run_docs={bstr(plan.run_docs)}",
         "run_packets={bstr(plan.run_packets)}",
         "run_oracle_tests={bstr(plan.run_oracle_tests)}",
@@ -4762,8 +3503,9 @@ pub fn main() {
             err(_) => String(),
         }
         let tests_cell = if not plan.run_tests { String("skip") } else if plan.test_scope == "all" { String("all") } else { "{plan.tests.len()} affected" }
+        let inline_cell = if not plan.run_inline_tests { String("skip") } else if plan.inline_test_scope == "all" { String("all") } else { "{plan.inline_tests.len()} affected" }
         let score_cell = if not plan.run_score { String("skip") } else if plan.score_scope == "all" { String("all") } else { plan.score_probes.join(", ") }
-        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={effective_shards.join(",")}) |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Release suites | server={bstr(build_server_suite)}, unit={bstr(build_unit_suite)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
+        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={effective_shards.join(",")}) |\n| Inline source tests | {inline_cell} |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Release suites | server={bstr(build_server_suite)}, unit={bstr(build_unit_suite)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
         if let err(e) = write_text(sum_path.copy(), md) {
             die("ci_plan: writing {sum_path}: {e}")
         }
@@ -4879,7 +3621,7 @@ fn plugin_abi_paths_run_the_abi_test() {
     for file in ["abi", "attrs", "kit"] {
         let sdk = compute_plan(["plugins/sdk/{file}.calx"])
         assert(sdk.run_ci and sdk.run_tests and sdk.test_scope == "subset", "{file} should run selected plugin tests")
-        assert(sdk.tests == [String("plugin_abi"), String("plugin_clock_replay"), String("plugin_events"), String("plugin_loader"), String("plugin_manifest_digest"), String("plugin_quarantine"), String("plugin_sdk"), String("plugin_sdk_content"), String("plugin_service_calls"), String("replay")], "{file}: {sdk.tests}")
+        assert(sdk.tests == [String("plugin_abi"), String("plugin_clock_replay"), String("plugin_events"), String("plugin_loader"), String("plugin_manifest_digest"), String("plugin_packet_events"), String("plugin_quarantine"), String("plugin_sdk"), String("plugin_sdk_content"), String("plugin_service_calls"), String("replay")], "{file}: {sdk.tests}")
     }
     let docs = compute_plan([String("docs/plugins/DESIGN.md")])
     assert(not docs.run_ci, "the plugin design doc is docs alone")
@@ -4981,6 +3723,7 @@ fn sample_docs_skip_ci() {
         String("docs/i18n/ja/plugins/samples/README.md"),
         String("docs/i18n/es/plugins/samples/README.md"),
         String("docs/i18n/pt-BR/plugins/samples/README.md"),
+        String("docs/i18n/nb/plugins/samples/README.md"),
     ])
     assert(not docs.run_ci and docs.mode == "skip", "sample docs should skip CI: {docs.mode}")
 }
@@ -5115,6 +3858,28 @@ fn full_runs_build_both_release_suites() {
 }
 
 @test
+fn main_workflows_coalesce_and_skip_unplanned_deep_finalization() {
+    let checks = read_text(under(String(".github/workflows/pr-checks.yml")))! ?? String()
+    assert(checks.contains("pull_request:") and not checks.contains("branches: [main]"), "pr-checks.yml runs on pull requests only")
+    let deep = read_text(under(String(".github/workflows/rig-deep.yml")))! ?? String()
+    assert(deep.contains("if: always() && !cancelled() && github.event_name != 'pull_request' && needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true'"), "finalize must report failed shards, but must not allocate a runner for a skipped or failed plan")
+    assert(deep.contains(#"format('rig-deep-{0}', github.event.workflow_run.head_branch)"#) and deep.contains(#"cancel-in-progress: ${{ github.event_name == 'pull_request' }}"#), "rig-deep.yml must coalesce pending main runs without cancelling active runs")
+    assert(deep.contains("build-debug:") and deep.contains("build-stack:") and deep.contains("prune-caches:"), "rig-deep.yml must build each suite once before sharding and prune caches in a dedicated job")
+}
+
+@test
+fn main_rig_coalesces_pushes_and_folds_ordinary_prs() {
+    let rig = read_text(under(String(".github/workflows/rig.yml")))! ?? String()
+    assert(rig.contains(#"format('rig-{0}', github.ref)"#), "main pushes coalesce via a single concurrency group without cancelling active runs")
+    assert(rig.contains(#"MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"#), "no-op shortcut applies only to main pushes")
+    assert(rig.contains(#"if [ "$MAIN_PUSH" = "true" ] && grep -qx 'run_ci=false' "$plan"; then"#), "missing or failed plans must not skip release builds")
+    assert(rig.contains("&& needs.plan.outputs.main_push_skip == 'true'"), "a no-op main push must still report a Rig gate result")
+    assert(rig.contains("name: PR fast gate\n") and rig.contains("&& 'Rig gate (ignored label)' || 'Rig gate'"), "pr-gate must be static and ignored-label runs must never emit a skipped Rig gate check")
+    assert(rig.contains("pr-gate:") and rig.contains("prune-caches:"), "ordinary PRs run in pr-gate and cache pruning runs in a dedicated job")
+    assert(rig.contains("plugin-fixtures-v2-") and not rig.contains("calcite/src/plugin/**"), "plugin fixtures cache must not hash unrelated server host files")
+}
+
+@test
 fn smart_runs_build_only_the_suites_they_use() {
     assert(suites_of([String("src/server/level.calx")]) == (true, false), "server module builds the server suite only")
     assert(suites_of([String("src/test/restart_transfer.calx")]) == (true, false), "server test builds the server suite only")
@@ -5129,7 +3894,7 @@ fn smart_runs_build_only_the_suites_they_use() {
         let sp = compute_pr_plan([String(standalone)], false)
         assert(not sp.need_plugin_fixtures and plan_suite_builds(sp, classify_all_test_groups()) == (false, true), "{standalone} builds unit suite only without plugin fixtures")
     }
-    for fx_test in ["src/test/plugin_events.calx", "src/test/plugin_block_break_aborts.calx", "src/test/plugin_homes_wasm.calx", "src/test/plugin_terrain_replay_worlds.calx", "src/test/plugin_calcentials.calx"] {
+    for fx_test in ["src/test/plugin_events.calx", "src/test/plugin_packet_events.calx", "src/test/plugin_block_break_aborts.calx", "src/test/plugin_homes_wasm.calx", "src/test/plugin_terrain_replay_worlds.calx", "src/test/plugin_calcentials.calx"] {
         let fp = compute_pr_plan([String(fx_test)], false)
         assert(fp.need_plugin_fixtures and plan_suite_builds(fp, classify_all_test_groups()) == (true, false), "{fx_test} needs plugin fixtures and server suite only")
     }
@@ -5359,8 +4124,6 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         resolve_calx_baseline: false,
         check_calx_refresh: false,
         verify_refresh_target: false,
-        inspect_rig_run: false,
-        next_deep_rig_run: false,
         force: false,
         releases_json: none,
         as_of: none,
@@ -5372,15 +4135,6 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         expected_main_sha: none,
         skip_reason: none,
         run_id: none,
-        run_attempt: none,
-        peer_job: none,
-        self_job: none,
-        expected_mode: none,
-        expected_inline: none,
-        expected_suites: none,
-        exclude_run_id: none,
-        exclude_deep_run_id: none,
-        current_deep_run_id: none,
         calx_ref: none,
         min_commit_file: none,
         base: String("HEAD"),
@@ -5391,6 +4145,7 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         github_output: none,
         summary: none,
         tests_out: none,
+        inline_tests_out: none,
     })
     assert(empty_head_cli.run_score and empty_head_cli.score_scope == "all", "explicit empty --head must fail closed: {empty_head_cli.score_scope}")
     let skip_cli = plan_from_args(Args {
@@ -5398,8 +4153,6 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         resolve_calx_baseline: false,
         check_calx_refresh: false,
         verify_refresh_target: false,
-        inspect_rig_run: false,
-        next_deep_rig_run: false,
         force: false,
         releases_json: none,
         as_of: none,
@@ -5411,15 +4164,6 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         expected_main_sha: none,
         skip_reason: some(String("stale baseline refresh")),
         run_id: none,
-        run_attempt: none,
-        peer_job: none,
-        self_job: none,
-        expected_mode: none,
-        expected_inline: none,
-        expected_suites: none,
-        exclude_run_id: none,
-        exclude_deep_run_id: none,
-        current_deep_run_id: none,
         calx_ref: none,
         min_commit_file: none,
         base: String("HEAD"),
@@ -5430,6 +4174,7 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         github_output: none,
         summary: none,
         tests_out: none,
+        inline_tests_out: none,
     })
     assert(skip_cli.mode == "skip" and not skip_cli.run_ci and skip_cli.reason == "stale baseline refresh", "--skip-reason overrides --full and emits canonical mode=skip")
 
@@ -5935,272 +4680,6 @@ fn as_of_cutoff_and_rig_gate_baseline_inspection() {
     assert(decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), some(String("1111111111111111111111111111111111111111")), false), "different baseline SHA means changed")
     assert(not decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), some(String("1111111111111111111111111111111111111111")), true), "matching workflow_dispatch override clears changed")
     assert(not decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), none, false), "no baseline means unchanged")
-}
-
-@test
-fn deep_queue_fifo_selection_and_branch_filters() {
-    assert(is_deep_target_branch(String("main")), "main is eligible")
-    assert(is_deep_target_branch(String("26.3")), "26.3 is eligible")
-    assert(is_deep_target_branch(String("26.4.1")), "26.4.1 is eligible")
-    assert(not is_deep_target_branch(String("26.")), "trailing dot rejected")
-    assert(not is_deep_target_branch(String("26.3.")), "trailing dot rejected")
-    assert(not is_deep_target_branch(String("26..3")), "double dot rejected")
-    assert(not is_deep_target_branch(String("26.3-dev")), "non-numeric suffix rejected")
-    assert(not is_deep_target_branch(String("feature/test")), "feature branch rejected")
-
-    let deep_log = String("2026-12-14T02:00:00.123Z echo trigger-rig-run=999\n2026-12-14T02:00:01.456Z trigger-rig-run=123456\n")
-    assert(parse_deep_log_rig_run_id(deep_log) == some(123456i64), "exact anchored trigger-rig-run parsed")
-    assert(parse_deep_log_rig_run_id(String("2026-12-14T02:00:01.456Z trigger-rig-run=\n")) == none, "empty trigger-rig-run ignored")
-
-    let cands: List<DeepQueueCandidate> = [
-        DeepQueueCandidate {
-            id: 100i64,
-            head_sha: String("1111111111111111111111111111111111111111"),
-            branch: String("26.3"),
-            conclusion: String("success"),
-            created_at: String("2026-12-14T01:00:00Z"),
-            created_ms: 1000i64,
-            has_inline_deep: true,
-            mode: String("full"),
-            calx_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        },
-        DeepQueueCandidate {
-            id: 101i64,
-            head_sha: String("2222222222222222222222222222222222222222"),
-            branch: String("main"),
-            conclusion: String("success"),
-            created_at: String("2026-12-14T01:05:00Z"),
-            created_ms: 2000i64,
-            has_inline_deep: false,
-            mode: String("skip"),
-            calx_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        },
-        DeepQueueCandidate {
-            id: 102i64,
-            head_sha: String("3333333333333333333333333333333333333333"),
-            branch: String("main"),
-            conclusion: String("cancelled"),
-            created_at: String("2026-12-14T01:06:00Z"),
-            created_ms: 2500i64,
-            has_inline_deep: false,
-            mode: String("full"),
-            calx_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        },
-        DeepQueueCandidate {
-            id: 103i64,
-            head_sha: String("4444444444444444444444444444444444444444"),
-            branch: String("main"),
-            conclusion: String("success"),
-            created_at: String("2026-12-14T01:10:00Z"),
-            created_ms: 3000i64,
-            has_inline_deep: false,
-            mode: String("full"),
-            calx_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        },
-        DeepQueueCandidate {
-            id: 104i64,
-            head_sha: String("5555555555555555555555555555555555555555"),
-            branch: String("26.4"),
-            conclusion: String("failure"),
-            created_at: String("2026-12-14T01:15:00Z"),
-            created_ms: 4000i64,
-            has_inline_deep: false,
-            mode: String("full"),
-            calx_sha: String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-        },
-        DeepQueueCandidate {
-            id: 105i64,
-            head_sha: String("6666666666666666666666666666666666666666"),
-            branch: String("main"),
-            conclusion: String("success"),
-            created_at: String("2026-12-14T01:20:00Z"),
-            created_ms: 5000i64,
-            has_inline_deep: false,
-            mode: String("full"),
-            calx_sha: String("cccccccccccccccccccccccccccccccccccccccc"),
-        },
-    ]
-
-    var processed: List<i64> = []
-    // First pick skips 100 (legacy inline), 101 (docs skip), 102 (cancelled) and picks oldest split run 103.
-    let first = select_next_deep_rig_run(cands.copy(), processed.copy(), none)
-    assert(match first { some(c) => c.id == 103i64, none => false }, "FIFO selects oldest untested split run 103")
-
-    // Excluding 103 (currently finalizing) advances to 104 (26.4, even if rig gate failed).
-    let second = select_next_deep_rig_run(cands.copy(), processed.copy(), some(103i64))
-    assert(match second { some(c) => c.id == 104i64 and c.branch == "26.4", none => false }, "FIFO advances to 26.4 run 104")
-
-    // Once 103 and 104 are recorded processed, FIFO picks 105.
-    processed.push(103i64)
-    processed.push(104i64)
-    let third = select_next_deep_rig_run(cands.copy(), processed.copy(), none)
-    assert(match third { some(c) => c.id == 105i64, none => false }, "FIFO picks 105 after 103/104 complete")
-
-    // Once 105 is also excluded, queue is empty.
-    let empty = select_next_deep_rig_run(cands, processed, some(105i64))
-    assert(empty == none, "empty queue returns none")
-
-    // Pre-execution failure (plan failed or no Debug/Stack depth job ran) must NOT immediately
-    // suppress the push on attempt 1, must suppress after 2 failed pre-execution attempts, and
-    // genuine test failures (where Debug/Stack depth ran) count as processed on attempt 1.
-    let plan_failed_jobs = String(#"
-      {"jobs":[
-        {"id":10,"name":"Plan deep checks","conclusion":"failure"}
-      ]}
-    "#)
-    let pf_exec = inspect_deep_run_execution(plan_failed_jobs)
-    assert(pf_exec.plan_job_id == some(10i64) and not pf_exec.plan_succeeded and not pf_exec.deep_tests_ran, "failed plan detected")
-    let (p1, f1) = record_deep_run_outcome(500i64, pf_exec, String(""), [], [])
-    assert(not has_i64(p1.copy(), 500i64) and count_i64(f1.copy(), 500i64) == 1i64, "first failed plan allows automatic retry")
-    let (p2, f2) = record_deep_run_outcome(500i64, pf_exec, String(""), p1, f1)
-    assert(has_i64(p2, 500i64) and count_i64(f2, 500i64) == 2i64, "second consecutive pre-exec failure suppresses to prevent loops")
-
-    let compiler_failed_jobs = String(#"
-      {"jobs":[
-        {"id":11,"name":"Plan deep checks","conclusion":"success"},
-        {"id":12,"name":"Build Calx (linux)","conclusion":"failure"},
-        {"id":13,"name":"Debug (ubuntu-latest 1/2)","conclusion":"skipped"},
-        {"id":14,"name":"Stack depth (1/3)","conclusion":"skipped"}
-      ]}
-    "#)
-    let cf_exec = inspect_deep_run_execution(compiler_failed_jobs)
-    assert(cf_exec.plan_succeeded and not cf_exec.deep_tests_ran, "skipped Debug/Stack does not count as ran")
-    let (cp1, _) = record_deep_run_outcome(501i64, cf_exec, String("full"), [], [])
-    assert(not has_i64(cp1, 501i64), "first compiler-build failure retries instead of suppressing")
-
-    let test_failed_jobs = String(#"
-      {"jobs":[
-        {"id":15,"name":"Plan deep checks","conclusion":"success"},
-        {"id":16,"name":"Debug (ubuntu-latest 1/2)","conclusion":"failure"},
-        {"id":17,"name":"Stack depth (1/3)","conclusion":"success"}
-      ]}
-    "#)
-    let tf_exec = inspect_deep_run_execution(test_failed_jobs)
-    assert(tf_exec.plan_succeeded and tf_exec.deep_tests_ran, "genuine Debug failure counts as executed")
-    let (tp1, _) = record_deep_run_outcome(502i64, tf_exec, String("full"), [], [])
-    assert(has_i64(tp1, 502i64), "genuine test failure is marked processed on attempt 1")
-
-    // Pre-marker failure attribution: when Plan deep checks fails during checkout/bootstrap
-    // before printing trigger-rig-run=, resolve_deep_run_rig_id falls back to run-name
-    // (`rig:<id>`) or the dispatch hint so attempt 1 retries and attempt 2 suppresses cleanly.
-    assert(parse_display_title_rig_run_id(String("rig-deep queue rig:777")) == some(777i64), "queue run-name parses rig id")
-    assert(parse_display_title_rig_run_id(String("rig-deep abcdef123 (26.4) rig:888")) == some(888i64), "workflow_run run-name parses rig id")
-    assert(parse_display_title_rig_run_id(String("rig-deep (main)")) == none, "manual run-name without rig token returns none")
-
-    let pre_marker_rid1 = resolve_deep_run_rig_id(String("bootstrap curl failed"), true, String("rig-deep abc (main) rig:600"), pf_exec, none)
-    assert(pre_marker_rid1 == some(600i64), "observed failed plan with downloaded log attributes via display_title")
-    let pre_marker_rid2 = resolve_deep_run_rig_id(String("bootstrap curl failed"), true, String("rig-deep queue rig:600"), pf_exec, some(600i64))
-    assert(pre_marker_rid2 == some(600i64), "observed failed queued retry with downloaded log attributes via display_title/hint")
-    let (pm_p1, pm_f1) = record_deep_run_outcome(pre_marker_rid1!, pf_exec, String(""), [], [])
-    assert(not has_i64(pm_p1.copy(), 600i64), "first pre-marker bootstrap failure retries once")
-    let (pm_p2, pm_f2) = record_deep_run_outcome(pre_marker_rid2!, pf_exec, String(""), pm_p1, pm_f1)
-    assert(has_i64(pm_p2, 600i64) and count_i64(pm_f2, 600i64) == 2i64, "second pre-marker bootstrap failure suppresses (no loop)")
-
-    // B7: Missing/malformed job metadata, missing/invalid plan job ID, or failed log download
-    // (`plan_observed == false` or `log_ok == false`) must NEVER fall back to display_title
-    // or increment pre_exec_fails.
-    let missing_exec = inspect_deep_run_execution(String("not valid json"))
-    assert(not missing_exec.plan_observed and not missing_exec.plan_failed and not missing_exec.plan_succeeded, "malformed jobs JSON leaves plan_observed=false")
-    let empty_jobs_exec = inspect_deep_run_execution(String(#"{"jobs":[]}"#))
-    assert(not empty_jobs_exec.plan_observed, "empty jobs list leaves plan_observed=false")
-    let missing_id_exec = inspect_deep_run_execution(String(#"{"jobs":[{"name":"Plan deep checks","conclusion":"failure"}]}"#))
-    assert(missing_id_exec.plan_job_id == none and not missing_id_exec.plan_observed and not missing_id_exec.plan_failed, "failed plan with missing job ID must leave plan_observed=false")
-    let zero_id_exec = inspect_deep_run_execution(String(#"{"jobs":[{"id":0,"name":"Plan deep checks","conclusion":"failure"}]}"#))
-    assert(zero_id_exec.plan_job_id == none and not zero_id_exec.plan_observed and not zero_id_exec.plan_failed, "failed plan with zero job ID must leave plan_observed=false")
-    assert(resolve_deep_run_rig_id(String(""), false, String("rig-deep abc (main) rig:601"), missing_id_exec, some(601i64)) == none, "failed plan with missing job ID must NOT attribute failure")
-    assert(resolve_deep_run_rig_id(String(""), false, String("rig-deep abc (main) rig:601"), pf_exec, some(601i64)) == none, "failed log download (log_ok=false) must NOT fall back to display_title")
-    let (mp1, mf1) = record_deep_run_outcome(601i64, missing_id_exec, String(""), [], [])
-    assert(mp1.is_empty() and mf1.is_empty(), "missing job ID must leave processed and pre_exec_fails unchanged")
-
-    // A successful plan without trigger-rig-run= (clean skip on legacy 26.3) must NOT blame display_title.
-    let skip_exec = inspect_deep_run_execution(String(#"{"jobs":[{"id":20,"name":"Plan deep checks","conclusion":"success"}]}"#))
-    assert(skip_exec.plan_observed and skip_exec.plan_succeeded and not skip_exec.plan_failed, "clean skip plan observed as succeeded")
-    assert(resolve_deep_run_rig_id(String("No pending split rig.yml push runs"), true, String("rig-deep abc (26.3) rig:900"), skip_exec, some(900i64)) == none, "clean skip must not attribute failure via display_title")
-
-    // Multi-page deep-run window retention: deep runs older than page 1's min_ms are retained
-    // in fetched_deep_runs and consumed when page 2 extends min_ms backward.
-    let short_deep_page: List<WorkflowRunSummary> = [
-        WorkflowRunSummary {
-            id: 901i64,
-            head_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            head_branch: String("main"),
-            status: String("completed"),
-            conclusion: String("success"),
-            event: String("workflow_run"),
-            display_title: String("rig-deep aaa (main) rig:201"),
-            created_at: String("2026-12-14T02:00:00Z"),
-            created_ms: 2000i64,
-            updated_at: String("2026-12-14T02:10:00Z"),
-            updated_ms: 2100i64,
-        },
-        WorkflowRunSummary {
-            id: 902i64,
-            head_sha: String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-            head_branch: String("main"),
-            status: String("completed"),
-            conclusion: String("success"),
-            event: String("workflow_run"),
-            display_title: String("rig-deep bbb (main) rig:150"),
-            created_at: String("2026-12-14T01:00:00Z"),
-            created_ms: 1000i64,
-            updated_at: String("2026-12-14T01:10:00Z"),
-            updated_ms: 1100i64,
-        },
-    ]
-    var seen_d: List<i64> = []
-    let w1 = select_deep_runs_for_window(short_deep_page.copy(), 1500i64, seen_d.copy(), none)
-    assert(w1.len() == 1 and w1[0].id == 901i64, "page 1 consumes only deep runs >= page 1 min_ms")
-    seen_d.push(901i64)
-    let w2 = select_deep_runs_for_window(short_deep_page, 500i64, seen_d, none)
-    assert(w2.len() == 1 and w2[0].id == 902i64, "page 2 extending min_ms still consumes retained older deep run 902")
-
-    // B6: Durable queue watermark stays pinned behind any in-flight slow push across >100
-    // processed newer pushes, fails closed on API errors, and advances only once cleared.
-    assert(parse_deep_log_watermark_ms(String("2026-12-14T03:00:00Z queue-watermark-ms=1765678900000\n")) == some(1765678900000i64), "parses timestamped queue-watermark-ms")
-    let wm_pinned = compute_next_queue_watermark_ms(
-        some(1000000i64),
-        true,
-        true,
-        some(2000000i64),
-        some(9000000i64),
-        some(9500000i64),
-    )
-    assert(wm_pinned == some(1400000i64), "watermark stays pinned behind earliest incomplete slow push A (2000000 - 600000)")
-    let wm_err = compute_next_queue_watermark_ms(
-        some(1400000i64),
-        true,
-        false,
-        none,
-        some(9000000i64),
-        some(9500000i64),
-    )
-    assert(wm_err == some(1400000i64), "incomplete query failure fails closed and preserves prev watermark")
-    let wm_adv = compute_next_queue_watermark_ms(
-        some(1400000i64),
-        true,
-        true,
-        none,
-        none,
-        some(9500000i64),
-    )
-    assert(wm_adv == some(8900000i64), "watermark advances once slow pushes complete and queue drains")
-
-    // B6 transition regression: slow push A (created 20+ min before selected push C) transitions
-    // from in_progress -> completed between the pre-scan incomplete snapshot and the completed
-    // scan. Because the incomplete snapshot runs BEFORE completed history, A appears in the
-    // incomplete snapshot (`earliest_incomplete_ms = A.created_ms`), pinning the watermark strictly
-    // behind A even if A was not yet visible in completed history.
-    let a_created_ms: i64 = 5000000i64
-    let c_created_ms: i64 = 9000000i64
-    let wm_transition = compute_next_queue_watermark_ms(
-        some(1000000i64),
-        true,
-        true,
-        some(a_created_ms),
-        some(c_created_ms),
-        some(9500000i64),
-    )
-    assert(wm_transition == some(4400000i64) and wm_transition! < a_created_ms, "mid-scan A completion stays behind watermark when incomplete snapshot precedes completed scan")
 }
 
 @test
@@ -6858,179 +5337,6 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
 }
 
 @test
-fn folded_pr_rig_gate_peer_verification_fails_closed_on_red_cancelled_skipped_and_mismatch() {
-    let peer = String("Build release (windows-latest)")
-    let self_name = String("Rig gate")
-
-    // Green: peer completed with success, self still in_progress, sharded gate skipped.
-    let green_json = String(#"
-      {"total_count":3,"jobs":[
-        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
-        {"id":102,"name":"Build release (windows-latest)","status":"completed","conclusion":"success"},
-        {"id":103,"name":"Rig gate (sharded)","status":"completed","conclusion":"skipped"}
-      ]}
-    "#)
-    assert(match evaluate_peer_jobs_json(green_json, peer.copy(), self_name.copy()) {
-        PeerPollState.Ready(id) => id == 102i64,
-        _ => false,
-    }, "completed successful peer returns Ready(102)")
-
-    // Pending: peer still queued or in_progress keeps waiting.
-    let queued_json = String(#"
-      {"total_count":2,"jobs":[
-        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
-        {"id":102,"name":"Build release (windows-latest)","status":"queued","conclusion":null}
-      ]}
-    "#)
-    assert(match evaluate_peer_jobs_json(queued_json, peer.copy(), self_name.copy()) {
-        PeerPollState.Pending(_) => true,
-        _ => false,
-    }, "queued peer remains Pending")
-
-    // Missing peer returns Missing so caller enforces grace timeout and fails closed.
-    let missing_json = String(#"
-      {"total_count":1,"jobs":[
-        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null}
-      ]}
-    "#)
-    assert(match evaluate_peer_jobs_json(missing_json, peer.copy(), self_name.copy()) {
-        PeerPollState.Missing(_) => true,
-        _ => false,
-    }, "missing peer returns Missing")
-
-    // Red, cancelled, timed_out, skipped, neutral, and empty peer conclusions all fail closed.
-    for bad_conc in ["failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", ""] {
-        let bad_json = "\{\"total_count\":2,\"jobs\":[\{\"id\":101,\"name\":\"Rig gate\",\"status\":\"in_progress\",\"conclusion\":null\},\{\"id\":102,\"name\":\"Build release (windows-latest)\",\"status\":\"completed\",\"conclusion\":\"{bad_conc}\"\}]\}"
-        assert(match evaluate_peer_jobs_json(bad_json, peer.copy(), self_name.copy()) {
-            PeerPollState.Failed(_) => true,
-            _ => false,
-        }, "peer conclusion '{bad_conc}' must fail Rig gate")
-    }
-
-    // Sibling failure or cancellation fails closed even if peer succeeded.
-    let sibling_fail_json = String(#"
-      {"total_count":3,"jobs":[
-        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
-        {"id":102,"name":"Build release (windows-latest)","status":"completed","conclusion":"success"},
-        {"id":103,"name":"Release tests (windows-latest 1/2)","status":"completed","conclusion":"cancelled"}
-      ]}
-    "#)
-    assert(match evaluate_peer_jobs_json(sibling_fail_json, peer.copy(), self_name.copy()) {
-        PeerPollState.Failed(_) => true,
-        _ => false,
-    }, "cancelled sibling job fails Rig gate")
-
-    // Active sibling waits instead of turning gate green early.
-    let sibling_active_json = String(#"
-      {"total_count":3,"jobs":[
-        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
-        {"id":102,"name":"Build release (windows-latest)","status":"completed","conclusion":"success"},
-        {"id":103,"name":"Release tests (windows-latest 1/2)","status":"in_progress","conclusion":null}
-      ]}
-    "#)
-    assert(match evaluate_peer_jobs_json(sibling_active_json, peer.copy(), self_name.copy()) {
-        PeerPollState.Pending(_) => true,
-        _ => false,
-    }, "active sibling keeps gate Pending")
-
-    // Truncated jobs response or malformed JSON fails closed.
-    let trunc_json = String(#"
-      {"total_count":5,"jobs":[
-        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
-        {"id":102,"name":"Build release (windows-latest)","status":"completed","conclusion":"success"}
-      ]}
-    "#)
-    assert(match evaluate_peer_jobs_json(trunc_json, peer.copy(), self_name.copy()) {
-        PeerPollState.Failed(_) => true,
-        _ => false,
-    }, "truncated jobs response fails closed")
-    assert(match evaluate_peer_jobs_json(String("not json"), peer.copy(), self_name.copy()) {
-        PeerPollState.Failed(_) => true,
-        _ => false,
-    }, "malformed JSON fails closed")
-
-    // Plan parity parsing and verification (exact match passes; any drift or missing marker fails closed).
-    let sha = String("a5114fb430123456789abcdef0123456789abcde")
-    let other_sha = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-    let good_log = String("2026-12-14T13:00:00.100Z echo calx-commit=0000000000000000000000000000000000000000\n2026-12-14T13:00:01.200Z calx-commit=a5114fb430123456789abcdef0123456789abcde\n2026-12-14T13:00:02.300Z mode=smart\n2026-12-14T13:00:02.301Z build_server_suite=true\n2026-12-14T13:00:02.302Z build_unit_suite=false\n2026-12-14T13:00:02.303Z inline_release=true\n")
-    let markers = parse_peer_plan_markers(good_log)
-    assert(match verify_peer_plan_parity(markers.copy(), sha.copy(), String("smart"), String("true"), String("true/false")) {
-        ok(_) => true,
-        err(_) => false,
-    }, "matching peer plan markers pass parity")
-    assert(match verify_peer_plan_parity(markers.copy(), other_sha, String("smart"), String("true"), String("true/false")) {
-        err(_) => true,
-        ok(_) => false,
-    }, "Calx SHA mismatch fails parity")
-    assert(match verify_peer_plan_parity(markers.copy(), sha.copy(), String("full"), String("true"), String("true/false")) {
-        err(_) => true,
-        ok(_) => false,
-    }, "mode mismatch fails parity")
-    assert(match verify_peer_plan_parity(markers.copy(), sha.copy(), String("smart"), String("false"), String("true/false")) {
-        err(_) => true,
-        ok(_) => false,
-    }, "inline_release mismatch fails parity")
-    assert(match verify_peer_plan_parity(markers, sha.copy(), String("smart"), String("true"), String("true/true")) {
-        err(_) => true,
-        ok(_) => false,
-    }, "suite split mismatch fails parity")
-
-    // Docs-only skip parity also verifies cleanly and fails on missing markers.
-    let skip_log = String("2026-12-14T13:00:01.200Z calx-commit=a5114fb430123456789abcdef0123456789abcde\n2026-12-14T13:00:02.300Z mode=skip\n2026-12-14T13:00:02.301Z build_server_suite=false\n2026-12-14T13:00:02.302Z build_unit_suite=false\n2026-12-14T13:00:02.303Z inline_release=false\n")
-    let skip_markers = parse_peer_plan_markers(skip_log)
-    assert(match verify_peer_plan_parity(skip_markers, sha.copy(), String("skip"), String("false"), String("false/false")) {
-        ok(_) => true,
-        err(_) => false,
-    }, "docs-only skip parity passes")
-    let empty_markers = parse_peer_plan_markers(String(""))
-    assert(match verify_peer_plan_parity(empty_markers, sha.copy(), String("skip"), String("false"), String("false/false")) {
-        err(_) => true,
-        ok(_) => false,
-    }, "empty peer log fails closed")
-
-    // Incomplete logs (e.g. still finalizing on GitHub) return Incomplete for retry,
-    // whereas explicit mismatches fail immediately without waiting out retries.
-    let partial_ok_log = String("2026-12-14T13:00:01.200Z calx-commit=a5114fb430123456789abcdef0123456789abcde\n")
-    assert(match classify_peer_log_check(partial_ok_log, sha.copy(), String("smart"), String("true"), String("true/false")) {
-        PeerLogCheck.Incomplete(_) => true,
-        _ => false,
-    }, "partial log missing markers returns Incomplete for retry")
-    let partial_bad_sha = String("2026-12-14T13:00:01.200Z calx-commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n")
-    assert(match classify_peer_log_check(partial_bad_sha, sha.copy(), String("smart"), String("true"), String("true/false")) {
-        PeerLogCheck.Mismatch(_) => true,
-        _ => false,
-    }, "explicit Calx SHA mismatch fails immediately without retrying")
-    let partial_bad_suite = String("2026-12-14T13:00:01.200Z calx-commit=a5114fb430123456789abcdef0123456789abcde\n2026-12-14T13:00:02.301Z build_server_suite=false\n")
-    assert(match classify_peer_log_check(partial_bad_suite, sha, String("smart"), String("true"), String("true/false")) {
-        PeerLogCheck.Mismatch(_) => true,
-        _ => false,
-    }, "explicit partial suite mismatch fails immediately without retrying")
-
-    // Reverse direction (Windows-only rerun verifying Linux Rig gate peer) also passes and fails closed.
-    let win_rerun_ok = String(#"
-      {"total_count":3,"jobs":[
-        {"id":101,"name":"Rig gate","status":"completed","conclusion":"success"},
-        {"id":102,"name":"Build release (windows-latest)","status":"in_progress","conclusion":null},
-        {"id":103,"name":"Rig gate (sharded)","status":"completed","conclusion":"skipped"}
-      ]}
-    "#)
-    assert(match evaluate_peer_jobs_json(win_rerun_ok, self_name.copy(), peer.copy()) {
-        PeerPollState.Ready(id) => id == 101i64,
-        _ => false,
-    }, "Windows-only rerun verifies completed Linux Rig gate peer")
-    let win_rerun_bad = String(#"
-      {"total_count":2,"jobs":[
-        {"id":101,"name":"Rig gate","status":"completed","conclusion":"failure"},
-        {"id":102,"name":"Build release (windows-latest)","status":"in_progress","conclusion":null}
-      ]}
-    "#)
-    assert(match evaluate_peer_jobs_json(win_rerun_bad, self_name, peer) {
-        PeerPollState.Failed(_) => true,
-        _ => false,
-    }, "Windows-only rerun fails closed if Linux Rig gate peer failed")
-}
-
-@test
 fn inline_test_runner_runs_full_ci() {
     let p = compute_plan([String("tools/run_inline_tests.calx")])
     assert(p.run_ci and p.mode == "full", "the inline test runner should run full CI: {p.mode}")
@@ -7063,14 +5369,18 @@ fn source_files_with_inline_tests_build() {
     helper.insert(String("helper"))
     var plain = Set<String>()
     plain.insert(String("plain"))
-    assert(inline_tests_affected(dir.copy(), g, affected_modules(g, helper)), "a helper of a module with inline tests should build")
+    assert(inline_tests_affected(dir.copy(), g, affected_modules(g, helper)), "a helper of a module with inline tests should run inline tests")
     assert(not inline_tests_affected(dir.copy(), g, affected_modules(g, plain)), "a suite test's own tests aren't inline")
     let standalone = plan_code_changes(dir.copy(), g, [String("src/helper.calx")], String(""), none)
-    assert(standalone.run_ci and standalone.run_build_checks, "a module nothing else reaches should build for its inline tests: {standalone.mode}")
+    assert(standalone.run_ci and standalone.run_inline_tests and standalone.inline_test_scope == "subset" and standalone.inline_tests == [String("src/tested.calx")], "a module nothing else reaches should scope its inline tests: {standalone.mode} {standalone.inline_tests}")
+    assert(not standalone.run_build_checks, "an unreachable helper needs no server build check")
     let without = plan_code_changes(dir.copy(), g, [String("src/plain.calx")], String(""), none)
-    assert(not without.run_build_checks, "a module without inline tests needs no build of its own")
+    assert(not without.run_inline_tests and not without.run_build_checks, "a module without inline tests needs neither inline tests nor server build checks")
     remove_dir_all(dir)!
-    // The server's own file is in the graph; its tests build the server.
+    // The server's own file is in the graph; its change selects its inline test and server build.
     let p = compute_plan([String("src/plugin/rpc_methods.calx")])
-    assert(p.run_ci and p.run_build_checks, "a source file with inline tests should build: {p.mode}")
+    assert(p.run_ci and p.run_build_checks and p.run_inline_tests and p.inline_tests.contains(String("src/plugin/rpc_methods.calx")), "a source file with inline tests should select its inline tests: {p.mode} {p.inline_tests}")
+    // A test-only change needs no inline source tests.
+    let test_only = compute_plan([String("src/test/anvil.calx")])
+    assert(test_only.run_ci and not test_only.run_inline_tests and test_only.inline_test_scope == "none", "src/test/ change should not run inline source tests")
 }

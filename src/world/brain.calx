@@ -1695,6 +1695,70 @@ pub struct Retry {
     pub delay: i32 = 0
 }
 
+pub struct NeedMask {
+    pub reg0: u64 = 0u64
+    pub reg1: u64 = 0u64
+    pub pres0: u64 = 0u64
+    pub pres1: u64 = 0u64
+    pub abs0: u64 = 0u64
+    pub abs1: u64 = 0u64
+    pub ok: bool = true
+}
+
+fn need_mask_of_list(needs: List<Need>) -> (NeedMask, bool) {
+    var m = NeedMask()
+    for n in needs {
+        let si = slot_of(n.memory)
+        if si >= 128usize {
+            return (m, false)
+        }
+        if si < 64usize {
+            let bit = 1u64 << si
+            m.reg0 |= bit
+            if n.status == STATUS_PRESENT {
+                m.pres0 |= bit
+            } else if n.status == STATUS_ABSENT {
+                m.abs0 |= bit
+            } else if n.status != STATUS_REGISTERED {
+                return (m, false)
+            }
+        } else {
+            let bit = 1u64 << (si - 64usize)
+            m.reg1 |= bit
+            if n.status == STATUS_PRESENT {
+                m.pres1 |= bit
+            } else if n.status == STATUS_ABSENT {
+                m.abs1 |= bit
+            } else if n.status != STATUS_REGISTERED {
+                return (m, false)
+            }
+        }
+    }
+    return (m, true)
+}
+
+fn init_deed_masks(d: mut Deed) -> (NeedMask, bool) {
+    if let Behavior.Gate(_) = d.kind {
+        if let g = mut d.gate {
+            let (gm, g_ok) = need_mask_of_list(g.needs)
+            for ei in 0..g.entries.len() {
+                _ = init_deed_masks(mut g.entries[ei].deed)
+            }
+            d.need_mask = gm
+            d.has_mask = g_ok
+            return (gm, g_ok)
+        }
+        let empty = NeedMask { ok: false }
+        d.need_mask = empty
+        d.has_mask = true
+        return (empty, true)
+    }
+    let (dm, d_ok) = need_mask_of_list(entry_of(d))
+    d.need_mask = dm
+    d.has_mask = d_ok
+    return (dm, d_ok)
+}
+
 /// A behavior as a brain keeps it: whether it runs, `Behavior.Status`, the game time it times out
 /// after, `endTimestamp`, and how long it may run, `minDuration` and `maxDuration`; its kind and
 /// what it keeps; and a gate's behaviors.
@@ -1706,6 +1770,8 @@ pub struct Deed {
     pub kind: Behavior
     pub keep: Keep = Keep()
     pub gate: Gate? = none
+    pub need_mask: NeedMask = NeedMask()
+    pub has_mask: bool = false
 }
 
 /// A behavior a gate holds, with its weight and its draw of the gate's last shuffle, `randWeight`.
@@ -3569,11 +3635,29 @@ pub struct Brain {
     pub sensors: List<Sensor> = List<Sensor>()
     /// Its behaviors, in the order vanilla goes over them.
     pub runs: List<Run>? = some(List<Run>())
+    /// Parallel compact activity IDs for `runs`, avoiding 200-byte `Run` cache misses on inactive deeds.
+    pub run_acts: List<i32> = List<i32>()
+    /// Compact running flags parallel to `runs`, updated by `brain_step` on start/stop.
+    pub run_running: List<bool> = List<bool>()
+    /// Precomputed 128-bit memory need masks parallel to `runs`, for O(1) `brain_step` start filtering.
+    pub run_need_masks: List<NeedMask> = List<NeedMask>()
+    /// Whether each entry in `run_need_masks` is exact.
+    pub run_has_masks: List<bool> = List<bool>()
+    /// 128-bit bitsets of registered and present memory slots (`MEMORIES == 114 <= 128`).
+    pub reg_mask0: u64 = 0u64
+    pub reg_mask1: u64 = 0u64
+    pub pres_mask0: u64 = 0u64
+    pub pres_mask1: u64 = 0u64
+    /// Cached indices into `runs` whose activity is currently active in `active_mask`.
+    pub active_run_indices: List<usize> = List<usize>()
+    /// Cached slot indices that currently hold a finite-TTL memory, avoiding 60-slot scans in `forget_outdated`.
+    timed_slots: List<usize> = List<usize>()
     /// Its activities, in the order they're added, its core ones, and those on, a `HashSet`, of
     /// which only whether one is in it shows; and the one it falls back on, `defaultActivity`.
     pub doings: List<Doing> = List<Doing>()
     pub core: List<i32> = List<i32>()
     pub active: List<i32> = List<i32>()
+    pub active_mask: u64 = 0u64
     pub default_activity: i32 = ACTIVITY_IDLE
     /// The schedule it goes by, `SCHEDULE_*`, and the game time it last did,
     /// `lastScheduleUpdate`.
@@ -3627,7 +3711,9 @@ impl Brain {
             sensor.time_to_tick = i64(random.next_int_below(scan_rate(s)))
             b.sensors.push(sensor)
             for m in sensor_memories(s) {
-                b.slots[slot_of(m)].registered = true
+                let si = slot_of(m)
+                b.slots[si].registered = true
+                b.set_reg_bit(si)
             }
         }
         // The behaviors by priority, then by activity in a `HashMap` of their names', each added
@@ -3636,7 +3722,9 @@ impl Brain {
         for a in activities {
             for (p, d) in a.deeds {
                 for n in entry_of(d) {
-                    b.slots[slot_of(n.memory)].registered = true
+                    let si = slot_of(n.memory)
+                    b.slots[si].registered = true
+                    b.set_reg_bit(si)
                 }
                 if not by_priority.contains(p) {
                     by_priority.insert(p, JavaHashMap<String, List<Run>>())
@@ -3648,14 +3736,28 @@ impl Brain {
             b.doings.push(a.doing.copy())
         }
         var made_runs = List<Run>()
+        var made_acts = List<i32>()
+        var made_running = List<bool>()
+        var made_masks = List<NeedMask>()
+        var made_has_masks = List<bool>()
         for (_, by_activity) in by_priority {
             for (_, runs) in by_activity {
                 for r in runs {
-                    made_runs.push(r.copy())
+                    var rc = r.copy()
+                    let (nm, mask_ok) = init_deed_masks(mut rc.deed)
+                    made_acts.push(rc.activity)
+                    made_running.push(rc.deed.running)
+                    made_masks.push(nm)
+                    made_has_masks.push(mask_ok)
+                    made_runs.push(rc)
                 }
             }
         }
         b.runs = some(made_runs)
+        b.run_acts = made_acts
+        b.run_running = made_running
+        b.run_need_masks = made_masks
+        b.run_has_masks = made_has_masks
         b.core.push(ACTIVITY_CORE)
         b.use_default()
         return b
@@ -3793,13 +3895,51 @@ impl Brain {
         return slot_of(m) < self.slots.len() and self.slots[slot_of(m)].registered
     }
 
+    fn set_reg_bit(mut self, si: usize) {
+        if si < 64usize {
+            self.reg_mask0 |= 1u64 << si
+        } else if si < 128usize {
+            self.reg_mask1 |= 1u64 << (si - 64usize)
+        }
+    }
+
+    fn set_pres_bit(mut self, si: usize) {
+        if si < 64usize {
+            self.pres_mask0 |= 1u64 << si
+        } else if si < 128usize {
+            self.pres_mask1 |= 1u64 << (si - 64usize)
+        }
+    }
+
+    fn clear_pres_bit(mut self, si: usize) {
+        if si < 64usize {
+            self.pres_mask0 &= ~(1u64 << si)
+        } else if si < 128usize {
+            self.pres_mask1 &= ~(1u64 << (si - 64usize))
+        }
+    }
+
+    /// O(1) bitwise check equivalent to `meets(needs)` for precomputed `NeedMask`.
+    pub fn meets_mask(self, nm: NeedMask) -> bool {
+        return nm.ok and (self.reg_mask0 & nm.reg0) == nm.reg0 and (self.reg_mask1 & nm.reg1) == nm.reg1 and (self.pres_mask0 & nm.pres0) == nm.pres0 and (self.pres_mask1 & nm.pres1) == nm.pres1 and (self.pres_mask0 & nm.abs0) == 0u64 and (self.pres_mask1 & nm.abs1) == 0u64
+    }
+
     /// `registerMemory` of `m`, as a brain provider's own memories are (CAL-200).
     pub fn register(mut self, m: i32) {
-        self.slots[slot_of(m)].registered = true
+        let si = slot_of(m)
+        self.slots[si].registered = true
+        self.set_reg_bit(si)
     }
 
     /// `hasMemoryValue`.
     pub fn has(self, m: i32) -> bool {
+        let si = slot_of(m)
+        if si < 64usize {
+            return (self.pres_mask0 & (1u64 << si)) != 0u64
+        }
+        if si < 128usize {
+            return (self.pres_mask1 & (1u64 << (si - 64usize))) != 0u64
+        }
         return self.check(m, STATUS_PRESENT)
     }
 
@@ -3830,13 +3970,17 @@ impl Brain {
                 self.slots[i].ttl = i64.MAX
             }
         }
+        self.pres_mask0 = 0u64
+        self.pres_mask1 = 0u64
     }
 
     /// `eraseMemory`: the memory `m` forgotten where it's registered.
     pub fn erase(mut self, m: i32) {
         if self.registered(m) {
-            self.slots[slot_of(m)].value = none
-            self.slots[slot_of(m)].ttl = i64.MAX
+            let si = slot_of(m)
+            self.slots[si].value = none
+            self.slots[si].ttl = i64.MAX
+            self.clear_pres_bit(si)
         }
     }
 
@@ -3860,8 +4004,16 @@ impl Brain {
             self.erase(m)
             return
         }
-        self.slots[slot_of(m)].value = some(value)
-        self.slots[slot_of(m)].ttl = ttl
+        let sidx = slot_of(m)
+        let was_timed = self.slots[sidx].value != none and self.slots[sidx].ttl != i64.MAX
+        self.slots[sidx].value = some(value)
+        self.slots[sidx].ttl = ttl
+        self.set_pres_bit(sidx)
+        if ttl != i64.MAX and not was_timed {
+            if not self.timed_slots.contains(sidx) {
+                self.timed_slots.push(sidx)
+            }
+        }
     }
 
     /// `setMemory` of an optional, nothing erasing it.
@@ -4055,6 +4207,9 @@ impl Brain {
 
     /// The entity the memory `m` holds, by ID, if it holds one.
     pub fn entity(self, m: i32) -> i32? {
+        if not self.has(m) {
+            return none
+        }
         if let v = self.slots[slot_of(m)].value {
             if let Memo.Entity(id) = v {
                 return some(id)
@@ -4192,11 +4347,15 @@ impl Brain {
     /// The visible living entities the memory `m` holds, if it holds them, lent out to be tested
     /// and given back with `give_back_visible`.
     pub fn lend_visible(mut self, m: i32) -> Visible? {
-        let v = self.slots[slot_of(m)].value.take() else return none
+        let si = slot_of(m)
+        let v = self.slots[si].value.take() else return none
         match v {
-            Memo.Visible(seen) => return some(seen),
+            Memo.Visible(seen) => {
+                self.clear_pres_bit(si)
+                return some(seen)
+            },
             other => {
-                self.slots[slot_of(m)].value = some(other)
+                self.slots[si].value = some(other)
                 return none
             },
         }
@@ -4204,22 +4363,38 @@ impl Brain {
 
     /// Gives back what `lend_visible` lent.
     pub fn give_back_visible(mut self, m: i32, seen: own Visible) {
-        self.slots[slot_of(m)].value = some(Memo.Visible(seen))
+        let si = slot_of(m)
+        self.slots[si].value = some(Memo.Visible(seen))
+        self.set_pres_bit(si)
     }
 
     /// `forgetOutdatedMemories`: each memory that may expire forgotten where its time's up, else
     /// a tick nearer it, `MemorySlot.tick`.
     pub fn forget_outdated(mut self) {
-        for i in 0..self.slots.len() {
-            if self.slots[i].value == none or self.slots[i].ttl == i64.MAX {
+        var i: usize = 0
+        while i < self.timed_slots.len() {
+            let si = self.timed_slots[i]
+            if self.slots[si].value == none or self.slots[si].ttl == i64.MAX {
+                let last = self.timed_slots.len() - 1
+                if i != last {
+                    self.timed_slots[i] = self.timed_slots[last]
+                }
+                _ = self.timed_slots.pop()
                 continue
             }
-            if self.slots[i].ttl <= 0 {
-                self.slots[i].value = none
-                self.slots[i].ttl = i64.MAX
-            } else {
-                self.slots[i].ttl -= 1
+            if self.slots[si].ttl <= 0 {
+                self.slots[si].value = none
+                self.slots[si].ttl = i64.MAX
+                self.clear_pres_bit(si)
+                let last = self.timed_slots.len() - 1
+                if i != last {
+                    self.timed_slots[i] = self.timed_slots[last]
+                }
+                _ = self.timed_slots.pop()
+                continue
             }
+            self.slots[si].ttl -= 1
+            i += 1
         }
     }
 
@@ -4246,6 +4421,9 @@ impl Brain {
 
     /// `isActive`.
     pub fn is_active(self, a: i32) -> bool {
+        if a >= 0 and a < 64 {
+            return (self.active_mask & (1u64 << u64.wrap(a))) != 0u64
+        }
         return self.active.contains(a)
     }
 
@@ -4284,10 +4462,29 @@ impl Brain {
             }
         }
         self.active.clear()
+        self.active_mask = 0u64
         for c in self.core {
             self.active.push(c)
+            if c >= 0 and c < 64 {
+                self.active_mask = self.active_mask | (1u64 << u64.wrap(c))
+            }
         }
         self.active.push(a)
+        if a >= 0 and a < 64 {
+            self.active_mask = self.active_mask | (1u64 << u64.wrap(a))
+        }
+        self.active_run_indices.clear()
+        for ri in 0..self.run_acts.len() {
+            let act = self.run_acts[ri]
+            let on = if act >= 0 and act < 64 {
+                (self.active_mask & (1u64 << u64.wrap(act))) != 0u64
+            } else {
+                self.active.contains(act)
+            }
+            if on {
+                self.active_run_indices.push(ri)
+            }
+        }
     }
 
     /// `activityRequirementsAreMet`: whether the activity `a` is one it has, its memories as it

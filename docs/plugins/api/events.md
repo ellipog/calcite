@@ -24,7 +24,7 @@ A client pinged the server list. Changing the fields changes the reply.
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | no | The pinging connection. |
-| `protocol` | `u32` | no | The protocol version the client said it speaks. |
+| `protocol` | `u32` | yes | The protocol version the client said it speaks; changing it sets the protocol number in the status reply. |
 | `motd` | `text` | yes | The message of the day. |
 | `online` | `i32` | yes | The player count shown. |
 | `max_players` | `i32` | yes | The maximum shown. |
@@ -216,7 +216,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 
 ## block_break
 
-A player broke a block. Cancelling restores it. A break can't be cancelled when the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward function has run, so `event_cancel` returns `denied`. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP: `event_set_field` returns `denied` for it.
+A player broke a block. Cancelling restores it. A break can't be cancelled when the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player or entity: by then the block is gone and the reward function has run, so `event_cancel` returns `denied`. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP: `event_set_field` returns `denied` for it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -613,6 +613,10 @@ The server finished starting and listens for players.
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | no | `core` |
 
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | no | The Java TCP port at startup. Present only when the port is known and the configured local identity provider is active. Optional. |
+
 ## server_stopping
 
 The server is stopping, before it saves.
@@ -820,3 +824,118 @@ A client reported a resource pack status. Configuration replies use net scope, a
 | `player` | [`handle:player`](README.md#handles) | no | The player in play. Optional. |
 | `pack` | `str` | no | The pack UUID in its standard hyphenated form. |
 | `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | no | The status reported by the client. |
+
+## player_break_check
+
+A player is about to mine a block. Cancelling prevents the break before the block, tool, drops or advancement rewards change.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | Its runtime block-state ID before mining. |
+| `op` | `i64` | no | The operation number in this server session. |
+| `origin` | `i64` | no | The direct break's operation number, equal to `op` for direct breaks. |
+| `secondary` | `bool` | no | Whether a plugin requested this break. |
+
+## player_mined
+
+A survival player successfully harvested a block. Only a direct break can start a new series of requests. Requires `mine_as_player`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | Its runtime block-state ID before mining. |
+| `op` | `i64` | no | The operation number in this server session. |
+| `origin` | `i64` | no | The direct break's operation number, equal to `op` for direct breaks. |
+| `secondary` | `bool` | no | Whether a plugin requested this break. |
+| `xp` | `i32` | no | Final direct experience still queued for this harvest after drop edits. Zero if unavailable. |
+| `instant_xp` | `bool` | yes | Set to true to request immediate collection for this harvest. Defaults to false. The server repairs eligible equipment before giving the miner the remainder. |
+
+## player_break_result
+
+The result of `try_break_as_player`, delivered only to the requesting plugin while it remains enabled. Requires `mine_as_player`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The request number. |
+| `origin` | `i64` | no | The original direct break's operation number. |
+| `op` | `i64` | no | The attempted break's operation number, or zero if rejected before the break check. |
+| `pos` | `block_pos` | no | The requested block. |
+| `reason` | `str` | no | `mined` on success. Otherwise `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` or `not_harvestable`. |
+
+## virtual_menu
+
+A read-only notification for the owner of a tracked menu. The usual `container_open` and `inventory_click` handlers can still cancel the action.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 61 | 1.4 | region | no | `virtual` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `uuid` | `str` | no | The player's UUID in lowercase with hyphens, even after disconnect. |
+| `view` | `i64` | no | The view number returned by `inventory_track_virtual`. |
+| `key` | `i64` | no | The number the plugin supplied when tracking the menu. |
+| `phase` | [`enum:VirtualMenuPhase`](types.md#virtualmenuphase) | no | What happened to this view. |
+| `size` | `i32` | no | The number of display slots above the player's inventory. |
+| `player` | [`handle:player`](README.md#handles) | no | The player, only while connected. Optional. |
+| `slot` | `i32` | no | The slot, or -999 for outside the window. Optional. |
+| `button` | `i32` | no | The mouse button or hotbar key. Optional. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. Optional. |
+| `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot in menu slot order, valid only during this callback. Optional. |
+
+## block_break_check
+
+Before a player's block break is simulated, with the target's block entity data. Requires `action_audit`. A veto cannot be cleared. Only reads, logging and cancellation are allowed.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 62 | 1.4 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `record` | `nbt` | no | The immutable action record. See the events guide for its fields. |
+
+## block_break_committed
+
+After a player removes a block. Requires `action_audit`. The record describes the target and any item drops traced to its container. It does not describe the whole tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 63 | 1.4 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `record` | `nbt` | no | The immutable action record. See the events guide for its fields. |
+
+## item_pickup_committed
+
+After a dropped item changes a player's inventory, including a partial pickup. Requires `action_audit`. A matching item UUID alone does not prove that a stack never merged.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 64 | 1.4 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `record` | `nbt` | no | The immutable action record. See the events guide for its fields. |

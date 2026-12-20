@@ -18,7 +18,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Das 20 capacidades, 9 são concedidas só por pedir. As outras 11 também precisam que o operador as conceda em `plugins/capabilities.toml`, onde `deny` tira uma das que vêm por pedir:
+Das 23 capacidades, 9 são concedidas só por pedir. As outras 14 também precisam que o operador as conceda em `plugins/capabilities.toml`, onde `deny` tira uma das que vêm por pedir:
 
 ```toml
 [plugins.notes]
@@ -26,7 +26,9 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, que só `grant` dá. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
+Um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `mine_as_player`, `protect_mining` e `action_audit`, que só `grant` dá. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
+
+Carregar automaticamente um plugin nativo que não está na lista não concede capacidades extras do servidor. Essas concessões não isolam o código nativo.
 
 Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
 
@@ -43,6 +45,8 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 | `on_load` e `on_unload` | 5 s |
 
 Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha.
+
+O prazo do tick do servidor é independente do orçamento do plugin. Se o prazo interromper uma chamada antes que o plugin esgote seu orçamento, o servidor descarta os efeitos pendentes da chamada. A interrupção não conta como falha nem desativa o plugin, e a reprodução interrompe a chamada no ponto registrado.
 
 O operador define os padrões com `plugin-tick-budget-ms` (de 1 a 1000) e `plugin-worldgen-budget-ms` (de 1 a 60000) em `calcite.properties`, e os de um plugin em `plugins/capabilities.toml`, onde `tick-budget-ms` vai até 60000 e `worldgen-budget-ms` até 600000:
 

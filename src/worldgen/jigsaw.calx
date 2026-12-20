@@ -901,6 +901,31 @@ struct JPiece {
     junctions: List<Junction>
 }
 
+// Cell shift and activation threshold for the coarse 16x16 XZ spatial grid on `Free.taken`.
+const FREE_GRID_THRESHOLD: usize = 16usize
+const FREE_CELL_SHIFT: i32 = 4
+
+fn free_cell_key(cx: i32, cz: i32) -> i64 {
+    return (i64(cx) << 32) | (i64(cz) & 0xFFFFFFFFi64)
+}
+
+fn insert_box_cells(grid: mut Map<i64, List<usize>>, idx: usize, b: Bounds) {
+    let cx0 = b.min_x >> FREE_CELL_SHIFT
+    let cx1 = b.max_x >> FREE_CELL_SHIFT
+    let cz0 = b.min_z >> FREE_CELL_SHIFT
+    let cz1 = b.max_z >> FREE_CELL_SHIFT
+    for cx in cx0..cx1 + 1 {
+        for cz in cz0..cz1 + 1 {
+            let key = free_cell_key(cx, cz)
+            if grid.contains(key) {
+                grid[key].push(idx)
+            } else {
+                grid.insert(key, [idx])
+            }
+        }
+    }
+}
+
 // The space left for pieces: a box less the boxes taken from it.
 struct Free {
     empty: bool
@@ -911,6 +936,8 @@ struct Free {
     max_y: i32
     max_z: i32
     taken: List<Bounds>
+    grid_on: bool = false
+    grid: Map<i64, List<usize>> = Map<i64, List<usize>>()
 }
 
 impl Free {
@@ -920,6 +947,20 @@ impl Free {
         return Free { empty: empty, min_x: min_x, min_y: min_y, min_z: min_z, max_x: max_x, max_y: max_y, max_z: max_z, taken: List<Bounds>() }
     }
 
+    // Adds a taken box, building the coarse 16x16 XZ cell grid once `taken` reaches 16 boxes.
+    fn add(mut self, b: Bounds) {
+        let idx = self.taken.len()
+        self.taken.push(b)
+        if self.grid_on {
+            insert_box_cells(mut self.grid, idx, b)
+        } else if self.taken.len() >= FREE_GRID_THRESHOLD {
+            self.grid_on = true
+            for i in 0..self.taken.len() {
+                insert_box_cells(mut self.grid, i, self.taken[i])
+            }
+        }
+    }
+
     // Whether the box is all in the space: `!joinIsNotEmpty(free, box.deflate(0.25), ONLY_SECOND)`.
     fn fits(self, b: Bounds) -> bool {
         if self.empty {
@@ -927,6 +968,27 @@ impl Free {
         }
         if b.min_x < self.min_x or b.max_x + 1 > self.max_x or b.min_y < self.min_y or b.max_y + 1 > self.max_y or b.min_z < self.min_z or b.max_z + 1 > self.max_z {
             return false
+        }
+        if self.grid_on and b.max_x >= b.min_x and b.max_z >= b.min_z {
+            let cx0 = b.min_x >> FREE_CELL_SHIFT
+            let cx1 = b.max_x >> FREE_CELL_SHIFT
+            let cz0 = b.min_z >> FREE_CELL_SHIFT
+            let cz1 = b.max_z >> FREE_CELL_SHIFT
+            let cells = i64(cx1 - cx0 + 1) * i64(cz1 - cz0 + 1)
+            if cells < i64.wrap(self.taken.len()) {
+                for cx in cx0..cx1 + 1 {
+                    for cz in cz0..cz1 + 1 {
+                        if let bucket = self.grid.find(free_cell_key(cx, cz)) {
+                            for idx in bucket {
+                                if overlaps(self.taken[idx], b) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                }
+                return true
+            }
         }
         for t in self.taken {
             if overlaps(t, b) {
@@ -1053,7 +1115,7 @@ pub fn jigsaw_from(w: mut StructureWorld, pools: mut Pools, zip: Data, px: i32, 
         (center_y + c.vertical + 1).min(level_max + 1 - c.padding_top),
         center_z + c.horizontal + 1,
     )
-    free.taken.push(bb)
+    free.add(bb)
     var placer = Placer { pieces: [center], frees: [free], waiting: List<Waiting>(), bound: bound, max_depth: c.max_depth, expansion_hack: c.expansion_hack }
     // Made only to see whether it starts, it does now, with its first piece (D600).
     if not w.probing {
@@ -1233,7 +1295,7 @@ fn place_children(w: mut StructureWorld, pools: mut Pools, zip: Data, p: mut Pla
                     if not try test_corner_constraint(mut w, zip, pools.list[tp].elements[ti].corner_constraint, target_bb) {
                         continue
                     }
-                    p.frees[children_free].taken.push(target_bb)
+                    p.frees[children_free].add(target_bb)
                     let src_ground = p.pieces[source].ground
                     let t_ground = if t_rigid { src_ground - delta_y } else { 1 }
                     var junction_y = 0
@@ -1451,31 +1513,40 @@ fn template_jigsaws(w: mut StructureWorld, pools: mut Pools, zip: Data, location
     var seeded = LegacyRandom.new(position_seed(x, y, z))
     let pi = usize.wrap(seeded.next_int_below(i32.wrap(count)))
     let chosen = try palette_jigsaws(mut w, mut pools, t, pi)
+    let n = chosen.value.len()
+    if n == 0 {
+        return List<Jigsaw>()
+    }
+    var order = List<usize>()
+    order.reserve(n)
+    for idx in 0..n {
+        order.push(idx)
+    }
+    // `Util.shuffle`, then a stable sort by selection priority, highest first.
+    var i = n
+    while i > 1 {
+        let k = usize.wrap(random.next_int_below(i32.wrap(i)))
+        order.swap(i - 1, k)
+        i -= 1
+    }
+    for a in 1..n {
+        var b = a
+        while b > 0 and chosen.value[order[b - 1]].selection < chosen.value[order[b]].selection {
+            order.swap(b - 1, b)
+            b -= 1
+        }
+    }
     var out = List<Jigsaw>()
-    out.reserve(chosen.value.len())
-    for j in chosen.value {
-        let (rx, ry, rz) = transform(j.x, j.y, j.z, 0, rotation, 0, 0)
-        var placed = j.copy()
+    out.reserve(n)
+    for idx in order {
+        var placed = chosen.value[idx].copy()
+        let (rx, ry, rz) = transform(placed.x, placed.y, placed.z, 0, rotation, 0, 0)
         placed.x = rx + x
         placed.y = ry + y
         placed.z = rz + z
-        placed.front = turn(rotation, j.front)
-        placed.top = turn(rotation, j.top)
+        placed.front = turn(rotation, placed.front)
+        placed.top = turn(rotation, placed.top)
         out.push(placed)
-    }
-    // `Util.shuffle`, then a stable sort by selection priority, highest first.
-    var i = out.len()
-    while i > 1 {
-        let k = usize.wrap(random.next_int_below(i32.wrap(i)))
-        out.swap(i - 1, k)
-        i -= 1
-    }
-    for a in 1..out.len() {
-        var b = a
-        while b > 0 and out[b - 1].selection < out[b].selection {
-            out.swap(b - 1, b)
-            b -= 1
-        }
     }
     return out
 }

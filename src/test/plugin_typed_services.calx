@@ -17,8 +17,10 @@ import plugin.loader.{Notice, PluginHost, Problem, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import server.i18n.{Locale}
+import server.link.{Link}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
 import std.path.{join}
 import std.process.{which}
 import test.support.plugin_fixture.{build_plugin, run_child}
@@ -79,7 +81,7 @@ pub struct Bank {
 }
 
 // Not in index order: a call goes to the function with its index, wherever it's listed.
-@export_service("bank", version: "@V@")
+@export_service("@EXPORT@", version: "@V@")
 pub struct BankService {
     balance: ServeBalance
     reset: ServeReset
@@ -89,6 +91,7 @@ pub struct BankService {
 
 @export_fn
 pub fn serve_deposit(ctx: GlobalCtx, caller: String, d: Deposit) -> i32 ! AbiError {
+    assert(BankService.service() == Deposit.service(), "the live prefix reached the public name")
     if d.coins < 0 {
         fail AbiError { code: STATUS_DENIED }
     }
@@ -382,12 +385,12 @@ fn shared(v13: bool) -> String {
     return String(SHARED).replace("@BONUS@", bonus).replace("@AUDIT@", audit)
 }
 
-fn bank_source(v13: bool) -> String {
+fn bank_source(v13: bool, export_name: str = "bank") -> String {
     let part = if v13 { "    audit: ServeAudit\n" } else { "" }
     let audit = if v13 { AUDIT_FN } else { "" }
     let logged = if v13 { " bonus \{d.bonus\}" } else { "" }
     let added = if v13 { " + d.bonus" } else { "" }
-    let code = String(BANK).replace("@AUDIT_PART@", part).replace("@AUDIT_FN@", audit).replace("@BONUS_LOG@", logged).replace("@BONUS_ADD@", added)
+    let code = String(BANK).replace("@EXPORT@", export_name).replace("@AUDIT_PART@", part).replace("@AUDIT_FN@", audit).replace("@BONUS_LOG@", logged).replace("@BONUS_ADD@", added)
     return code.replace("@SHARED@", shared(v13)).replace("@V@", version_of(v13))
 }
 
@@ -399,11 +402,12 @@ fn teller_source(v13: bool) -> String {
 }
 
 // Each plugin's source by stage: `v12` and `v13` hold the bank and the teller built against 1.2
-// and 1.3 of the service, and `v12` the twin and the stray too.
+// and 1.3 of the service. Stage vlive uses the same 1.2 declarations and teller.
 fn sources() -> List<(str, str, String, String)> {
     return [
         ("v12", "bank", bank_source(false), manifest("bank", "1.2.0")),
         ("v13", "bank", bank_source(true), manifest("bank", "1.3.0")),
+        ("vlive", "bank", bank_source(false, "live:bank"), manifest("bank", "1.2.0")),
         ("v12", "teller", teller_source(false), manifest("teller", "1.2.0")),
         ("v13", "teller", teller_source(true), manifest("teller", "1.3.0")),
         ("v12", "twin", String(TWIN), manifest("twin", "1.0.0")),
@@ -535,13 +539,41 @@ fn calls_want(bank13: bool, teller13: bool) -> List<String> {
     ]
 }
 
+// A typed export must pass the prefix to the host. Stripping it from the
+// registration as well as the shared declaration would load the bank here.
+fn denied_on_tape(run: String) {
+    // Each native library stays bound until process exit. Record and replay
+    // fresh copies so both loads reach the service registration.
+    var record_settings = settings(run)
+    var replay_settings = settings(run)
+    record_settings.dir = join(run.copy(), "record-plugins")
+    replay_settings.dir = join(run.copy(), "replay-plugins")
+    copy_dir_all(settings(run).dir, record_settings.dir.copy())!
+    copy_dir_all(settings(run).dir, replay_settings.dir.copy())!
+    var tape = Link.record(Net.new()!)
+    var recording = PluginHost.before_packs_with_inputs(record_settings, mut tape)
+    assert(refusals(recording.take_notices()).contains("bank refused -10"), "live bank loaded while recording")
+    tape.keep_load_clocks(recording.take_load_clocks())
+    recording.shutdown()
+    var playback = Link.replay(tape.take_log())!
+    var replay = PluginHost.before_packs_with_inputs(replay_settings, mut playback)
+    assert(refusals(replay.take_notices()).contains("bank refused -10"), "live bank loaded during replay")
+    replay.shutdown()
+}
+
 // The checks on the plugins laid out in `run`, in a process of their own.
 fn checks(run: String) {
     let layout = read_text(join(run.copy(), "layout.txt"))!!
     let parts = layout.split(" ")
     let bank13 = parts[2] == "13"
     let teller13 = parts[3] == "13"
-    var host = PluginHost.start(settings(run), [])
+    var host = if parts[2] == "live" {
+        denied_on_tape(run)
+        var link = Link.live(Net.new()!)
+        PluginHost.before_packs_with_inputs(settings(run), mut link)
+    } else {
+        PluginHost.start(settings(run), [])
+    }
     let notices = host.take_notices()
     var fails = List<String>()
     // Each says why as it fails.
@@ -595,7 +627,9 @@ pub fn main() {
     }
     // The exporter's runtime, the caller's, and the minor version each side was built against.
     var layouts: List<(str, str, str, str)> = [("native", "native", "12", "12"), ("native", "native", "13", "13"), ("native", "native", "12", "13"), ("native", "native", "13", "12")]
+    layouts.push(("native", "native", "live", "12"))
     if runtimes.len() == 2 {
+        layouts.extend([("native", "wasm", "live", "12"), ("wasm", "native", "live", "12")])
         layouts.extend([("native", "wasm", "12", "13"), ("native", "wasm", "13", "13"), ("wasm", "native", "13", "12"), ("wasm", "native", "12", "12")])
     }
     for (exporter, caller, bank_at, teller_at) in layouts {

@@ -52,6 +52,12 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 调用会同时在多个工作线程上运行，因此提供者不能在调用之间保留状态。区块所需的一切都来自阶段、种子和区块自身的区块段。失败或出错的调用会计入插件的故障上限。插件被禁用后，后续区块由下一个声明者或原版生成。
 
+## 工作线程缓存 {#worker-cache}
+
+加载时用 `provider_claim_ops(claim, 9)` 启用 `init` (3)，或用掩码 `25` 同时启用 `init` 和 `shutdown` (4)。这仅适用于区块声明。`init` 接收原始种子、最低 Y、高度和世界 ID。通过 `invocation_output` 返回最多 64 KiB。区块阶段从 `invocation_input` 的操作 ID 后读取这些字节。宿主为每个声明和工作线程副本保留不可变缓存。
+
+相同输入应生成相同字节。不要把状态保存在原生全局变量或 WASM 内存中。钩子没有区块、阶段随机数流或服务器时钟。空闲后缓存可能重建。副本正常退出时，`shutdown` 接收缓存字节。回放读取录制的地形，不运行钩子。
+
 ## 调用 {#calls}
 
 只有 `WorldgenCtx` 有这些调用。从其他作用域通过 ABI 调用时，它们以 `wrong_scope` 失败。在不是区块阶段的世界生成调用中，例如宿主日后调用的 `spawn_position` 操作或区块存储操作，区块阶段调用以 `wrong_phase` 失败。
@@ -65,13 +71,11 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 | `worldgen_heightmap_write(heightmap, heights)` | 无。 | 按 `z * 16 + x` 排列的 256 个小端序 `i32` 高度，表示第一个空闲方块，范围为 `min_y` 到 `min_y + height`，含两端。 |
 | `worldgen_add_entity(kind, at, nbt)` | 无。 | 坐标必须在区块内。附加 NBT 可以为空，或是一个不含乘客的无名复合标签。宿主设置类型和坐标。 |
 | `worldgen_add_block_entity(pos, nbt)` | 无。 | 携带已知方块实体 `id` 的无名复合标签。宿主使用指定坐标，仅当地形生成后该坐标有匹配方块时才保留结果。 |
-| `worldgen_density(function, x, y, z)` | 某个方块处的密度。 | `unsupported`。 |
+| `worldgen_density(function, x, y, z)` | 某个方块处的密度。 | 在阶段调用中使用 `id_resolve` 从 `REGISTRY_DENSITY_FUNCTION` 解析函数。采样使用正在生成的维度的种子和数据包，不消耗阶段的随机数。 |
 
 `worldgen_sections_read()` 和 `worldgen_sections_write(bytes)` 一次传输整个阶段的区块段。缓冲区包含从下到上排列的恰好 `height / 16` 条小端序 `ChunkSection` 记录。使用 `ChunkSection.decode_all` 和 `ChunkSection.encode_all` 转换。读取包括待提交的写入；批量写入被拒绝时不会替换任何待提交的区块段。
 
 调用成功后才应用区块段、高度图和实体的更改。
-
-宿主尚未实现：`worldgen_density`。它返回 `unsupported`。
 
 `world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。
 

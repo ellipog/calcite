@@ -67,9 +67,23 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `path_malus_set(target, path_type, malus)` | Nothing. Sets a mob type's malus for a path type, as [Path costs](#path-costs) says. | `missing_capability` without `providers`. `unsupported` for a type that isn't a mob. `bad_argument` for `*` or a target that isn't a namespaced ID, a path type that isn't one, or a malus that isn't finite or is under -1. `conflict` for a malus an earlier edit set. `wrong_phase` after load. |
 | `path_block_type_set(state, path_type)` | Nothing. Gives a block state a path type. | `missing_capability` without `providers`. `bad_argument` for a state no block has, or a path type a block can't have of itself. `conflict` for a state an earlier edit typed. `wrong_phase` after load. |
 
-One plugin with `providers` and `auth` may claim `auth` in replace mode with an empty target. The `login` operation runs only for direct offline-mode logins, not for Mojang authentication or Velocity forwarding. Call `auth_complete` before returning, or return 1 and pass the login's `token` to `auth_complete` from a later global callback, such as an HTTP or SQLite completion. A refusal sends the supplied reason. A missing decision, a fault, or a timeout denies entry. An accepted profile still goes through bans, the whitelist, capacity and duplicate checks.
+## Authentication
+
+One plugin with `providers` and `auth` may claim `auth` in replace mode. An empty target or `*` handles direct offline logins only. Use `local:identity` for a bridge that authenticates players on the same machine.
+
+To opt in, add the plugin ID to `trusted-plugins` and set `local-identity-provider` to that ID in `calcite.properties`. An empty setting disables the bridge. Keep `velocity-forwarding=false` in `calcite.properties`. Set `online-mode=true` in `server.properties`. Leave `server-ip` empty or set it to `127.0.0.1` or `0.0.0.0`. Calcite must open the listener directly, without a proxy, gate or handoff. When the provider is active and the port is known, `server_started` includes the Java TCP port in `game_port`.
+
+Calcite routes a login to the bridge only if the name starts with a period (`.`), the peer is `127.0.0.1` or its IPv4-mapped address, and the source port is nonzero. Ordinary Java logins still use Mojang authentication. For a local login, `login` adds `bridge=1`, `bridge_id` and `peer_port`. Check the one-use `bridge_id`, name and source port against a session the bridge authenticated. A loopback address alone proves no identity.
+
+Call [`auth_complete`](api/net.md#auth_complete) with `connection` before returning, or return 1 and use `token` in a later global callback. To approve, supply an unnamed NBT compound with `name`, `uuid` (four ints) and a `properties` list. A local profile must keep the exact login name and have a UUID with zero high 64 bits and nonzero low 64 bits. A refusal sends the supplied `reason`. A missing decision, a fault or a timeout denies either kind of login. Local logins also fail if the provider is unavailable. Bans, the whitelist, capacity and duplicate checks still apply.
 
 `plugin-auth-timeout-ticks` in `calcite.properties` defaults to 100 ticks (five seconds at 20 TPS). Deferring never extends the normal login timeout.
+
+If the whitelist blocks a verified local login, Calcite can suggest `/whitelist add .Guest#0123456789abcdef` in the console and to players allowed to add names. Click to fill in the command, check the name, then send it. The usual permissions and `command_preprocess` still apply. Ask the player to reconnect after approval.
+
+Requests require `.` followed by 1–15 ASCII letters, digits, underscores or hyphens. Up to 64 requests stay in memory for five minutes each. The suffix identifies one request. `/whitelist add .Guest` also accepts a unique current request or a connected, verified guest. A cached name alone is insufficient. `/whitelist remove .Guest` matches one full listed name, ignoring case and treating punctuation literally. Ambiguous matches fail.
+
+Only an authenticated local bridge without a Java chat session can send nonblank literal UTF-8 text on `calcite:local_chat_v1` (1–256 UTF-16 code units). It cannot supply a command, sender or signature. The usual chat refusal, filtering, `player_chat` and spam checks apply. Translated chat carries the `[Bridge]` label by default (set `local-identity-chat-tag=false` in `calcite.properties` to hide it) and has no Java player signature.
 
 ## Permission checks
 
@@ -134,7 +148,7 @@ Orders that apply as the call returns go in the order of their last calls, and o
 
 When no plugin replaces a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. A change in a type's wraps alone drops nothing, as its goals still run. Effects a plugin gave persist, as `/effect give` leaves them.
 
-`sense` and `act` can call [query-only services](services.md). Ordinary services return `denied`.
+`sense` can call [query-only services](services.md). `act` can also call services listed in `act_services`, with records and acting-mob orders staged until `act` succeeds.
 
 ### Wraps
 
@@ -329,7 +343,9 @@ A hit asks three ops:
 - `damage`, op 0, once the hit counts. It answers with the damage left for absorption and health, as a little-endian `f32`.
 - `knockback`, op 3, each time the hit pushes its victim: the hurt's own push, an attack's extra push, a sweep's, a projectile's from its weapon, and a player's push from a hit their shield blocks part of. An explosion asks it too, for each living entity it pushes. The input's `KnockbackIn` says which push it is, how hard, what the victim resists of it and its way, with any way vanilla draws at random already drawn. It answers with the victim's new velocity, as a `Vec3`.
 
-`attack_strength`, op 1, runs only for player melee, before the target's hurt pipeline. It uses the `minecraft:player` chain for the attacker, not the victim's type. `damage` replaces the prepared base damage (also used for sweep damage); the separate enchantment contribution stays vanilla. `sweep` and `critical` override the prepared decisions. Mob melee does not call it. The [provider reference](api/providers.md#combat) gives each op's input and output bytes.
+`attack_strength`, op 1, runs for player and mob melee before the target's hurt pipeline. It uses the attacker's type, not the victim's, to select the chain. `damage` replaces the prepared base damage; the separate enchantment contribution stays vanilla. For players, `sweep` and `critical` override the prepared decisions, and sweep damage uses the substituted base. Mobs have neither decision: both fields are zero in the input, and their values in the answer are ignored. The [provider reference](api/providers.md#combat) gives each op's input and output bytes.
+
+`sweep`, op 5, runs for each eligible secondary target in vanilla order on the attacker's chain. It can omit a target or replace its base sweep damage before enchantments and attack strength scaling. It cannot add targets, bypass PvP or team rules, or change knockback. Armor stands use only the hit decision.
 
 `shield`, op 4, uses the blocking player's chain after the eligibility checks and before wear. It can change how much damage the shield blocks and the base time the attacking weapon disables it for. The server still applies wear, the attacker's response, pushes, cooldown and sounds.
 
@@ -391,7 +407,7 @@ Vanilla delegation returns a marker without applying changes. The server applies
 
 ## Pathfinding {#pathfinding}
 
-Claim `pathfinding` for a mob type in replace or wrap mode. `provider_claim_ops` selects `find_path`, `node_cost`, or both. Multi-goal searches stay vanilla.
+Claim `pathfinding` for a mob type in replace or wrap mode. `provider_claim_ops` selects `find_path`, `node_cost`, or both. `find_path` receives one or more consecutive `BlockPos` goals with no count; the single-goal layout is unchanged. A replacement path uses the goal closest to its last waypoint by Manhattan distance, breaking ties in input order. `node_cost` still applies only to single-goal searches.
 
 `find_path` returns ordered `BlockPos` waypoints, or an empty answer for no path. Pass the original input to `provider_call_next` to hand off to the next claim. `provider_call_vanilla`, or `provider_call_next` past the last claim, returns a single zero byte as a vanilla marker, not a path. Plugins can pass the marker through or replace it, but cannot inspect or modify the vanilla path. After the chain returns, the server runs one unpriced vanilla search if the final answer is the marker, the call faults, or the answer is invalid. A valid replacement runs no search. `node_cost` only prices searches not intercepted by `find_path`. It replaces the candidate's vanilla malus; a negative answer blocks the node.
 
@@ -402,24 +418,24 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | Provider | Feature | Ops | What it covers |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | Chunk generation for a dimension, whole or by stage. See [World generation](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Where a world's chunks are kept. See [chunk storage](STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Where a world's chunks are kept. Store files support `storage_file_read_at`, `storage_file_write_at`, and `storage_file_size`. See [chunk storage](STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Natural and special spawners. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
 | `"physics"` | `providers` | 0 `move` | Pre-collision travel of claimed server-controlled mobs. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Scheduled water and lava spread. See [Fluid rules](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Loot table rolls. |
 | `"recipes"` | `providers` | 0 `match` | Recipe matching and results. |
 | `"trades"` | `providers` | 0 `offers` | Villager and wandering trader offers. |
-| `"auth"` | `providers`, `auth` | 0 `login` | Custom identity for direct offline-mode logins. |
+| `"auth"` | `providers`, `auth` | 0 `login` | [Direct offline logins and trusted local identities](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Permission checks. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | What each player is sent, for per-player blocks and disguises. |
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed`, `random_tick` and `redstone_power` are called.
+Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `attack_strength`, `invulnerability`, `knockback`, `shield` and `sweep` are called. Of the `"block_rules"` ops only `neighbor_changed`, `random_tick` and `redstone_power` are called.
 
 Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Minecarts and chunk-generation spawning are not routed.
 

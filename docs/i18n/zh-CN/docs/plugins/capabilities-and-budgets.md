@@ -18,7 +18,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-20 项能力中有 9 项申请即授予。其余 11 项还需要管理员在 `plugins/capabilities.toml` 中授予，在这里 `deny` 可以收回一项申请即授予的能力：
+23 项能力中有 9 项申请即授予。其余 14 项还需要管理员在 `plugins/capabilities.toml` 中授予，在这里 `deny` 可以收回一项申请即授予的能力：
 
 ```toml
 [plugins.notes]
@@ -26,7 +26,9 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op` 除外，它只能由 `grant` 授予。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
+ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`mine_as_player`、`protect_mining` 和 `action_audit` 除外，这些能力只能由 `grant` 授予。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
+
+自动加载未列入名单的原生插件不会授予额外的服务端能力。这些授权不会为原生代码提供沙箱。
 
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
 
@@ -43,6 +45,8 @@ ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`sessio
 | `on_load` 和 `on_unload` | 5 秒 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。
+
+服务器的 tick 截止时间与插件预算是两回事。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。
 
 管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`worldgen-budget-ms` 最高为 600000：
 

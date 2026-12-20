@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-ホストはワールドを検索でき、リージョンの呼び出しの中でブロックとハイトマップを読み取り、[モブ AI プロバイダー](providers.md#mob-ai)、[戦闘プロバイダー](providers.md#combat)、[ブロックのルールのプロバイダー](providers.md#block-rules)以外のリージョンの呼び出しの中でブロックを設定できます。[パーミッションチェック](providers.md#permission-checks)ではどちらもできず、これらの呼び出しは `wrong_phase` を返します。それ以外のブロック、チャンク、サウンド、パーティクルの呼び出しはすべて `unsupported` を返します。
+ホストはワールドを検索でき、リージョンの呼び出しの中でブロックとハイトマップを読み取り、[モブ AI プロバイダー](providers.md#mob-ai)、[戦闘プロバイダー](providers.md#combat)、[ブロックのルールのプロバイダー](providers.md#block-rules)以外のリージョンの呼び出しの中でブロックを設定できます。[パーミッションチェック](providers.md#permission-checks)ではどちらもできず、これらの呼び出しは `wrong_phase` を返します。
 
 ## ワールド {#worlds}
 
@@ -45,7 +45,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_open_state(world)` | `pending`、`ready`、`failed` のいずれかを返します。ワールドはオープン成功後の最初のティック境界で公開され、それまでは名前で検索できません。準備中は、次のティックを過ぎてもハンドルが保留状態のままになることがあります。 | `stale_handle` |
 | `world_unload(world, save)` | プラグインが作成したワールドをアンロードします。ワールド内にプレイヤーがいる場合は拒否し、プレイヤーを移動させません。プレイヤーを別のワールドにテレポートしてから再試行してください。書き込みが永続化されてから成功を返します。`dynamic_worlds` が必要です。 `save` は `true` にし、`pending` の後は同じ呼び出しで結果を確認します。 | プレイヤーがいるか処理が残っている場合は `conflict`。 |
 
-信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。入力ログにはワールドのオープンとアンロードの結果が記録されます。リプレイではストレージを開いたり書き込んだりせず、記録された結果を使います。`rescue-journal=true`（既定値）の場合、動的ワールドのストレージは復旧の対象外なので、両方の呼び出しが `unsupported` を返します。理由は `last_error` で取得でき、サーバーもプラグインの呼び出しを最初に拒否したときにログに記録します。
+信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。入力ログにはワールドのオープンとアンロードの結果が記録されます。リプレイではストレージを開いたり書き込んだりせず、記録された結果を使います。 `rescue-journal=true`（既定値）の場合、サーバーは動的 Anvil ワールドを救済ジャーナルに記録し、プラグインが再び開く前にストレージを復旧します。
 
 `storage_claim(target, format)` はロード時に名前付きのストレージ候補を登録します。形式のバージョンは 0 以外で、`anvil` と `memory` は予約名です。ストレージプロバイダーの選択はまだ無効で、登録してもストレージは開きません。
 
@@ -71,8 +71,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `block_set(world, pos, state, flags)` | 呼び出しが成功した後、バニラの `setBlock` が `flags` で行うのと同じように、位置のブロックステートを設定します。[ブロックが設定されるタイミング](#when-blocks-are-set)を参照してください。 | ワールドの上下の位置、存在しないステート、不明なフラグには `bad_argument`。別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。1 回の呼び出しで、そのサービスの分も含めて 32,768 ブロックを超えると `budget_exceeded`。読み込まれていないワールドには `stale_handle`。`mob_ai`、`combat`、`block_rules` の呼び出し、権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `blocks_read(world, box)` | `BlockBox` 内（両端の角を含む）のすべてのステート。Y、次に Z、次に X の順に並んだリトルエンディアンの `u32`。X が最も速く変わります。最大 4,096 ブロックで、たとえば 16×16×16 の立方体です。各ブロックを `block_get` と同じように読み取ります。 | 4,096 ブロックを超える場合や、辺の向きが逆の場合は `bad_argument`。別のワールドや、呼び出し元のリージョン外のチャンクにかかるボックスには `out_of_region`。ボックス内のチャンクが完全に読み込まれていなければ、何も読まずに `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 同じ順序で、ボックス内のすべてのステートを設定します。各ブロックは `block_set` と同じように設定されます。最大 4,096 ブロックです。 | 4,096 ブロックを超える場合、辺の向きが逆の場合、ステートが 1 ブロックあたり 4 バイトでない場合は `bad_argument`。いずれかのブロックに `block_set` が返すはずの拒否があれば、ボックス全体が拒否され、何も設定されません。 |
-| `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `unsupported`。 |
-| `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `unsupported`。 |
+| `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `out_of_region`、`not_found`。 |
+| `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`、`not_found`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
@@ -81,16 +81,18 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ブロックは、呼び出しを行ったステップの終わりに設定されます。ステップとは、コマンド、パケットとそれが引き起こすイベント、候補の返答、プレイヤーの退出、または 1 つのブロックやエンティティのティックのことです。プレイヤーの参加は、プレイを始めるときにそれだけで 1 つのステップです。ティックはプレイヤーのためのコールバックを次の順に 3 つのステップで実行します。まず完了した I/O、ティックの開始時に届くメッセージ、まだコールバックされていない参加、`tick_start`。次にグローバルティックとそのグローバルなメッセージとタスク。最後にそのティックに期限を迎えるその他のメッセージとタスクです。後のステップは前のステップが設定したブロックを見ますが、タスクは同じステップで期限を迎えた別のタスクが設定したブロックを見ません。ブロックは呼び出しが書き込んだ順に、ステップがそれより前にキューに入れたものの後で設定されます。設定によって引き起こされること（隣接ブロックの更新、ブロックのコールバック、それらが行う書き込み）は、その後にラウンドごとに続きます。512 ラウンドより深い連鎖はそこで止まり、サーバーはスキップしたブロックの数をログに記録します。ブロックの設定とそれが引き起こすコールバックはそれぞれ 1 ラウンドを使うため、自分を再び呼び出すブロックを設定するコールバックは約 256 回繰り返されます。
 
+ワールドと接続の処理後に、`tick_end` のハンドラは独立したステップとして実行されます。キューに入った書き込みはグローバルハンドラの終了後にまとめて反映されます。
+
 そのため、呼び出し自身も、同じステップでその後に動くハンドラーも、その書き込みを読み取れません。`block_set` の直後の `block_get` は古いステートを返します。`setBlock` が残す結果は要求したステートと異なる場合があるため、ホストは書き込みを設定前に見せることができません。空中に設定した砂は落ち、下に何もない松明は外れ、ブロックの `onPlace` がブロックを変えることもあります。また、呼び出しが成功した後にだけブロックを設定するので、途中で失敗した呼び出しはワールドを元のままにします。
 
 ## チャンク {#chunks}
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | `unsupported`。 |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | `unsupported`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。NBT の取得に使います。 | `unsupported`。 |
-| `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `unsupported`。 |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | `out_of_region`、`not_found`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | `out_of_region`、`not_found`。 |
+| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。NBT の取得に使います。 | `out_of_region`、`not_found`。 |
+| `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。 |
 
 `player_play_sound` と `player_particles` はサーバー側で距離を判定せず、指定したプレイヤーだけに送信します。どちらのパーティクル関数もオプションのない種類のみ受け付けます。
 

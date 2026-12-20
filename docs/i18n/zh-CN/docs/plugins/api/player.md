@@ -763,3 +763,61 @@ int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t*
 | `player` | [`handle:player`](README.md#handles) | 位于当前区域的玩家。 |
 
 结果： `u32`. 当前选中的快捷栏槽位索引，0 到 8。
+
+## player_ban_create
+
+全局命令或计划回调成功后创建玩家封禁。如果已有生效的封禁或该玩家还有待处理的更改，则返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家 UUID。 |
+| `name` | `str` | 玩家名称。 |
+| `expires` | `i64` | 到期时间，以 Unix 毫秒表示；零表示永久封禁。保存的到期时间向上取整到整秒。 |
+| `reason` | `str` | 封禁原因；空字符串表示使用默认原因。 |
+
+成功时返回 0。
+
+## player_ban_read
+
+在全局命令或计划回调中读取当前生效的玩家封禁，不包含待处理的更改。没有生效的封禁时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家 UUID。 |
+
+结果： `bytes`. 一个 NBT 复合标签，包含字符串 `entry`、`name`、`source`，以 Unix 毫秒表示的 `created`，以及可选的 `expires`（Unix 毫秒）和 `reason`。`entry` 字符串只在服务器重启前有效。
+
+## player_ban_pardon
+
+全局命令或计划回调成功且同一条封禁记录仍然生效时才解除封禁。没有生效的封禁时返回 `not_found`；记录不同或另有待处理的更改时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家 UUID。 |
+| `entry` | `str` | `player_ban_read` 返回的 `entry` 字符串。 |
+
+成功时返回 0。

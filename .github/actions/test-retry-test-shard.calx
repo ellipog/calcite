@@ -1,4 +1,5 @@
-import std.fs.{exists, read_text, remove_dir_all, temp_dir, write_text}
+import std.env.{os}
+import std.fs.{exists, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.process.{Command, Output}
 
 fn fixture(first: String, second: String, second_code: i32) -> (Output, String, bool) {
@@ -68,7 +69,218 @@ fn second_failure_stays_red_and_is_not_a_flake() {
     assert(not picked_by_nightly(out))
 }
 
-fn main_retry(conclusion: String, attempt: String, failed_jobs: String) -> (String, String) {
+@test
+fn suite_and_inline_runners_retry_only_failed_tests() {
+    let dir = temp_dir()!
+    let runner_temp = if os() == "windows" { dir.copy() } else { "{dir}/back\\a slash" }
+    make_dir_all(runner_temp.copy())!
+    let fake_run = "{dir}/run"
+    let summary = "{dir}/summary"
+    let retry_args = "{dir}/retry_args"
+    let retry_list = "{dir}/retry_list"
+    write_text(summary.copy(), "")!
+    write_text(fake_run.copy(), ##"
+#!/usr/bin/env bash
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    printf '%s\n' "$@" > "$RETRY_ARGS"
+    prev=""
+    for a in "$@"; do
+        if [ "$prev" = "--only-file" ]; then
+            cat "$a" > "$RETRY_LIST"
+        fi
+        prev="$a"
+    done
+    echo "ok   src/test/flaky.calx (release)"
+    echo "1 passed, 0 failed, in 0.1s"
+    exit 0
+fi
+touch "$RUNNER_TEMP/attempted"
+echo "ok   src/test/stable.calx (release)"
+echo "FAIL src/test/flaky.calx (release): status 1"
+echo "1 passed, 1 failed, in 0.5s"
+exit 1
+"##)!
+    _ = Command.new("chmod").args(["+x", fake_run.copy()]).output()!
+    var cmd = Command.new("bash").args([".github/actions/retry-test-shard.sh", fake_run, "--mode", "release", "--shard", "2/2", "--no-docs", "--no-builds", "--no-packets", "--only-file", "/tmp/original.txt"])
+    cmd = cmd.env("RUNNER_TEMP", runner_temp).env("GITHUB_STEP_SUMMARY", summary.copy()).env("RETRY_ARGS", retry_args.copy()).env("RETRY_LIST", retry_list.copy())
+    cmd = cmd.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", "1")
+    let out = cmd.output()!
+    assert(out.status.success(), "{out.text()}{out.error_text()}")
+    let args_text = read_text(retry_args)!!
+    assert(args_text.contains("--shard\n1/1\n") and not args_text.contains("2/2") and not args_text.contains("/tmp/original.txt"), "unexpected retry args:\n{args_text}")
+    let lines = args_text.lines()
+    var no_docs = 0
+    var no_builds = 0
+    var no_packets = 0
+    for l in lines {
+        if l == "--no-docs" { no_docs += 1 }
+        if l == "--no-builds" { no_builds += 1 }
+        if l == "--no-packets" { no_packets += 1 }
+    }
+    assert(no_docs == 1 and no_builds == 1 and no_packets == 1, "skip flags must not be duplicated:\n{args_text}")
+    assert(read_text(retry_list)!! == "src/test/flaky.calx\n", "expected only flaky test in retry list")
+    assert(read_text(summary)!!.contains("`src/test/flaky.calx`"))
+
+    // Crash after a single FAIL line (missing completion tally) falls back to full retry.
+    let dir_crash = temp_dir()!
+    let fake_crash = "{dir_crash}/run"
+    let summary_crash = "{dir_crash}/summary"
+    let retry_args_crash = "{dir_crash}/retry_args"
+    write_text(summary_crash.copy(), "")!
+    write_text(fake_crash.copy(), ##"
+#!/usr/bin/env bash
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    printf '%s\n' "$@" > "$RETRY_ARGS"
+    exit 0
+fi
+touch "$RUNNER_TEMP/attempted"
+echo "FAIL src/test/flaky.calx (release): status 1"
+exit 137
+"##)!
+    _ = Command.new("chmod").args(["+x", fake_crash.copy()]).output()!
+    var cmd_crash = Command.new("bash").args([".github/actions/retry-test-shard.sh", fake_crash, "--mode", "release", "--shard", "1/2"])
+    cmd_crash = cmd_crash.env("RUNNER_TEMP", dir_crash.copy()).env("GITHUB_STEP_SUMMARY", summary_crash.copy()).env("RETRY_ARGS", retry_args_crash.copy())
+    cmd_crash = cmd_crash.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", "1")
+    let out_crash = cmd_crash.output()!
+    assert(out_crash.status.success(), "{out_crash.text()}{out_crash.error_text()}")
+    let crash_args = read_text(retry_args_crash)!!
+    assert(crash_args.contains("--shard\n1/2\n") and not crash_args.contains("--only-file"), "crash without tally must fall back to full retry:\n{crash_args}")
+
+    // Inline runner with indented nested `FAIL` output from `calx test` retries only the failed file.
+    let dir_in = temp_dir()!
+    let fake_in = "{dir_in}/run_inline_tests"
+    let summary_in = "{dir_in}/summary"
+    let retry_args_in = "{dir_in}/retry_args"
+    let retry_list_in = "{dir_in}/retry_list"
+    write_text(summary_in.copy(), "")!
+    write_text(fake_in.copy(), ##"
+#!/usr/bin/env bash
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    printf '%s\n' "$@" > "$RETRY_ARGS"
+    prev=""
+    for a in "$@"; do
+        if [ "$prev" = "--only-file" ]; then
+            cat "$a" > "$RETRY_LIST"
+        fi
+        prev="$a"
+    done
+    echo "ok   src/server/level.calx: ran 2 [0.4s]"
+    echo "1 inline test file(s) passed in 0.4s"
+    exit 0
+fi
+touch "$RUNNER_TEMP/attempted"
+echo "ok   src/server/chunks.calx: ran 3 [0.2s]"
+echo "FAIL src/server/level.calx [1.2s]: exit status 1, ran 1 of 2"
+echo "  FAIL  chunk_tick: exit status 101"
+echo "1 inline test run(s) failed in 1.5s"
+exit 1
+"##)!
+    _ = Command.new("chmod").args(["+x", fake_in.copy()]).output()!
+    var cmd_in = Command.new("bash").args([".github/actions/retry-test-shard.sh", fake_in, "--release", "--jobs", "4", "--only-file", "/tmp/all.txt"])
+    cmd_in = cmd_in.env("RUNNER_TEMP", dir_in.copy()).env("GITHUB_STEP_SUMMARY", summary_in.copy()).env("RETRY_ARGS", retry_args_in.copy()).env("RETRY_LIST", retry_list_in.copy())
+    cmd_in = cmd_in.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", "1")
+    let out_in = cmd_in.output()!
+    assert(out_in.status.success(), "{out_in.text()}{out_in.error_text()}")
+    let in_args = read_text(retry_args_in)!!
+    assert(in_args.contains("--release\n") and in_args.contains("--only-file\n") and not in_args.contains("/tmp/all.txt"), "unexpected inline retry args:\n{in_args}")
+    assert(read_text(retry_list_in)!! == "src/server/level.calx\n", "expected only failed inline file")
+    assert(read_text(summary_in)!!.contains("`src/server/level.calx`"))
+
+    // Non-test failure (for example doc example) falls back to full retry.
+    let dir2 = temp_dir()!
+    let fake_run2 = "{dir2}/run"
+    let summary2 = "{dir2}/summary"
+    let retry_args2 = "{dir2}/retry_args"
+    write_text(summary2.copy(), "")!
+    write_text(fake_run2.copy(), ##"
+#!/usr/bin/env bash
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    printf '%s\n' "$@" > "$RETRY_ARGS"
+    exit 0
+fi
+touch "$RUNNER_TEMP/attempted"
+echo "FAIL src/README.md block 1 (release): status 1"
+echo "0 passed, 1 failed, in 0.2s"
+exit 1
+"##)!
+    _ = Command.new("chmod").args(["+x", fake_run2.copy()]).output()!
+    var cmd2 = Command.new("bash").args([".github/actions/retry-test-shard.sh", fake_run2, "--mode", "release", "--shard", "1/2"])
+    cmd2 = cmd2.env("RUNNER_TEMP", dir2.copy()).env("GITHUB_STEP_SUMMARY", summary2.copy()).env("RETRY_ARGS", retry_args2.copy())
+    cmd2 = cmd2.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", "1")
+    let out2 = cmd2.output()!
+    assert(out2.status.success(), "{out2.text()}{out2.error_text()}")
+    let args_text2 = read_text(retry_args2)!!
+    assert(args_text2.contains("--shard\n1/2\n") and not args_text2.contains("--only-file"), "non-test failure must fall back to full retry:\n{args_text2}")
+
+    // Suite build failure (`src/test/_suite.calx builds`) must fall back to full retry.
+    let dir_build = temp_dir()!
+    let fake_build = "{dir_build}/run"
+    let summary_build = "{dir_build}/summary"
+    let retry_args_build = "{dir_build}/retry_args"
+    write_text(summary_build.copy(), "")!
+    write_text(fake_build.copy(), ##"
+#!/usr/bin/env bash
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    printf '%s\n' "$@" > "$RETRY_ARGS"
+    exit 0
+fi
+touch "$RUNNER_TEMP/attempted"
+echo "FAIL src/test/_suite.calx builds (release): status 1"
+echo "0 passed, 1 failed, in 0.2s"
+exit 1
+"##)!
+    _ = Command.new("chmod").args(["+x", fake_build.copy()]).output()!
+    var cmd_build = Command.new("bash").args([".github/actions/retry-test-shard.sh", fake_build, "--mode", "release", "--shard", "1/2"])
+    cmd_build = cmd_build.env("RUNNER_TEMP", dir_build.copy()).env("GITHUB_STEP_SUMMARY", summary_build.copy()).env("RETRY_ARGS", retry_args_build.copy())
+    cmd_build = cmd_build.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", "1")
+    let out_build = cmd_build.output()!
+    assert(out_build.status.success(), "{out_build.text()}{out_build.error_text()}")
+    let build_args = read_text(retry_args_build)!!
+    assert(build_args.contains("--shard\n1/2\n") and not build_args.contains("--only-file"), "suite build failure must fall back to full retry:\n{build_args}")
+
+    // Suite retry without --no-packets preserves packet checks (does not inject --no-packets).
+    let dir_pkt = temp_dir()!
+    let fake_pkt = "{dir_pkt}/run"
+    let summary_pkt = "{dir_pkt}/summary"
+    let retry_args_pkt = "{dir_pkt}/retry_args"
+    write_text(summary_pkt.copy(), "")!
+    write_text(fake_pkt.copy(), ##"
+#!/usr/bin/env bash
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    printf '%s\n' "$@" > "$RETRY_ARGS"
+    echo "ok   src/test/play.calx (debug)"
+    echo "1 passed, 0 failed, in 0.1s"
+    exit 0
+fi
+touch "$RUNNER_TEMP/attempted"
+printf 'FAIL src/test/play.calx (debug): status 1\r\n'
+printf '0 passed, 1 failed, in 0.4s\r\n'
+exit 1
+"##)!
+    _ = Command.new("chmod").args(["+x", fake_pkt.copy()]).output()!
+    var cmd_pkt = Command.new("bash").args([".github/actions/retry-test-shard.sh", fake_pkt, "--mode", "debug", "--shard", "1/2"])
+    cmd_pkt = cmd_pkt.env("RUNNER_TEMP", dir_pkt.copy()).env("GITHUB_STEP_SUMMARY", summary_pkt.copy()).env("RETRY_ARGS", retry_args_pkt.copy())
+    cmd_pkt = cmd_pkt.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", "1")
+    let out_pkt = cmd_pkt.output()!
+    assert(out_pkt.status.success(), "{out_pkt.text()}{out_pkt.error_text()}")
+    let pkt_args = read_text(retry_args_pkt)!!
+    assert(pkt_args.contains("--only-file\n") and not pkt_args.contains("--no-packets"), "must not inject --no-packets when absent:\n{pkt_args}")
+
+    remove_dir_all(dir)!
+    remove_dir_all(dir_crash)!
+    remove_dir_all(dir_in)!
+    remove_dir_all(dir2)!
+    remove_dir_all(dir_build)!
+    remove_dir_all(dir_pkt)!
+}
+
+fn main_retry(conclusion: String, attempt: String, failed_jobs: String, newer_runs: String = "[]") -> (String, String) {
     let workflow = read_text(".github/workflows/rig-deep-retry.yml")!!
     let run_marker = "run: |\n"
     let run_start = workflow.find(run_marker)! + run_marker.len()
@@ -82,19 +294,15 @@ gh() {
         'api repos/example/calcite/actions/runs/123')
             printf '{"status":"completed","run_attempt":%s,"conclusion":"%s","display_title":"rig-deep %040d (main) rig:100"}\n' "$ATTEMPT" "$CONCLUSION" 0
             ;;
+        'api repos/example/calcite/actions/workflows/rig-deep.yml/runs?event=workflow_run&per_page=100')
+            printf '{"workflow_runs":%s}\n' "$NEWER_RUNS"
+            ;;
         'api --method POST repos/example/calcite/actions/runs/123/rerun-failed-jobs')
             echo failed-jobs >> "$TRACE_FILE"
             [ "$FAILED_JOBS" = 'accepted' ]
             ;;
         'api --method POST repos/example/calcite/actions/runs/123/rerun')
             echo whole-run >> "$TRACE_FILE"
-            ;;
-        'api --paginate repos/example/calcite/issues?state=open&labels=ci-red-main&per_page=100 --jq '*)
-            [[ "$*" == *'[ci-red-main] Rig-deep automatic retries'* ]]
-            echo 99
-            ;;
-        'issue comment 99 --repo example/calcite --body '*)
-            printf 'issue 99: %s\n' "$7" >> "$TRACE_FILE"
             ;;
         *) echo "unexpected gh call: $*" >&2; return 1;;
     esac
@@ -105,7 +313,7 @@ gh() {
     write_text(summary.copy(), "")!
     var command = Command.new("bash").arg(script).env("TRACE_FILE", trace_file.copy()).env("GITHUB_STEP_SUMMARY", summary.copy())
     command = command.env("RUN_ID", "123").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_SERVER_URL", "https://github.com")
-    let out = command.env("CONCLUSION", conclusion).env("ATTEMPT", attempt).env("FAILED_JOBS", failed_jobs).output()!
+    let out = command.env("CONCLUSION", conclusion).env("ATTEMPT", attempt).env("FAILED_JOBS", failed_jobs).env("NEWER_RUNS", newer_runs).output()!
     let trace = read_text(trace_file)!!
     let reported = read_text(summary)!!
     remove_dir_all(dir)!
@@ -118,7 +326,7 @@ fn main_deep_failure_passes_on_the_only_job_retry() {
     let (first, shard_summary, retried) = shard_fixture("FAIL src/test/once.calx (debug)", "ok   src/test/once.calx (debug)", 0, "workflow_run", "main", "1")
     assert(first.status.code == some(1) and not retried and shard_summary.is_empty())
     let (trace, summary) = main_retry("failure", "1", "accepted")
-    assert(trace == "failed-jobs\nissue 99: {summary}")
+    assert(trace == "failed-jobs\n")
     assert(summary.contains("/runs/123/attempts/1") and summary.contains("`failure`"))
     let (second, _, ran_again) = shard_fixture("ok   src/test/once.calx (debug)", "", 99, "workflow_run", "main", "2")
     assert(second.status.success() and not ran_again)
@@ -135,9 +343,22 @@ fn main_deep_second_failure_stays_red() {
 @test
 fn main_deep_interruption_uses_the_same_retry_record() {
     let (cancelled, cancel_note) = main_retry("cancelled", "1", "accepted")
-    assert(cancelled == "failed-jobs\nissue 99: {cancel_note}")
+    assert(cancelled == "failed-jobs\n")
     assert(cancel_note.contains("`cancelled`"))
     let (timed_out, timeout_note) = main_retry("timed_out", "1", "rejected")
-    assert(timed_out == "failed-jobs\nwhole-run\nissue 99: {timeout_note}")
+    assert(timed_out == "failed-jobs\nwhole-run\n")
     assert(timeout_note.contains("`timed_out`") and timeout_note.contains("whole run"))
+    // A cancelled run superseded by a newer main deep run must not be retried.
+    let newer = #"[{"id":124,"display_title":"rig-deep 0000000000000000000000000000000000000000 (main) rig:101"}]"#
+    let (superseded, sup_note) = main_retry("cancelled", "1", "accepted", newer)
+    assert(superseded.is_empty() and sup_note.is_empty(), "superseded cancelled run must not retry")
+}
+
+@test
+fn main_deep_waits_for_retry_before_opening_ci_red_main_issue() {
+    let workflow = read_text(".github/workflows/rig-deep.yml")!!
+    assert(workflow.contains("needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')"))
+    assert(workflow.contains("needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')"))
+    assert(workflow.contains("needs.build-debug.result != 'success' && needs.build-debug.result != 'skipped' && github.run_attempt != '1'"))
+    assert(workflow.contains("needs.build-stack.result != 'success' && needs.build-stack.result != 'skipped' && github.run_attempt != '1'"))
 }

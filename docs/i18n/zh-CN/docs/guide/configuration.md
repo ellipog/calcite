@@ -102,14 +102,14 @@ Calcite 启动时会按原版格式读取以下名单文件；若文件不存在
 
 ## 语言 {#language}
 
-Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、重连与升级通知、预生成进度）以及 Calcite 样式控制台和服务端日志支持英语（`en`）、简体中文（`zh`）、日语（`ja`）、西班牙语（`es`）和巴西葡萄牙语（`pt`）。
+Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、重连与升级通知、预生成进度）以及 Calcite 样式控制台和服务端日志支持英语（`en`）、简体中文（`zh`）、日语（`ja`）、西班牙语（`es`）、巴西葡萄牙语（`pt`）和挪威书面语（`nb`）。
 
 `calcite.properties` 默认设置为 `language=auto`：
 
 - 游戏内每位玩家会自动按其 Minecraft 客户端语言接收 Calcite 提示，暂未覆盖的语言回退至英语。
 - 交互式终端会自动识别系统语言环境变量（`LC_ALL`、`LC_MESSAGES`、`LANG`）；输出至管道、托管面板和 `logs/latest.log` 时继续保持原版格式兼容。
-- 显式设为 `language=zh`、`ja`、`es`、`pt` 或 `en`（也支持 `zh-CN`、`pt-BR` 等标准标签）即可固定服务端语言。
-- 管理员与控制台可通过 `/calcite language [auto|en|zh|ja|es|pt]` 实时查看或切换语言。
+- 显式设为 `language=zh`、`ja`、`es`、`pt`、`nb` 或 `en`（也支持 `zh-CN`、`pt-BR`、`nb-NO` 等标准标签）即可固定服务端语言。
+- 管理员与控制台可通过 `/calcite language [auto|en|zh|ja|es|pt|nb]` 实时查看或切换语言。
 - 若在 `calcite.properties` 中自定义修改了重启或崩溃提示文案，服务端会原样保留自定义文本而不会覆盖。
 
 ## 心跳检测 {#heartbeat}
@@ -154,11 +154,13 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 安装 WASM 插件时**二选一**：使用 `plugins/hello.calcite`，zip 根目录只放 `plugin.toml` 和 `plugin.wasm`；或将 `plugins/hello.wasm` 和 `plugins/hello.toml` 放在一起。
 
-Calcite 优先使用与服务器操作系统和 CPU 架构匹配的原生库（如 `native/linux-x64.so`）。此时若插件 ID 不在 `trusted-plugins` 中，除非 `wasm-plugins` 列出了它，Calcite 会拒绝加载该包，不会改用 WASM。没有匹配的原生库时，若有 `plugin.wasm` 则使用它。
+默认情况下，未列入 `trusted-plugins` 的插件优先运行包内的 `plugin.wasm`，否则使用匹配的原生库。已列入的插件优先使用与服务端系统匹配的原生库。
+
+设为 `require-trusted-plugins=true` 后，服务端拒绝加载未列入的预编译原生库，即使包内有 `plugin.wasm`，除非通过 `wasm-plugins` 选择 WASM。
 
 若要改用插件的 `plugin.wasm`，把它的 ID 加入 `wasm-plugins`（以逗号分隔）。这样即使它有原生构建或不在 `trusted-plugins` 中，也会以 WASM 运行；列出的插件若没有 `plugin.wasm`，则不会加载。`wasm-plugins=*` 对所有带 `plugin.wasm` 的插件生效。没有它的插件按没有此设置时的方式加载，控制台会提及一次（“以原生方式运行：它没有可供 wasm-plugins=* 使用的 WASM 构建”）。`*` 和 ID 可以同时使用：列出但没有 `plugin.wasm` 的 ID 仍会被拒绝。
 
-强制以 WASM 运行的插件保留其权限：与原生方式相同，受信任的插件仍获得它请求的除 `session_op` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有受信任的原生插件才会加载。它的运行方式还有以下不同：
+强制以 WASM 运行的插件保留其权限：与原生方式相同，受信任的插件仍获得它请求的除 `session_op`、`mine_as_player` 和 `protect_mining` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有受信任的原生插件才会加载。它的运行方式还有以下不同：
 
 - `usize` 和 `isize` 是 32 位，而不是 64 位。
 - `plugin-heap-mb` 限制的是它每个实例的内存，而不是单次调用占用的内存。这部分内存在调用之间保留，且不会缩小。它的调用共用一个实例，地形插件另有最多 16 个实例用于世界生成阶段。
@@ -187,7 +189,7 @@ heap-mb = 512
 
 导出服务的插件在其他插件的调用中运行，任何插件都可以调用它。对服务的每次调用都在上限处被停止，上限是该服务的 tick 预算与调用方剩余量减去 1 ms 两者中较小的那个，调用方最多为此付出这么多。CPU 时间超过上限 2 ms 以上（Windows 上的 WebAssembly 服务为 18 ms）才结束的服务算服务出错，而不是调用方出错；实际耗时超过上限四倍（且不少于 50 ms）的服务也是如此。这个实际耗时（包括该服务自己调用的服务的实际耗时）的上限不会超过调用方自身预算四倍中剩余的部分（调用方此前调用的服务的实际耗时也计入其中），也不会少于超过上限 2 ms；这部分用完后，调用方的服务调用会被拒绝。不过 tick 会等到服务停止：WebAssembly 服务在超过上限约 1 ms 内被停止，在系统计时器以 15.6 ms 为步长的 Windows 上为 16 ms 内；原生服务在燃料耗尽时被停止，其代码相对燃料运行得越慢，停止得越晚。像休眠的原生服务那样超过上限更多而出错的服务，每次都会让 tick 停顿更久，直到它的出错次数使其插件被禁用：按默认设置，一分钟内 5 次即被禁用。
 
-打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。请使用清单中的 ID；单独提供且没有清单的库则使用拒绝加载消息中的 ID。受信任的插件会获得除 `session_op` 外的所有请求权限。你必须在 `plugins/capabilities.toml` 中显式授予 `session_op`。
+打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。请使用清单中的 ID；单独提供且没有清单的库则使用拒绝加载消息中的 ID。受信任的插件会获得除 `session_op`、`mine_as_player` 和 `protect_mining` 外的所有请求权限。你必须在 `plugins/capabilities.toml` 中显式授予 `session_op`、`mine_as_player` 和 `protect_mining`。 未列入信任列表的原生插件也在没有沙箱的情况下运行，服务端会记录警告，但不会额外授予宿主权限。
 
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 

@@ -1,0 +1,67 @@
+---
+title: Tillatelser
+description: Funksjonene i gruppen permission i calcite_v1.
+---
+
+# Tillatelser
+
+Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
+
+Tillatelsesnoder med standardverdier etter op-nivå og kontroll av tillatelser.
+
+## permission_register
+
+Registrerer en tillatelsesnode med standardverdien.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 83 | 1.0 | global, bare i innlastingsfasen | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_permission_register(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `node` | `str` | Noden, for eksempel `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Hvem som har tillatelsen som standard. |
+
+Returnerer 0 når kallet lykkes.
+
+## permission_check
+
+Om en spiller har en tillatelsesnode. Spør tilgangsleverandøren hvis en plugin har reservert den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 84 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `node` | `str` | Noden. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## permission_register_namespace
+
+Angir en standardverdi for gyldige underordnede tillatelsesnoder, også noder som tas i bruk først etter innlasting. Eksplisitte noder har forrang, deretter det mest spesifikke registrerte navnerommet. Avgjørelsen til en tilgangsleverandør overstyrer fortsatt begge. Navnerommet fjernes når pluginen lastes ut.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | global, bare i innlastingsfasen | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `prefix` | `str` | Pluginens egen ID eller en punktseparert node under den, for eksempel `homes.warps` for `homes.warps.spawn`. Regelen gjelder ikke selve prefikset. Utelat avsluttende punktum og jokertegn. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Hvem som har underordnede noder som standard. |
+
+Returnerer 0 når kallet lykkes.

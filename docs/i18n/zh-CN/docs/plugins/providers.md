@@ -67,9 +67,23 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | 无。按[路径代价](#path-costs)所述，设置某种生物对某个路径类型的惩罚值。 | 没有 `providers` 时返回 `missing_capability`。不是生物的类型返回 `unsupported`。`*` 或不是命名空间 ID 的目标、不存在的路径类型、非有限或小于 -1 的惩罚值，返回 `bad_argument`。已被之前的修改设置的惩罚值返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | 无。给一个方块状态指定路径类型。 | 没有 `providers` 时返回 `missing_capability`。没有任何方块拥有的状态，或方块自身不可能有的路径类型，返回 `bad_argument`。已被之前的修改指定类型的状态返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 
-一个拥有 `providers` 和 `auth` 权限的插件可以在替换模式下以空目标声明 `auth`。`login` 操作只处理离线模式的直连登录，不处理 Mojang 验证或 Velocity 转发。可以在返回前调用 `auth_complete`，也可以返回 1，在之后的全局回调中（例如 HTTP 或 SQLite 操作完成时）将登录的 `token` 传给 `auth_complete`。拒绝时会发送给定的原因。没有决定、插件出错或超时都会拒绝登录。通过验证的档案仍需经过封禁、白名单、人数上限和重复登录检查。
+## 身份验证 {#authentication}
+
+只有一个具备 `providers` 和 `auth` 权限的插件可以用替换模式声明 `auth`。空目标或 `*` 只处理离线模式的直连登录。在同一台机器上验证玩家身份的桥接程序应使用 `local:identity`。
+
+要启用此功能，请在 `calcite.properties` 中将插件 ID 加入 `trusted-plugins`，并将 `local-identity-provider` 设为同一 ID。留空即禁用。在 `calcite.properties` 中保留 `velocity-forwarding=false`，在 `server.properties` 中设置 `online-mode=true`。将 `server-ip` 留空或设为 `127.0.0.1` 或 `0.0.0.0`。Calcite 必须直接监听端口，不能经过代理或网关，也不能接管已有的监听套接字。提供者已启用且 Java 的 TCP 端口已知时，`server_started` 通过 `game_port` 提供端口号。
+
+只有名称以句点（`.`）开头、来源为 `127.0.0.1` 或其映射到 IPv6 的地址且源端口非零的连接才走这条路径。普通 Java 登录仍由 Mojang 验证。本地登录时，`login` 会增加 `bridge=1`、`bridge_id` 和 `peer_port`。请根据桥接程序已验证的会话核对一次性的 `bridge_id`、名称和源端口。仅凭回环地址无法确认身份。
+
+返回前用 `connection` 调用 [`auth_complete`](api/net.md#auth_complete)，或返回 1，在后续全局回调中使用 `token`。接受登录时，传入包含 `name`、`uuid`（四个整数）和 `properties` 列表的无名 NBT 复合标签。本地档案的名称必须与登录名完全一致，UUID 的高 64 位必须为零，低 64 位必须非零。拒绝时会发送指定的 `reason`。没有决定、出错或超时都会导致这两种登录被拒绝。提供者不可用时，本地登录也会被拒绝。封禁、白名单、人数上限和重复登录检查仍然生效。
 
 `calcite.properties` 中的 `plugin-auth-timeout-ticks` 默认为 100 个刻（20 TPS 时为五秒）。延期不会延长正常的登录期限。
+
+如果已通过验证的本地玩家因白名单限制而无法加入，Calcite 可以向控制台和有权添加玩家的用户提示 `/whitelist add .Guest#0123456789abcdef`。点击提示会填入命令，请核对名称后再发送。常规权限检查和 `command_preprocess` 仍然生效。批准后，请玩家重新连接。
+
+申请使用的名称必须以 `.` 开头，后接 1 至 15 个 ASCII 字母、数字、下划线或连字符。内存中最多保留 64 个申请，每个申请有效期为五分钟。后缀标识单次申请。`/whitelist add .Guest` 也可以指定唯一匹配的有效申请或已连接且通过验证的访客。仅有缓存的名称无法获批。`/whitelist remove .Guest` 匹配白名单中的完整名称，忽略大小写，按字面匹配标点符号。匹配到多个名称时命令会失败。
+
+只有已通过验证且没有 Java 聊天会话的本地桥接程序才能通过 `calcite:local_chat_v1` 发送非空白的 UTF-8 纯文本（1–256 个 UTF-16 代码单元）。它不能指定命令、发送者或签名。消息仍会经过常规的聊天拒绝检查、过滤、`player_chat` 和反垃圾消息检查。转发的聊天默认带有 `[桥接]` 标记（在 `calcite.properties` 中设置 `local-identity-chat-tag=false` 可隐藏），不附带 Java 玩家签名。
 
 ## 权限检查 {#permission-checks}
 
@@ -134,7 +148,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 当不再有插件替换某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。只是某种类型的包装发生变化时，什么也不会放弃，因为它的 goal 仍在运行。插件给予的效果会保留，与 `/effect give` 相同。
 
-`sense` 和 `act` 可以调用[只读查询服务](services.md)。普通服务返回 `denied`。
+`sense` 可以调用[只读查询服务](services.md)。`act` 还可以调用列在 `act_services` 中的服务，记录和生物指令暂存到 `act` 成功为止。
 
 ### 包装 {#wraps}
 
@@ -329,7 +343,9 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 - `damage`，操作 0，在攻击生效后调用。它用小端序 `f32` 回答留给伤害吸收和生命值的伤害。
 - `knockback`，操作 3，在攻击每次推开受击者时调用：受伤本身的推开、攻击的额外推开、横扫攻击的推开、弹射物因其武器造成的推开，以及攻击被玩家的盾牌挡下一部分时玩家受到的推开。爆炸也会为它推开的每个活着的实体询问这个操作。输入中的 `KnockbackIn` 说明这是哪种推开、力度多大、受击者能抵抗多少以及推开的方向；原版随机抽取的方向已经抽好。它用 `Vec3` 回答受击者的新速度。
 
-操作 1 `attack_strength` 仅在玩家近战时调用，时机在目标进入受伤流程之前。它按攻击者匹配 `minecraft:player` 调用链，而不按受击者的类型匹配。`damage` 替换计算好的基础伤害，横扫伤害也使用这个值；单独计算的附魔伤害仍遵循原版。`sweep` 和 `critical` 分别覆盖横扫和暴击判定。生物近战不调用此操作。[提供者参考](../../../../../docs/plugins/api/providers.md#combat)给出了每个操作的输入和输出字节。
+操作 1 `attack_strength` 在玩家和生物近战时调用，时机在目标进入受伤流程之前。它按攻击者的类型匹配调用链，而不是按受击者的类型。`damage` 替换计算好的基础伤害，单独计算的附魔伤害仍遵循原版。玩家的 `sweep` 和 `critical` 覆盖横扫和暴击判定，横扫使用替换后的基础伤害。生物没有这些判定，所以这两个字段在输入中均为零，响应中的值会被忽略。[提供者参考](../../../../../docs/plugins/api/providers.md#combat)给出了每个操作的输入和输出字节。
+
+`sweep`（操作 5）可以跳过次要目标，或修改附魔与攻击强度缩放前的基础伤害，但不能添加目标或绕过队伍和 PvP 规则。
 
 操作 4 `shield` 在格挡资格检查后、物品磨损前使用防御方玩家的链。它可以更改格挡伤害和禁用的基础时长。磨损、攻击方反应、推力、冷却和声音仍由服务器处理。
 
@@ -393,7 +409,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 调用 `provider_call_vanilla`，或在最后一项声明中调用 `provider_call_next`，会返回单个零字节作为原版标记，而不是路径。插件可以转发或替换该标记，但不能查看或修改原版路径。调用链返回后，如果最终结果是该标记、调用发生故障或结果无效，服务端才执行一次不应用自定义代价的原版搜索。有效的替换结果不会触发搜索。`node_cost` 只为未被 `find_path` 拦截的搜索定价。
 
-以替换或包装模式为一种生物声明 `pathfinding`。用 `provider_claim_ops` 选择 `find_path`、`node_cost` 或两者。多目标搜索保持原版行为。
+以替换或包装模式为一种生物声明 `pathfinding`。用 `provider_claim_ops` 选择 `find_path`、`node_cost` 或两者。`find_path` 接收连续的一条或多条 `BlockPos` 目标记录，不含数量字段。替换路径采用与最后一个路径点曼哈顿距离最近的目标，距离相同时选择输入中靠前的目标。`node_cost` 仍只适用于单目标搜索。
 
 `find_path` 返回按顺序排列的 `BlockPos` 路径点；没有路径时返回空结果。`node_cost` 替换候选节点的原版惩罚值。负值会阻止经过该节点。要委托处理，请传入原始输入调用 `provider_call_next` 或 `provider_call_vanilla`。
 
@@ -404,24 +420,24 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | 提供者 | 功能 | 操作 | 覆盖范围 |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | 某个维度的区块生成，可整体接管或按阶段接管。见[世界生成](worldgen.md)。 |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。存储文件支持 `storage_file_read_at`、`storage_file_write_at` 和 `storage_file_size`。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | 某种生物的 AI，分为只读阶段和修改阶段，以及插件添加的 goal。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然生成器和特殊生成器。 |
-| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`、4 `shield` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`、4 `shield`、5 `sweep` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
 | `"physics"` | `providers` | 0 `move` | 由服务器控制且已被提供器声明的生物在碰撞前的移动。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | 水和熔岩的计划扩散。见[流体规则](#fluid-rules)。 |
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
 | `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
 | `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
-| `"auth"` | `providers`, `auth` | 0 `login` | 离线模式直连登录的自定义身份。 |
+| `"auth"` | `providers`, `auth` | 0 `login` | [离线模式直连登录和受信任的本地身份](#authentication)。 |
 | `"permissions"` | `providers` | 0 `check` | 权限检查。 |
 | `"view"` | `providers` | 0 `chunk`、1 `entity` | 发送给每名玩家的内容，用于按玩家区分的方块和伪装。 |
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed`、`random_tick` 和 `redstone_power` 会被调用。
+当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`attack_strength`、`invulnerability`、`knockback`、`shield` 和 `sweep` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed`、`random_tick` 和 `redstone_power` 会被调用。
 
 为 `natural` 声明 `minecraft:monster` 等生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。两种操作均可返回二进制 NBT 列表（空列表阻止生成），或返回字节 `0` 交给原版。用 `provider_claim_ops` 启用 `caps`，即可覆盖类别的全局、区域或本地上限。声明 `minecraft:spawner` 或 `minecraft:trial_spawner` 后，可在周期或尝试到期时委托、跳过或替换 SpawnData。矿车及区块生成时的刷怪不在此范围内。
 

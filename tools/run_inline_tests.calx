@@ -3,17 +3,21 @@ module tools.run_inline_tests
 // Runs the `@test` functions written inside the program's own source, the files under src/
 // outside src/test/, which the rig suites don't run (CAL-2207).
 //
-//     calx tools/run_inline_tests.calx [--release]
+//     calx tools/run_inline_tests.calx [--release] [--jobs N] [--only-file PATH] [FILE ...]
 //
-// Each file found runs with `calx test`, debug by default, and each run must pass and run as many
-// tests as the file was found to have.
+// Each file found runs with `calx test`, debug by default, in parallel across `--jobs` workers,
+// and each run must pass and run as many tests as the file was found to have.
 
 import std.cli.{cli}
-import std.fs.{glob, read_text}
+import std.env.{os, variable}
+import std.fs.{exists, glob, is_dir, make_dir_all, metadata, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.io.{flush}
-import std.process.{Command, exit}
-import std.time.{Instant}
+import std.path
+import std.process.{Command, exit, processors}
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
 import tools.ci_suite_groups.{strip_strings_and_comments}
+import tools.clx585.{first_undefined_symbol}
 import tools.repo.{die, find_calx, root}
 
 /// How many more `(` than `)` `word` has.
@@ -31,7 +35,7 @@ fn paren_balance(word: String) -> i64 {
 /// `@test` among a function's annotations, then an optional `pub`, `fn` and the name. Stripping
 /// drops a target's argument, and a library attribute may be named `target` too, so whether a
 /// native build has a test with a target is left open.
-fn find_tests(text: String) -> List<(String, bool)> {
+pub fn find_tests(text: String) -> List<(String, bool)> {
     var found = List<(String, bool)>()
     // In a run of annotations: whether one is `@test`, and whether one is `@target`.
     var in_attrs = false
@@ -124,31 +128,145 @@ fn tally(exited_ok: bool, output: String, errors: String, file: String) -> (bool
     return (exited_ok, ran)
 }
 
-/// Runs `calx test` on `file`, which must run from `least` to `most` tests; true when they did and passed.
-fn run(calx: String, file: String, release: bool, least: usize, most: usize) -> bool {
-    var args = List<String>()
-    args.push(String("test"))
-    if release { args.push(String("--release")) }
-    args.push(file.copy())
-    let began = unsafe { Instant.now() }
-    // A forced colour tally has no "passed," to count.
-    let command = Command.new(calx).args(args).dir(root()).env_remove(String("FORCE_COLOR")).env_remove(String("CLICOLOR_FORCE")).env(String("NO_COLOR"), String("1"))
-    let out = match command.output() {
-        ok(o) => o,
-        err(e) => die("run_inline_tests: starting calx test {file}: {e}"),
+struct InlineJob {
+    file: String
+    least: usize
+    most: usize
+    size: u64
+}
+
+struct InlineDone {
+    ok: bool
+    line: String
+}
+
+fn indent_lines(text: String) -> String {
+    if text.is_empty() {
+        return String()
     }
-    let secs = unsafe { Instant.now() }.secs_since(began)
-    let (passed, ran) = tally(out.status.success(), out.text(), out.error_text(), file.copy())
-    let count = if let r = ran { "{r}" } else { String("no count") }
-    if passed and ran != none and ran! >= least and ran! <= most {
-        println("ok   {file}: ran {count} [{secs:.1}s]")
-        flush()
-        return true
+    var out = List<String>()
+    for line in text.lines() {
+        out.push("  {line}")
     }
-    let expected = if least == most { "{most}" } else { "{least} to {most}" }
-    println("FAIL {file} [{secs:.1}s]: {out.status}, ran {count} of {expected}\n{out.text()}{out.error_text()}")
-    flush()
-    return false
+    return out.join("\n")
+}
+
+struct InlineWorker {
+    calx: String
+    repo_root: String
+    release: bool
+    worker_cache: String?
+    clx585_retry: bool
+    tasks: Receiver<InlineJob>
+    out: Sender<InlineDone>
+}
+
+impl Task for InlineWorker {
+    fn run(own self) {
+        var retried_clx585 = false
+        while let job = self.tasks.wait() {
+            var args = List<String>()
+            args.push(String("test"))
+            if self.release { args.push(String("--release")) }
+            args.push(job.file.copy())
+            let began = unsafe { Instant.now() }
+            // A forced colour tally has no "passed," to count.
+            var command = Command.new(self.calx.copy()).args(args.copy()).dir(self.repo_root.copy()).env_remove(String("FORCE_COLOR")).env_remove(String("CLICOLOR_FORCE")).env(String("NO_COLOR"), String("1"))
+            if let wc = self.worker_cache.copy() {
+                command = command.env(String("CALX_CACHE"), wc)
+            }
+            var out = match command.output() {
+                ok(o) => o,
+                err(e) => die("run_inline_tests: starting calx test {job.file}: {e}"),
+            }
+            if self.release and self.clx585_retry and not retried_clx585 and not out.status.success() {
+                if let sym = first_undefined_symbol(out.error_text()) {
+                    if let wc = self.worker_cache.copy() {
+                        retried_clx585 = true
+                        println("::warning title=CLX-585 cache retry::run_inline_tests hit undefined symbol `{sym}` on {job.file}; clearing worker obj cache and retrying once.")
+                        flush()
+                        let obj = path.join(wc.copy(), "obj")
+                        if exists(obj.copy()) {
+                            if let err(_) = remove_dir_all(obj) {}
+                        }
+                        let retry_cmd = Command.new(self.calx.copy()).args(args).dir(self.repo_root.copy()).env_remove(String("FORCE_COLOR")).env_remove(String("CLICOLOR_FORCE")).env(String("NO_COLOR"), String("1")).env(String("CALX_CACHE"), wc)
+                        let retry_out = match retry_cmd.output() {
+                            ok(o) => o,
+                            err(e) => die("run_inline_tests: retrying calx test {job.file}: {e}"),
+                        }
+                        out = retry_out
+                    }
+                }
+            }
+            let secs = unsafe { Instant.now() }.secs_since(began)
+            let (passed, ran) = tally(out.status.success(), out.text(), out.error_text(), job.file.copy())
+            let count = if let r = ran { "{r}" } else { String("no count") }
+            if passed and ran != none and ran! >= job.least and ran! <= job.most {
+                self.out.send(InlineDone { ok: true, line: "ok   {job.file}: ran {count} [{secs:.1}s]" })
+            } else {
+                let expected = if job.least == job.most { "{job.most}" } else { "{job.least} to {job.most}" }
+                let detail = indent_lines("{out.text()}{out.error_text()}")
+                let body = if detail.is_empty() { String() } else { "\n{detail}" }
+                self.out.send(InlineDone { ok: false, line: "FAIL {job.file} [{secs:.1}s]: {out.status}, ran {count} of {expected}{body}" })
+            }
+        }
+    }
+}
+
+fn normalize_rel(raw: String) -> String {
+    var s = raw.trim().replace("\\", "/")
+    if s.starts_with("./") {
+        s = s[2..].copy()
+    }
+    return s
+}
+
+fn select_files(all: List<(String, List<(String, bool)>)>, only_file: String?, only: List<String>) -> List<(String, List<(String, bool)>)> ! String {
+    var filter = Set<String>()
+    for item in only {
+        let norm = normalize_rel(item)
+        if not norm.is_empty() {
+            filter.insert(norm)
+        }
+    }
+    if let path_arg = only_file {
+        let text = match read_text(path_arg.copy()) {
+            ok(some(t)) => t,
+            ok(none) => fail "{path_arg} isn't UTF-8",
+            err(e) => fail "reading {path_arg}: {e}",
+        }
+        for line in text.lines() {
+            let norm = normalize_rel(line.copy())
+            if not norm.is_empty() {
+                filter.insert(norm)
+            }
+        }
+    }
+    let filtered = not filter.is_empty() or only_file != none
+    if not filtered {
+        return all.copy()
+    }
+    var known = Set<String>()
+    for (file, _) in all {
+        known.insert(file.copy())
+    }
+    var unknown = List<String>()
+    for want in filter {
+        if not known.contains(want) {
+            unknown.push(want.copy())
+        }
+    }
+    unknown.sort()
+    if not unknown.is_empty() {
+        fail "unknown inline test file(s): {unknown.join(", ")}"
+    }
+    var selected = List<(String, List<(String, bool)>)>()
+    for (file, found) in all {
+        if filter.contains(file) {
+            selected.push((file.copy(), found.copy()))
+        }
+    }
+    return selected
 }
 
 /// Runs the tests written in the program's own source files.
@@ -156,6 +274,13 @@ fn run(calx: String, file: String, release: bool, least: usize, most: usize) -> 
 struct Args {
     /// Build the tests optimized.
     release: bool = false
+    /// Files to test at once (default: the cores, at most 4).
+    jobs: usize?
+    /// Read repo-relative source file paths (one per line) from a file.
+    only_file: String?
+    /// Run only the repo-relative source files named.
+    @positional
+    only: List<String>
 }
 
 pub fn main() {
@@ -163,24 +288,129 @@ pub fn main() {
     let base = root()
     let calx = find_calx()
     var files = List<(String, List<(String, bool)>)>()
-    for path in glob("{base}/src/**/*.calx")! {
-        let rel = path[base.len() + 1..].replace("\\", "/")
+    for p in glob("{base}/src/**/*.calx")! {
+        let rel = p[base.len() + 1..].replace("\\", "/")
         if rel.starts_with("src/test/") { continue }
-        let text = read_text(path.copy())! ?? die("run_inline_tests: {rel} isn't UTF-8")
+        let text = read_text(p.copy())! ?? die("run_inline_tests: {rel} isn't UTF-8")
         let found = find_tests(text)
         if not found.is_empty() { files.push((rel, found)) }
     }
     files.sort_by(|a, b| a.0.cmp(b.0))
     if files.is_empty() { die("run_inline_tests: no file under src/ outside src/test/ has a @test") }
-    var failed = 0u32
-    for (file, found) in files {
-        let (least, most) = count_range(found.copy())
-        if not run(calx.copy(), file.copy(), args.release, least, most) { failed += 1 }
+    let selected = match select_files(files, args.only_file.copy(), args.only.copy()) {
+        ok(s) => s,
+        err(e) => die("run_inline_tests: {e}"),
     }
+    if selected.is_empty() {
+        println("0 inline test files selected")
+        return
+    }
+    var jobs_list = List<InlineJob>()
+    for (file, found) in selected {
+        let (least, most) = count_range(found.copy())
+        let size: u64 = match metadata(path.join(base.copy(), file.copy())) {
+            ok(m) => m.size,
+            err(_) => 0,
+        }
+        jobs_list.push(InlineJob { file: file.copy(), least: least, most: most, size: size })
+    }
+    // Start the largest files first so long compiles overlap with short ones.
+    jobs_list.sort_by(|a, b| if a.size != b.size { b.size.cmp(a.size) } else { a.file.cmp(b.file) })
+
+    let workers = (args.jobs ?? usize(unsafe { processors() }).min(4)).max(1).min(jobs_list.len())
+    let started = unsafe { Instant.now() }
+    let mode = if args.release { "release" } else { "debug" }
+    println("inline source tests ({mode}): {jobs_list.len()} files, {workers} workers")
+    flush()
+
+    let clx585_retry = (variable("CALCITE_CLX585_RETRY") ?? String()) == "1"
+    let base_cache = variable("CALX_CACHE") ?? String()
+    var worker_cache_root: String? = none
+    if (workers > 1 or (args.release and clx585_retry)) and os() == "linux" {
+        if not base_cache.is_empty() and path.is_absolute(base_cache.copy()) {
+            let parent = path.parent_dir(base_cache.copy()) ?? base_cache.copy()
+            let stamp = unsafe { Timestamp.now() }.unix_ms
+            for seq in 0..64 {
+                let candidate = path.join(parent.copy(), ".inline-workers-{stamp}-{seq}")
+                if not exists(candidate.copy()) {
+                    if let ok = make_dir_all(candidate.copy()) {
+                        worker_cache_root = some(candidate)
+                        break
+                    }
+                }
+            }
+        }
+        if worker_cache_root == none {
+            if let ok(d) = temp_dir() {
+                worker_cache_root = some(d)
+            }
+        }
+    }
+
+    let queue = Receiver<InlineJob>()
+    var done = Receiver<InlineDone>()
+    var to_workers = queue.sender()
+    var threads = List<Thread>()
+    for wid in 0..workers {
+        var wcache: String? = none
+        if let root_dir = worker_cache_root.copy() {
+            let dir = path.join(root_dir, "w-{wid}")
+            if let ok = make_dir_all(dir.copy()) {
+                if not base_cache.is_empty() {
+                    let src_obj = path.join(base_cache.copy(), "obj")
+                    if is_dir(src_obj.copy()) {
+                        let dst_obj = path.join(dir.copy(), "obj")
+                        let seeded = match Command.new(String("cp")).args([String("-al"), src_obj, dst_obj.copy()]).output() {
+                            ok(o) => o.status.success(),
+                            err(_) => false,
+                        }
+                        if not seeded and exists(dst_obj.copy()) {
+                            if let err(_) = remove_dir_all(dst_obj) {}
+                        }
+                    }
+                }
+                wcache = some(dir)
+            }
+        }
+        threads.push(unsafe {
+            Thread.spawn(InlineWorker {
+                calx: calx.copy(),
+                repo_root: base.copy(),
+                release: args.release,
+                worker_cache: wcache,
+                clx585_retry: clx585_retry,
+                tasks: queue.share(),
+                out: done.sender(),
+            })
+        })
+    }
+    queue.close()
+    for job in jobs_list {
+        to_workers.send(job.copy())
+    }
+    to_workers.close()
+
+    var failed = 0u32
+    var left = jobs_list.len()
+    while left > 0 {
+        let res = done.wait() ?? die("run_inline_tests: workers stopped early")
+        left -= 1
+        println(res.line)
+        flush()
+        if not res.ok { failed += 1 }
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    if let root_dir = worker_cache_root {
+        if let err(_) = remove_dir_all(root_dir) {}
+    }
+    let total_secs = unsafe { Instant.now() }.secs_since(started)
     if failed > 0 {
-        println("{failed} inline test run(s) failed")
+        println("{failed} inline test run(s) failed in {total_secs:.1}s")
         exit(1)
     }
+    println("{jobs_list.len()} inline test file(s) passed in {total_secs:.1}s")
 }
 
 @test
@@ -270,4 +500,35 @@ fn counts_what_ran() {
     assert(tally(false, echoed, printed.copy(), String("src/a.calx")) == (false, some(1usize)))
     assert(tally(false, String("N passed, M failed\n"), printed, String("src/a.calx")) == (false, none))
     assert(tally(true, String("2 passed, 0 failed (0.01 s)\n"), String(""), String("src/a.calx")) == (true, some(2usize)))
+}
+
+@test
+fn select_files_filters_by_positional_and_only_file() {
+    let all: List<(String, List<(String, bool)>)> = [
+        (String("src/a.calx"), [(String("t1"), false)]),
+        (String("src/b.calx"), [(String("t2"), false)]),
+        (String("src/c.calx"), [(String("t3"), false)]),
+    ]
+    assert(select_files(all.copy(), none, [])!.len() == 3)
+    let by_arg = select_files(all.copy(), none, [String("./src/b.calx")])!
+    assert(by_arg.len() == 1 and by_arg[0].0 == "src/b.calx")
+
+    let dir = temp_dir()!
+    let list_path = path.join(dir.copy(), "only.txt")
+    write_text(list_path.copy(), String("src/a.calx\n\nsrc\\c.calx\n"))!
+    let by_file = select_files(all.copy(), some(list_path.copy()), [])!
+    assert(by_file.len() == 2 and by_file[0].0 == "src/a.calx" and by_file[1].0 == "src/c.calx")
+
+    let empty_path = path.join(dir.copy(), "empty.txt")
+    write_text(empty_path.copy(), String("\n"))!
+    assert(select_files(all.copy(), some(empty_path), [])!.is_empty())
+
+    let bad_utf8 = path.join(dir.copy(), "bad.txt")
+    write(bad_utf8.copy(), [0xffu8, 0xfeu8])!
+    let utf8_err = match select_files(all.copy(), some(bad_utf8), []) { ok(_) => false, err(_) => true }
+    assert(utf8_err, "non-UTF-8 --only-file must fail")
+
+    let is_err = match select_files(all, none, [String("src/missing.calx")]) { ok(_) => false, err(_) => true }
+    assert(is_err, "unknown file must fail")
+    remove_dir_all(dir)!
 }

@@ -67,9 +67,23 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 | `path_malus_set(target, path_type, malus)` | Nada. Define o malus de um tipo de mob para um tipo de caminho, como diz [Custos de caminhos](#path-costs). | `missing_capability` sem `providers`. `unsupported` para um tipo que não seja um mob. `bad_argument` para `*` ou um alvo que não seja um ID com namespace, um tipo de caminho que não exista, ou um malus que não seja finito ou seja menor que -1. `conflict` para um malus que uma mudança anterior definiu. `wrong_phase` depois da carga. |
 | `path_block_type_set(state, path_type)` | Nada. Dá um tipo de caminho a um estado de bloco. | `missing_capability` sem `providers`. `bad_argument` para um estado que nenhum bloco tenha, ou um tipo de caminho que um bloco não possa ter por si mesmo. `conflict` para um estado a que uma mudança anterior deu tipo. `wrong_phase` depois da carga. |
 
-Um plugin com `providers` e `auth` pode reivindicar `auth` no modo de substituição com o alvo vazio. A operação `login` só é chamada em conexões diretas no modo offline, não na autenticação da Mojang nem no encaminhamento do Velocity. Chame `auth_complete` antes de retornar, ou retorne 1 e passe o `token` do login a `auth_complete` em um callback global posterior, como ao concluir uma operação HTTP ou SQLite. Uma recusa envia o motivo fornecido. Sem decisão, em caso de falha do plugin ou ao atingir o tempo limite, a entrada é negada. Um perfil aceito ainda passa pelas verificações de banimento, lista de permissões, lotação e duplicidade.
+## Autenticação {#authentication}
+
+Um único plugin com `providers` e `auth` pode reivindicar `auth` no modo de substituição. O alvo vazio ou `*` só cobre logins diretos no modo offline. Use `local:identity` para uma ponte que autentica os jogadores na mesma máquina.
+
+Para ativá-la, adicione o ID do plugin a `trusted-plugins` e atribua esse ID a `local-identity-provider` em `calcite.properties`. O valor vazio desativa a ponte. Mantenha `velocity-forwarding=false` em `calcite.properties`. Defina `online-mode=true` em `server.properties`. Deixe `server-ip` vazio ou use `127.0.0.1` ou `0.0.0.0`. O Calcite deve abrir a porta diretamente, sem proxy, gateway ou transferência do socket de escuta. Quando o provedor está ativo e a porta TCP do Java é conhecida, `server_started` a informa em `game_port`.
+
+Essa via só aceita nomes que começam com ponto (`.`) e conexões de `127.0.0.1` ou do endereço IPv4 mapeado em IPv6, com porta de origem diferente de zero. Os logins comuns do Java continuam usando a autenticação da Mojang. No login local, `login` acrescenta `bridge=1`, `bridge_id` e `peer_port`. Confira o `bridge_id` de uso único, o nome e a porta de origem com uma sessão autenticada pela ponte. O endereço local por si só não comprova a identidade.
+
+Chame [`auth_complete`](api/net.md#auth_complete) com `connection` antes de retornar ou retorne 1 e use `token` em um callback global posterior. Para aceitar, forneça um composto NBT sem nome com `name`, `uuid` (quatro inteiros) e a lista `properties`. O perfil local precisa manter o nome exato do login. Os 64 bits superiores do UUID devem valer zero e os 64 inferiores precisam ter valor diferente de zero. A recusa envia o `reason` fornecido. A falta de decisão, uma falha ou o fim do prazo impede o login nos dois casos. O login local também falha se o provedor estiver indisponível. As verificações de banimento, lista de permissões, lotação e duplicidade continuam valendo.
 
 `plugin-auth-timeout-ticks` em `calcite.properties` tem valor padrão de 100 ticks (cinco segundos a 20 TPS). Adiar a decisão não estende o prazo normal de login.
+
+Se a lista de permissões impedir a entrada de um jogador local verificado, o Calcite pode sugerir `/whitelist add .Guest#0123456789abcdef` no console e aos jogadores com permissão para adicionar nomes. Clique para preencher o comando, confira o nome e envie. As permissões habituais e `command_preprocess` continuam valendo. Após a aprovação, peça ao jogador que se conecte novamente.
+
+As solicitações exigem `.` seguido de 1 a 15 letras ASCII, dígitos, sublinhados ou hífens. Até 64 solicitações ficam na memória por cinco minutos cada. O sufixo identifica uma única solicitação. `/whitelist add .Guest` também aceita uma solicitação válida e inequívoca ou um convidado conectado e verificado. Apenas um nome em cache não basta. `/whitelist remove .Guest` compara o nome completo na lista, incluindo a pontuação, sem diferenciar maiúsculas de minúsculas. Se houver várias correspondências, o comando falha.
+
+Só uma ponte local autenticada sem sessão de chat do Java pode enviar texto literal em UTF-8 que não esteja em branco por `calcite:local_chat_v1` (1–256 unidades de código UTF-16). Ela não pode fornecer um comando, remetente ou assinatura. Valem as verificações usuais de recusa de mensagens, filtragem, `player_chat` e prevenção de spam. O chat traduzido traz a marca `[Ponte]` por padrão (defina `local-identity-chat-tag=false` em `calcite.properties` para ocultá-la) e não leva assinatura de jogador do Java.
 
 ## Verificações de permissão {#permission-checks}
 
@@ -134,7 +148,7 @@ As ordens aplicadas quando a chamada retorna seguem a ordem das últimas chamada
 
 Quando nenhum plugin substitui mais um tipo, ou outro plugin o assume, os mobs dele largam o alvo que o plugin deu a eles no início do próximo tick; até lá, um plugin desativado durante o tick mantém sua reivindicação, sem ordens. Uma mudança só nos encapsulamentos de um tipo não larga nada, porque as metas dele continuam rodando. Os efeitos que um plugin deu persistem, como `/effect give` os deixa.
 
-`sense` e `act` podem chamar [serviços de consulta](services.md). Serviços comuns retornam `denied`.
+`sense` pode chamar [serviços de consulta](services.md). `act` também pode chamar os serviços de `act_services`, cujos registros e ordens ficam pendentes até `act` terminar com sucesso.
 
 ### Encapsulamentos {#wraps}
 
@@ -329,7 +343,9 @@ Um golpe pede três ops:
 - `damage`, a op 0, quando o golpe conta. Ela responde com o dano que sobra para a absorção e a vida, como um `f32` little-endian.
 - `knockback`, a op 3, cada vez que o golpe empurra a vítima: o empurrão do próprio ferimento, o empurrão extra de um ataque, o de uma varredura, o de um projétil pela arma dele, e o empurrão que um jogador leva de um golpe que o escudo dele bloqueia em parte. Uma explosão também a pede, para cada entidade viva que ela empurra. O `KnockbackIn` da entrada diz qual empurrão é, com que força, quanto a vítima resiste a ele e a direção dele, com qualquer direção que o vanilla sorteia já sorteada. Ela responde com a nova velocidade da vítima, como um `Vec3`.
 
-A operação 1, `attack_strength`, só roda em ataques corpo a corpo de jogadores, antes do processamento de dano do alvo. Ela usa a cadeia `minecraft:player` do atacante, não a do tipo da vítima. `damage` substitui o dano base calculado, que também é usado no cálculo do dano de varredura. A contribuição separada dos encantamentos continua igual à do jogo original. `sweep` e `critical` substituem as decisões de ativar a varredura e o acerto crítico. Ataques corpo a corpo de criaturas não chamam essa operação. A [referência de provedores](../../../../../docs/plugins/api/providers.md#combat) mostra os bytes de entrada e saída de cada op.
+A operação 1, `attack_strength`, roda em ataques corpo a corpo de jogadores e criaturas antes do processamento de dano do alvo. Usa a cadeia do tipo do atacante, não a da vítima. `damage` substitui o dano base calculado; a contribuição separada dos encantamentos continua igual à do jogo original. Em jogadores, `sweep` e `critical` substituem as decisões de varredura e acerto crítico, e a varredura usa o dano base substituído. Criaturas não tomam essas decisões: os dois campos chegam zerados e são ignorados na resposta. A [referência de provedores](../../../../../docs/plugins/api/providers.md#combat) mostra os bytes de entrada e saída de cada op.
+
+`sweep`, op 5, pode ignorar um alvo secundário ou alterar seu dano base antes dos encantamentos e do escalonamento, sem adicionar alvos nem contornar as regras de equipe ou PvP.
 
 A operação 4, `shield`, usa a cadeia do jogador que bloqueia após as verificações de elegibilidade e antes do desgaste. Pode mudar o dano bloqueado e o tempo base de desativação. O servidor ainda aplica desgaste, reações, empurrões, recarga e sons.
 
@@ -393,7 +409,7 @@ Delegar ao vanilla retorna um marcador sem alterar o mundo. O servidor aplica a 
 
 `provider_call_vanilla` e `provider_call_next` após a última reivindicação retornam um único byte zero como marcador do vanilla, não um caminho. O plugin pode repassar ou substituir o marcador, mas não pode inspecionar nem modificar o caminho vanilla. Quando a cadeia retorna, o servidor executa uma única busca vanilla sem custos personalizados se a resposta final for o marcador, se a chamada falhar ou se a resposta for inválida. Uma substituição válida não executa a busca. `node_cost` só atua em buscas que `find_path` não intercepta.
 
-Reivindique `pathfinding` para um tipo de criatura no modo de substituição ou de envoltório. Use `provider_claim_ops` para escolher `find_path`, `node_cost` ou ambos. Buscas com vários objetivos mantêm o comportamento vanilla.
+Reivindique `pathfinding` para um tipo de criatura no modo de substituição ou de envoltório. Use `provider_claim_ops` para escolher `find_path`, `node_cost` ou ambos. `find_path` recebe um ou mais objetivos como registros `BlockPos` consecutivos sem contador. O caminho de substituição usa o objetivo mais próximo do seu último ponto pela distância de Manhattan; em caso de empate, usa o primeiro. `node_cost` continua limitado a buscas de um único objetivo.
 
 `find_path` retorna pontos `BlockPos` em ordem ou uma resposta vazia se não houver caminho. `node_cost` substitui a penalidade vanilla de um candidato. Um valor negativo bloqueia o nó. Para delegar, chame `provider_call_next` ou `provider_call_vanilla` com a entrada original.
 
@@ -404,24 +420,24 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | Provedor | Recurso | Ops | O que cobre |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | A geração de chunks de uma dimensão, inteira ou por estágio. Veja [Geração de mundo](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Onde os chunks de um mundo são guardados. Veja [armazenamento de chunks](../../../../../docs/plugins/STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Onde os chunks de um mundo são guardados. Os arquivos do armazenamento aceitam `storage_file_read_at`, `storage_file_write_at` e `storage_file_size`. Veja [armazenamento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração, e as metas que os plugins adicionam. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Spawners naturais e especiais. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Deslocamento antes da colisão das criaturas controladas pelo servidor e reivindicadas pelo provedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. Veja [Regras de blocos](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Propagação agendada de água e lava. Veja [Regras de fluidos](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de loot. |
 | `"recipes"` | `providers` | 0 `match` | Correspondência e resultados de receitas. |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de aldeões e do vendedor ambulante. |
-| `"auth"` | `providers`, `auth` | 0 `login` | Identidade personalizada para conexões diretas no modo offline. |
+| `"auth"` | `providers`, `auth` | 0 `login` | [Logins diretos no modo offline e identidades locais confiáveis](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Verificações de permissão. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | O que é enviado a cada jogador, para blocos e disfarces por jogador. |
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed`, `random_tick` e `redstone_power` são chamadas.
+Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `attack_strength`, `invulnerability`, `knockback`, `shield` e `sweep` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed`, `random_tick` e `redstone_power` são chamadas.
 
 Reivindique uma categoria como `minecraft:monster` para `natural`, ou `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` para `special`. Ambas as operações retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para vanilla. Use `provider_claim_ops` para ativar `caps` e alterar os limites globais, regionais ou locais de uma categoria. Reivindique `minecraft:spawner` ou `minecraft:trial_spawner` para delegar, pular ou substituir SpawnData em um ciclo ou tentativa. Carrinhos e a geração inicial de criaturas de chunks ficam de fora.
 

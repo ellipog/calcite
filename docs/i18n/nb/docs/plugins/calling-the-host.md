@@ -1,0 +1,87 @@
+---
+title: Kall til host-API-et
+description: Kall alle plugins bruker til logging, inn- og utdata, spilltid, tilfeldige tall, ID-er med navnerom og tekst.
+---
+
+# Kall til host-API-et
+
+Hver kontekst har bare kallene som er tillatt i virkeområdet. Tabellene viser hvilke virkeområder som er unntatt, og når et kall kan mislykkes selv der det er tillatt. Du bruker kallene som metoder på konteksten, med samme navn som funksjonene, for eksempel `ctx.server_tick()` og `ctx.id_resolve(...)`.
+
+## Eksempel {#example}
+
+Én gang i minuttet logger den globale instansen spilltiden og antall påloggede spillere. Deretter trekker den en tilfeldig spiller med pluginens egen strøm av tilfeldige tall.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_ITEM}
+import calcite.attrs.{every, plugin}
+
+@plugin(id: "census", name: "Census", version: "0.1.0")
+pub struct Census {
+    count: Count
+}
+
+@every(ticks: 1200)
+pub fn count(ctx: GlobalCtx) ! AbiError {
+    let players = try ctx.server_players()
+    let tick = try ctx.server_tick()
+    try ctx.log(LOG_LEVEL_INFO, "{players.len()} online at tick {tick}")
+    if players.is_empty() {
+        return
+    }
+    let pick = try ctx.random_u64()
+    let lucky = players[usize.wrap(pick % u64(players.len()))].player
+    let name = try ctx.player_name(Player { raw: lucky })
+    let prize = try ctx.id_resolve(REGISTRY_ITEM, String("minecraft:cake"))
+    let item = try ctx.id_name(prize)
+    try ctx.log(LOG_LEVEL_INFO, "{name} wins {item}")
+}
+```
+
+`random_u64` leser en strøm som hosten gir en deterministisk seed. Dermed velger `--replay` den samme spilleren. Bruk denne strømmen i stedet for systemets tilfeldige tall til alt som endrer spillet.
+
+## Kjerne {#core}
+
+| Kall | Resultat | Mulige feil |
+| --- | --- | --- |
+| `abi_version` | Hostens ABI-versjon, `major << 16 \| minor`. | |
+| `has_feature` | Om hosten støtter en funksjon, for eksempel `FEATURE_ASYNC_IO`. | |
+| `has_capability` | Om pluginen har fått en rettighet, for eksempel `CAP_FILES`. | |
+| `last_error` | En forklaring på hvorfor det siste mislykkede kallet i denne håndtereren gikk galt, eller en tom streng. | |
+| `log` | Skriver en linje i serverloggen med pluginens ID og loggnivået `LOG_LEVEL_*`. | `budget_exceeded` ved mer enn 128 linjer eller 64 KiB i én håndterer. |
+| `plugin_id` | Pluginens ID fra `plugin.toml`. | |
+| `invocation_input` | Bytene hosten sendte til dette kallet. Attributtene leser dem for deg. | |
+| `invocation_output` | Setter resultatet av kallet, for eksempel svaret fra en leverandør. Attributtene gjør det for deg. | |
+| `scratch_read` | En del av pluginens eneste arbeidsbuffer, måltabellen som SDK-et publiserer ved innlasting. Den er skrivebeskyttet og beholdes til pluginen lastes ut. SDK-et leser den. | `bad_handle` for alle andre buffere. |
+| `scratch_free` | Frigjør en arbeidsbuffer før håndtereren avsluttes. | |
+| `take_result` | Et resultat som var lengre enn bufferen kallet fikk. SDK-et gjør dette kallet og utvider bufferen. | `not_found` når ingen resultater er lagret. |
+
+## Tid og tilfeldige tall {#time-and-randomness}
+
+| Kall | Resultat | Mulige feil |
+| --- | --- | --- |
+| `server_tick` | Antall tick siden verdenen ble opprettet, altså spilltiden i vanilla. | `unsupported` på arbeidstråder for verdensgenerering. |
+| `server_now_millis` | Millisekunder siden Unix-epoken. Tiden leses og registreres én gang ved starten av hver tick, så alle kall i samme tick får samme tid. Ikke tilgjengelig under verdensgenerering. | |
+| `server_players` | Én `PlayerInfo` for hver spiller som var pålogget ved starten av ticken, i fast rekkefølge. Ikke tilgjengelig under verdensgenerering. | `wrong_phase` når hosten mangler spilleroversikt, for eksempel ved innlasting. |
+| `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | |
+| `server_protocol` | Protokollversjonen serveren bruker. | |
+| `server_game_version` | Minecraft-versjonen, for eksempel `26.4`. | |
+| `random_u64` | 64 bit fra pluginens egen strøm i denne regionen, i den globale instansen eller på dette trinnet av chunkgenereringen. Ikke tilgjengelig i nettverkskonteksten. | |
+| `random_bytes` | `len` byte fra samme strøm. Ikke tilgjengelig i nettverkskonteksten. | `bad_argument` ved mer enn 65 536 byte. |
+
+## ID-er og tekst {#ids-and-text}
+
+Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er gyldig så lenge serveren kjører. Slå opp navn ved innlasting og behold handlene.
+
+| Kall | Resultat | Mulige feil |
+| --- | --- | --- |
+| `id_resolve` | Et handle for en ID med navnerom, for eksempel `minecraft:stone`, i et register. | `not_found` |
+| `id_name` | ID-en med navnerom som handlet viser til. | `bad_handle` |
+| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | |
+| `block_state_resolve` | Kjøretids-ID-en til en blokktilstand skrevet som i kommandoer, for eksempel `minecraft:oak_stairs[facing=east]`. Utelatte egenskaper får standardverdien. | `not_found` for en blokk som ikke finnes. `bad_argument` for uleselig tekst. `wrong_phase` ved innlasting av en egendefinert blokk som ennå ikke har fått tilstander. |
+| `block_state_name` | En blokktilstand med alle egenskapene skrevet ut, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` for en ID etter siste tilstand. |
+| `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |
+| `text_plain` | Ren tekst fra en komponent. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent. `unsupported` på arbeidstråder for verdensgenerering. |
+
+Mangler fortsatt i hosten: `server_protocol`, `server_game_version` eller `id_in_tag`. De returnerer `unsupported`.
+
+Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](../../../../../docs/plugins/api/core.md), [serveren, tid og tilfeldige tall](../../../../../docs/plugins/api/server.md), [ID-er med navnerom](../../../../../docs/plugins/api/id.md) og [tekst](../../../../../docs/plugins/api/text.md).

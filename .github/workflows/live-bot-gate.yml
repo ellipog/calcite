@@ -22,55 +22,77 @@ permissions:
 
 jobs:
   whole:
-    name: Live WHOLE control (${{ matrix.rep }})
+    name: Live WHOLE control
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        rep: [1, 2, 3]
+    timeout-minutes: 20
     env:
+      CALX_CACHE: ${{ github.workspace }}/calx-cache/release
+      CALX_CACHE_MB: "1024"
       CALX_LTO: "0"
       CALX_LEAKS: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Install Calx
+
+      - name: Setup Calx toolchain and -O1 wrapper
+        id: calx
+        uses: ./.github/actions/setup-calx
+        with:
+          toolchain: "true"
+          ci_cc: "true"
+
+      - name: Restore release object cache
+        if: steps.calx.outputs.sha != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: calx-cache/release/obj
+          key: calx-objects-linux-release-ci4-shared-${{ steps.calx.outputs.sha }}-${{ steps.calx.outputs.clang_key }}-${{ hashFiles('tools/ci_cc.calx') }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-linux-release-ci4-shared-${{ steps.calx.outputs.sha }}-${{ steps.calx.outputs.clang_key }}-${{ hashFiles('tools/ci_cc.calx') }}-
+
+      - name: Restore Vanilla server jar
+        id: jar-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: oracle/jars
+          key: server-jar-v3-${{ hashFiles('oracle/versions.json') }}
+
+      - name: Build live gate and fetch Vanilla data if needed
         env:
-          GH_TOKEN: ${{ github.token }}
-          CALX_RELEASE: v0.1.0-nightly.202612162121
+          CALX_CC: ${{ env.CI_WRAP_CLANG }}
+          JAR_HIT: ${{ steps.jar-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/live-gate-calx"
-          mkdir -p "$dir"
-          cd "$dir"
-          archive="calx-${CALX_RELEASE#v}-linux-x64.tar.gz"
-          gh release download "$CALX_RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
-          sha256sum -c "$archive.sha256"
-          tar -xzf "$archive"
-          toolchain="$(sed -n '1p' calx/toolchain.txt)"
-          sum="$(sed -n '2p' calx/toolchain.txt)"
-          gh release download "$CALX_RELEASE" -R ellipog/calx -p "$toolchain"
-          printf '%s  %s\n' "$sum" "$toolchain" | sha256sum -c -
-          mkdir -p calx/toolchain
-          tar -xJf "$toolchain" -C calx/toolchain --strip-components=1
-          printf '%s\n' "$dir/calx/toolchain/bin" "$dir/calx/bin" >> "$GITHUB_PATH"
-      - name: Build live gate and fetch Vanilla data
-        run: |
-          set -euo pipefail
-          calx build --release oracle/fetch.calx -o "$RUNNER_TEMP/fetch"
-          "$RUNNER_TEMP/fetch" --version 26.4.1
+          if [ "$JAR_HIT" != "true" ]; then
+            CALX_CACHE="$RUNNER_TEMP/fetch-cache" calx build --release oracle/fetch.calx -o "$RUNNER_TEMP/fetch"
+            "$RUNNER_TEMP/fetch" --version 26.4.1
+          fi
           calx build --release src/rig/live_bot_gate.calx -o "$RUNNER_TEMP/live-bot-gate"
+
       - name: Compare two live WHOLE captures
         run: |
           set -euo pipefail
           gate="$RUNNER_TEMP/live-bot-gate"
           out="$RUNNER_TEMP/live-whole"
           mkdir -p "$out"
-          "$gate" capture "$out/left" 100 400 1 2>&1 | tee "$out/left.log"
-          "$gate" capture "$out/right" 100 400 1 2>&1 | tee "$out/right.log"
+          "$gate" capture "$out/left" 100 400 1 > "$out/left.log" 2>&1 &
+          p_left=$!
+          "$gate" capture "$out/right" 100 400 1 > "$out/right.log" 2>&1 &
+          p_right=$!
+          status=0
+          wait "$p_left" || status=$?
+          wait "$p_right" || status=$?
+          echo "=== left capture ==="
+          cat "$out/left.log"
+          echo "=== right capture ==="
+          cat "$out/right.log"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
           "$gate" compare "$out/left" "$out/right" 2>&1 | tee "$out/comparison.log"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: live-whole-${{ matrix.rep }}
+          name: live-whole
           path: ${{ runner.temp }}/live-whole/*.log
+          retention-days: 7

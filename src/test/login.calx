@@ -11,7 +11,8 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import plugin.abi_v1.{PROTOCOL_STATE_LOGIN, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.abi_v1.{STATUS_CONFLICT}
+import plugin.abi_v1.{CALL_KIND_MESSAGE, SCOPE_GLOBAL, STATUS_CONFLICT}
+import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{NetHooks, connection_handle}
 import protocol.codec.{Codec}
@@ -29,6 +30,7 @@ import server.link.{Link, run_http_helper}
 import server.network.{LoginSettings, MAX_LOGIN_TICKS, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
+import std.bytes.{put_u32_le}
 import std.crypto.{X25519Key}
 import std.env.{args}
 import std.fs.{copy_dir_all, read}
@@ -1214,15 +1216,333 @@ pub fn main() {
     println("ok")
 }
 
-fn with_provider(link: own Link, login: own LoginSettings, plugins: Settings, fixture: String, limit: i32, access: own Access) -> Network {
+// The hello UUID is a one-use bridge request identifier, never the player's UUID.
+fn bridge_start(net: Net, s: mut Network, port: u16, clients: mut List<Client>, name: String) -> usize {
+    let at = start(net, mut s, port, mut clients, String())
+    let hello = ServerboundHello { name: name.copy(), profile_id: Uuid.new(16384, i64.MIN) }
+    clients[at].send(net, packet(hello, State.Login))
+    settle(net, mut s, mut clients)
+    return at
+}
+
+fn bridge_provider(plugins: Settings) {
+    let net = Net.new()!
+    var login = online_settings(false)
+    login.local_identity_provider = String("authfirst")
+    login.plugin_auth_timeout_ticks = 4
+    login.compression_threshold = -1
+    var listed = Access.empty(true)
+    listed.add_to_whitelist(Named { id: Uuid.new(0, 42), name: ".Bedrock" })
+    var s = with_provider(Link.record(net), login.copy(), plugins, "bridge-live", 10, listed.copy())
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let before = s.auth_provider_calls_for_test()
+    let java = start(net, mut s, port, mut clients, "Alex")
+    _ = server_key(mut clients[java])
+    assert(s.auth_provider_calls_for_test() == before, "a Java hello must still challenge the client without consulting the bridge")
+
+    let accepted = bridge_start(net, mut s, port, mut clients, ".Bedrock")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    let (profile, _) = clients[accepted].finished()
+    check(profile, "00000000-0000-0000-0000-00000000002a .Bedrock 0")
+    assert(s.auth_provider_calls_for_test() > before, "the trusted provider must attest the local profile")
+    for name in [String(".WrongName"), String(".WrongId"), String(".NoId")] {
+        let bad = bridge_start(net, mut s, port, mut clients, name.copy())
+        assert(clients[bad].reason().contains("multiplayer.disconnect.unverified_username"), "invalid local profile for {name}")
+    }
+    let denied = bridge_start(net, mut s, port, mut clients, ".Unlisted")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    assert(clients[denied].reason().contains("multiplayer.disconnect.not_whitelisted"), "a valid bridge identity must still pass admission")
+    let pending = bridge_start(net, mut s, port, mut clients, ".Timeout")
+    assert(clients[pending].waiting(), "the provider can defer a local identity")
+    wait_for_auth(net, mut s, mut clients, pending)
+    assert(clients[pending].reason().contains("multiplayer.disconnect.slow_login"), "a deferred identity must expire")
+    let notices = logs(mut s)
+    assert(notices.contains("/whitelist add .Unlisted#"), "missing verified whitelist request")
+    for name in [String(".WrongName"), String(".WrongId"), String(".NoId"), String(".Timeout"), String(".Unlisted#stale")] {
+        assert(not notices.contains("/whitelist add {name}#"))
+        s.command("whitelist add {name}")
+        s.tick(0)
+        assert(logs(mut s).contains("argument.player.unknown"), "approved an invalid request for {name}")
+    }
+
+    // A verified request alone grants no access. The operator can approve it by name.
+    let retry = bridge_start(net, mut s, port, mut clients, ".Unlisted")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    assert(clients[retry].reason().contains("multiplayer.disconnect.not_whitelisted"))
+    assert(not logs(mut s).contains("/whitelist add .Unlisted#"), "duplicate whitelist request")
+    s.command("whitelist add .Unlisted")
+    s.tick(0)
+    assert(logs(mut s).contains("commands.whitelist.add.success"))
+    let approved = bridge_start(net, mut s, port, mut clients, ".Unlisted")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    let (verified, _) = clients[approved].finished()
+    check(verified, "00000000-0000-0000-0000-00000000002b .Unlisted 0")
+    net.close(clients[approved].conn)
+    settle(net, mut s, mut clients)
+    s.command("whitelist remove .Unlisted")
+    s.tick(0)
+    assert(logs(mut s).contains("commands.whitelist.remove.success"))
+    let removed = bridge_start(net, mut s, port, mut clients, ".Unlisted")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    assert(clients[removed].reason().contains("multiplayer.disconnect.not_whitelisted"))
+    assert(logs(mut s).contains("/whitelist add .Unlisted#"))
+    s.command("whitelist add .Unlisted")
+    s.tick(300_000_000_000u64)
+    assert(logs(mut s).contains("argument.player.unknown"), "a five-minute-old request still granted access")
+    var replay = with_provider(Link.replay(s.take_log())!, login.copy(), plugins, "bridge-replay", 10, listed.copy())
+    let calls = replay.auth_provider_calls_for_test()
+    let report = replay.replay_all()
+    assert(report.same(), "local identity replay differs: {report.to_string()}")
+    assert(replay.auth_provider_calls_for_test() == calls, "replay must not consume a live bridge session")
+}
+
+fn bridge_owner_enabled(s: Network) -> bool {
+    let d = s.driver.value else panic("missing bridge host")
+    let owner = d.host.bindings.auth_owner else panic("missing auth provider")
+    assert(d.host.bindings.local_identity_claimed and d.host.plugins[usize(owner)].manifest.id == "authfirst")
+    return d.host.plugins[usize(owner)].enabled
+}
+
+// The test provider returns -18 for a different fixture ticket. A single
+// fault disables it, so the next local hello has no provider call to replay.
+fn bridge_disabled_replay(plugins: Settings) {
+    let net = Net.new()!
+    var settings = plugins.copy()
+    settings.fault_limit = 1
+    var login = online_settings(false)
+    login.local_identity_provider = String("authfirst")
+    var s = with_provider(Link.record(net), login.copy(), settings, "bridge-fault", 10, Access.empty(false))
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    assert(bridge_owner_enabled(s))
+    let before = s.auth_provider_calls_for_test()
+    let a = start(net, mut s, port, mut clients, "")
+    let hello = ServerboundHello { name: ".Fault", profile_id: Uuid.new(16384, i64.MIN + 1) }
+    clients[a].send(net, packet(hello, State.Login))
+    settle(net, mut s, mut clients)
+    assert(clients[a].reason().contains("multiplayer.disconnect.unverified_username"), "faulted bridge login")
+    assert(not bridge_owner_enabled(s) and s.auth_provider_calls_for_test() == before + 1)
+    s.tick(0)
+    let b = bridge_start(net, mut s, port, mut clients, ".Bedrock")
+    assert(clients[b].reason().contains("multiplayer.disconnect.unverified_username"), "disabled bridge must refuse a valid ticket")
+    let java = start(net, mut s, port, mut clients, "Alex")
+    _ = server_key(mut clients[java])
+    assert(s.auth_provider_calls_for_test() == before + 1, "disabled bridge ran again")
+    _ = s.take_logs()
+    var replay = with_provider(Link.replay(s.take_log())!, login.copy(), settings, "bridge-fault-replay", 10, Access.empty(false))
+    assert(bridge_owner_enabled(replay))
+    let calls = replay.auth_provider_calls_for_test()
+    let report = replay.replay_all()
+    assert(report.same(), "disabled bridge replay differs: {report.to_string()}")
+    assert(not bridge_owner_enabled(replay), "replay left the provider enabled")
+    assert(replay.auth_provider_calls_for_test() == calls, "replay ran the disabled bridge")
+}
+
+fn bridge_routing(plugins: Settings) {
+    let net = Net.new()!
+    var login = online_settings(false)
+    login.local_identity_provider = String("authfirst")
+    var missing = with_link(Link.record(net), login.copy(), Services.offline())
+    let port = missing.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let attempt = bridge_start(net, mut missing, port, mut clients, ".Bedrock")
+    assert(clients[attempt].reason().contains("multiplayer.disconnect.unverified_username"), "missing local provider must fail closed")
+
+    var forwarding = velocity_settings(String("test"))
+    forwarding.local_identity_provider = String("authfirst")
+    var proxy = with_link(Link.record(net), forwarding, Services.offline())
+    let proxy_port = proxy.listen("127.0.0.1", 0)!
+    let routed = bridge_start(net, mut proxy, proxy_port, mut clients, ".Bedrock")
+    _ = clients[routed].query()
+
+    for (fixture, provider) in [(String("disabled"), String()), (String("wrong"), String("authsecond")), (String("untrusted"), String("authfirst"))] {
+        var settings = plugins.copy()
+        if fixture == "untrusted" { settings.trusted = ["authsecond"] }
+        login.local_identity_provider = provider.copy()
+        var s = with_provider(Link.record(net), login.copy(), settings, "bridge-{fixture}", 10, Access.empty(false))
+        let bound = s.listen("127.0.0.1", 0)!
+        var peers = List<Client>()
+        let calls = s.auth_provider_calls_for_test()
+        let client = bridge_start(net, mut s, bound, mut peers, ".Bedrock")
+        if fixture == "disabled" {
+            _ = server_key(mut peers[client])
+        } else {
+            assert(peers[client].reason().contains("multiplayer.disconnect.unverified_username"), "local provider {fixture} must fail closed")
+        }
+        assert(s.auth_provider_calls_for_test() == calls, "must not invoke the {fixture} provider")
+    }
+}
+
+fn local_port(c: Client) -> u16 {
+    let address = c.address.copy()
+    let port = u16.parse(address[address.find(":")! + 1..])!
+    assert(port != 0)
+    return port
+}
+
+// Bind a synthetic ticket to the TCP source port observed by the client harness.
+// This deterministic fixture never verifies real accounts or opens external connections.
+fn service_hello(net: Net, s: mut Network, port: u16, clients: mut List<Client>, name: String, mismatch: bool = false) -> usize {
+    let at = start(net, mut s, port, mut clients, String())
+    let peer = i64(local_port(clients[at]))
+    let ticket = Uuid.new(16384, i64.MIN + (if mismatch { 0i64 } else { peer }))
+    clients[at].send(net, packet(ServerboundHello { name: name.copy(), profile_id: ticket }, State.Login))
+    settle(net, mut s, mut clients)
+    return at
+}
+
+pub fn bridge_services(plugins: Settings, owner: String, available: bool) {
+    let net = Net.new()!
+    var login = online_settings(false)
+    login.local_identity_provider = owner.copy()
+    login.compression_threshold = -1
+    var listed = Access.empty(true)
+    listed.add_to_whitelist(Named { id: Uuid.new(0, 8589934591), name: ".Bedrock" })
+    let fixture = "service-{owner}-{available}"
+    let count = if available { 2usize } else { 1usize }
+    var s = with_provider(Link.record(net), login.copy(), plugins, fixture, 10, listed.copy(), count)
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let before = s.auth_provider_calls_for_test()
+    let java = start(net, mut s, port, mut clients, "Alex")
+    _ = server_key(mut clients[java])
+    assert(s.auth_provider_calls_for_test() == before, "Java must challenge the client without consulting either plugin")
+    if not available or owner != "identitygate" {
+        let blocked = service_hello(net, mut s, port, mut clients, ".Bedrock")
+        assert(s.auth_provider_calls_for_test() > before, "the designated provider must attempt the lookup")
+        assert(clients[blocked].reason().contains("multiplayer.disconnect.unverified_username"), "missing service or unexpected caller must fail closed")
+        return
+    }
+    let mismatched = service_hello(net, mut s, port, mut clients, ".Bedrock", true)
+    assert(clients[mismatched].reason().contains("multiplayer.disconnect.unverified_username"), "mismatched ticket must not match a session")
+    let renamed = service_hello(net, mut s, port, mut clients, ".Other")
+    assert(clients[renamed].reason().contains("multiplayer.disconnect.unverified_username"), "wrong name must not consume the ticket")
+    let accepted = service_hello(net, mut s, port, mut clients, ".Bedrock")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    let (profile, _) = clients[accepted].finished()
+    check(profile, "00000000-0000-0000-0000-0001ffffffff .Bedrock 0")
+    let reused = service_hello(net, mut s, port, mut clients, ".Bedrock")
+    assert(clients[reused].reason().contains("multiplayer.disconnect.unverified_username"), "a consumed session must stay consumed")
+    _ = s.take_logs()
+    var replay = with_provider(Link.replay(s.take_log())!, login.copy(), plugins, "service-replay", 10, listed.copy(), count)
+    let calls = replay.auth_provider_calls_for_test()
+    let report = replay.replay_all()
+    assert(report.same(), "identity service replay differs: {report.to_string()}")
+    assert(replay.auth_provider_calls_for_test() == calls, "replay must not take another session")
+    concurrent_logins(plugins)
+}
+
+// Seed the fixture from the client sockets before either sends a hello. Keep this
+// out of the replay case above, which records only calls made by the server.
+fn fixture_ports(s: mut Network, first: u16, second: u16, verify: bool) {
+    assert(first != second)
+    var bytes = List<u8>()
+    put_u32_le(mut bytes, u32(first) | (u32(second) << 16))
+    let d = mut s.driver.value else panic("no plugin host")
+    let broker = d.host.find("sessionbroker")!
+    let target = if verify { 2u64 } else { 1u64 }
+    let out = d.host.call(broker, "fixture.ports", SCOPE_GLOBAL, Budget.Tick, CALL_KIND_MESSAGE, target, bytes)
+    assert(out.status == some(0) and out.fault == none, "session reservations, verify={verify}")
+}
+
+fn concurrent_logins(plugins: Settings) {
+    let net = Net.new()!
+    var web = Web.new()
+    var login = online_settings(false)
+    login.local_identity_provider = String("identitygate")
+    var listed = Access.empty(true)
+    listed.add_to_whitelist(Named { id: Uuid.new(0, 42), name: ".First" })
+    listed.add_to_whitelist(Named { id: Uuid.new(0, 8589934591), name: ".Second" })
+    listed.add_to_whitelist(Named { id: Uuid.parse("069a79f4-44e9-4726-a5be-fca90e38aaf5")!, name: "Later" })
+    var s = with_provider(Link.record(net), login, plugins, "concurrent-logins", 10, listed, 2, web.url("/discovery"))
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let first = start(net, mut s, port, mut clients, "")
+    let second = start(net, mut s, port, mut clients, "")
+    let a = local_port(clients[first])
+    let b = local_port(clients[second])
+    fixture_ports(mut s, a, b, false)
+
+    // Leave a real Java login waiting on the local session-server fixture.
+    let before = s.auth_provider_calls_for_test()
+    let (java, keys) = online_start(net, mut web, mut s, port, mut clients, "Later")
+    for _ in 0..1000 {
+        web.serve(5)
+        _ = poll(net, mut s, mut clients, 5)
+        s.tick(0)
+        if not web.held.is_empty() { break }
+    }
+    assert(web.held.len() == 1 and web.asked.contains("/hasJoined?serverId={keys.auth_digest()}&username=Later"))
+    assert(clients[java].waiting() and s.auth_provider_calls_for_test() == before)
+
+    let one = ServerboundHello { name: ".First", profile_id: Uuid.new(16384, i64.MIN + 1) }
+    let two = ServerboundHello { name: ".Second", profile_id: Uuid.new(16384, i64.MIN + 2) }
+    let other = start(net, mut s, port, mut clients, "")
+    clients[other].send(net, packet(one, State.Login))
+    settle(net, mut s, mut clients)
+    assert(clients[other].reason().contains("multiplayer.disconnect.unverified_username"), "correct name and ticket on the wrong socket")
+
+    // Finish in reverse order. Each guest must get its own account, and
+    // neither guest can complete the pending Java login.
+    clients[second].send(net, packet(two, State.Login))
+    settle(net, mut s, mut clients)
+    clients[first].send(net, packet(one, State.Login))
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    for (at, want) in [(second, String("00000000-0000-0000-0000-0001ffffffff .Second 0")), (first, String("00000000-0000-0000-0000-00000000002a .First 0"))] {
+        check(clients[at].next(), "3:8002")
+        let (profile, _) = clients[at].finished_with(FLAG_COMPRESSION)
+        check(profile, want)
+    }
+    fixture_ports(mut s, a, b, true)
+    assert(clients[java].waiting())
+    let calls = s.auth_provider_calls_for_test()
+    assert(calls == before + 3, "only the three bridge attempts should call the provider")
+
+    web.release()
+    var seen = String()
+    run_until(net, mut web, mut s, mut clients, java, "", mut seen)
+    apply_client_encryption(net, mut clients[java], keys)
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    check(clients[java].next(), "3:8002")
+    let (profile, _) = clients[java].finished_with(FLAG_COMPRESSION)
+    check(profile, "069a79f4-44e9-4726-a5be-fca90e38aaf5 Later 3 textures=abc/c2ln textures=def/- other=x/-")
+    clients[java].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+    clients[java].codec.start_compression(256)
+    settle(net, mut s, mut clients)
+    check(clients[java].next(), "1:0f{hex("minecraft:brand".to_bytes())}07{hex("calcite".to_bytes())}")
+
+    let (denied, _) = online_start(net, mut web, mut s, port, mut clients, "Nobody")
+    run_until(net, mut web, mut s, mut clients, denied, "", mut seen)
+    assert(clients[denied].reason().contains("multiplayer.disconnect.unverified_username"))
+    assert(s.auth_provider_calls_for_test() == calls, "Java session failure must not fall back to the local provider")
+    for at in [first, second, java] { net.close(clients[at].conn) }
+    settle(net, mut s, mut clients)
+}
+
+fn with_provider(link: own Link, login: own LoginSettings, plugins: Settings, fixture: String, limit: i32, access: own Access, loaded: usize = 0, discovery: String = String()) -> Network {
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("Auth fixture"), 20, none), motd: "Auth fixture" }
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
     var world = World.defaults()
     world.settings.max_players = limit
     let replaying = link.replaying()
-    var s = Network.new(link, status, login, Language.empty(), Services.offline(), configuration, world)
-    s.set_access(access)
     var fresh = plugins.copy()
+    if login.online_mode and login.velocity_secret == none {
+        fresh.local_identity_provider = login.local_identity_provider.copy()
+    }
+    let services = if discovery.is_empty() { Services.offline() } else { online_services(discovery) }
+    var s = Network.new(link, status, login, Language.empty(), services, configuration, world)
+    s.set_access(access)
     fresh.replays = replaying
     fresh.dir = join(plugins.universe.copy(), fixture)
     copy_dir_all(plugins.dir.copy(), fresh.dir.copy())!
@@ -1233,7 +1553,11 @@ fn with_provider(link: own Link, login: own LoginSettings, plugins: Settings, fi
             if code == STATUS_CONFLICT { conflict = true }
         }
     }
-    assert(conflict, "a second auth provider must conflict")
+    if loaded == 0 {
+        assert(conflict, "a second auth provider must conflict")
+    } else {
+        assert(not conflict and host.load_order.len() == loaded, "identity fixture plugins failed to load for {fixture}")
+    }
     s.install_plugins(host)
     return s
 }
@@ -1241,6 +1565,9 @@ fn with_provider(link: own Link, login: own LoginSettings, plugins: Settings, fi
 pub fn auth_provider(plugins: Settings) {
     let net = Net.new()!
     let login = offline_settings(-1, false)
+    bridge_routing(plugins)
+    bridge_provider(plugins)
+    bridge_disabled_replay(plugins)
     let id = Uuid.new(1, 2)
     var listed = Access.empty(true)
     listed.add_to_whitelist(Named { id: id, name: "Verified" })

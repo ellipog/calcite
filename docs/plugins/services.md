@@ -142,6 +142,10 @@ For both `@export_fn` and `@export_service`, call a handler that declares `Regio
 
 Any loaded plugin can look a service up and call it. The host sets `caller`, so a plugin can't call as another, and a service that acts for its caller, or trusts what it's told, checks `caller` first and refuses plugins it doesn't know.
 
+For a service that needs unrecorded input, use `@export_service("live:bank", version: "1.2.0")` or pass `live:bank` to `service_export`. Only the export takes `live:`. Use `bank` in `@service_fn` and `service_lookup`. Exporting both `bank` and `live:bank` from one plugin returns `conflict`. Looking up `live:bank` returns `bad_argument`. The host denies live exports when `record-inputs` is enabled or during replay.
+
+A plugin can export up to 256 services. The public name takes 1–128 bytes, excluding `live:`. Use lowercase `a-z`, `0-9`, `_` and `-` in nonempty segments separated by periods. The exported version takes at most 128 bytes and the lookup requirement at most 256 bytes.
+
 This bank keeps a total of coins and exports a deposit service, for the shop only, that adds to it and answers with the new total as text:
 
 ```calx
@@ -215,7 +219,11 @@ A plugin can't call its own services, or a plugin already running in the chain o
 
 A [live reload](reloading.md#services) of the service's plugin keeps the handle where its new version exports the service again at a version that meets every requirement its callers looked it up with, so its callers go on calling the new version. Otherwise the handle goes stale.
 
-In `plugin.toml`, list exported names in `query_services = ["lookup"]` to allow `mob_ai` `sense` and `act` to call them. Other services return `denied`. Queries can read and return bytes; host mutations, random draws, nested calls and mob orders return `wrong_phase`. WASM uses a disposable instance with the load registrations, not live guest memory. Trusted native code must not change persistent state outside the host ABI. Replay returns the recorded status and bytes, including budget refusals and late outcomes, without running the service.
+If a plugin owns a resource for the life of the process, set `reloadable = false` at the top level of `plugin.toml`. It defaults to `true`. If either version sets it to `false`, replacing the plugin requires a restart. The active [local identity provider](providers.md#authentication) always requires a restart.
+
+In `plugin.toml`, list exported names in `query_services = ["lookup"]` to allow `mob_ai` `sense` and `act` to call them. Queries can read and return bytes; host mutations, random draws, nested calls and mob orders return `wrong_phase`. WASM uses a disposable instance with the load registrations, not live guest memory. Trusted native code must not change persistent state outside the host ABI. Replay returns the recorded status and bytes, including budget refusals and late outcomes, without running the service.
+
+An exported service listed in `act_services = ["write"]` may also be called from `mob_ai` `act`, but not from `sense`. Such a call can read through the query API, write or remove its own plugin records, and queue orders for the acting mob. It cannot mutate the world directly, call other services, draw random numbers, or perform external I/O. The records and orders commit only when `act` succeeds. A fault or exhausted budget rolls them back. Replay returns the recorded status and bytes and stages the recorded effects without running the service. Guest globals and heap memory are not part of the transaction.
 
 ## Time
 
@@ -225,7 +233,7 @@ A call also runs on its caller's time. Its cap is the smaller of the service's o
 
 The service is stopped at its cap: a native one when the fuel runs out, a WebAssembly one when the fuel or the time does, which gives it a fresh instance for its next call. A call that's stopped at its cap or ends past it is undone, and the caller gets `budget_exceeded` as a status. When the cap was the service's own budget, because the caller had more left, a service stopped on it or ending more than 2 ms past it gets `service_failed` instead, as a service that runs out of its own budget does: the caller can tell the service's budget running out from its own. A WebAssembly caller doesn't trap, and once a call exhausts the routed budget, every later service call in the same outermost call returns `budget_exceeded` without starting, at any depth.
 
-The caller pays for the call's time up to the cap and never more, so after a call that's stopped or late it still has its reserve. A caller that then carries on past its own budget faults as usual. Nobody is at fault for a call that's stopped at its cap or ends within 2 ms past it (18 ms for a WebAssembly service on Windows). A service that ends later than that is at fault, not its caller, even inside its own budget: a native service that sleeps, for example, isn't stopped on fuel. A call in which the service faults is the service's time, report included, and isn't charged to its caller.
+The caller pays for the call's time up to the cap and never more, so after a call that's stopped or late it still has its reserve. A caller that then carries on past its own budget faults as usual. Nobody is at fault for a call that's stopped at its cap or ends within 2 ms past it (18 ms for a WebAssembly service on Windows). A service that ends later than that is at fault, not its caller, even inside its own budget: a native service that sleeps, for example, isn't stopped on fuel. A call in which the service faults is the service's time, report included, and isn't charged to its caller. The exclusion applies to both elapsed time and CPU time.
 
 A service pays for the services it calls in the same way: their time is its own, so each level of a chain gets less, keeping its own 1 ms. The tick waits for a service until it stops, though, which can be past its cap. Fuel counts loop turns and calls, not time, so a native service stops later the slower its code runs for its fuel, and one that waits, as in a sleep, isn't stopped until it returns. A WebAssembly service is also stopped on time, within about 1 ms past its cap, or about 16 ms on Windows, where the system's timer runs in 15.6 ms steps.
 
@@ -273,7 +281,7 @@ A panic, a budget stop, a skipped call or a result that isn't JSON answers -3260
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `service_export(name, version)` | Exports a service and returns its handle. Global instance, while the plugin loads. | `bad_argument` for a name or version that isn't valid, `conflict` when the plugin already exports that name. |
+| `service_export(name, version)` | Exports a service and returns its handle. Global instance, while the plugin loads. | `bad_argument` for a name or version that isn't valid, `conflict` when the plugin already exports that name. `denied` for a live export during recording or replay. `budget_exceeded` at the service or handle limit. |
 | `service_lookup(plugin, name, version)` | Finds another plugin's service whose version meets a requirement, such as `^1.2`, and returns its handle. Region, global instance and network thread. | `not_found` when the plugin isn't loaded or exports no such service, `bad_argument` for a malformed ID, name or requirement. |
 | `service_call(service, function, input)` | Calls a function of a service, by its index, in the caller's scope, and returns its result. The service defines what `input` and the result hold. Region, global instance and network thread. | The statuses below. |
 | `rpc_register(name, description)` | Registers a management RPC method, `plugin:<id>/<name>`, and returns its handle. Global instance, while the plugin loads. | `bad_argument` for a name that isn't 1 to 64 of `a-z`, `0-9`, `_`, `-`, `.` and `/`, or starts or ends with `/`, or a description over 256 bytes; `conflict` when the plugin already registered that name; `missing_capability` without `management_rpc`. |

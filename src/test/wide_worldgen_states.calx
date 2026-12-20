@@ -1,0 +1,217 @@
+/// Wide custom block states (state IDs above u16.MAX) must stay correct through the fast world
+/// generation paths added for u16 `Filled.states`: final heightmap priming, fast C predicates and
+/// context promotion while features place blocks.
+module test.wide_worldgen_states
+
+import chat.language.{Language}
+import json.tree.{parse}
+import pack.data.{Data}
+import pack.resources.{Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import random.any.{AnyRandom}
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import rig.nbt.{load_language}
+import server.log.{Entry}
+import world.chunk.{BlockStates, OCEAN_FLOOR, WORLD_SURFACE}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{BlockSet, Facts}
+import worldgen.features.{Catalog, Decoration, Gen, place_feature}
+import worldgen.predicates.{Pred, Readers, compile_pred, test_flat_region, test_region}
+import worldgen.providers.{GenContext}
+import worldgen.region.{Region, RegionChunk}
+import worldgen.survive.{Env}
+import worldgen.temperature.{Temperatures}
+import worldgen.terrain.{Filled}
+
+const SECTIONS: i32 = 4
+const MIN_Y: i32 = 0
+const HEIGHT: i32 = 64
+
+struct Vanilla {
+    resources: Resources
+    registries: Registries
+    lang: Language
+    zip: Data
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    let zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
+    return Vanilla { resources: resources, registries: registries, lang: lang, zip: zip }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn at(x: i32, y: i32, z: i32) -> usize {
+    return usize.wrap(((y - MIN_Y) << 8) | ((z & 15) << 4) | (x & 15))
+}
+
+fn empty_filled(f: Facts) -> Filled {
+    var marked = List<List<u16>>()
+    for _ in 0..SECTIONS {
+        marked.push(List<u16>())
+    }
+    return Filled {
+        min_y: MIN_Y,
+        height: HEIGHT,
+        states: [u16.wrap(f.ids.air_state); usize.wrap(SECTIONS * 4096)],
+        ocean_floor: [MIN_Y; 256],
+        world_surface: [MIN_Y; 256],
+        marked: marked,
+    }
+}
+
+fn stone_filled_at(f: Facts, wide: bool, x: i32, y: i32, z: i32) -> Filled {
+    var filled = empty_filled(f)
+    let air = f.ids.air_state
+    let stone = named(f, "stone")
+    if wide {
+        // Promote the chunk to wide states, then leave only valid states in it.
+        filled.set_state(at(7, 12, 3), 70000u32)
+        filled.set_state(at(7, 12, 3), air)
+    }
+    filled.set_state(at(x, y, z), stone)
+    return filled
+}
+
+fn stone_filled(f: Facts, wide: bool) -> Filled {
+    return stone_filled_at(f, wide, 4, 10, 4)
+}
+
+fn make_region_at(f: Facts, wide_center: bool, sx: i32, sy: i32, sz: i32) -> Region {
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for c in 0..9 {
+        let filled = if wide_center and c == 4 { stone_filled_at(f, true, sx, sy, sz) } else { stone_filled_at(f, false, sx, sy, sz) }
+        chunks.push(RegionChunk.of(f, filled))
+        biomes.push(Shared([0; usize.wrap(SECTIONS * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: MIN_Y, height: HEIGHT, seed: 1, chunks: biomes }
+    return Region.around(0, 0, chunks, zoom, 1, 63, AnyRandom.Legacy(LegacyRandom.new(1)))
+}
+
+fn make_region(f: Facts, wide_center: bool) -> Region {
+    return make_region_at(f, wide_center, 4, 10, 4)
+}
+
+fn test_env(f: Facts) -> Env {
+    return Env { facts: f.copy(), ctx: GenContext { min_y: MIN_Y, depth: HEIGHT, sea: 63 }, sky_light: true, gen_depth: HEIGHT }
+}
+
+fn test_wide_fast_predicates(f: Facts) {
+    let e = test_env(f)
+    let pred = Pred.Solid { dx: 0, dy: 0, dz: 0 }
+    let fp = compile_pred(pred) ?? panic("solid predicate must compile")
+
+    let narrow = make_region(f, false)
+    check(narrow.c_fast9, "narrow region should start with the C fast path")
+    check(test_flat_region(e, narrow, fp.value, 4, 10, 4) == 1, "narrow fast solid predicate should see stone")
+
+    let wide = make_region(f, true)
+    check(not wide.c_fast9, "region with a wide chunk must not use the u16 C fast path")
+    check(test_flat_region(e, wide, fp.value, 4, 10, 4) == -1, "wide region fast predicate must fall back")
+    let slow = test_region(e, wide, pred, 4, 10, 4)!
+    check(slow, "slow solid predicate must see stone in a wide chunk")
+
+    let stone_set = BlockSet.of([i32.wrap(f.named_block(String("stone"))!)], f.block_count)
+    let volume_stone = Pred.Volume {
+        min_x: 0, min_y: 0, min_z: 0, max_x: 0, max_y: 0, max_z: 0,
+        of: Box(Pred.Blocks { dx: 0, dy: 0, dz: 0, set: stone_set }),
+    }
+    let volume_replaceable = Pred.Volume {
+        min_x: 0, min_y: 0, min_z: 0, max_x: 0, max_y: 0, max_z: 0,
+        of: Box(Pred.Replaceable { dx: 0, dy: 0, dz: 0 }),
+    }
+    let volume_stone_ok = test_region(e, wide, volume_stone, 4, 10, 4)!
+    check(volume_stone_ok, "wide volume blocks predicate must see stone")
+    let volume_stone_air = test_region(e, wide, volume_stone, 5, 5, 5)!
+    check(not volume_stone_air, "wide volume blocks predicate must not see stone in air")
+    let volume_repl_ok = test_region(e, wide, volume_replaceable, 5, 5, 5)!
+    check(volume_repl_ok, "wide volume replaceable predicate must see air")
+    println("ok wide_fast_predicates")
+}
+
+fn test_wide_prime_heights(f: Facts) {
+    let column = usize.wrap(4 + 4 * 16)
+    var rc = RegionChunk.of(f, stone_filled(f, true))
+    let surface = rc.final_heights(f, WORLD_SURFACE)
+    check(surface[column] == 11, "wide final WORLD_SURFACE must be 11, got {surface[column]}")
+    let floor = rc.final_heights(f, OCEAN_FLOOR)
+    check(floor[column] == 11, "wide final OCEAN_FLOOR must be 11, got {floor[column]}")
+
+    let live = RegionChunk.live(f, stone_filled(f, true))
+    check(live.filled.world_surface[column] == 11, "wide live WORLD_SURFACE_WG must be 11, got {live.filled.world_surface[column]}")
+    check(live.filled.ocean_floor[column] == 11, "wide live OCEAN_FLOOR_WG must be 11, got {live.filled.ocean_floor[column]}")
+    println("ok wide_prime_heights")
+}
+
+fn test_wide_vegetation_patch(f: Facts, d: Vanilla) {
+    let e = test_env(f)
+    let bi = d.registries.find_builtin(String("block"))!
+    let fi = d.registries.find_builtin(String("fluid"))!
+    let bmi = d.registries.find(String("worldgen/biome"))!
+    let rd = Readers { blocks: d.registries.builtin[bi].copy(), fluids: d.registries.builtin[fi].copy(), biomes: d.registries.synced[bmi].copy() }
+    var catalog = Catalog.new()
+    let patch_json = parse(String(#"{"type":"minecraft:vegetation_patch","depth":3,"extra_bottom_block_chance":0.0,"extra_edge_column_chance":0.0,"ground_state":{"type":"minecraft:noise","noise":{"base_amplitude":1.0,"base_octave":0},"scale":0.1,"seed":1,"states":["minecraft:moss_block"]},"replaceable":["minecraft:stone"],"surface":"floor","vegetation_chance":0.0,"vegetation_feature":{"feature":{"type":"minecraft:no_op"},"placement":[]},"vertical_range":5,"xz_radius":{"type":"minecraft:constant","value":0}}"#))!
+    let patch_fi = catalog.read_feature(d.zip, f, rd, patch_json)!
+    let temps = Temperatures.read(d.zip, d.registries.synced[bmi].copy(), List<i32>())!
+    let gen = Gen.new(e.copy(), catalog, Decoration.empty(), temps)
+
+    var r = make_region_at(f, true, 8, 9, 8)
+    var rand = TapedRandom.new(301i64)
+    check(place_feature(gen, mut r, mut rand, patch_fi, 8, 10, 8)!, "vegetation patch must place on a wide chunk")
+    let got = f.block(r.state(f, 8, 9, 8)!)
+    check(got == f.named_block(String("moss_block"))!, "wide chunk stone ground must become moss_block, got block {got}")
+    println("ok wide_vegetation_patch")
+}
+
+fn test_promotion_disables_fast(f: Facts) {
+    let stone = named(f, "stone")
+    let air = f.ids.air_state
+    let promote = at(7, 12, 3)
+
+    var r_block = make_region(f, false)
+    check(r_block.c_fast9, "narrow region starts on the C fast path")
+    r_block.chunks[4].filled.set_state(promote, 70000u32)
+    r_block.chunks[4].filled.set_state(promote, air)
+    _ = r_block.set_block(f, 4, 10, 4, stone, 2)
+    check(not r_block.c_fast9, "setBlock on a chunk with wide states must turn off the C fast path")
+
+    var r_section = make_region(f, false)
+    check(r_section.c_fast9, "narrow region starts on the C fast path")
+    r_section.chunks[4].filled.set_state(promote, 70000u32)
+    r_section.chunks[4].filled.set_state(promote, air)
+    r_section.set_section(f, 5, 11, 5, stone)
+    check(not r_section.c_fast9, "set_section on a chunk with wide states must turn off the C fast path")
+    println("ok promotion_disables_fast")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries)
+    test_wide_fast_predicates(f)
+    test_wide_prime_heights(f)
+    test_wide_vegetation_patch(f, v)
+    test_promotion_disables_fast(f)
+    println("ok")
+}

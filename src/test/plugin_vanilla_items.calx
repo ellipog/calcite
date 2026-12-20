@@ -8,6 +8,7 @@
 /// `modded_clients`, a base that isn't a vanilla item, and the marker in a plugin's components.
 module test.plugin_vanilla_items
 
+import auth.profile.{GameProfile}
 import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag}
@@ -16,7 +17,7 @@ import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientboundResourcePackPop, ClientboundResourcePackPush}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -26,6 +27,7 @@ import registry.streams.{Decoded, Streams, network_id}
 import server.log.{Entry}
 import server.configuration.{update_tags}
 import server.link.{Link}
+import server.network.{Network}
 import server.plugin_resource_pack.{pack_id, settings as pack_settings}
 import std.bytes.{hex}
 import std.crypto.{RsaKey}
@@ -39,17 +41,22 @@ import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import std.time.{Instant}
 import std.zip.{Writer as ZipWriter, Zip}
+import storage.entities.{EntityChunk}
+import storage.players.{PlayerFiles}
+import storage.regions.{RegionStorage, unpack_root}
+import storage.world.{read_gzipped}
 import test.cal_1580.{before_delivery, player_owner, tagged as tagged_entity}
 import test.support.hostile.{Rig, Vanilla as VanillaData, answer, click_slot, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, use_on, with_registries}
-import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import test.support.plugin_fixture.{build_plugin, closed as close_client, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
+import world.digging.{DROP_ALL_ITEMS, DROP_ITEM}
 import world.dragon.{BODY as DRAGON_BODY}
 import world.states.{StateCodec}
-import world.pos.{BlockPos}
+import world.pos.{BlockPos, ChunkPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
-import calcite.attrs.{command, on, plugin}
+import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
+import calcite.attrs.{Priority, command, on, plugin}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
@@ -59,6 +66,7 @@ pub struct Gems {
     join: Join
     consumed: Consumed
     opened: Opened
+    after_open: AfterOpen
     use_block: UseBlock
     place: Place
     use_entity: UseEntity
@@ -73,6 +81,10 @@ pub struct Gems {
     hud: Hud
     bad_book: BadBook
     food: Food
+    drop_item: DropItem
+    crafted: Crafted
+    closing: Closing
+    menu_quit: MenuQuit
 }
 
 pub struct Content {}
@@ -144,15 +156,63 @@ pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
     let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
     let slot = try ctx.player_selected_slot(player)
+    if id == "minecraft:potion" {
+        let bag = try ctx.player_inventory(player)
+        let Tag.Compound(main) = try from_bytes(try ctx.inventory_get(bag, slot)) else fail AbiError { code: -1 }
+        let Tag.Compound(off) = try from_bytes(try ctx.inventory_get(bag, 40)) else fail AbiError { code: -1 }
+        if main["id"] != Tag.String(String("minecraft:potion")) or off["id"] != Tag.String(String("minecraft:stick")) {
+            fail AbiError { code: -1 }
+        }
+    }
     if count == 2 { try Event.cancel(ctx, true) }
     if count != 2 { try ctx.player_give_experience(player, 3) }
     try ctx.log(LOG_LEVEL_INFO, "consumed {id} {count} slot={slot}")
+}
+
+// The crafter's recipe preview lives after the player's slots in the window.
+// Neither container event should present it as an item in the block.
+fn crafter_grid(ctx: RegionCtx, e: Event, phase: str) ! AbiError {
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let grid = Inventory { raw: raw }
+    let size = try ctx.inventory_size(grid)
+    if size != 9 { fail AbiError { code: -1 } }
+    for slot in 0..size {
+        let bytes = try ctx.inventory_get(grid, u32.wrap(slot))
+        if slot != 4 and slot != 7 {
+            if not bytes.is_empty() { fail AbiError { code: -1 } }
+            continue
+        }
+        let Tag.Compound(stack) = try from_bytes(bytes) else fail AbiError { code: -1 }
+        let id = if slot == 4 { "minecraft:coal" } else { "minecraft:stick" }
+        let count = if slot == 4 { 2 } else { 3 }
+        if stack["id"] != Tag.String(String(id)) or stack["count"] != Tag.Int(count) { fail AbiError { code: -1 } }
+    }
+    let err(missing) = ctx.inventory_get(grid, 9) else fail AbiError { code: -1 }
+    if missing.code != STATUS_BAD_ARGUMENT { fail AbiError { code: -1 } }
+    if phase == "close" {
+        let err(write) = ctx.inventory_set(grid, 4, []) else fail AbiError { code: -1 }
+        if write.code != STATUS_DENIED { fail AbiError { code: -1 } }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "crafter {phase} {size}")
 }
 
 @on("container_open")
 pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
     let where = try ctx.player_location(player)
+    if where.x == 2.25 and where.z == 1.5 {
+        try crafter_grid(ctx, e, "open")
+        return
+    }
+    if where.x == 2.5 and where.z == 1.5 {
+        if let Tag.IntArray(pos) = e.fields.find(String("pos")) {
+            if pos[0] == 4 {
+                try Event.cancel(ctx, true)
+                try ctx.log(LOG_LEVEL_INFO, "refused")
+            }
+        }
+        return
+    }
     if where.x != 0.5 { return }
     let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
     let bag = Inventory { raw: raw }
@@ -167,10 +227,6 @@ pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
     }
     try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousContainer", nbt("\{handle:{raw}L\}"))
     let size = try ctx.inventory_size(bag)
-    let write = match ctx.inventory_set(bag, 0, []) {
-        ok => String("ok"),
-        err(x) => String(x.name()),
-    }
     var filled = 0
     for i in 0..size {
         let bytes = try ctx.inventory_get(bag, u32.wrap(i))
@@ -179,13 +235,15 @@ pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
         let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
         if id != "minecraft:air" { filled += 1 }
     }
+    let write = match ctx.inventory_set(bag, 0, nbt("\{id:\"minecraft:netherite_ingot\",count:1\}")) {
+        ok => String("ok"),
+        err(x) => String(x.name()),
+    }
     if let Tag.IntArray(pos) = e.fields.find(String("pos")) {
         if pos[0] == 3 {
             var to = try ctx.player_location(player)
             to.x = 12.5
             try ctx.player_teleport(player, to)
-        } else {
-            try Event.cancel(ctx, true)
         }
         try ctx.log(LOG_LEVEL_INFO, "opened {pos[0]} {pos[1]} {pos[2]} {size} {filled} {write}")
     } else {
@@ -193,10 +251,35 @@ pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
             var to = try ctx.player_location(player)
             to.x = 12.5
             try ctx.player_teleport(player, to)
-        } else if size == 3 or filled == 0 {
+        } else if size == 3 {
             try Event.cancel(ctx, true)
         }
         try ctx.log(LOG_LEVEL_INFO, "opened entity {size} {filled} {write}")
+    }
+}
+
+@on("container_open", priority: Priority.Late)
+pub fn after_open(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let where = try ctx.player_location(player)
+    if where.x != 0.5 { return }
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let bag = Inventory { raw: raw }
+    if try ctx.inventory_size(bag) != 27 { return }
+    let bytes = try ctx.inventory_get(bag, 0)
+    let Tag.Compound(stack) = try from_bytes(bytes) else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+    if id != "minecraft:netherite_ingot" { fail AbiError { code: -1 } }
+    if e.fields.contains(String("pos")) {
+        try Event.cancel(ctx, true)
+    } else {
+        let next = try ctx.inventory_get(bag, 1)
+        if not next.is_empty() {
+            if let Tag.Compound(mark) = try from_bytes(next) {
+                if mark["id"] == Tag.String(String("minecraft:barrier")) { return }
+            }
+        }
+        try Event.cancel(ctx, true)
     }
 }
 
@@ -297,6 +380,54 @@ pub fn use_entity(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "use entity {hand} {snapshot}")
 }
 
+fn last_close(ctx: RegionCtx, player: Player) ! AbiError {
+    let previous = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "LastClosed")
+    if previous.is_empty() { return }
+    let Tag.Compound(saved) = try from_bytes(previous) else fail AbiError { code: -1 }
+    let Tag.Long(handle) = saved["raw"] else fail AbiError { code: -1 }
+    let err(old) = ctx.inventory_size(Inventory { raw: u64.wrap(handle) }) else fail AbiError { code: -1 }
+    if old.code != STATUS_STALE_HANDLE { fail AbiError { code: -1 } }
+}
+
+@on("container_close")
+pub fn closing(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let where = try ctx.player_location(player)
+    if where.x == 2.25 and where.z == 1.5 {
+        try crafter_grid(ctx, e, "close")
+        return
+    }
+    if where.x != 2.5 or where.z != 1.5 { return }
+    try last_close(ctx, player)
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let inventory = Inventory { raw: raw }
+    let size = try ctx.inventory_size(inventory)
+    let first = try ctx.inventory_get(inventory, 0)
+    var item = String("empty")
+    if not first.is_empty() {
+        let Tag.Compound(stack) = try from_bytes(first) else fail AbiError { code: -1 }
+        let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+        item = id.copy()
+    }
+    let err(cancel) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+    let err(write) = ctx.inventory_set(inventory, 0, []) else fail AbiError { code: -1 }
+    if cancel.code != STATUS_DENIED or write.code != STATUS_DENIED { fail AbiError { code: -1 } }
+    let menu = try ctx.id_resolve(REGISTRY_MENU, "minecraft:hopper")
+    let err(reopen) = ctx.inventory_open_virtual(player, menu, nbt("'Again'")) else fail AbiError { code: -1 }
+    if reopen.code != STATUS_DENIED and reopen.code != STATUS_STALE_HANDLE { fail AbiError { code: -1 } }
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "LastClosed", nbt("\{raw:{raw}L\}"))
+    try ctx.log(LOG_LEVEL_INFO, "closed {size} {item} {reopen.name()}")
+}
+
+@on("player_quit")
+pub fn menu_quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let where = try ctx.player_location(player)
+    if where.x != 2.5 or where.z != 1.5 { return }
+    try last_close(ctx, player)
+    try ctx.log(LOG_LEVEL_INFO, "quit")
+}
+
 @on("inventory_click")
 pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
@@ -307,6 +438,17 @@ pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(action) = e.fields["action"] else fail AbiError { code: -1 }
     let inventory = Inventory { raw: u64.wrap(raw) }
     let size = try ctx.inventory_size(inventory)
+    if size == 46 and slot == 0 and action == 2 and button == 3 {
+        let shown = try ctx.inventory_get(inventory, 0)
+        if not shown.is_empty() {
+            let Tag.Compound(result) = try from_bytes(shown) else fail AbiError { code: -1 }
+            if result["id"] == Tag.String(String("minecraft:oak_planks")) {
+                try Event.cancel(ctx, true)
+                try ctx.log(LOG_LEVEL_INFO, "before craft")
+                return
+            }
+        }
+    }
     if size == 39 or size == 41 or size == 63 {
         let bytes = try ctx.inventory_get(inventory, 0)
         if not bytes.is_empty() {
@@ -337,6 +479,80 @@ pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
     }
     try Event.cancel(ctx, true)
     try ctx.log(LOG_LEVEL_INFO, "inventory click {size} {slot} {button} {action} {not item.is_empty()} {read_only}")
+}
+
+@on("craft_item")
+pub fn crafted(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let where = try ctx.player_location(player)
+    if where.x != 2.5 or where.z != 1.5 { return }
+    let Tag.String(recipe) = e.fields["recipe"] else fail AbiError { code: -1 }
+    let Tag.Compound(stack) = e.fields["result"] else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+    let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
+    if recipe != id or count != 4 or e.fields.len() != 3 { fail AbiError { code: -1 } }
+    let err(immutable) = ctx.event_set_field("recipe", to_bytes(Tag.String("minecraft:stick"))) else fail AbiError { code: -1 }
+    if immutable.code != STATUS_DENIED { fail immutable }
+    if recipe == "minecraft:birch_planks" {
+        try Event.cancel(ctx, true)
+    } else if recipe == "minecraft:spruce_planks" {
+        let err(invalid) = ctx.event_set_field("result", nbt("\{id:'minecraft:iron_sword',count:2\}")) else fail AbiError { code: -1 }
+        if invalid.code != STATUS_BAD_ARGUMENT { fail invalid }
+        try ctx.event_set_field("result", nbt("\{id:'minecraft:emerald',count:3\}"))
+    } else if recipe == "minecraft:dark_oak_planks" {
+        try ctx.event_set_field("result", nbt("\{id:'minecraft:stone',count:2\}"))
+    } else if recipe == "minecraft:jungle_planks" {
+        let bag = try ctx.player_inventory(player)
+        try ctx.inventory_set(bag, 7, nbt("\{id:'minecraft:bread',count:2\}"))
+    } else if recipe == "minecraft:acacia_planks" {
+        let prior = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "CraftedOnce")
+        if prior.is_empty() {
+            try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "CraftedOnce", nbt("\{once:1\}"))
+        } else {
+            try Event.cancel(ctx, true)
+        }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "craft {recipe} {count}")
+}
+
+@on("item_drop")
+pub fn drop_item(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let where = try ctx.player_location(player)
+    if where.x == 4.25 and where.z == 1.5 {
+        let Tag.Compound(sold) = e.fields["item"] else fail AbiError { code: -1 }
+        if sold["id"] == Tag.String(String("minecraft:iron_nugget")) {
+            let previous = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "TradeDrop")
+            if previous.is_empty() {
+                try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "TradeDrop", nbt("\{count:1\}"))
+                try ctx.log(LOG_LEVEL_INFO, "first trade")
+                return
+            }
+        } else if sold["id"] != Tag.String(String("minecraft:gold_nugget")) { return }
+        try ctx.player_merchant_reset(player)
+        try ctx.log(LOG_LEVEL_INFO, "rerolled during drop")
+        return
+    }
+    if where.x != 2.5 or where.z != 1.5 { return }
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+    let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
+    if id == "minecraft:stone" {
+        try Event.cancel(ctx, true)
+    } else if id == "minecraft:diamond" {
+        // A rejected edit leaves the callback free to submit a valid one.
+        let err(failure) = ctx.event_set_field("item", nbt("\{id:'minecraft:iron_sword',count:2\}")) else fail AbiError { code: -1 }
+        if failure.code != STATUS_BAD_ARGUMENT { fail failure }
+        try ctx.event_set_field("item", nbt("\{id:'minecraft:emerald',count:3\}"))
+    } else if id == "minecraft:prismarine_shard" {
+        // Reassign slot 7 even when the player has a different slot selected.
+        let bag = try ctx.player_inventory(player)
+        try ctx.inventory_set(bag, 7, try ctx.inventory_get(bag, 7))
+    } else if id == "minecraft:copper_ingot" {
+        let bag = try ctx.player_inventory(player)
+        try ctx.inventory_set(bag, try ctx.player_selected_slot(player), nbt("\{id:'minecraft:bread',count:2\}"))
+    }
+    try ctx.log(LOG_LEVEL_INFO, "drop {id} {count}")
 }
 
 @on("player_death")
@@ -547,6 +763,8 @@ fn vanilla_client() -> Vanilla {
         codecs.states = some(StateCodec.new(r.builtin[b]))
     }
     codecs.frozen = true
+    // Item streams carry style booleans in NBT, where 0b and 1b are valid.
+    codecs.nbt = true
     _ = item_stack(mut codecs)
     codecs.item_defaults = Shared(read_item_defaults(codecs, r)!)
     var items = ItemCodecs.new(Shared(r.copy()))
@@ -568,7 +786,7 @@ fn read_sent(c: mut Vanilla, rd: mut Reader, what: String) -> Tag? {
     }
 }
 
-// What the client's been sent since `from` of the inventory menu's slots and its cursor, read
+// What the client's been sent since `from` of a menu's slots and its cursor, read
 // as a vanilla client reads them: each slot's last stack, the cursor's, and the menu's state ID.
 struct Seen {
     slots: Map<i32, Tag?> = Map<i32, Tag?>()
@@ -577,7 +795,7 @@ struct Seen {
     packets: List<String> = List<String>()
 }
 
-fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str) -> Seen {
+fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str, window: i32 = 0) -> Seen {
     let names = packet_names(State.Play, Bound.Clientbound)
     let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
     var out = Seen()
@@ -588,7 +806,7 @@ fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str) -> Seen {
         if name == "container_set_content" {
             let menu = rd.varint()!
             let state = rd.varint()!
-            if menu != 0 { continue }
+            if menu != window { continue }
             out.state_id = some(state)
             let n = rd.varint()!
             for slot in 0..n {
@@ -600,11 +818,11 @@ fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str) -> Seen {
             let menu = rd.varint()!
             let state = rd.varint()!
             let slot = i32(rd.i16()!)
-            if menu != 0 { continue }
+            if menu != window { continue }
             out.state_id = some(state)
             out.slots.insert(slot, read_sent(mut c, mut rd, "{what}: slot {slot}"))
             out.packets.push("{name} {slot}")
-        } else if name == "set_player_inventory" {
+        } else if name == "set_player_inventory" and window == 0 {
             let index = rd.varint()!
             let slot = if index < 9 { index + 36 } else { index }
             out.slots.insert(slot, read_sent(mut c, mut rd, "{what}: inventory {index}"))
@@ -879,6 +1097,8 @@ fn remote_death(rig: mut Rig, at: usize, runtime: String) {
     rig.tick_n(3)
     _ = lines(mut rig)
     rig.console(#"item replace entity Steve weapon.mainhand with minecraft:iron_sword[minecraft:enchantments={looting:1}]"#)
+    // Sunlight can kill the one-health zombie on its second tick, before the bite is delivered.
+    rig.console("time set midnight")
     rig.console(#"summon zombie 1024.5 -60 4.5 {NoAI:1b,Health:1f,Tags:["remote_death"]}"#)
     rig.console("summon evoker_fangs 0.5 -60 4.5 \{Warmup:-6,Owner:{player_owner("Steve")}\}")
     rig.tick()
@@ -897,6 +1117,7 @@ fn remote_death(rig: mut Rig, at: usize, runtime: String) {
 fn consume(rig: mut Rig, at: usize, runtime: String) {
     rig.console(String("gamerule natural_health_regeneration false"))
     rig.console(String("gamemode survival Steve"))
+    rig.console(String("item replace entity Steve weapon.offhand with minecraft:stick"))
     rig.tick()
     rig.accept_pending(at)
     var sequence = 0
@@ -956,7 +1177,7 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     let heard = lines(mut rig)
     assert(heard.len() == 1, "{runtime}: block container notices: {heard}")
     let words = heard[0].split(" ")
-    assert(words.len() == 7 and heard[0].starts_with("opened 2 -60 0 27 ") and words[5] != "0" and words[6] == "denied", "{runtime}: block snapshot: {heard}")
+    assert(words.len() == 7 and heard[0].starts_with("opened 2 -60 0 27 ") and words[5] != "0" and words[6] == "ok", "{runtime}: block inventory after loot: {heard}")
     if let d = rig.server.driver.value {
         assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: container opening did not use and clear the client budget")
     } else {
@@ -964,16 +1185,30 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     }
     let saved_items = answer(mut rig, "data get block 2 -60 0 Items")
     assert(saved_items.contains("id:"), "{runtime}: loot did not remain after cancellation: {saved_items}")
+    assert(not saved_items.contains("minecraft:netherite_ingot"), "{runtime}: later cancellation committed the block inventory write: {saved_items}")
     let after = answer(mut rig, "data get block 2 -60 0 LootTable")
     assert(not after.contains("abandoned_mineshaft"), "{runtime}: the chest kept its loot table")
     check_open_packets(rig, at, before, false, runtime)
 
+    let placed = answer(mut rig, #"setblock 2 -60 0 minecraft:furnace{Items:[{Slot:0b,id:"minecraft:raw_iron",count:1}],cooking_time_spent:80,cooking_total_time:160}"#)
+    let old_furnace = answer(mut rig, "data get block 2 -60 0")
+    assert(old_furnace.contains("minecraft:raw_iron") and old_furnace.contains("cooking_total_time: 160"), "{runtime}: furnace setup failed: {placed}; {old_furnace}")
+    let before_furnace = kept_count(rig, at)
+    rig.send(at, use_on(BlockPos { x: 2, y: -60, z: 0 }, 6))
+    rig.tick()
+    let furnace_opened = lines(mut rig)
+    assert(furnace_opened == ["opened 2 -60 0 3 1 ok"], "{runtime}: furnace input write did not stage: {furnace_opened}")
+    check_open_packets(rig, at, before_furnace, true, runtime)
+    let furnace = answer(mut rig, "data get block 2 -60 0")
+    assert(furnace.contains("minecraft:netherite_ingot"), "{runtime}: furnace input was not replaced: {furnace}")
+    assert(furnace.contains("cooking_time_spent: 0") and furnace.contains("cooking_total_time: 200"), "{runtime}: the replacement retained the old cooking progress or duration: {furnace}")
+
     rig.console("setblock 3 -60 0 minecraft:barrel")
     rig.tick()
     let before_move = kept_count(rig, at)
-    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 0 }, 6))
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 0 }, 7))
     rig.tick()
-    assert(lines(mut rig) == ["opened 3 -60 0 27 0 denied"], "{runtime}: allowing handler did not teleport")
+    assert(lines(mut rig) == ["opened 3 -60 0 27 0 ok"], "{runtime}: allowing handler did not teleport")
     let moved = answer(mut rig, "data get entity Steve Pos[0]")
     assert(moved.contains("12.5"), "{runtime}: allowing handler did not move Steve: {moved}")
     check_open_packets(rig, at, before_move, false, runtime, require_sync: false)
@@ -982,23 +1217,28 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     rig.tick()
     rig.accept_pending(at)
 
-    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Tags:["opencart"],Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}"#)
+    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Tags:["opencart"],Items:[{Slot:1b,id:"minecraft:barrier",count:1}]}"#)
     rig.tick()
     let cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
     let before_cart = kept_count(rig, at)
     rig.send(at, packet(ServerboundInteract { entity_id: cart, hand: 0, rest: [0u8, 0u8] }, State.Play))
     rig.tick()
-    assert(lines(mut rig) == ["opened entity 27 1 denied"], "{runtime}: did not read the entity snapshot")
+    assert(lines(mut rig) == ["opened entity 27 1 ok"], "{runtime}: did not read the entity inventory")
     check_open_packets(rig, at, before_cart, true, runtime)
+    let cart_items = answer(mut rig, "data get entity @e[tag=opencart,limit=1] Items")
+    assert(cart_items.contains("minecraft:netherite_ingot") and cart_items.contains("minecraft:barrier"), "{runtime}: accepted entity inventory write: {cart_items}")
     rig.console("kill @e[tag=opencart]")
-    rig.console("summon minecraft:chest_minecart 0.5 -60 2.5")
+    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Tags:["cancelcart"],LootTable:"minecraft:chests/abandoned_mineshaft",LootTableSeed:42L}"#)
     rig.tick()
     let empty_cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
     let before_empty = kept_count(rig, at)
     rig.send(at, packet(ServerboundInteract { entity_id: empty_cart, hand: 0, rest: [0u8, 0u8] }, State.Play))
     rig.tick()
-    assert(lines(mut rig) == ["opened entity 27 0 denied"], "{runtime}: cancelled minecart callback")
+    let cart_heard = lines(mut rig)
+    assert(cart_heard.len() == 1 and cart_heard[0].starts_with("opened entity 27 ") and not cart_heard[0].contains("27 0 ") and cart_heard[0].ends_with(" ok"), "{runtime}: cancelled minecart callback did not see generated loot: {cart_heard}")
     check_open_packets(rig, at, before_empty, false, runtime)
+    let kept_cart = answer(mut rig, "data get entity @e[tag=cancelcart,limit=1] Items")
+    assert(kept_cart.contains("id:") and not kept_cart.contains("minecraft:netherite_ingot"), "{runtime}: later cancellation changed generated entity loot: {kept_cart}")
 
     rig.console("effect give Steve minecraft:hero_of_the_village 60 0")
     rig.console(#"summon villager 1.5 -60 1.5 {Tags:["shop"],NoAI:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{Recipes:[{buy:{id:"minecraft:wheat",count:20},sell:{id:"minecraft:emerald",count:1},specialPrice:2}]}}"#)
@@ -1068,7 +1308,7 @@ fn gems_merchant(rig: mut Rig, at: usize) -> List<String> {
     return gems_command(mut rig, at, "gemsmerchant")
 }
 
-fn gems_command(rig: mut Rig, at: usize, name: str) -> List<String> {
+fn gems_command(rig: mut Rig, at: usize, name: String) -> List<String> {
     var command = Writer.new()
     command.string(name, 256)
     rig.send(at, named(String("chat_command"), command))
@@ -1079,6 +1319,36 @@ fn gems_command(rig: mut Rig, at: usize, name: str) -> List<String> {
         if not said.is_empty() { break }
     }
     return said
+}
+
+fn close_crafter(rig: mut Rig, at: usize, runtime: String) {
+    rig.console(#"setblock 3 -60 3 minecraft:crafter{Items:[{Slot:4b,id:"minecraft:coal",count:2},{Slot:7b,id:"minecraft:stick",count:3}]}"#)
+    rig.console("tp Steve 2.25 -60 1.5")
+    rig.tick()
+    rig.accept_pending(at)
+    let grid = answer(mut rig, "data get block 3 -60 3 Items")
+    let inventory = answer(mut rig, "data get entity Steve Inventory")
+    assert(grid.contains("minecraft:coal") and grid.contains("minecraft:stick") and inventory.contains("minecraft:glass_bottle"))
+    _ = lines(mut rig)
+    let before = kept_count(rig, at)
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 3 }, 4))
+    rig.tick()
+    let id = rig.clients[at].container
+    let opened = lines(mut rig)
+    assert(id != 0 and opened == ["crafter open 9"], "{runtime}: wrong crafter open: {opened}")
+    var client = vanilla_client()
+    let shown = seen(mut client, rig, at, before, "crafter", id)
+    assert(shown.slots.len() == 46 and shown.cursor == none, "{runtime}: wrong crafter menu")
+    let preview = shown.slots[45].copy() ?? panic("missing crafter result")
+    assert(field(preview, "id") == some(Tag.Str(String("minecraft:torch"))) and field(preview, "count") == some(Tag.Int(4)), "{runtime}: wrong crafter preview")
+    send_close(mut rig, at, id)
+    let closed = lines(mut rig)
+    assert(closed == ["crafter close 9"], "{runtime}: wrong crafter close: {closed}")
+    send_close(mut rig, at, id)
+    assert(lines(mut rig).is_empty(), "{runtime}: duplicate crafter close")
+    assert(answer(mut rig, "data get block 3 -60 3 Items") == grid, "{runtime}: closing changed the crafter")
+    assert(answer(mut rig, "data get entity Steve Inventory") == inventory, "{runtime}: closing gave the player an item")
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "{runtime}: closing dropped an item")
 }
 
 fn exercise_containers(dir: String, runtime: String) {
@@ -1092,12 +1362,222 @@ fn exercise_containers(dir: String, runtime: String) {
     rig.console(String("gamemode survival Steve"))
     rig.console(String("item replace entity Steve weapon.mainhand with minecraft:glass_bottle"))
     rig.tick()
+    close_crafter(mut rig, at, runtime)
     open_containers(mut rig, at, runtime)
     stopped(mut rig)
 }
 
-fn exercise_virtual_menus(dir: String, runtime: String) {
-    let scene = join(dir.copy(), "virtual-menus")
+// The handoff closes menus once, then saves. Check the player's actual file
+// before a second close, a disconnect or shutdown could hide a cursor loss.
+fn menu_saved_inventory(folder: String, full: bool, restored: bool, peer: bool = false) {
+    let id = GameProfile.offline(if peer { String("Alex") } else { String("Steve") }).id.to_string()
+    var acc = Accounter.unlimited()
+    let root = read_gzipped(read("{folder}/players/data/{id}.dat")!, mut acc)!
+    if let _ = root.find(String("calcite:pending_returns")) { panic("unexpected pending menu return") }
+    let Tag.List(contents) = root["Inventory"] else panic("no saved inventory")
+    let slots = if full { 36usize } else if restored { 2usize } else { 1usize }
+    assert(contents.len() == slots, "saved {contents.len()} stacks, expected {slots}")
+    var previous = -1
+    for entry in contents {
+        let Tag.Compound(stack) = entry else panic("invalid saved inventory")
+        let Tag.Byte(index) = stack["Slot"] else panic("unslotted stack")
+        let at = i32(index)
+        assert(at > previous and at < 36 and (previous >= 0 or at == 0), "unexpected saved slot {at}")
+        previous = at
+        let (kind, count) = if at == 0 { ("minecraft:diamond", 2) } else if full { ("minecraft:dirt", 64) } else { ("minecraft:stone", if peer { 3 } else { 4 }) }
+        assert(stack["id"] == Tag.Str(String(kind)) and stack["count"] == Tag.Int(count), "wrong stack at {at}")
+    }
+}
+
+fn menu_shutdown_drop(folder: String) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var reports = List<Entry>()
+    var regions = RegionStorage.new("{folder}/dim0/entities", false)
+    let stored = regions.read_stored(pos, mut reports)! else panic("missing shutdown entity chunk")
+    regions.close()!
+    let Tag.Compound(root) = unpack_root(pos, stored, mut reports)!! else panic("missing shutdown entity root")
+    let chunk = EntityChunk.read(pos, root, mut reports)
+    assert(not chunk.failed)
+    var drops = 0
+    for e in chunk.entities {
+        if e.tag["id"] != Tag.Str("minecraft:item") { continue }
+        let Tag.Compound(stack) = e.tag["Item"] else panic("missing dropped item")
+        assert(stack["id"] == Tag.Str("minecraft:stone") and stack["count"] == Tag.Int(4), "wrong shutdown drop")
+        drops += 1
+    }
+    assert(drops == 1, "saved {drops} cursor drops at shutdown")
+}
+
+fn menu_restart_open(rig: mut Rig, at: usize, z: i32, seq: i32) {
+    let before = rig.clients[at].container
+    rig.send(at, use_on(BlockPos { x: 2, y: -60, z: z }, seq))
+    rig.tick()
+    let id = rig.clients[at].container
+    assert(id > 0 and id != before and lines(mut rig).is_empty(), "virtual menu did not open")
+    if z == 3 {
+        var rename = Writer.new()
+        rename.string("Display", 50)
+        rig.send(at, named("rename_item", rename))
+        rig.tick()
+        assert(lines(mut rig).is_empty(), "renaming a virtual anvil changed its menu")
+    }
+    // GEMS only reports the click with both the fake gold and four real stone.
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(id, state, 0i16, 0i8, 0))
+    rig.tick()
+    let size = [63, 39, 41][usize.wrap(z - 2)]
+    let got = lines(mut rig)
+    assert(got == ["virtual click {size} 0 0 0"], "lost cursor before restart: {got}")
+}
+
+fn menu_take_stone(rig: mut Rig, at: usize, c: Vanilla) {
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond 2")
+    rig.console("item replace entity Steve hotbar.7 with minecraft:stone 4")
+    rig.tick()
+    let state = rig.clients[at].state_id
+    rig.send(at, click(c, state, 43i16, none, some(parse(#"{id:"minecraft:stone",count:4}"#)!)))
+    rig.tick()
+    _ = lines(mut rig)
+}
+
+// A virtual close left four stone on the inventory cursor. The physical
+// double chest has its own menu and must not forget the inventory cursor.
+fn menu_double_chest(rig: mut Rig, at: usize, folder: String) {
+    rig.console(#"setblock 3 -60 2 chest[facing=north,type=left]{Items:[{Slot:17b,id:"minecraft:emerald",count:3}]}"#)
+    rig.console(#"setblock 4 -60 2 chest[facing=north,type=right]{Items:[{Slot:0b,id:"minecraft:iron_ingot",count:5}]}"#)
+    rig.tick()
+    let first = answer(mut rig, "data get block 4 -60 2 Items")
+    let second = answer(mut rig, "data get block 3 -60 2 Items")
+    assert(first.contains("minecraft:iron_ingot") and second.contains("minecraft:emerald"))
+    let before = rig.clients[at].container
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 5))
+    rig.tick()
+    let id = rig.clients[at].container
+    assert(id > 0 and id != before and lines(mut rig).is_empty(), "double chest did not open")
+
+    // Right half first. The left half's slot 17 is raw slot 44. GEMS
+    // denies this swap. An ordinary number key on the right still works.
+    let shown = rig.clients[at].state_id
+    rig.send(at, click_slot(id, shown, 44i16, 0i8, 2))
+    rig.tick()
+    assert(lines(mut rig) == ["inventory click 90 44 0 2 true denied"], "double chest click was not cancelled")
+    assert(answer(mut rig, "data get block 3 -60 2 Items") == second)
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(id, state, 0i16, 0i8, 2))
+    rig.tick()
+    assert(answer(mut rig, "data get block 4 -60 2 Items").contains("minecraft:diamond"))
+    assert(answer(mut rig, "data get entity Steve SelectedItem").contains("minecraft:iron_ingot"))
+    // Vanilla still applies a real chest click carrying an old revision.
+    rig.send(at, click_slot(id, state, 0i16, 0i8, 2))
+    rig.tick()
+    assert(lines(mut rig).is_empty())
+    assert(answer(mut rig, "data get block 4 -60 2 Items") == first)
+    assert(answer(mut rig, "data get block 3 -60 2 Items") == second)
+    assert(answer(mut rig, "data get entity Steve SelectedItem").contains("minecraft:diamond"))
+    rig.server.close_screens_for_restart()
+    assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+    menu_saved_inventory(folder, false, true)
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "extra item after chest close")
+}
+
+fn menu_restart(rig: mut Rig, at: usize, c: Vanilla, folder: String, runtime: String) {
+    make_dir_all("{folder}/players/data")!
+    rig.server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+
+    menu_double_chest(mut rig, at, folder)
+    menu_take_stone(mut rig, at, c)
+
+    // Replacing a virtual anvil with a chest preserves the cursor too.
+    menu_restart_open(mut rig, at, 3, 6)
+    menu_restart_open(mut rig, at, 2, 7)
+    for _ in 0..2 {
+        rig.server.close_screens_for_restart()
+        assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+        menu_saved_inventory(folder, false, true)
+        assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "restart also dropped the cursor")
+    }
+
+    // With no free slot the same stack must go to the world exactly once.
+    menu_take_stone(mut rig, at, c)
+    for i in 1..9 {
+        rig.console_fast("item replace entity Steve hotbar.{i} with minecraft:dirt 64")
+    }
+    for i in 0..27 {
+        rig.console_fast("item replace entity Steve inventory.{i} with minecraft:dirt 64")
+    }
+    rig.tick()
+    menu_restart_open(mut rig, at, 4, 8)
+    for _ in 0..2 {
+        rig.server.close_screens_for_restart()
+        assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+        menu_saved_inventory(folder, true, false)
+        rig.server.rcon(#"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stone",count:4}}]"#)
+        panel_drops(rig.server)
+    }
+
+    // Ordinary shutdown saves the inventory and drops the active cursor.
+    rig.console("kill @e[type=minecraft:item]")
+    rig.tick_n(2)
+    menu_take_stone(mut rig, at, c)
+    menu_restart_open(mut rig, at, 3, 9)
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "leftover cursor drop")
+    stopped(mut rig)
+    menu_saved_inventory(folder, false, false)
+    menu_shutdown_drop(folder)
+    println("{runtime} virtual cursor: restart, full inventory and shutdown saved")
+}
+
+fn send_close(rig: mut Rig, at: usize, id: i32) {
+    var close = Writer.new()
+    close.varint(id)
+    rig.send(at, named(String("container_close"), close))
+    rig.tick()
+}
+
+fn closing_menus(rig: mut Rig, at: usize, runtime: String) {
+    // A cancelled open never installed a menu. Closing the inventory alone is silent.
+    rig.console("setblock 4 -60 1 minecraft:barrel")
+    rig.console("setblock 3 -60 1 minecraft:barrel")
+    rig.tick()
+    let before = kept_count(rig, at)
+    rig.send(at, use_on(BlockPos { x: 4, y: -60, z: 1 }, 22))
+    rig.tick()
+    check_open_packets(rig, at, before, false, runtime)
+    send_close(mut rig, at, 0)
+    assert(lines(mut rig) == ["refused"], "{runtime}: a rejected open generated a close")
+
+    // The contents at close, not at open. A second screen replaces the first.
+    let barrel = BlockPos { x: 3, y: -60, z: 1 }
+    let virtual_pos = BlockPos { x: 2, y: -60, z: 2 }
+    let from = kept_count(rig, at)
+    rig.send(at, use_on(barrel, 23))
+    rig.tick()
+    check_open_packets(rig, at, from, true, runtime)
+    rig.console("item replace block 3 -60 1 container.0 with minecraft:diamond")
+    rig.tick()
+    rig.send(at, use_on(virtual_pos, 24))
+    rig.tick()
+    assert(lines(mut rig) == ["closed 27 minecraft:diamond denied"], "{runtime}: wrong contents on replacement")
+
+    // A different block entity at the same coordinates must not leak its items.
+    rig.send(at, use_on(barrel, 25))
+    rig.tick()
+    assert(lines(mut rig) == ["closed 27 minecraft:gold_ingot denied"], "{runtime}: virtual menu not closed")
+    rig.console("setblock 3 -60 1 minecraft:air")
+    rig.console(#"setblock 3 -60 1 minecraft:barrel{Items:[{Slot:0b,id:"minecraft:emerald",count:1}]}"#)
+    rig.tick()
+    rig.tick()
+    assert(lines(mut rig) == ["closed 27 empty denied"], "{runtime}: replacement leaked into the old menu")
+
+    rig.send(at, use_on(virtual_pos, 26))
+    rig.tick()
+    close_client(mut rig, at)
+    assert(lines(mut rig) == ["closed 27 minecraft:gold_ingot stale_handle", "quit"], "{runtime}: wrong close/quit order")
+}
+
+fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
+    let scene = join(dir.copy(), if drops { "menu-drops" } else { "virtual-menus" })
     copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
     let (started, _, _) = start(scene.copy(), runtime.copy(), true)
     var rig = started
@@ -1121,6 +1601,14 @@ fn exercise_virtual_menus(dir: String, runtime: String) {
     rig.send(at, click(client, initial, 43i16, none, some(stone.copy())))
     rig.tick()
     _ = lines(mut rig)
+    if drops {
+        drop_cases(mut client, mut rig, at, runtime.copy())
+        closing_menus(mut rig, at, runtime)
+        _ = rig.server.take_logs()
+        write(join(scene.copy(), "menus.inputs"), rig.server.take_log())!
+        run_menu_replays(scene, runtime)
+        return
+    }
     let names = packet_names(State.Play, Bound.Clientbound)
     var capture = Writer.new()
     for (z, type_id, own_slots) in [(2, 2u8, 27), (3, 9u8, 3), (4, 17u8, 5)] {
@@ -1148,19 +1636,39 @@ fn exercise_virtual_menus(dir: String, runtime: String) {
             }
         }
         assert(screens == [expect], "{runtime}: screen bytes for type {type_id}: {screens}")
-        for (slot, button, action) in [(0i16, 0i8, 0), (0i16, 0i8, 1), (0i16, 0i8, 2), (-999i16, 0i8, 5), (1i16, 1i8, 5), (-999i16, 2i8, 5)] {
+        // A late click or close for another window must leave this one open.
+        let old_id = if id == 1 { 100 } else { id - 1 }
+        let shown = rig.clients[at].state_id
+        rig.send(at, click_slot(old_id, shown, 0i16, 0i8, 0))
+        var old_close = Writer.new()
+        old_close.varint(old_id)
+        rig.send(at, named(String("container_close"), old_close))
+        rig.tick()
+        assert(lines(mut rig).is_empty() and rig.clients[at].state_id == shown, "{runtime}: stale window changed the menu")
+
+        // Send each packet twice before the next tick. The first uses the
+        // current state. It changes the state even for a cancelled swap, so
+        // the second must resync without firing a second button action
+        // or invalidating the revision sent for the first.
+        for (slot, button, action) in [(0i16, 0i8, 0), (0i16, 0i8, 1), (0i16, 0i8, 2), (0i16, 8i8, 2), (0i16, 40i8, 2), (0i16, 2i8, 3), (0i16, 0i8, 4), (0i16, 1i8, 4), (-999i16, 0i8, 5), (1i16, 1i8, 5), (-999i16, 2i8, 5), (-999i16, 4i8, 5), (1i16, 5i8, 5), (-999i16, 6i8, 5), (0i16, 0i8, 6), (i16.wrap(own_slots + 27), 1i8, 6), (-999i16, 1i8, 0), (0i16, 0i8, 0)] {
             let before = kept_count(rig, at)
             let state = rig.clients[at].state_id
-            rig.send(at, click_slot(id, state, slot, button, action))
+            let submitted = click_slot(id, state, slot, button, action)
+            rig.send(at, submitted.copy())
+            rig.send(at, submitted)
             rig.tick()
-            assert(lines(mut rig) == ["virtual click {own_slots + 36} {slot} {button} {action}"])
+            let clicks = lines(mut rig)
+            assert(clicks == ["virtual click {own_slots + 36} {slot} {button} {action}"], "{runtime}: repeated virtual click: {clicks}")
             let now = rig.clients[at].play_bytes.copy()!
-            var synced = false
+            var synced = 0
+            var latest = state
             for i in before..now.len() {
                 let (kind, bytes) = now[i].copy()
                 if names[usize.wrap(kind)] != "container_set_content" { continue }
                 var rd = Reader.new(bytes)
-                assert(rd.varint()! == id and rd.varint()! != state)
+                assert(rd.varint()! == id)
+                if synced == 0 { latest = (latest + 1) & 32767 }
+                assert(rd.varint()! == latest, "{runtime}: stale click advanced the virtual revision")
                 assert(rd.varint()! == own_slots + 36)
                 for n in 0..own_slots + 36 {
                     let item = read_sent(mut client, mut rd, "virtual menu slot")
@@ -1173,27 +1681,425 @@ fn exercise_virtual_menus(dir: String, runtime: String) {
                     }
                 }
                 assert(read_sent(mut client, mut rd, "virtual menu cursor") == some(stone.copy()))
-                synced = true
+                synced += 1
             }
-            assert(synced, "{runtime}: virtual click did not resync")
+            assert(synced == 2 and rig.clients[at].state_id == latest, "{runtime}: expected both virtual replies, got {synced}")
+        }
+        // The next distinct click can arrive before the duplicate's reply.
+        let current = rig.clients[at].state_id
+        rig.send(at, click_slot(id, current, 0i16, 0i8, 0))
+        rig.send(at, click_slot(id, current, 0i16, 0i8, 0))
+        rig.send(at, click_slot(id, (current + 1) & 32767, 1i16, 0i8, 0))
+        rig.tick()
+        let actions = lines(mut rig)
+        assert(actions == ["virtual click {own_slots + 36} 0 0 0", "virtual click {own_slots + 36} 1 0 0"], "lost a later click: {actions}")
+        assert(rig.clients[at].state_id == ((current + 2) & 32767))
+        // Reject invalid swaps, drag stages and action IDs even with a
+        // current state. No callback or virtual button may run for them.
+        for (slot, button, action) in [(0i16, 9i8, 2), (0i16, 0i8, 5), (-999i16, 1i8, 5), (0i16, 3i8, 5), (0i16, 0i8, 7), (-2i16, 0i8, 0)] {
+            let state = rig.clients[at].state_id
+            rig.send(at, click_slot(id, state, slot, button, action))
+            rig.tick()
+            assert(lines(mut rig).is_empty(), "invalid virtual click reached a plugin: {slot} {button} {action}")
+            assert(rig.clients[at].state_id == ((state + 1) & 32767), "invalid click was not resynced")
         }
         let before_close = kept_count(rig, at)
         var close = Writer.new()
         close.varint(id)
+        let last = rig.clients[at].state_id
         rig.send(at, named(String("container_close"), close))
+        rig.send(at, click_slot(id, last, 0i16, 0i8, 0))
         rig.tick()
+        let heard = lines(mut rig)
+        assert(heard == ["closed {own_slots} minecraft:gold_ingot denied"], "{runtime}: stale click or wrong close event: {heard}")
         let returned = seen(mut client, rig, at, before_close, "closed virtual menu")
+        assert(field(returned.slots[36].copy()!, "id") == some(Tag.Str(String("minecraft:diamond"))) and field(returned.slots[36].copy()!, "count") == some(Tag.Int(2)))
         assert(returned.cursor == some(stone.copy()) and returned.slots[43] == none, "{runtime}: close lost or duplicated the cursor")
     }
     if let path = variable("CALCITE_VIRTUAL_MENU_CAPTURE") { write(path, capture.into_bytes())! }
     _ = rig.server.take_logs()
     write(join(scene.copy(), "menus.inputs"), rig.server.take_log())!
-    stopped(mut rig)
+    // Leave the drop and close fixture's event filter for the restart checks.
+    rig.console("tp Steve 2.5 -60 1.625")
+    rig.accept_pending(at)
+    menu_restart(mut rig, at, client, join(scene.copy(), "world"), runtime)
+    run_menu_replays(scene, runtime)
+}
+
+fn run_menu_replays(scene: String, runtime: String) {
     for workers in [1usize, 4usize] {
         let replay = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", scene.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", runtime.copy()).env("CALCITE_VIRTUAL_MENU_REPLAY", "{workers}").output()!
         assert(replay.status.success(), "{runtime}: {replay.text()}{replay.error_text()}")
         print(replay.text())
     }
+}
+
+fn drop_action(action: i32) -> List<u8> {
+    return packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play)
+}
+
+fn expect_drop(rig: mut Rig, expected: String) {
+    let notices = lines(mut rig)
+    assert(notices == [expected.copy()], "expected {expected}, got {notices}")
+}
+
+fn drop_click(rig: mut Rig, at: usize, menu: i32, slot: i16, button: i8, mode: i32) {
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(menu, state, slot, button, mode))
+}
+
+// Ctrl+Q loops over merchant output. Reroll either on the first offer or
+// just after one trade has committed. Only committed payment may disappear.
+fn changed_merchant_drop(rig: mut Rig, at: usize, runtime: String) {
+    rig.console("tp Steve 4.25 -60 1.5")
+    rig.tick()
+    rig.accept_pending(at)
+    for (product, paid) in [("gold_nugget", 0), ("iron_nugget", 2)] {
+        let label = "drop_{product}"
+        rig.console("kill @e[type=minecraft:item]")
+        rig.console("clear Steve")
+        rig.console("item replace entity Steve hotbar.0 with minecraft:stick 4")
+        rig.console(#"summon villager 3.5 -60 1.5 {Tags:["#{label}"],NoAI:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{Recipes:[{buy:{id:"minecraft:stick",count:2},sell:{id:"minecraft:#{product}",count:1},maxUses:12,xp:0,rewardExp:0b}]}}"#)
+        rig.tick()
+        let trader = tagged_entity(rig, label.copy()).id
+        rig.send(at, packet(ServerboundInteract { entity_id: trader, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        rig.tick()
+        let menu = rig.clients[at].container
+        assert(menu != 0, "{runtime}: no trade menu")
+        // The three trade slots precede the player's 27 main and 9 hotbar slots.
+        drop_click(mut rig, at, menu, 30i16, 0i8, 0)
+        rig.tick()
+        drop_click(mut rig, at, menu, 0i16, 0i8, 0)
+        rig.tick()
+        let prior = lines(mut rig)
+        assert(prior.is_empty(), "{runtime}: trade setup: {prior}")
+        drop_click(mut rig, at, menu, 2i16, 1i8, 4)
+        rig.tick()
+        let calls = lines(mut rig)
+        if paid == 0 {
+            assert(calls == ["rerolled during drop"], "{runtime}: first trade: {calls}")
+        } else {
+            assert(calls == ["first trade", "rerolled during drop"], "{runtime}: second trade: {calls}")
+        }
+        let rolled = answer(mut rig, "data get entity @e[tag={label},limit=1] Offers.Recipes")
+        assert(rolled.contains("minecraft:emerald") and not rolled.contains("minecraft:{product}"), "{runtime}: offers were rolled back: {rolled}")
+        send_close(mut rig, at, menu)
+        let left = 4 - paid
+        let funds = answer(mut rig, "data get entity Steve Inventory")
+        assert(funds.contains("minecraft:stick") and funds.contains("count: {left}"), "{runtime}: wrong trade cost: {funds}")
+        let ground = answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item")
+        if paid == 0 {
+            assert(not ground.contains("minecraft:{product}"), "{runtime}: replaced offer spawned: {ground}")
+        } else {
+            assert(ground.contains("minecraft:{product}") and not ground.contains("count: 2"), "{runtime}: wrong trade output: {ground}")
+            let count = answer(mut rig, "execute if entity @e[type=minecraft:item]")
+            assert(count.ends_with(": 1"), "{runtime}: expected one committed item: {count}")
+        }
+        // Move the trader out of reach without invoking the zombie death fixture.
+        rig.console("tp @e[tag={label}] 12.5 -60 12.5")
+        rig.tick()
+    }
+    rig.console("tp Steve 2.5 -60 1.5")
+    rig.tick()
+    rig.accept_pending(at)
+    rig.console("kill @e[type=minecraft:item]")
+    rig.console("clear Steve")
+    rig.tick()
+    println("{runtime} rejected stale merchant drops before and after one committed trade")
+}
+
+// Continue the recorded scene with the same client, four stone on the cursor
+// and two diamonds in slot zero. The same packets are compared on both replays.
+fn drop_cases(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    _ = lines(mut rig)
+    let cursor = kept_count(rig, at)
+    drop_click(mut rig, at, 0, -999i16, 1i8, 0)
+    rig.tick()
+    let corrected = seen(mut client, rig, at, cursor, "cancelled cursor drop")
+    expect_drop(mut rig, String("drop minecraft:stone 1"))
+    assert(corrected.cursor == some(parse(#"{id:"minecraft:stone",count:4}"#)!), "{runtime}: lost cursor on cancellation, packets {corrected.packets}")
+    drop_click(mut rig, at, 0, 43i16, 0i8, 0)
+    rig.tick()
+
+    // The inventory owns the cursor again. A second close would put a
+    // carried stack into the first free slot, so return it to slot 43 first.
+    let duplicate = rig.clients[at].container
+    send_close(mut rig, at, duplicate)
+    assert(lines(mut rig).is_empty(), "{runtime}: duplicate close")
+    assert(saved(mut rig, 7).contains("count: 4"), "{runtime}: cursor stack did not return to hotbar 7")
+
+    // Inventory cancellation comes first. It must not offer the stack too.
+    rig.console("item replace entity Steve hotbar.8 with minecraft:stone 4")
+    rig.tick()
+    drop_click(mut rig, at, 0, 44i16, 0i8, 4)
+    rig.tick()
+    let blocked = lines(mut rig)
+    assert(blocked.len() == 1 and blocked[0].starts_with("inventory click 46 44 "), "{runtime}: cancelled click leaked a drop: {blocked}")
+    drop_click(mut rig, at, 0, 43i16, 1i8, 4)
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:stone 4"))
+    assert(saved(mut rig, 7).contains("count: 4"))
+
+    rig.send(at, packet(ServerboundSetCarriedItem { slot: 7i16 }, State.Play))
+    rig.tick()
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    let held = kept_count(rig, at)
+    rig.send(at, drop_action(DROP_ITEM))
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:stone 1"))
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: item_drop client budget")
+    }
+    let full = seen(mut client, rig, at, held, "cancelled held drop")
+    assert(full.slots[43] == some(parse(#"{id:"minecraft:stone",count:4}"#)!))
+    assert(not answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item").contains("minecraft:stone"))
+
+    // The callback replaced the source slot. Neither a stale debit nor a stale spawn is valid.
+    rig.console("item replace entity Steve hotbar.7 with minecraft:copper_ingot 4")
+    rig.tick()
+    drop_click(mut rig, at, 0, 43i16, 0i8, 4)
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:copper_ingot 1"))
+    let bread = saved(mut rig, 7)
+    assert(bread.contains("minecraft:bread") and bread.contains("count: 2"), "{runtime}: callback write lost: {bread}")
+    assert(not answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item").contains("minecraft:copper_ingot"))
+
+    // An equal replacement still retires the source of the staged debit.
+    rig.console("item replace entity Steve hotbar.7 with minecraft:prismarine_shard 4")
+    rig.tick()
+    for (selected, via_menu) in [(7i16, true), (7i16, false), (0i16, true)] {
+        if selected == 0 {
+            rig.send(at, packet(ServerboundSetCarriedItem { slot: selected }, State.Play))
+            rig.tick()
+        }
+        if via_menu { drop_click(mut rig, at, 0, 43i16, 0i8, 4) }
+        else { rig.send(at, drop_action(DROP_ITEM)) }
+        rig.tick()
+        expect_drop(mut rig, String("drop minecraft:prismarine_shard 1"))
+        let kept = saved(mut rig, 7)
+        assert(kept.contains("minecraft:prismarine_shard") and kept.contains("count: 4"), "{runtime}: equal replacement debited: {kept}")
+        let ground = answer(mut rig, #"data get entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:prismarine_shard"}},limit=1] Item"#)
+        assert(not ground.contains("minecraft:prismarine_shard"), "{runtime}: stale drop escaped: {ground}")
+    }
+
+    // Only the emitted stack changes. Take the original quantity, once.
+    rig.send(at, drop_action(DROP_ALL_ITEMS))
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:diamond 2"))
+    assert(not saved(mut rig, 0).contains("minecraft:diamond"))
+    let result = answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item")
+    assert(result.contains("minecraft:emerald") and result.contains("count: 3"), "{runtime}: wrong emitted stack: {result}")
+
+    rig.console("setblock 3 -60 2 minecraft:chest")
+    rig.console("item replace block 3 -60 2 container.1 with minecraft:stone 5")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 20))
+    rig.tick()
+    let box = rig.clients[at].container
+    assert(box != 0)
+    drop_click(mut rig, at, box, 1i16, 1i8, 4)
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:stone 5"))
+    assert(answer(mut rig, "data get block 3 -60 2 Items").contains("count: 5"))
+    send_close(mut rig, at, box)
+    assert(lines(mut rig) == ["closed 27 empty denied"], "{runtime}: real menu close after cancelled throw")
+
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:bundle[minecraft:bundle_contents=[{id:"minecraft:stone",count:2}]]"#)
+    rig.tick()
+    rig.send(at, use_item(21, 0.0f32, 0.0f32))
+    rig.tick_n(2)
+    expect_drop(mut rig, String("drop minecraft:stone 2"))
+    assert(saved(mut rig, 0).contains("minecraft:stone"))
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:stick 2")
+    rig.tick()
+    // A drop sent just as a virtual menu opens changes its real hotbar.
+    // Even a stale click must see a newer revision for that change.
+    rig.send(at, use_on(BlockPos { x: 2, y: -60, z: 2 }, 22))
+    rig.tick()
+    let menu = rig.clients[at].container
+    let state = rig.clients[at].state_id
+    assert(menu > 0 and lines(mut rig).is_empty())
+    let before_stick = kept_count(rig, at)
+    rig.send(at, drop_action(DROP_ITEM))
+    rig.send(at, click_slot(menu, (state + 32767) & 32767, 0i16, 0i8, 0))
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:stick 1"))
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let updates = rig.clients[at].play_bytes.copy()!
+    var refreshed = false
+    for i in before_stick..updates.len() {
+        let (kind, bytes) = updates[i].copy()
+        if names[usize.wrap(kind)] != "container_set_content" { continue }
+        var rd = Reader.new(bytes)
+        assert(rd.varint()! == menu and rd.varint()! == ((state + 1) & 32767))
+        assert(rd.varint()! == 63)
+        for _ in 0..54 { _ = read_sent(mut client, mut rd, "virtual drop") }
+        let item = read_sent(mut client, mut rd, "hotbar after drop")
+        assert(item == some(parse(#"{id:"minecraft:stick",count:1}"#)!))
+        refreshed = true
+    }
+    assert(refreshed)
+    send_close(mut rig, at, menu)
+    assert(lines(mut rig) == ["closed 27 minecraft:gold_ingot denied"])
+    assert(saved(mut rig, 0).contains("minecraft:stick"))
+    let stick = answer(mut rig, #"data get entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stick"}},limit=1] Item"#)
+    assert(stick.contains("minecraft:stick"), "{runtime}: the unchanged stack was not spawned")
+
+    rig.console("gamemode creative Steve")
+    rig.tick()
+    let inventory = answer(mut rig, "data get entity Steve Inventory")
+    rig.send(at, creative_slot(client, -1i16, parse(#"{id:"minecraft:stone",count:6}"#)!))
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:stone 6"))
+    assert(answer(mut rig, "data get entity Steve Inventory") == inventory)
+    let stones = answer(mut rig, #"data get entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stone"}},limit=1] Item"#)
+    assert(not stones.contains("minecraft:stone"), "{runtime}: a cancelled stack escaped")
+    rig.console("gamemode survival Steve")
+    rig.console("clear Steve")
+    rig.tick()
+    changed_merchant_drop(mut rig, at, runtime.copy())
+    println("{runtime} item drops checked held, cursor, click order, inventory edits, chest, bundle and creative")
+}
+
+// Place logs in an actual crafting grid with ordinary survival clicks.
+fn fill_grid(rig: mut Rig, at: usize, wood: str, count: i32, table: bool = false) -> i32 {
+    send_close(mut rig, at, 0)
+    rig.console("kill @e[type=minecraft:item]")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:{wood}_log {count}")
+    if table { rig.console("setblock 3 -60 2 minecraft:crafting_table") }
+    rig.tick()
+    if table {
+        rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 1))
+        rig.tick()
+    }
+    let menu = if table { rig.clients[at].container } else { 0 }
+    assert(not table or menu != 0, "table did not open")
+    drop_click(mut rig, at, menu, if table { 37i16 } else { 36i16 }, 0i8, 0)
+    rig.tick()
+    drop_click(mut rig, at, menu, 1i16, 0i8, 0)
+    rig.tick()
+    let calls = lines(mut rig)
+    assert(calls.is_empty(), "preview fired a callback for {wood}: {calls}")
+    return menu
+}
+
+fn result_click(rig: mut Rig, at: usize, button: i8, action: i32, expected: List<String>, menu: i32 = 0) -> usize {
+    let before = kept_count(rig, at)
+    drop_click(mut rig, at, menu, 0i16, button, action)
+    rig.tick()
+    let calls = lines(mut rig)
+    assert(calls == expected, "crafting: {calls}, wanted {expected}")
+    return before
+}
+
+fn check_grid(c: mut Vanilla, rig: Rig, at: usize, before: usize, wood: str, count: i32) {
+    let correction = seen(mut c, rig, at, before, "crafting correction")
+    assert(correction.slots[1] == some(parse(#"{id:"minecraft:#{wood}_log",count:#{count}}"#)!), "ingredient {wood}: {correction.slots[1]}")
+    assert(correction.slots[0] == some(parse(#"{id:"minecraft:#{wood}_planks",count:4}"#)!), "result {wood}: {correction.slots[0]}")
+    assert(correction.cursor == none)
+}
+
+fn exercise_crafting(dir: String, runtime: String) {
+    let scene = join(dir.copy(), "crafts")
+    copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
+    let (started, _, _) = start(scene.copy(), runtime.copy(), true)
+    var rig = started
+    _ = rig.server.take_logs()
+    var client = vanilla_client()
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 2.5 -60 1.5")
+    rig.tick()
+    rig.accept_pending(at)
+    _ = lines(mut rig)
+
+    // inventory_click wins before craft_item. A subsequent number key takes it once.
+    _ = fill_grid(mut rig, at, "oak", 1)
+    let earlier = result_click(mut rig, at, 3i8, 2, ["before craft"])
+    check_grid(mut client, rig, at, earlier, "oak", 1)
+    _ = result_click(mut rig, at, 2i8, 2, ["craft minecraft:oak_planks 4"])
+    let swapped = saved(mut rig, 2)
+    assert(swapped.contains("minecraft:oak_planks") and swapped.contains("count: 4"), "{runtime}: swap: {swapped}")
+
+    _ = fill_grid(mut rig, at, "birch", 2)
+    let cancelled = result_click(mut rig, at, 0i8, 0, ["craft minecraft:birch_planks 4"])
+    check_grid(mut client, rig, at, cancelled, "birch", 2)
+
+    // A different cursor cannot collect this output. A matching cursor can
+    // take the original planks, but cannot merge the substituted emeralds.
+    _ = fill_grid(mut rig, at, "spruce", 1)
+    for (item, calls) in [("stone", 0), ("spruce_planks", 1)] {
+        rig.console("item replace entity Steve hotbar.1 with minecraft:{item} 2")
+        rig.tick()
+        drop_click(mut rig, at, 0, 37i16, 0i8, 0)
+        rig.tick()
+        var expected = List<String>()
+        if calls == 1 { expected.push("craft minecraft:spruce_planks 4") }
+        let prior = result_click(mut rig, at, 0i8, 0, expected)
+        if calls == 1 {
+            let kept = seen(mut client, rig, at, prior, "cursor did not fit")
+            assert(kept.cursor == some(parse(#"{id:"minecraft:spruce_planks",count:2}"#)!) and kept.slots[1] != none)
+        }
+        drop_click(mut rig, at, 0, 37i16, 0i8, 0)
+        rig.tick()
+    }
+    let changed = result_click(mut rig, at, 1i8, 0, ["craft minecraft:spruce_planks 4"])
+    let out = seen(mut client, rig, at, changed, "replaced craft")
+    assert(out.cursor == some(parse(#"{id:"minecraft:emerald",count:3}"#)!) and out.slots[1] == none and out.slots[0] == none)
+
+    _ = fill_grid(mut rig, at, "spruce", 3)
+    let repeated = "craft minecraft:spruce_planks 4"
+    _ = result_click(mut rig, at, 0i8, 1, [String(repeated), String(repeated), String(repeated)])
+    let moved = saved(mut rig, 8)
+    assert(moved.contains("minecraft:emerald") and moved.contains("count: 9"), "{runtime}: edited shift: {moved}")
+
+    // A late veto discards the whole private plan, including previous results.
+    _ = fill_grid(mut rig, at, "acacia", 3)
+    let stopped_at = result_click(mut rig, at, 0i8, 1, ["craft minecraft:acacia_planks 4", "craft minecraft:acacia_planks 4"])
+    check_grid(mut client, rig, at, stopped_at, "acacia", 3)
+    assert(not saved(mut rig, 8).contains("minecraft:acacia_planks"))
+
+    // Writes made by a handler survive a discarded plan.
+    _ = fill_grid(mut rig, at, "jungle", 1)
+    let stale = result_click(mut rig, at, 0i8, 0, ["craft minecraft:jungle_planks 4"])
+    check_grid(mut client, rig, at, stale, "jungle", 1)
+    assert(saved(mut rig, 7).contains("minecraft:bread"))
+
+    // A thrown replacement still passes through item_drop. Its veto includes
+    // every staged input, never the live inventory edited by a handler.
+    _ = fill_grid(mut rig, at, "dark_oak", 2)
+    let denied = result_click(mut rig, at, 1i8, 4, ["craft minecraft:dark_oak_planks 4", "craft minecraft:dark_oak_planks 4", "drop minecraft:stone 2"])
+    check_grid(mut client, rig, at, denied, "dark_oak", 2)
+    assert(not answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item").contains("minecraft:stone"))
+    _ = fill_grid(mut rig, at, "oak", 2)
+    _ = result_click(mut rig, at, 1i8, 4, ["craft minecraft:oak_planks 4", "craft minecraft:oak_planks 4", "drop minecraft:oak_planks 4", "drop minecraft:oak_planks 4"])
+
+    // No transfer at all with a full inventory. One place then accepts one
+    // plank and vanilla discards the overflow as a single three-plank entity.
+    _ = fill_grid(mut rig, at, "oak", 1)
+    for n in 0..9 { rig.console("item replace entity Steve hotbar.{n} with minecraft:cobblestone 64") }
+    for n in 0..27 { rig.console("item replace entity Steve inventory.{n} with minecraft:cobblestone 64") }
+    rig.tick()
+    _ = result_click(mut rig, at, 0i8, 1, [])
+    rig.console("item replace entity Steve hotbar.8 with minecraft:oak_planks 63")
+    rig.tick()
+    _ = result_click(mut rig, at, 0i8, 1, ["craft minecraft:oak_planks 4"])
+    assert(saved(mut rig, 8).contains("count: 64"))
+    let rest = answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item")
+    assert(rest.contains("minecraft:oak_planks") and rest.contains("count: 3"), "{runtime}: partial shift: {rest}")
+
+    let table = fill_grid(mut rig, at, "spruce", 2, true)
+    _ = result_click(mut rig, at, 0i8, 1, [String(repeated), String(repeated)], table)
+    let crafted = saved(mut rig, 8)
+    assert(crafted.contains("minecraft:emerald") and crafted.contains("count: 6"), "{runtime}: table: {crafted}")
+    send_close(mut rig, at, table)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(scene.copy(), "menus.inputs"), rig.server.take_log())!
+    run_menu_replays(scene, runtime)
 }
 
 fn replay_virtual_menus(scene: String, runtime: String, workers: usize) {
@@ -1205,8 +2111,984 @@ fn replay_virtual_menus(scene: String, runtime: String, workers: usize) {
     _ = replay.take_logs()
     let report = replay.replay_all()
     assert(report.same(), report.to_string())
-    println("{runtime} virtual menus, {workers} workers: {report.to_string()}")
+    let name = if scene.ends_with("crafts") { "crafts" } else if scene.ends_with("menu-drops") { "item drops" } else { "virtual menus" }
+    println("{runtime} {name}, {workers} workers: {report.to_string()}")
     if let d = mut replay.driver.value { d.host.shutdown() }
+}
+
+const PANEL: str = #"
+import calcite.{AbiError, Inventory, LOG_LEVEL_INFO, Player, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_STALE_HANDLE}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "panel")
+pub struct Panel {
+    show: ShowPanel
+    stale: OldPanel
+    changed: MenuChanged
+    followup: CheckPending
+    observe: ObserveOpen
+}
+
+// An open listener need not have a corresponding close listener.
+@on("container_open")
+pub fn observe_open(ctx: RegionCtx, event: Event) ! AbiError {
+    let raw = event.get<u64>("inventory") else fail AbiError { code: -1 }
+    if (try ctx.inventory_size(Inventory { raw: raw })) == 36 {
+        try ctx.log(LOG_LEVEL_INFO, "attempted open after teleport")
+    }
+}
+
+fn icon(enabled: bool) -> List<u8> {
+    let item = if enabled { "redstone_torch" } else { "lever" }
+    let value = if enabled { "ON" } else { "OFF" }
+    let tag = parse_snbt("\{id:'minecraft:{item}',count:1,components:\{'minecraft:custom_name':\{text:'Feedback - {value}',bold:true,color:'aqua',italic:false\}\}\}")!
+    return to_bytes(tag)
+}
+
+fn present(ctx: RegionCtx, player: Player, which: i32) ! AbiError {
+    let name = if which == 1 { "minecraft:generic_9x2" } else if which == 6 { "minecraft:generic_9x4" } else { "minecraft:generic_9x3" }
+    let menu = try ctx.id_resolve(REGISTRY_MENU, String(name))
+    let top = try ctx.inventory_open_virtual(player, menu, to_bytes(Tag.String(String("Controls"))))
+    if which == 4 {
+        try ctx.inventory_set(top, 13, icon(false))
+        return
+    }
+    let key = if which == 0 or which == 6 { 0i64 } else if which == 3 { 73i64 } else if which == 5 { 74i64 } else if which < 0 { 4294967297i64 - i64(which) } else { 4294967297i64 }
+    let view = try ctx.inventory_track_virtual(top, key)
+    if view <= 0 { fail AbiError { code: -1 } }
+    let err(again) = ctx.inventory_track_virtual(top, 7) else fail AbiError { code: -1 }
+    if again.code != STATUS_CONFLICT { fail again }
+    try ctx.inventory_set(top, 13, icon(false))
+    if which != 1 {
+        try ctx.inventory_set(top, 22, to_bytes(parse_snbt("\{id:'minecraft:barrier',count:1\}")!))
+    }
+    try ctx.log(LOG_LEVEL_INFO, "pending {view} {key}")
+}
+
+@command("board")
+pub fn show_panel(ctx: RegionCtx, src: Source, which: i32) ! Text {
+    let player = src.player() else fail Text.plain("Player required")
+    if let err(e) = present(ctx, player, which) { fail Text.plain("Open failed {e.code}") }
+}
+
+@command("oldpanel")
+pub fn old_panel(ctx: RegionCtx, src: Source, token: String) ! Text {
+    let player = src.player() else fail Text.plain("Player required")
+    let view = i64.parse(token) else fail Text.plain("Missing view")
+    let err(edit) = ctx.inventory_edit_virtual(player, view) else fail Text.plain("Edited a stale view")
+    let err(close) = ctx.inventory_close_virtual(player, view) else fail Text.plain("Closed a stale view")
+    if edit.code != STATUS_STALE_HANDLE or close.code != STATUS_STALE_HANDLE {
+        fail Text.plain("Unexpected stale status {edit.code} {close.code}")
+    }
+    if let err(_) = ctx.log(LOG_LEVEL_INFO, "stale {view}") { fail Text.plain("Log failed") }
+}
+
+fn stack_id(ctx: RegionCtx, inventory: Inventory, slot: u32) -> String ! AbiError {
+    let bytes = try ctx.inventory_get(inventory, slot)
+    let Tag.Compound(stack) = try from_bytes(bytes) else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+    return id.copy()
+}
+
+@on("virtual_menu")
+pub fn menu_changed(ctx: RegionCtx, event: Event) ! AbiError {
+    let Tag.Long(view) = event.fields["view"] else fail AbiError { code: -1 }
+    let Tag.Long(key) = event.fields["key"] else fail AbiError { code: -1 }
+    let Tag.Int(phase) = event.fields["phase"] else fail AbiError { code: -1 }
+    let Tag.Int(size) = event.fields["size"] else fail AbiError { code: -1 }
+    let Tag.String(uuid) = event.fields["uuid"] else fail AbiError { code: -1 }
+    let live = event.player("player") != none
+    if let p = event.player("player") {
+        let viewer_name = try ctx.player_name(p)
+        if viewer_name != "Steve" and not (viewer_name == "Alex" and key == 0) { fail AbiError { code: -1 } }
+        if phase == 2 and key > 4294967297i64 {
+            // Closing the first view must not release the second view's pending edit.
+            let peer = try ctx.player_by_name("Alex")
+            let err(close) = ctx.inventory_close_virtual(peer, key - 4294967297i64) else fail AbiError { code: -1 }
+            if close.code != STATUS_CONFLICT { fail close }
+            try ctx.log(LOG_LEVEL_INFO, "pending peer")
+        }
+        if phase == 2 and key == 73 {
+            var to = try ctx.player_location(p)
+            to.x = 4.5
+            try ctx.player_teleport(p, to)
+        }
+        if phase == 2 and (viewer_name == "Alex" or key == 74) { try present(ctx, p, 0) }
+    }
+    if phase != 1 {
+        try ctx.log(LOG_LEVEL_INFO, "phase {phase} {view} {key} {size} {uuid} {live}")
+        return
+    }
+    let player = event.player("player") else fail AbiError { code: -1 }
+    let Tag.Int(slot) = event.fields["slot"] else fail AbiError { code: -1 }
+    let Tag.Int(button) = event.fields["button"] else fail AbiError { code: -1 }
+    let Tag.Int(action) = event.fields["action"] else fail AbiError { code: -1 }
+    let Tag.Compound(cursor) = event.fields["carried"] else fail AbiError { code: -1 }
+    let expected_count = if (try ctx.player_name(player)) == "Alex" { 3 } else { 4 }
+    if cursor["id"] != Tag.String(String("minecraft:stone")) or cursor["count"] != Tag.Int(expected_count) {
+        fail AbiError { code: -1 }
+    }
+    let Tag.Long(raw) = event.fields["inventory"] else fail AbiError { code: -1 }
+    let snapshot = Inventory { raw: u64.wrap(raw) }
+    if (try ctx.inventory_size(snapshot)) != 63 or (try stack_id(ctx, snapshot, 54)) != "minecraft:diamond" {
+        fail AbiError { code: -1 }
+    }
+    let err(read_only) = ctx.inventory_set(snapshot, 13, []) else fail AbiError { code: -1 }
+    if read_only.code != STATUS_DENIED { fail read_only }
+    try ctx.log(LOG_LEVEL_INFO, "click {view} {key} {size} {uuid} {slot} {button} {action}")
+    if slot == 13 and action == 0 and (button == 0 or button == 1) {
+        let before = try stack_id(ctx, snapshot, 13)
+        let top = try ctx.inventory_edit_virtual(player, view)
+        if (try ctx.inventory_size(top)) != size or (try stack_id(ctx, top, 13)) != before {
+            fail AbiError { code: -1 }
+        }
+        let on_now = before == "minecraft:lever"
+        try ctx.inventory_set(top, 13, icon(on_now))
+        let updated = if on_now { "minecraft:redstone_torch" } else { "minecraft:lever" }
+        if (try stack_id(ctx, top, 13)) != updated or (try stack_id(ctx, snapshot, 13)) != before {
+            fail AbiError { code: -1 }
+        }
+    } else if slot == 10 and action == 0 {
+        let top = try ctx.inventory_edit_virtual(player, view)
+        try ctx.inventory_set(top, 13, icon(false))
+        if (try stack_id(ctx, top, 13)) != "minecraft:lever" { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "staged edit before fault")
+        fail AbiError { code: -1 }
+    } else if slot == 11 and action == 0 {
+        let top = try ctx.inventory_edit_virtual(player, view)
+        try ctx.inventory_set(top, 13, icon(false))
+        // Handle the failure and return normally. The first write must also
+        // roll back, both for a bottom slot and for invalid item data.
+        if button == 0 {
+            let err(bad) = ctx.inventory_set(top, 27, []) else fail AbiError { code: -1 }
+            if bad.code != STATUS_BAD_ARGUMENT { fail bad }
+        } else {
+            let err(_) = ctx.inventory_set(top, 12, [1u8]) else fail AbiError { code: -1 }
+        }
+        // A later successful write must not clear the earlier error.
+        try ctx.inventory_set(top, 14, icon(true))
+    } else if slot == 22 and action == 0 and button == 0 {
+        try ctx.inventory_close_virtual(player, view)
+        if key > 4294967297i64 {
+            let peer = try ctx.player_by_name("Alex")
+            let other = try ctx.inventory_edit_virtual(peer, key - 4294967297i64)
+            try ctx.inventory_set(other, 13, icon(false))
+        }
+    }
+}
+@on("virtual_menu", priority: Priority.Late)
+pub fn check_pending(ctx: RegionCtx, event: Event) ! AbiError {
+    let Tag.Int(phase) = event.fields["phase"] else fail AbiError { code: -1 }
+    if phase != 1 { return }
+    let Tag.Int(action) = event.fields["action"] else fail AbiError { code: -1 }
+    if action != 0 { return }
+    let Tag.Int(slot) = event.fields["slot"] else fail AbiError { code: -1 }
+    let Tag.Int(button) = event.fields["button"] else fail AbiError { code: -1 }
+    let Tag.Long(view) = event.fields["view"] else fail AbiError { code: -1 }
+    let player = event.player("player") else fail AbiError { code: -1 }
+    if slot == 13 or (slot == 22 and button == 0) {
+        let err(edit) = ctx.inventory_edit_virtual(player, view) else fail AbiError { code: -1 }
+        let err(close) = ctx.inventory_close_virtual(player, view) else fail AbiError { code: -1 }
+        if edit.code != STATUS_CONFLICT or close.code != STATUS_CONFLICT { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "conflict {view} {slot}")
+    } else if slot == 10 or (slot == 11 and button == 1) {
+        // A fault or discarded write in the first handler leaves the display
+        // unchanged and available for a new edit in this handler.
+        let top = try ctx.inventory_edit_virtual(player, view)
+        if (try stack_id(ctx, top, 13)) != "minecraft:redstone_torch" { fail AbiError { code: -1 } }
+        if not (try ctx.inventory_get(top, 14)).is_empty() { fail AbiError { code: -1 } }
+        try ctx.inventory_set(top, 13, icon(slot == 10))
+        try ctx.log(LOG_LEVEL_INFO, "retry {slot}")
+    }
+}
+"#
+
+const TURNSTILE: str = #"
+import calcite.{AbiError, Inventory, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "turnstile")
+pub struct Turnstile {
+    opening: CheckOpen
+    clicking: CheckClick
+    closing: CheckClose
+    private_event: OtherMenu
+    probe: PanelProbe
+}
+
+@on("container_close")
+pub fn check_close(ctx: RegionCtx, event: Event) ! AbiError {
+    let raw = event.get<u64>("inventory") else fail AbiError { code: -1 }
+    if (try ctx.inventory_size(Inventory { raw: raw })) != 27 { fail AbiError { code: -1 } }
+}
+
+@on("container_open")
+pub fn check_open(ctx: RegionCtx, event: Event) ! AbiError {
+    let raw = event.get<u64>("inventory") else fail AbiError { code: -1 }
+    let size = try ctx.inventory_size(Inventory { raw: raw })
+    if size == 18 { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "opening {size}")
+}
+
+@on("inventory_click")
+pub fn check_click(ctx: RegionCtx, event: Event) ! AbiError {
+    let raw = event.get<u64>("inventory") else fail AbiError { code: -1 }
+    if (try ctx.inventory_size(Inventory { raw: raw })) != 63 { return }
+    let Tag.Int(slot) = event.fields["slot"] else fail AbiError { code: -1 }
+    let Tag.Int(button) = event.fields["button"] else fail AbiError { code: -1 }
+    let Tag.Int(action) = event.fields["action"] else fail AbiError { code: -1 }
+    if slot == 0 and action == 1 {
+        let player = event.player("player") else fail AbiError { code: -1 }
+        var to = try ctx.player_location(player)
+        to.x = 14.5
+        try ctx.player_teleport(player, to)
+    } else if (slot == 20 or slot == 54) and action == 1 {
+        let player = event.player("player") else fail AbiError { code: -1 }
+        let menu = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x3"))
+        let title = to_bytes(Tag.String(String("Next")))
+        for _ in 0..99 { _ = try ctx.inventory_open_virtual(player, menu, title.copy()) }
+        let top = try ctx.inventory_open_virtual(player, menu, title)
+        try ctx.inventory_set(top, 20, to_bytes(parse_snbt("\{id:'minecraft:emerald',count:1\}")!))
+    } else if action == 1 {
+        try Event.cancel(ctx, true)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "checked {slot} {button} {action}")
+}
+
+@on("virtual_menu")
+pub fn other_menu(ctx: RegionCtx, _event: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "received another plugin's event")
+}
+
+@command("panelprobe")
+pub fn panel_probe(ctx: RegionCtx, src: Source, token: String) ! Text {
+    let player = src.player() else fail Text.plain("Player required")
+    let view = i64.parse(token) else fail Text.plain("Missing view")
+    let err(edit) = ctx.inventory_edit_virtual(player, view) else fail Text.plain("Edited another plugin's view")
+    let err(close) = ctx.inventory_close_virtual(player, view) else fail Text.plain("Closed another plugin's view")
+    if edit.code != STATUS_DENIED or close.code != STATUS_DENIED {
+        fail Text.plain("Unexpected owner status {edit.code} {close.code}")
+    }
+    if let err(_) = ctx.log(LOG_LEVEL_INFO, "denied {view}") { fail Text.plain("Log failed") }
+}
+"#
+
+// Two guests with the same permissions. Only panel owns the view. Turnstile
+// participates in the usual cancellable events and tries to edit a live view.
+fn build_panels(dir: String, wasm: bool) {
+    let fixture = temp_dir()!
+    let caps = "\"commands\", \"events\", \"world_write\", \"virtual\""
+    assert(build_plugin(fixture.copy(), "panel", String(PANEL), caps, wasm, "1.4"))
+    assert(build_plugin(fixture.copy(), "turnstile", String(TURNSTILE), caps, wasm, "1.4"))
+    copy_dir_all(join(fixture.copy(), "plugins"), join(dir, "plugins/tracked-fixture/plugins"))!
+    remove_dir_all(fixture)!
+}
+
+fn panel_host(dir: String, runtime: String, replay: bool, solo: bool) -> (PluginHost, VanillaData) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.replays = replay
+    settings.budgets.tick_ms = 5000
+    if solo { settings.fault_limit = 1 }
+    var ids: List<String> = [String("panel")]
+    if not solo { ids.push(String("turnstile")) }
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    } else {
+        settings.trusted = ids.copy()
+    }
+    let v = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(v.registries.copy()))
+    let startup = host.take_notices()
+    assert(host.load_order.len() == ids.len(), "{runtime}: {startup}")
+    for id in ids { assert(host.load_order.contains(id.copy()), "{runtime}: missing {id}") }
+    for plugin in host.plugins { assert(plugin.runtime == runtime, "{runtime}: wrong menu runtime") }
+    return (host, v)
+}
+
+fn panel_phase(phase: i32, view: i64, key: i64, size: i32, live: bool, peer: bool = false) -> String {
+    let uuid = GameProfile.offline(if peer { String("Alex") } else { String("Steve") }).id.to_string()
+    return "phase {phase} {view} {key} {size} {uuid} {live}"
+}
+
+// Read the last authoritative refresh. A stale duplicate can trigger a second
+// refresh, but it must never dispatch the action twice.
+fn panel_contents(c: mut Vanilla, rig: Rig, at: usize, from: usize, enabled: bool, cursor_saved: bool = false, before_clear: bool = false, until: usize? = none) {
+    let id = rig.clients[at].container
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let packets = rig.clients[at].play_bytes.copy()!
+    var last: List<u8>? = none
+    for i in from..(until ?? packets.len()) {
+        let (kind, bytes) = packets[i].copy()
+        if names[usize.wrap(kind)] != "container_set_content" { continue }
+        var header = Reader.new(bytes.copy())
+        if header.varint()! == id { last = some(bytes) }
+    }
+    var rd = Reader.new(last ?? panic("missing virtual contents for {id}"))
+    assert(rd.varint()! == id and rd.varint()! == rig.clients[at].state_id and rd.varint()! == 63)
+    let stone = if before_clear { parse(#"{id:"minecraft:stone",count:5}"#)! } else if rig.clients[at].name == "Alex" { parse(#"{id:"minecraft:stone",count:3}"#)! } else { parse(#"{id:"minecraft:stone",count:4}"#)! }
+    var restored = false
+    for slot in 0..63 {
+        let held = read_sent(mut c, mut rd, "tracked slot {slot}")
+        if slot == 13 {
+            let item = held else panic("missing toggle")
+            let kind = if enabled { "redstone_torch" } else { "lever" }
+            let value = if enabled { "ON" } else { "OFF" }
+            assert(field(item, "id") == some(Tag.Str("minecraft:{kind}")))
+            let title = component(item, "minecraft:custom_name") else panic("unnamed toggle")
+            assert(field(title, "text") == some(Tag.Str("Feedback - {value}")), title.to_snbt())
+        } else if slot == 22 {
+            assert(field(held!, "id") == some(Tag.Str(String("minecraft:barrier"))))
+        } else if slot == 54 {
+            assert(held == some(parse(#"{id:"minecraft:diamond",count:2}"#)!), "hotbar was changed")
+        } else if cursor_saved and slot >= 27 and held != none {
+            assert(not restored and held == some(stone.copy()), "wrong restored stack at {slot}")
+            restored = true
+        } else {
+            assert(held == none, "unexpected stack in {slot}")
+        }
+    }
+    assert(restored == cursor_saved)
+    let expected_cursor: Tag? = if cursor_saved { none } else { some(stone) }
+    assert(read_sent(mut c, mut rd, "tracked cursor") == expected_cursor)
+}
+
+fn panel_command(rig: mut Rig, at: usize, command: String, trace: mut List<String>) -> List<String> {
+    var heard = gems_command(mut rig, at, command)
+    rig.tick()
+    heard.extend(lines(mut rig))
+    trace.extend(heard.copy())
+    return heard
+}
+
+fn panel_open(rig: mut Rig, at: usize, which: i32, trace: mut List<String>, solo: bool, replaced: String? = none) -> i64 {
+    let count = kept_count(rig, at)
+    let got = panel_command(mut rig, at, "board {which}", mut trace)
+    let issued = line(got, "pending")
+    let view = i64.parse(issued.split(" ")[0]) ?? panic(issued)
+    let key = if which == 0 { 0i64 } else if which == 3 { 73i64 } else if which == 5 { 74i64 } else if which < 0 { 4294967297i64 - i64(which) } else { 4294967297i64 }
+    let size = if which == 1 { 18 } else { 27 }
+    let phase = if which == 1 { 3 } else { 0 }
+    let result = panel_phase(phase, view, key, size, true, rig.clients[at].name == "Alex")
+    assert(view > 0 and got[0] == "pending {view} {key}", "missing view: {got}")
+    if let closed = replaced {
+        assert(got.len() == 4 and got.contains(closed.copy()) and got.contains("opening 27") and got[3] == result, "replace: {got}")
+    } else if solo {
+        assert(got.len() == 2 and got[1] == result, "owner-only open: {got}")
+    } else {
+        assert(got.len() == 3 and got[1] == "opening {size}" and got[2] == result, "open: {got}")
+    }
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy()!
+    var screens = 0
+    for i in count..raw.len() {
+        let (kind, bytes) = raw[i].copy()
+        if names[usize.wrap(kind)] != "open_screen" { continue }
+        var rd = Reader.new(bytes)
+        assert(rd.varint()! == rig.clients[at].container and rd.varint()! == 2, "wrong tracked screen")
+        screens += 1
+    }
+    assert(screens == (if which == 1 { 0 } else { 1 }), "unexpected screen count {screens}")
+    return view
+}
+
+fn panel_input(rig: mut Rig, at: usize, view: i64, key: i64, slot: i16, button: i8, action: i32, trace: mut List<String>, solo: bool, twice: bool = false) -> usize {
+    let from = kept_count(rig, at)
+    let frame = click_slot(rig.clients[at].container, rig.clients[at].state_id, slot, button, action)
+    if twice { rig.send(at, frame.copy()) }
+    rig.send(at, frame)
+    rig.tick()
+    rig.tick()
+    let got = lines(mut rig)
+    trace.extend(got.copy())
+    let uuid = GameProfile.offline(rig.clients[at].name.copy()).id.to_string()
+    var expected = List<String>()
+    if not solo { expected.push("checked {slot} {button} {action}") }
+    if solo or action != 1 {
+        expected.push("click {view} {key} 27 {uuid} {slot} {button} {action}")
+        if action == 0 and (slot == 13 or (slot == 22 and button == 0)) {
+            expected.push("conflict {view} {slot}")
+        }
+        if slot == 11 and button == 1 and action == 0 { expected.push("retry 11") }
+        if slot == 22 and button == 0 and action == 0 {
+            if key > 4294967297i64 { expected.push("pending peer") }
+            expected.push(panel_phase(2, view, key, 27, true, rig.clients[at].name == "Alex"))
+        }
+    }
+    assert(got == expected, "tracked click: {got}, wanted {expected}")
+    return from
+}
+
+// A normal change to a hotbar slot sends an incremental revision, not a
+// full menu. The next tracked screen must advance past both kinds of update.
+fn panel_slot_revision(rig: mut Rig, at: usize) -> i32 {
+    let id = rig.clients[at].container
+    var state = rig.clients[at].state_id
+    let from = kept_count(rig, at)
+    for item in ["stick", "air"] {
+        rig.console("item replace entity Steve hotbar.8 with minecraft:{item}")
+        rig.tick()
+    }
+    assert(lines(mut rig).is_empty(), "real hotbar update dispatched a virtual action")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let packets = rig.clients[at].play_bytes.copy()!
+    var updates = 0
+    for i in from..packets.len() {
+        let (kind, bytes) = packets[i].copy()
+        if names[usize.wrap(kind)] != "container_set_slot" { continue }
+        var rd = Reader.new(bytes)
+        if rd.varint()! != id { continue }
+        let shown = rd.varint()!
+        let slot = rd.i16()!
+        assert(slot == 62i16 and shown == ((state + 1) & 32767), "wrong slot or state in hotbar update")
+        state = shown
+        updates += 1
+    }
+    assert(updates == 2, "expected two hotbar updates, got {updates}")
+    return state
+}
+
+// One stack on the ground and the recorded command matched its full count.
+// Check both facts on the recording and on each replay.
+fn panel_drops(server: Network) {
+    var drops = 0
+    for (row, _, _, _, _) in server.entity_turns(0) {
+        if row.kind == "minecraft:item" { drops += 1 }
+    }
+    assert(drops == 1 and server.rcon_reply().ends_with("Count: 1"), "lost or duplicated cursor: {drops} drops, {server.rcon_reply()}")
+}
+
+// A listener can replace the chest during the click. A shift-click must neither
+// take a display item nor deposit a real stack in a virtual slot, even when
+// the two windows happen to have the same ID.
+fn panel_replacement(rig: mut Rig, at: usize, trace: mut List<String>) {
+    rig.console("setblock 3 -60 2 minecraft:chest")
+    rig.tick()
+    for slot in [54i16, 20i16] {
+        rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, i32(slot)))
+        rig.tick()
+        let id = rig.clients[at].container
+        let got = lines(mut rig)
+        assert(id > 0 and got == ["opening 27"], "chest did not open: {got}")
+        trace.extend(got)
+        let before = answer(mut rig, "data get entity Steve Inventory")
+        assert(before.contains("minecraft:diamond") and not before.contains("minecraft:emerald"))
+        let state = rig.clients[at].state_id
+        rig.send(at, click_slot(id, state, slot, 0i8, 1))
+        rig.tick()
+        rig.tick()
+        let swapped = lines(mut rig)
+        assert(swapped.len() == 101 and swapped[0] == "checked {slot} 0 1" and rig.clients[at].container == id, "replacement: {swapped}")
+        trace.extend(swapped)
+        let after = answer(mut rig, "data get entity Steve Inventory")
+        assert(before == after, "shift-click on {slot} moved items across a menu replacement: {after}")
+        send_close(mut rig, at, id)
+        assert(lines(mut rig).is_empty() and answer(mut rig, "data get entity Steve Inventory") == before)
+    }
+    // A same-world teleport can invalidate a chest without replacing its window.
+    rig.console("item replace block 3 -60 2 container.0 with minecraft:apple 3")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 55))
+    rig.tick()
+    let id = rig.clients[at].container
+    let opened = lines(mut rig)
+    assert(id > 0 and opened == ["opening 27"], "chest did not reopen: {opened}")
+    trace.extend(opened)
+    let chest = answer(mut rig, "data get block 3 -60 2 Items")
+    let inventory = answer(mut rig, "data get entity Steve Inventory")
+    assert(chest.contains("minecraft:apple") and not inventory.contains("minecraft:apple"))
+    let displayed = rig.clients[at].state_id
+    rig.send(at, click_slot(id, displayed, 0i16, 0i8, 1))
+    rig.tick()
+    let moved = lines(mut rig)
+    assert(moved == ["checked 0 0 1"] and rig.server.player_awaiting_teleport(String("Steve")) != none, "teleport: {moved}")
+    trace.extend(moved)
+    rig.accept_pending(at)
+    rig.tick()
+    assert(answer(mut rig, "data get block 3 -60 2 Items") == chest, "took a stack from a chest after leaving its range")
+    assert(answer(mut rig, "data get entity Steve Inventory") == inventory)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(at)
+    rig.tick()
+}
+
+// Removing one stone from the cursor leaves every menu slot alone. The
+// click already in flight must not press the button with the new cursor.
+fn panel_cursor_revision(rig: mut Rig, at: usize, c: mut Vanilla, trace: mut List<String>, solo: bool) {
+    let opening_from = kept_count(rig, at)
+    let view = panel_open(mut rig, at, 0, mut trace, solo)
+    panel_contents(mut c, rig, at, opening_from, false, before_clear: true)
+    let id = rig.clients[at].container
+    let prior = rig.clients[at].state_id
+    let old = click_slot(id, prior, 13i16, 0i8, 0)
+    let change = kept_count(rig, at)
+    rig.console("clear Steve minecraft:stone 1")
+    rig.tick()
+    assert(lines(mut rig).is_empty(), "clear triggered a menu callback")
+    let updated = rig.clients[at].state_id
+    let retry = kept_count(rig, at)
+    rig.send(at, old.copy())
+    rig.send(at, old)
+    rig.tick_n(2)
+    let stale = lines(mut rig)
+    assert(stale.is_empty(), "stale click after cursor-only clear: {stale}")
+    assert(rig.clients[at].container == id and updated == ((prior + 1) & 32767), "cursor-only clear did not advance the open menu")
+    assert(rig.clients[at].state_id == updated, "stale retry advanced the cursor revision")
+    panel_contents(mut c, rig, at, change, false, until: some(retry))
+    panel_contents(mut c, rig, at, retry, false)
+
+    // The same input at the fresh revision acts once, with four stone.
+    let fresh = panel_input(mut rig, at, view, 0, 13i16, 0i8, 0, mut trace, solo, true)
+    panel_contents(mut c, rig, at, fresh, true)
+    send_close(mut rig, at, id)
+    let closed = lines(mut rig)
+    assert(closed == [panel_phase(2, view, 0, 27, true)], "cursor check close: {closed}")
+    trace.extend(closed)
+}
+
+fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    let other = rig.configure(String("Alex"))
+    rig.finish_join(other)
+    rig.console("tp Alex 12.5 -60 0.5")
+    rig.console("gamemode survival Steve")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond 2")
+    rig.console("item replace entity Steve hotbar.7 with minecraft:stone 5")
+    rig.tick()
+    rig.accept_pending(other)
+    var trace = List<String>()
+    if not solo { panel_replacement(mut rig, at, mut trace) }
+    var c = vanilla_client()
+    let stone = parse(#"{id:"minecraft:stone",count:4}"#)!
+    let five = parse(#"{id:"minecraft:stone",count:5}"#)!
+    let initial = rig.clients[at].state_id
+    rig.send(at, click(c, initial, 43i16, none, some(five.copy())))
+    rig.tick()
+    assert(lines(mut rig).is_empty(), "unrelated player inventory fired a menu event")
+    panel_cursor_revision(mut rig, at, mut c, mut trace, solo)
+    var refused: i64 = 0
+    var delayed: (i32, i32, i32)? = none
+    if not solo {
+        refused = panel_open(mut rig, at, 1, mut trace, false)
+        assert(panel_command(mut rig, at, "oldpanel {refused}", mut trace) == ["stale {refused}"])
+        // Cycle all the wire IDs with untracked screens. An operator can do
+        // this without hitting the command throttle in the test.
+        rig.console("op Steve")
+        rig.tick()
+        let old = panel_command(mut rig, at, "board 4", mut trace)
+        assert(old == ["opening 27"], "untracked opening: {old}")
+        let id = rig.clients[at].container
+        let prior = rig.clients[at].state_id
+        for _ in 0..99 {
+            assert(panel_command(mut rig, at, "board 4", mut trace) == ["opening 27"])
+        }
+        delayed = some((id, prior, panel_slot_revision(mut rig, at)))
+    } else {
+        // The owner moves the viewer on close. Even with no container_close
+        // listener the replacement must stop before container_open.
+        let departing = panel_open(mut rig, at, 3, mut trace, true)
+        let from = kept_count(rig, at)
+        let got = panel_command(mut rig, at, "board 6", mut trace)
+        let issued = line(got, "pending")
+        let rejected = i64.parse(issued.split(" ")[0]) ?? panic(issued)
+        let expected: List<String> = ["pending {rejected} 0", panel_phase(2, departing, 73, 27, true), panel_phase(3, rejected, 0, 36, false)]
+        assert(got == expected, "replacement during teleport: {got}")
+        assert(rig.server.player_awaiting_teleport(String("Steve")) != none)
+        let packets = rig.clients[at].play_bytes.copy()!
+        let names = packet_names(State.Play, Bound.Clientbound)
+        for i in from..packets.len() {
+            assert(names[usize.wrap(packets[i].0)] != "open_screen", "opened after teleport")
+        }
+        let returned = seen(mut c, rig, at, from, "teleport on close")
+        assert(returned.cursor == some(stone.copy()))
+        rig.accept_pending(at)
+        rig.tick()
+        assert(panel_command(mut rig, at, "oldpanel {rejected}", mut trace) == ["stale {rejected}"])
+
+        // The close callback queues another view before the physical open
+        // finishes. Never overwrite the new view and its real cursor.
+        rig.console("setblock 3 -60 2 minecraft:chest")
+        rig.tick()
+        let old = panel_open(mut rig, at, 5, mut trace, true)
+        let checkpoint = kept_count(rig, at)
+        rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 5))
+        rig.tick_n(2)
+        let changed = lines(mut rig)
+        let token = line(changed, "pending")
+        let next = i64.parse(token.split(" ")[0]) ?? panic(token)
+        assert(changed.len() == 3 and changed.contains(panel_phase(2, old, 74, 27, true)) and changed.contains(panel_phase(0, next, 0, 27, true)), "queued open: {changed}")
+        trace.extend(changed)
+        panel_contents(mut c, rig, at, checkpoint, false)
+        let active = rig.clients[at].container
+        send_close(mut rig, at, active)
+        let closed = lines(mut rig)
+        assert(closed == [panel_phase(2, next, 0, 27, true)], "queued view was overwritten: {closed}")
+        trace.extend(closed)
+    }
+    let beginning = kept_count(rig, at)
+    let first = panel_open(mut rig, at, 0, mut trace, solo)
+    assert(first != refused)
+    panel_contents(mut c, rig, at, beginning, false)
+    if let (id, prior, latest) = delayed {
+        let current = rig.clients[at].state_id
+        assert(rig.clients[at].container == id, "window ID did not wrap")
+        let from = kept_count(rig, at)
+        rig.send(at, click_slot(id, prior, 13i16, 0i8, 0))
+        rig.tick()
+        rig.tick()
+        assert(lines(mut rig).is_empty(), "old click reached the replacement screen")
+        assert(current == ((latest + 1) & 32767) and current != prior, "untracked revision reused")
+        panel_contents(mut c, rig, at, from, false)
+    }
+    var peer_view = 0i64
+    if not solo {
+        assert(panel_command(mut rig, at, "panelprobe {first}", mut trace) == ["denied {first}"])
+        // Two simultaneous screens with the same owner, key and contents.
+        // The players have distinct cursors. Neither can edit the other's view.
+        rig.clients[other].play_bytes = some([])
+        rig.console("gamemode survival Alex")
+        rig.console("clear Alex")
+        rig.console("item replace entity Alex hotbar.0 with minecraft:diamond 2")
+        rig.console("item replace entity Alex hotbar.7 with minecraft:stone 3")
+        rig.tick()
+        let peer_stone = parse(#"{id:"minecraft:stone",count:3}"#)!
+        let peer_state = rig.clients[other].state_id
+        rig.send(other, click(c, peer_state, 43i16, none, some(peer_stone)))
+        rig.tick()
+        assert(lines(mut rig).is_empty())
+        let peer_start = kept_count(rig, other)
+        peer_view = panel_open(mut rig, other, 0, mut trace, false)
+        assert(peer_view != first)
+        panel_contents(mut c, rig, other, peer_start, false)
+        assert(panel_command(mut rig, other, "oldpanel {first}", mut trace) == ["stale {first}"])
+        assert(panel_command(mut rig, at, "oldpanel {peer_view}", mut trace) == ["stale {peer_view}"])
+        let peer_turn = panel_input(mut rig, other, peer_view, 0, 13i16, 0i8, 0, mut trace, false, true)
+        panel_contents(mut c, rig, other, peer_turn, true)
+    }
+    let twice = panel_input(mut rig, at, first, 0, 13i16, 0i8, 0, mut trace, solo, true)
+    panel_contents(mut c, rig, at, twice, true)
+    let kept = rig.clients[at].container
+    for button in [0i8, 1i8] {
+        let failed = panel_input(mut rig, at, first, 0, 11i16, button, 0, mut trace, solo)
+        assert(rig.clients[at].container == kept)
+        panel_contents(mut c, rig, at, failed, button == 0)
+    }
+    let renewed = panel_input(mut rig, at, first, 0, 13i16, 0i8, 0, mut trace, solo)
+    panel_contents(mut c, rig, at, renewed, true)
+    if not solo {
+        for (slot, button, action) in [(13i16, 0i8, 1), (13i16, 0i8, 2), (13i16, 40i8, 2), (-999i16, 0i8, 5), (1i16, 1i8, 5), (-999i16, 2i8, 5), (54i16, 0i8, 0)] {
+            let checked = panel_input(mut rig, at, first, 0, slot, button, action, mut trace, false)
+            panel_contents(mut c, rig, at, checked, true)
+        }
+    }
+    let right = panel_input(mut rig, at, first, 0, 13i16, 1i8, 0, mut trace, solo)
+    panel_contents(mut c, rig, at, right, false)
+    var active = first
+    var key: i64 = 0
+    if not solo {
+        let id = rig.clients[at].container
+        let old_state = panel_slot_revision(mut rig, at)
+        let before = kept_count(rig, at)
+        // The test command carries Alex's view in the replacement menu's key.
+        assert(peer_view > 0 and peer_view <= 2147483647i64)
+        active = panel_open(mut rig, at, -i32.wrap(peer_view), mut trace, false, some(panel_phase(2, first, 0, 27, true)))
+        key = 4294967297i64 + peer_view
+        assert(active != first and active != refused and rig.clients[at].container != id)
+        assert(rig.clients[at].state_id == ((old_state + 1) & 32767), "replacement reused an earlier screen revision")
+        panel_contents(mut c, rig, at, before, false)
+        assert(panel_command(mut rig, at, "oldpanel {first}", mut trace) == ["stale {first}"])
+        let fresh = rig.clients[at].state_id
+        rig.send(at, click_slot(id, old_state, 13i16, 0i8, 0))
+        var late = Writer.new()
+        late.varint(id)
+        rig.send(at, named(String("container_close"), late))
+        rig.tick()
+        assert(lines(mut rig).is_empty() and rig.clients[at].state_id == fresh, "old packets reached the replacement")
+    }
+    let peer_start = if solo { 0usize } else { kept_count(rig, other) }
+    let before_close = panel_input(mut rig, at, active, key, 22i16, 0i8, 0, mut trace, solo)
+    if not solo {
+        panel_contents(mut c, rig, other, peer_start, false)
+        let next = panel_input(mut rig, other, peer_view, 0, 13i16, 0i8, 0, mut trace, false)
+        panel_contents(mut c, rig, other, next, true)
+    }
+    let restored = seen(mut c, rig, at, before_close, "owner close")
+    assert(restored.cursor == some(stone.copy()), "owner close lost the cursor")
+    for slot in 0..46 {
+        if slot == 36 {
+            assert(restored.slots[slot] == some(parse(#"{id:"minecraft:diamond",count:2}"#)!))
+        } else {
+            assert(restored.slots[slot] == none, "owner close leaked slot {slot}")
+        }
+    }
+    assert(panel_command(mut rig, at, "oldpanel {active}", mut trace) == ["stale {active}"])
+    let next_open = kept_count(rig, at)
+    let final_view = panel_open(mut rig, at, 2, mut trace, solo)
+    assert(final_view != active and final_view != refused and final_view != first)
+    panel_contents(mut c, rig, at, next_open, false)
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "earlier drop")
+    let conn = rig.clients[at].conn
+    rig.net.close(conn)
+    rig.clients[at].closed = true
+    rig.settle()
+    rig.tick_n(2)
+    let goodbye = lines(mut rig)
+    assert(goodbye == [panel_phase(2, final_view, 4294967297i64, 27, false)], "disconnect: {goodbye}")
+    trace.extend(goodbye)
+    rig.server.rcon(#"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stone",count:4}}]"#)
+    panel_drops(rig.server)
+    return (trace, other)
+}
+
+// After recording, make a successful write and then fail the callback.
+// The owner must remain enabled so disabling it cannot mask a partial edit.
+fn panel_aborted(rig: mut Rig, at: usize, runtime: String) {
+    assert(rig.clients[at].name == "Alex")
+    let from = kept_count(rig, at)
+    let id = rig.clients[at].container
+    let frame = click_slot(id, rig.clients[at].state_id, 10i16, 0i8, 0)
+    rig.send(at, frame)
+    rig.tick_n(2)
+    let got = lines(mut rig)
+    assert(got.contains("staged edit before fault") and got.any(|s| s.starts_with("fault ")), "aborted edit: {got}")
+    assert(got[got.len() - 1] == "retry 10", "retry after fault: {got}")
+    assert(rig.clients[at].container == id and rig.server.driver.value!.host.plugins.all(|p| p.enabled))
+    var c = vanilla_client()
+    panel_contents(mut c, rig, at, from, true)
+    rig.server.rcon(#"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stone",count:4}}]"#)
+    panel_drops(rig.server)
+    println("{runtime} virtual menu: failed callback kept the other view and cursor")
+}
+
+// Alex opening the nonzero key deliberately faults. Disable the owner
+// on that first fault, then wait without clicking to prompt a close.
+fn panel_disabled(rig: mut Rig, at: usize, runtime: String) {
+    assert(rig.clients[at].name == "Alex")
+    rig.clients[at].play_bytes = some([])
+    rig.console("gamemode survival Alex")
+    rig.console("clear Alex")
+    rig.console("item replace entity Alex hotbar.0 with minecraft:diamond 2")
+    rig.console("item replace entity Alex hotbar.7 with minecraft:stone 4")
+    rig.tick()
+    var c = vanilla_client()
+    let stone = parse(#"{id:"minecraft:stone",count:4}"#)!
+    let initial = rig.clients[at].state_id
+    rig.send(at, click(c, initial, 43i16, none, some(stone.copy())))
+    rig.tick()
+    assert(lines(mut rig).is_empty())
+    let from = kept_count(rig, at)
+    var got = gems_command(mut rig, at, "board 2")
+    rig.tick_n(2)
+    got.extend(lines(mut rig))
+    assert(got.len() == 2 and got[0].starts_with("pending ") and got[1].starts_with("fault "), "expected one owner fault: {got}")
+    assert(not rig.server.driver.value!.host.plugins[0].enabled, "owner still enabled")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let packets = rig.clients[at].play_bytes.copy()!
+    var opened = 0
+    var closed = 0
+    for i in from..packets.len() {
+        let (kind, bytes) = packets[i].copy()
+        let name = names[usize.wrap(kind)].copy()
+        if name != "open_screen" and name != "container_close" { continue }
+        var rd = Reader.new(bytes)
+        let id = rd.varint()!
+        if name == "open_screen" {
+            assert(opened == 0 and id > 0)
+            opened = id
+        } else {
+            assert(opened > 0 and opened == id)
+            closed += 1
+        }
+    }
+    assert(opened > 0 and closed == 1, "disabled owner left screen {opened} open, {closed} closes")
+    let returned = seen(mut c, rig, at, from, "disabled owner")
+    assert(returned.cursor == some(stone.copy()))
+    for slot in 0..46 {
+        if slot == 36 {
+            assert(returned.slots[slot] == some(parse(#"{id:"minecraft:diamond",count:2}"#)!))
+        } else {
+            assert(returned.slots[slot] == none, "disabled owner leaked slot {slot}")
+        }
+    }
+    // Steve's earlier disconnect must still account for the only drop.
+    rig.server.rcon(#"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stone",count:4}}]"#)
+    panel_drops(rig.server)
+    println("{runtime} virtual menu: disabled owner closed once without a click")
+}
+
+// A tracked close requests a new screen before the generic close listener
+// runs. A single restart pass must save the real cursor before any reopen.
+fn panel_restart(rig: mut Rig, at: usize, folder: String, runtime: String) {
+    make_dir_all("{folder}/players/data")!
+    rig.server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    rig.server.freeze_for_restart(rig.now)
+    for _ in 0..2000 {
+        if rig.server.restart_settled() { break }
+        rig.wait_step()
+    }
+    assert(rig.server.restart_settled(), "menu freeze did not settle")
+    let got = lines(mut rig)
+    assert(got.len() == 2 and got[0].starts_with("pending ") and got[1].starts_with("phase 2 "), "restart close: {got}")
+    let queued = i64.parse(got[0].split(" ")[1]) ?? panic("no queued view")
+    let retired = i64.parse(got[1].split(" ")[2]) ?? panic("no retired view")
+    assert(retired != queued and got[1] == panel_phase(2, retired, 0, 27, true, true))
+    menu_saved_inventory(folder, false, true, true)
+
+    // The process kept its players. The queued request can now run, but
+    // the retired view stays stale and the new cursor must be empty.
+    let from = kept_count(rig, at)
+    rig.server.unseal_world()
+    var trace = List<String>()
+    let resumed = panel_command(mut rig, at, "oldpanel {retired}", mut trace)
+    assert(resumed.len() == 3 and resumed.contains("stale {retired}") and resumed.contains("opening 27") and resumed.contains(panel_phase(0, queued, 0, 27, true, true)), "restart resume: {resumed}")
+    var c = vanilla_client()
+    panel_contents(mut c, rig, at, from, false, true)
+    rig.server.rcon(#"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stone",count:4}}]"#)
+    panel_drops(rig.server)
+    println("{runtime} virtual menu: saved the carried stack before reopening")
+}
+
+// A refused reload keeps the current view alive. A successful one retires
+// the old owner's view even when both versions use the same ID and key.
+fn panel_reload(rig: mut Rig, scene: String) {
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.console("gamemode survival Steve")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond 2")
+    rig.console("item replace entity Steve hotbar.7 with minecraft:stone 4")
+    rig.tick()
+    var c = vanilla_client()
+    let stone = parse(#"{id:"minecraft:stone",count:4}"#)!
+    let initial = rig.clients[at].state_id
+    rig.send(at, click(c, initial, 43i16, none, some(stone.copy())))
+    rig.tick()
+    assert(lines(mut rig).is_empty())
+    var trace = List<String>()
+    let view = panel_open(mut rig, at, 0, mut trace, false)
+    let id = rig.clients[at].container
+    let owner = rig.server.driver.value!.host.find("panel")!
+    let epoch = rig.server.driver.value!.host.plugins[owner].reload_epoch
+
+    // Only change the candidate manifest in this live fixture's own copy.
+    let path = join(scene, "plugins/panel.toml")
+    let original = read_text(path.copy())!!
+    write_text(path.copy(), "reloadable = false\n{original}")!
+    let refused = reload_plugin(mut rig, "panel")
+    write_text(path, original)!
+    assert(refused.any(|n| match n {
+        Notice.NotReloaded(name, _, Problem.ReloadRestart) => name == "panel",
+        _ => false,
+    }) and texts(refused).is_empty(), "{refused}")
+    assert(rig.server.driver.value!.host.menu_owner_live(owner, epoch))
+    let changed = panel_input(mut rig, at, view, 0, 13i16, 0i8, 0, mut trace, false)
+    assert(rig.clients[at].container == id)
+    panel_contents(mut c, rig, at, changed, true)
+    let prior = rig.clients[at].state_id
+
+    let from = kept_count(rig, at)
+    let swapped = reload_plugin(mut rig, "panel")
+    assert(swapped.any(reloaded) and texts(swapped).is_empty(), "{swapped}")
+    assert(not rig.server.driver.value!.host.menu_owner_live(owner, epoch))
+    assert(rig.server.driver.value!.host.menu_owner_live(owner, epoch + 1))
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let packets = rig.clients[at].play_bytes.copy()!
+    var closed = 0
+    for i in from..packets.len() {
+        let (kind, bytes) = packets[i].copy()
+        assert(names[usize.wrap(kind)] != "open_screen", "reload reopened the old view")
+        if names[usize.wrap(kind)] != "container_close" { continue }
+        var rd = Reader.new(bytes)
+        assert(rd.varint()! == id)
+        closed += 1
+    }
+    let restored = seen(mut c, rig, at, from, "reloaded owner")
+    assert(closed == 1 and restored.cursor == some(stone) and restored.slots[43] == none)
+    let next = panel_open(mut rig, at, 0, mut trace, false)
+    let active = rig.clients[at].container
+    let shown = rig.clients[at].state_id
+    assert(next != view and active != id and shown != prior)
+    assert(panel_command(mut rig, at, "oldpanel {view}", mut trace) == ["stale {view}"])
+    rig.send(at, click_slot(id, prior, 13i16, 0i8, 0))
+    rig.tick()
+    assert(lines(mut rig).is_empty() and rig.clients[at].state_id == shown)
+    let late = kept_count(rig, at)
+    rig.send(at, click_slot(active, prior, 13i16, 0i8, 0))
+    rig.tick()
+    assert(lines(mut rig).is_empty())
+    panel_contents(mut c, rig, at, late, false)
+    let fresh = panel_input(mut rig, at, next, 0, 13i16, 0i8, 0, mut trace, false)
+    panel_contents(mut c, rig, at, fresh, true)
+}
+
+fn tracked_menus(dir: String, runtime: String, step: String) {
+    let solo = step.starts_with("solo")
+    let variant = if solo { "solo" } else if step == "reload" { "reload" } else { "guarded" }
+    let scene = join(dir.copy(), "tracked-{variant}")
+    let tape = join(scene.copy(), "menu.inputs")
+    let expected = join(scene.copy(), "menu.events")
+    if step == "record" or step == "solo" or step == "reload" {
+        let from = join(dir, "plugins/tracked-fixture/plugins")
+        let dest = join(scene.copy(), "plugins")
+        make_dir_all(dest.copy())!
+        let ext = if runtime == "wasm" { "wasm" } else { native_ext() }
+        for id in ["panel", "turnstile"] {
+            if solo and id == "turnstile" { continue }
+            for name in ["{id}.toml", "{id}.{ext}"] {
+                write(join(dest.copy(), name.copy()), read(join(from.copy(), name.copy()))!)!
+            }
+        }
+        write_text(join(dest, "capabilities.toml"), "[plugins.panel]\ngrant = [\"virtual\"]\n[plugins.turnstile]\ngrant = [\"virtual\"]\n")!
+        let (host, v) = panel_host(scene.copy(), runtime.copy(), false, solo)
+        let net = Net.new()!
+        let link = if step == "reload" { Link.live(net) } else { Link.record(net) }
+        var server = open_server_on(v, link, join(scene.copy(), "world"), true)
+        server.install_plugins(host)
+        let port = server.listen("127.0.0.1", 0)!
+        var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+        _ = rig.server.take_logs()
+        if step == "reload" {
+            panel_reload(mut rig, scene)
+            stopped(mut rig)
+            println("{runtime} tracked menus: refused and successful owner reload")
+            return
+        }
+        let (trace, other) = panel_play(mut rig, solo)
+        write_text(expected, trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write(tape, rig.server.take_log())!
+        if solo {
+            panel_disabled(mut rig, other, runtime)
+        } else {
+            panel_aborted(mut rig, other, runtime)
+            panel_restart(mut rig, other, join(scene, "world"), runtime)
+        }
+        stopped(mut rig)
+        println("{runtime} tracked menus {variant}: {trace.len()} events, one cursor drop")
+        return
+    }
+    let workers = if step.ends_with("4") { 4usize } else { 1usize }
+    set_workers(workers)
+    let (host, v) = panel_host(scene.copy(), runtime.copy(), true, solo)
+    var replay = open_server_on(v, Link.replay(read(tape)!)!, join(scene, "replay-{workers}"), true, false)
+    replay.install_plugins(host)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same(), report.to_string())
+    panel_drops(replay)
+    let driver = mut replay.driver.value else panic("no replay plugins")
+    let trace = texts(driver.host.take_notices())
+    assert(trace.join("\n") == read_text(expected)!!, "tracked menu replay: {trace}")
+    println("{runtime} tracked menus {variant}, {workers} workers: {report.to_string()}")
+    driver.host.shutdown()
 }
 
 fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: String, require_sync: bool = true) {
@@ -1303,6 +3185,11 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
     let menu = rig.clients[at].container
     assert(menu != 0, "allowed use did not open the chest")
     let menu_state = rig.clients[at].state_id
+    rig.send(at, click(c, menu_state, 0i16, none, none, none, menu))
+    rig.tick()
+    expected_client_event(mut rig, String("inventory click 63 0 0 0 true denied"))
+    // Real containers must still call protection handlers on a stale state.
+    assert(rig.clients[at].state_id != menu_state)
     rig.send(at, click(c, menu_state, 0i16, none, none, none, menu))
     rig.tick()
     expected_client_event(mut rig, String("inventory click 63 0 0 0 true denied"))
@@ -1794,9 +3681,9 @@ fn downloads(push: ClientboundResourcePackPush, asset: str) {
     assert(large.wait()!.status == 431)
 }
 
-fn reload_pack(rig: mut Rig) -> List<Notice> {
+fn reload_plugin(rig: mut Rig, id: str) -> List<Notice> {
     if let d = mut rig.server.driver.value {
-        let ReloadAsked.Readying(_) = d.host.ask_reload(some(["pictures"]), false) else panic("not readying")
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some([String(id)]), false) else panic("not readying {id}")
     }
     let began = unsafe { Instant.now() }
     while rig.server.driver.value!.host.reloading() {
@@ -1889,12 +3776,12 @@ fn resource_pack_case(dir: String, runtime: String, again: bool) {
         assert(read_text(hash_file)!! == joined[0].hash, "pack hash changed after restarting")
         var from = kept_count(rig, at)
         pack_bundle(dir.copy(), runtime.copy(), "first", "original", 1)
-        let same = reload_pack(mut rig)
+        let same = reload_plugin(mut rig, "pictures")
         assert(same.any(reloaded), "{same}")
         assert(offers(rig, at, from) == ([], []), "same assets resent the pack")
         from = kept_count(rig, at)
         pack_bundle(dir.copy(), runtime.copy(), "second", "original", 2)
-        let changed = reload_pack(mut rig)
+        let changed = reload_plugin(mut rig, "pictures")
         assert(changed.any(reloaded), "{changed}")
         let (new, removed) = offers(rig, at, from)
         assert(new.len() == 1 and removed.len() == 1 and removed[0].pack == some(pack_id()) and new[0].hash != joined[0].hash)
@@ -1903,7 +3790,7 @@ fn resource_pack_case(dir: String, runtime: String, again: bool) {
         assert(expired.status == 404)
         from = kept_count(rig, at)
         pack_bundle(dir.copy(), runtime.copy(), "third", "changed", 3)
-        let refused = reload_pack(mut rig)
+        let refused = reload_plugin(mut rig, "pictures")
         assert(refused.any(|n| match n {
             Notice.NotReloaded(_, _, Problem.ReloadPacks) => true,
             _ => false,
@@ -1997,12 +3884,18 @@ fn player_hud(dir: String, runtime: String, step: String) {
 pub fn main() {
     if let dir = variable("CALCITE_VANILLA_ITEMS_DIR") {
         let runtime = variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native")
+        if let step = variable("CALCITE_TRACKED_MENUS") {
+            tracked_menus(dir, runtime, step)
+            return
+        }
         if let step = variable("CALCITE_PLAYER_HUD") {
             player_hud(dir, runtime, step)
             return
         }
         if let workers = variable("CALCITE_VIRTUAL_MENU_REPLAY") {
             replay_virtual_menus(dir, runtime, if workers == "4" { 4usize } else { 1usize })
+        } else if variable("CALCITE_CRAFT_ITEMS_ONLY") != none {
+            exercise_crafting(dir, runtime)
         } else if variable("CALCITE_VIRTUAL_MENUS_ONLY") != none {
             exercise_virtual_menus(dir, runtime)
         } else if let step = variable("CALCITE_VANILLA_ITEMS_PACK") {
@@ -2011,8 +3904,10 @@ pub fn main() {
             else { resource_pack_case(dir, runtime, step == "again") }
         }
         else {
+            exercise_crafting(dir.copy(), runtime.copy())
             exercise(dir.copy(), runtime)
             exercise_containers(dir.copy(), runtime.copy())
+            exercise_virtual_menus(dir.copy(), runtime.copy(), true)
             exercise_virtual_menus(dir, runtime)
         }
         return
@@ -2025,6 +3920,7 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             build(dir.copy(), runtime == "wasm")
+            build_panels(dir.copy(), runtime == "wasm")
             let fixture = temp_dir()!
             assert(build_plugin(fixture.copy(), "pictures", String(ASSET_PLUGIN), "", runtime == "wasm"))
             copy_dir_all(join(fixture.copy(), "plugins"), join(dir.copy(), "plugins/pack-fixture/plugins"))!
@@ -2040,6 +3936,11 @@ pub fn main() {
         let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
         assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
         print(child.text())
+        for step in ["record", "1", "4", "solo", "solo1", "solo4", "reload"] {
+            let menus = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_TRACKED_MENUS", String(step)).output()!
+            assert(menus.status.success(), "{runtime} tracked menus {step}: {menus.text()}{menus.error_text()}")
+            print(menus.text())
+        }
         for step in ["record", "1", "4"] {
             let hud = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_PLAYER_HUD", String(step)).output()!
             assert(hud.status.success(), "{runtime} player HUD {step}: {hud.text()}{hud.error_text()}")

@@ -22,6 +22,7 @@ import worldgen.interval.{Thrown}
 import worldgen.material.{CarvingData, Materials, NONE, Rules, block_at, build_surface_fused_program, fill_over, mark, place, precompile_materials, precompile_rules, top_material}
 import worldgen.providers.{FloatProvider, GenContext, HeightProvider, IntProvider, float_provider_field, height_field, int_provider_field, read_float}
 import worldgen.sampler.{Context, Program}
+import worldgen.carver_fast.{carve_ellipsoid as carve_ellipsoid_fast, record_tunnel as record_tunnel_fast, replay_carve_slot}
 import worldgen.terrain.{Aquifer, Filled, Shape, SurfaceLevels, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, fill_noise_with_program, precompile_shape}
 
 // Resolves a `#tag` under `tags/worldgen/carver/` across pack layers with `replace`, `required`,
@@ -116,7 +117,7 @@ const CORNER_PLACES: usize = 1024
 // Once over budget, slots outside the chunk's 17x17 neighborhood are dropped instead of the whole cache.
 const CARVE_SIDE: i32 = 32
 const CARVE_PLACES: usize = 1024
-const CARVE_ELL_BUDGET: usize = 2048
+const CARVE_ELL_BUDGET: usize = 32768
 const NO_CARVE_KEY: i64 = i64(i32.MIN) << 32
 /// `(float) (Math.PI * 2)`, `(float) (Math.PI / 2)` and `(float) Math.PI`.
 const TURN: f32 = 6.2831855f32
@@ -372,43 +373,21 @@ impl Mask {
     }
 }
 
-// One ellipsoid step recorded from a source chunk's cave or canyon simulation.
-struct CachedEll {
-    x: f64
-    y: f64
-    z: f64
-    hr: f64
-    vr: f64
-    step: i32
-}
-
-// One recorded cave room, cave tunnel segment (with optional split children), or canyon, with its
-// conservative chunk bounding box for O(1) rejection on non-overlapping target chunks.
-struct CachedTunnel {
-    min_cx: i32
-    max_cx: i32
-    min_cz: i32
-    max_cz: i32
-    dist: i32
-    thick: f32
-    is_canyon: bool
-    floor_level: f64
-    widths_idx: usize
-    first_ell: usize
-    ell_count: usize
-    split_left: i32
-    split_right: i32
-    is_root: bool
-}
-
+// Flat per-source-chunk recorded cave/canyon paths for fast C tunnel recording and replay.
+// Each tunnel occupies 11 i32s in `t_i32` ([min_cx, max_cx, min_cz, max_cz, dist, thick_bits,
+// first_ell, ell_count, split_left, split_right, flags]) and 1 f64 in `t_f64` (floor_level).
+// Each ellipsoid occupies 5 f64s in `ells_f64` ([x, y, z, hr, vr]) and 1 i32 in `ells_step`.
 struct CarveSlot {
     min_cx: i32 = i32.MAX
     max_cx: i32 = i32.MIN
     min_cz: i32 = i32.MAX
     max_cz: i32 = i32.MIN
-    tunnels: List<CachedTunnel> = List<CachedTunnel>()
-    ells: List<CachedEll> = List<CachedEll>()
+    t_i32: List<i32> = List<i32>()
+    t_f64: List<f64> = List<f64>()
+    ells_f64: List<f64> = List<f64>()
+    ells_step: List<i32> = List<i32>()
     widths: List<List<f32>> = List<List<f32>>()
+    width_ptrs: List<usize> = List<usize>()
 }
 
 /// What keeps a carver from a block of its ellipsoid: the cave's floor, or the canyon's widths.
@@ -433,8 +412,8 @@ struct Carving {
 pub struct Corners {
     keys: List<i64> = List<i64>()
     biomes: List<i32> = List<i32>()
-    // Direct-mapped 64x64 cache of each source chunk's simulated cave/canyon paths, avoiding
-    // 289x redundant tunnel simulation across surrounding chunks.
+    // Direct-mapped 32x32 cache of each source chunk's simulated cave/canyon paths, avoiding
+    // redundant tunnel simulation across surrounding chunks while bounding per-worker RSS.
     carve_keys: List<i64> = List<i64>()
     carve_seed: i64 = 0
     carve_min_y: i32 = 0
@@ -453,12 +432,12 @@ impl Corners {
 
     /// Releases cached carver ellipsoid slots when a worker leaves Terrain jobs.
     pub fn clear_carve_cache(mut self) {
-        if not self.carve_slots.is_empty() {
+        if not self.carve_slots.is_empty() or not self.carve_keys.is_empty() {
             self.carve_slots = List<CarveSlot>()
             self.carve_keys = List<i64>()
-            self.carve_ready = false
-            self.carve_ells = 0
         }
+        self.carve_ready = false
+        self.carve_ells = 0
     }
 
     /// Drops slots outside this chunk's 17x17 neighborhood instead of clearing the whole cache when over budget.
@@ -473,7 +452,7 @@ impl Corners {
                     let sx = i32.wrap(key)
                     let sz = i32.wrap(key >> 32)
                     if (sx - cx).abs() > RANGE or (sz - cz).abs() > RANGE {
-                        let drop_ells = self.carve_slots[i].ells.len()
+                        let drop_ells = self.carve_slots[i].ells_step.len()
                         if self.carve_ells >= drop_ells {
                             self.carve_ells -= drop_ells
                         } else {
@@ -599,10 +578,7 @@ pub fn generate_carving_mask_program(prog: Program, mat: Materials, ctx: Context
             var b = buf
             if b.len() == total_words {
                 unsafe {
-                    let p = b.as_mut_ptr()
-                    for i in 0..total_words {
-                        p.add(i).write(0u64)
-                    }
+                    b.as_mut_ptr().zero(total_words)
                 }
                 b
             } else {
@@ -642,27 +618,42 @@ pub fn generate_carving_mask_program(prog: Program, mat: Materials, ctx: Context
                     corners.carve_slots[slot_idx].max_cx = i32.MIN
                     corners.carve_slots[slot_idx].min_cz = i32.MAX
                     corners.carve_slots[slot_idx].max_cz = i32.MIN
-                    let prev_ells = corners.carve_slots[slot_idx].ells.len()
+                    let prev_ells = corners.carve_slots[slot_idx].ells_step.len()
                     if corners.carve_ells >= prev_ells {
                         corners.carve_ells -= prev_ells
                     } else {
                         corners.carve_ells = 0
                     }
-                    corners.carve_slots[slot_idx].tunnels.clear()
-                    corners.carve_slots[slot_idx].ells.clear()
+                    corners.carve_slots[slot_idx].t_i32.clear()
+                    corners.carve_slots[slot_idx].t_f64.clear()
+                    corners.carve_slots[slot_idx].ells_f64.clear()
+                    corners.carve_slots[slot_idx].ells_step.clear()
                     corners.carve_slots[slot_idx].widths.clear()
-                    try record_start(carvers, carvers.by_biome[usize.wrap(biome)], mut random, gen, seed, sx, sz, mut corners.carve_slots[slot_idx])
+                    corners.carve_slots[slot_idx].width_ptrs.clear()
+                    var slot_random = WorldgenRandom.new(LegacyRandom.new(0))
+                    try record_start(carvers, carvers.by_biome[usize.wrap(biome)], mut slot_random, gen, seed, sx, sz, mut corners.carve_slots[slot_idx])
+                    let n_widths = corners.carve_slots[slot_idx].widths.len()
+                    if n_widths > 0usize {
+                        for wi in 0..n_widths {
+                            corners.carve_slots[slot_idx].width_ptrs.push(unsafe { (corners.carve_slots[slot_idx].widths[wi].as_ptr()).addr() })
+                        }
+                    }
                     var s_min_cx = i32.MAX
                     var s_max_cx = i32.MIN
                     var s_min_cz = i32.MAX
                     var s_max_cz = i32.MIN
-                    for ti in 0..corners.carve_slots[slot_idx].tunnels.len() {
-                        let tn = corners.carve_slots[slot_idx].tunnels[ti]
-                        if tn.is_root {
-                            if tn.min_cx < s_min_cx { s_min_cx = tn.min_cx }
-                            if tn.max_cx > s_max_cx { s_max_cx = tn.max_cx }
-                            if tn.min_cz < s_min_cz { s_min_cz = tn.min_cz }
-                            if tn.max_cz > s_max_cz { s_max_cz = tn.max_cz }
+                    let n_tuns = corners.carve_slots[slot_idx].t_f64.len()
+                    for ti in 0..n_tuns {
+                        let base = ti * 11usize
+                        if (corners.carve_slots[slot_idx].t_i32[base + 10usize] & 1) != 0 {
+                            let c0 = corners.carve_slots[slot_idx].t_i32[base]
+                            let c1 = corners.carve_slots[slot_idx].t_i32[base + 1usize]
+                            let c2 = corners.carve_slots[slot_idx].t_i32[base + 2usize]
+                            let c3 = corners.carve_slots[slot_idx].t_i32[base + 3usize]
+                            if c0 < s_min_cx { s_min_cx = c0 }
+                            if c1 > s_max_cx { s_max_cx = c1 }
+                            if c2 < s_min_cz { s_min_cz = c2 }
+                            if c3 > s_max_cz { s_max_cz = c3 }
                         }
                     }
                     corners.carve_slots[slot_idx].min_cx = s_min_cx
@@ -672,15 +663,15 @@ pub fn generate_carving_mask_program(prog: Program, mat: Materials, ctx: Context
                     if key != NO_CARVE_KEY {
                         corners.carve_keys[slot_idx] = key
                     }
-                    corners.carve_ells += corners.carve_slots[slot_idx].ells.len()
+                    corners.carve_ells += corners.carve_slots[slot_idx].ells_step.len()
                 }
                 if cx >= corners.carve_slots[slot_idx].min_cx and cx <= corners.carve_slots[slot_idx].max_cx and cz >= corners.carve_slots[slot_idx].min_cz and cz <= corners.carve_slots[slot_idx].max_cz {
                     replay_slot(corners.carve_slots[slot_idx], mut c)
                 }
-                // Evict single mega-cave outlier (>2048 ellipsoids) after replay;
-                // normal caves stay cached up to `CARVE_ELL_BUDGET`.
-                if corners.carve_slots[slot_idx].ells.len() > 2048usize {
-                    let drop_ells = corners.carve_slots[slot_idx].ells.len()
+                // Evict extreme outlier (>16384 ellipsoids) after replay;
+                // normal and mega caves stay cached up to `CARVE_ELL_BUDGET`.
+                if corners.carve_slots[slot_idx].ells_step.len() > 16384usize {
+                    let drop_ells = corners.carve_slots[slot_idx].ells_step.len()
                     if corners.carve_ells >= drop_ells {
                         corners.carve_ells -= drop_ells
                     } else {
@@ -788,24 +779,25 @@ fn record_cave(cave: CaveCarver, sin: SinTable, r: mut WorldgenRandom<LegacyRand
             let hr = 1.5 + f64(sin.sin(f64(QUARTER_TURN)) * thickness)
             let vr = hr * y_scale
             let rx = x + 1.0
-            let first = slot.ells.len()
-            slot.ells.push(CachedEll { x: rx, y: y, z: z, hr: hr, vr: vr, step: -1 })
-            slot.tunnels.push(CachedTunnel {
-                min_cx: (floor(rx - hr) - 16) >> 4,
-                max_cx: (floor(rx + hr) + 16) >> 4,
-                min_cz: (floor(z - hr) - 16) >> 4,
-                max_cz: (floor(z + hr) + 16) >> 4,
-                dist: 0,
-                thick: 0.0f32,
-                is_canyon: false,
-                floor_level: floor_level,
-                widths_idx: 0,
-                first_ell: first,
-                ell_count: 1,
-                split_left: -1,
-                split_right: -1,
-                is_root: true,
-            })
+            let first = slot.ells_step.len()
+            slot.ells_f64.push(rx)
+            slot.ells_f64.push(y)
+            slot.ells_f64.push(z)
+            slot.ells_f64.push(hr)
+            slot.ells_f64.push(vr)
+            slot.ells_step.push(-1)
+            slot.t_i32.push((floor(rx - hr) - 16) >> 4)
+            slot.t_i32.push((floor(rx + hr) + 16) >> 4)
+            slot.t_i32.push((floor(z - hr) - 16) >> 4)
+            slot.t_i32.push((floor(z + hr) + 16) >> 4)
+            slot.t_i32.push(0)
+            slot.t_i32.push(0)
+            slot.t_i32.push(i32.wrap(first))
+            slot.t_i32.push(1)
+            slot.t_i32.push(-1)
+            slot.t_i32.push(-1)
+            slot.t_i32.push(1)
+            slot.t_f64.push(floor_level)
             tunnels += r.next_int_below(4)
         }
         for _ in 0..tunnels {
@@ -819,8 +811,32 @@ fn record_cave(cave: CaveCarver, sin: SinTable, r: mut WorldgenRandom<LegacyRand
             }
             let distance = MAX_DISTANCE - r.next_int_below(MAX_DISTANCE / 4)
             let tunnel_seed = r.next_long()
-            let t = Tunnel { x: x, y: y, z: z, horizontal: horizontal, vertical: vertical, thickness: thickness, horizontal_rotation: horizontal_rotation, vertical_rotation: vertical_rotation, step: 0, distance: distance, y_scale: start_vertical }
-            _ = record_tunnel(sin, tunnel_seed, t, floor_level, true, mut slot)
+            let cur_ells = slot.ells_step.len()
+            let cur_tuns = slot.t_f64.len()
+            let add_ells = usize.wrap(distance.max(0)) * 3usize + 4usize
+            slot.ells_f64.reserve((cur_ells + add_ells) * 5usize)
+            slot.ells_step.reserve(cur_ells + add_ells)
+            slot.t_i32.reserve((cur_tuns + 3usize) * 11usize)
+            slot.t_f64.reserve(cur_tuns + 3usize)
+            var ell_io = [cur_ells]
+            var tun_io = [cur_tuns]
+            unsafe {
+                record_tunnel_fast(
+                    sin.table_ptr(), tunnel_seed,
+                    x, y, z, horizontal, vertical,
+                    thickness, horizontal_rotation, vertical_rotation,
+                    0, distance, start_vertical,
+                    floor_level, 1,
+                    slot.ells_f64.as_mut_ptr(), slot.ells_step.as_mut_ptr(), ell_io.as_mut_ptr(),
+                    slot.t_i32.as_mut_ptr(), slot.t_f64.as_mut_ptr(), tun_io.as_mut_ptr()
+                )
+                let new_ells = ell_io[0]
+                let new_tuns = tun_io[0]
+                slot.ells_f64.set_len(new_ells * 5usize)
+                slot.ells_step.set_len(new_ells)
+                slot.t_i32.set_len(new_tuns * 11usize)
+                slot.t_f64.set_len(new_tuns)
+            }
         }
     }
 }
@@ -848,112 +864,6 @@ fn carver_cos_lookup(table: CarverTable, angle: f64) -> f32 {
     return unsafe { table.values.add(i).read() }
 }
 
-fn record_tunnel(sin: SinTable, seed: i64, t: Tunnel, floor_level: f64, is_root: bool, slot: mut CarveSlot) -> i32 {
-    var r = LegacyRandom.new(seed)
-    let split = r.next_int_below(t.distance / 2) + t.distance / 4
-    let steep = r.next_int_below(6) == 0
-    var y_rota = 0.0f32
-    var x_rota = 0.0f32
-    var x = t.x
-    var y = t.y
-    var z = t.z
-    var horizontal_rotation = t.horizontal_rotation
-    var vertical_rotation = t.vertical_rotation
-    var step = t.step
-    let first = slot.ells.len()
-    var min_cx = i32.MAX
-    var max_cx = i32.MIN
-    var min_cz = i32.MAX
-    var max_cz = i32.MIN
-    var split_left: i32 = -1
-    var split_right: i32 = -1
-    var ell_count: usize = 0
-    let table = unsafe { CarverTable { values: sin.table_ptr() } }
-    while step < t.distance {
-        let horizontal_radius = 1.5 + f64(carver_sin_lookup(table, f64(HALF_TURN * f32.nearest(step) / f32.nearest(t.distance))) * t.thickness)
-        let vertical_radius = horizontal_radius * t.y_scale
-        let cos_x = carver_cos_lookup(table, f64(vertical_rotation))
-        x += f64(carver_cos_lookup(table, f64(horizontal_rotation)) * cos_x)
-        y += f64(carver_sin_lookup(table, f64(vertical_rotation)))
-        z += f64(carver_sin_lookup(table, f64(horizontal_rotation)) * cos_x)
-        vertical_rotation *= if steep { 0.92f32 } else { 0.7f32 }
-        vertical_rotation += x_rota * 0.1f32
-        horizontal_rotation += y_rota * 0.1f32
-        x_rota *= 0.9f32
-        y_rota *= 0.75f32
-        let a = r.next_float()
-        let b = r.next_float()
-        let d = r.next_float()
-        x_rota += (a - b) * d * 2.0f32
-        let e = r.next_float()
-        let g = r.next_float()
-        let h = r.next_float()
-        y_rota += (e - g) * h * 4.0f32
-        if step == split and t.thickness > 1.0f32 {
-            let left_seed = r.next_long()
-            let left_thickness = r.next_float() * 0.5f32 + 0.5f32
-            let left = Tunnel { x: x, y: y, z: z, horizontal: t.horizontal, vertical: t.vertical, thickness: left_thickness, horizontal_rotation: horizontal_rotation - QUARTER_TURN, vertical_rotation: vertical_rotation / 3.0f32, step: step, distance: t.distance, y_scale: 1.0 }
-            let right_seed = r.next_long()
-            let right_thickness = r.next_float() * 0.5f32 + 0.5f32
-            let right = Tunnel { x: x, y: y, z: z, horizontal: t.horizontal, vertical: t.vertical, thickness: right_thickness, horizontal_rotation: horizontal_rotation + QUARTER_TURN, vertical_rotation: vertical_rotation / 3.0f32, step: step, distance: t.distance, y_scale: 1.0 }
-            // Record parent ellipsoids contiguous before children append theirs!
-            ell_count = slot.ells.len() - first
-            let tid = slot.tunnels.len()
-            slot.tunnels.push(CachedTunnel {
-                min_cx: min_cx, max_cx: max_cx, min_cz: min_cz, max_cz: max_cz,
-                dist: t.distance, thick: t.thickness, is_canyon: false, floor_level: floor_level,
-                widths_idx: 0, first_ell: first, ell_count: ell_count,
-                split_left: -1, split_right: -1, is_root: is_root,
-            })
-            split_left = record_tunnel(sin, left_seed, left, floor_level, false, mut slot)
-            split_right = record_tunnel(sin, right_seed, right, floor_level, false, mut slot)
-            if split_left >= 0 {
-                let lt = slot.tunnels[usize.wrap(split_left)]
-                min_cx = min_cx.min(lt.min_cx)
-                max_cx = max_cx.max(lt.max_cx)
-                min_cz = min_cz.min(lt.min_cz)
-                max_cz = max_cz.max(lt.max_cz)
-            }
-            if split_right >= 0 {
-                let rt = slot.tunnels[usize.wrap(split_right)]
-                min_cx = min_cx.min(rt.min_cx)
-                max_cx = max_cx.max(rt.max_cx)
-                min_cz = min_cz.min(rt.min_cz)
-                max_cz = max_cz.max(rt.max_cz)
-            }
-            slot.tunnels[tid].min_cx = min_cx
-            slot.tunnels[tid].max_cx = max_cx
-            slot.tunnels[tid].min_cz = min_cz
-            slot.tunnels[tid].max_cz = max_cz
-            slot.tunnels[tid].split_left = split_left
-            slot.tunnels[tid].split_right = split_right
-            return i32.wrap(tid)
-        }
-        if r.next_int_below(4) != 0 {
-            let hr = horizontal_radius * t.horizontal
-            let vr = vertical_radius * t.vertical
-            slot.ells.push(CachedEll { x: x, y: y, z: z, hr: hr, vr: vr, step: step })
-            min_cx = min_cx.min((floor(x - hr) - 16) >> 4)
-            max_cx = max_cx.max((floor(x + hr) + 16) >> 4)
-            min_cz = min_cz.min((floor(z - hr) - 16) >> 4)
-            max_cz = max_cz.max((floor(z + hr) + 16) >> 4)
-        }
-        step += 1
-    }
-    ell_count = slot.ells.len() - first
-    if ell_count == 0 {
-        return -1
-    }
-    let tid = slot.tunnels.len()
-    slot.tunnels.push(CachedTunnel {
-        min_cx: min_cx, max_cx: max_cx, min_cz: min_cz, max_cz: max_cz,
-        dist: t.distance, thick: t.thickness, is_canyon: false, floor_level: floor_level,
-        widths_idx: 0, first_ell: first, ell_count: ell_count,
-        split_left: -1, split_right: -1, is_root: is_root,
-    })
-    return i32.wrap(tid)
-}
-
 fn record_canyon(canyon: CanyonCarver, sin: SinTable, r: mut WorldgenRandom<LegacyRandom>, gen: GenContext, sx: i32, sz: i32, slot: mut CarveSlot) ! Thrown {
     let x = f64((sx << 4) + r.next_int_below(16))
     let y = try canyon.y.sample(mut r, gen)
@@ -974,7 +884,7 @@ fn record_canyon(canyon: CanyonCarver, sin: SinTable, r: mut WorldgenRandom<Lega
     var y_rota = 0.0f32
     var x_rota = 0.0f32
     var step = 0
-    let first = slot.ells.len()
+    let first = slot.ells_step.len()
     var min_cx = i32.MAX
     var max_cx = i32.MIN
     var min_cz = i32.MAX
@@ -1007,7 +917,12 @@ fn record_canyon(canyon: CanyonCarver, sin: SinTable, r: mut WorldgenRandom<Lega
         let h = t.next_float()
         y_rota += (e - g) * h * 4.0f32
         if t.next_int_below(4) != 0 {
-            slot.ells.push(CachedEll { x: x_now, y: y_now, z: z_now, hr: horizontal_radius, vr: vertical_radius, step: step })
+            slot.ells_f64.push(x_now)
+            slot.ells_f64.push(y_now)
+            slot.ells_f64.push(z_now)
+            slot.ells_f64.push(horizontal_radius)
+            slot.ells_f64.push(vertical_radius)
+            slot.ells_step.push(step)
             min_cx = min_cx.min((floor(x_now - horizontal_radius) - 16) >> 4)
             max_cx = max_cx.max((floor(x_now + horizontal_radius) + 16) >> 4)
             min_cz = min_cz.min((floor(z_now - horizontal_radius) - 16) >> 4)
@@ -1015,51 +930,42 @@ fn record_canyon(canyon: CanyonCarver, sin: SinTable, r: mut WorldgenRandom<Lega
         }
         step += 1
     }
-    let ell_count = slot.ells.len() - first
+    let ell_count = slot.ells_step.len() - first
     if ell_count == 0 {
         return
     }
     let w_idx = slot.widths.len()
     slot.widths.push(widths)
-    slot.tunnels.push(CachedTunnel {
-        min_cx: min_cx, max_cx: max_cx, min_cz: min_cz, max_cz: max_cz,
-        dist: distance, thick: thickness, is_canyon: true, floor_level: 0.0,
-        widths_idx: w_idx, first_ell: first, ell_count: ell_count,
-        split_left: -1, split_right: -1, is_root: true,
-    })
+    slot.t_i32.push(min_cx)
+    slot.t_i32.push(max_cx)
+    slot.t_i32.push(min_cz)
+    slot.t_i32.push(max_cz)
+    slot.t_i32.push(distance)
+    slot.t_i32.push(i32.wrap(thickness.to_bits()))
+    slot.t_i32.push(i32.wrap(first))
+    slot.t_i32.push(i32.wrap(ell_count))
+    slot.t_i32.push(-1)
+    slot.t_i32.push(-1)
+    slot.t_i32.push(1 | 2 | (i32.wrap(w_idx) << 2))
+    slot.t_f64.push(0.0)
 }
 
 fn replay_slot(slot: CarveSlot, c: mut Carving) {
-    for i in 0..slot.tunnels.len() {
-        if slot.tunnels[i].is_root {
-            replay_tunnel(slot, i, mut c)
-        }
-    }
-}
-
-fn replay_tunnel(slot: CarveSlot, tid: usize, c: mut Carving) {
-    let t = slot.tunnels[tid]
-    if c.chunk_x < t.min_cx or c.chunk_x > t.max_cx or c.chunk_z < t.min_cz or c.chunk_z > t.max_cz {
+    let n_tuns = slot.t_f64.len()
+    if n_tuns == 0usize {
         return
     }
-    let skip = if t.is_canyon { Skip.Canyon } else { Skip.Cave(t.floor_level) }
-    let end = t.first_ell + t.ell_count
-    for i in t.first_ell..end {
-        let e = slot.ells[i]
-        if e.step >= 0 and not can_reach(c, e.x, e.z, e.step, t.dist, t.thick) {
-            return
-        }
-        if t.is_canyon {
-            carve_ellipsoid(mut c, e.x, e.y, e.z, e.hr, e.vr, skip, slot.widths[t.widths_idx])
-        } else {
-            carve_ellipsoid(mut c, e.x, e.y, e.z, e.hr, e.vr, skip, [])
-        }
+    let carved = unsafe {
+        replay_carve_slot(
+            c.mask.bits.as_mut_ptr(), c.chunk_x, c.chunk_z,
+            c.mask.min_y, c.mask.max_y, c.mask.words_per_col, c.gen.min_y,
+            slot.ells_f64.as_ptr(), slot.ells_step.as_ptr(),
+            slot.t_i32.as_ptr(), slot.t_f64.as_ptr(), n_tuns,
+            slot.width_ptrs.as_ptr()
+        )
     }
-    if t.split_left >= 0 {
-        replay_tunnel(slot, usize.wrap(t.split_left), mut c)
-    }
-    if t.split_right >= 0 {
-        replay_tunnel(slot, usize.wrap(t.split_right), mut c)
+    if carved != 0 {
+        c.mask.any = true
     }
 }
 
@@ -1276,185 +1182,21 @@ fn can_reach(c: Carving, x: f64, z: f64, step: i32, distance: i32, thickness: f3
 /// `WorldCarver.carveEllipsoid`: the blocks of the chunk in the ellipsoid, each column from the
 /// top down, that the skip doesn't keep, into the mask.
 fn carve_ellipsoid(c: mut Carving, x: f64, y: f64, z: f64, horizontal_radius: f64, vertical_radius: f64, skip: Skip, widths: List<f32>) {
-    let min_x = c.chunk_x << 4
-    let min_z = c.chunk_z << 4
-    let max_delta = 16.0 + horizontal_radius * 2.0
-    if (x - f64(min_x + 8)).abs() > max_delta or (z - f64(min_z + 8)).abs() > max_delta {
-        return
+    let (is_canyon, floor_level) = match skip {
+        Skip.Cave(fl) => (0, fl),
+        Skip.Canyon => (1, 0.0),
     }
-    let min_xi = (floor(x - horizontal_radius) - min_x - 1).max(0)
-    let max_xi = (floor(x + horizontal_radius) - min_x).min(15)
-    let min_y = (floor(y - vertical_radius) - 1).max(c.mask.min_y)
-    let max_y = (floor(y + vertical_radius) + 1).min(c.mask.max_y)
-    let min_zi = (floor(z - horizontal_radius) - min_z - 1).max(0)
-    let max_zi = (floor(z + horizontal_radius) - min_z).min(15)
-    if min_xi > max_xi or min_zi > max_zi or max_y <= min_y {
-        return
+    let carved = unsafe {
+        carve_ellipsoid_fast(
+            c.mask.bits.as_mut_ptr(), c.chunk_x, c.chunk_z,
+            c.mask.min_y, c.mask.max_y, c.mask.words_per_col,
+            x, y, z, horizontal_radius, vertical_radius,
+            is_canyon, floor_level,
+            widths.as_ptr(), c.gen.min_y
+        )
     }
-    let m_min_y = c.mask.min_y
-    let wpc = c.mask.words_per_col
-    unsafe {
-        let bp = c.mask.bits.as_mut_ptr()
-        // Precompute `(min_z + zi + 0.5 - z) / horizontal_radius` squared once per ellipsoid
-        // instead of repeating 16 divisions inside the `xi` loop.
-        var zd2: [f64; 16] = [0.0; 16]
-        let zdp = zd2.as_mut_ptr()
-        var zc = min_zi
-        while zc <= max_zi {
-            let zd = (f64(min_z + zc) + 0.5 - z) / horizontal_radius
-            zdp.add(usize.wrap(zc)).write(zd * zd)
-            zc += 1
-        }
-        match skip {
-            Skip.Cave(floor_level) => {
-                // Precompute exact `(wy - 0.5 - y) / vertical_radius` and its square once per
-                // ellipsoid (`ny <= 64`) so the `(xi, zi)` boundary trim loops do zero `vdivsd`.
-                let fl_y = floor(y + 0.5 + floor_level * vertical_radius)
-                let ny_cave = max_y - min_y
-                var yd_c: [f64; 64] = [0.0; 64]
-                var yd2_c: [f64; 64] = [0.0; 64]
-                let use_yd_c = ny_cave > 0 and ny_cave <= 64
-                let ydp = yd_c.as_mut_ptr()
-                let yd2p = yd2_c.as_mut_ptr()
-                if use_yd_c {
-                    for k in 0..usize.wrap(ny_cave) {
-                        let wy = min_y + 1 + i32.wrap(k)
-                        let yd = (f64(wy) - 0.5 - y) / vertical_radius
-                        ydp.add(k).write(yd)
-                        yd2p.add(k).write(yd * yd)
-                    }
-                }
-                var xi = min_xi
-                while xi <= max_xi {
-                    let xd = (f64(min_x + xi) + 0.5 - x) / horizontal_radius
-                    let xd2 = xd * xd
-                    if xd2 < 1.0 {
-                        var zi = min_zi
-                        while zi <= max_zi {
-                            let xz2 = xd2 + zdp.add(usize.wrap(zi)).read()
-                            if xz2 < 1.0 {
-                                let y_rem = vertical_radius * (1.0 - xz2).sqrt()
-                                var wy_lo = (floor(y + 0.5 - y_rem) - 1).max(fl_y).max(min_y + 1)
-                                var wy_hi = (floor(y + 0.5 + y_rem) + 1).min(max_y)
-                                if use_yd_c {
-                                    while wy_lo <= wy_hi {
-                                        let yi = usize.wrap(wy_lo - (min_y + 1))
-                                        if ydp.add(yi).read() <= floor_level or xz2 + yd2p.add(yi).read() >= 1.0 {
-                                            wy_lo += 1
-                                        } else {
-                                            break
-                                        }
-                                    }
-                                    while wy_hi >= wy_lo {
-                                        let yi = usize.wrap(wy_hi - (min_y + 1))
-                                        if ydp.add(yi).read() <= floor_level or xz2 + yd2p.add(yi).read() >= 1.0 {
-                                            wy_hi -= 1
-                                        } else {
-                                            break
-                                        }
-                                    }
-                                } else {
-                                    while wy_lo <= wy_hi {
-                                        let yd = (f64(wy_lo) - 0.5 - y) / vertical_radius
-                                        if yd <= floor_level or xz2 + yd * yd >= 1.0 {
-                                            wy_lo += 1
-                                        } else {
-                                            break
-                                        }
-                                    }
-                                    while wy_hi >= wy_lo {
-                                        let yd = (f64(wy_hi) - 0.5 - y) / vertical_radius
-                                        if yd <= floor_level or xz2 + yd * yd >= 1.0 {
-                                            wy_hi -= 1
-                                        } else {
-                                            break
-                                        }
-                                    }
-                                }
-                                if wy_lo <= wy_hi {
-                                    let col_base = usize.wrap(zi + (xi << 4)) * wpc
-                                    var r0 = usize.wrap(wy_lo - m_min_y)
-                                    let r1 = usize.wrap(wy_hi - m_min_y)
-                                    while r0 <= r1 {
-                                        let wi = r0 >> 6
-                                        let bit_lo = r0 & 63usize
-                                        let word_end = ((wi + 1) << 6) - 1
-                                        let r_end = if r1 < word_end { r1 } else { word_end }
-                                        let len = r_end - r0 + 1
-                                        let mask_bits = if len >= 64usize {
-                                            0xFFFFFFFFFFFFFFFFu64
-                                        } else {
-                                            ((1u64 << u64(len)) - 1u64) << u64(bit_lo)
-                                        }
-                                        let wp = bp.add(col_base + wi)
-                                        wp.write(wp.read() | mask_bits)
-                                        r0 = r_end + 1
-                                    }
-                                    c.mask.any = true
-                                }
-                            }
-                            zi += 1
-                        }
-                    }
-                    xi += 1
-                }
-            },
-            Skip.Canyon => {
-                let wptr = widths.as_ptr()
-                let g_min_y = c.gen.min_y + 1
-                let ny_c = max_y - min_y
-                var yd_stack: [f64; 128] = [0.0; 128]
-                let use_yd_s = ny_c <= 128
-                let ydp = yd_stack.as_mut_ptr()
-                if use_yd_s {
-                    for k in 0..usize.wrap(ny_c) {
-                        let wy = min_y + 1 + i32.wrap(k)
-                        let yd = (f64(wy) - 0.5 - y) / vertical_radius
-                        ydp.add(k).write(yd * yd / 6.0)
-                    }
-                }
-                var xi = min_xi
-                while xi <= max_xi {
-                    let xd = (f64(min_x + xi) + 0.5 - x) / horizontal_radius
-                    let xd2 = xd * xd
-                    if xd2 < 1.0 {
-                        var zi = min_zi
-                        while zi <= max_zi {
-                            let xz2 = xd2 + zdp.add(usize.wrap(zi)).read()
-                            if xz2 < 1.0 {
-                                let col_base = usize.wrap(zi + (xi << 4)) * wpc
-                                var wy = max_y
-                                if use_yd_s {
-                                    while wy > min_y {
-                                        let yd_term = ydp.add(usize.wrap(wy - (min_y + 1))).read()
-                                        if xz2 * f64(wptr.add(usize.wrap(wy - g_min_y)).read()) + yd_term < 1.0 {
-                                            let ry = usize.wrap(wy - m_min_y)
-                                            let wp = bp.add(col_base + (ry >> 6))
-                                            wp.write(wp.read() | (1u64 << u64(ry & 63usize)))
-                                            c.mask.any = true
-                                        }
-                                        wy -= 1
-                                    }
-                                } else {
-                                    while wy > min_y {
-                                        let yd = (f64(wy) - 0.5 - y) / vertical_radius
-                                        if xz2 * f64(wptr.add(usize.wrap(wy - g_min_y)).read()) + yd * yd / 6.0 < 1.0 {
-                                            let ry = usize.wrap(wy - m_min_y)
-                                            let wp = bp.add(col_base + (ry >> 6))
-                                            wp.write(wp.read() | (1u64 << u64(ry & 63usize)))
-                                            c.mask.any = true
-                                        }
-                                        wy -= 1
-                                    }
-                                }
-                            }
-                            zi += 1
-                        }
-                    }
-                    xi += 1
-                }
-            },
-        }
+    if carved != 0 {
+        c.mask.any = true
     }
 }
 

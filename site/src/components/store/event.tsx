@@ -11,7 +11,7 @@ import { Icon } from './icons';
 
 export function EventBanner({ event, entries, onTag }: { event: StoreEvent; entries: number; onTag: (tag: string) => void }) {
 	const { d, locale, intl } = useStore();
-	const title = event.title[locale];
+	const title = event.title[locale] ?? event.title.en;
 	return (
 		<section className={`campaign ${event.placement}`} style={event.art ? { backgroundImage: `url(${JSON.stringify(event.art)})` } : undefined}>
 			<div>

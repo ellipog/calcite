@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `provider` | `provider` | 提供程序的 ID。 |
-| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。 |
+| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。`auth` 的目标留空时仅处理直接离线登录。 |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | 包装或替换。 |
 | `priority` | `i32` | 值越大，包装时越先运行，替换时优先获选。 |
 
@@ -188,7 +188,7 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 ## provider_claim_ops
 
-将此插件的一项 `combat`、`block_rules` 或 `fluid_rules` 声明限制在提供程序的部分操作上。其他操作不调用此插件，继续执行链的其余部分。未设置限制时涵盖全部操作。其他提供程序的声明返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
+将受支持的声明限制为指定操作。未声明的操作继续执行调用链。worldgen 区块声明默认仅覆盖 `stage`；启用 `init` 时必须包含 `stage`，启用 `shutdown` 时必须包含 `init`。出生点和结构定位通过阶段掩码选择。其他受支持的声明默认覆盖全部操作。不支持的提供程序返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -321,44 +321,63 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 
 成功时返回 0。
 
-## brain_sensor_edit
+## storage_file_read_at
 
-按名称移除或调整使用 Brain 的生物类型的原生传感器。按注册顺序应用编辑。没有匹配项或目标位置越界时，不修改该 Brain。不支持目标驱动的类型。
+从存储中普通文件的 `offset` 处读取最多 `len` 个字节。文件不存在时返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 202 | 1.1 | global, 仅加载阶段 | `providers` | `providers` | 不绑定协议版本 |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `target` | `str` | 生物类型，例如 `minecraft:villager`。 |
-| `sensor` | `str` | 原生传感器名称，例如 `nearest_living_entities`。 |
-| `order` | `i32` | 传感器列表中从 0 开始的目标位置，或用 -1 移除。 |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+| `offset` | `u64` | 开始读取的字节位置。 |
+| `len` | `u32` | 最多读取的字节数，上限为 16 MiB。 |
 
-成功时返回 0。
+结果： `bytes`. 读取到的字节。到达或超过文件末尾时返回空结果。
 
-## brain_behavior_edit
+## storage_file_write_at
 
-按名称移除或调整使用 Brain 的生物类型的某个活动中的原生行为。按注册顺序应用编辑。没有匹配项或目标位置越界时，不修改该 Brain。不支持目标驱动的类型。
+从 `offset` 处写入，不截断文件。文件不存在时会创建文件，空隙用零填充。写入不是原子的，也不会同步。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 203 | 1.1 | global, 仅加载阶段 | `providers` | `providers` | 不绑定协议版本 |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `target` | `str` | 生物类型，例如 `minecraft:villager`。 |
-| `activity` | `str` | 原生活动名称，例如 `core`。 |
-| `behavior` | `str` | 原生行为名称，例如 `move_to_target`。 |
-| `occurrence` | `u32` | 该名称在活动中的出现序号，从 0 开始。 |
-| `order` | `i32` | 活动中从 0 开始的目标位置，或用 -1 移除。 |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+| `offset` | `u64` | 开始写入的字节位置。 |
+| `data` | `bytes` | 要写入的字节，上限为 16 MiB。 |
 
 成功时返回 0。
+
+## storage_file_size
+
+返回存储中普通文件的大小。文件不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+
+结果： `u64`. 以字节为单位的文件大小。

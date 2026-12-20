@@ -52,6 +52,12 @@ For `structure_starts`, a replacement returns an NBT list of saved-format struct
 
 Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit, and once it's disabled the next claim or vanilla generates later chunks.
 
+## Worker cache
+
+Opt into `init` (3) with `provider_claim_ops(claim, 9)` at load, or `init` and `shutdown` (4) with mask `25`. Only chunk claims support this; spawn and locate are unchanged. `init` receives the raw seed, minimum Y, height and world ID. Return up to 64 KiB with `invocation_output`. Chunk stages read those bytes after the op ID in `invocation_input`. The host keeps the bytes immutable for that claim in each worker copy.
+
+Build the same bytes from the same inputs. Don't keep state in native globals or WASM memory. The hooks have no chunk, stage RNG or server clock. A worker can rebuild its cache after going idle, and `shutdown` receives the bytes when the copy retires normally. Replay reads recorded terrain and runs neither hook.
+
 ## Calls
 
 Only a `WorldgenCtx` has these. Called through the ABI from another scope, they fail with `wrong_scope`. In a worldgen call that isn't a chunk stage, such as the `spawn_position` op or a chunk storage op once the host makes those calls, the chunk-stage calls fail with `wrong_phase`.
@@ -65,13 +71,11 @@ Only a `WorldgenCtx` has these. Called through the ABI from another scope, they 
 | `worldgen_heightmap_write(heightmap, heights)` | Nothing. | 256 little-endian `i32` first-free heights, in `z * 16 + x` order, between `min_y` and `min_y + height` inclusive. |
 | `worldgen_add_entity(kind, at, nbt)` | Nothing. | The position must be inside the chunk. Extra NBT is empty or one unnamed compound without passengers. The host sets the type and position. |
 | `worldgen_add_block_entity(pos, nbt)` | Nothing. | One unnamed compound with a known block entity `id`. The host uses the supplied position and keeps the result only if the finished terrain has a matching block there. |
-| `worldgen_density(function, x, y, z)` | The density at a block. | `unsupported`. |
+| `worldgen_density(function, x, y, z)` | The density at a block. | Resolve the function in `REGISTRY_DENSITY_FUNCTION` with `id_resolve` during the stage. Sampling uses the generating dimension's seed and data packs, without consuming stage random draws. |
 
 Read or write the whole stage with `worldgen_sections_read()` and `worldgen_sections_write(bytes)`. The buffer holds exactly `height / 16` consecutive `ChunkSection` records in little-endian order, bottom first. Use `ChunkSection.decode_all` and `ChunkSection.encode_all` to convert it. Reads include pending writes; a rejected bulk write does not replace any pending sections.
 
 Section, heightmap and entity effects are published only on success.
-
-Not in the host yet: `worldgen_density`. It returns `unsupported`.
 
 `world_name` also works in a worldgen call, for the world in `StageInfo`.
 

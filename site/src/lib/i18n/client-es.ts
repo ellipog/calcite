@@ -1,6 +1,26 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_ES: ClientDict = {
+	profileLanding: {
+		title: 'Perfil',
+		ticks: '{n} ticks',
+		drop: 'Arrastra un perfil aquí',
+		release: 'Suelta para abrirlo',
+		choose: 'Elegir archivo',
+		sample: 'Cargar perfil de ejemplo',
+		privacy: 'Se lee en el navegador. No se sube nada hasta que lo compartas.',
+		commands: 'Comandos',
+		start: 'Registra fases del tick, entidades, entidades de bloque y chunks.',
+		stop: 'Guarda el perfil y abre un enlace privado que se elimina al cerrar la pestaña.',
+		share: 'Abre un enlace que dura 24 horas.',
+		spikes: 'Muestra los últimos picos de lag del registro de actividad.',
+		stats: 'TPS, percentiles de MSPT, CPU, RAM y recuentos de mundos en tiempo real.',
+		replay: 'Analiza una repetición para una comparación A/B exacta.',
+		loading: 'Cargando perfil',
+		closed: 'Perfil privado eliminado',
+		unavailable: 'Perfil no disponible',
+		local: 'Abrir un perfil local',
+	},
 	profilePlugins: {
 		plugin: 'Plugin',
 		time: 'Tiempo de plugins en los ticks',
@@ -195,6 +215,12 @@ export const CLIENT_ES: ClientDict = {
 	downloads: {
 		thisMachine: 'este equipo',
 		minecraft: 'Minecraft',
+		lastUpdated: 'Última actualización: {date}',
+		updateDateUnknown: 'Fecha de actualización desconocida',
+		maintenanceOnly: 'Solo correcciones',
+		noLongerSupported: 'Ya no tiene soporte',
+		maintenanceVersionNote: 'Esta versión solo recibe correcciones. Las versiones más nuevas son más rápidas.',
+		unsupportedVersionNote: 'Esta versión ya no recibe actualizaciones. Las versiones más nuevas son más rápidas.',
 		system: 'Sistema',
 		architecture: 'Arquitectura',
 		appleSilicon: 'Apple Silicon',

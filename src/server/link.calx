@@ -83,6 +83,7 @@ pub enum Input {
     Event(Event, u64)
     Tick(u64)
     Sweep(u64)
+    GateSettle
     Clock(Timestamp)
     Command(String)
     /// A command that came over RCON (CAL-508).
@@ -353,6 +354,8 @@ const PLUGIN_PLAYER_FILE: u8 = 69
 const PLUGIN_LOAD_CLOCKS: u8 = 70
 const WORLD_LIFECYCLE: u8 = 71
 const WORLD_LIFECYCLE_DONE: u8 = 72
+const PLUGIN_ROSTER: u8 = 73
+const GATE_SETTLE: u8 = 74
 
 const PACK_LISTENER_THREAD: str = "Plugin resource pack"
 
@@ -438,6 +441,7 @@ fn kind_name(tag: u8) -> String {
         CLOSED => String("lost a connection"),
         TICK => String("ticked"),
         SWEEP => String("swept stale connections"),
+        GATE_SETTLE => String("settled chunk work at the Rig gate"),
         COMMAND => String("ran a console command"),
         HALT => String("was asked to stop"),
         RCON => String("ran a command from RCON"),
@@ -516,6 +520,46 @@ struct Record {
     body: List<u8>
 }
 
+// Optional metadata for the local identity provider's server_started event.
+const STARTUP_GAME_PORT: u8 = 75
+
+// A failed auth call that also disabled its owner. Like verdict 4, it
+// refuses the login and carries no profile. Only the replay needs the distinction.
+pub const AUTH_PROVIDER_DISABLED: u8 = 5
+
+pub struct ReplayPlugin {
+    pub id: String
+    pub version: String
+    pub hash: String
+    pub runtime: String
+    pub trusted: bool
+}
+
+fn roster_text(r: mut Reader) -> String ! DecodeError {
+    let bytes = try r.byte_array_in_left()
+    let value = String.from_utf8(bytes) else fail DecodeError { message: String("invalid plugin roster text") }
+    return value
+}
+
+fn read_plugin_roster(body: own List<u8>) -> List<ReplayPlugin> ! DecodeError {
+    var r = Reader.new(body)
+    var plugins = List<ReplayPlugin>()
+    var ids = Map<String, bool>()
+    while r.left() > 0 {
+        let id = try roster_text(mut r)
+        if id.is_empty() or ids.contains(id.copy()) {
+            fail DecodeError { message: String("empty or repeated plugin roster ID") }
+        }
+        ids.insert(id.copy(), true)
+        let version = try roster_text(mut r)
+        let hash = try roster_text(mut r)
+        let runtime = try roster_text(mut r)
+        let trusted = try r.bool()
+        plugins.push(ReplayPlugin { id: id, version: version, hash: hash, runtime: runtime, trusted: trusted })
+    }
+    return plugins
+}
+
 pub struct PlayerFileInput {
     pub key: String
     pub data: List<u8>
@@ -567,6 +611,8 @@ pub struct Link {
     // order, which the plugin host takes whole; none if the log had none (CAL-1737).
     clocks: List<u8>? = none
     load_clocks: List<u8>? = none
+    plugin_roster: List<ReplayPlugin>? = none
+    recorded_game_port: u16 = 0
     // Whether the end of the replay counted what the plugin host left of them, as once.
     clocks_counted: bool = false
     boot_plugins_held: bool = false
@@ -656,6 +702,18 @@ impl Link {
                 if let c = mut link.clocks { c.extend(body) } else { link.clocks = some(body) }
             } else if tag == PLUGIN_LOAD_CLOCKS {
                 if let c = mut link.load_clocks { c.extend(body) } else { link.load_clocks = some(body) }
+            } else if tag == STARTUP_GAME_PORT {
+                if link.recorded_game_port != 0 { fail "the log has more than one startup game port" }
+                var port = Reader.new(body)
+                let ok(value) = port.u16() else fail "the log has an invalid startup game port"
+                if value == 0 or port.left() != 0 { fail "the log has an invalid startup game port" }
+                link.recorded_game_port = value
+            } else if tag == PLUGIN_ROSTER {
+                if link.plugin_roster != none { fail "the log has more than one startup plugin roster" }
+                link.plugin_roster = some(match read_plugin_roster(body) {
+                    ok(plugins) => plugins,
+                    err(e) => fail "the log's startup plugin roster is invalid: {e.message}",
+                })
             } else if tag == PLUGIN_PLAYER_FILE {
                 var file = Reader.new(body)
                 let key = match file.string(1024) {
@@ -694,6 +752,35 @@ impl Link {
     pub fn take_log(mut self) -> List<u8> {
         let log = self.log.replace(Writer.new()) ?? Writer.new()
         return log.into_bytes()
+    }
+
+    /// Keep the port actually passed to startup listeners. Replay never binds a
+    /// socket and an older recording without this field must still omit it.
+    pub fn startup_game_port(mut self, bound: u16) -> u16 {
+        if self.replaying() { return self.recorded_game_port }
+        if self.recording() and bound != 0 {
+            var w = Writer.new()
+            w.u16(bound)
+            self.put(STARTUP_GAME_PORT, w)
+        }
+        return bound
+    }
+
+    pub fn keep_plugin_roster(mut self, plugins: List<ReplayPlugin>) {
+        if not self.recording() { return }
+        var w = Writer.new()
+        for p in plugins {
+            w.byte_array(p.id.to_bytes())
+            w.byte_array(p.version.to_bytes())
+            w.byte_array(p.hash.to_bytes())
+            w.byte_array(p.runtime.to_bytes())
+            w.bool(p.trusted)
+        }
+        self.put(PLUGIN_ROSTER, w)
+    }
+
+    pub fn take_plugin_roster(mut self) -> List<ReplayPlugin>? {
+        return self.plugin_roster.take()
     }
 
     pub fn take_player_file_tape(mut self) -> PlayerFileTape {
@@ -780,6 +867,12 @@ impl Link {
     }
 
     // --- What the server's loop hands it ---
+
+    pub fn gate_settle(mut self) {
+        if self.recording() {
+            self.put(GATE_SETTLE, Writer.new())
+        }
+    }
 
     pub fn adoption(mut self, step: own AdoptionStep) {
         if not self.recording() { return }
@@ -1700,6 +1793,26 @@ impl Link {
         return bytes
     }
 
+    /// Reads what arrived on `c` into `bytes` (cleared first), avoiding per-slot `List`
+    /// allocations when sockets have no unread data.
+    pub fn read_into(mut self, c: Conn, bytes: mut List<u8>) {
+        bytes.clear()
+        if self.replaying() {
+            if let r = self.answer(READ) {
+                var rr = r
+                bytes.extend(rr.rest())
+            }
+            return
+        }
+        let net = self.net else return
+        _ = net.read(c, mut bytes)
+        if self.recording() {
+            var w = Writer.new()
+            w.raw(bytes)
+            self.put(READ, w)
+        }
+    }
+
     // Inherited ciphers never enter the recording. The replay's decoder
     // receives these same plaintext frames via the ordinary READ record.
     pub fn record_adopted_read(mut self, c: Conn, decoder: mut Decoder) -> usize {
@@ -1778,7 +1891,7 @@ impl Link {
         if let ok(found) = r.i64() {
             if u64.wrap(found) == token {
                 if let ok(verdict) = r.u8() {
-                    if verdict == 0 or verdict == 1 or verdict == 2 or verdict == 4 {
+                    if verdict == 0 or verdict == 1 or verdict == 2 or verdict == 4 or verdict == AUTH_PROVIDER_DISABLED {
                         if let ok(payload) = r.byte_array_in_left() {
                             if verdict == 1 or verdict == 2 or payload.is_empty() {
                                 return some((verdict, payload, r.rest()))
@@ -2583,6 +2696,10 @@ fn read_input(tag: u8, r: mut Reader) -> Input? ! DecodeError {
         },
         TICK => return some(Input.Tick(u64.wrap(try r.varlong()))),
         SWEEP => return some(Input.Sweep(u64.wrap(try r.varlong()))),
+        GATE_SETTLE => {
+            if r.left() != 0 { fail DecodeError { message: String("trailing Rig gate settlement bytes") } }
+            return some(Input.GateSettle)
+        },
         CLOCK => return some(Input.Clock(Timestamp { unix_ms: try r.varlong() })),
         COMMAND => {
             let n = r.left()

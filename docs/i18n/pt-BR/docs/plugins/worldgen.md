@@ -52,6 +52,12 @@ Para `structure_starts`, uma substituição retorna por `invocation_output` uma 
 
 As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin e, depois que ele é desativado, a próxima reivindicação ou o vanilla gera os chunks seguintes.
 
+## Cache do worker {#worker-cache}
+
+Ative `init` (3) com `provider_claim_ops(claim, 9)` no carregamento, ou `init` e `shutdown` (4) com a máscara `25`. Isso vale apenas para reivindicações de chunks. `init` recebe a semente bruta, Y mínimo, altura e ID do mundo. Retorne até 64 KiB com `invocation_output`. As etapas leem esses bytes após o ID da operação em `invocation_input`. O host mantém o cache imutável por reivindicação e cópia do worker.
+
+Gere os mesmos bytes para as mesmas entradas. Não guarde estado em globais nativas nem na memória WASM. Os hooks não têm chunk, RNG da etapa nem relógio do servidor. O cache pode ser reconstruído após um período ocioso. `shutdown` recebe seus bytes quando a cópia é descartada normalmente. O replay lê o terreno gravado sem executar os hooks.
+
 ## Chamadas {#calls}
 
 Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham com `wrong_scope`. Em uma chamada de worldgen que não é um estágio de chunk, como a operação `spawn_position` ou uma operação de armazenamento de chunks quando o host passar a fazer essas chamadas, as chamadas do estágio de chunk falham com `wrong_phase`.
@@ -65,13 +71,11 @@ Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham 
 | `worldgen_heightmap_write(heightmap, heights)` | Nada. | 256 alturas `i32` little-endian do primeiro bloco livre, na ordem `z * 16 + x`, de `min_y` a `min_y + height`, inclusive. |
 | `worldgen_add_entity(kind, at, nbt)` | Nada. | A posição deve ficar dentro do chunk. O NBT adicional é vazio ou um composto sem nome e sem passageiros. O host define o tipo e a posição. |
 | `worldgen_add_block_entity(pos, nbt)` | Nada. | Um composto sem nome com um `id` conhecido de entidade de bloco. O host usa a posição indicada e só mantém o resultado se o terreno final contiver ali um bloco compatível. |
-| `worldgen_density(function, x, y, z)` | A densidade em um bloco. | `unsupported`. |
+| `worldgen_density(function, x, y, z)` | A densidade em um bloco. | Resolva a função em `REGISTRY_DENSITY_FUNCTION` com `id_resolve` durante a etapa. A amostragem usa a semente e os datapacks da dimensão em geração, sem consumir números aleatórios da etapa. |
 
 `worldgen_sections_read()` e `worldgen_sections_write(bytes)` transferem o estágio inteiro. O buffer contém exatamente `height / 16` registros `ChunkSection` consecutivos em ordem little-endian, de baixo para cima. Use `ChunkSection.decode_all` e `ChunkSection.encode_all` para convertê-lo. A leitura inclui as escritas pendentes; uma escrita em lote rejeitada não substitui nenhuma seção pendente.
 
 Seções, mapas de altura e entidades só são aplicados se a chamada tiver sucesso.
-
-Ainda não estão no host: `worldgen_density`. Retorna `unsupported`.
 
 `world_name` também funciona em uma chamada de worldgen, para o mundo em `StageInfo`.
 

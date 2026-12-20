@@ -1,0 +1,2819 @@
+/// Pure-Calx SIMD kernels for `worldgen.sampler`: cell trilinear interpolation,
+/// volume vector ops, range-choice layer scan/blend, interval bounds arithmetic,
+/// corner hull bounds, lock-free 2D quart & corner-face caches, and Hermite splines.
+module worldgen.sampler_ops
+
+import std.memory.{fence_acquire, uninit}
+
+// ============================================================================
+// Cell trilinear interpolation (`interpolate_from`)
+// ============================================================================
+
+@noinline
+unsafe fn interpolate_fast48(
+    cp: *const f32, op: *f32,
+    i00: usize, i10: usize, i01: usize, i11: usize,
+    count_y: i32, cv_sy: i32,
+    v_sx: i32, v_sy: i32, ox: i32, oz: i32,
+    cv_min_y: i32, cv_step_y: i32, v_min_y: i32,
+    y_inv: f32
+) {
+    unsafe {
+        let sy = usize.wrap(v_sy)
+        let sxy = usize.wrap(v_sx) * sy
+        let vy = f32x8.load_array([0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32])
+        var v000 = cp.read_at(i00)
+        var v100 = cp.read_at(i10)
+        var v001 = cp.read_at(i01)
+        var v101 = cp.read_at(i11)
+        var pw0: [f32; 4] = [0.0f32; 4]
+        var pw1: [f32; 4] = [0.0f32; 4]
+        var pw2: [f32; 4] = [0.0f32; 4]
+        var pw3: [f32; 4] = [0.0f32; 4]
+        var have_prev = false
+        var cy = 0
+        while cy < count_y {
+            let ny = if cy + 1 < cv_sy { cy + 1 } else { cv_sy - 1 }
+            let ny_u = usize.wrap(ny)
+            let v010 = cp.read_at(i00 + ny_u)
+            let v110 = cp.read_at(i10 + ny_u)
+            let v011 = cp.read_at(i01 + ny_u)
+            let v111 = cp.read_at(i11 + ny_u)
+            let oy = cv_min_y + cy * cv_step_y - v_min_y
+            let y0 = if -oy > 0 { -oy } else { 0 }
+            let y1 = (if 8 < v_sy - oy { 8 } else { v_sy - oy }) - 1
+            if y0 == 0 and y1 == 7 {
+                if not have_prev {
+                    let x0_00 = v000
+                    let x0_10 = v001
+                    let x1_00 = 0.75f32 * v000 + 0.25f32 * v100
+                    let x1_10 = 0.75f32 * v001 + 0.25f32 * v101
+                    let x2_00 = 0.5f32 * v000 + 0.5f32 * v100
+                    let x2_10 = 0.5f32 * v001 + 0.5f32 * v101
+                    let x3_00 = 0.25f32 * v000 + 0.75f32 * v100
+                    let x3_10 = 0.25f32 * v001 + 0.75f32 * v101
+                    var z = 0usize
+                    while z < 4usize {
+                        let az = f32.nearest(i32.wrap(z)) * 0.25f32
+                        let cz0 = 1.0f32 - az
+                        pw0[z] = cz0 * x0_00 + az * x0_10
+                        pw1[z] = cz0 * x1_00 + az * x1_10
+                        pw2[z] = cz0 * x2_00 + az * x2_10
+                        pw3[z] = cz0 * x3_00 + az * x3_10
+                        z += 1usize
+                    }
+                    have_prev = true
+                }
+                let x0_01 = v010
+                let x0_11 = v011
+                let x1_01 = 0.75f32 * v010 + 0.25f32 * v110
+                let x1_11 = 0.75f32 * v011 + 0.25f32 * v111
+                let x2_01 = 0.5f32 * v010 + 0.5f32 * v110
+                let x2_11 = 0.5f32 * v011 + 0.5f32 * v111
+                let x3_01 = 0.25f32 * v010 + 0.75f32 * v110
+                let x3_11 = 0.25f32 * v011 + 0.75f32 * v111
+                var p_z = op.add((usize.wrap(oz) * usize.wrap(v_sx) + usize.wrap(ox)) * sy + usize.wrap(oy))
+                var z = 0usize
+                while z < 4usize {
+                    let az = f32.nearest(i32.wrap(z)) * 0.25f32
+                    let cz0 = 1.0f32 - az
+                    let w0_0 = pw0[z]
+                    let w0_1 = pw1[z]
+                    let w0_2 = pw2[z]
+                    let w0_3 = pw3[z]
+                    let w1_0 = cz0 * x0_01 + az * x0_11
+                    let w1_1 = cz0 * x1_01 + az * x1_11
+                    let w1_2 = cz0 * x2_01 + az * x2_11
+                    let w1_3 = cz0 * x3_01 + az * x3_11
+                    pw0[z] = w1_0
+                    pw1[z] = w1_1
+                    pw2[z] = w1_2
+                    pw3[z] = w1_3
+                    let st0 = (w1_0 - w0_0) * y_inv
+                    let st1 = (w1_1 - w0_1) * y_inv
+                    let st2 = (w1_2 - w0_2) * y_inv
+                    let st3 = (w1_3 - w0_3) * y_inv
+                    (f32x8.splat(w0_0) + f32x8.splat(st0) * vy).store(p_z)
+                    (f32x8.splat(w0_1) + f32x8.splat(st1) * vy).store(p_z.add(sy))
+                    (f32x8.splat(w0_2) + f32x8.splat(st2) * vy).store(p_z.add(2usize * sy))
+                    (f32x8.splat(w0_3) + f32x8.splat(st3) * vy).store(p_z.add(3usize * sy))
+                    p_z = p_z.add(sxy)
+                    z += 1usize
+                }
+            } else {
+                have_prev = false
+                var x = 0
+                while x < 4 {
+                    let ax = f32.nearest(x) * 0.25f32
+                    let cx0 = 1.0f32 - ax
+                    let sx00 = cx0 * v000 + ax * v100
+                    let sx01 = cx0 * v010 + ax * v110
+                    let sx10 = cx0 * v001 + ax * v101
+                    let sx11 = cx0 * v011 + ax * v111
+                    var z = 0
+                    while z < 4 {
+                        let az = f32.nearest(z) * 0.25f32
+                        let cz0 = 1.0f32 - az
+                        let w0 = cz0 * sx00 + az * sx10
+                        let w1 = cz0 * sx01 + az * sx11
+                        let st = (w1 - w0) * y_inv
+                        let base_idx = (usize.wrap(oz + z) * usize.wrap(v_sx) + usize.wrap(ox + x)) * sy
+                        var y = y0
+                        while y <= y1 {
+                            op.write_at(base_idx + usize.wrap(oy + y), w0 + st * f32.nearest(y))
+                            y += 1
+                        }
+                        z += 1
+                    }
+                    x += 1
+                }
+            }
+            v000 = v010
+            v100 = v110
+            v001 = v011
+            v101 = v111
+            cy += 1
+        }
+    }
+}
+
+@noinline
+unsafe fn interpolate_fast22(
+    cp: *const f32, op: *f32,
+    i00: usize, i10: usize, i01: usize, i11: usize,
+    count_y: i32, cv_sy: i32,
+    v_sx: i32, v_sy: i32, ox: i32, oz: i32,
+    cv_min_y: i32, cv_step_y: i32, v_min_y: i32
+) {
+    unsafe {
+        let sy = usize.wrap(v_sy)
+        let sxy = usize.wrap(v_sx) * sy
+        var cy = 0
+        let oy0 = cv_min_y - v_min_y
+        if oy0 >= 0 and count_y >= 4 and cv_sy >= 5 and oy0 + count_y * 2 <= v_sy and cv_step_y == 2 {
+            let vhalf = f32x4.splat(0.5f32)
+            let p00_base = (usize.wrap(oz) * usize.wrap(v_sx) + usize.wrap(ox)) * sy
+            while cy + 4 <= count_y and cy + 4 < cv_sy {
+                let cy_u = usize.wrap(cy)
+                let v000_v = f32x4.load(cp.add(i00 + cy_u))
+                let v100_v = f32x4.load(cp.add(i10 + cy_u))
+                let v001_v = f32x4.load(cp.add(i01 + cy_u))
+                let v101_v = f32x4.load(cp.add(i11 + cy_u))
+                let v010_v = f32x4.load(cp.add(i00 + cy_u + 1usize))
+                let v110_v = f32x4.load(cp.add(i10 + cy_u + 1usize))
+                let v011_v = f32x4.load(cp.add(i01 + cy_u + 1usize))
+                let v111_v = f32x4.load(cp.add(i11 + cy_u + 1usize))
+
+                let w0_00_v = v000_v
+                let w0_10_v = vhalf * v000_v + vhalf * v100_v
+                let w0_01_v = vhalf * v000_v + vhalf * v001_v
+                let w0_11_v = vhalf * w0_10_v + vhalf * (vhalf * v001_v + vhalf * v101_v)
+
+                let w1_00_v = v010_v
+                let w1_10_v = vhalf * v010_v + vhalf * v110_v
+                let w1_01_v = vhalf * v010_v + vhalf * v011_v
+                let w1_11_v = vhalf * w1_10_v + vhalf * (vhalf * v011_v + vhalf * v111_v)
+
+                let m_00_v = w0_00_v + (w1_00_v - w0_00_v) * vhalf
+                let m_10_v = w0_10_v + (w1_10_v - w0_10_v) * vhalf
+                let m_01_v = w0_01_v + (w1_01_v - w0_01_v) * vhalf
+                let m_11_v = w0_11_v + (w1_11_v - w0_11_v) * vhalf
+
+                let oy_u = usize.wrap(oy0 + cy * 2)
+                let p00 = op.add(p00_base + oy_u)
+                let p10 = p00.add(sy)
+                let p01 = p00.add(sxy)
+                let p11 = p01.add(sy)
+
+                f32x8.shuffle(f32x8.from_halves(w0_00_v, w0_00_v), f32x8.from_halves(m_00_v, m_00_v), 0, 8, 1, 9, 2, 10, 3, 11).store(p00)
+                f32x8.shuffle(f32x8.from_halves(w0_10_v, w0_10_v), f32x8.from_halves(m_10_v, m_10_v), 0, 8, 1, 9, 2, 10, 3, 11).store(p10)
+                f32x8.shuffle(f32x8.from_halves(w0_01_v, w0_01_v), f32x8.from_halves(m_01_v, m_01_v), 0, 8, 1, 9, 2, 10, 3, 11).store(p01)
+                f32x8.shuffle(f32x8.from_halves(w0_11_v, w0_11_v), f32x8.from_halves(m_11_v, m_11_v), 0, 8, 1, 9, 2, 10, 3, 11).store(p11)
+                cy += 4
+            }
+        }
+        if cy < count_y {
+            let cy_u = usize.wrap(cy)
+            var v000 = cp.read_at(i00 + cy_u)
+            var v100 = cp.read_at(i10 + cy_u)
+            var v001 = cp.read_at(i01 + cy_u)
+            var v101 = cp.read_at(i11 + cy_u)
+            var w0_00 = v000
+            var w0_10 = 0.5f32 * v000 + 0.5f32 * v100
+            var w0_01 = 0.5f32 * v000 + 0.5f32 * v001
+            var w0_11 = 0.5f32 * w0_10 + 0.5f32 * (0.5f32 * v001 + 0.5f32 * v101)
+            while cy < count_y {
+                let ny = if cy + 1 < cv_sy { cy + 1 } else { cv_sy - 1 }
+                let ny_u = usize.wrap(ny)
+                let v010 = cp.read_at(i00 + ny_u)
+                let v110 = cp.read_at(i10 + ny_u)
+                let v011 = cp.read_at(i01 + ny_u)
+                let v111 = cp.read_at(i11 + ny_u)
+                let w1_00 = v010
+                let w1_10 = 0.5f32 * v010 + 0.5f32 * v110
+                let w1_01 = 0.5f32 * v010 + 0.5f32 * v011
+                let w1_11 = 0.5f32 * w1_10 + 0.5f32 * (0.5f32 * v011 + 0.5f32 * v111)
+                let oy = cv_min_y + cy * cv_step_y - v_min_y
+                let p00_idx = (usize.wrap(oz) * usize.wrap(v_sx) + usize.wrap(ox)) * sy
+                if oy >= 0 and oy + 1 < v_sy {
+                    let oy_u = usize.wrap(oy)
+                    let p00 = op.add(p00_idx + oy_u)
+                    let p10 = p00.add(sy)
+                    let p01 = p00.add(sxy)
+                    let p11 = p01.add(sy)
+                    p00.write_at(0usize, w0_00)
+                    p00.write_at(1usize, w0_00 + (w1_00 - w0_00) * 0.5f32)
+                    p10.write_at(0usize, w0_10)
+                    p10.write_at(1usize, w0_10 + (w1_10 - w0_10) * 0.5f32)
+                    p01.write_at(0usize, w0_01)
+                    p01.write_at(1usize, w0_01 + (w1_01 - w0_01) * 0.5f32)
+                    p11.write_at(0usize, w0_11)
+                    p11.write_at(1usize, w0_11 + (w1_11 - w0_11) * 0.5f32)
+                } else {
+                    if oy >= 0 and oy < v_sy {
+                        let oy_u = usize.wrap(oy)
+                        let p00 = op.add(p00_idx + oy_u)
+                        p00.write_at(0usize, w0_00)
+                        p00.write_at(sy, w0_10)
+                        p00.write_at(sxy, w0_01)
+                        p00.write_at(sxy + sy, w0_11)
+                    }
+                    if oy + 1 >= 0 and oy + 1 < v_sy {
+                        let oy_u = usize.wrap(oy + 1)
+                        let p00 = op.add(p00_idx + oy_u)
+                        p00.write_at(0usize, w0_00 + (w1_00 - w0_00) * 0.5f32)
+                        p00.write_at(sy, w0_10 + (w1_10 - w0_10) * 0.5f32)
+                        p00.write_at(sxy, w0_01 + (w1_01 - w0_01) * 0.5f32)
+                        p00.write_at(sxy + sy, w0_11 + (w1_11 - w0_11) * 0.5f32)
+                    }
+                }
+                v000 = v010
+                v100 = v110
+                v001 = v011
+                v101 = v111
+                w0_00 = w1_00
+                w0_10 = w1_10
+                w0_01 = w1_01
+                w0_11 = w1_11
+                cy += 1
+            }
+        }
+    }
+}
+
+pub unsafe fn interpolate_from(
+    cp: *const f32, op: *f32,
+    gc_sx: i32, gc_sy: i32,
+    ox_c: i32, oy_c: i32, oz_c: i32,
+    cv_min_x: i32, cv_min_y: i32, cv_min_z: i32,
+    cv_step_x: i32, cv_step_y: i32, cv_step_z: i32,
+    cv_sx: i32, cv_sy: i32, cv_sz: i32,
+    count_x: i32, count_y: i32, count_z: i32,
+    xz: i32, ys: i32, xz_inv: f32, y_inv: f32,
+    v_min_x: i32, v_min_y: i32, v_min_z: i32,
+    v_sx: i32, v_sy: i32, v_sz: i32
+) {
+    unsafe {
+        let fast48 = xz == 4 and ys == 8
+        let fast22 = xz == 2 and ys == 2
+        let sy = usize.wrap(v_sy)
+        var cz = 0
+        while cz < count_z {
+            let nz = if cz + 1 < cv_sz { cz + 1 } else { cv_sz - 1 }
+            let oz = cv_min_z + cz * cv_step_z - v_min_z
+            let z0 = if -oz > 0 { -oz } else { 0 }
+            let z1 = (if xz < v_sz - oz { xz } else { v_sz - oz }) - 1
+            var cx = 0
+            while cx < count_x {
+                let nx = if cx + 1 < cv_sx { cx + 1 } else { cv_sx - 1 }
+                let ox = cv_min_x + cx * cv_step_x - v_min_x
+                let x0 = if -ox > 0 { -ox } else { 0 }
+                let x1 = (if xz < v_sx - ox { xz } else { v_sx - ox }) - 1
+                let i00 = usize.wrap(((cz + oz_c) * gc_sx + (cx + ox_c)) * gc_sy + oy_c)
+                let i10 = usize.wrap(((cz + oz_c) * gc_sx + (nx + ox_c)) * gc_sy + oy_c)
+                let i01 = usize.wrap(((nz + oz_c) * gc_sx + (cx + ox_c)) * gc_sy + oy_c)
+                let i11 = usize.wrap(((nz + oz_c) * gc_sx + (nx + ox_c)) * gc_sy + oy_c)
+                if fast48 and x0 == 0 and x1 == 3 and z0 == 0 and z1 == 3 {
+                    interpolate_fast48(
+                        cp, op, i00, i10, i01, i11,
+                        count_y, cv_sy, v_sx, v_sy, ox, oz,
+                        cv_min_y, cv_step_y, v_min_y, y_inv
+                    )
+                    cx += 1
+                    continue
+                }
+                if fast22 and x0 == 0 and x1 == 1 and z0 == 0 and z1 == 1 {
+                    interpolate_fast22(
+                        cp, op, i00, i10, i01, i11,
+                        count_y, cv_sy, v_sx, v_sy, ox, oz,
+                        cv_min_y, cv_step_y, v_min_y
+                    )
+                    cx += 1
+                    continue
+                }
+                var v000 = cp.read_at(i00)
+                var v100 = cp.read_at(i10)
+                var v001 = cp.read_at(i01)
+                var v101 = cp.read_at(i11)
+                var cy = 0
+                let xzf = f32.nearest(xz)
+                while cy < count_y {
+                    let ny = if cy + 1 < cv_sy { cy + 1 } else { cv_sy - 1 }
+                    let ny_u = usize.wrap(ny)
+                    let v010 = cp.read_at(i00 + ny_u)
+                    let v110 = cp.read_at(i10 + ny_u)
+                    let v011 = cp.read_at(i01 + ny_u)
+                    let v111 = cp.read_at(i11 + ny_u)
+                    let oy = cv_min_y + cy * cv_step_y - v_min_y
+                    let y0 = if -oy > 0 { -oy } else { 0 }
+                    let y1 = (if ys < v_sy - oy { ys } else { v_sy - oy }) - 1
+                    var x = x0
+                    while x <= x1 {
+                        let ax = f32.nearest(x) / xzf
+                        let cx0 = 1.0f32 - ax
+                        let sx00 = cx0 * v000 + ax * v100
+                        let sx01 = cx0 * v010 + ax * v110
+                        let sx10 = cx0 * v001 + ax * v101
+                        let sx11 = cx0 * v011 + ax * v111
+                        if ys == 1 {
+                            let step_z = (sx10 - sx00) * xz_inv
+                            var z = z0
+                            while z <= z1 {
+                                let base_idx = (usize.wrap(oz + z) * usize.wrap(v_sx) + usize.wrap(ox + x)) * sy
+                                op.write_at(base_idx + usize.wrap(oy + y0), sx00 + step_z * f32.nearest(z))
+                                z += 1
+                            }
+                        } else {
+                            var z = z0
+                            while z <= z1 {
+                                let az = f32.nearest(z) / xzf
+                                let cz0 = 1.0f32 - az
+                                let w0 = cz0 * sx00 + az * sx10
+                                let w1 = cz0 * sx01 + az * sx11
+                                let st = (w1 - w0) * y_inv
+                                let base_idx = (usize.wrap(oz + z) * usize.wrap(v_sx) + usize.wrap(ox + x)) * sy
+                                var y = y0
+                                while y <= y1 {
+                                    op.write_at(base_idx + usize.wrap(oy + y), w0 + st * f32.nearest(y))
+                                    y += 1
+                                }
+                                z += 1
+                            }
+                        }
+                        x += 1
+                    }
+                    v000 = v010
+                    v100 = v110
+                    v001 = v011
+                    v101 = v111
+                    cy += 1
+                }
+                cx += 1
+            }
+            cz += 1
+        }
+    }
+}
+
+// ============================================================================
+// Elementwise SIMD volume ops (bit-exact IEEE-754 f32)
+// ============================================================================
+
+pub unsafe fn f32_add(dst: *f32, src: *const f32, n: usize) {
+    unsafe {
+        var i = 0usize
+        while i + 16usize <= n {
+            (f32x8.load(dst.add(i)) + f32x8.load(src.add(i))).store(dst.add(i))
+            (f32x8.load(dst.add(i + 8usize)) + f32x8.load(src.add(i + 8usize))).store(dst.add(i + 8usize))
+            i += 16usize
+        }
+        while i + 8usize <= n {
+            (f32x8.load(dst.add(i)) + f32x8.load(src.add(i))).store(dst.add(i))
+            i += 8usize
+        }
+        while i < n {
+            dst.write_at(i, dst.read_at(i) + src.read_at(i))
+            i += 1usize
+        }
+    }
+}
+
+pub unsafe fn f32_squeeze(dst: *f32, n: usize) {
+    unsafe {
+        let vlo = f32x8.splat(-1.0f32)
+        let vhi = f32x8.splat(1.0f32)
+        let vhalf = f32x8.splat(0.5f32)
+        let v24 = f32x8.splat(24.0f32)
+        var i = 0usize
+        while i + 8usize <= n {
+            let x = f32x8.load(dst.add(i))
+            let lt = x.lt(vlo)
+            let gt = x.gt(vhi)
+            let c = lt.select(vlo, gt.select(vhi, x))
+            let c3 = (c * c) * c
+            let r = c * vhalf - c3 / v24
+            r.store(dst.add(i))
+            i += 8usize
+        }
+        while i < n {
+            let x = dst.read_at(i)
+            let c = if x < -1.0f32 { -1.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+            dst.write_at(i, c * 0.5f32 - (c * c * c) / 24.0f32)
+            i += 1usize
+        }
+    }
+}
+
+/// Returns bit 0 = any_above, bit 1 = all_above (`buf[i] > eff`).
+pub unsafe fn f32_scan_gt(buf: *const f32, n: usize, eff: f32) -> i32 {
+    unsafe {
+        let veff = f32x8.splat(eff)
+        var any_gt = 0u32
+        var any_le = 0u32
+        var i = 0usize
+        while i + 8usize <= n {
+            let m = f32x8.load(buf.add(i)).gt(veff).movemask()
+            any_gt |= m
+            any_le |= (m ^ 0xFFu32)
+            if any_gt != 0u32 and any_le != 0u32 {
+                return 1
+            }
+            i += 8usize
+        }
+        while i < n {
+            if buf.read_at(i) > eff { any_gt = 1u32 } else { any_le = 1u32 }
+            i += 1usize
+        }
+        return (if any_gt != 0u32 { 1 } else { 0 }) | (if any_le == 0u32 { 2 } else { 0 })
+    }
+}
+
+// ============================================================================
+// Choice layer scan & blend
+// ============================================================================
+
+pub unsafe fn choose_scan_layers(
+    ins: *const f32, columns: usize, ny: usize, low: f32, high: f32,
+    has_in: *u8, has_out: *u8
+) -> i32 {
+    unsafe {
+        let vlow = f32x8.splat(low)
+        let vhigh = f32x8.splat(high)
+        let vall1 = i32x8.splat(-1)
+        var any_in = 0
+        var any_out = 0
+        var y = 0usize
+        while y + 8usize <= ny {
+            var yin = i32x8.zero()
+            var yout = i32x8.zero()
+            var p = ins.add(y)
+            var c = 0usize
+            while c < columns {
+                let v = f32x8.load(p)
+                let in_m = v.ge(vlow) & v.lt(vhigh)
+                yin = yin | in_m
+                yout = yout | (in_m ^ vall1)
+                p = p.add(ny)
+                c += 1usize
+            }
+            let mi = yin.movemask()
+            let mo = yout.movemask()
+            if mi != 0u32 { any_in = 1 }
+            if mo != 0u32 { any_out = 1 }
+            var k = 0u32
+            while k < 8u32 {
+                has_in.write_at(y + usize(k), u8.wrap((mi >> k) & 1u32))
+                has_out.write_at(y + usize(k), u8.wrap((mo >> k) & 1u32))
+                k += 1u32
+            }
+            y += 8usize
+        }
+        while y < ny {
+            var hi = 0u8
+            var ho = 0u8
+            var p = ins.add(y)
+            var c = 0usize
+            while c < columns {
+                let a = p.read_at(0usize)
+                if a >= low and a < high { hi = 1u8 } else { ho = 1u8 }
+                p = p.add(ny)
+                c += 1usize
+            }
+            has_in.write_at(y, hi)
+            has_out.write_at(y, ho)
+            if hi != 0u8 { any_in = 1 }
+            if ho != 0u8 { any_out = 1 }
+            y += 1usize
+        }
+        return any_in | (any_out << 1)
+    }
+}
+
+pub unsafe fn choose_blend(
+    out: *f32, ins: *const f32, other: *const f32, n: usize,
+    low: f32, high: f32, ic: f32, oc: f32, mode: i32
+) {
+    unsafe {
+        let vlow = f32x8.splat(low)
+        let vhigh = f32x8.splat(high)
+        var i = 0usize
+        if mode == 0 {
+            let vic = f32x8.splat(ic)
+            let voc = f32x8.splat(oc)
+            while i + 8usize <= n {
+                let v = f32x8.load(ins.add(i))
+                let in_m = v.ge(vlow) & v.lt(vhigh)
+                in_m.select(vic, voc).store(out.add(i))
+                i += 8usize
+            }
+            while i < n {
+                let a = ins.read_at(i)
+                out.write_at(i, if a >= low and a < high { ic } else { oc })
+                i += 1usize
+            }
+        } else if mode == 1 {
+            let vic = f32x8.splat(ic)
+            while i + 8usize <= n {
+                let v = f32x8.load(ins.add(i))
+                let in_m = v.ge(vlow) & v.lt(vhigh)
+                let cur = f32x8.load(out.add(i))
+                in_m.select(vic, cur).store(out.add(i))
+                i += 8usize
+            }
+            while i < n {
+                let a = ins.read_at(i)
+                if a >= low and a < high { out.write_at(i, ic) }
+                i += 1usize
+            }
+        } else if mode == 2 {
+            let voc = f32x8.splat(oc)
+            while i + 8usize <= n {
+                let v = f32x8.load(ins.add(i))
+                let in_m = v.ge(vlow) & v.lt(vhigh)
+                let cur = f32x8.load(out.add(i))
+                in_m.select(cur, voc).store(out.add(i))
+                i += 8usize
+            }
+            while i < n {
+                let a = ins.read_at(i)
+                if not (a >= low and a < high) { out.write_at(i, oc) }
+                i += 1usize
+            }
+        } else {
+            while i + 8usize <= n {
+                let v = f32x8.load(ins.add(i))
+                let in_m = v.ge(vlow) & v.lt(vhigh)
+                let cur = f32x8.load(out.add(i))
+                let oth = f32x8.load(other.add(i))
+                in_m.select(cur, oth).store(out.add(i))
+                i += 8usize
+            }
+            while i < n {
+                let a = ins.read_at(i)
+                if not (a >= low and a < high) { out.write_at(i, other.read_at(i)) }
+                i += 1usize
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Interval bounds arithmetic (SIMD f64x4 + scalar helpers)
+// ============================================================================
+
+@inline
+pub fn fb_widen_pair_val(lo: f64, hi: f64) -> (f64, f64) {
+    if lo != lo or hi != hi {
+        return (-f64.INFINITY, f64.INFINITY)
+    }
+    let alo = lo.abs()
+    let ahi = hi.abs()
+    let wlo = if alo > 1.0e30 { -f64.INFINITY } else { lo - (alo * 1.0e-5 + 1.0e-6) }
+    let whi = if ahi > 1.0e30 { f64.INFINITY } else { hi + (ahi * 1.0e-5 + 1.0e-6) }
+    return (wlo, whi)
+}
+
+@inline
+pub fn fb_dmin(a: f64, b: f64) -> f64 {
+    return if a <= b { a } else if b <= a { b } else { -f64.INFINITY }
+}
+
+@inline
+pub fn fb_dmax(a: f64, b: f64) -> f64 {
+    return if a >= b { a } else if b >= a { b } else { f64.INFINITY }
+}
+
+@inline
+pub fn fb_prod_pair_val(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    let p = a * c
+    let q = a * d
+    let r = b * c
+    let s = b * d
+    var mn = if p < q { p } else { q }
+    if r < mn { mn = r }
+    if s < mn { mn = s }
+    var mx = if p > q { p } else { q }
+    if r > mx { mx = r }
+    if s > mx { mx = s }
+    if p != p or q != q or r != r or s != s {
+        return (-f64.INFINITY, f64.INFINITY)
+    }
+    return fb_widen_pair_val(mn, mx)
+}
+
+@inline
+pub fn fb_squeezed(v: f64) -> f64 {
+    let c = if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+    return c / 2.0 - c * c * c / 24.0
+}
+
+@inline
+pub fn fb_unary_pair_val(uc: u32, a: f64, b: f64) -> (f64, f64) {
+    if uc == 0u32 {
+        if a >= 0.0 { return (a, b) }
+        if b <= 0.0 { return (-b, -a) }
+        return (0.0, if -a > b { -a } else { b })
+    }
+    if uc == 1u32 {
+        let m = if a >= 0.0 { a } else if b <= 0.0 { -b } else { 0.0 }
+        let k = if -a > b { -a } else { b }
+        return fb_widen_pair_val(m * m, k * k)
+    }
+    if uc == 2u32 {
+        return fb_widen_pair_val(a * a * a, b * b * b)
+    }
+    if uc == 7u32 {
+        return (-b, -a)
+    }
+    if uc == 4u32 {
+        return fb_widen_pair_val(if a > 0.0 { a } else { a * 0.5 }, if b > 0.0 { b } else { b * 0.5 })
+    }
+    if uc == 5u32 {
+        return fb_widen_pair_val(if a > 0.0 { a } else { a * 0.25 }, if b > 0.0 { b } else { b * 0.25 })
+    }
+    if uc == 8u32 {
+        return fb_widen_pair_val(fb_squeezed(a), fb_squeezed(b))
+    }
+    return (-f64.INFINITY, f64.INFINITY)
+}
+
+@inline
+pub fn fb_lerp_pair_val(lo: f64, hi: f64, a: f64, c: f64) -> (f64, f64) {
+    if a >= -1.0e-6 and c <= 1.0 + 1.0e-6 {
+        return fb_widen_pair_val(lo, hi)
+    }
+    return (-f64.INFINITY, f64.INFINITY)
+}
+
+@inline
+pub fn fb_choice_side(a: f64, b: f64, low: f64, high: f64) -> i32 {
+    if a >= low and b < high { return 1 }
+    if b < low or a >= high { return 2 }
+    return 3
+}
+
+@inline
+fn fb_widen_v4(vlo: f64x4, vhi: f64x4) -> (f64x4, f64x4) {
+    let vlim = f64x4.splat(1.0e30)
+    let vrel = f64x4.splat(1.0e-5)
+    let veps = f64x4.splat(1.0e-6)
+    let vninf = f64x4.splat(-f64.INFINITY)
+    let vpinf = f64x4.splat(f64.INFINITY)
+    let alo = vlo.abs()
+    let ahi = vhi.abs()
+    let rlo = vlo - (alo * vrel + veps)
+    let rhi = vhi + (ahi * vrel + veps)
+    let bad_lo = alo.gt(vlim)
+    let bad_hi = ahi.gt(vlim)
+    let any_nan = vlo.ne(vlo) | vhi.ne(vhi)
+    let wlo = (bad_lo | any_nan).select(vninf, rlo)
+    let whi = (bad_hi | any_nan).select(vpinf, rhi)
+    return (wlo, whi)
+}
+
+pub unsafe fn fb_binop_simd(
+    op: i32, mode: i32,
+    alo_s: f64, ahi_s: f64, alp: *const f64, ahp: *const f64,
+    blo_s: f64, bhi_s: f64, blp: *const f64, bhp: *const f64,
+    out_lo: *f64, out_hi: *f64, n: usize
+) {
+    unsafe {
+        var i = 0usize
+        if op == 0 {
+            if mode == 0 {
+                while i + 4usize <= n {
+                    let vlo = f64x4.load(alp.add(i)) + f64x4.load(blp.add(i))
+                    let vhi = f64x4.load(ahp.add(i)) + f64x4.load(bhp.add(i))
+                    let (wl, wh) = fb_widen_v4(vlo, vhi)
+                    wl.store(out_lo.add(i))
+                    wh.store(out_hi.add(i))
+                    i += 4usize
+                }
+            } else if mode == 1 {
+                let val = f64x4.splat(alo_s)
+                let vah = f64x4.splat(ahi_s)
+                while i + 4usize <= n {
+                    let vlo = val + f64x4.load(blp.add(i))
+                    let vhi = vah + f64x4.load(bhp.add(i))
+                    let (wl, wh) = fb_widen_v4(vlo, vhi)
+                    wl.store(out_lo.add(i))
+                    wh.store(out_hi.add(i))
+                    i += 4usize
+                }
+            } else {
+                let vbl = f64x4.splat(blo_s)
+                let vbh = f64x4.splat(bhi_s)
+                while i + 4usize <= n {
+                    let vlo = f64x4.load(alp.add(i)) + vbl
+                    let vhi = f64x4.load(ahp.add(i)) + vbh
+                    let (wl, wh) = fb_widen_v4(vlo, vhi)
+                    wl.store(out_lo.add(i))
+                    wh.store(out_hi.add(i))
+                    i += 4usize
+                }
+            }
+        } else if op == 1 {
+            if mode == 0 {
+                while i + 4usize <= n {
+                    let vlo = f64x4.load(alp.add(i)) - f64x4.load(bhp.add(i))
+                    let vhi = f64x4.load(ahp.add(i)) - f64x4.load(blp.add(i))
+                    let (wl, wh) = fb_widen_v4(vlo, vhi)
+                    wl.store(out_lo.add(i))
+                    wh.store(out_hi.add(i))
+                    i += 4usize
+                }
+            } else if mode == 1 {
+                let val = f64x4.splat(alo_s)
+                let vah = f64x4.splat(ahi_s)
+                while i + 4usize <= n {
+                    let vlo = val - f64x4.load(bhp.add(i))
+                    let vhi = vah - f64x4.load(blp.add(i))
+                    let (wl, wh) = fb_widen_v4(vlo, vhi)
+                    wl.store(out_lo.add(i))
+                    wh.store(out_hi.add(i))
+                    i += 4usize
+                }
+            } else {
+                let vbl = f64x4.splat(blo_s)
+                let vbh = f64x4.splat(bhi_s)
+                while i + 4usize <= n {
+                    let vlo = f64x4.load(alp.add(i)) - vbh
+                    let vhi = f64x4.load(ahp.add(i)) - vbl
+                    let (wl, wh) = fb_widen_v4(vlo, vhi)
+                    wl.store(out_lo.add(i))
+                    wh.store(out_hi.add(i))
+                    i += 4usize
+                }
+            }
+        } else {
+            let val = f64x4.splat(alo_s)
+            let vah = f64x4.splat(ahi_s)
+            let vbl = f64x4.splat(blo_s)
+            let vbh = f64x4.splat(bhi_s)
+            let vninf = f64x4.splat(-f64.INFINITY)
+            let vpinf = f64x4.splat(f64.INFINITY)
+            while i + 4usize <= n {
+                let al = if mode == 1 { val } else { f64x4.load(alp.add(i)) }
+                let ah = if mode == 1 { vah } else { f64x4.load(ahp.add(i)) }
+                let bl = if mode == 2 { vbl } else { f64x4.load(blp.add(i)) }
+                let bh = if mode == 2 { vbh } else { f64x4.load(bhp.add(i)) }
+                let p = al * bl
+                let q = al * bh
+                let r = ah * bl
+                let s = ah * bh
+                let nanm = (p.ne(p) | q.ne(q)) | (r.ne(r) | s.ne(s))
+                let mn = p.fast_min(q).fast_min(r.fast_min(s))
+                let mx = p.fast_max(q).fast_max(r.fast_max(s))
+                let (wl, wh) = fb_widen_v4(mn, mx)
+                nanm.select(vninf, wl).store(out_lo.add(i))
+                nanm.select(vpinf, wh).store(out_hi.add(i))
+                i += 4usize
+            }
+        }
+        while i < n {
+            let al = if mode == 1 { alo_s } else { alp.read_at(i) }
+            let ah = if mode == 1 { ahi_s } else { ahp.read_at(i) }
+            let bl = if mode == 2 { blo_s } else { blp.read_at(i) }
+            let bh = if mode == 2 { bhi_s } else { bhp.read_at(i) }
+            let (wl, wh) = if op == 0 {
+                fb_widen_pair_val(al + bl, ah + bh)
+            } else if op == 1 {
+                fb_widen_pair_val(al - bh, ah - bl)
+            } else {
+                fb_prod_pair_val(al, ah, bl, bh)
+            }
+            out_lo.write_at(i, wl)
+            out_hi.write_at(i, wh)
+            i += 1usize
+        }
+    }
+}
+
+pub unsafe fn fb_const_simd(
+    op: i32, alp: *const f64, ahp: *const f64, v: f64,
+    out_lo: *f64, out_hi: *f64, n: usize
+) {
+    unsafe {
+        var i = 0usize
+        let vv = f64x4.splat(v)
+        if op == 0 {
+            while i + 4usize <= n {
+                let (wl, wh) = fb_widen_v4(f64x4.load(alp.add(i)) + vv, f64x4.load(ahp.add(i)) + vv)
+                wl.store(out_lo.add(i))
+                wh.store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if op == 1 {
+            while i + 4usize <= n {
+                let (wl, wh) = fb_widen_v4(vv - f64x4.load(ahp.add(i)), vv - f64x4.load(alp.add(i)))
+                wl.store(out_lo.add(i))
+                wh.store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if op == 2 {
+            let vninf = f64x4.splat(-f64.INFINITY)
+            let vpinf = f64x4.splat(f64.INFINITY)
+            while i + 4usize <= n {
+                let p = f64x4.load(alp.add(i)) * vv
+                let r = f64x4.load(ahp.add(i)) * vv
+                let nanm = p.ne(p) | r.ne(r)
+                let (wl, wh) = fb_widen_v4(p.fast_min(r), p.fast_max(r))
+                nanm.select(vninf, wl).store(out_lo.add(i))
+                nanm.select(vpinf, wh).store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if op == 3 {
+            while i + 4usize <= n {
+                f64x4.load(alp.add(i)).fast_min(vv).store(out_lo.add(i))
+                f64x4.load(ahp.add(i)).fast_min(vv).store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if op == 4 {
+            while i + 4usize <= n {
+                f64x4.load(alp.add(i)).fast_max(vv).store(out_lo.add(i))
+                f64x4.load(ahp.add(i)).fast_max(vv).store(out_hi.add(i))
+                i += 4usize
+            }
+        }
+        while i < n {
+            let al = alp.read_at(i)
+            let ah = ahp.read_at(i)
+            if op == 0 {
+                let (wl, wh) = fb_widen_pair_val(al + v, ah + v)
+                out_lo.write_at(i, wl)
+                out_hi.write_at(i, wh)
+            } else if op == 1 {
+                let (wl, wh) = fb_widen_pair_val(v - ah, v - al)
+                out_lo.write_at(i, wl)
+                out_hi.write_at(i, wh)
+            } else if op == 2 {
+                let p = al * v
+                let r = ah * v
+                if p != p or r != r {
+                    out_lo.write_at(i, -f64.INFINITY)
+                    out_hi.write_at(i, f64.INFINITY)
+                } else {
+                    let (wl, wh) = fb_widen_pair_val(if p < r { p } else { r }, if p > r { p } else { r })
+                    out_lo.write_at(i, wl)
+                    out_hi.write_at(i, wh)
+                }
+            } else if op == 3 {
+                out_lo.write_at(i, if al < v { al } else { v })
+                out_hi.write_at(i, if ah < v { ah } else { v })
+            } else if op == 4 {
+                out_lo.write_at(i, if al > v { al } else { v })
+                out_hi.write_at(i, if ah > v { ah } else { v })
+            }
+            i += 1usize
+        }
+    }
+}
+
+pub unsafe fn fb_unary_simd(
+    op: i32, alp: *const f64, ahp: *const f64,
+    out_lo: *f64, out_hi: *f64, n: usize
+) {
+    unsafe {
+        let u = u32.wrap(op)
+        var i = 0usize
+        let vz = f64x4.splat(0.0)
+        let vninf = f64x4.splat(-f64.INFINITY)
+        let vpinf = f64x4.splat(f64.INFINITY)
+        if u == 0u32 {
+            while i + 4usize <= n {
+                let va = f64x4.load(alp.add(i))
+                let vb = f64x4.load(ahp.add(i))
+                let na = -va
+                let nb = -vb
+                let ge0 = va.ge(vz)
+                let le0 = vb.le(vz)
+                let nanm = va.ne(va) | vb.ne(vb)
+                let rlo = ge0.select(va, le0.select(nb, vz))
+                let rhi = ge0.select(vb, le0.select(na, na.fast_max(vb)))
+                nanm.select(vninf, rlo).store(out_lo.add(i))
+                nanm.select(vpinf, rhi).store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if u == 1u32 {
+            while i + 4usize <= n {
+                let va = f64x4.load(alp.add(i))
+                let vb = f64x4.load(ahp.add(i))
+                let na = -va
+                let nb = -vb
+                let ge0 = va.ge(vz)
+                let le0 = vb.le(vz)
+                let nanm = va.ne(va) | vb.ne(vb)
+                let m = ge0.select(va, le0.select(nb, vz))
+                let k = na.fast_max(vb)
+                let (wl, wh) = fb_widen_v4(m * m, k * k)
+                nanm.select(vninf, wl).store(out_lo.add(i))
+                nanm.select(vpinf, wh).store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if u == 2u32 {
+            while i + 4usize <= n {
+                let va = f64x4.load(alp.add(i))
+                let vb = f64x4.load(ahp.add(i))
+                let (wl, wh) = fb_widen_v4((va * va) * va, (vb * vb) * vb)
+                wl.store(out_lo.add(i))
+                wh.store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if u == 4u32 {
+            let vhalf = f64x4.splat(0.5)
+            while i + 4usize <= n {
+                let va = f64x4.load(alp.add(i))
+                let vb = f64x4.load(ahp.add(i))
+                let rlo = va.gt(vz).select(va, va * vhalf)
+                let rhi = vb.gt(vz).select(vb, vb * vhalf)
+                let (wl, wh) = fb_widen_v4(rlo, rhi)
+                wl.store(out_lo.add(i))
+                wh.store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if u == 5u32 {
+            let vqtr = f64x4.splat(0.25)
+            while i + 4usize <= n {
+                let va = f64x4.load(alp.add(i))
+                let vb = f64x4.load(ahp.add(i))
+                let rlo = va.gt(vz).select(va, va * vqtr)
+                let rhi = vb.gt(vz).select(vb, vb * vqtr)
+                let (wl, wh) = fb_widen_v4(rlo, rhi)
+                wl.store(out_lo.add(i))
+                wh.store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if u == 7u32 {
+            while i + 4usize <= n {
+                (-f64x4.load(ahp.add(i))).store(out_lo.add(i))
+                (-f64x4.load(alp.add(i))).store(out_hi.add(i))
+                i += 4usize
+            }
+        } else if u == 8u32 {
+            let vm1 = f64x4.splat(-1.0)
+            let v1 = f64x4.splat(1.0)
+            let v2 = f64x4.splat(2.0)
+            let v24 = f64x4.splat(24.0)
+            while i + 4usize <= n {
+                let va = f64x4.load(alp.add(i))
+                let vb = f64x4.load(ahp.add(i))
+                let ca = va.lt(vm1).select(vm1, va.gt(v1).select(v1, va))
+                let cb = vb.lt(vm1).select(vm1, vb.gt(v1).select(v1, vb))
+                let sa = ca / v2 - ((ca * ca) * ca) / v24
+                let sb = cb / v2 - ((cb * cb) * cb) / v24
+                let (wl, wh) = fb_widen_v4(sa, sb)
+                wl.store(out_lo.add(i))
+                wh.store(out_hi.add(i))
+                i += 4usize
+            }
+        } else {
+            while i + 4usize <= n {
+                vninf.store(out_lo.add(i))
+                vpinf.store(out_hi.add(i))
+                i += 4usize
+            }
+        }
+        while i < n {
+            let (wl, wh) = fb_unary_pair_val(u, alp.read_at(i), ahp.read_at(i))
+            out_lo.write_at(i, wl)
+            out_hi.write_at(i, wh)
+            i += 1usize
+        }
+    }
+}
+
+// ============================================================================
+// Corner hull bounds (`corner_bounds`)
+// ============================================================================
+
+@inline
+fn fb_floor_div_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    return if r != 0 and ((r ^ b) < 0) { q - 1 } else { q }
+}
+
+unsafe fn corner_hull_one(
+    vp: *const f32,
+    gmx: i32, gmy: i32, gmz: i32,
+    gsx: i32, gsy: i32, gsz: i32,
+    xz: i32, ys: i32,
+    x: i32, y: i32, z: i32, sx: i32, sy: i32, sz: i32,
+    lo_out: *f64, hi_out: *f64
+) {
+    unsafe {
+        var x0 = 0
+        var x1 = 0
+        var y0 = 0
+        var y1 = 0
+        var z0 = 0
+        var z1 = 0
+        if xz == 2 and (gmx & 1) == 0 and (gmz & 1) == 0 {
+            x0 = (x >> 1) - (gmx >> 1)
+            z0 = (z >> 1) - (gmz >> 1)
+            x1 = ((x + sx - 1) >> 1) - (gmx >> 1) + 1
+            z1 = ((z + sz - 1) >> 1) - (gmz >> 1) + 1
+        } else if xz == 4 and (gmx & 3) == 0 and (gmz & 3) == 0 {
+            x0 = (x >> 2) - (gmx >> 2)
+            z0 = (z >> 2) - (gmz >> 2)
+            x1 = ((x + sx - 1) >> 2) - (gmx >> 2) + 1
+            z1 = ((z + sz - 1) >> 2) - (gmz >> 2) + 1
+        } else {
+            x0 = (fb_floor_div_i32(x, xz) * xz - gmx) / xz
+            z0 = (fb_floor_div_i32(z, xz) * xz - gmz) / xz
+            x1 = (fb_floor_div_i32(x + sx - 1, xz) * xz - gmx) / xz + 1
+            z1 = (fb_floor_div_i32(z + sz - 1, xz) * xz - gmz) / xz + 1
+        }
+        if ys == 2 and (gmy & 1) == 0 {
+            y0 = (y >> 1) - (gmy >> 1)
+            y1 = ((y + sy - 1) >> 1) - (gmy >> 1) + 1
+        } else if ys == 8 and (gmy & 7) == 0 {
+            y0 = (y >> 3) - (gmy >> 3)
+            y1 = ((y + sy - 1) >> 3) - (gmy >> 3) + 1
+        } else {
+            y0 = (fb_floor_div_i32(y, ys) * ys - gmy) / ys
+            y1 = (fb_floor_div_i32(y + sy - 1, ys) * ys - gmy) / ys + 1
+        }
+        if x0 < 0 or y0 < 0 or z0 < 0 or x0 >= gsx or y0 >= gsy or z0 >= gsz {
+            lo_out.write_at(0usize, -f64.INFINITY)
+            hi_out.write_at(0usize, f64.INFINITY)
+            return
+        }
+        if x1 >= gsx { x1 = gsx - 1 }
+        if y1 >= gsy { y1 = gsy - 1 }
+        if z1 >= gsz { z1 = gsz - 1 }
+        let ylen = y1 - y0 + 1
+        if ylen == 5 and (x1 - x0) == 2 and (z1 - z0) == 2 {
+            var vmin = f32x4.splat(f32.INFINITY)
+            var vmax = f32x4.splat(-f32.INFINITY)
+            var vsum = f32x4.zero()
+            var smin = f32.INFINITY
+            var smax = -f32.INFINITY
+            var ssum = 0.0f32
+            var cz = z0
+            while cz <= z1 {
+                let zp = vp.add(usize.wrap((cz * gsx + x0) * gsy + y0))
+                var dx = 0
+                while dx < 3 {
+                    let p = zp.add(usize.wrap(dx * gsy))
+                    let v = f32x4.load(p)
+                    vmin = vmin.fast_min(v)
+                    vmax = vmax.fast_max(v)
+                    vsum = vsum + v
+                    let v4 = p.read_at(4usize)
+                    if v4 < smin { smin = v4 }
+                    if v4 > smax { smax = v4 }
+                    ssum += v4
+                    dx += 1
+                }
+                cz += 1
+            }
+            let tmin = vmin.to_array()
+            let tmax = vmax.to_array()
+            let tsum = vsum.to_array()
+            let chk = (tsum[0] + tsum[1]) + (tsum[2] + tsum[3]) + ssum
+            if chk != chk {
+                lo_out.write_at(0usize, -f64.INFINITY)
+                hi_out.write_at(0usize, f64.INFINITY)
+                return
+            }
+            var low = smin
+            var high = smax
+            var i = 0usize
+            while i < 4usize {
+                if tmin[i] < low { low = tmin[i] }
+                if tmax[i] > high { high = tmax[i] }
+                i += 1usize
+            }
+            let (wl, wh) = fb_widen_pair_val(f64(low), f64(high))
+            lo_out.write_at(0usize, wl)
+            hi_out.write_at(0usize, wh)
+            return
+        }
+        var low = f32.INFINITY
+        var high = -f32.INFINITY
+        var cz = z0
+        while cz <= z1 {
+            let z_row = cz * gsx
+            var cx = x0
+            while cx <= x1 {
+                let p = vp.add(usize.wrap((z_row + cx) * gsy + y0))
+                var dy = 0
+                while dy < ylen {
+                    let v = p.read_at(usize.wrap(dy))
+                    if v != v {
+                        lo_out.write_at(0usize, -f64.INFINITY)
+                        hi_out.write_at(0usize, f64.INFINITY)
+                        return
+                    }
+                    if v < low { low = v }
+                    if v > high { high = v }
+                    dy += 1
+                }
+                cx += 1
+            }
+            cz += 1
+        }
+        let (wl, wh) = fb_widen_pair_val(f64(low), f64(high))
+        lo_out.write_at(0usize, wl)
+        hi_out.write_at(0usize, wh)
+    }
+}
+
+pub unsafe fn corner_bounds(
+    vp: *const f32,
+    gmx: i32, gmy: i32, gmz: i32,
+    gsx: i32, gsy: i32, gsz: i32,
+    xz: i32, ys: i32,
+    bx_arr: *const i32, by_arr: *const i32, bz_arr: *const i32, bsy_arr: *const i32,
+    bsx: i32, bsz: i32, n: usize,
+    lo_out: *f64, hi_out: *f64
+) {
+    unsafe {
+        let one_cell = bsx == xz and bsz == xz
+        let stride_z = gsx * gsy
+        if one_cell and xz == 4 and ys == 8 {
+            var k = 0usize
+            while k < n {
+                let bx = bx_arr.read_at(k)
+                let by = by_arr.read_at(k)
+                let bz = bz_arr.read_at(k)
+                let bsy = bsy_arr.read_at(k)
+                if bsy == 8 and (bx & 3) == 0 and (by & 7) == 0 and (bz & 3) == 0 {
+                    let cx = (bx - gmx) >> 2
+                    let cy = (by - gmy) >> 3
+                    let cz = (bz - gmz) >> 2
+                    if k + 8usize <= n and cx >= 0 and cy >= 0 and cz >= 0 and cx + 1 < gsx and cy + 8 < gsy and cz + 1 < gsz and bx_arr.read_at(k + 7usize) == bx and bz_arr.read_at(k + 7usize) == bz and by_arr.read_at(k + 7usize) == by + 56 and bsy_arr.read_at(k + 7usize) == 8 {
+                        var contig = true
+                        var j = 1usize
+                        while j < 7usize {
+                            if bx_arr.read_at(k + j) != bx or bz_arr.read_at(k + j) != bz or by_arr.read_at(k + j) != by + i32.wrap(j) * 8 or bsy_arr.read_at(k + j) != 8 {
+                                contig = false
+                                break
+                            }
+                            j += 1usize
+                        }
+                        if contig {
+                            let a = usize.wrap((cz * gsx + cx) * gsy + cy)
+                            let bi = a + usize.wrap(gsy)
+                            let ci = a + usize.wrap(stride_z)
+                            let di = bi + usize.wrap(stride_z)
+                            let a0 = f32x8.load(vp.add(a))
+                            let a1 = f32x8.load(vp.add(a + 1usize))
+                            let b0 = f32x8.load(vp.add(bi))
+                            let b1 = f32x8.load(vp.add(bi + 1usize))
+                            let c0 = f32x8.load(vp.add(ci))
+                            let c1 = f32x8.load(vp.add(ci + 1usize))
+                            let d0 = f32x8.load(vp.add(di))
+                            let d1 = f32x8.load(vp.add(di + 1usize))
+                            let sum = ((a0 + a1) + (b0 + b1)) + ((c0 + c1) + (d0 + d1))
+                            if sum.eq(sum).movemask() == 0xFFu32 {
+                                let lo = a0.fast_min(a1).fast_min(b0.fast_min(b1)).fast_min(c0.fast_min(c1).fast_min(d0.fast_min(d1)))
+                                let hi = a0.fast_max(a1).fast_max(b0.fast_max(b1)).fast_max(c0.fast_max(c1).fast_max(d0.fast_max(d1)))
+                                lo.lo().to_f64x4().store(lo_out.add(k))
+                                lo.hi().to_f64x4().store(lo_out.add(k + 4usize))
+                                hi.lo().to_f64x4().store(hi_out.add(k))
+                                hi.hi().to_f64x4().store(hi_out.add(k + 4usize))
+                                k += 8usize
+                                continue
+                            }
+                        }
+                    }
+                    if cx >= 0 and cy >= 0 and cz >= 0 and cx + 1 < gsx and cy + 1 < gsy and cz + 1 < gsz {
+                        let a = usize.wrap((cz * gsx + cx) * gsy + cy)
+                        let bi = a + usize.wrap(gsy)
+                        let ci = a + usize.wrap(stride_z)
+                        let di = bi + usize.wrap(stride_z)
+                        let v0 = vp.read_at(a)
+                        let v1 = vp.read_at(a + 1usize)
+                        let v2 = vp.read_at(bi)
+                        let v3 = vp.read_at(bi + 1usize)
+                        let v4 = vp.read_at(ci)
+                        let v5 = vp.read_at(ci + 1usize)
+                        let v6 = vp.read_at(di)
+                        let v7 = vp.read_at(di + 1usize)
+                        let sum = (v0 + v1) + (v2 + v3) + (v4 + v5) + (v6 + v7)
+                        if sum == sum {
+                            let l01 = if v1 < v0 { v1 } else { v0 }
+                            let l23 = if v3 < v2 { v3 } else { v2 }
+                            let l45 = if v5 < v4 { v5 } else { v4 }
+                            let l67 = if v7 < v6 { v7 } else { v6 }
+                            let l03 = if l23 < l01 { l23 } else { l01 }
+                            let l47 = if l67 < l45 { l67 } else { l45 }
+                            let h01 = if v1 > v0 { v1 } else { v0 }
+                            let h23 = if v3 > v2 { v3 } else { v2 }
+                            let h45 = if v5 > v4 { v5 } else { v4 }
+                            let h67 = if v7 > v6 { v7 } else { v6 }
+                            let h03 = if h23 > h01 { h23 } else { h01 }
+                            let h47 = if h67 > h45 { h67 } else { h45 }
+                            lo_out.write_at(k, f64(if l47 < l03 { l47 } else { l03 }))
+                            hi_out.write_at(k, f64(if h47 > h03 { h47 } else { h03 }))
+                            k += 1usize
+                            continue
+                        }
+                    }
+                    lo_out.write_at(k, -f64.INFINITY)
+                    hi_out.write_at(k, f64.INFINITY)
+                } else {
+                    corner_hull_one(vp, gmx, gmy, gmz, gsx, gsy, gsz, 4, 8, bx, by, bz, bsx, bsy, bsz, lo_out.add(k), hi_out.add(k))
+                }
+                k += 1usize
+            }
+            return
+        }
+        var k = 0usize
+        while k < n {
+            let bx = bx_arr.read_at(k)
+            let by = by_arr.read_at(k)
+            let bz = bz_arr.read_at(k)
+            let bsy = bsy_arr.read_at(k)
+            if one_cell and bsy == ys and (bx - fb_floor_div_i32(bx, xz) * xz) == 0 and (by - fb_floor_div_i32(by, ys) * ys) == 0 and (bz - fb_floor_div_i32(bz, xz) * xz) == 0 {
+                let cx = (bx - gmx) / xz
+                let cy = (by - gmy) / ys
+                let cz = (bz - gmz) / xz
+                if cx >= 0 and cy >= 0 and cz >= 0 and cx + 1 < gsx and cy + 1 < gsy and cz + 1 < gsz {
+                    let a = usize.wrap((cz * gsx + cx) * gsy + cy)
+                    let bi = a + usize.wrap(gsy)
+                    let ci = a + usize.wrap(stride_z)
+                    let di = bi + usize.wrap(stride_z)
+                    let v0 = vp.read_at(a)
+                    let v1 = vp.read_at(a + 1usize)
+                    let v2 = vp.read_at(bi)
+                    let v3 = vp.read_at(bi + 1usize)
+                    let v4 = vp.read_at(ci)
+                    let v5 = vp.read_at(ci + 1usize)
+                    let v6 = vp.read_at(di)
+                    let v7 = vp.read_at(di + 1usize)
+                    let sum = f64(v0) + f64(v1) + f64(v2) + f64(v3) + f64(v4) + f64(v5) + f64(v6) + f64(v7)
+                    if sum == sum {
+                        let l01 = if v1 < v0 { v1 } else { v0 }
+                        let l23 = if v3 < v2 { v3 } else { v2 }
+                        let l45 = if v5 < v4 { v5 } else { v4 }
+                        let l67 = if v7 < v6 { v7 } else { v6 }
+                        let l03 = if l23 < l01 { l23 } else { l01 }
+                        let l47 = if l67 < l45 { l67 } else { l45 }
+                        let h01 = if v1 > v0 { v1 } else { v0 }
+                        let h23 = if v3 > v2 { v3 } else { v2 }
+                        let h45 = if v5 > v4 { v5 } else { v4 }
+                        let h67 = if v7 > v6 { v7 } else { v6 }
+                        let h03 = if h23 > h01 { h23 } else { h01 }
+                        let h47 = if h67 > h45 { h67 } else { h45 }
+                        let (wl, wh) = fb_widen_pair_val(f64(if l47 < l03 { l47 } else { l03 }), f64(if h47 > h03 { h47 } else { h03 }))
+                        lo_out.write_at(k, wl)
+                        hi_out.write_at(k, wh)
+                        k += 1usize
+                        continue
+                    }
+                }
+                lo_out.write_at(k, -f64.INFINITY)
+                hi_out.write_at(k, f64.INFINITY)
+            } else {
+                corner_hull_one(vp, gmx, gmy, gmz, gsx, gsy, gsz, xz, ys, bx, by, bz, bsx, bsy, bsz, lo_out.add(k), hi_out.add(k))
+            }
+            k += 1usize
+        }
+    }
+}
+
+// ============================================================================
+// Lock-free SharedQuart2D & seqlocked SharedCornerFaces caches
+// ============================================================================
+
+@inline
+pub unsafe fn q2d_get_bits(base: usize, tid: i32, qx: i32, qz: i32, exact_zero: i32) -> u64 {
+    unsafe {
+        let cx = qx >> 2
+        let cz = qz >> 2
+        let hx = cx >> 5
+        let hz = cz >> 5
+        if hx < -16384 or hx > 16383 or hz < -16384 or hz > 16383 { return 0u64 }
+        let bx = usize.wrap((cx ^ (hz * 11 + hx * 7)) & 31)
+        let bz = usize.wrap((cz ^ (hx * 13 + hz * 19)) & 31)
+        let idx = (usize.wrap(tid) << 14usize) | ((bx | (bz << 5usize)) << 4usize) | (usize.wrap(qz & 3) << 2usize) | usize.wrap(qx & 3)
+        let raw = base.to_ptr<u64>().add(idx).atomic_load_relaxed()
+        let hi = u32.wrap(raw >> 32u64)
+        let want = 1u32 | ((u32.wrap(hx) & 0x7FFFu32) << 1u32) | ((u32.wrap(hz) & 0x7FFFu32) << 16u32) | (if exact_zero != 0 { 0x80000000u32 } else { 0u32 })
+        let mask = if exact_zero != 0 { 0xFFFFFFFFu32 } else { 0x7FFFFFFFu32 }
+        if (hi & mask) == want {
+            return 0x1_0000_0000u64 | (raw & 0xFFFFFFFFu64)
+        }
+        return 0u64
+    }
+}
+
+@inline
+pub unsafe fn q2d_get_inline(base: usize, tid: i32, qx: i32, qz: i32, exact_zero: i32, out_val: *f32) -> i32 {
+    unsafe {
+        let got = q2d_get_bits(base, tid, qx, qz, exact_zero)
+        if got != 0u64 {
+            out_val.write_at(0usize, f32.from_bits(u32.wrap(got)))
+            return 1
+        }
+        return 0
+    }
+}
+
+@inline
+pub unsafe fn q2d_put_inline(base: usize, tid: i32, qx: i32, qz: i32, exact_zero: i32, val: f32) {
+    unsafe {
+        let cx = qx >> 2
+        let cz = qz >> 2
+        let hx = cx >> 5
+        let hz = cz >> 5
+        if hx < -16384 or hx > 16383 or hz < -16384 or hz > 16383 { return }
+        let bx = usize.wrap((cx ^ (hz * 11 + hx * 7)) & 31)
+        let bz = usize.wrap((cz ^ (hx * 13 + hz * 19)) & 31)
+        let idx = (usize.wrap(tid) << 14usize) | ((bx | (bz << 5usize)) << 4usize) | (usize.wrap(qz & 3) << 2usize) | usize.wrap(qx & 3)
+        let hi = 1u32 | ((u32.wrap(hx) & 0x7FFFu32) << 1u32) | ((u32.wrap(hz) & 0x7FFFu32) << 16u32) | (if exact_zero != 0 { 0x80000000u32 } else { 0u32 })
+        let bits = val.to_bits()
+        let entry = (u64(hi) << 32u64) | u64(bits)
+        let slot = base.to_ptr<u64>().add(idx)
+        let cur = slot.atomic_load_relaxed()
+        if cur == entry { return }
+        let cur_hi = u32.wrap(cur >> 32u64)
+        if exact_zero == 0 {
+            if cur_hi == (hi | 0x80000000u32) { return }
+            if cur_hi == hi and ((u32.wrap(cur) | bits) & 0x7FFFFFFFu32) == 0u32 { return }
+        }
+        slot.atomic_store_relaxed(entry)
+    }
+}
+
+pub unsafe fn q2d_probe_vol(
+    base: usize, tid: i32,
+    qx0: i32, qz0: i32, qsx: i32, qsz: i32,
+    nx: i32, nz: i32, exact_zero: i32,
+    out2d: *f32, bounds_out: *i32
+) -> i32 {
+    unsafe {
+        var min_ix = nx
+        var max_ix = -1
+        var min_iz = nz
+        var max_iz = -1
+        var hits = 0
+        var c = 0usize
+        var v_tmp: [f32; 1] = [0.0f32]
+        var iz = 0
+        while iz < nz {
+            let qz = qz0 + iz * qsz
+            var ix = 0
+            while ix < nx {
+                let qx = qx0 + ix * qsx
+                if q2d_get_inline(base, tid, qx, qz, exact_zero, v_tmp.as_mut_ptr()) != 0 {
+                    out2d.write_at(c, v_tmp[0])
+                    hits += 1
+                } else {
+                    if ix < min_ix { min_ix = ix }
+                    if ix > max_ix { max_ix = ix }
+                    if iz < min_iz { min_iz = iz }
+                    if iz > max_iz { max_iz = iz }
+                }
+                c += 1usize
+                ix += 1
+            }
+            iz += 1
+        }
+        bounds_out.write_at(0usize, min_ix)
+        bounds_out.write_at(1usize, max_ix)
+        bounds_out.write_at(2usize, min_iz)
+        bounds_out.write_at(3usize, max_iz)
+        if max_ix < min_ix { return 0 }
+        return if hits > 0 { 1 } else { 2 }
+    }
+}
+
+pub unsafe fn q2d_store_vol(
+    base: usize, tid: i32,
+    qx0: i32, qz0: i32, qsx: i32, qsz: i32,
+    nx: i32, nz: i32, exact_zero: i32,
+    vals2d: *const f32
+) {
+    unsafe {
+        var c = 0usize
+        var iz = 0
+        while iz < nz {
+            let qz = qz0 + iz * qsz
+            var ix = 0
+            while ix < nx {
+                q2d_put_inline(base, tid, qx0 + ix * qsx, qz, exact_zero, vals2d.read_at(c))
+                c += 1usize
+                ix += 1
+            }
+            iz += 1
+        }
+    }
+}
+
+pub unsafe fn q2d_get_pt(base: usize, tid: i32, qx: i32, qz: i32, exact_zero: i32, out_val: *f32) -> i32 {
+    unsafe {
+        return q2d_get_inline(base, tid, qx, qz, exact_zero, out_val)
+    }
+}
+
+pub unsafe fn q2d_put_pt(base: usize, tid: i32, qx: i32, qz: i32, exact_zero: i32, val: f32) {
+    unsafe {
+        q2d_put_inline(base, tid, qx, qz, exact_zero, val)
+    }
+}
+
+pub unsafe fn sface_read(
+    meta_addr: usize, vals_addr: usize,
+    place: usize, expected_key: i64, ny: i32, stride: i32,
+    n: i32, face_idx: i32, dst_mode: i32, out: *f32
+) -> i32 {
+    if n <= 0 or n > 9 or ny <= 0 or ny > 130 { return 0 }
+    unsafe {
+        let meta = meta_addr.to_ptr<u64>()
+        let vals = vals_addr.to_ptr<f32>()
+        let m_idx = place << 3usize
+        let s1 = meta.add(m_idx).atomic_load_acquire()
+        if (s1 & 1u64) != 0u64 { return 0 }
+        let cur_key = i64.wrap(meta.add(m_idx + 1usize).atomic_load_relaxed())
+        let cur_vy = i32.wrap(meta.add(m_idx + 2usize).atomic_load_relaxed())
+        if cur_key != expected_key or cur_vy < ny { return 0 }
+        let per = usize.wrap((4 * n * stride + 15) & (~15))
+        let src = vals.add(place * per + usize.wrap(face_idx * n * stride))
+        var tmp: [f32; 1170] = uninit()
+        let col = usize.wrap(ny)
+        var k = 0
+        while k < n {
+            tmp.as_mut_ptr().add(usize.wrap(k * ny)).copy_from(src.add(usize.wrap(k * stride)), col)
+            k += 1
+        }
+        fence_acquire()
+        let s2 = meta.add(m_idx).atomic_load_relaxed()
+        if s1 != s2 { return 0 }
+        if dst_mode == 0 {
+            var z = 0
+            while z < n {
+                out.add(usize.wrap(z * n) * col).copy_from(tmp.as_ptr().add(usize.wrap(z) * col), col)
+                z += 1
+            }
+        } else if dst_mode == 1 {
+            var z = 0
+            while z < n {
+                out.add(usize.wrap(z * n + (n - 1)) * col).copy_from(tmp.as_ptr().add(usize.wrap(z) * col), col)
+                z += 1
+            }
+        } else if dst_mode == 2 {
+            var x = 0
+            while x < n {
+                out.add(usize.wrap(x) * col).copy_from(tmp.as_ptr().add(usize.wrap(x) * col), col)
+                x += 1
+            }
+        } else {
+            var x = 0
+            while x < n {
+                out.add(usize.wrap((n - 1) * n + x) * col).copy_from(tmp.as_ptr().add(usize.wrap(x) * col), col)
+                x += 1
+            }
+        }
+        return 1
+    }
+}
+
+pub unsafe fn sface_write(
+    meta_addr: usize, vals_addr: usize,
+    place: usize, key: i64, ny: i32, stride: i32,
+    n: i32, out: *const f32
+) {
+    unsafe {
+        let meta = meta_addr.to_ptr<u64>()
+        let vals = vals_addr.to_ptr<f32>()
+        let m_idx = place << 3usize
+        let seq_p = meta.add(m_idx)
+        let s = seq_p.atomic_load_acquire()
+        if (s & 1u64) != 0u64 { return }
+        let cur_key = i64.wrap(meta.add(m_idx + 1usize).atomic_load_relaxed())
+        let cur_vy = i32.wrap(meta.add(m_idx + 2usize).atomic_load_relaxed())
+        if cur_key == key and cur_vy >= ny { return }
+        if not seq_p.atomic_cas_acq_rel(s, s + 1u64) { return }
+        meta.add(m_idx + 1usize).atomic_store_relaxed(u64.wrap(key))
+        meta.add(m_idx + 2usize).atomic_store_relaxed(u64.wrap(i64(ny)))
+        let per = usize.wrap((4 * n * stride + 15) & (~15))
+        let dst = vals.add(place * per)
+        let col = usize.wrap(ny)
+        var z = 0
+        while z < n {
+            dst.add(usize.wrap(z * stride)).copy_from(out.add(usize.wrap(z * n) * col), col)
+            dst.add(usize.wrap((n + z) * stride)).copy_from(out.add(usize.wrap(z * n + (n - 1)) * col), col)
+            z += 1
+        }
+        var x = 0
+        while x < n {
+            dst.add(usize.wrap((2 * n + x) * stride)).copy_from(out.add(usize.wrap(x) * col), col)
+            dst.add(usize.wrap((3 * n + x) * stride)).copy_from(out.add(usize.wrap((n - 1) * n + x) * col), col)
+            x += 1
+        }
+        seq_p.atomic_store_release(s + 2u64)
+    }
+}
+
+// ============================================================================
+// Hermite cubic spline evaluators (`eval_spline_vol` & `eval_spline_point`)
+// ============================================================================
+
+@inline
+pub fn spline_qnan() -> f32 {
+    return f32.from_bits(0x7FC00000u32)
+}
+
+struct SplineEvalEnv {
+    c_coord: *const i32
+    c_off: *const u32
+    c_len: *const u32
+    c_locs: *const f32
+    c_derivs: *const f32
+    c_consts: *const f32
+    c_kids: *const u32
+    buf_ptrs: *const usize
+    filled_mask: u64
+    compact_2d_mask: u64
+    col: usize
+    idx: usize
+    reads: u64
+    missing: i32
+}
+
+unsafe fn eval_curve_vol(e: mut SplineEvalEnv, c: u32) -> f32 {
+    unsafe {
+        let cu = usize(c)
+        let k = e.c_coord.read_at(cu)
+        if k < 0 {
+            return f32.from_bits(e.c_off.read_at(cu))
+        }
+        let bit = 1u64 << u64.wrap(k)
+        if (e.filled_mask & bit) == 0u64 {
+            e.missing = i32.wrap(c)
+            return 0.0f32
+        }
+        e.reads |= bit
+        let p_idx = if (e.compact_2d_mask & bit) != 0u64 { e.col } else { e.idx }
+        let x = e.buf_ptrs.read_at(usize.wrap(k)).to_ptr<f32>().read_at(p_idx)
+        if not (x == x) { return spline_qnan() }
+
+        let off = usize(e.c_off.read_at(cu))
+        let last = e.c_len.read_at(cu) - 1u32
+        let lp = e.c_locs.add(off)
+        let cp = e.c_consts.add(off)
+        let dp = e.c_derivs.add(off)
+        let vp = e.c_kids.add(off)
+
+        if x <= lp.read_at(0usize) {
+            let c0 = cp.read_at(0usize)
+            let y = if c0 == c0 { c0 } else { eval_curve_vol(mut e, vp.read_at(0usize)) }
+            if e.missing >= 0 { return 0.0f32 }
+            let d0 = dp.read_at(0usize)
+            return if d0 == 0.0f32 { y } else { y + d0 * (x - lp.read_at(0usize)) }
+        }
+        let last_u = usize(last)
+        if x >= lp.read_at(last_u) {
+            let cl = cp.read_at(last_u)
+            let y = if cl == cl { cl } else { eval_curve_vol(mut e, vp.read_at(last_u)) }
+            if e.missing >= 0 { return 0.0f32 }
+            let dl = dp.read_at(last_u)
+            return if dl == 0.0f32 { y } else { y + dl * (x - lp.read_at(last_u)) }
+        }
+        var s = 0u32
+        if last <= 6u32 {
+            var i2 = 1u32
+            while i2 < last and not (x < lp.read_at(usize(i2))) { i2 += 1u32 }
+            s = i2 - 1u32
+        } else {
+            var lo = 1u32
+            var hi = last
+            while lo < hi {
+                let mid = (lo + hi) >> 1u32
+                if x < lp.read_at(usize(mid)) { hi = mid } else { lo = mid + 1u32 }
+            }
+            s = lo - 1u32
+        }
+        let su = usize(s)
+        let x1 = lp.read_at(su)
+        let x2 = lp.read_at(su + 1usize)
+        let c1 = cp.read_at(su)
+        let y1 = if c1 == c1 { c1 } else { eval_curve_vol(mut e, vp.read_at(su)) }
+        if e.missing >= 0 { return 0.0f32 }
+        let c2 = cp.read_at(su + 1usize)
+        let y2 = if c2 == c2 { c2 } else { eval_curve_vol(mut e, vp.read_at(su + 1usize)) }
+        if e.missing >= 0 { return 0.0f32 }
+        let dx = x2 - x1
+        let dy = y2 - y1
+        let t = (x - x1) / dx
+        let d1 = dp.read_at(su)
+        let d2 = dp.read_at(su + 1usize)
+        let a = d1 * dx - dy
+        let b = -d2 * dx + dy
+        let l1 = y1 + t * dy
+        let l2 = a + t * (b - a)
+        return l1 + t * (1.0f32 - t) * l2
+    }
+}
+
+unsafe fn eval_curve_fast(e: SplineEvalEnv, c: u32, coords: *const f32) -> f32 {
+    unsafe {
+        let cu = usize(c)
+        let k = e.c_coord.read_at(cu)
+        if k < 0 {
+            return f32.from_bits(e.c_off.read_at(cu))
+        }
+        let x = coords.read_at(usize.wrap(k))
+        if not (x == x) { return spline_qnan() }
+
+        let off = usize(e.c_off.read_at(cu))
+        let last = e.c_len.read_at(cu) - 1u32
+        let lp = e.c_locs.add(off)
+        let cp = e.c_consts.add(off)
+        let dp = e.c_derivs.add(off)
+        let vp = e.c_kids.add(off)
+
+        if x <= lp.read_at(0usize) {
+            let c0 = cp.read_at(0usize)
+            let y = if c0 == c0 { c0 } else { eval_curve_fast(e, vp.read_at(0usize), coords) }
+            let d0 = dp.read_at(0usize)
+            return if d0 == 0.0f32 { y } else { y + d0 * (x - lp.read_at(0usize)) }
+        }
+        let last_u = usize(last)
+        if x >= lp.read_at(last_u) {
+            let cl = cp.read_at(last_u)
+            let y = if cl == cl { cl } else { eval_curve_fast(e, vp.read_at(last_u), coords) }
+            let dl = dp.read_at(last_u)
+            return if dl == 0.0f32 { y } else { y + dl * (x - lp.read_at(last_u)) }
+        }
+        var s = 0u32
+        if last <= 6u32 {
+            var i2 = 1u32
+            while i2 < last and not (x < lp.read_at(usize(i2))) { i2 += 1u32 }
+            s = i2 - 1u32
+        } else {
+            var lo = 1u32
+            var hi = last
+            while lo < hi {
+                let mid = (lo + hi) >> 1u32
+                if x < lp.read_at(usize(mid)) { hi = mid } else { lo = mid + 1u32 }
+            }
+            s = lo - 1u32
+        }
+        let su = usize(s)
+        let x1 = lp.read_at(su)
+        let x2 = lp.read_at(su + 1usize)
+        let c1 = cp.read_at(su)
+        let y1 = if c1 == c1 { c1 } else { eval_curve_fast(e, vp.read_at(su), coords) }
+        let c2 = cp.read_at(su + 1usize)
+        let y2 = if c2 == c2 { c2 } else { eval_curve_fast(e, vp.read_at(su + 1usize), coords) }
+        let dx = x2 - x1
+        let dy = y2 - y1
+        let t = (x - x1) / dx
+        let d1 = dp.read_at(su)
+        let d2 = dp.read_at(su + 1usize)
+        let a = d1 * dx - dy
+        let b = -d2 * dx + dy
+        let l1 = y1 + t * dy
+        let l2 = a + t * (b - a)
+        return l1 + t * (1.0f32 - t) * l2
+    }
+}
+
+unsafe fn spline_hermite_blend(
+    dst: *f32, y1p: *const f32, y1c: f32, y1_is_c: bool,
+    y2p: *const f32, y2c: f32, y2_is_c: bool,
+    ny: usize, t: f32, t1mt: f32, d1dx: f32, nd2dx: f32
+) {
+    unsafe {
+        let vt = f32x8.splat(t)
+        let vt1mt = f32x8.splat(t1mt)
+        let vd1 = f32x8.splat(d1dx)
+        let vnd2 = f32x8.splat(nd2dx)
+        let vc1 = f32x8.splat(y1c)
+        let vc2 = f32x8.splat(y2c)
+        var i = 0usize
+        while i + 8usize <= ny {
+            let vy1 = if y1_is_c { vc1 } else { f32x8.load(y1p.add(i)) }
+            let vy2 = if y2_is_c { vc2 } else { f32x8.load(y2p.add(i)) }
+            let vdy = vy2 - vy1
+            let va = vd1 - vdy
+            let vb = vnd2 + vdy
+            let vl1 = vy1 + vt * vdy
+            let vl2 = va + vt * (vb - va)
+            (vl1 + vt1mt * vl2).store(dst.add(i))
+            i += 8usize
+        }
+        while i < ny {
+            let y1 = if y1_is_c { y1c } else { y1p.read_at(i) }
+            let y2 = if y2_is_c { y2c } else { y2p.read_at(i) }
+            let dy = y2 - y1
+            let a = d1dx - dy
+            let b = nd2dx + dy
+            let l1 = y1 + t * dy
+            let l2 = a + t * (b - a)
+            dst.write_at(i, l1 + t1mt * l2)
+            i += 1usize
+        }
+    }
+}
+
+@noinline
+unsafe fn spline_col_seg(
+    xp: *const f32, dst: *f32, iy0: usize, ny: usize,
+    x1: f32, x2: f32, y1: f32, y2: f32, d1: f32, d2: f32
+) -> usize {
+    unsafe {
+        let dx = x2 - x1
+        let dy = y2 - y1
+        let a = d1 * dx - dy
+        let b = -d2 * dx + dy
+        let bma = b - a
+        let vx1 = f32x8.splat(x1)
+        let vx2 = f32x8.splat(x2)
+        let vdx = f32x8.splat(dx)
+        let vy1 = f32x8.splat(y1)
+        let vdy = f32x8.splat(dy)
+        let va = f32x8.splat(a)
+        let vbma = f32x8.splat(bma)
+        let vone = f32x8.splat(1.0f32)
+        var iy = iy0
+        while iy + 8usize <= ny {
+            let vx = f32x8.load(xp.add(iy))
+            if (vx.ge(vx1) & vx.lt(vx2)).movemask() != 0xFFu32 { break }
+            let vt = (vx - vx1) / vdx
+            let vl1 = vy1 + vt * vdy
+            let vl2 = va + vt * vbma
+            (vl1 + (vt * (vone - vt)) * vl2).store(dst.add(iy))
+            iy += 8usize
+        }
+        if iy + 4usize <= ny {
+            let hx1 = f32x4.splat(x1)
+            let hx2 = f32x4.splat(x2)
+            let hx = f32x4.load(xp.add(iy))
+            if (hx.ge(hx1) & hx.lt(hx2)).movemask() == 0xFu32 {
+                let hdx = f32x4.splat(dx)
+                let hy1 = f32x4.splat(y1)
+                let hdy = f32x4.splat(dy)
+                let ha = f32x4.splat(a)
+                let hbma = f32x4.splat(bma)
+                let hone = f32x4.splat(1.0f32)
+                let ht = (hx - hx1) / hdx
+                let hl1 = hy1 + ht * hdy
+                let hl2 = ha + ht * hbma
+                (hl1 + (ht * (hone - ht)) * hl2).store(dst.add(iy))
+                iy += 4usize
+            }
+        }
+        return iy
+    }
+}
+
+unsafe fn spline_col_var(
+    xp: *const f32, dst: *f32, n: usize,
+    x1: f32, x2: f32,
+    y1_is_c: bool, y1_s: f32, y1p: *const f32,
+    y2_is_c: bool, y2_s: f32, y2p: *const f32,
+    d1: f32, d2: f32
+) {
+    unsafe {
+        let dx = x2 - x1
+        let d1dx = d1 * dx
+        let nd2dx = -d2 * dx
+        let vx1 = f32x8.splat(x1)
+        let vdx = f32x8.splat(dx)
+        let vd1dx = f32x8.splat(d1dx)
+        let vnd2dx = f32x8.splat(nd2dx)
+        let vy1_c = f32x8.splat(y1_s)
+        let vy2_c = f32x8.splat(y2_s)
+        let vone = f32x8.splat(1.0f32)
+        var i = 0usize
+        while i + 8usize <= n {
+            let vx = f32x8.load(xp.add(i))
+            let vt = (vx - vx1) / vdx
+            let vy1 = if y1_is_c { vy1_c } else { f32x8.load(y1p.add(i)) }
+            let vy2 = if y2_is_c { vy2_c } else { f32x8.load(y2p.add(i)) }
+            let vdy = vy2 - vy1
+            let va = vd1dx - vdy
+            let vb = vnd2dx + vdy
+            let vl1 = vy1 + vt * vdy
+            let vl2 = va + vt * (vb - va)
+            (vl1 + (vt * (vone - vt)) * vl2).store(dst.add(i))
+            i += 8usize
+        }
+        while i < n {
+            let y1 = if y1_is_c { y1_s } else { y1p.read_at(i) }
+            let y2 = if y2_is_c { y2_s } else { y2p.read_at(i) }
+            let dy = y2 - y1
+            let t = (xp.read_at(i) - x1) / dx
+            let a = d1dx - dy
+            let b = nd2dx + dy
+            let l1 = y1 + t * dy
+            let l2 = a + t * (b - a)
+            dst.write_at(i, l1 + t * (1.0f32 - t) * l2)
+            i += 1usize
+        }
+    }
+}
+
+unsafe fn curve_is_xz_only(e: SplineEvalEnv, c: u32, xz_only_mask: u64, depth: i32) -> bool {
+    if depth > 8 { return false }
+    unsafe {
+        let cu = usize(c)
+        let k = e.c_coord.read_at(cu)
+        if k < 0 { return true }
+        if (xz_only_mask & (1u64 << u64.wrap(k))) == 0u64 { return false }
+        let off = usize(e.c_off.read_at(cu))
+        let len = e.c_len.read_at(cu)
+        let cp = e.c_consts.add(off)
+        let vp = e.c_kids.add(off)
+        var i = 0u32
+        while i < len {
+            let cv = cp.read_at(usize(i))
+            if not (cv == cv) {
+                if not curve_is_xz_only(e, vp.read_at(usize(i)), xz_only_mask, depth + 1) { return false }
+            }
+            i += 1u32
+        }
+        return true
+    }
+}
+
+unsafe fn eval_knot_col(
+    e: mut SplineEvalEnv,
+    cp: *const f32, vp: *const u32,
+    ki: u32, nknots: u32,
+    kstate: mut [u8; 64], kval: mut [f32; 64],
+    base_idx: usize, iy: usize, xz_only_mask: u64
+) -> (f32, bool, bool) {
+    unsafe {
+        let kiu = usize(ki)
+        let ck = cp.read_at(kiu)
+        if ck == ck {
+            return (ck, true, false)
+        }
+        if ki < 64u32 and nknots <= 64u32 {
+            let ks = kstate[kiu]
+            if ks == 1u8 {
+                return (kval[kiu], true, false)
+            }
+            if ks == 0u8 {
+                if curve_is_xz_only(e, vp.read_at(kiu), xz_only_mask, 0) {
+                    e.idx = base_idx
+                    let yv = eval_curve_vol(mut e, vp.read_at(kiu))
+                    if e.missing >= 0 { return (0.0f32, false, true) }
+                    kval[kiu] = yv
+                    kstate[kiu] = 1u8
+                    return (yv, true, false)
+                }
+                kstate[kiu] = 2u8
+                e.idx = base_idx + iy
+                let yv = eval_curve_vol(mut e, vp.read_at(kiu))
+                e.idx = base_idx
+                if e.missing >= 0 { return (0.0f32, false, true) }
+                return (yv, false, false)
+            }
+            e.idx = base_idx + iy
+            let yv = eval_curve_vol(mut e, vp.read_at(kiu))
+            e.idx = base_idx
+            if e.missing >= 0 { return (0.0f32, false, true) }
+            return (yv, false, false)
+        }
+        e.idx = base_idx + iy
+        let yv = eval_curve_vol(mut e, vp.read_at(kiu))
+        e.idx = base_idx
+        if e.missing >= 0 { return (0.0f32, false, true) }
+        return (yv, false, false)
+    }
+}
+
+unsafe fn eval_curve_col(
+    e: mut SplineEvalEnv, c: u32, dst: *f32, ny: usize,
+    xz_only_mask: u64,
+    scratch: *f32, scratch_top: *usize, scratch_cap: usize,
+    scalar_out: *f32
+) -> i32 {
+    unsafe {
+        let cu = usize(c)
+        let k = e.c_coord.read_at(cu)
+        if k < 0 {
+            scalar_out.write_at(0usize, f32.from_bits(e.c_off.read_at(cu)))
+            return 1
+        }
+        let bit = 1u64 << u64.wrap(k)
+        if (e.filled_mask & bit) == 0u64 {
+            e.missing = i32.wrap(c)
+            return -1
+        }
+        let off = usize(e.c_off.read_at(cu))
+        let last = e.c_len.read_at(cu) - 1u32
+        let last_u = usize(last)
+        let lp = e.c_locs.add(off)
+        let cp = e.c_consts.add(off)
+        let dp = e.c_derivs.add(off)
+        let vp = e.c_kids.add(off)
+
+        if (xz_only_mask & bit) != 0u64 {
+            let p_idx = if (e.compact_2d_mask & bit) != 0u64 { e.col } else { e.idx }
+            let x = e.buf_ptrs.read_at(usize.wrap(k)).to_ptr<f32>().read_at(p_idx)
+            if not (x == x) {
+                scalar_out.write_at(0usize, spline_qnan())
+                return 1
+            }
+            if x <= lp.read_at(0usize) {
+                let c0 = cp.read_at(0usize)
+                let d0 = dp.read_at(0usize)
+                if c0 == c0 {
+                    scalar_out.write_at(0usize, if d0 == 0.0f32 { c0 } else { c0 + d0 * (x - lp.read_at(0usize)) })
+                    return 1
+                }
+                var s0: [f32; 1] = [0.0f32]
+                let r = eval_curve_col(mut e, vp.read_at(0usize), dst, ny, xz_only_mask, scratch, scratch_top, scratch_cap, s0.as_mut_ptr())
+                if r < 0 { return r }
+                if r == 1 {
+                    scalar_out.write_at(0usize, if d0 == 0.0f32 { s0[0] } else { s0[0] + d0 * (x - lp.read_at(0usize)) })
+                    return 1
+                }
+                if d0 != 0.0f32 {
+                    let ext = d0 * (x - lp.read_at(0usize))
+                    var i = 0usize
+                    while i < ny {
+                        dst.write_at(i, dst.read_at(i) + ext)
+                        i += 1usize
+                    }
+                }
+                return 0
+            }
+            if x >= lp.read_at(last_u) {
+                let cl = cp.read_at(last_u)
+                let dl = dp.read_at(last_u)
+                if cl == cl {
+                    scalar_out.write_at(0usize, if dl == 0.0f32 { cl } else { cl + dl * (x - lp.read_at(last_u)) })
+                    return 1
+                }
+                var sl: [f32; 1] = [0.0f32]
+                let r = eval_curve_col(mut e, vp.read_at(last_u), dst, ny, xz_only_mask, scratch, scratch_top, scratch_cap, sl.as_mut_ptr())
+                if r < 0 { return r }
+                if r == 1 {
+                    scalar_out.write_at(0usize, if dl == 0.0f32 { sl[0] } else { sl[0] + dl * (x - lp.read_at(last_u)) })
+                    return 1
+                }
+                if dl != 0.0f32 {
+                    let ext = dl * (x - lp.read_at(last_u))
+                    var i = 0usize
+                    while i < ny {
+                        dst.write_at(i, dst.read_at(i) + ext)
+                        i += 1usize
+                    }
+                }
+                return 0
+            }
+            var s = 0u32
+            if last <= 6u32 {
+                var i2 = 1u32
+                while i2 < last and not (x < lp.read_at(usize(i2))) { i2 += 1u32 }
+                s = i2 - 1u32
+            } else {
+                var lo = 1u32
+                var hi = last
+                while lo < hi {
+                    let mid = (lo + hi) >> 1u32
+                    if x < lp.read_at(usize(mid)) { hi = mid } else { lo = mid + 1u32 }
+                }
+                s = lo - 1u32
+            }
+            let su = usize(s)
+            let c1 = cp.read_at(su)
+            var y1c: [f32; 1] = [c1]
+            var r1 = 1
+            if not (c1 == c1) {
+                r1 = eval_curve_col(mut e, vp.read_at(su), dst, ny, xz_only_mask, scratch, scratch_top, scratch_cap, y1c.as_mut_ptr())
+                if r1 < 0 { return r1 }
+            }
+            let c2 = cp.read_at(su + 1usize)
+            var y2c: [f32; 1] = [c2]
+            var r2 = 1
+            var b2 = 0usize.to_ptr<f32>()
+            let mark = scratch_top.read_at(0usize)
+            if not (c2 == c2) {
+                if r1 == 1 {
+                    r2 = eval_curve_col(mut e, vp.read_at(su + 1usize), dst, ny, xz_only_mask, scratch, scratch_top, scratch_cap, y2c.as_mut_ptr())
+                    b2 = dst
+                } else {
+                    if mark + ny > scratch_cap { return -2 }
+                    b2 = scratch.add(mark)
+                    scratch_top.write_at(0usize, mark + ny)
+                    r2 = eval_curve_col(mut e, vp.read_at(su + 1usize), b2, ny, xz_only_mask, scratch, scratch_top, scratch_cap, y2c.as_mut_ptr())
+                }
+                if r2 < 0 {
+                    scratch_top.write_at(0usize, mark)
+                    return r2
+                }
+            }
+            let dx = lp.read_at(su + 1usize) - lp.read_at(su)
+            let t = (x - lp.read_at(su)) / dx
+            let d1dx = dp.read_at(su) * dx
+            let nd2dx = -dp.read_at(su + 1usize) * dx
+            if r1 == 1 and r2 == 1 {
+                let dy = y2c[0] - y1c[0]
+                let a = d1dx - dy
+                let b = nd2dx + dy
+                let l1 = y1c[0] + t * dy
+                let l2 = a + t * (b - a)
+                scalar_out.write_at(0usize, l1 + t * (1.0f32 - t) * l2)
+                scratch_top.write_at(0usize, mark)
+                return 1
+            }
+            let t1mt = t * (1.0f32 - t)
+            spline_hermite_blend(dst, dst, y1c[0], r1 != 0, b2, y2c[0], r2 != 0, ny, t, t1mt, d1dx, nd2dx)
+            scratch_top.write_at(0usize, mark)
+            return 0
+        }
+
+        // 3D coordinate: evaluate along Y with last-segment hint + lazy 2D knot caching.
+        let xp = e.buf_ptrs.read_at(usize.wrap(k)).to_ptr<f32>().add(e.idx)
+        let base_idx = e.idx
+        var hint_s = 0u32
+        var kstate: [u8; 64] = [0u8; 64]
+        var kval: [f32; 64] = [0.0f32; 64]
+        let nknots = last + 1u32
+        var iy = 0usize
+        while iy < ny {
+            let x = xp.read_at(iy)
+            if not (x == x) {
+                dst.write_at(iy, spline_qnan())
+                iy += 1usize
+                continue
+            }
+            if x <= lp.read_at(0usize) {
+                let l0 = lp.read_at(0usize)
+                let d0 = dp.read_at(0usize)
+                let c0 = cp.read_at(0usize)
+                if not (c0 == c0) and (nknots > 64u32 or kstate[0] != 1u8) and iy + 4usize <= ny and xp.read_at(iy + 1usize) <= l0 and xp.read_at(iy + 2usize) <= l0 and xp.read_at(iy + 3usize) <= l0 {
+                    var r_end = iy + 4usize
+                    while r_end < ny and xp.read_at(r_end) <= l0 { r_end += 1usize }
+                    let r_len = r_end - iy
+                    var ys: [f32; 1] = [0.0f32]
+                    e.idx = base_idx + iy
+                    let r = eval_curve_col(mut e, vp.read_at(0usize), dst.add(iy), r_len, xz_only_mask, scratch, scratch_top, scratch_cap, ys.as_mut_ptr())
+                    e.idx = base_idx
+                    if r < 0 { return r }
+                    if r == 1 {
+                        if nknots <= 64u32 { kval[0] = ys[0]; kstate[0] = 1u8 }
+                        if d0 == 0.0f32 {
+                            var j = iy
+                            while j < r_end { dst.write_at(j, ys[0]); j += 1usize }
+                        } else {
+                            var j = iy
+                            while j < r_end { dst.write_at(j, ys[0] + d0 * (xp.read_at(j) - l0)); j += 1usize }
+                        }
+                    } else if d0 != 0.0f32 {
+                        var j = iy
+                        while j < r_end { dst.write_at(j, dst.read_at(j) + d0 * (xp.read_at(j) - l0)); j += 1usize }
+                    }
+                    iy = r_end
+                    continue
+                }
+                let (y, yc, miss0) = eval_knot_col(mut e, cp, vp, 0u32, nknots, mut kstate, mut kval, base_idx, iy, xz_only_mask)
+                if miss0 { return -1 }
+                dst.write_at(iy, if d0 == 0.0f32 { y } else { y + d0 * (x - l0) })
+                if yc and d0 == 0.0f32 {
+                    while iy + 1usize < ny and xp.read_at(iy + 1usize) <= l0 {
+                        iy += 1usize
+                        dst.write_at(iy, y)
+                    }
+                }
+                iy += 1usize
+                continue
+            }
+            if x >= lp.read_at(last_u) {
+                let l0 = lp.read_at(0usize)
+                let ll = lp.read_at(last_u)
+                let dl = dp.read_at(last_u)
+                let cl = cp.read_at(last_u)
+                if not (cl == cl) and (nknots > 64u32 or kstate[last_u] != 1u8) and iy + 4usize <= ny and xp.read_at(iy + 1usize) > l0 and xp.read_at(iy + 1usize) >= ll and xp.read_at(iy + 2usize) > l0 and xp.read_at(iy + 2usize) >= ll and xp.read_at(iy + 3usize) > l0 and xp.read_at(iy + 3usize) >= ll {
+                    var r_end = iy + 4usize
+                    while r_end < ny and xp.read_at(r_end) > l0 and xp.read_at(r_end) >= ll { r_end += 1usize }
+                    let r_len = r_end - iy
+                    var ys: [f32; 1] = [0.0f32]
+                    e.idx = base_idx + iy
+                    let r = eval_curve_col(mut e, vp.read_at(last_u), dst.add(iy), r_len, xz_only_mask, scratch, scratch_top, scratch_cap, ys.as_mut_ptr())
+                    e.idx = base_idx
+                    if r < 0 { return r }
+                    if r == 1 {
+                        if nknots <= 64u32 { kval[last_u] = ys[0]; kstate[last_u] = 1u8 }
+                        if dl == 0.0f32 {
+                            var j = iy
+                            while j < r_end { dst.write_at(j, ys[0]); j += 1usize }
+                        } else {
+                            var j = iy
+                            while j < r_end { dst.write_at(j, ys[0] + dl * (xp.read_at(j) - ll)); j += 1usize }
+                        }
+                    } else if dl != 0.0f32 {
+                        var j = iy
+                        while j < r_end { dst.write_at(j, dst.read_at(j) + dl * (xp.read_at(j) - ll)); j += 1usize }
+                    }
+                    iy = r_end
+                    continue
+                }
+                let (y, yc, missl) = eval_knot_col(mut e, cp, vp, last, nknots, mut kstate, mut kval, base_idx, iy, xz_only_mask)
+                if missl { return -1 }
+                dst.write_at(iy, if dl == 0.0f32 { y } else { y + dl * (x - ll) })
+                if yc and dl == 0.0f32 {
+                    while iy + 1usize < ny and xp.read_at(iy + 1usize) > l0 and xp.read_at(iy + 1usize) >= ll {
+                        iy += 1usize
+                        dst.write_at(iy, y)
+                    }
+                }
+                iy += 1usize
+                continue
+            }
+            var s = 0u32
+            let hs = usize(hint_s)
+            if x >= lp.read_at(hs) and x < lp.read_at(hs + 1usize) {
+                s = hint_s
+            } else if hint_s + 1u32 < last and x >= lp.read_at(hs + 1usize) and x < lp.read_at(hs + 2usize) {
+                s = hint_s + 1u32
+            } else if hint_s > 0u32 and x >= lp.read_at(hs - 1usize) and x < lp.read_at(hs) {
+                s = hint_s - 1u32
+            } else if last <= 6u32 {
+                var i2 = 1u32
+                while i2 < last and not (x < lp.read_at(usize(i2))) { i2 += 1u32 }
+                s = i2 - 1u32
+            } else {
+                var lo = 1u32
+                var hi = last
+                while lo < hi {
+                    let mid = (lo + hi) >> 1u32
+                    if x < lp.read_at(usize(mid)) { hi = mid } else { lo = mid + 1u32 }
+                }
+                s = lo - 1u32
+            }
+            hint_s = s
+            let su = usize(s)
+            let x1 = lp.read_at(su)
+            let x2 = lp.read_at(su + 1usize)
+            let c1_raw = cp.read_at(su)
+            let c2_raw = cp.read_at(su + 1usize)
+            let k1_known_c = (c1_raw == c1_raw) or (nknots <= 64u32 and kstate[su] == 1u8)
+            let k2_known_c = (c2_raw == c2_raw) or (nknots <= 64u32 and kstate[su + 1usize] == 1u8)
+            if (not k1_known_c or not k2_known_c) and iy + 4usize <= ny and xp.read_at(iy + 1usize) >= x1 and xp.read_at(iy + 1usize) < x2 and xp.read_at(iy + 2usize) >= x1 and xp.read_at(iy + 2usize) < x2 and xp.read_at(iy + 3usize) >= x1 and xp.read_at(iy + 3usize) < x2 {
+                var r_end = iy + 4usize
+                while r_end < ny and xp.read_at(r_end) >= x1 and xp.read_at(r_end) < x2 { r_end += 1usize }
+                let r_len = r_end - iy
+                let sm = scratch_top.read_at(0usize)
+                let need_s = (if not k1_known_c { r_len } else { 0usize }) + (if not k2_known_c { r_len } else { 0usize })
+                if sm + need_s <= scratch_cap {
+                    var y1_is_c = true
+                    var y2_is_c = true
+                    var y1_s: [f32; 1] = [0.0f32]
+                    var y2_s: [f32; 1] = [0.0f32]
+                    var y1_buf = 0usize.to_ptr<f32>()
+                    var y2_buf = 0usize.to_ptr<f32>()
+                    if c1_raw == c1_raw {
+                        y1_s[0] = c1_raw
+                    } else if nknots <= 64u32 and kstate[su] == 1u8 {
+                        y1_s[0] = kval[su]
+                    } else {
+                        let st0 = scratch_top.read_at(0usize)
+                        y1_buf = scratch.add(st0)
+                        scratch_top.write_at(0usize, st0 + r_len)
+                        e.idx = base_idx + iy
+                        let r1 = eval_curve_col(mut e, vp.read_at(su), y1_buf, r_len, xz_only_mask, scratch, scratch_top, scratch_cap, y1_s.as_mut_ptr())
+                        e.idx = base_idx
+                        if r1 < 0 { scratch_top.write_at(0usize, sm); return r1 }
+                        if r1 == 1 {
+                            if nknots <= 64u32 and curve_is_xz_only(e, vp.read_at(su), xz_only_mask, 0) {
+                                kval[su] = y1_s[0]
+                                kstate[su] = 1u8
+                            }
+                        } else {
+                            y1_is_c = false
+                        }
+                    }
+                    if c2_raw == c2_raw {
+                        y2_s[0] = c2_raw
+                    } else if nknots <= 64u32 and kstate[su + 1usize] == 1u8 {
+                        y2_s[0] = kval[su + 1usize]
+                    } else {
+                        let st0 = scratch_top.read_at(0usize)
+                        y2_buf = scratch.add(st0)
+                        scratch_top.write_at(0usize, st0 + r_len)
+                        e.idx = base_idx + iy
+                        let r2 = eval_curve_col(mut e, vp.read_at(su + 1usize), y2_buf, r_len, xz_only_mask, scratch, scratch_top, scratch_cap, y2_s.as_mut_ptr())
+                        e.idx = base_idx
+                        if r2 < 0 { scratch_top.write_at(0usize, sm); return r2 }
+                        if r2 == 1 {
+                            if nknots <= 64u32 and curve_is_xz_only(e, vp.read_at(su + 1usize), xz_only_mask, 0) {
+                                kval[su + 1usize] = y2_s[0]
+                                kstate[su + 1usize] = 1u8
+                            }
+                        } else {
+                            y2_is_c = false
+                        }
+                    }
+                    spline_col_var(xp.add(iy), dst.add(iy), r_len, x1, x2, y1_is_c, y1_s[0], y1_buf, y2_is_c, y2_s[0], y2_buf, dp.read_at(su), dp.read_at(su + 1usize))
+                    scratch_top.write_at(0usize, sm)
+                    iy = r_end
+                    continue
+                }
+            }
+            let (y1, y1c, m1) = eval_knot_col(mut e, cp, vp, s, nknots, mut kstate, mut kval, base_idx, iy, xz_only_mask)
+            if m1 { return -1 }
+            let (y2, y2c, m2) = eval_knot_col(mut e, cp, vp, s + 1u32, nknots, mut kstate, mut kval, base_idx, iy, xz_only_mask)
+            if m2 { return -1 }
+            if y1c and y2c and iy + 4usize <= ny and xp.read_at(iy + 1usize) >= x1 and xp.read_at(iy + 1usize) < x2 and xp.read_at(iy + 2usize) >= x1 and xp.read_at(iy + 2usize) < x2 and xp.read_at(iy + 3usize) >= x1 and xp.read_at(iy + 3usize) < x2 {
+                let next_iy = spline_col_seg(xp, dst, iy, ny, x1, x2, y1, y2, dp.read_at(su), dp.read_at(su + 1usize))
+                if next_iy > iy {
+                    iy = next_iy
+                    continue
+                }
+            }
+            let dx = x2 - x1
+            let dy = y2 - y1
+            let t = (x - x1) / dx
+            let d1 = dp.read_at(su)
+            let d2 = dp.read_at(su + 1usize)
+            let a = d1 * dx - dy
+            let b = -d2 * dx + dy
+            let l1 = y1 + t * dy
+            let l2 = a + t * (b - a)
+            dst.write_at(iy, l1 + t * (1.0f32 - t) * l2)
+            if y1c and y2c {
+                let bma = b - a
+                while iy + 1usize < ny {
+                    let nx = xp.read_at(iy + 1usize)
+                    if not (nx >= x1 and nx < x2) { break }
+                    iy += 1usize
+                    let nt = (nx - x1) / dx
+                    let nl1 = y1 + nt * dy
+                    let nl2 = a + nt * bma
+                    dst.write_at(iy, nl1 + nt * (1.0f32 - nt) * nl2)
+                }
+            }
+            iy += 1usize
+        }
+        return 0
+    }
+}
+
+pub unsafe fn eval_spline_vol(
+    c_coord: *const i32,
+    c_off: *const u32,
+    c_len: *const u32,
+    c_locs: *const f32,
+    c_derivs: *const f32,
+    c_consts: *const f32,
+    c_kids: *const u32,
+    root_c: u32,
+    n_coords: u32,
+    buf_ptrs: *const usize,
+    filled_mask: u64,
+    compact_2d_mask: u64,
+    xz_only_mask: u64,
+    cols: usize,
+    ny: usize,
+    out: *f32,
+    mask: *const u8,
+    use_mask: i32,
+    reads_buf: *u64,
+    state: *u64
+) -> i32 {
+    unsafe {
+        var env = SplineEvalEnv {
+            c_coord: c_coord, c_off: c_off, c_len: c_len,
+            c_locs: c_locs, c_derivs: c_derivs, c_consts: c_consts, c_kids: c_kids,
+            buf_ptrs: buf_ptrs, filled_mask: filled_mask, compact_2d_mask: compact_2d_mask,
+            col: 0usize, idx: 0usize, reads: 0u64, missing: -1
+        }
+        let all_mask = if n_coords >= 64u32 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << u64(n_coords)) - 1u64 }
+        let all_filled = n_coords > 0u32 and n_coords <= 64u32 and (filled_mask & all_mask) == all_mask
+        let all_xz = all_filled and (all_mask & (~xz_only_mask)) == 0u64
+
+        if use_mask != 0 {
+            let start_col = usize.wrap(state.read_at(0usize))
+            let start_y = usize.wrap(state.read_at(1usize))
+            if all_xz {
+                var coords: [f32; 64] = [0.0f32; 64]
+                var prev_coords: [f32; 64] = [0.0f32; 64]
+                var have_prev = false
+                var prev_val = 0.0f32
+                var col = start_col
+                while col < cols {
+                    let col_base = col * ny
+                    let y0 = if col == start_col { start_y } else { 0usize }
+                    var first_y = ny
+                    var y = y0
+                    while y < ny {
+                        if mask.read_at(col_base + y) != 0u8 { first_y = y; break }
+                        y += 1usize
+                    }
+                    if first_y == ny { col += 1usize; continue }
+                    var same = have_prev
+                    var k = 0u32
+                    while k < n_coords {
+                        let ku = usize(k)
+                        let pidx = if (compact_2d_mask & (1u64 << u64(k))) != 0u64 { col } else { col_base + first_y }
+                        let v = buf_ptrs.read_at(ku).to_ptr<f32>().read_at(pidx)
+                        coords[ku] = v
+                        if same and v.to_bits() != prev_coords[ku].to_bits() { same = false }
+                        k += 1u32
+                    }
+                    var val = prev_val
+                    if not same {
+                        val = eval_curve_fast(env, root_c, coords.as_ptr())
+                        var k2 = 0u32
+                        while k2 < n_coords { prev_coords[usize(k2)] = coords[usize(k2)]; k2 += 1u32 }
+                        prev_val = val
+                        have_prev = true
+                    }
+                    var y2 = first_y
+                    while y2 < ny {
+                        if mask.read_at(col_base + y2) != 0u8 { out.write_at(col_base + y2, val) }
+                        y2 += 1usize
+                    }
+                    col += 1usize
+                }
+                return -1
+            }
+            var col = start_col
+            while col < cols {
+                let col_base = col * ny
+                let y0 = if col == start_col { start_y } else { 0usize }
+                if y0 == 0usize {
+                    var any_m = false
+                    var y = 0usize
+                    while y < ny {
+                        if mask.read_at(col_base + y) != 0u8 { any_m = true; break }
+                        y += 1usize
+                    }
+                    if not any_m { col += 1usize; continue }
+                }
+                env.col = col
+                if all_filled {
+                    var coords: [f32; 64] = [0.0f32; 64]
+                    var xz_m = all_mask & xz_only_mask
+                    while xz_m != 0u64 {
+                        let k = xz_m.trailing_zeros()
+                        xz_m &= (xz_m - 1u64)
+                        let ku = usize.wrap(k)
+                        let pidx = if (compact_2d_mask & (1u64 << u64.wrap(k))) != 0u64 { col } else { col_base }
+                        coords[ku] = buf_ptrs.read_at(ku).to_ptr<f32>().read_at(pidx)
+                    }
+                    let d3_m = all_mask & (~xz_only_mask)
+                    var y = y0
+                    while y < ny {
+                        let i = col_base + y
+                        if mask.read_at(i) != 0u8 {
+                            var m3 = d3_m
+                            while m3 != 0u64 {
+                                let k = m3.trailing_zeros()
+                                m3 &= (m3 - 1u64)
+                                let ku = usize.wrap(k)
+                                coords[ku] = buf_ptrs.read_at(ku).to_ptr<f32>().read_at(i)
+                            }
+                            out.write_at(i, eval_curve_fast(env, root_c, coords.as_ptr()))
+                        }
+                        y += 1usize
+                    }
+                    col += 1usize
+                    continue
+                }
+                var y = y0
+                while y < ny {
+                    let i = col_base + y
+                    if mask.read_at(i) == 0u8 { y += 1usize; continue }
+                    env.idx = i
+                    env.reads = 0u64
+                    let val = eval_curve_vol(mut env, root_c)
+                    if env.missing >= 0 {
+                        state.write_at(0usize, u64(col))
+                        state.write_at(1usize, u64(y))
+                        return env.missing
+                    }
+                    out.write_at(i, val)
+                    if env.reads != 0u64 and (env.reads & (~xz_only_mask)) == 0u64 {
+                        var y2 = y + 1usize
+                        while y2 < ny {
+                            if mask.read_at(col_base + y2) != 0u8 { out.write_at(col_base + y2, val) }
+                            y2 += 1usize
+                        }
+                        break
+                    }
+                    y += 1usize
+                }
+                col += 1usize
+            }
+            return -1
+        }
+
+        if ny == 1usize {
+            let start_col = usize.wrap(state.read_at(0usize))
+            if all_filled {
+                var coords: [f32; 64] = [0.0f32; 64]
+                var prev_coords: [f32; 64] = [0.0f32; 64]
+                var have_prev = false
+                var prev_val = 0.0f32
+                var col = start_col
+                while col < cols {
+                    var same = have_prev
+                    var k = 0u32
+                    while k < n_coords {
+                        let ku = usize(k)
+                        let v = buf_ptrs.read_at(ku).to_ptr<f32>().read_at(col)
+                        coords[ku] = v
+                        if same and v.to_bits() != prev_coords[ku].to_bits() { same = false }
+                        k += 1u32
+                    }
+                    if same {
+                        out.write_at(col, prev_val)
+                        col += 1usize
+                        continue
+                    }
+                    let val = eval_curve_fast(env, root_c, coords.as_ptr())
+                    out.write_at(col, val)
+                    var k2 = 0u32
+                    while k2 < n_coords { prev_coords[usize(k2)] = coords[usize(k2)]; k2 += 1u32 }
+                    prev_val = val
+                    have_prev = true
+                    col += 1usize
+                }
+                return -1
+            }
+            var prev_reads = state.read_at(3usize)
+            var col = start_col
+            while col < cols {
+                if col > 0usize and prev_reads != 0u64 {
+                    var left = prev_reads
+                    var same = true
+                    while left != 0u64 {
+                        let k = left.trailing_zeros()
+                        left &= (left - 1u64)
+                        let bp = buf_ptrs.read_at(usize.wrap(k)).to_ptr<f32>()
+                        if bp.read_at(col - 1usize).to_bits() != bp.read_at(col).to_bits() {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        out.write_at(col, out.read_at(col - 1usize))
+                        col += 1usize
+                        continue
+                    }
+                }
+                env.col = col
+                env.idx = col
+                env.reads = 0u64
+                let v0 = eval_curve_vol(mut env, root_c)
+                if env.missing >= 0 {
+                    state.write_at(0usize, u64(col))
+                    state.write_at(3usize, prev_reads)
+                    return env.missing
+                }
+                out.write_at(col, v0)
+                prev_reads = env.reads
+                col += 1usize
+            }
+            return -1
+        }
+
+        if all_xz {
+            let start_col = usize.wrap(state.read_at(0usize))
+            var coords: [f32; 64] = [0.0f32; 64]
+            var prev_coords: [f32; 64] = [0.0f32; 64]
+            var have_prev = false
+            var prev_val = 0.0f32
+            var col = start_col
+            while col < cols {
+                let col_base = col * ny
+                var same = have_prev
+                var k = 0u32
+                while k < n_coords {
+                    let ku = usize(k)
+                    let pidx = if (compact_2d_mask & (1u64 << u64(k))) != 0u64 { col } else { col_base }
+                    let v = buf_ptrs.read_at(ku).to_ptr<f32>().read_at(pidx)
+                    coords[ku] = v
+                    if same and v.to_bits() != prev_coords[ku].to_bits() { same = false }
+                    k += 1u32
+                }
+                var val = prev_val
+                if not same {
+                    val = eval_curve_fast(env, root_c, coords.as_ptr())
+                    var k2 = 0u32
+                    while k2 < n_coords { prev_coords[usize(k2)] = coords[usize(k2)]; k2 += 1u32 }
+                    prev_val = val
+                    have_prev = true
+                }
+                var y = 0usize
+                while y < ny { out.write_at(col_base + y, val); y += 1usize }
+                col += 1usize
+            }
+            return -1
+        }
+
+        var start_col = usize.wrap(state.read_at(0usize))
+        var start_y = usize.wrap(state.read_at(1usize))
+        let prev_state2 = state.read_at(2usize)
+        let already_fallback = (prev_state2 & 2u64) != 0u64
+        var scratch: [f32; 2048] = uninit()
+        var fallback = already_fallback
+        var col = start_col
+        while not fallback and col < cols {
+            let col_base = col * ny
+            var y0 = if col == start_col { start_y } else { 0usize }
+            while y0 < ny {
+                let chunk = if ny - y0 < 128usize { ny - y0 } else { 128usize }
+                env.col = col
+                env.idx = col_base + y0
+                env.missing = -1
+                var scratch_top: [usize; 1] = [0usize]
+                var sc_val: [f32; 1] = [0.0f32]
+                let r = eval_curve_col(mut env, root_c, out.add(col_base + y0), chunk, xz_only_mask, scratch.as_mut_ptr(), scratch_top.as_mut_ptr(), 2048usize, sc_val.as_mut_ptr())
+                if r == -1 {
+                    state.write_at(0usize, u64(col))
+                    state.write_at(1usize, u64(y0))
+                    return env.missing
+                }
+                if r == -2 {
+                    start_col = col
+                    start_y = y0
+                    fallback = true
+                    break
+                }
+                if r == 1 {
+                    let sv = sc_val[0]
+                    let dp = out.add(col_base + y0)
+                    var y = 0usize
+                    while y < chunk { dp.write_at(y, sv); y += 1usize }
+                }
+                y0 += chunk
+            }
+            if fallback { break }
+            col += 1usize
+        }
+        if not fallback { return -1 }
+
+        var prev_col_xz = false
+        var prev_col_reads = 0u64
+        var below = 0u64
+        if already_fallback {
+            prev_col_xz = (prev_state2 & 1u64) != 0u64
+            prev_col_reads = state.read_at(3usize)
+            below = state.read_at(4usize)
+        } else {
+            // Reset fallback column memo once when switching mid-volume from the fast column kernel.
+            state.write_at(2usize, 2u64)
+            state.write_at(3usize, 0u64)
+            state.write_at(4usize, 0u64)
+            var ri = 0usize
+            while ri < ny { reads_buf.write_at(ri, 0u64); ri += 1usize }
+        }
+        col = start_col
+        while col < cols {
+            let col_base = col * ny
+            var y_begin = if col == start_col { start_y } else { 0usize }
+            env.col = col
+            if y_begin == 0usize {
+                var y0_done = false
+                below = 0u64
+                if col > 0usize {
+                    let ry_bits = if prev_col_xz { prev_col_reads } else { reads_buf.read_at(0usize) }
+                    if ry_bits != 0u64 {
+                        var left = ry_bits
+                        var same = true
+                        while left != 0u64 {
+                            let k = left.trailing_zeros()
+                            let bit = 1u64 << u64.wrap(k)
+                            left &= (left - 1u64)
+                            let bp = buf_ptrs.read_at(usize.wrap(k)).to_ptr<f32>()
+                            let a = if (compact_2d_mask & bit) != 0u64 { bp.read_at(col - 1usize) } else { bp.read_at(col_base - ny) }
+                            let b = if (compact_2d_mask & bit) != 0u64 { bp.read_at(col) } else { bp.read_at(col_base) }
+                            if a.to_bits() != b.to_bits() { same = false; break }
+                        }
+                        if same {
+                            out.write_at(col_base, out.read_at(col_base - ny))
+                            below = ry_bits
+                            y0_done = true
+                        }
+                    }
+                }
+                if not y0_done {
+                    env.idx = col_base
+                    env.reads = 0u64
+                    let v0 = eval_curve_vol(mut env, root_c)
+                    if env.missing >= 0 {
+                        state.write_at(0usize, u64(col))
+                        state.write_at(1usize, 0u64)
+                        state.write_at(2usize, 2u64 | (if prev_col_xz { 1u64 } else { 0u64 }))
+                        state.write_at(3usize, prev_col_reads)
+                        state.write_at(4usize, below)
+                        return env.missing
+                    }
+                    out.write_at(col_base, v0)
+                    below = env.reads
+                }
+                if below != 0u64 and (below & (~xz_only_mask)) == 0u64 {
+                    let v0 = out.read_at(col_base)
+                    var y = 1usize
+                    while y < ny { out.write_at(col_base + y, v0); y += 1usize }
+                    prev_col_xz = true
+                    prev_col_reads = below
+                    col += 1usize
+                    continue
+                }
+                reads_buf.write_at(0usize, below)
+                y_begin = 1usize
+            }
+            var y = y_begin
+            while y < ny {
+                let i = col_base + y
+                if below != 0u64 {
+                    var left = below & (~xz_only_mask)
+                    var same = true
+                    while left != 0u64 {
+                        let k = left.trailing_zeros()
+                        left &= (left - 1u64)
+                        let bp = buf_ptrs.read_at(usize.wrap(k)).to_ptr<f32>()
+                        if bp.read_at(i - 1usize).to_bits() != bp.read_at(i).to_bits() { same = false; break }
+                    }
+                    if same {
+                        out.write_at(i, out.read_at(i - 1usize))
+                        reads_buf.write_at(y, below)
+                        y += 1usize
+                        continue
+                    }
+                }
+                if col > 0usize {
+                    let ry_bits = if prev_col_xz { prev_col_reads } else { reads_buf.read_at(y) }
+                    if ry_bits != 0u64 {
+                        var left = ry_bits
+                        var same = true
+                        while left != 0u64 {
+                            let k = left.trailing_zeros()
+                            let bit = 1u64 << u64.wrap(k)
+                            left &= (left - 1u64)
+                            let bp = buf_ptrs.read_at(usize.wrap(k)).to_ptr<f32>()
+                            let a = if (compact_2d_mask & bit) != 0u64 { bp.read_at(col - 1usize) } else { bp.read_at(i - ny) }
+                            let b = if (compact_2d_mask & bit) != 0u64 { bp.read_at(col) } else { bp.read_at(i) }
+                            if a.to_bits() != b.to_bits() { same = false; break }
+                        }
+                        if same {
+                            out.write_at(i, out.read_at(i - ny))
+                            below = ry_bits
+                            reads_buf.write_at(y, ry_bits)
+                            y += 1usize
+                            continue
+                        }
+                    }
+                }
+                env.idx = i
+                env.reads = 0u64
+                let val = eval_curve_vol(mut env, root_c)
+                if env.missing >= 0 {
+                    state.write_at(0usize, u64(col))
+                    state.write_at(1usize, u64(y))
+                    state.write_at(2usize, 2u64 | (if prev_col_xz { 1u64 } else { 0u64 }))
+                    state.write_at(3usize, prev_col_reads)
+                    state.write_at(4usize, below)
+                    return env.missing
+                }
+                out.write_at(i, val)
+                reads_buf.write_at(y, env.reads)
+                below = env.reads
+                y += 1usize
+            }
+            prev_col_xz = false
+            col += 1usize
+        }
+        return -1
+    }
+}
+
+unsafe fn eval_curve_pt(
+    c_coord: *const i32,
+    c_off: *const u32,
+    c_len: *const u32,
+    c_locs: *const f32,
+    c_derivs: *const f32,
+    c_consts: *const f32,
+    c_kids: *const u32,
+    pt_vals: *const f32,
+    filled_mask: u64,
+    c: u32,
+    missing_node: *i32
+) -> f32 {
+    unsafe {
+        let cu = usize(c)
+        let k = c_coord.read_at(cu)
+        if k < 0 {
+            return f32.from_bits(c_off.read_at(cu))
+        }
+        let bit = 1u64 << u64.wrap(k)
+        if (filled_mask & bit) == 0u64 {
+            missing_node.write_at(0usize, i32.wrap(c))
+            return 0.0f32
+        }
+        let x = pt_vals.read_at(usize.wrap(k))
+        if not (x == x) { return spline_qnan() }
+
+        let off = usize(c_off.read_at(cu))
+        let last = c_len.read_at(cu) - 1u32
+        let last_u = usize(last)
+        let lp = c_locs.add(off)
+        let cp = c_consts.add(off)
+        let dp = c_derivs.add(off)
+        let vp = c_kids.add(off)
+
+        if x <= lp.read_at(0usize) {
+            let c0 = cp.read_at(0usize)
+            let y = if c0 == c0 { c0 } else {
+                eval_curve_pt(c_coord, c_off, c_len, c_locs, c_derivs, c_consts, c_kids, pt_vals, filled_mask, vp.read_at(0usize), missing_node)
+            }
+            if missing_node.read_at(0usize) >= 0 { return 0.0f32 }
+            let d0 = dp.read_at(0usize)
+            return if d0 == 0.0f32 { y } else { y + d0 * (x - lp.read_at(0usize)) }
+        }
+        if x >= lp.read_at(last_u) {
+            let cl = cp.read_at(last_u)
+            let y = if cl == cl { cl } else {
+                eval_curve_pt(c_coord, c_off, c_len, c_locs, c_derivs, c_consts, c_kids, pt_vals, filled_mask, vp.read_at(last_u), missing_node)
+            }
+            if missing_node.read_at(0usize) >= 0 { return 0.0f32 }
+            let dl = dp.read_at(last_u)
+            return if dl == 0.0f32 { y } else { y + dl * (x - lp.read_at(last_u)) }
+        }
+        var s = 0u32
+        if last <= 6u32 {
+            var i2 = 1u32
+            while i2 < last and not (x < lp.read_at(usize(i2))) { i2 += 1u32 }
+            s = i2 - 1u32
+        } else {
+            var lo = 1u32
+            var hi = last
+            while lo < hi {
+                let mid = (lo + hi) >> 1u32
+                if x < lp.read_at(usize(mid)) { hi = mid } else { lo = mid + 1u32 }
+            }
+            s = lo - 1u32
+        }
+        let su = usize(s)
+        let x1 = lp.read_at(su)
+        let x2 = lp.read_at(su + 1usize)
+        let c1 = cp.read_at(su)
+        let y1 = if c1 == c1 { c1 } else {
+            eval_curve_pt(c_coord, c_off, c_len, c_locs, c_derivs, c_consts, c_kids, pt_vals, filled_mask, vp.read_at(su), missing_node)
+        }
+        if missing_node.read_at(0usize) >= 0 { return 0.0f32 }
+        let c2 = cp.read_at(su + 1usize)
+        let y2 = if c2 == c2 { c2 } else {
+            eval_curve_pt(c_coord, c_off, c_len, c_locs, c_derivs, c_consts, c_kids, pt_vals, filled_mask, vp.read_at(su + 1usize), missing_node)
+        }
+        if missing_node.read_at(0usize) >= 0 { return 0.0f32 }
+        let dx = x2 - x1
+        let dy = y2 - y1
+        let t = (x - x1) / dx
+        let d1 = dp.read_at(su)
+        let d2 = dp.read_at(su + 1usize)
+        let a = d1 * dx - dy
+        let b = -d2 * dx + dy
+        let l1 = y1 + t * dy
+        let l2 = a + t * (b - a)
+        return l1 + t * (1.0f32 - t) * l2
+    }
+}
+
+pub unsafe fn eval_spline_point(
+    c_coord: *const i32,
+    c_off: *const u32,
+    c_len: *const u32,
+    c_locs: *const f32,
+    c_derivs: *const f32,
+    c_consts: *const f32,
+    c_kids: *const u32,
+    root_c: u32,
+    pt_vals: *const f32,
+    filled_mask: u64,
+    out_val: *f32
+) -> i32 {
+    unsafe {
+        var missing: [i32; 1] = [-1]
+        let v = eval_curve_pt(c_coord, c_off, c_len, c_locs, c_derivs, c_consts, c_kids, pt_vals, filled_mask, root_c, missing.as_mut_ptr())
+        if missing[0] >= 0 { return missing[0] }
+        out_val.write_at(0usize, v)
+        return -1
+    }
+}

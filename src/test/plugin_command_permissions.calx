@@ -66,7 +66,7 @@ pub fn preprocess(token: u64, event: Event) ! AbiError {
         let ctx = RegionCtx { token: token }
         if line == "say hook-player-original" {
             try ctx.event_set_field("command", to_bytes(Tag.String("say hook-player-rewritten")))
-        } else if line == "say hook-player-cancel" {
+        } else if line == "say hook-player-cancel" or line == "whitelist add Steve" {
             try Event.cancel(ctx, true)
         }
     }
@@ -296,6 +296,11 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     var key = List<u8>()
     for i in 12..input.len() { key.push(input[i]) }
     let name = String.from_utf8(key) else return -2
+    if name == "minecraft.command.whitelist.add" {
+        var mode: u32 = 0
+        if abi.player_game_mode(ctx, player, mut mode) < 0 { return -4 }
+        return abi.invocation_output(ctx, [if mode == 0 { 1u8 } else { 0u8 }])
+    }
     if name == "minecraft.command.gamemode.creative" {
         var uuid = List<u8>()
         var location = List<u8>()
@@ -399,6 +404,36 @@ fn parsing(host: mut PluginHost) {
     access.begin(host, subject)
     assert(access.scan(mut host, index, false)!.ready, "unfinished tree retried")
     assert(host.plugins[owner].guard.calls > calls, "new tick rechecks unchanged subject")
+    // Background whitelist notices must leave the rest of the tick to player commands.
+    host.new_tick()
+    _ = host.plugins[owner].guard.settle("work", Budget.Tick, false, i64(budget), some(0), none, u64.wrap(budget) * 500000)
+    let prior = host.plugins[owner].guard.calls
+    var notice = Decisions { level: 3 }
+    notice.resolve(mut host, subject, index, ["whitelist"], polling: true)
+    assert(not notice.ready and host.plugins[owner].guard.calls == prior, "notice spent the player's command budget")
+    notice.resolve(mut host, subject, index, ["whitelist"])
+    assert(notice.ready and host.plugins[owner].guard.calls > prior, "the same player command should still resolve")
+    // Project only the requested child, and re-evaluate it for the new subject.
+    let approval = String("whitelist add .Guest#0123456789abcdef")
+    for mode in [0, 1] {
+        host.new_tick()
+        var viewer = subject.copy()
+        viewer.mode = u32.wrap(mode)
+        let level: i32 = if mode == 0 { 0 } else { 4 }
+        var vote = Decisions { level: level }
+        vote.resolve(mut host, viewer, index, ["whitelist"], polling: true)
+        assert(vote.ready, "incomplete notice permissions")
+        var projected = full_tree()
+        vote.apply(mut projected)
+        if mode == 0 {
+            if let err(_) = parse_in(projected, approval.copy(), 0, types) { panic("missing child grant") }
+            if let ok(_) = parse_in(projected, "whitelist remove .Guest", 0, types) { panic("grant leaked to remove") }
+        } else {
+            if let ok(_) = parse_in(projected, approval.copy(), 4, types) { panic("operator ignored child denial") }
+            if let err(_) = parse_in(projected, "whitelist remove .Guest", 4, types) { panic("denial leaked to remove") }
+        }
+    }
+    host.new_tick()
     var permissions = Decisions()
     permissions.resolve(mut host, subject, index)
     permissions.apply(mut t)
