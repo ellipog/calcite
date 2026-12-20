@@ -1254,6 +1254,11 @@ struct BreakTarget {
     held: Tag?
 }
 
+fn mining_recipient(con: Connection) -> bool {
+    return not con.closing and not con.gone and con.phase == Phase.Play and in_world(con) and player_alive(con) and
+        not con.player.awaiting and con.player.mode == GameType.Survival and not con.player.abilities.instabuild
+}
+
 fn pickup_snapshot(con: Connection, uuid: (i64, i64), stack: Tag, before: List<Tag?>, left: i32) -> JavaHashMap<String, Tag>? {
     var slots = List<Tag>()
     var gained = 0
@@ -33718,6 +33723,17 @@ impl Network {
         _ = self.audit_record(con, d, EVENT_ITEM_PICKUP_COMMITTED, op, record)
     }
 
+    fn removed_block(self, d: usize, f: Facts, target: BreakTarget, before: Tag?) -> JavaHashMap<String, Tag>? {
+        let BlockPos { x: x, y: y, z: z } = target.pos
+        let after = self.levels[d].state_here(x, y, z) else return none
+        let entity = self.levels[d].block_entity_tag(x, y, z)
+        if after == target.state and entity == before { return none }
+        var record = break_snapshot(f, target.pos, target.state, before.copy(), target.operation, target.origin)
+        record.insert(String("after"), Tag.Str(f.codec.command_text(after)))
+        if let tag = entity { record.insert(String("after_entity"), tag) }
+        return some(record)
+    }
+
     fn removal_record(mut self, con: Connection, d: usize, operation: i64, snapshot: own JavaHashMap<String, Tag>, spills: own List<Tag>, complete: bool) {
         var record = snapshot
         record.insert(String("spills"), Tag.List(spills))
@@ -43690,6 +43706,13 @@ impl Network {
         }
         let carried = open.menu.sync_carried(taken)
         self.items = some(taken)
+        // A cursor packet has no state ID. A virtual button must not accept
+        // a click made before a server-side change to the carried stack.
+        if carried and open.virtual_slots != none {
+            con.player.container = some(open)
+            self.send_container(mut con)
+            return
+        }
         let held = open.menu.carried.copy()
         let suppressed = open.menu.is_suppressed()
         con.player.container = some(open)
@@ -100646,11 +100669,8 @@ impl Network {
         })
     }
 
-    // Only the same connected player, world and post-wear tool may take this
-    // operation's reward. Missing or stale decisions leave the orbs queued.
     fn current_mining_tool(self, con: Connection) -> bool {
-        if con.closing or con.gone or con.phase != Phase.Play or not in_world(con) or not player_alive(con) or con.player.awaiting { return false }
-        if con.player.mode != GameType.Survival or con.player.abilities.instabuild { return false }
+        if not mining_recipient(con) { return false }
         let base = con.mining_origin else return false
         let driver = self.driver.value else return false
         if base.retired or base.op <= 0 or driver.host.permission_tick.wrapping_sub(base.tick) > 200 { return false }
@@ -100660,12 +100680,26 @@ impl Network {
         return held.java_equals(base.tool.value)
     }
 
-    fn give_mining_xp(mut self, con: mut Connection, attempt: MiningAttempt, amount: i32, result: EventOutcome) -> bool {
+    // A direct harvest can earn XP without a tool. Keep that check local to
+    // this callback. An empty hand or a stick cannot authorize another break.
+    fn mining_reward_matches(self, con: Connection, attempt: MiningAttempt, held: Tag?, selected: i32, epoch: u64, teleport: i32) -> bool {
+        if let base = con.mining_origin {
+            let origin = if attempt.origin == 0 { attempt.op } else { attempt.origin }
+            return base.op == origin and self.current_mining_tool(con)
+        }
+        if attempt.origin != 0 or not mining_recipient(con) { return false }
+        if con.player.selected != selected or con.player.inventory.hand_epoch != epoch or con.player.teleport_id != teleport { return false }
+        if let stack = held {
+            let items = self.items else return false
+            if items.component(stack.copy(), String("minecraft:tool")) != none { return false }
+        }
+        return same_stack(held, con.player.inventory.selected(selected))
+    }
+
+    fn give_mining_xp(mut self, con: mut Connection, attempt: MiningAttempt, amount: i32, result: EventOutcome, held: Tag?, selected: i32, epoch: u64, teleport: i32) -> bool {
         if amount <= 0 or result.skipped or result.disabled or result.cancelled { return false }
         let Tag.Byte(instant) = result.field("instant_xp") ?? Tag.End else return false
-        if instant != 1 or not self.current_mining_tool(con) { return false }
-        let origin = if attempt.origin == 0 { attempt.op } else { attempt.origin }
-        if con.mining_origin!.op != origin { return false }
+        if instant != 1 or not self.mining_reward_matches(con, attempt, held, selected, epoch, teleport) { return false }
         let d = con.player.dim
         let values = self.levels[d].take_mining_xp(attempt.op, amount)
         if values.is_empty() { return false }
@@ -101720,7 +101754,7 @@ impl Network {
             let amount = self.levels[d].pending_mining_xp(attempt.op)
             let result = self.break_event(EVENT_PLAYER_MINED, mut con, x, y, z, state, BreakRewards { xp: amount }, false, op: attempt.op, origin: attempt.origin)
             if amount > 0 and con.player.dim == d and plugin_player(con) == who {
-                _ = self.give_mining_xp(mut con, attempt, amount, result)
+                _ = self.give_mining_xp(mut con, attempt, amount, result, target.held, selected, epoch, teleport)
             }
         }
         return mined
@@ -101824,7 +101858,7 @@ impl Network {
     // Where `checked`, its dry run ran a shulker box's loot, which isn't run in one of its own.
     fn break_body(mut self, con: mut Connection, target: BreakTarget, shared: Shared<Env>, preview: bool, edits: BreakEdits?, late: bool, checked: bool, dispatched: mut bool, harvested: mut bool, reward_op: i64 = 0) -> bool {
         let d = con.player.dim
-        let BreakTarget { pos: pos, state: state, correct: correct, held: held, operation: operation, origin: origin } = target
+        let BreakTarget { pos: pos, state: state, correct: correct, held: held, operation: operation, .. } = target
         let BlockPos { x: x, y: y, z: z } = pos
         let Env { facts: f, .. } = shared.value
         let block = f.block(state)
@@ -102005,11 +102039,14 @@ impl Network {
         self.take_back_entity(d)
         self.maps_release(d, lent_maps)
         if preview { self.levels[d].mining_maps = outer_maps }
-        if preview and not changed {
+        var removed = changed
+        if not changed and (preview or watched) {
             // Removing the partner in playerWillDestroy can already have
             // replaced the target with its fluid through a shape update.
-            let left = self.levels[d].state_here(x, y, z) else return false
-            if left == as_broken or left != f.legacy_block(as_broken) { return false }
+            if let left = self.levels[d].state_here(x, y, z) {
+                removed = left != as_broken and left == f.legacy_block(as_broken)
+            }
+            if preview and not removed { return false }
         }
         // What the block drops comes with `playerDestroy`, after the tool's wear, where it's
         // broken with the right tool and changed, but a double plant's; else all of it's queued
@@ -102022,18 +102059,11 @@ impl Network {
             self.levels[d].omit_mining_rewards(first, edit.items != none, edit.xp != none)
             if not drops_later { self.emit_break_edits(d, x, y, z, edit) }
         }
+        // Ice and turtle eggs can replace the air in playerDestroy. These
+        // blocks have no container spills to link before the tool wears.
+        let after_destroy = watched and drops_later and be == none and (f.is_a(f.block(adjusted), "IceBlock") or f.is_a(f.block(adjusted), "TurtleEggBlock"))
         var record: JavaHashMap<String, Tag>? = none
-        if watched and changed {
-            if let after = self.levels[d].state_here(x, y, z) {
-                let after_entity = self.levels[d].block_entity_tag(x, y, z)
-                if after != state or after_entity != be {
-                    var snapshot = break_snapshot(f, pos, state, be.copy(), operation, origin)
-                    snapshot.insert(String("after"), Tag.Str(f.codec.command_text(after)))
-                    if let tag = after_entity { snapshot.insert(String("after_entity"), tag) }
-                    record = some(snapshot)
-                }
-            }
-        }
+        if watched and removed and not after_destroy { record = self.removed_block(d, f, target, be) }
         if instabuild {
             if let snapshot = record.take() { self.removal_record(con, d, operation, snapshot, [], false) }
             return true
@@ -102147,6 +102177,11 @@ impl Network {
             }
             _ = self.end_block_navigation(d, navigation_drops)
             self.maps_release(d, lent_destroy)
+            if after_destroy {
+                if let snapshot = self.removed_block(d, f, target, be) {
+                    self.removal_record(con, d, operation, snapshot, [], false)
+                }
+            }
             if hive {
                 // The bees it let out made then, as `addFreshEntity` makes them, with what it
                 // dropped before them; then those near it angered (CAL-177).

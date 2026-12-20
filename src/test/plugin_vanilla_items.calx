@@ -168,10 +168,38 @@ pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "consumed {id} {count} slot={slot}")
 }
 
+// The crafter's recipe preview lives after the player's slots in the window.
+// Neither container event should present it as an item in the block.
+fn crafter_grid(ctx: RegionCtx, e: Event, phase: str) ! AbiError {
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let grid = Inventory { raw: raw }
+    let size = try ctx.inventory_size(grid)
+    if size != 9 { fail AbiError { code: -1 } }
+    for slot in 0..size {
+        let bytes = try ctx.inventory_get(grid, u32.wrap(slot))
+        if slot != 4 and slot != 7 {
+            if not bytes.is_empty() { fail AbiError { code: -1 } }
+            continue
+        }
+        let Tag.Compound(stack) = try from_bytes(bytes) else fail AbiError { code: -1 }
+        let id = if slot == 4 { "minecraft:coal" } else { "minecraft:stick" }
+        let count = if slot == 4 { 2 } else { 3 }
+        if stack["id"] != Tag.String(String(id)) or stack["count"] != Tag.Int(count) { fail AbiError { code: -1 } }
+    }
+    let err(missing) = ctx.inventory_get(grid, 9) else fail AbiError { code: -1 }
+    let err(write) = ctx.inventory_set(grid, 4, []) else fail AbiError { code: -1 }
+    if missing.code != STATUS_BAD_ARGUMENT or write.code != STATUS_DENIED { fail AbiError { code: -1 } }
+    try ctx.log(LOG_LEVEL_INFO, "crafter {phase} {size}")
+}
+
 @on("container_open")
 pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
     let where = try ctx.player_location(player)
+    if where.x == 2.25 and where.z == 1.5 {
+        try crafter_grid(ctx, e, "open")
+        return
+    }
     if where.x == 2.5 and where.z == 1.5 {
         if let Tag.IntArray(pos) = e.fields.find(String("pos")) {
             if pos[0] == 4 {
@@ -338,6 +366,10 @@ fn last_close(ctx: RegionCtx, player: Player) ! AbiError {
 pub fn closing(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
     let where = try ctx.player_location(player)
+    if where.x == 2.25 and where.z == 1.5 {
+        try crafter_grid(ctx, e, "close")
+        return
+    }
     if where.x != 2.5 or where.z != 1.5 { return }
     try last_close(ctx, player)
     let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
@@ -727,7 +759,7 @@ fn read_sent(c: mut Vanilla, rd: mut Reader, what: String) -> Tag? {
     }
 }
 
-// What the client's been sent since `from` of the inventory menu's slots and its cursor, read
+// What the client's been sent since `from` of a menu's slots and its cursor, read
 // as a vanilla client reads them: each slot's last stack, the cursor's, and the menu's state ID.
 struct Seen {
     slots: Map<i32, Tag?> = Map<i32, Tag?>()
@@ -736,7 +768,7 @@ struct Seen {
     packets: List<String> = List<String>()
 }
 
-fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str) -> Seen {
+fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str, window: i32 = 0) -> Seen {
     let names = packet_names(State.Play, Bound.Clientbound)
     let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
     var out = Seen()
@@ -747,7 +779,7 @@ fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str) -> Seen {
         if name == "container_set_content" {
             let menu = rd.varint()!
             let state = rd.varint()!
-            if menu != 0 { continue }
+            if menu != window { continue }
             out.state_id = some(state)
             let n = rd.varint()!
             for slot in 0..n {
@@ -759,11 +791,11 @@ fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str) -> Seen {
             let menu = rd.varint()!
             let state = rd.varint()!
             let slot = i32(rd.i16()!)
-            if menu != 0 { continue }
+            if menu != window { continue }
             out.state_id = some(state)
             out.slots.insert(slot, read_sent(mut c, mut rd, "{what}: slot {slot}"))
             out.packets.push("{name} {slot}")
-        } else if name == "set_player_inventory" {
+        } else if name == "set_player_inventory" and window == 0 {
             let index = rd.varint()!
             let slot = if index < 9 { index + 36 } else { index }
             out.slots.insert(slot, read_sent(mut c, mut rd, "{what}: inventory {index}"))
@@ -1243,6 +1275,36 @@ fn gems_command(rig: mut Rig, at: usize, name: String) -> List<String> {
     return said
 }
 
+fn close_crafter(rig: mut Rig, at: usize, runtime: String) {
+    rig.console(#"setblock 3 -60 3 minecraft:crafter{Items:[{Slot:4b,id:"minecraft:coal",count:2},{Slot:7b,id:"minecraft:stick",count:3}]}"#)
+    rig.console("tp Steve 2.25 -60 1.5")
+    rig.tick()
+    rig.accept_pending(at)
+    let grid = answer(mut rig, "data get block 3 -60 3 Items")
+    let inventory = answer(mut rig, "data get entity Steve Inventory")
+    assert(grid.contains("minecraft:coal") and grid.contains("minecraft:stick") and inventory.contains("minecraft:glass_bottle"))
+    _ = lines(mut rig)
+    let before = kept_count(rig, at)
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 3 }, 4))
+    rig.tick()
+    let id = rig.clients[at].container
+    let opened = lines(mut rig)
+    assert(id != 0 and opened == ["crafter open 9"], "{runtime}: wrong crafter open: {opened}")
+    var client = vanilla_client()
+    let shown = seen(mut client, rig, at, before, "crafter", id)
+    assert(shown.slots.len() == 46 and shown.cursor == none, "{runtime}: wrong crafter menu")
+    let preview = shown.slots[45].copy() ?? panic("missing crafter result")
+    assert(field(preview, "id") == some(Tag.Str(String("minecraft:torch"))) and field(preview, "count") == some(Tag.Int(4)), "{runtime}: wrong crafter preview")
+    send_close(mut rig, at, id)
+    let closed = lines(mut rig)
+    assert(closed == ["crafter close 9"], "{runtime}: wrong crafter close: {closed}")
+    send_close(mut rig, at, id)
+    assert(lines(mut rig).is_empty(), "{runtime}: duplicate crafter close")
+    assert(answer(mut rig, "data get block 3 -60 3 Items") == grid, "{runtime}: closing changed the crafter")
+    assert(answer(mut rig, "data get entity Steve Inventory") == inventory, "{runtime}: closing gave the player an item")
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "{runtime}: closing dropped an item")
+}
+
 fn exercise_containers(dir: String, runtime: String) {
     let scene = join(dir.copy(), "container-scene")
     copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
@@ -1254,6 +1316,7 @@ fn exercise_containers(dir: String, runtime: String) {
     rig.console(String("gamemode survival Steve"))
     rig.console(String("item replace entity Steve weapon.mainhand with minecraft:glass_bottle"))
     rig.tick()
+    close_crafter(mut rig, at, runtime)
     open_containers(mut rig, at, runtime)
     stopped(mut rig)
 }
@@ -2307,12 +2370,12 @@ fn panel_phase(phase: i32, view: i64, key: i64, size: i32, live: bool, peer: boo
 
 // Read the last authoritative refresh. A stale duplicate can trigger a second
 // refresh, but it must never dispatch the action twice.
-fn panel_contents(c: mut Vanilla, rig: Rig, at: usize, from: usize, enabled: bool, cursor_saved: bool = false) {
+fn panel_contents(c: mut Vanilla, rig: Rig, at: usize, from: usize, enabled: bool, cursor_saved: bool = false, before_clear: bool = false, until: usize? = none) {
     let id = rig.clients[at].container
     let names = packet_names(State.Play, Bound.Clientbound)
     let packets = rig.clients[at].play_bytes.copy()!
     var last: List<u8>? = none
-    for i in from..packets.len() {
+    for i in from..(until ?? packets.len()) {
         let (kind, bytes) = packets[i].copy()
         if names[usize.wrap(kind)] != "container_set_content" { continue }
         var header = Reader.new(bytes.copy())
@@ -2320,7 +2383,7 @@ fn panel_contents(c: mut Vanilla, rig: Rig, at: usize, from: usize, enabled: boo
     }
     var rd = Reader.new(last ?? panic("missing virtual contents for {id}"))
     assert(rd.varint()! == id and rd.varint()! == rig.clients[at].state_id and rd.varint()! == 63)
-    let stone = if rig.clients[at].name == "Alex" { parse(#"{id:"minecraft:stone",count:3}"#)! } else { parse(#"{id:"minecraft:stone",count:4}"#)! }
+    let stone = if before_clear { parse(#"{id:"minecraft:stone",count:5}"#)! } else if rig.clients[at].name == "Alex" { parse(#"{id:"minecraft:stone",count:3}"#)! } else { parse(#"{id:"minecraft:stone",count:4}"#)! }
     var restored = false
     for slot in 0..63 {
         let held = read_sent(mut c, mut rd, "tracked slot {slot}")
@@ -2507,6 +2570,40 @@ fn panel_replacement(rig: mut Rig, at: usize, trace: mut List<String>) {
     rig.tick()
 }
 
+// Removing one stone from the cursor leaves every menu slot alone. The
+// click already in flight must not press the button with the new cursor.
+fn panel_cursor_revision(rig: mut Rig, at: usize, c: mut Vanilla, trace: mut List<String>, solo: bool) {
+    let opening_from = kept_count(rig, at)
+    let view = panel_open(mut rig, at, 0, mut trace, solo)
+    panel_contents(mut c, rig, at, opening_from, false, before_clear: true)
+    let id = rig.clients[at].container
+    let prior = rig.clients[at].state_id
+    let old = click_slot(id, prior, 13i16, 0i8, 0)
+    let change = kept_count(rig, at)
+    rig.console("clear Steve minecraft:stone 1")
+    rig.tick()
+    assert(lines(mut rig).is_empty(), "clear triggered a menu callback")
+    let updated = rig.clients[at].state_id
+    let retry = kept_count(rig, at)
+    rig.send(at, old.copy())
+    rig.send(at, old)
+    rig.tick_n(2)
+    let stale = lines(mut rig)
+    assert(stale.is_empty(), "stale click after cursor-only clear: {stale}")
+    assert(rig.clients[at].container == id and updated == ((prior + 1) & 32767), "cursor-only clear did not advance the open menu")
+    assert(rig.clients[at].state_id == updated, "stale retry advanced the cursor revision")
+    panel_contents(mut c, rig, at, change, false, until: some(retry))
+    panel_contents(mut c, rig, at, retry, false)
+
+    // The same input at the fresh revision acts once, with four stone.
+    let fresh = panel_input(mut rig, at, view, 0, 13i16, 0i8, 0, mut trace, solo, true)
+    panel_contents(mut c, rig, at, fresh, true)
+    send_close(mut rig, at, id)
+    let closed = lines(mut rig)
+    assert(closed == [panel_phase(2, view, 0, 27, true)], "cursor check close: {closed}")
+    trace.extend(closed)
+}
+
 fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
     let at = rig.configure(String("Steve"))
     rig.clients[at].play_bytes = some([])
@@ -2517,17 +2614,19 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
     rig.console("gamemode survival Steve")
     rig.console("clear Steve")
     rig.console("item replace entity Steve hotbar.0 with minecraft:diamond 2")
-    rig.console("item replace entity Steve hotbar.7 with minecraft:stone 4")
+    rig.console("item replace entity Steve hotbar.7 with minecraft:stone 5")
     rig.tick()
     rig.accept_pending(other)
     var trace = List<String>()
     if not solo { panel_replacement(mut rig, at, mut trace) }
     var c = vanilla_client()
     let stone = parse(#"{id:"minecraft:stone",count:4}"#)!
+    let five = parse(#"{id:"minecraft:stone",count:5}"#)!
     let initial = rig.clients[at].state_id
-    rig.send(at, click(c, initial, 43i16, none, some(stone.copy())))
+    rig.send(at, click(c, initial, 43i16, none, some(five.copy())))
     rig.tick()
     assert(lines(mut rig).is_empty(), "unrelated player inventory fired a menu event")
+    panel_cursor_revision(mut rig, at, mut c, mut trace, solo)
     var refused: i64 = 0
     var delayed: (i32, i32, i32)? = none
     if not solo {

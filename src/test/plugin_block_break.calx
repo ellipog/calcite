@@ -2833,6 +2833,14 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
                 try ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(0)))
             }
         }
+        // Collecting sculk XP with an empty hand or stick must not let the
+        // plugin mine even an adjacent, correctly identified block.
+        if secondary == 0 and pos[0] == 2 and pos[2] == -1 and xp == 1 {
+            let adjacent = BlockPos { x: 1, y: pos[1], z: pos[2] }
+            let expected = try ctx.block_get(world, adjacent)
+            let err(reason) = ctx.try_break_as_player(actor, world, adjacent, expected, origin) else fail AbiError { code: -1 }
+            if reason.code != STATUS_CONFLICT { fail reason }
+        }
         if secondary == 0 and (pos[2] == -1 or pos[0] != 1) {
             try ctx.log(LOG_LEVEL_INFO, "ore {name} {xp}")
             return
@@ -3130,6 +3138,36 @@ fn quarry_experience(rig: mut Rig, steve: usize, other: usize) {
     let after_break = quarry_points(mut rig, "Steve")
     assert(broken == ["ore Steve 11"] and fallback == 11 and before_break == after_break, "broken tool: {broken} {fallback}, points {before_break} to {after_break}")
     quarry_pass(mut rig, "unless items entity Steve weapon.mainhand minecraft:diamond_pickaxe")
+
+    // Sculk needs no tool and awards exactly one point. Neither an empty
+    // hand nor an unchanged stick is a tool that broke during the harvest.
+    // Steve is two blocks away, so a loose orb cannot mask a missed grant.
+    var sculk = List<(i32, i32, bool)>()
+    for seq in 45..47 {
+        remove_rewards(mut rig)
+        rig.console("clear Steve")
+        if seq == 46 { rig.console("item replace entity Steve weapon.mainhand with minecraft:stick") }
+        rig.console("setblock 1 -60 -1 minecraft:stone")
+        rig.console("setblock 2 -60 -1 minecraft:sculk")
+        rig.tick()
+        if seq == 45 { quarry_pass(mut rig, "unless items entity Steve weapon.mainhand *") }
+        else { quarry_pass(mut rig, "if items entity Steve weapon.mainhand minecraft:stick") }
+        let inventory = answer(mut rig, "data get entity Steve Inventory")
+        let prior = quarry_points(mut rig, "Steve")
+        let peer = quarry_points(mut rig, "Alex")
+        dig(mut rig, steve, 2, START_DESTROY_BLOCK, seq, -1)
+        let calls = notices(mut rig)
+        assert(calls == ["ore Steve 1"], "sculk {seq} offers: {calls}")
+        quarry_pass(mut rig, "if block 2 -60 -1 minecraft:air")
+        quarry_pass(mut rig, "if block 1 -60 -1 minecraft:stone")
+        assert(answer(mut rig, "data get entity Steve Inventory") == inventory, "sculk {seq} changed inventory")
+        assert(quarry_points(mut rig, "Alex") == peer, "sculk {seq} paid the wrong player")
+        let gained = quarry_points(mut rig, "Steve") - prior
+        let on_ground = reward_xp(mut rig, [1])
+        let no_orbs = answer(mut rig, "execute unless entity @e[type=minecraft:experience_orb]").contains("Test passed")
+        sculk.push((gained, on_ground, no_orbs))
+    }
+    assert(sculk == [(1, 0, true), (1, 0, true)], "sculk (bare, stick): [gained, loose, no orbs] {sculk}")
 
     // The edit changes the root and its child to 11 each (7, 3, 1). The
     // tool has 15 damage after its first use, so Mending spends 7 points.
@@ -3514,6 +3552,13 @@ pub fn protect(ctx: RegionCtx, e: Event) ! AbiError {
     assert(m["origin"] == m["op"] and m["secondary"] == Tag.Byte(0))
     assert(m["actor"] == Tag.String("{uuid}") and (try ctx.player_name(who)) == "Steve")
     assert(m["world"] == Tag.String("minecraft:overworld"))
+    if pos[2] < 0 {
+        let Tag.String(state) = m["before"] else fail AbiError { code: -1 }
+        assert(not m.contains("before_entity") and not m.contains("after"))
+        if pos[0] == 0 { try Event.cancel(ctx, true) }
+        try ctx.log(LOG_LEVEL_INFO, "gate {op} {pos[0]} {pos[1]} {pos[2]} {state}")
+        return
+    }
     let err(denied) = ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Denied", to_bytes(Tag.Int(1))) else panic("a check persisted data")
     assert(denied.code == STATUS_WRONG_PHASE)
     let Tag.Compound(chest) = m["before_entity"] else fail AbiError { code: -1 }
@@ -3541,6 +3586,15 @@ pub fn committed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Long(op) = m["op"] else fail AbiError { code: -1 }
     let Tag.IntArray(pos) = m["pos"] else fail AbiError { code: -1 }
     let Tag.String(state) = m["before"] else fail AbiError { code: -1 }
+    if pos[2] < 0 {
+        let Tag.String(after) = m["after"] else fail AbiError { code: -1 }
+        let Tag.Long(seq) = m["sequence"] else fail AbiError { code: -1 }
+        let Tag.List(spills) = m["spills"] else fail AbiError { code: -1 }
+        assert(m["origin"] == m["op"] and m["secondary"] == Tag.Byte(0) and m["name"] == Tag.String("Steve"))
+        assert(not m.contains("before_entity") and not m.contains("after_entity") and spills.is_empty())
+        try ctx.log(LOG_LEVEL_INFO, "broken {op} {pos[0]} {pos[1]} {pos[2]} {state} {after} {seq}")
+        return
+    }
     let Tag.Compound(chest) = m["before_entity"] else fail AbiError { code: -1 }
     let Tag.List(items) = chest["Items"] else fail AbiError { code: -1 }
     let Tag.List(spills) = m["spills"] else fail AbiError { code: -1 }
@@ -3619,6 +3673,78 @@ fn audit_chest() -> String {
     return #"minecraft:chest[facing=north]{Items:[#{items.join(",")}]}"#
 }
 
+// Breaking the upper half in creative can remove the target via its partner.
+// Ice and turtle eggs can change again in playerDestroy. Audit the clicked block
+// once in each case, including the vetoed control before the allowed break.
+fn audit_final_states(rig: mut Rig, steve: usize) -> List<String> {
+    remove_rewards(mut rig)
+    rig.console("clear Steve")
+    var receipts = List<String>()
+    var failures = List<String>()
+    var actions = List<String>()
+    var packet_id = 24
+    var sequence = 4
+    for (before, after, z, silk) in [
+        ("minecraft:sunflower[half=upper]", "minecraft:air", -2, false),
+        ("minecraft:ice", "minecraft:water[level=0]", -3, false),
+        ("minecraft:turtle_egg[eggs=3,hatch=2]", "minecraft:turtle_egg[eggs=2,hatch=2]", -1, false),
+        ("minecraft:ice", "minecraft:air", -3, true),
+    ] {
+        let flower = before == "minecraft:sunflower[half=upper]"
+        let y = if flower { -59 } else { -60 }
+        if flower {
+            rig.console("gamemode creative Steve")
+        } else if silk {
+            rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments={"minecraft:silk_touch":1}]"#)
+        } else {
+            rig.console("gamemode survival Steve")
+            rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe")
+        }
+        for x in [0, 2] {
+            if flower {
+                rig.console("setblock {x} -61 {z} minecraft:dirt")
+                rig.console("setblock {x} -60 {z} minecraft:sunflower[half=lower]")
+            } else if not silk {
+                rig.console("setblock {x} -61 {z} minecraft:stone")
+            }
+            // Retest the same ice positions and supports with Silk Touch.
+            if not silk or x != 0 { rig.console("setblock {x} {y} {z} {before}") }
+            rig.tick()
+            quarry_pass(mut rig, "if block {x} {y} {z} {before}")
+            if not flower { quarry_pass(mut rig, "if block {x} -61 {z} minecraft:stone") }
+            dig(mut rig, steve, x, START_DESTROY_BLOCK, packet_id, z, y)
+            packet_id += 1
+            let lines = notices(mut rig)
+            let left = if x == 0 { before } else { after }
+            quarry_pass(mut rig, "if block {x} {y} {z} {left}")
+            if flower {
+                let bottom: str = if x == 0 { "minecraft:sunflower[half=lower]" } else { "minecraft:air" }
+                quarry_pass(mut rig, "if block {x} -60 {z} {bottom}")
+            }
+            if silk and x != 0 {
+                quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:ice"}}]"#)
+            } else {
+                quarry_pass(mut rig, "unless entity @e[type=minecraft:item]")
+            }
+            if lines.is_empty() or not lines[0].starts_with("public ") or actions.contains(lines[0]) {
+                failures.push("{before} at x={x}: {lines}")
+                continue
+            }
+            actions.push(lines[0].copy())
+            let op = lines[0].replace("public ", "")
+            let target = "{op} {x} {y} {z} {before}"
+            let last = if x == 0 { String("veto held") } else { "broken {target} {after} {sequence}" }
+            if lines != ["public {op}", "gate {target}", last.copy()] {
+                failures.push("{before} at x={x}: expected {last}, saw {lines}")
+            }
+            if x != 0 and lines.len() == 3 { receipts.push(lines[2].copy()) }
+        }
+        sequence += 1
+    }
+    assert(failures.is_empty(), "final block receipts: {failures}")
+    return receipts
+}
+
 fn audit_scene(rig: mut Rig) -> List<String> {
     let steve = steady_join(mut rig, "Steve")
     let peer = steady_join(mut rig, "Alex")
@@ -3687,7 +3813,9 @@ fn audit_scene(rig: mut Rig) -> List<String> {
     quarry_pass(mut rig, #"unless data entity Alex Inventory[{id:"minecraft:emerald"}]"#)
     let overflow = notices(mut rig)
     assert(overflow == [String("offer minecraft:emerald 11")], "creative overflow: {overflow}")
-    return [changed[2].copy(), partial[1].copy(), taken[1].copy()]
+    var receipts: List<String> = [changed[2].copy(), partial[1].copy(), taken[1].copy()]
+    receipts.extend(audit_final_states(mut rig, steve))
+    return receipts
 }
 
 fn audit_test(dir: String) {
@@ -3747,7 +3875,7 @@ pub fn main() {
             }
             d.host.shutdown()
         }
-        assert(receipts.len() == 3 and receipts.join("\n") == read_text("{dir}/receipts.txt")!!, "action replay: {receipts}")
+        assert(receipts.len() == 7 and receipts.join("\n") == read_text("{dir}/receipts.txt")!!, "action replay: {receipts}")
         return
     }
     if let dir = variable("CALCITE_ACTION_DIR") {
