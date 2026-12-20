@@ -1,6 +1,26 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_JA: ClientDict = {
+	profileLanding: {
+		title: 'プロファイル',
+		ticks: '{n} ティック',
+		drop: 'プロファイルをここにドロップ',
+		release: '離して開く',
+		choose: 'ファイルを選択',
+		sample: 'サンプルを読み込む',
+		privacy: 'ブラウザー内で読み込みます。共有するまでアップロードされません。',
+		commands: 'コマンド',
+		start: 'ティックの各段階、エンティティ、ブロックエンティティ、チャンクを記録します。',
+		stop: 'プロファイルを保存して非公開リンクを開きます。タブを閉じると削除されます。',
+		share: '代わりに24時間有効なリンクを開きます。',
+		spikes: 'フライトレコーダーから最近のラグスパイクを一覧表示します。',
+		stats: 'TPS、MSPTのパーセンタイル、CPU、RAM、ワールドの統計をリアルタイムに表示します。',
+		replay: 'リプレイをプロファイリングして正確なA/B比較を行います。',
+		loading: 'プロファイルを読み込み中',
+		closed: '非公開プロファイルは削除されました',
+		unavailable: 'プロファイルを利用できません',
+		local: 'ローカルプロファイルを開く',
+	},
 	profilePlugins: {
 		plugin: 'プラグイン',
 		time: 'ティック内のプラグイン時間',

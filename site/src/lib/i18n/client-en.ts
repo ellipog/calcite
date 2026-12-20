@@ -1,6 +1,26 @@
 import type { Dashboard, Difficulty, GameMode, WorldType } from '@/lib/setup/settings';
 
 export interface ClientDict {
+	profileLanding: {
+		title: string;
+		ticks: string;
+		drop: string;
+		release: string;
+		choose: string;
+		sample: string;
+		privacy: string;
+		commands: string;
+		start: string;
+		stop: string;
+		share: string;
+		spikes: string;
+		stats: string;
+		replay: string;
+		loading: string;
+		closed: string;
+		unavailable: string;
+		local: string;
+	};
 	profilePlugins: {
 		plugin: string;
 		time: string;
@@ -329,6 +349,26 @@ export interface ClientDict {
 }
 
 export const CLIENT_EN: ClientDict = {
+	profileLanding: {
+		title: 'Profile',
+		ticks: '{n} ticks',
+		drop: 'Drop a profile',
+		release: 'Let go to open it',
+		choose: 'Choose file',
+		sample: 'Load sample profile',
+		privacy: 'Read in your browser. Nothing is uploaded until you share it.',
+		commands: 'Commands',
+		start: 'Records tick phases, entities, block entities and chunks.',
+		stop: 'Saves the profile and opens a private link, deleted when its tab closes.',
+		share: 'Opens a link that lasts 24 hours instead.',
+		spikes: 'Lists recent lag spikes from the flight recorder.',
+		stats: 'Live TPS, MSPT percentiles, CPU, RAM and world counts.',
+		replay: 'Profiles a replay, for an exact A/B diff.',
+		loading: 'Loading profile',
+		closed: 'Private profile deleted',
+		unavailable: 'Profile unavailable',
+		local: 'Open a local profile',
+	},
 	profilePlugins: {
 		plugin: 'Plugin',
 		time: 'Plugin time in ticks',

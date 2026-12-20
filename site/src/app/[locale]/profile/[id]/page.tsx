@@ -17,8 +17,7 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	if (!isLocale(locale)) return {};
 	const res = isValidProfileId(id) ? await peekProfile(id) : ({ status: 'missing' } as const);
 	const p = getServerDict(locale).pages.profile;
-	// a shared profile's own numbers are in English, as the viewer they open is
-	const text = res.status === 'ok' ? profilePreview(res.profile) : res.status === 'private' ? p.private : p.gone;
+	const text = res.status === 'ok' ? profilePreview(res.profile, locale) : res.status === 'private' ? p.private : p.gone;
 	const m = meta({ title: text.title, description: text.description, path: `/profile/${id}`, locale });
 	return { ...m, alternates: { canonical: m.alternates?.canonical }, robots: { index: false, follow: false } };
 }
