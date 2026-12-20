@@ -517,6 +517,17 @@ O que um bloco faz em vez de executar seu próprio código, a `action` de uma `B
 | `keep` | 1 | Nada roda e o bloco permanece como está. |
 | `set` | 2 | O bloco assume o estado indicado na resposta e nada mais é executado. |
 
+### VirtualMenuPhase
+
+O que aconteceu com um menu virtual monitorado.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `opened` | 0 | O menu foi aberto. |
+| `click` | 1 | O menu atual recebeu um clique que não foi cancelado. |
+| `closed` | 2 | A visualização foi fechada e não é mais válida. |
+| `rejected` | 3 | O menu solicitado não foi aberto. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

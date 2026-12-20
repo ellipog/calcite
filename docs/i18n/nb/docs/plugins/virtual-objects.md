@@ -29,6 +29,8 @@ Objektene til alle plugins deler 128 MiB, så én plugin kan bruke opp plassen t
 
 Du kan åpne kistemenyer (`minecraft:generic_9x1` til `minecraft:generic_9x6`), `minecraft:anvil` og `minecraft:hopper`. Bruk handlet du får tilbake til å fylle plassene under tilbakekallet ved åpning. `inventory_click` gir et skrivebeskyttet øyeblikksbilde. Klikk flytter aldri items i menyen eller spillerens inventar. Når menyen lukkes, gjenopprettes markøren.
 
+I en virtuell meny krever `inventory_click` at både vinduet og menytilstanden er gjeldende. Hvis et nytt klikk kommer med tilstanden fra før det første klikket, sender Calcite innholdet og det markøren holder på nytt uten å kalle opp hendelsesbehandleren igjen.
+
 Endringene trer i kraft når kallet returnerer, og sendes til spillerne på slutten av ticken. Senere kall i samme kjøring kan allerede se dem. Du kan dermed opprette, vise og fjerne et objekt i én kommando. Hvis kjøringen feiler, forkastes alle endringene.
 
 ## Typer {#kinds}

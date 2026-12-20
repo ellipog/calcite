@@ -79,6 +79,10 @@ Chame [`auth_complete`](api/net.md#auth_complete) com `connection` antes de reto
 
 `plugin-auth-timeout-ticks` em `calcite.properties` tem valor padrão de 100 ticks (cinco segundos a 20 TPS). Adiar a decisão não estende o prazo normal de login.
 
+Se a lista de permissões impedir a entrada de um jogador local verificado, o Calcite pode sugerir `/whitelist add .Guest#0123456789abcdef` no console e aos jogadores com permissão para adicionar nomes. Clique para preencher o comando, confira o nome e envie. As permissões habituais e `command_preprocess` continuam valendo. Após a aprovação, peça ao jogador que se conecte novamente.
+
+As solicitações exigem `.` seguido de 1 a 15 letras ASCII, dígitos, sublinhados ou hífens. Até 64 solicitações ficam na memória por cinco minutos cada. O sufixo identifica uma única solicitação. `/whitelist add .Guest` também aceita uma solicitação válida e inequívoca ou um convidado conectado e verificado. Apenas um nome em cache não basta. `/whitelist remove .Guest` compara o nome completo na lista, incluindo a pontuação, sem diferenciar maiúsculas de minúsculas. Se houver várias correspondências, o comando falha.
+
 Só uma ponte local autenticada sem sessão de chat do Java pode enviar texto literal em UTF-8 que não esteja em branco por `calcite:local_chat_v1` (1–256 unidades de código UTF-16). Ela não pode fornecer um comando, remetente ou assinatura. Valem as verificações usuais de recusa de mensagens, filtragem, `player_chat` e prevenção de spam. O chat traduzido traz a marca `[Ponte]` por padrão (defina `local-identity-chat-tag=false` em `calcite.properties` para ocultá-la) e não leva assinatura de jogador do Java.
 
 ## Verificações de permissão {#permission-checks}

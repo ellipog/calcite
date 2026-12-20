@@ -517,6 +517,17 @@ Lo que hace un bloque en lugar de ejecutar su propio código, la `action` de una
 | `keep` | 1 | No se ejecuta nada y el bloque queda como está. |
 | `set` | 2 | El bloque adopta el estado indicado en la respuesta y no se ejecuta nada más. |
 
+### VirtualMenuPhase
+
+Qué ha ocurrido con un menú virtual en seguimiento.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `opened` | 0 | El menú se abrió. |
+| `click` | 1 | El menú actual recibió un clic que no se canceló. |
+| `closed` | 2 | La vista se cerró y ya no es válida. |
+| `rejected` | 3 | El menú solicitado no se abrió. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

@@ -860,6 +860,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `op` | `i64` | 否 | 本次服务器会话中的操作编号。 |
 | `origin` | `i64` | 否 | 直接破坏方块的操作编号。直接破坏时等于 `op`。 |
 | `secondary` | `bool` | 否 | 此次破坏是否由插件请求。 |
+| `xp` | `i32` | 否 | 掉落物调整后，本次采掘仍在队列中的直接经验值。无法取得时为零。 |
+| `instant_xp` | `bool` | 是 | 设为 true 可请求立即拾取本次经验，默认为 false。服务器先修复符合条件的装备，再将剩余经验交给采掘者。 |
 
 ## player_break_result
 
@@ -876,3 +878,64 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `op` | `i64` | 否 | 此次破坏尝试的操作编号。若在破坏检查前被拒绝，则为零。 |
 | `pos` | `block_pos` | 否 | 请求挖掘的方块。 |
 | `reason` | `str` | 否 | 成功时为 `mined`。否则为 `denied`、`offline`、`interrupted`、`wrong_world`、`wrong_region`、`out_of_reach`、`unloaded`、`stale`、`tool_changed` 或 `not_harvestable`。 |
+
+## virtual_menu
+
+仅发送给被跟踪菜单所有者的只读通知。常规的 `container_open` 和 `inventory_click` 处理器仍可取消操作。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 61 | 1.4 | region | 否 | `virtual` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `uuid` | `str` | 否 | 玩家的 UUID，采用小写字母并带连字符，断开连接后仍会提供。 |
+| `view` | `i64` | 否 | `inventory_track_virtual` 返回的视图编号。 |
+| `key` | `i64` | 否 | 插件开始跟踪菜单时提供的编号。 |
+| `phase` | [`enum:VirtualMenuPhase`](types.md#virtualmenuphase) | 否 | 此视图上发生的事件。 |
+| `size` | `i32` | 否 | 玩家物品栏上方的显示槽位数量。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家，仅在连接期间提供。 可选。 |
+| `slot` | `i32` | 否 | 槽位；点击窗口外时为 -999。 可选。 |
+| `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 可选。 |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 可选。 |
+| `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 按菜单槽位顺序排列的只读快照，仅在本次回调中有效。 可选。 |
+
+## block_break_check
+
+在模拟玩家破坏方块前触发，包含目标方块的方块实体数据。需要 `action_audit`。否决不可撤销。只允许读取、写入日志和取消操作。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 62 | 1.4 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `record` | `nbt` | 否 | 不可修改的操作记录。字段说明见事件指南。 |
+
+## block_break_committed
+
+玩家移除方块后触发。需要 `action_audit`。记录包含目标方块和可追溯到其容器的掉落物，不涵盖整个游戏刻。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 63 | 1.4 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `record` | `nbt` | 否 | 不可修改的操作记录。字段说明见事件指南。 |
+
+## item_pickup_committed
+
+拾取掉落物导致玩家物品栏发生变化后触发，包括部分拾取。需要 `action_audit`。仅凭 UUID 相同无法排除物品堆曾经合并的可能。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 64 | 1.4 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `record` | `nbt` | 否 | 不可修改的操作记录。字段说明见事件指南。 |
