@@ -14,7 +14,8 @@ fi
 # Extract failed test paths from attempt 1. Only use targeted retry if the runner finished with a
 # matching failure tally and every top-level FAIL line is a specific test file (never a suite or
 # binary build failure).
-can_target=$(awk '
+can_target=$(FAILED_FILE="$log_dir/failed.txt" awk '
+    BEGIN { failed_file = ENVIRON["FAILED_FILE"] }
     { sub(/\r$/, "") }
     /^FAIL / {
         name = $2
@@ -44,7 +45,7 @@ can_target=$(awk '
             print "full"
         }
     }
-' failed_file="$log_dir/failed.txt" "$log_dir/first")
+' "$log_dir/first")
 
 retry_cmd=("$@")
 targeted="false"

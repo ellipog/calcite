@@ -44,6 +44,8 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault.
 
+The server's tick deadline is separate from a plugin's budget. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
+
 The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000 and `worldgen-budget-ms` up to 600000:
 
 ```toml
