@@ -7903,6 +7903,7 @@ pub struct Network {
     provider_checkpoints: Map<usize, ProviderCheckpoint> = Map<usize, ProviderCheckpoint>()
     provider_dimensions: Set<usize> = Set<usize>()
     shared_provider_dimensions: Set<usize> = Set<usize>()
+    journaled_dynamic_anvil: Map<usize, bool> = Map<usize, bool>()
     // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
     stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
@@ -13603,12 +13604,16 @@ impl Network {
             if let checkpoint = self.provider_checkpoints.remove(d) {
                 saving.provider(self.world.dims[d].id.to_string(), checkpoint)
             }
+            let world = if self.journaled_dynamic_anvil.contains(d) { some(self.dim_folder(d)) } else { none }
             self.levels[d].journal_chunks()
             if let context = self.levels[d].chunks_saved_with() {
                 saving.context("{self.dim_folder(d)}/region", context)
             }
             if let g = self.levels[d].chunk_gate() {
-                saving.gate(g)
+                saving.gate(g, world.copy())
+            }
+            if world != none {
+                if let gate = self.levels[d].poi_gate() { saving.entity_gate(gate, world) }
             }
         }
         for (d, s) in entity_setups {
@@ -13626,7 +13631,8 @@ impl Network {
                 // saver's records are (CAL-1976).
                 jobs.base(saving.bases())
                 let eg = jobs.gate()
-                saving.entity_gate(eg)
+                let world = if self.journaled_dynamic_anvil.contains(d) { some(self.dim_folder(d)) } else { none }
+                saving.entity_gate(eg, world)
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
@@ -13651,7 +13657,7 @@ impl Network {
                 continue
             }
             let id = self.world.dims[d].id.copy()
-            let slug = "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_")
+            let slug = if self.journaled_dynamic_anvil.contains(d) { "dynamic-{hashed(id.to_string().to_bytes())}" } else { "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_") }
             out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}", locale: setup.locale }))
         }
         return out
@@ -13943,10 +13949,13 @@ impl Network {
         for d in dims {
             let folder = self.dim_folder(d)
             self.journal_entities(d, prev_slot, cur_slot, shares, batch_seq, "{folder}/entities", mut saves)
-            if self.provider_dimensions.contains(d) {
-                for (pos, tag) in self.levels[d].journal_pois() {
-                    saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
-                }
+            let pois = if self.journaled_dynamic_anvil.contains(d) {
+                self.levels[d].journal_anvil_pois(tick, batch_seq)
+            } else if self.provider_dimensions.contains(d) {
+                self.levels[d].journal_pois()
+            } else { List<(ChunkPos, Tag)>() }
+            for (pos, tag) in pois {
+                saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
             }
         }
         if drain_all and self.journal_in == 0 {
@@ -13995,6 +14004,11 @@ impl Network {
                     es.jobs = some(jobs)
                 }
                 self.put_entities(d, es)
+            }
+            for d in self.all_levels() {
+                if self.journaled_dynamic_anvil.contains(d) {
+                    if let p = self.levels[d].poi_flush_probe_at(batch_seq) { probes.push(p) }
+                }
             }
             self.journal_probes = some((at, gen, probes))
             self.start_journal_prune_wait()
@@ -34183,9 +34197,37 @@ impl Network {
                     saving.context(folder, c.copy())
                 }
             }
+        } else if anvil and self.journal_setup != none and not self.link.replaying() {
+            self.open_dynamic_anvil_journal(d)
         }
         self.dynamic_handles.insert(d, WorldOpens.handle(sequence).raw)
         return d
+    }
+
+    fn open_dynamic_anvil_journal(mut self, d: usize) {
+        let setup = self.journal_setup.copy()!
+        var saving = self.saving.take()!
+        let folder = self.dim_folder(d)
+        self.levels[d].journal_chunks()
+        self.levels[d].checkpoint_pois()
+        self.levels[d].set_poi_evict(not self.link.recording())
+        if let context = self.levels[d].chunks_saved_with() { saving.context("{folder}/region", context) }
+        let chunk = self.levels[d].chunk_gate()
+        let has_chunk_gate = chunk != none
+        if let gate = chunk { saving.gate(gate, some(folder.copy())) }
+        if let gate = self.levels[d].poi_gate() { saving.entity_gate(gate, some(folder.copy())) }
+        var es = self.take_entities(d)
+        es.list.journaling = true
+        if let jobs = mut es.jobs {
+            let id = self.world.dims[d].id.to_string()
+            let log = JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-dynamic-{hashed(id.to_bytes())}", locale: setup.locale }
+            jobs.journal(log, "{folder}/entities")
+            jobs.base(saving.bases())
+            saving.entity_gate(jobs.gate(), some(folder.copy()))
+        }
+        self.put_entities(d, es)
+        self.saving = some(saving)
+        self.journaled_dynamic_anvil.insert(d, has_chunk_gate)
     }
 
     fn has_plugin_services(self) -> bool {
@@ -34709,7 +34751,6 @@ impl Network {
         let storage = if let Tag.Str(target) = fields.find(String("storage")) { target.copy() } else { String("anvil") }
         let provider = storage != "anvil" and storage != "minecraft:anvil"
         if provider and not job.journal { fail String("provider worlds require the rescue journal") }
-        if not provider and job.journal { fail String("dynamic Anvil worlds require the rescue journal to be disabled") }
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         var settings = JavaHashMap<String, Tag>()
@@ -34776,7 +34817,7 @@ impl Network {
                 err(why) => { self.dynamic_stores = some(owners); fail why.copy() },
             }
         }
-        match owners.open_anvil(id, folder, self.world.settings.sync_chunk_writes) {
+        match owners.open_anvil(id, folder, self.world.settings.sync_chunk_writes or self.dynamic_journal != none) {
             ok(stores) => {
                 self.dynamic_stores = some(owners)
                 return (stores, WorldId.mint())
@@ -34992,6 +35033,10 @@ impl Network {
             self.link.pass_end()
         }
         self.unloading_world = none
+        if let chunk = self.journaled_dynamic_anvil.remove(d) {
+            let folder = self.dim_folder(d)
+            if let saving = mut self.saving { saving.retire_gates(folder, chunk) }
+        }
         if self.shared_provider_dimensions.contains(d) {
             self.shared_provider_dimensions.remove(d)
             self.provider_dimensions.remove(d)

@@ -71,7 +71,7 @@ import server.lent.{Sequences}
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
-import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
+import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
@@ -2696,6 +2696,8 @@ pub struct Level {
     // they're here.
     poi_jobs: EntityJobs? = none
     poi_checkpointed: bool = false
+    poi_unflushed: Set<i64> = Set<i64>()
+    poi_evict_probe: Receiver<bool>? = none
     poi_reads: bool = false
     poi_evict: bool = false
     poi_loader_set: bool = false
@@ -19141,6 +19143,17 @@ impl Level {
     /// `PoiManager.tick`, each tick, its saving then its distances to villages run,
     /// `runAllUpdates`.
     pub fn tick_pois(mut self) {
+        let flushed = if let probe = mut self.poi_evict_probe { probe.next() } else { none }
+        if let did_flush = flushed {
+            self.poi_evict_probe = none
+            if did_flush {
+                let ready = self.poi_unflushed.copy()
+                self.poi_unflushed.clear()
+                for k in ready {
+                    if self.dm.holder(k) == none { self.evict_poi(k) }
+                }
+            }
+        }
         if not self.poi_previous.is_empty() or not self.poi_search.is_empty() {
             let expired = self.poi_previous.copy()
             self.poi_previous = self.poi_search.copy()
@@ -19196,6 +19209,7 @@ impl Level {
         if not self.poi_evict or self.poi_jobs == none or self.starts_from_log {
             return
         }
+        if self.poi_unflushed.contains(k) { return }
         if self.poi_search.contains(k) or self.poi_previous.contains(k) {
             return
         }
@@ -19210,6 +19224,29 @@ impl Level {
 
     pub fn checkpoint_pois(mut self) {
         self.poi_checkpointed = true
+    }
+
+    pub fn poi_gate(mut self) -> EntityGate? {
+        let jobs = mut self.poi_jobs else return none
+        return some(jobs.gate())
+    }
+
+    pub fn journal_anvil_pois(mut self, tick: u64, seq: u64) -> List<(ChunkPos, Tag)> {
+        let snapshots = self.journal_pois()
+        let probe_eviction = self.poi_evict and not snapshots.is_empty()
+        if let jobs = mut self.poi_jobs {
+            for (pos, tag) in snapshots {
+                jobs.write_gated(pos, some(tag.copy()), tick, seq)
+                if probe_eviction { self.poi_unflushed.insert(pos.pack()) }
+            }
+            if probe_eviction { self.poi_evict_probe = jobs.flush_probe_at(seq) }
+        }
+        return snapshots
+    }
+
+    pub fn poi_flush_probe_at(mut self, seq: u64) -> Receiver<bool>? {
+        let jobs = mut self.poi_jobs else return none
+        return jobs.flush_probe_at(seq)
     }
 
     pub fn journal_pois(mut self) -> List<(ChunkPos, Tag)> {
