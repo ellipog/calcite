@@ -1,0 +1,86 @@
+---
+title: Rettigheter og budsjetter
+description: Hvilke rettigheter pluginen ber om, hvor mye tid og minne hvert kall får, og hva som skjer når et kall gir feil.
+---
+
+# Rettigheter og budsjetter
+
+En plugin ber om rettigheter i `plugin.toml`. Operatøren tildeler dem som ikke gis automatisk på forespørsel. Hvert kall til pluginen har et tidsbudsjett og en minnegrense. Panikk og overskridelser av budsjettet teller som feil. En plugin med for mange feil slås av til serveren starter på nytt.
+
+## Rettigheter {#capabilities}
+
+En rettighet gir pluginen lov til å gjøre noe, for eksempel `files` eller `net_http`. Pluginen lister opp det den trenger i `plugin.toml`.
+
+```toml
+id = "notes"
+version = "0.1.0"
+api_version = "1.0"
+capabilities = ["files", "net_http"]
+```
+
+Av 20 rettigheter får pluginen 9 på forespørsel. De andre 11 må operatøren i tillegg gi i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet som ellers gis på forespørsel.
+
+```toml
+[plugins.notes]
+grant = ["net_http"]
+deny = ["files"]
+```
+
+En plugin med ID i `trusted-plugins` får alle rettighetene den ber om, unntatt `session_op`, som bare kan gis med `grant`. Automatisk innlasting av en native plugin som ikke står på listen, gir ingen ekstra rettigheter i host-API-et. Rettighetene fungerer likevel ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel.
+
+En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
+
+## Budsjetter {#budgets}
+
+| Kall | Budsjett |
+|---|---|
+| De fleste kall i en tick, som hendelser, kommandoer og oppgaver | Pluginens kall deler tick-budsjettet på normalt 10 ms. Hvert kall får det som er igjen i ticken. |
+| Kall utløst av noe en klient har sendt, som en håndterer for `"player_move"`, eller når en administrasjonsklient kaller en [RPC-metode](services.md#management-rpc-methods) i en plugin | Hvert kall får et tick-budsjett. I tillegg må kallene fra hver klient holde seg innenfor sin andel av ett ekstra tick-budsjett (se [store mengder kall](events.md#floods)). |
+| Et trinn i verdensgenereringen | Hvert trinn for hver chunk får budsjettet for verdensgenerering, normalt 500 ms. |
+| En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
+| En annen plugin kaller en av [tjenestene](services.md#time) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
+| Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
+| `on_load` og `on_unload` | 5 s |
+
+Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil.
+
+Operatøren setter standardverdiene med `plugin-tick-budget-ms` (1 til 1 000) og `plugin-worldgen-budget-ms` (1 til 60 000) i `calcite.properties`. For hver plugin kan du overstyre dem i `plugins/capabilities.toml`, der `tick-budget-ms` kan være opptil 60 000 og `worldgen-budget-ms` opptil 600 000.
+
+```toml
+[plugins.notes]
+tick-budget-ms = 20
+worldgen-budget-ms = 1000
+heap-mb = 512
+```
+
+### Hva budsjettet måler {#what-a-budget-measures}
+
+Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken.
+
+### Slik stoppes et kall {#how-a-call-is-stopped}
+
+- **Native.** Kode bygd med `--plugin` teller ned en kvote ved hvert hopp tilbake i en løkke og hver gang en funksjon starter. Kvoten er 1 000 000 per millisekund i budsjettet. Når kvoten er brukt opp, stopper kallet med en gang. Bruker det for lang tid uten å tømme kvoten, for eksempel hos hosten eller i dvale, får det kjøre ferdig og gir feil når det returnerer.
+- **WebAssembly.** Kvoten teller instruksjoner, 2 000 000 per millisekund i budsjettet. Dermed stopper en løkke som løper løpsk, ved samme instruksjon på alle maskiner. Motoren sjekker også tiden hvert millisekund og stopper kallet omtrent 1 ms etter at hele budsjettet eller grensen for faktisk tid er overskredet (16 ms på Windows). Bruker kallet mer enn det som var igjen i ticken, gir det feil når det returnerer.
+
+## Minne {#memory}
+
+`plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen.
+
+- **Native.** Hvert kall kjører med en egen heap for pluginen. Den rommer opptil minnegrensen og nullstilles når kallet returnerer. Fylles den opp, får kallet panikk. Det teller som en feil. Mellom kall lagrer pluginen det den trenger hos hosten, som [data og konfigurasjon](data-and-config.md), og i registreringshandlene den setter i `on_load`.
+- **WebAssembly.** Grensen gjelder det lineære minnet til hver instans. Minnet beholdes mellom kall og krymper aldri. Pluginens kall deler én instans. En terrengplugin har opptil 16 til for trinnene i verdensgenereringen. Modulen kan ikke utvide minnet utover grensen. En Calx-plugin får da panikk, som teller som en feil.
+
+## Feil {#faults}
+
+Et kall gir feil i disse tilfellene.
+
+- Kallet får panikk, eller et WebAssembly-kall utløser en felle.
+- Kallet bruker opp kvoten eller overskrider budsjettet.
+- `on_call` returnerer negativ status. Unntaket er tjenester og håndterere for hendelser fra andre plugins. Der går statusen tilbake til den som kalte.
+
+Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<id>.txt` med samme oppsett som krasjrapportene i vanilla. Etter panikk, en felle eller et kall som er stoppet fordi det gikk over budsjettet, avviser WebAssembly-instansen alle senere kall. De gir feil til pluginen lastes inn på nytt, men trinnene i verdensgenereringen får en ny instans. I en native plugin kjører neste kall som vanlig.
+
+Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/calcite plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig.
+
+## Karantene {#quarantine}
+
+Isolasjonen kan ikke fange opp alt en betrodd native plugin gjør. Et krasj i `unsafe`-koden, for eksempel en segmenteringsfeil, avslutter serveren. Hvert kall kjører med konteksten `plugin:<id>:<handler>`. Derfor står pluginens navn i krasjrapporten, og serveren setter den i [karantene](../hosting.md#the-crash-report-and-the-quarantine). Den lastes ikke ved neste oppstart før en operatør fjerner oppføringen med `quarantine release` og nummeret fra `quarantine list`.

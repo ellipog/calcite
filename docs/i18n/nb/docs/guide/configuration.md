@@ -1,0 +1,247 @@
+---
+title: Konfigurasjon
+description: server.properties, calcite.properties, serverikon og tilgangslister.
+---
+
+# Konfigurasjon
+
+Mappen til en Calcite-server ser ut som mappen til en vanilla-server, og Calcite leser vanillas filer slik vanilla leser dem. Du kan altså flytte over mappen til en server uten å endre noe. Calcites egne innstillinger ligger i en egen fil, `calcite.properties`.
+
+## server.properties {#serverproperties}
+
+Vanillas fil, lest slik vanilla leser den: UTF-8, eller ISO-8859-1 hvis den ikke er det, med Javas regler for escape-tegn, fortsatte linjer og kommentarer. En innstilling som mangler eller ikke kan tolkes, får standardverdien.
+
+Når serveren starter, skriver den filen tilbake slik vanilla gjør. En ny server får dermed en fil med alle innstillingene vanilla har, på standardverdien, byte for byte det samme som vanillas jar skriver, bortsett fra linjeskiftene. Nøkler som vanilla ikke leser, blir stående som de er.
+
+Innstillingene Calcite leser så langt:
+
+| Innstilling | Hva den gjør |
+| --- | --- |
+| `server-ip`, `server-port` | Hvor serveren lytter. 25565 som standard |
+| `online-mode` | Sjekker spillernes kontoer hos Mojang. På som standard |
+| `motd`, `max-players`, `enable-status`, `hide-online-players` | Det serverlisten viser |
+| `white-list` | Slipper bare inn spillerne i `whitelist.json` og operatører. Av som standard |
+| `level-name`, `level-seed`, `level-type`, `generate-structures` | Mappen til verdenen, og hvordan en ny verden lages |
+| `gamemode`, `difficulty`, `hardcore` | Et navn, for eksempel `creative`, eller vanillas tall |
+| `view-distance`, `simulation-distance` | Hvor langt spillerne ser, og hvor langt unna verdenen kjører, i chunker |
+| `network-compression-threshold`, `rate-limit` | Pakker som er større enn dette, komprimeres. En spiller som sender flere pakker i sekundet enn `rate-limit`, blir kicket |
+| `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | Signert chat, proxy-sjekker og overføringer, som i vanilla |
+| `chat-spam-threshold-seconds`, `command-spam-threshold-seconds` | Hvor mange chatmeldinger og kommandoer en spiller kan sende på kort tid |
+| `log-ips` | `false` logger `IP hidden` i stedet for hver adresse |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `require-resource-pack`, `resource-pack-prompt` | Resource packen spillerne får tilbud om |
+| `enable-code-of-conduct` | Viser `.txt`-filene i `codeofconduct/` til hver spiller på spillerens eget språk. Spilleren må godta dem for å komme inn |
+| `bug-report-link` | Lenken som pausemenyen i spillet viser for å rapportere en feil |
+| `region-file-compression`, `sync-chunk-writes` | Hvordan regionfiler skrives |
+| `entity-broadcast-range-percentage` | Hvor langt unna spillere ser entiteter, i prosent av rekkevidden for hver type |
+| `max-tick-time` | En tick som blir så mange millisekunder forsinket, stopper serveren og skriver en krasjrapport til `crash-reports/`. `-1` slår det av |
+
+Resten skrives tilbake slik vanilla skriver dem, og tas i bruk etter hvert som det de styrer, kommer til Calcite.
+
+## calcite.properties {#calciteproperties}
+
+Calcites egne innstillinger, i samme format og lest på samme måte. En server som ikke har filen, skriver en selv, med hver innstilling på standardverdien og en kommentar om hva den gjør:
+
+<!-- calcite.properties -->
+
+En innstilling som stopper serveren, for eksempel videresending uten hemmelig nøkkel, logges som `Failed to start the minecraft server: ...`.
+
+## Serverikonet {#the-server-icon}
+
+`server-icon.png`, ved siden av `server.properties`, er bildet i serverlisten. Det må være en PNG på 64 × 64 piksler, slik vanilla krever.
+
+## Hvem som kan komme inn {#who-may-join}
+
+Calcite leser vanillas lister når serveren starter, i det formatet vanilla skriver dem, og lager en tom liste der det ikke finnes noen:
+
+| Fil | Hva den inneholder |
+| --- | --- |
+| `whitelist.json` | Spillerne som `white-list=true` slipper inn, med UUID og navn |
+| `ops.json` | Operatører, med `level` og om de kan komme inn på en full server, `bypassesPlayerLimit` |
+| `banned-players.json` | Bannede spillere, med grunnen og når bannet slutter, hvis det gjør det |
+| `banned-ips.json` | Bannede adresser |
+
+Spillerne får de samme beskjedene som i vanilla: at de er bannet, hvorfor og til når, at de ikke står på hvitelisten, eller at serveren er full. `ban`, `pardon`, `whitelist`, `op` og `deop` endrer listene og lagrer dem, slik vanillas kommandoer gjør. En liste du har endret for hånd, leses inn på nytt når serveren starter, og hvitelisten også med `whitelist reload`.
+
+## Innloggingsforsøk {#tries-to-log-in}
+
+Vanilla lar en adresse prøve å logge inn så ofte den vil. På en offentlig server avviser `login-throttle=4000` i `calcite.properties` et forsøk fra en adresse som prøvde for mindre enn 4 sekunder siden, og ber spilleren vente litt.
+
+## Anti-xray {#anti-xray}
+
+En klient med x-ray tegner verdenen uten stein. Da ser spilleren all malm og alle nedgravde kister som serveren sender. Med anti-xray lar Calcite være å sende det ingen kan se. Funksjonen er av som standard. Du slår på hvert lag for seg i `calcite.properties`. De andre lagene krever `hide-ores=true`.
+
+- `hide-ores=true` skjuler verdifulle blokker som malm, kister, andre beholdere og spawnere når de er omgitt av hele, ugjennomsiktige blokker på alle seks sider. Klienten får se steintypen rundt dem, for eksempel granitt der malmen ligger i granitt og dypskifer der den ligger i dypskifer. Alt som ikke er helt innelukket, sendes som det er. Hvis en naboblokk knuses, brenner opp, sprenges eller skyves unna, sender serveren den virkelige blokken i samme tick. Dermed ser spilleren alltid riktig blokk. Serveren holder også tilbake blokkentiteten til en skjult kiste, og paletten for seksjonen røper aldri en skjult blokktype.
+- `hide-ores-decoys=veins` legger inn små årer med falsk malm her og der dypt inne i steinen. Malmtypen passer til høyden. Med `full` vises alle steinblokker som ligger dypt nok, som malm. Den ekte malmen er blandet inn, så en klient med x-ray ser en vegg av malm. Serveren legger aldri falsk malm innenfor fem blokker fra luft, væske eller en gjennomsiktig blokk. Når du graver, sender serveren de virkelige blokkene før du når fram til dem. Du ser derfor aldri falsk malm mens du graver.
+- `hide-ores-raycast=true` skjuler de samme blokktypene på hulevegger der dagslyset ikke når fram. Innenfor tre seksjoner (48 blokker) fra spillerens seksjon sender serveren bare blokker spilleren har fri sikt til fra øyehøyde. Lenger unna, helt ut til spillerens render distance, sender den blokker i huler som er forbundet med spillerens hule. Dette er det mest krevende laget. Det kjører på to bakgrunnstråder for hver spiller i hver tick.
+- I `hide-ores-extra-blocks` kan du angi flere blokk-ID-er som skal skjules. Skill dem med komma.
+
+Hvilke blokker en chunk skjuler, avhenger bare av blokkene i den. Derfor kan trådene som koder pakker, lage chunkpakken én gang og dele den med alle spillerne som skal ha den. Når anti-xray er av, er hver pakke byte for byte lik det den var før.
+
+| Innstilling | Standardverdi | Hva den gjør |
+| --- | --- | --- |
+| `hide-ores` | `false` | Viser innelukket malm, kister, spawnere og lignende som steinen rundt |
+| `hide-ores-decoys` | `false` | Styrer falsk malm dypt inne i steinen. Velg `false`, `veins` eller `full`. `true` tolkes som `veins` |
+| `hide-ores-raycast` | `false` | Skjuler også blokker på mørke hulevegger fram til en spiller kan se dem |
+| `hide-ores-extra-blocks` | Tom | Flere blokk-ID-er som skal skjules, skilt med komma, for eksempel `vault,trial_spawner` |
+
+Endringene trer i kraft neste gang serveren starter. Da viser den også hvilke lag som er på. Når anti-xray er på, har `/mspt` en egen linje for tidsbruken.
+
+## Beskyttelse av seedet {#seed-cracking}
+
+Seedet til en verden bestemmer hvor du finner malm, strukturer og loot. Den som kjenner seedet eller finner det ut fra det klienten ser, kan kartlegge hele verdenen uten å være koblet til og gå rett til diamanter, festninger og eldgamle byer. Calcite har åpen kildekode, så alle kan se hvordan serveren lager en verden fra et seed.
+
+Med `seed-protection=true` i `calcite.properties` bruker Calcite en hemmelig nøkkel til å plassere malm, også de store jern- og kobberårene, andre features i verdenen, strukturer og rommene og skattene i dem. Nøkkelen styrer også loot som trekkes uten eget seed, for eksempel belønninger fra hvelv, fiskefangst og drops. Terreng, biomer og huler følger fortsatt seedet. Verdenen ser lik ut og spillerne merker ingen forskjell. Selv om noen finner seedet, får de bare vite hvor åsene er, ikke hvor verdiene ligger. Dette stopper ikke x-ray.
+
+- Nøkkelen opprettes første gang serveren starter med innstillingen på. Den lagres straks i `data/calcite/worldgen_secret.dat` i verdensmappen. Serveren sender den aldri til spillere, skriver den aldri i loggen og viser den aldri. Ta sikkerhetskopi av nøkkelen sammen med verdenen, men utelat den fra kopier du deler med andre. Alle som har nøkkelen, kan beregne plasseringene igjen.
+- Bare chunker som genereres mens funksjonen er på, bruker nøkkelen. I en eksisterende verden blir alt som allerede er generert, stående. Ved grensen mellom nye og gamle chunker kan en malmåre eller et tre bli kuttet av, akkurat som ved et bytte av seed. `/locate` og enderøyne finner bare strukturer plassert med nøkkelen. De finner derfor ikke lenger en landsby som ble generert før du slo på funksjonen.
+- Slår du av funksjonen, følger nye chunker seedet igjen. Slår du den på igjen, brukes den samme nøkkelen.
+- Hvis nøkkelfilen forsvinner, lager serveren en ny nøkkel neste gang den starter med funksjonen på. Da får nye chunker andre plasseringer enn de gamle. Finnes filen uten at serveren kan lese den, stopper oppstarten med beskjed om å gjenopprette filen fra en kopi eller fjerne den.
+- Du kan fortsatt åpne verdenen i vanilla. Vanilla ignorerer nøkkelfilen og genererer nye chunker fra seedet.
+- Operatører kan fortsatt se seedet med `/seed`.
+- Funksjonen bruker noen få mikrosekunder per chunk, og bare når den genereres.
+
+## Språk {#language}
+
+Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`) og norsk bokmål (`nb`).
+
+Som standard står `language=auto` i `calcite.properties`:
+
+- Hver spiller i spillet ser Calcite-meldingene på språket til Minecraft-klienten sin, og på engelsk hvis Calcite ikke har det språket ennå. En klient på nynorsk (`nn_no`) får norsk bokmål.
+- Interaktive terminaler finner språket til systemet (`LC_ALL`, `LC_MESSAGES`, `LANG`). Pipes, hostingpaneler og `logs/latest.log` forblir kompatible med vanilla.
+- Du kan velge språk for serveren ved å sette `language` til `zh`, `ja`, `es`, `pt`, `nb` eller `en`. Du kan også bruke språkkoder som `zh-CN`, `pt-BR` og `nb-NO`.
+- Operatører og konsollen kan bytte språk mens serveren kjører, med `/calcite language [auto|en|zh|ja|es|pt|nb]`.
+- Egne meldinger om omstart eller krasj som du har skrevet i `calcite.properties`, vises ordrett og blir ikke oversatt.
+
+## Heartbeat {#heartbeat}
+
+For å telle aktive Calcite-servere uten å samle inn måledata sender en server én liten HTTPS POST til `https://calcitemc.com/api/heartbeat` 3 minutter etter oppstart, og deretter én gang i timen. Forespørselen inneholder bare en tilfeldig UUID per installasjon, som lagres i `cache/heartbeat-id`:
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+Ingenting annet sendes: ingen informasjon om operativsystem eller maskinvare, verken antall spillere eller navnene deres, ikke verdensnavnet, ikke MOTD og verken port eller adresse. Mottakeren slår av logging av HTTP-tilgang, fjerner videresendte IP-headere og lagrer bare `(id, last_seen)` for å telle unike servere som har vært aktive i løpet av et vindu på 90 minutter.
+
+Heartbeat-en kjører på en bakgrunnstråd med korte tidsavbrudd, gir ingen feilmelding når serveren er offline, og kjører aldri under `--replay` eller økter i testriggen. Vil du slå den av, setter du `heartbeat=false` i `calcite.properties`.
+
+## Oppdateringer og oppgraderinger {#updates-and-upgrades}
+
+Calcite skiller mellom oppdateringer innenfor samme Minecraft-versjon og oppgraderinger til en ny Minecraft-versjon:
+
+- `update` henter nyeste utgave for Minecraft-versjonen din og sjekker SHA-256 direkte mot `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`. Programmet og Wasmtime-biblioteket lagres som `calcite.prev` og `libwasmtime.so.prev` (`wasmtime.dll.prev` eller `libwasmtime.dylib.prev`). Begge filene byttes ut samtidig. På Linux og macOS skjer det med hot restart uten at spillerne kobles fra. Windows gir den aktive `.exe`-filen nytt navn og starter serveren på nytt på vanlig måte. Utgaver uten Wasmtime, som 26.3, lar det gamle biblioteket ligge. Med `update check` kan du sjekke uten å installere. Bruk `update <tag>` for å velge en bestemt utgave og `update rollback` for å få tilbake forrige program og bibliotek. Ble en oppdatering avbrutt og angret, kjører du allerede forrige versjon. Da sier `update rollback` at det ikke er noe å angre og lar filene være. Hvis siste pluginoppdatering opprettet et gjenopprettingspunkt, gjenoppretter `update rollback` også `plugins/` og `plugins-data/` ved omstart (se [Plugins ved oppgradering og rollback](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` sjekker først [pluginkatalogen](#the-plugin-directory) valgt i `calcite.properties` og avbryter hvis sjekken mislykkes. Rotnøklene til den offisielle katalogen er ennå ikke innebygd. Bruker du den, oppdaterer serveren bare Calcite og gir beskjed om det.
+- `upgrade` eller `upgrade <version>` oppgraderer til en nyere Minecraft-versjon. Du kan ikke nedgradere. Før serveren tar sikkerhetskopi eller laster ned noe, sjekker den hovedversjonen av plugin-API-et i `api_version` og eventuelle låste verdier for `mc_version` og `protocol` for hver plugin i `plugins/`. Den lister opp hvilke plugins som ikke passer og hvorfor, og viser på egne linjer hvilke den ikke kan sjekke fordi API-versjonen eller protokollen er ukjent. Deretter stopper den. Utgaver fra før `releases.json` fikk protokollnummer, mangler dette nummeret. Da stopper en plugin med låst `protocol` alltid oppgraderingen. `upgrade <version> --force` fortsetter likevel. `--no-plugins` hopper ikke over sjekken. Som standard kopieres verdensmappen til `backups/pre-upgrade-<from>-<timestamp>/`. Har du plugins, kopieres `plugins/` og `plugins-data/` til `backups/pre-upgrade-<from>-<timestamp>-plugins/`. `--no-backup` hopper over begge kopiene. Spillerne kobles fra med beskjed om ny versjon, og det nye programmet starter. Plugins oppdateres foreløpig ikke ved oppgradering. `upgrade check` viser nyere Minecraft-versjoner.
+
+En Legacy-utgave for x86-64-v2 (se [Last ned en nightly](start.md#download-a-nightly)) kan bare oppdateres eller oppgraderes til andre Legacy-utgaver. Hvis utgivelsen mangler et Legacy-arkiv, stopper både `update` og `upgrade` med en melding før de tar sikkerhetskopi eller laster ned noe. De installerer aldri standardutgaven for x86-64-v3, som krever AVX2.
+
+For å finne nye utgivelser leser Calcite `https://calcitemc.com/api/releases.json`, slik at servere på delte hosting-IP-er slipper unna grensen for kall til GitHubs API. Alle arkiver og sjekksummer lastes likevel ned direkte fra GitHub Releases. Sett `auto-update=off|check|apply` (`check` som standard), `auto-update-when=anytime|empty` og `auto-upgrade=false` i `calcite.properties`.
+
+## Plugins {#plugins}
+
+Plugins kan vise virtuelle HUD-elementer til utvalgte spillere uten å endre poengtavlen i verdenen.
+
+Med standardinnstillingen `plugin-reload-registry-policy=refuse` må du bruke `/restart` for å endre synkroniserte registre. Velger du `reconfigure`, kan du legge til oppføringer uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak beholdes. Du må fortsatt bruke `/restart` for å fjerne eller erstatte oppføringer eller endre nettverkshooker. Du kan ikke laste inn plugins på nytt under opptak eller avspilling.
+
+Hvis pluginen tilbyr tjenester, sjekker serveren ved [ny innlasting mens serveren kjører](../plugins/reloading.md#services) også om den nye versjonen kan beholde håndtakene som andre plugins bruker.
+
+Plugins ligger i `plugins/`, ved siden av `server.properties`:
+
+| Hva | Lastes som |
+| --- | --- |
+| `name.calcite` | En zip med `plugin.toml` og ett eller flere bygg: `plugin.wasm`, native biblioteker (som kjører direkte på maskinen) under `native/` eller kildekode under `src/`. `data/` og `assets/` er valgfrie |
+| `name.wasm` | En løs WASM-modul, med et valgfritt `name.toml`-manifest ved siden av |
+| `name.so`, `name.dll`, `name.dylib` | Et native bibliotek, med sin `plugin.toml` som `name.toml` ved siden av, hvis den har en |
+| En mappe med `plugin.toml` og `calx.toml` | Klarert kildekode, som bygges når `compile-source-plugins` er på eller serveren kjører med `--dev`, og mellomlagres i `cache/plugins/` |
+
+Installer en WASM-plugin **på bare én måte**: Legg `plugins/hello.calcite` med bare `plugin.toml` og `plugin.wasm` i roten av zip-filen, eller legg `plugins/hello.wasm` og `plugins/hello.toml` side om side.
+
+For plugins som ikke står i `trusted-plugins`, bruker serveren som standard `plugin.wasm` hvis filen finnes, ellers en passende native-utgave. For plugins på listen foretrekker den en native-utgave som passer til operativsystemet og prosessoren, for eksempel `native/linux-x64.so`. Finnes ingen slik utgave, bruker den `plugin.wasm` hvis den finnes.
+
+Sett `require-trusted-plugins=true` for å avvise ferdigbygde native-biblioteker fra plugins utenfor listen. Da avvises en pakke utenfor listen hvis den har en passende native-utgave, selv om den også inneholder `plugin.wasm`. Unntaket er når `wasm-plugins` velger WASM.
+
+Vil du kjøre `plugin.wasm` i stedet, legger du til plugin-ID-en i `wasm-plugins`. Skill flere ID-er med komma. Da brukes WASM selv om pluginen har en native-utgave eller mangler i `trusted-plugins`. Har du oppgitt ID-en og `plugin.wasm` mangler, lastes ikke pluginen inn. `wasm-plugins=*` velger WASM for alle plugins med `plugin.wasm`. Andre plugins lastes som før, og konsollen varsler én gang hvis de kjører native. Du kan kombinere `*` og ID-er. Plugins du har navngitt, må fortsatt ha `plugin.wasm`.
+
+En plugin som tvinges til å bruke WASM, beholder rettighetene sine. En klarert plugin får fortsatt alle rettigheter den ber om unntatt `session_op`, akkurat som når den kjører native. Alle virker i WASM. Datapacken i `data/` lastes bare for klarerte native-plugins og blir derfor utelatt. Det er også noen forskjeller i hvordan koden kjører:
+
+- `usize` og `isize` er 32 bit i stedet for 64.
+- `plugin-heap-mb` begrenser minnet til hver instans i stedet for minnet til ett kall. Minnet beholdes mellom kall og krymper aldri. Alle kall deler én instans. En terrengplugin har i tillegg opptil 16 instanser for trinnene i verdensgenereringen.
+- Et kall som går over tidsbudsjettet, avbrytes der det er, omtrent 1 ms etter grensen (16 ms på Windows). Et native-kall avbrytes bare hvis det går tomt for drivstoff og er bygd med drivstoffmåling. Returnerer det for sent, regnes det som en feil.
+- Etter en panikk, en felle eller et kall som stoppes fordi det overskrider budsjettet, feiler alle nye kall fram til pluginen lastes inn på nytt. Trinnene i verdensgenereringen får likevel en ny instans. Neste kall til en native-plugin kjører som vanlig.
+
+Ved avspilling brukes pluginene i `plugins/` og dagens `calcite.properties`, uansett hva som ble brukt under opptaket. Med en annen verdi for `wasm-plugins` får du bare samme resultat hvis begge utgavene oppfører seg likt.
+
+Wasmtime er et delt bibliotek, atskilt fra pluginmanifestet. Når den første WASM-pluginen lastes, sjekker serveren filen som `CALCITE_WASMTIME` peker på, og ser deretter etter `libwasmtime.so`, `wasmtime.dll` eller `libwasmtime.dylib` ved siden av programfilen til serveren. Den laster ikke ned Wasmtime automatisk.
+
+Pluginpakker må ha unike navn på oppføringene og holde seg innenfor 512 MiB både på disk og utpakket. Hver utpakket oppføring kan være på høyst 128 MiB, eller 1 MiB for `plugin.toml`. En native plugin kan logge opptil 128 linjer og 64 KiB per kall, medregnet linjeskift inne i meldingene.
+
+Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen avhengighetene krever. Konsollen viser hvor lang tid hver av dem brukte. En plugin som får en panic eller går over `plugin-tick-budget-ms`, blir stoppet uten at serveren stopper, og skriver `crash-reports/plugin-<time>-<id>.txt`. Etter `plugin-fault-limit` slike feil innenfor `plugin-fault-window-seconds` blir den slått av, og operatørene får beskjed i chatten.
+
+Budsjettene måler CPU-tiden kallene bruker på tråden sin. Tid maskinen bruker på annet arbeid, for eksempel ved overbelastning eller veksling til disk, belastes ikke pluginen. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes budsjettet likevel som overskredet. Slik fanges også plugins som sover eller venter på en lås eller I/O.
+
+Rettigheter som en plugin ikke får bare ved å be om dem, gis i `plugins/capabilities.toml`. Hvis filen finnes, men ikke kan leses eller tolkes, lastes ingen plugins før den er rettet. Filen kan også gi en plugin egne budsjetter:
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+Alle plugins kan kalle tjenestene en annen plugin tilbyr. Tjenesten kjører som en del av kallet. Grensen per tjenestekall er den laveste av tjenestens eget tick-budsjett og tiden den som kaller har igjen, minus 1 ms. Den som kaller, belastes høyst denne grensen. Bruker tjenesten mer enn 2 ms CPU-tid utover grensen (18 ms for WebAssembly på Windows), føres feilen på tjenesten. Det samme gjelder hvis den bruker mer enn fire ganger grensen i faktisk tid og minst 50 ms. Her regnes også tiden i underliggende tjenester med. Grensen for faktisk tid begrenses av det den som kaller har igjen av sitt firedoble budsjett etter tidligere tjenestekall, men ligger aldri mindre enn 2 ms over grensen per kall. Har den som kaller brukt opp tiden, avvises tjenestekallet. Ticken venter til tjenesten stopper. En WebAssembly-tjeneste stoppes omtrent 1 ms etter grensen, eller 16 ms på Windows, der klokka går i trinn på 15,6 ms. En native-tjeneste stopper når den går tom for drivstoff. Jo lengre tid den bruker per enhet drivstoff, desto senere stopper den. En tjeneste som overskrider grensen kraftig, for eksempel fordi den sover, forsinker ticken ved hvert kall til feilene deaktiverer den. Standardgrensen er fem feil på ett minutt.
+
+Når et ferdigbygd native-bibliotek åpnes, kan det kjøre kode før Calcite rekker å undersøke det. Native-kode kjører direkte i serverprosessen uten sandbox, også for plugins som ikke står på listen. Calcite varsler når det laster inn et slikt bibliotek. Plugins utenfor listen får bare rettigheter som tildeles på forespørsel eller i `plugins/capabilities.toml`. Legg bare til en ID i `trusted-plugins` hvis du stoler på programfilen. Plugins på listen får alle rettigheter de ber om unntatt `session_op`. Den må du gi eksplisitt i `plugins/capabilities.toml`.
+
+Under utvikling legger du bare til ID-er med kildekode du stoler på, i `trusted-source-plugins` (kommaseparert). Det tillater bygg med `--safe-only` uten å gi ekstra rettigheter fra hosten eller tillate ferdigbygde biblioteker. Det er ingen sandbox: Selv en hjelpemodul kan skrive filer eller stoppe serveren. Kildekode som bruker `unsafe`, `extern`, C (`[c]`) eller ekstra avhengigheter, krever `trusted-plugins` i stedet.
+
+Verken `--dev` eller `compile-source-plugins` gjør en plugin klarert. Calcite sjekker klareringen for mapper, kildekode i pakker og mellomlagrede bygg, og kontrollerer mellomlagrede biblioteker mot byggeregisteret. Sørg for at `plugins/` og `cache/plugins/` er under serverens kontroll. En plugin som krasjer serveren, blir værende i karantene til du kjører `quarantine release <id>`.
+
+[Kameraer og grenser](../plugins/virtual-objects.md#camera-and-border) gjelder per spiller. [Lyder og partikler](../plugins/worlds-and-blocks.md) kan sendes til én spiller eller til spillere i nærheten.
+
+### Resource packs for plugins {#plugin-resource-packs}
+
+For å gjøre ressursene til pluginene tilgjengelige må du sette både `plugin-resource-pack-bind` (for eksempel `127.0.0.1:8660`) og `plugin-resource-pack-url` (for eksempel `https://packs.example.org/`) i `calcite.properties`. Begge er tomme som standard. Den første adressen er lokal på serveren. Spillerne må kunne nå URL-en. Bruker du en omvendt proxy, må den videresende stien i URL-en uendret til adressen serveren lytter på.
+
+Calcite slår sammen `assets/` fra pakkene eller kildemappene til aktive plugins. Hvis to plugins har samme filsti, bruker Calcite filen fra den som lastes inn sist, og logger konflikten. Spillerne får den genererte pakken når de kobler til, separat fra serverens `resource-pack`. Når en plugin er lastet inn på nytt og innholdet har endret seg, erstattes bare den genererte pakken. Endringer i `data/` krever fortsatt omstart. Kommandoen `/reload` fra vanilla bygger ikke den genererte pakken på nytt.
+
+### Pluginkatalogen {#the-plugin-directory}
+
+`update --plugins` henter en signert nøkkelliste og en indeks fra en pluginkatalog. Den oppdaterer installerte `.calcite`-pakker som finnes i indeksen til nyere godkjente utgaver, selv om serverprogrammet er oppdatert. Før installasjonen kontrollerer den at ID, versjon og SHA-256 stemmer nøyaktig med det som er godkjent. `--force` omgår ikke kravet om godkjenning. Hvis katalogen har trukket tilbake en installert utgave, får du beskjed, men utgaven blir liggende. Endringer i plugins krever full omstart og kobler fra spillerne. Planlagte oppdateringer installerer aldri plugins.
+
+Tre innstillinger i `calcite.properties` bestemmer hvilken katalog som brukes.
+
+| Innstilling | Standardverdi | Hva den gjør |
+| --- | --- | --- |
+| `plugin-directory-url` | `https://plugins.calcitemc.com/` | Adressen der `keys.json`, `index.json` og `blobs/` hentes. Den skal begynne med `https://` og slutte med `/`. Bare adresser på denne maskinen kan bruke `http://`. |
+| `plugin-directory-id` | `official` | ID-en som er oppgitt i katalogens signaturer |
+| `plugin-directory-root-keys` | Tom | Rotnøkler for en annen katalog enn den offisielle. Angi nøkkel-ID, mellomrom og offentlig nøkkel som 64 små heksadesimale sifre. Skill oppføringene med komma. |
+
+For den offisielle katalogen, `official`, godtar Calcite bare innebygde rotnøkler. Du kan ikke legge til flere i innstillingene. Angir du egne rotnøkler for denne katalogen, stopper `update --plugins`. Med en annen adresse behandles katalogen som et speil og sjekkes med de samme nøklene.
+
+En egen katalog trenger egen ID, adresse og minst én rotnøkkel. `calx src/directory/keys.calx public ROOT.pem` skriver ut den offentlige delen av en rotnøkkel. Du kan ikke bruke en variant av `official` med andre store og små bokstaver, for eksempel `Official`.
+
+Ugyldige innstillinger stopper ikke serveren. Den logger feilen ved oppstart. Inntil du retter feilen, stopper `update --plugins` med samme begrunnelse uten å oppdatere Calcite. Serveren lagrer det den har sett av hver katalog, under katalogens ID i `plugin-directory/` ved siden av verdensmappen.
+
+#### Signer en statisk katalog {#signing-a-static-directory}
+
+Du kan publisere din egen katalog som vanlige filer på en statisk nettserver. Bruk `keys.calx sign-index` til å signere en katalog basert på en mappe med `.calcite`-pakker.
+
+1. Opprett nøklene. `calx src/directory/keys.calx dev --dir DIR` lager midlertidige testnøkler i `DIR` (en rotnøkkel, en nettnøkkel og en nøkkelliste). Kommandoen skriver ut katalog-ID-en `dev` og rotnøkkelen som skal stå i `plugin-directory-root-keys`. For en katalog som skal tas i bruk, lager du begge nøklene med `keys.calx new`, oppbevarer rotnøkkelen frakoblet og signerer nøkkellisten med `keys.calx sign-keys`. Alternativene står øverst i `src/directory/keys.calx`.
+2. Signer indeksen:
+
+   ```sh
+   calx src/directory/keys.calx sign-index --online ONLINE.pem --online-id ID --keys keys.json \
+       --directory ID --bundles BUNDLES --state STATE --out OUT
+   ```
+
+   Hver ny pakke i `BUNDLES` kontrolleres på samme måte som ved opplasting til den offisielle katalogen og legges til i indeksen. I `OUT` finner du `keys.json`, `index.json` og `blobs/`.
+3. Last opp `OUT` uten å endre innholdet. Sett `plugin-directory-url` til adressen, `plugin-directory-id` til ID-en og `plugin-directory-root-keys` til rotnøkkelen.
+
+Ta vare på `STATE` og hold den utenfor nettserveren. Hver indeks nummereres fra den forrige som ble signert. Calcite avviser eldre indekser og andre indekser med samme nummer. Mister du `STATE`, bruker du rotnøkkelen til å signere en nøkkelliste med `--index-floor` høyere enn nummeret på siste indeks. En indeks er gyldig i sju dager, eller kortere med `--days`, og aldri lenger enn nettnøkkelen i nøkkellisten. Signer på nytt før den utløper. Nye pakker listes i filnavnrekkefølge. Calcite regner siste oppføring for hver plugin som nyeste utgave. Selv om du fjerner en pakke fra `BUNDLES`, blir utgaven stående til du trekker den tilbake permanent med `--withdraw SHA256`. Med `--reason TEXT` lagres begrunnelsen i `STATE` for hver tilbaketrukne utgave. `sign-index` skriver ingenting til `OUT` hvis en pakke avvises eller er trukket tilbake i indeksen der, hvis nøkkellisten er eldre enn den som ligger der, hvis indeksnummeret ikke øker, eller hvis `OUT` inneholder andre filer enn katalogens egne.
+
+### Flytte pluginfiler {#migrating-plugin-files}
+
+Oppdaterer du fra en versjon der fil-API-et for plugins brukte `plugins/<id>/` direkte, flytter ikke Calcite eksisterende filer for deg.
+
+1. Stopp serveren og ta sikkerhetskopi av `plugins/`.
+2. Flytt bare datafiler som pluginen bruker gjennom fil-API-et, til `plugins/<id>/files/`. La manifester (`plugin.toml`), programfiler, konfigurasjon (`config.toml`) og SQLite-databaser (`plugin.sqlite`) ligge der de er.
+3. Behold hver relative sti. Lag for eksempel `plugins/maps/files/tiles/` om nødvendig, og flytt `plugins/maps/tiles/spawn.json` til `plugins/maps/files/tiles/spawn.json`. Finnes målfilen fra før, må du ikke overskrive den. Sammenlign de to kopiene og løs eventuelle forskjeller før du starter serveren på nytt.

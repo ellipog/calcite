@@ -2,10 +2,11 @@ module deploy.store.store
 
 import std.bytes.{from_hex, hex}
 import std.env.{args, is_elevated}
-import std.fs.{Kind, disk_usage, is_dir, is_file, kind, list, make_dir, make_dir_all, read_text, real_path, remove_dir_all, rename, set_mode, try_lock, write_text}
+import std.fs.{FileLock, Kind, disk_usage, is_dir, is_file, kind, list, make_dir, make_dir_all, read_text, real_path, remove_dir_all, remove_file, rename, set_mode, try_lock, write_text}
 import std.hash.{sha256}
 import std.json.{Json}
 import std.process.{Command, Stdio, exit}
+import std.thread.{sleep}
 import std.time.{Timestamp}
 
 const DEFAULT_REPO: str = "/opt/calcite-store"
@@ -13,9 +14,13 @@ const DEFAULT_STATE: str = "/var/lib/calcite-store"
 const SHARED_REPO: str = "/srv/calcite/store-src"
 const SHARED_STATE: str = "/srv/calcite/store-state"
 const PINNED_CALX: str = "/opt/calcite-store-calx/bin/calx"
+const PROBE: str = "/usr/local/sbin/calcite-store-probe"
 const UID_DIRECTORY: str = "10001:10001"
 const UID_SITE: str = "1000:1000"
 const BACKUP_PREFIX: str = "calcite-store-"
+const UPDATE_GAP: i64 = 3600
+const UPDATE_STALE: i64 = 10800
+const CATALOG_SOURCE: str = "src/plugin/directory_store.calx"
 
 struct Store {
     repo: String
@@ -48,6 +53,7 @@ struct Store {
     workflow_ref: String
     workflow_sha: String
     test_provider: String
+    branch: String
 }
 
 fn path(s: Store, name: str) -> String {
@@ -64,6 +70,12 @@ fn read(file: String) -> String ! String {
         err(e) => fail "{file}: {e}",
     }
     return data ?? String()
+}
+
+// A state file's text, trimmed, or empty when it isn't there.
+fn optional(file: String) -> String ! String {
+    if not is_file(file.copy()) { return String() }
+    return (try read(file)).trim().copy()
 }
 
 fn run(call: Command, what: str) ! String {
@@ -162,6 +174,10 @@ fn settings(repo: String, state: String) -> Store ! String {
     if site_port == directory_port or site_port == media_port or directory_port == media_port { fail "use distinct Store upstream ports" }
     let target = get(e, "STORE_BACKUP_TARGET")
     if target.starts_with("-") or not safe(target.copy(), "_-/:.") { fail "invalid STORE_BACKUP_TARGET" }
+    let branch = get(e, "STORE_DEPLOY_BRANCH")
+    if branch.starts_with("-") or branch.starts_with("/") or branch.ends_with("/") or branch.contains("..") or not safe(branch.copy(), "_-/.") {
+        fail "invalid STORE_DEPLOY_BRANCH"
+    }
     return Store {
         repo: repo.copy(), state: state.copy(), project: try checked(get(e, "STORE_PROJECT", "calcite-store"), "_-", "STORE_PROJECT"),
         site: site, legacy_site: legacy_site, downloads: downloads, media: media, bind: bind,
@@ -181,6 +197,7 @@ fn settings(repo: String, state: String) -> Store ! String {
         workflow_ref: get(e, "STORE_CI_WORKFLOW_REF"),
         workflow_sha: get(e, "STORE_CI_WORKFLOW_SHA"),
         test_provider: provider,
+        branch: branch,
     }
 }
 
@@ -270,7 +287,7 @@ fn render(s: Store) ! String {
         if words.len() != 2 or not safe(words[0].copy(), "_-") or not words[1].starts_with("$2") or not safe(words[1].copy(), "$./") {
             fail "staging-auth must contain a username, a space, and the Caddy bcrypt hash"
         }
-        let paths = if main_site { String("path_regexp ^/(((en|zh|ja|es|pt)/)?store|api/v1|auth)(/|$)") } else { String() }
+        let paths = if main_site { String("path_regexp ^/(((en|zh|ja|es|pt|nb)/)?store|api/v1|auth)(/|$)") } else { String() }
         let token = hex(sha256("calcite-staging-cookie:{raw}".to_bytes()))
         (try read("{base}/Caddy-staging.template")).trim().copy().replace("@GATE_PATHS@", paths).replace("@GATE_TOKEN@", token).replace("@GATE_CREDENTIAL@", raw)
     } else { String() }
@@ -453,14 +470,31 @@ fn restore(s: Store, archive: String, identity: String) ! String {
     println("Directory restored; run deploy after reviewing .env and the snapshot revision")
 }
 
-fn deploy(s: Store) ! String {
+fn stamp_now(s: Store, name: str) ! String {
+    try put(path(s, name), "{now()}\n", 0o600)
+}
+
+// The .env a deploy used, less STORE_DEPLOY_BRANCH, which only the update command reads.
+fn env_digest(s: Store) -> String ! String {
+    var kept = String()
+    for raw in (try read(path(s, ".env"))).split("\n") {
+        if raw.trim().starts_with("STORE_DEPLOY_BRANCH=") { continue }
+        kept.push_str("{raw}\n")
+    }
+    return hex(sha256(kept.to_bytes()))
+}
+
+// A hand deploy takes the pre-deploy backup; the update command skips it when the directory's
+// code is unchanged, as the daily backup covers that data.
+fn deploy(s: Store, backup_first: bool = true) ! String {
     try backup_config(s.copy())
     let rev = (try output(cmd("git", [String("-C"), s.repo.copy(), String("rev-parse"), String("--verify"), String("HEAD")]), "read source revision")).trim().copy()
     let tag = "{rev}-{s.build}"
+    let env_sum = try env_digest(s.copy())
     try layout(s.copy())
     try access(s.copy())
     try run(compose(s.copy(), tag.copy(), [String("build")]), "build release images")
-    if is_file(path(s.copy(), "active-revision")) {
+    if backup_first and is_file(path(s.copy(), "active-revision")) {
         let old = try active(s.copy())
         try backup(s.copy(), old)
     }
@@ -477,6 +511,12 @@ fn deploy(s: Store) ! String {
         }
     }
     try put(path(s.copy(), "active-revision"), "{tag}\n", 0o600)
+    try put(path(s.copy(), "deployed-env"), "{env_sum}\n", 0o600)
+    let failed = path(s.copy(), "update-failed")
+    if is_file(failed.copy()) {
+        if let err(e) = remove_file(failed.copy()) { fail "remove {failed}: {e}" }
+    }
+    try stamp_now(s.copy(), "update-checked")
     if not is_file(path(s.copy(), "last-backup")) { try backup(s.copy(), tag) }
     println("Store deployed: {tag}")
 }
@@ -499,22 +539,218 @@ fn tls_health(s: Store, host: String) ! String {
     println("TLS: {host}")
 }
 
-fn health(s: Store) ! String {
-    let free = match unsafe { disk_usage(s.state.copy()) } { ok(info) => info.available, err(e) => fail "disk usage: {e}" }
-    if free / 1048576 < u64.wrap(s.disk_mib) { fail "only {free / 1048576} MiB free in Store state" }
-    let t = now()
-    let backup_time = i64.parse((try read(path(s.copy(), "last-backup"))).trim().copy()) else fail "no successful backup recorded"
-    if backup_time > t or t - backup_time > s.backup_hours * 3600 { fail "last successful backup is stale" }
+fn enough(s: Store, dir: String, what: str) ! String {
+    let free = match unsafe { disk_usage(dir.copy()) } { ok(info) => info.available, err(e) => fail "disk usage of {what} {dir}: {e}" }
+    if free / 1048576 < u64.wrap(s.disk_mib) { fail "only {free / 1048576} MiB free in {what}" }
+}
+
+fn space(s: Store) ! String {
+    try enough(s.copy(), s.state.copy(), "Store state")
+    let docker = (try output(cmd("docker", ["info", "--format", #"{{.DockerRootDir}}"#]), "find Docker's data directory")).trim().copy()
+    try enough(s, docker, "Docker's data directory")
+}
+
+fn serving(s: Store) ! String {
     let site_status = try output(curl(s.copy(), s.site.copy(), "/store", true).args(["--output", "/dev/null", "--write-out", #"%{http_code}"#]), "probe the Next site")
     if site_status != "200" { fail "the Next site returned HTTP {site_status} for /store" }
     let keys = try output(curl(s.copy(), s.downloads.copy(), "/keys.json"), "fetch public keys.json")
     let index = try output(curl(s.copy(), s.downloads.copy(), "/index.json"), "fetch signed index.json")
     let trust = try root(s.copy())
     let payload = "{Json.Array([Json.Str(keys), Json.Str(index)])}"
-    let signer = calx(["{s.repo}/src/directory/probe_store.calx", s.id.copy(), trust]).input_text(payload)
+    // The bootstrap builds the probe, so an update never runs new code from the branch as root.
+    let signer = if is_file(String(PROBE)) { cmd(PROBE, [s.id.copy(), trust]) } else {
+        calx(["{s.repo}/src/directory/probe_store.calx", s.id.copy(), trust])
+    }.input_text(payload).timeout(900000)
     try run(signer, "verify signed index")
+}
+
+fn health(s: Store) ! String {
+    try space(s.copy())
+    let t = now()
+    let backup_time = i64.parse((try read(path(s.copy(), "last-backup"))).trim().copy()) else fail "no successful backup recorded"
+    if backup_time > t or t - backup_time > s.backup_hours * 3600 { fail "last successful backup is stale" }
+    if not s.branch.is_empty() {
+        // update stamps update-checked each time it finds nothing to do or deploys; a hold or a
+        // failure leaves it alone.
+        let last_update = i64.parse(try optional(path(s.copy(), "update-checked"))) ?? 0
+        if last_update > t or t - last_update > UPDATE_STALE { fail "automatic updates are held or failing; see journalctl -u calcite-store-update" }
+    }
+    try serving(s.copy())
     for host in [s.site.copy(), s.downloads.copy(), s.media.copy()] { try tls_health(s.copy(), host.copy()) }
-    println("Store healthy: Next, signed index, TLS, disk and backup")
+    println("Store healthy: Next, signed index, TLS, disk, backup and updates")
+}
+
+fn git(s: Store, argv: List<String>) -> Command {
+    return cmd("git", [String("-C"), s.repo.copy()]).args(argv)
+}
+
+fn git_line(s: Store, argv: List<String>, what: str) -> String ! String {
+    return (try output(git(s, argv), what)).trim().copy()
+}
+
+// The commit an active revision was built from: deploy tags it COMMIT-STORE_BUILD.
+fn commit_of(tag: String) -> String ! String {
+    let cut = tag.find("-") else fail "unexpected active revision {tag}"
+    let commit = tag[..cut].copy()
+    if commit.len() != 40 or from_hex(commit.copy()) == none { fail "unexpected active revision {tag}" }
+    return commit
+}
+
+// The CATALOG_FORMAT line at a commit. The directory migrates its catalog as it starts, one way.
+fn catalog(s: Store, commit: String) -> String ! String {
+    let text = try output(git(s, ["show", "{commit}:{CATALOG_SOURCE}"]), "read the catalog format")
+    for raw in text.split("\n") {
+        if raw.starts_with("pub const CATALOG_FORMAT") { return raw.trim().copy() }
+    }
+    fail "{CATALOG_SOURCE} at {commit} has no CATALOG_FORMAT"
+}
+
+// A commit recorded in the state directory, such as tool-revision.
+fn recorded(s: Store, name: str, fix: str) -> String ! String {
+    let commit = try optional(path(s, name))
+    if commit.len() != 40 or from_hex(commit.copy()) == none { fail "no {name} recorded; {fix}" }
+    return commit
+}
+
+// The files that differ between two commits, under a folder if one is given. NUL-separated, so
+// git doesn't quote unusual names.
+fn changed(s: Store, from: String, to: String, under: str) -> List<String> ! String {
+    var argv: List<String> = [String("diff"), String("--name-only"), String("--no-renames"), String("-z"), from.copy(), to.copy()]
+    if not under.is_empty() {
+        argv.push(String("--"))
+        argv.push(String(under))
+    }
+    let text = try output(git(s, argv), "list changed files")
+    var out: List<String> = []
+    for name in text.split("\u{0}") {
+        if not name.is_empty() { out.push(name.copy()) }
+    }
+    return out
+}
+
+// Whether the directory's image is built from the file: the closure of src/directory/service.calx's
+// imports and the package file. A deploy that changes one takes a backup first.
+fn directory_from(file: String) -> bool {
+    for dir in ["src/directory/", "src/plugin/", "src/java/"] {
+        if file.starts_with(dir) { return true }
+    }
+    return file == "src/server/i18n.calx" or file == "calx.toml"
+}
+
+// Whether the Store is built from the file: the site, what it reads of the rest of the repo, and
+// the directory. Not docs/decisions.md, which nearly every commit adds to, or the rest of src/:
+// those go out with the next change that counts.
+fn built_from(file: String) -> bool {
+    if file == "docs/decisions.md" { return false }
+    if directory_from(file.copy()) { return true }
+    for dir in ["site/", "docs/", "plugins/", "bench/", "cases/", "rig/differences/"] {
+        if file.starts_with(dir) { return true }
+    }
+    return file == "README.md" or file == "src/server/config.calx"
+}
+
+// Whether the server uses the file in deploy/store/: everything there but the update test, the
+// smoke test and the secrets notes. These are the operator tool, units, templates and build files,
+// which wait for a deploy by hand.
+fn host_file(file: String) -> bool {
+    let base = "deploy/store/"
+    if not file.starts_with(base) { return false }
+    let name = file[base.len()..].copy()
+    return name != "update_check.calx" and name != "update_fake.calx" and name != "smoke.calx" and name != "secret-files.md"
+}
+
+// Back to the live commit and its images. Nothing in deploy/store/, .env or the catalog format
+// changed, so its rendered configuration and the directory's data still fit it. active-revision
+// names the old images first, so a restart after a failed rollback starts them too.
+fn rollback(s: Store, live: String, tag: String) -> String? {
+    if let err(e) = run(git(s.copy(), ["checkout", "--quiet", "--detach", live.copy()]), "check out the live commit") { return some(e) }
+    if let err(e) = put(path(s.copy(), "active-revision"), "{tag}\n", 0o600) { return some(e) }
+    if let err(e) = activate(s, tag) { return some(e) }
+    return none
+}
+
+// Removes the Store's images other than the live and previous revisions', and build cache unused
+// for a day, so updates don't fill the disk. Docker keeps any image a container uses. The build
+// cache is Docker's own, not the project's: on a shared host this prunes other projects' too.
+fn prune(s: Store, live: String, previous: String) ! String {
+    for name in ["calcite-store-site", "calcite-store-directory"] {
+        let tags = try output(cmd("docker", ["image", "ls", "--format", #"{{.Tag}}"#, String(name)]), "list Store images")
+        for raw in tags.split("\n") {
+            let tag = raw.trim().copy()
+            if not tag.ends_with("-{s.build}") or tag == live or tag == previous { continue }
+            if let err(e) = run(cmd("docker", ["image", "rm", "{name}:{tag}"]), "remove an old Store image") { eprintln("Store: {e}") }
+        }
+    }
+    try run(cmd("docker", ["builder", "prune", "--force", "--filter", "until=24h"]), "prune build cache")
+}
+
+// Deploys STORE_DEPLOY_BRANCH when a file the Store is built from changed since the live commit,
+// at most once an hour. These wait for a deploy by hand: a change to deploy/store/ or the catalog
+// format, an edited .env, an operator tool older than deploy/store/, a moved checkout, and any
+// failed update, which is rolled back. update-checked records each run that didn't wait or fail.
+fn update(s: Store) ! String {
+    if s.branch.is_empty() { return }
+    let failed = path(s.copy(), "update-failed")
+    if is_file(failed.copy()) {
+        fail "the update to {(try read(failed)).trim()} failed and was rolled back; deploy by hand to resume"
+    }
+    let remote = "refs/remotes/origin/{s.branch}"
+    try run(git(s.copy(), ["fetch", "--quiet", "origin", "+refs/heads/{s.branch}:{remote}"]).timeout(600000), "fetch the deploy branch")
+    let target = try git_line(s.copy(), ["rev-parse", "--verify", "{remote}^\{commit\}"], "read the deploy branch")
+    let previous = try active(s.copy())
+    let live = try commit_of(previous.copy())
+    if target == live {
+        try stamp_now(s, "update-checked")
+        return
+    }
+    if try git_line(s.copy(), ["merge-base", live.copy(), target.copy()], "compare with the live commit") != live {
+        fail "the live commit {live} isn't on {s.branch}; deploy by hand to resume"
+    }
+    var wanted = false
+    var directory = false
+    for file in try changed(s.copy(), live.copy(), target.copy(), "") {
+        if host_file(file.copy()) { fail "{target} changes {file}; deploy it by hand" }
+        if built_from(file.copy()) { wanted = true }
+        if directory_from(file) { directory = true }
+    }
+    if not wanted {
+        try stamp_now(s, "update-checked")
+        return
+    }
+    let tool = try recorded(s.copy(), "tool-revision", "run the bootstrap to resume")
+    for file in try changed(s.copy(), tool.copy(), target.copy(), "deploy/store/") {
+        if host_file(file.copy()) { fail "{file} changed since the operator tool was built at {tool}; run the bootstrap to resume" }
+    }
+    if try catalog(s.copy(), live.copy()) != try catalog(s.copy(), target.copy()) { fail "{target} changes the catalog format; deploy it by hand" }
+    let stamp = path(s.copy(), "update-at")
+    let t = now()
+    if is_file(stamp.copy()) {
+        let last = i64.parse((try read(stamp.copy())).trim().copy()) ?? 0
+        if last <= t and t - last < UPDATE_GAP {
+            try stamp_now(s, "update-checked")
+            return
+        }
+    }
+    if try git_line(s.copy(), ["rev-parse", "--verify", "HEAD"], "read source revision") != live { fail "the checkout isn't at the live commit; deploy by hand to resume" }
+    if not (try git_line(s.copy(), ["status", "--porcelain", "--untracked-files=no"], "check the checkout")).is_empty() { fail "the checkout has local changes; deploy by hand to resume" }
+    if try optional(path(s.copy(), "deployed-env")) != try env_digest(s.copy()) { fail ".env changed since the last deploy; deploy by hand to resume" }
+    try space(s.copy())
+    try put(stamp, "{t}\n", 0o600)
+    println("Deploying {s.branch} at {target}")
+    try run(git(s.copy(), ["checkout", "--quiet", "--detach", target.copy()]), "check out the new commit")
+    var problem: String? = match deploy(s.copy(), directory) { ok => none, err(e) => some(e) }
+    if problem == none {
+        problem = match serving(s.copy()) { ok => none, err(e) => some("the new revision isn't serving: {e}") }
+    }
+    if let why = problem {
+        let back = rollback(s.copy(), live.copy(), previous.copy())
+        try put(failed, "{target}\n", 0o600)
+        // health reports a failed update at once.
+        try put(path(s.copy(), "update-checked"), String("0\n"), 0o600)
+        if let e = back { fail "{why}; rolling back to {live} failed too: {e}" }
+        fail "{why}; rolled back to {live}"
+    }
+    if let err(e) = prune(s.copy(), "{target}-{s.build}", previous) { eprintln("Store: {e}") }
 }
 
 fn provision(s: Store) ! String {
@@ -522,11 +758,15 @@ fn provision(s: Store) ! String {
     let state = if s.shared { String(SHARED_STATE) } else { String(DEFAULT_STATE) }
     if s.repo != repo or s.state != state { fail "systemd provisioning needs {repo} and {state}" }
     let base = "{s.repo}/deploy/store"
+    let rev = try git_line(s.copy(), ["rev-parse", "--verify", "HEAD"], "read source revision")
     try run(calx([String("build"), String("--release"), String("--cpu"), String("x86-64-v2"), "{base}/store.calx", String("-o"), String("/usr/local/sbin/calcite-store")]), "build Store operator tool")
-    for unit in ["calcite-store.service", "calcite-store-backup.service", "calcite-store-backup.timer"] {
+    try run(calx([String("build"), String("--release"), String("--cpu"), String("x86-64-v2"), "{s.repo}/src/directory/probe_store.calx", String("-o"), String(PROBE)]), "build the signed index probe")
+    // The update command waits for a bootstrap when deploy/store/ moves past this.
+    try put(path(s.copy(), "tool-revision"), "{rev}\n", 0o600)
+    for unit in ["calcite-store.service", "calcite-store-backup.service", "calcite-store-backup.timer", "calcite-store-update.service", "calcite-store-update.timer"] {
         var contents = try read("{base}/{unit}")
         if s.shared {
-            contents = contents.replace(DEFAULT_REPO, repo.copy()).replace(DEFAULT_STATE, state.copy()).replace("[Service]\n", "[Service]\nSlice=calcite.slice\n")
+            contents = contents.replace("{DEFAULT_REPO} {DEFAULT_STATE} ", "{repo} {state} ").replace("[Service]\n", "[Service]\nSlice=calcite.slice\n")
         }
         try put("/etc/systemd/system/{unit}", contents, 0o644)
     }
@@ -534,8 +774,22 @@ fn provision(s: Store) ! String {
     try deploy(s.copy())
 }
 
+// Waits up to `seconds` for another Store operation to let the lock go.
+fn take_lock(file: String, seconds: i64) -> FileLock? ! String {
+    let until = now() + seconds
+    loop {
+        match try_lock(file.copy(), []) {
+            ok(some(found)) => return some(found),
+            ok(none) => {},
+            err(e) => fail "lock Store operations: {e}",
+        }
+        if now() >= until { return none }
+        unsafe { sleep(5000000000) }
+    }
+}
+
 fn execute(argv: List<String>) ! String {
-    if argv.len() < 3 { fail "usage: store.calx REPO STATE init [shared]|dev-keys|render|deploy|up|stop|backup|restore ARCHIVE IDENTITY|health|provision [shared]" }
+    if argv.len() < 3 { fail "usage: store.calx REPO STATE init [shared]|dev-keys|render|deploy|up|stop|backup|restore ARCHIVE IDENTITY|health|update|provision [shared]" }
     if not is_elevated() { fail "run as root (the directory and site containers use separate non-root users)" }
     let repo_arg = argv[0].copy()
     let state = argv[1].copy()
@@ -549,12 +803,19 @@ fn execute(argv: List<String>) ! String {
         try ensure_dir(state.copy(), 0o700)
         try own_by(state.copy(), "0:0")
     }
-    let lock = match try_lock("{state}/operations.lock", []) { ok(some(l)) => l, ok(none) => fail "another Store operation is running", err(e) => fail "lock Store operations: {e}" }
+    // The daily backup and health wait for an update's deploy to finish.
+    let wait: i64 = if argv[2] == "backup" { 7200 } else if argv[2] == "health" { 600 } else { 0 }
+    let held = try take_lock("{state}/operations.lock", wait)
+    let lock = held else {
+        // The timer tries again in 10 minutes.
+        if argv[2] == "update" { return }
+        fail "another Store operation is running"
+    }
     let problem: String? = match operate(repo, state, argv) { ok => none, err(e) => some(e) }
     if let err(e) = lock.release() { fail "release Store operations lock: {e}" }
     if let why = problem { fail why }
     if argv[2] == "provision" {
-        try run(cmd("systemctl", [String("enable"), String("--now"), String("calcite-store.service"), String("calcite-store-backup.timer")]), "enable Store units")
+        try run(cmd("systemctl", [String("enable"), String("--now"), String("calcite-store.service"), String("calcite-store-backup.timer"), String("calcite-store-update.timer")]), "enable Store units")
     }
 }
 
@@ -584,6 +845,7 @@ fn operate(repo: String, state: String, argv: List<String>) ! String {
             try restore(s, argv[3].copy(), argv[4].copy())
         },
         "health" => try health(s),
+        "update" => try update(s),
         _ => fail "unknown Store operation",
     }
 }
