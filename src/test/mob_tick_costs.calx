@@ -24,6 +24,7 @@ import world.attributes.{Wearing, slot_names}
 import world.body.{BodyFacts, EntitySound}
 import world.collision.{Aabb, CollisionBlocks}
 import world.entities.{Entities, EntityTicking, StackSizes}
+import world.entity_data.{MOB_FLAGS, NO_AI_FLAG}
 import world.experience_orb.{Follower}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.living.{LivingFacts, Warding}
@@ -58,6 +59,7 @@ pub fn main() {
     pushing_alone(f, lf, mf)
     pushing_crowd(f, lf, mf)
     pushed_apart_on_trapdoors(f, lf, mf)
+    pushes_across_chunks(f, lf, mf)
 
     let loot = Loot.new(registries.copy())
     effects_by_enchantment(loot)
@@ -103,11 +105,16 @@ struct World {
     stone: u32
     placed: List<(BlockPos, u32)>
     reads: Reads
+    trace: Sender<(i32, i32, i32, i32)>? = none
 }
 
 impl CollisionBlocks for World {
     fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
         self.reads.add()
+        if let log = self.trace {
+            var tx = log.share()
+            tx.send((0, x, y, z))
+        }
         for (at, state) in self.placed {
             if at.x == x and at.y == y and at.z == z {
                 return some(state)
@@ -118,7 +125,13 @@ impl CollisionBlocks for World {
 }
 
 impl EntityTicking for World {
-    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        if let log = self.trace {
+            var tx = log.share()
+            tx.send((1, chunk_x, 0, chunk_z))
+        }
+        return true
+    }
     fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
 }
 
@@ -313,6 +326,56 @@ fn pushed_apart_on_trapdoors(f: Facts, lf: LivingFacts, mf: MobFacts) {
     while es2.tick_next_live(u64.MAX, f, ms, bf, lf, EmptyWear {}, mut w2, -64, false, List<Follower>(), mut sounds2, none) {}
     check(es2.mob(2).living.last_climbable == some((1, 64, 0)), String("the mob on the ladder climbed it"))
     check(es2.mob(2).living.body.vx <= 0.0, "the mob on the ladder isn't pushed away: {es2.mob(2).living.body.vx}")
+}
+
+// An overlapping sleeping player forces the general push path but contributes
+// no impulse. Compare both motion and reads across the negative X boundary.
+fn pushes_across_chunks(f: Facts, lf: LivingFacts, mf: MobFacts) {
+    let ms = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    let box = Aabb { min_x: -0.3, min_y: 64.0, min_z: 0.2, max_x: 0.3, max_y: 65.8, max_z: 0.8 }
+    var reference_reads = List<(i32, i32, i32, i32)>()
+    var velocities = List<(f64, f64)>()
+    for with_player in [true, false] {
+        var w = world_of(f, [])
+        var rx = Receiver<(i32, i32, i32, i32)>()
+        w.trace = some(rx.sender())
+        var es = Entities.new()
+        var players = List<Follower>()
+        if with_player {
+            es.place_player(1, 0.0, 64.0, 0.5)
+            players.push(Follower { id: 1, x: 0.0, y: 64.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, pushable: some(box), sleeping: true })
+        }
+        for id in 2..10 {
+            let x = f64(id - 6) * 0.05
+            var mob = Mob.made(lf, mf, ZOMBIE, 1u32, id, i64(id), x, 64.0, 0.5 + f64(id % 3) * 0.03)
+            mob.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+            es.add_mob(mob)
+        }
+        var sounds = List<EntitySound>()
+        es.begin_tick()
+        w.reads.reset()
+        while es.tick_next_live(u64.MAX, f, ms, bf, lf, EmptyWear {}, mut w, -64, false, players, mut sounds, none) {}
+        var events = List<(i32, i32, i32, i32)>()
+        while let event = rx.next() {
+            events.push(event)
+        }
+        if with_player {
+            reference_reads = events
+        } else {
+            check(w.reads.count() > 0 and events == reference_reads, "changed block or ticking reads at a chunk boundary")
+        }
+        check(es.mob(2).living.body.vx < 0.0 and es.mob(9).living.body.vx > 0.0, "the crowd did not push apart")
+        for id in 2..10 {
+            let mob = es.mob(id)
+            let motion = (mob.living.body.vx, mob.living.body.vz)
+            if with_player {
+                velocities.push(motion)
+            } else {
+                check(motion == velocities[usize.wrap(id - 2)], "changed push order for mob {id} at a chunk boundary")
+            }
+        }
+    }
 }
 
 // A stack of `item` with each of `enchantments` at level 1.

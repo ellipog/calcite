@@ -745,3 +745,79 @@ int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t
 | `book` | `bytes` | Um livro escrito como composto NBT sem nome com written_book_content. As páginas são enviadas como fornecidas. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_selected_slot
+
+O slot da barra rápida que o jogador tem selecionado no momento (0 a 8, igual aos slots da barra rápida de `player_inventory`).
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 198 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+
+Resultado: `u32`. O índice do slot selecionado na barra rápida, de 0 a 8.
+
+## player_ban_create
+
+Cria um banimento após um comando global ou callback agendado bem-sucedido. Um banimento ativo ou outra alteração pendente para o jogador retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | global | `moderation` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID do jogador. |
+| `name` | `str` | O nome do jogador. |
+| `expires` | `i64` | Vencimento em milissegundos Unix ou zero para um banimento permanente. O prazo salvo é arredondado para cima até o segundo inteiro. |
+| `reason` | `str` | Motivo do banimento ou uma string vazia para usar o motivo padrão. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_ban_read
+
+Lê o banimento ativo durante um comando global ou callback agendado, sem incluir alterações pendentes. Retorna `not_found` se não houver banimento ativo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | global | `moderation` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID do jogador. |
+
+Resultado: `bytes`. Um composto NBT com as strings `entry`, `name` e `source`, `created` em milissegundos Unix, e os campos opcionais `expires` em milissegundos Unix e `reason`. A string `entry` só é válida até o servidor reiniciar.
+
+## player_ban_pardon
+
+Remove o banimento após um comando global ou callback agendado bem-sucedido apenas se a mesma entrada ainda estiver ativa. Retorna `not_found` se não houver banimento ativo e `conflict` se a entrada mudou ou houver outra alteração pendente.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | global | `moderation` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID do jogador. |
+| `entry` | `str` | A string `entry` retornada por `player_ban_read`. |
+
+Retorna 0 se a operação for bem-sucedida.

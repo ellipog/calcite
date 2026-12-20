@@ -24,10 +24,10 @@ import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, journal_bytes, prepare, proto_of, saved_of}
 import server.chunks.{Next}
 import server.configuration.{Configuration}
-import server.i18n.{Locale, plugin_fault_fuel, plugin_fault_time}
+import server.i18n.{Locale, ParkEvent, ParkFailure, plugin_fault_fuel, plugin_fault_time}
 import server.level.{Level}
 import server.link.{Link}
-import server.log.{Entry}
+import server.log.{Entry, Look}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World, block_states}
 import server.properties.{ServerProperties}
@@ -54,9 +54,9 @@ import world.light.{LightStates}
 import world.modes.{GameType}
 import world.pos.{BlockPos, ChunkPos}
 import worldgen.biome_manager.{Zoom}
-import worldgen.density.{data_json}
+import worldgen.density.{DensitySource, data_json}
 import worldgen.flat_gen.{FlatGen}
-import worldgen.generator.{GenSetup, RegistryGenTables, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult, Worker}
+import worldgen.generator.{GenSetup, Job, Made, Parked, RegistryGenTables, TerrainHook, TerrainJob, TerrainProvider, TerrainRegistries, TerrainResult, Worker, parked_data}
 import worldgen.region.{Region}
 import worldgen.scheduler.{Saved, scheduler_for}
 import worldgen.terrain.{air_filled}
@@ -351,7 +351,6 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     put(mut low, 257, 2)
     let valid = abi.worldgen_section_write(ctx, -4, low)
     _ = abi.log(ctx, 1, "writes {wide} {valid}")
-    // Ignore the rejected write. The host must still discard both sections.
     return 0
 }
 "#
@@ -414,7 +413,7 @@ impl TerrainProvider for Ordered {
     fn draining(self) -> bool { return self.inner.value.draining() }
     fn active(self) -> bool { return true }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
         if z == 0 and x == 0 and self.reverse {
             var rx = self.committed.value.share()
             let keep = rx.sender()
@@ -423,7 +422,7 @@ impl TerrainProvider for Ordered {
             assert(unsafe { rx.wait_for(30000000000u64) } == some(true), "missing release")
             _ = keep
         }
-        let result = self.inner.value.dispatch(x, z, states, mut chunk)
+        let result = self.inner.value.dispatch(x, z, states, mut chunk, density, registries)
         if z == 0 and x == 0 and not self.reverse {
             var signal = self.ready.value.sender()
             signal.send(true)
@@ -910,7 +909,7 @@ impl TerrainProvider for Blocked {
     fn draining(self) -> bool { return self.inner.value.draining() }
     fn active(self) -> bool { return true }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
         var hold = self.hold.value.share()
         if hold.next() != none {
             var signal = self.ready.value.sender()
@@ -918,7 +917,7 @@ impl TerrainProvider for Blocked {
             var release = self.release.value.share()
             assert(unsafe { release.wait_for(30000000000u64) } == some(true), "callback stranded")
         }
-        return self.inner.value.dispatch(x, z, states, mut chunk)
+        return self.inner.value.dispatch(x, z, states, mut chunk, density, registries)
     }
 }
 
@@ -1538,6 +1537,12 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
         }
     }
     terrain_server_halt(mut server, net)
+    for e in server.take_logs() {
+        if let Look.Park(p) = e.look {
+            if let ParkEvent.CloseLost = p.event { panic("flat halt lost a partial save: {e.message}") }
+            if let ParkFailure.Closed = p.failure { panic("flat halt parked after I/O closed: {e.message}") }
+        }
+    }
     if live {
         var region = RegionStorage.new("{dir}/region", false)
         let pos = ChunkPos { x: 32, z: 0 }
@@ -1993,15 +1998,18 @@ fn custom_run(path: String, flat: GenSetup, ctx: ChunkContext, hook: own Shared<
     }
 }
 
-// Writes the chunk through the world's codec, custom states included, and
-// reads it back.
-fn saved_back(path: String, pos: ChunkPos, chunk: Chunk, ctx: ChunkContext) -> Chunk {
+fn save_data(path: String, pos: ChunkPos, data: own ChunkData, ctx: ChunkContext) {
     make_dir_all(path.copy())!
     var region = RegionStorage.new(path.copy(), false)
     var lines = List<Entry>()
-    let data = ChunkData.generated(ctx.format, pos, chunk.copy(), ChunkRest.empty(24))
     region.write([(pos, some(encode_tag(data.write(ctx.format)!, Compression.Deflate)))], 0, mut lines)!
     region.close()!
+}
+
+// Writes the chunk through the world's codec, custom states included, and
+// reads it back.
+fn saved_back(path: String, pos: ChunkPos, chunk: Chunk, ctx: ChunkContext) -> Chunk {
+    save_data(path.copy(), pos, ChunkData.generated(ctx.format, pos, chunk, ChunkRest.empty(24)), ctx)
     return reopened(path, pos, ctx)
 }
 
@@ -2028,8 +2036,8 @@ fn custom_noise(setup: GenSetup) {
         }
         noise.inline_settings = some(Json.Object(members))
         match Worker.new(data.value.copy(), noise) {
-            ok(_) => assert(key == "", "accepted {key} state 65536"),
-            err(e) => assert(key != "" and e.contains(key) and e.contains("65536"), "unexpected noise error: {e}"),
+            ok(_) => {},
+            err(e) => panic("unexpected {key} noise error: {e}"),
         }
     }
 }
@@ -2054,25 +2062,23 @@ fn custom_features(dir: String, setup: GenSetup, ctx: ChunkContext, hook: Shared
     let ore = String(#"{"type":"minecraft:ore","targets":[{"target":{"predicate_type":"minecraft:always_true"},"state":STATE}],"size":8,"discard_chance_on_air_exposure":0}"#)
     let simple = String(#"{"type":"minecraft:simple_block","to_place":STATE}"#)
     let derived = simple.replace("STATE", #"{"type":"minecraft:randomized_int","source":STATE,"property":"b","values":140}"#)
-    for (feature, fits) in [(fill.copy(), true), (derived.copy(), true), (fill, false), (ore, false), (simple, false)] {
-        let state = if fits { String(WIDE_STATE).replace("140", "139") } else { String(WIDE_STATE) }
-        let placed = String(#"{"feature":FEATURE,"placement":[]}"#).replace("FEATURE", feature.replace("STATE", state))
+    for (index, feature) in [fill.copy(), derived, fill, ore, simple].enumerate() {
+        let state = if index < 2 { String(WIDE_STATE).replace("140", "139") } else { String(WIDE_STATE) }
+        let placement = if index == 1 or index == 4 { #"[{"type":"minecraft:fixed_placement","positions":[[0,-54,0]]}]"# } else { "[]" }
+        let placed = String(#"{"feature":FEATURE,"placement":PLACEMENT}"#).replace("FEATURE", feature.replace("STATE", state)).replace("PLACEMENT", placement)
         var pack = files.copy()
         pack.push(("data/ridge/worldgen/placed_feature/test.json", Place.Bytes(placed.to_bytes())))
         gen.data = some(Shared(Data.new([jar.copy()], pack)))
-        match Worker.new(gen.data!.value.copy(), gen) {
-            ok(_) => {
-                assert(fits, "accepted wide feature: {placed}")
-                let computed = feature == derived
-                let (chunks, lines) = custom_run("{dir}/b20-{computed}", gen, ctx, some(hook.copy()))
-                assert(chunks[0].block(0, -64, 0) == 1 and chunks[0].block(0, -62, 0) == STATE_COUNT, "lost provider floor or marker: {lines}")
-                if computed {
-                    assert(lines.join(" ").contains("65536"), "missing computed state error: {lines}")
-                } else {
-                    assert(lines.is_empty() and chunks[0].block(0, -54, 0) == 65535, "placed fill lost: {lines}")
-                }
-            },
-            err(e) => assert(not fits and e.contains("65536"), "unexpected feature error: {e}"),
+        let (chunks, lines) = custom_run("{dir}/b20-{index}", gen, ctx, some(hook.copy()))
+        assert(lines.is_empty() and chunks.contains(0), "B20 feature {index}: {lines}")
+        let chunk = chunks[0].copy()
+        if index != 3 {
+            assert(chunk.block(0, -64, 0) == 1 and chunk.block(0, -62, 0) == STATE_COUNT, "B20 feature {index}: lost provider floor or marker: {lines}")
+            let expected = if index == 0 { 65535u32 } else { 65536u32 }
+            assert(chunk.block(0, -54, 0) == expected, "B20 feature {index}: lost placed state")
+        }
+        if index == 1 or index == 4 {
+            assert(chunk.block(0, -63, 0) == 65535 and chunk.block(0, -64, 0) == 1)
         }
     }
 
@@ -2082,11 +2088,11 @@ fn custom_features(dir: String, setup: GenSetup, ctx: ChunkContext, hook: Shared
     var r = Region.new(facts, 0, 0, [air_filled(-64, 16)], zoom, 0, 63, AnyRandom.of(true, 0))
     r.chunk_reach = 0
     r.journal = some([])
-    let height = r.get_height(facts, WORLD_SURFACE, 0, 0)!
-    assert(not r.set_block(facts, 0, -54, 0, 65536, 2))
-    r.set_section(facts, 0, -54, 0, 65537)
-    assert(r.logged.len() == 2 and r.journal!.is_empty() and r.dirty_chunks == 0)
-    assert(r.chunks[0].non_air[0] == 0 and r.chunks[0].filled.states.is_empty() and r.get_height(facts, WORLD_SURFACE, 0, 0)! == height)
+    assert(r.set_block(facts, 0, -54, 0, 65536, 2))
+    r.set_section(facts, 1, -54, 0, 65535)
+    assert(r.logged.is_empty() and r.journal!.len() == 2 and r.dirty_chunks != 0)
+    assert(r.chunks[0].non_air[0] == 2 and r.chunks[0].filled.is_wide() and r.get_height(facts, WORLD_SURFACE, 0, 0)! == -53)
+    assert(r.section_state(facts, 0, -54, 0)! == 65536 and r.section_state(facts, 1, -54, 0)! == 65535)
 }
 
 pub fn custom_plugins(dir: String) {
@@ -2112,18 +2118,15 @@ pub fn custom_world(host: PluginHost, setup: GenSetup, regs: Shared<Registries>)
     return (flat, ctx)
 }
 
-fn custom_states(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Registries>, type_id: i32) {
-    custom_plugins(dir)
-    let settings = Settings {
-        dir: "{dir}/plugins", cache: builds.cache_at("{dir}/cache"), reports: "{dir}/reports", universe: dir.copy(),
-        compile_source: true, trusted_source: ["ridge"], calx: builds.calx.copy(), live_terrain: true, fault_limit: 40,
-    }
+fn custom_states(dir: String, settings: own Settings, setup: GenSetup, regs: Shared<Registries>, type_id: i32, native: bool) {
     var host = terrain_host(settings, regs)
     if host.load_order != ["ridge"] { panic("custom provider did not load: {host.take_notices()}") }
     let (given, ctx) = custom_world(host, setup, regs)
     var flat = given
-    custom_noise(flat)
-    custom_features(dir, flat, ctx, host.terrain_hook(0, 3, type_id, flat.seed, -64, 384)!)
+    if native {
+        custom_noise(flat)
+        custom_features(dir, flat, ctx, host.terrain_hook(0, 3, type_id, flat.seed, -64, 384)!)
+    }
     let snow_id = usize.wrap(setup.blocks.id_named("minecraft:snow")!)
     let snow = first_states()[snow_id] + default_offsets()[snow_id]
     let origin = ChunkPos { x: 0, z: 0 }
@@ -2158,9 +2161,8 @@ fn custom_states(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Regi
     _ = control.set_block(ctx.table, 0, -48, 0, 65536)
     let control_back = saved_back("{dir}/b18-codec", origin, control, ctx)
     assert(control.block(0, -48, 0) == 65536 and control_back.block(0, -48, 0) == 65536, "codec control: {control.block(0, -48, 0)} and {control_back.block(0, -48, 0)}")
-    flat.flat = some(FlatGen { layers: [1] })
     let wide_hook = host.terrain_hook(2, 3, type_id, flat.seed, -64, 384)!
-    let (wide_chunks, wide_lines) = custom_run("{dir}/b18", flat, ctx, some(wide_hook))
+    let (wide_chunks, wide_lines) = custom_run("{dir}/b18", flat, ctx, some(wide_hook.copy()))
     host.collect_terrain()
     var writes = List<String>()
     for notice in host.take_notices() {
@@ -2168,15 +2170,38 @@ fn custom_states(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Regi
     }
     assert(wide_chunks.contains(0), "B18 lost chunk (0,0): {wide_lines}")
     let center = wide_chunks[0].copy()
-    let (wide, wide_marker, high, high_marker) = (center.block(0, -48, 0), center.block(1, -48, 0), center.block(0, -63, 0), center.block(1, -63, 0))
-    let wide_back = saved_back("{dir}/b18-saved", origin, center, ctx)
-    let (wide_reopened, high_reopened) = (wide_back.block(0, -48, 0), wide_back.block(0, -63, 0))
-    let seen = "writes {writes}, (0,-48,0) {wide}, (1,-48,0) {wide_marker}, (0,-63,0) {high}, (1,-63,0) {high_marker}, reopened {wide_reopened} and {high_reopened}, faults {host.plugins[0].guard.faults}"
-    println("B18: {seen}; lines {wide_lines}")
-    assert(wide_lines.is_empty() and writes == ["writes -1 0"] and host.plugins[0].guard.faults == 1, "B18: {seen}; {wide_lines}")
-    assert(wide == 0 and high == 0 and wide_marker == 0 and high_marker == 0 and wide_reopened == 0 and high_reopened == 0, "B18 partial commit: {seen}")
-    assert(wide_back.block(1, -48, 0) == 0 and wide_back.block(1, -63, 0) == 0 and center.block(0, -64, 0) == 1, "B18 persisted markers or lost vanilla floor")
+    assert(wide_lines.is_empty() and writes == ["writes 0 0"] and host.plugins[0].guard.faults == 0, "B18: writes {writes}, faults {host.plugins[0].guard.faults}, lines {wide_lines}")
+    assert_wide_markers(center, snow, "decorated")
+    let partial = "{dir}/b18-partial"
+    var setup_with_hook = flat.copy()
+    setup_with_hook.terrain_hook = some(wide_hook)
+    var worker = Worker.new(flat.data!.value.copy(), setup_with_hook)!
+    let quarts: List<i32> = [i32.wrap(ctx.format.plains); usize.wrap(ctx.sections) * 64]
+    var around = List<Shared<List<i32>>>()
+    for _ in 0..9 { around.push(Shared(quarts.copy())) }
+    let Made.Terrain(_, _, made, terrain_lines) = worker.run(Job.Terrain(TerrainJob { x: 0, z: 0, beard: none, biomes: around })) else panic("B18 could not make terrain to park")
+    assert(terrain_lines.is_empty(), "B18 terrain: {terrain_lines}")
+    let parked = Parked { x: 0, z: 0, made: made, biomes: quarts, structures: Tag.Compound(JavaHashMap<String, Tag>()), decorated: false }
+    save_data(partial.copy(), origin, parked_data(ctx.format, ctx.table, parked), ctx)
+    var disk = RegionStorage.new(partial.copy(), false)
+    var lines = List<Entry>()
+    let ChunkRead.Stored(stored) = disk.read_chunk(origin, mut lines) else panic("B18 missing partial save: {lines}")
+    disk.close()!
+    let Saved.Terrain(part) = saved_of(ctx, origin, stored).0 else panic("B18 did not save a terrain-stage chunk")
+    assert(part.status == ctx.format.part_way_status(false))
+    let (resumed, resume_lines) = custom_run(partial, flat, ctx, none)
+    assert(resume_lines.is_empty() and resumed.contains(0), "B18 partial restart: {resume_lines}")
+    assert_wide_markers(resumed[0], snow, "partial restart")
+    let wide_back = saved_back("{dir}/b18-saved", origin, resumed[0], ctx)
+    assert_wide_markers(wide_back, snow, "final reopen")
     host.shutdown()
+}
+
+fn assert_wide_markers(chunk: Chunk, snow: u32, stage: str) {
+    let states = (chunk.block(0, -48, 0), chunk.block(1, -48, 0), chunk.block(0, -63, 0), chunk.block(1, -63, 0))
+    assert(states == (65536u32, 2u32, 65535u32, 2u32), "B18 {stage}: {states}")
+    assert(chunk.block(0, -64, 0) == 1 and chunk.block(5, -62, 7) == snow, "B18 {stage}: lost floor or snow decoration")
+    assert(chunk.height(WORLD_SURFACE, 0, 0) == -47, "B18 {stage}: world surface {chunk.height(WORLD_SURFACE, 0, 0)}")
 }
 
 struct JobsEnv {
@@ -2376,7 +2401,13 @@ pub fn run_jobs_flat() {
     live.bind_registries(regs)
     flat_server("{dir}/flat", setup, regs, live, true)
     flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
-    custom_states("{dir}/custom-states", builds, setup, regs, type_id)
+    let path = "{dir}/custom-states"
+    custom_plugins(path)
+    let custom = Settings {
+        dir: "{path}/plugins", cache: builds.cache_at("{path}/cache"), reports: "{path}/reports", universe: path.copy(),
+        compile_source: true, trusted_source: ["ridge"], calx: builds.calx.copy(), live_terrain: true, fault_limit: 40,
+    }
+    custom_states(path, custom, setup, regs, type_id, true)
 }
 
 // The ridge provider's WASM builds `run_jobs_wasm` loads, by file name: the provider itself, one
@@ -2395,7 +2426,7 @@ fn wasm_sources() -> List<(str, String)> {
     }
 "#
     let spin = ridge.replace(logs, "{looping}\n{logs}")
-    return [("ridge", ridge), ("ridge_faults", sources[4].1.copy()), ("ridge_spin", spin)]
+    return [("ridge", ridge), ("ridge_faults", sources[4].1.copy()), ("ridge_spin", spin), ("ridge_wide", String(CUSTOM_PROVIDER))]
 }
 
 // Builds the WASM providers with `calx` into `out`, working in `dir`.
@@ -2432,8 +2463,9 @@ pub fn wasm_builds(dir: String, builds: Builds, sources: List<(str, String)> = [
 pub fn wasm_fixture(dir: String, builds: Builds, wasm: String, name: str) -> Settings {
     make_dir_all("{dir}/plugins")!
     copy("{wasm}/{name}.wasm", "{dir}/plugins/ridge.wasm")!
-    write_text("{dir}/plugins/ridge.toml", "id = \"ridge\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
-    write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\n[plugins.valley]\ngrant = [\"providers\"]\n")!
+    let grants = if name == "ridge_wide" { #""providers", "registries""# } else { #""providers""# }
+    write_text("{dir}/plugins/ridge.toml", "id = \"ridge\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{grants}]\n")!
+    write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [{grants}]\n[plugins.valley]\ngrant = [\"providers\"]\n")!
     return Settings {
         dir: "{dir}/plugins", cache: builds.cache_at("{dir}/cache"), reports: "{dir}/reports", universe: dir.copy(),
         compile_source: true, calx: builds.calx.copy(), live_terrain: true, fault_limit: 40,
@@ -2681,4 +2713,6 @@ pub fn run_jobs_wasm() {
     wasm_panics("{dir}/panics", builds, wasm, setup, ctx, regs, type_id)
     wasm_epoch("{dir}/epoch", builds, wasm, setup, ctx, regs, type_id)
     wasm_forced("{dir}/forced", builds, wasm, setup, ctx, regs, type_id)
+    let wide = "{dir}/wasm-wide"
+    custom_states(wide, wasm_fixture(wide, builds, wasm, "ridge_wide"), setup, regs, type_id, false)
 }

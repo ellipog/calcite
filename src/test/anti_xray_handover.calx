@@ -1,0 +1,356 @@
+/// Checks, on a server with a client, anti-xray (D2490) as a section leaves a player's near cube
+/// along y, and as blocks are uncovered. In a sealed block of stone a shaft runs up from a section
+/// with two diamonds round a corner off it, which no line from the shaft reaches.
+///
+/// - `shaft`: the player climbs the shaft a section up, the diamonds' section leaving their cube:
+///   the reach, walked from there, still has it, and it's shown.
+/// - `uncover_far`: a block covering a diamond is taken away in the dark, far from the player and
+///   out of their sight, as a plank that burns: the diamond isn't sent as it is.
+/// - `uncover_near`: one beside the player at the shaft's foot is taken away, as they'd break it:
+///   the diamond is sent as it is at once, in the ticks it takes printed.
+/// - `uncover_normal`: as `uncover_far` with ray tracing off: everything uncovered is sent as it
+///   is to everyone who has its chunk, so the diamond is.
+/// - `fire_normal`: with ray tracing off, a plank covering a diamond set alight where fire can't
+///   stay, so it's fire and then air in the one tick: the diamond is sent as it is in that tick.
+/// - `fire_ray`: the same with ray tracing on, far from the player: a diamond left in the dark
+///   isn't sent, one where the sky lights the place beside it is.
+/// - `water_front`: the player at the shaft's foot sees the diamond beside it once the stone
+///   between is broken; water flows in front of it and away again, which no line stops at: it
+///   stays shown, never hidden again.
+/// - `leave_unseen`: the player at the shaft's foot goes on top of the stone block, far above:
+///   the foot's section leaves their cube while the reach's last walk, from the foot, still has
+///   it, and from on top, the shafts capped, it's out of their sight. The diamonds round the
+///   corner, which no line reached, aren't shown.
+/// - `back_in_grace`: the player in the shaft, the diamonds' section in their cube and the
+///   diamonds out of their sight, goes on top, so it leaves the cube while the reach still has it,
+///   and within its grace into the passage beside them, where a line reaches one: it's sent as it
+///   is, not taken as shown already.
+module test.anti_xray_handover
+
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, one_player, stopped}
+import world.anti_xray.{Settings}
+import world.blocks.{default_offsets, first_states}
+
+// The diamonds, round a corner off the shaft at y 24.
+const ORES: [(i32, i32, i32); 2] = [(11, 24, 12), (12, 24, 11)]
+
+// The default state of the block `name`.
+fn state(name: str) -> i32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i32.wrap(first_states()[i] + default_offsets()[i])
+        }
+    }
+    panic("anti_xray_handover: no block {name}")
+}
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("anti_xray_handover: {what}")
+    }
+}
+
+// Each block the client was sent by a block or section update since `from`, in order: its place
+// and state.
+fn updates(rig: Rig, at: usize, from: usize) -> List<(i32, i32, i32, i32)> {
+    var out = List<(i32, i32, i32, i32)>()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in from..raw.len() {
+        let (id, body) = raw[i].copy()
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body)
+        if name == "block_update" {
+            let u = ClientboundBlockUpdate.read(mut r)!
+            out.push((u.pos.x, u.pos.y, u.pos.z, u.state))
+        } else if name == "section_blocks_update" {
+            let u = ClientboundSectionBlocksUpdate.read(mut r)!
+            let sx = i32.wrap(u.section >> 42)
+            let sy = i32.wrap((u.section << 44) >> 44)
+            let sz = i32.wrap((u.section << 22) >> 42)
+            for k in 0..u.blocks.len() {
+                let b = u.blocks[k]
+                let place = i32.wrap(b & 4095)
+                out.push((sx * 16 + ((place >> 8) & 15), sy * 16 + (place & 15), sz * 16 + ((place >> 4) & 15), i32.wrap(b >> 12)))
+            }
+        }
+    }
+    return out
+}
+
+fn seen(rig: Rig, at: usize) -> usize {
+    if let raw = rig.clients[at].play_bytes {
+        return raw.len()
+    }
+    return 0
+}
+
+// Whether the client was sent a diamond as it is since `from`.
+fn shown(rig: Rig, at: usize, from: usize, ore: i32) -> bool {
+    for (ox, oy, oz) in ORES {
+        if shown_at(rig, at, from, ore, ox, oy, oz) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the client was sent the block at ox, oy, oz as `ore` since `from`.
+fn shown_at(rig: Rig, at: usize, from: usize, ore: i32, ox: i32, oy: i32, oz: i32) -> bool {
+    for (x, y, z, st) in updates(rig, at, from) {
+        if x == ox and y == oy and z == oz and st == ore {
+            return true
+        }
+    }
+    return false
+}
+
+// The player teleported to x, y, z, accepting it and the chunks sent them.
+fn go(rig: mut Rig, at: usize, x: f64, y: f64, z: f64) {
+    rig.console("tp Bot {x} {y} {z}")
+    rig.accept_pending(at)
+    rig.send(at, chunks_received())
+    rig.tick()
+    rig.server.wait_rays_for_test()
+}
+
+fn ticks(rig: mut Rig, at: usize, n: i32) {
+    for _ in 0..n {
+        rig.send(at, chunks_received())
+        rig.tick()
+        rig.server.wait_rays_for_test()
+    }
+}
+
+// A server with ray tracing on, the stone block built and the player in the shaft at y 72, sent
+// the block's chunk again as a packet hides it; with the diamond's state.
+fn built(name: str) -> (Rig, usize, i32) {
+    return built_with(name, true)
+}
+
+// As `built`, with ray tracing on where `ray`, else anti-xray as it is without it.
+fn built_with(name: str, ray: bool) -> (Rig, usize, i32) {
+    var v = load_vanilla_data()
+    v.world.settings.anti_xray = Settings.parse_rays(true, String(""), ray)
+    let rsa = RsaKey.generate(1024)
+    let (made, a) = one_player(v, rsa, String(name), String("Bot"), true)
+    var rig = made
+    rig.clients[a].play_bytes = some(List<(i32, List<u8>)>())
+    rig.console(String("gamemode creative Bot"))
+    let ore = state("diamond_ore")
+    // The block: stone from y 10 to 100 over the chunk, a shaft up x 8, z 8 from y 20 to 92, a
+    // passage off it at y 24 east then north round a corner to the diamonds, and a sealed pocket
+    // at 3, 88, 3.
+    rig.console(String("fill 0 10 0 15 100 15 minecraft:stone"))
+    rig.console(String("fill 8 20 8 8 92 8 minecraft:air"))
+    rig.console(String("fill 9 24 8 11 24 8 minecraft:air"))
+    rig.console(String("fill 11 24 9 11 24 11 minecraft:air"))
+    rig.console(String("fill 12 24 10 12 24 10 minecraft:air"))
+    rig.console(String("setblock 11 24 12 minecraft:diamond_ore"))
+    rig.console(String("setblock 12 24 11 minecraft:diamond_ore"))
+    rig.console(String("fill 3 88 3 4 89 4 minecraft:air"))
+    // Two diamonds in the stone: one far down, at 3, 30, 12, and one beside the shaft's foot, at
+    // 6, 21, 8, a block of stone between it and the shaft.
+    rig.console(String("setblock 3 30 12 minecraft:diamond_ore"))
+    rig.console(String("setblock 6 21 8 minecraft:diamond_ore"))
+    // Two diamonds each covered by a plank over a sealed pocket, where fire can't stay, so the
+    // plank set alight is fire and then air in the one tick: at 3, 50, 12, the plank's place
+    // left dark, and at 12, 50, 3, under a shaft open to the sky, which lights it.
+    rig.console(String("setblock 3 50 12 minecraft:diamond_ore"))
+    rig.console(String("setblock 3 49 13 minecraft:air"))
+    rig.console(String("setblock 3 50 13 minecraft:oak_planks"))
+    rig.console(String("setblock 12 50 3 minecraft:diamond_ore"))
+    rig.console(String("setblock 12 49 4 minecraft:air"))
+    rig.console(String("setblock 12 50 4 minecraft:oak_planks"))
+    rig.console(String("fill 12 51 4 12 100 4 minecraft:air"))
+    ticks(mut rig, a, 5)
+    // Away, so the chunk's forgotten, and into the shaft, so it's sent again as a packet hides it.
+    go(mut rig, a, 400.5, 80.0, 400.5)
+    ticks(mut rig, a, 10)
+    go(mut rig, a, 8.5, 72.0, 8.5)
+    ticks(mut rig, a, 60)
+    return (rig, a, ore)
+}
+
+fn shaft() {
+    let (made, a, ore) = built("anti_xray_handover_shaft")
+    var rig = made
+    let from = seen(rig, a)
+    // Up the shaft a section: the reach walked from there has the diamonds' section still.
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(shown(rig, a, from, ore), String("the diamonds' section the reach has from up the shaft wasn't shown"))
+    stopped(mut rig)
+    println("ok shaft")
+}
+
+fn uncover_far() {
+    let (made, a, ore) = built("anti_xray_handover_uncover_far")
+    var rig = made
+    let from = seen(rig, a)
+    // The stone beside the far diamond gone, the place it leaves sealed and dark: as a plank that
+    // burns out of everyone's sight.
+    rig.console(String("setblock 3 30 13 minecraft:air"))
+    ticks(mut rig, a, 40)
+    check(not shown_at(rig, a, from, ore, 3, 30, 12), String("a diamond uncovered in the dark far from the player was sent as it is"))
+    stopped(mut rig)
+    println("ok uncover_far")
+}
+
+fn uncover_near() {
+    let (made, a, ore) = built("anti_xray_handover_uncover_near")
+    var rig = made
+    go(mut rig, a, 8.5, 20.0, 8.5)
+    ticks(mut rig, a, 40)
+    let from = seen(rig, a)
+    // The stone between the shaft's foot and the diamond beside it broken, as the player would.
+    rig.console(String("setblock 7 21 8 minecraft:air"))
+    var waited = -1
+    for t in 0..60 {
+        if shown_at(rig, a, from, ore, 6, 21, 8) {
+            waited = t
+            break
+        }
+        ticks(mut rig, a, 1)
+    }
+    println("uncover_near: the diamond was sent as it is after {waited} ticks")
+    check(waited >= 0 and waited <= 1, String("a diamond the player uncovered beside them wasn't sent as it is at once"))
+    stopped(mut rig)
+    println("ok uncover_near")
+}
+
+fn uncover_normal() {
+    let (made, a, ore) = built_with("anti_xray_handover_uncover_normal", false)
+    var rig = made
+    let from = seen(rig, a)
+    rig.console(String("setblock 3 30 13 minecraft:air"))
+    ticks(mut rig, a, 5)
+    check(shown_at(rig, a, from, ore, 3, 30, 12), String("with ray tracing off, a diamond uncovered in the dark far from the player wasn't sent as it is"))
+    stopped(mut rig)
+    println("ok uncover_normal")
+}
+
+// The state the client was last sent at x, y, z since `from`, or -1.
+fn last_at(rig: Rig, at: usize, from: usize, ox: i32, oy: i32, oz: i32) -> i32 {
+    var last = -1
+    for (x, y, z, st) in updates(rig, at, from) {
+        if x == ox and y == oy and z == oz {
+            last = st
+        }
+    }
+    return last
+}
+
+fn fire_normal() {
+    let (made, a, ore) = built_with("anti_xray_handover_fire_normal", false)
+    var rig = made
+    let from = seen(rig, a)
+    rig.console(String("setblock 3 50 13 minecraft:fire"))
+    ticks(mut rig, a, 1)
+    let burned = last_at(rig, a, from, 3, 50, 13)
+    println("fire_normal: the plank's place was sent as state {burned}")
+    check(burned == 0, String("the plank set alight wasn't sent as air in the tick"))
+    check(shown_at(rig, a, from, ore, 3, 50, 12), String("with ray tracing off, a diamond a plank burning to air in one tick uncovered wasn't sent as it is in that tick"))
+    stopped(mut rig)
+    println("ok fire_normal")
+}
+
+fn fire_ray() {
+    let (made, a, ore) = built("anti_xray_handover_fire_ray")
+    var rig = made
+    let from = seen(rig, a)
+    rig.console(String("setblock 3 50 13 minecraft:fire"))
+    rig.console(String("setblock 12 50 4 minecraft:fire"))
+    ticks(mut rig, a, 5)
+    check(last_at(rig, a, from, 3, 50, 13) == 0 and last_at(rig, a, from, 12, 50, 4) == 0, String("the planks set alight weren't sent as air"))
+    check(not shown_at(rig, a, from, ore, 3, 50, 12), String("with ray tracing on, a diamond left in the dark far from the player was sent as it is"))
+    check(shown_at(rig, a, from, ore, 12, 50, 3), String("with ray tracing on, a diamond a burned plank uncovered under the open sky wasn't sent as it is"))
+    stopped(mut rig)
+    println("ok fire_ray")
+}
+
+fn water_front() {
+    let (made, a, ore) = built("anti_xray_handover_water_front")
+    var rig = made
+    go(mut rig, a, 8.5, 20.0, 8.5)
+    ticks(mut rig, a, 40)
+    let before = seen(rig, a)
+    rig.console(String("setblock 7 21 8 minecraft:air"))
+    ticks(mut rig, a, 5)
+    check(shown_at(rig, a, before, ore, 6, 21, 8), String("the diamond the player uncovered beside them wasn't shown"))
+    let from = seen(rig, a)
+    // Water in front of it, flowing, and gone again.
+    rig.console(String("setblock 7 21 8 minecraft:water"))
+    ticks(mut rig, a, 20)
+    rig.console(String("setblock 7 21 8 minecraft:air"))
+    ticks(mut rig, a, 40)
+    let last = last_at(rig, a, from, 6, 21, 8)
+    println("water_front: the diamond was last sent as state {last} since the water came")
+    check(last == -1 or last == ore, String("the diamond behind water that came and went was hidden again"))
+    stopped(mut rig)
+    println("ok water_front")
+}
+
+fn leave_unseen() {
+    let (made, a, ore) = built("anti_xray_handover_leave_unseen")
+    var rig = made
+    // The sky shaft at x 12, z 4 capped where it meets the top section: open, it links that
+    // section's floor down to the main shaft's sections, which the reach goes by side to side.
+    rig.console(String("fill 12 96 4 12 100 4 minecraft:stone"))
+    go(mut rig, a, 8.5, 20.0, 8.5)
+    ticks(mut rig, a, 40)
+    let from = seen(rig, a)
+    // On top, past the foot's section's grace.
+    go(mut rig, a, 8.5, 101.0, 8.5)
+    ticks(mut rig, a, 80)
+    check(not shown(rig, a, from, ore), String("the diamonds round the corner, never in sight, were shown as the foot's section left the cube"))
+    stopped(mut rig)
+    println("ok leave_unseen")
+}
+
+fn back_in_grace() {
+    let (made, a, ore) = built("anti_xray_handover_back_in_grace")
+    var rig = made
+    // The sky shaft capped, as in `leave_unseen`, and the passage's north leg two high, so a
+    // player can stand in it with a line to the diamond at 11, 24, 12.
+    rig.console(String("fill 12 96 4 12 100 4 minecraft:stone"))
+    rig.console(String("fill 11 25 9 11 25 11 minecraft:air"))
+    ticks(mut rig, a, 40)
+    let from = seen(rig, a)
+    // On top: the diamonds' section leaves the cube while the last walk, from the shaft, has it.
+    go(mut rig, a, 8.5, 101.0, 8.5)
+    ticks(mut rig, a, 5)
+    check(not shown(rig, a, from, ore), String("the diamonds were shown as their section left the cube"))
+    // Back within its grace, into the passage. The watch's steps run on threads the ticks don't
+    // wait for, so it's given up to 200 ticks; taken as shown already, it's never sent.
+    go(mut rig, a, 11.5, 24.0, 9.5)
+    var waited = 0
+    while waited < 200 and not shown_at(rig, a, from, ore, 11, 24, 12) {
+        ticks(mut rig, a, 1)
+        waited += 1
+    }
+    println("back_in_grace: the diamond was sent after {waited} ticks")
+    check(shown_at(rig, a, from, ore, 11, 24, 12), String("the diamond in sight from the passage, back within the grace, wasn't sent as it is"))
+    stopped(mut rig)
+    println("ok back_in_grace")
+}
+
+pub fn main() {
+    leave_unseen()
+    back_in_grace()
+    shaft()
+    uncover_far()
+    uncover_near()
+    uncover_normal()
+    fire_normal()
+    fire_ray()
+    water_front()
+    println("ok")
+}

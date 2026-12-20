@@ -121,7 +121,7 @@ El host llama al plugin que registró un bloque o un tipo de entidad personaliza
 | `tick` de entidad | Después de su propio tick, al terminar su turno. | Nada. |
 | `interact` de entidad | Antes del predeterminado, cuando un jugador la usa. | 1 si el plugin lo manejó, y entonces el predeterminado no se ejecuta, o nada. |
 
-`physics`, `collide` y `hurt` se aceptan, pero aún no se llaman.
+`physics`: Se ejecuta después de `tick`; devuelve un `Vec3` para mover la entidad con colisiones o nada para dejarla en su sitio. `collide`: Solo notifica solapamientos; no empuja. `hurt`: Se ejecuta después de la cadena de combate; 1 acepta el golpe y 0 o ninguna respuesta lo ignora.
 
 Un retardo es un `u32` little-endian de 1 a 72000 ticks, tras los cuales el bloque vuelve a recibir un tick si sigue en el mismo estado. Cualquier otra respuesta hace fallar la llamada, y una llamada que falla no cambia nada.
 
@@ -159,6 +159,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 ```
 
 Las funciones `on_neighbor`, `on_tick`, `on_random_tick` y `on_place` de un bloque devuelven un retardo, 0 para ninguno; `on_use` y el `on_interact` de una entidad devuelven si manejaron el uso; `on_break` y el `on_tick` de una entidad no devuelven nada.
+
+Un bloque personalizado indica su tipo de entidad de bloque en `block_entity`. Con `ticks: 1b` en ese tipo, el plugin que lo registró recibe una llamada cada tick en el que la entidad puede actualizarse, en el orden de las entidades de bloque. El destino es el identificador de la entrada del tipo; la entrada es `BLOCK_CALLBACK_TICK` seguido de `BlockTickCall`, y la respuesta debe estar vacía. Usa `block_entity_nbt_read` y `block_entity_nbt_merge` para sus datos guardados. Con `sync: 1b` (por defecto), se envían los cambios y los datos iniciales del chunk a los clientes con un remapeo o una vista vanilla para el tipo.
 
 ## Clientes {#clients}
 

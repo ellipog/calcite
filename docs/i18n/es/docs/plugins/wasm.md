@@ -89,14 +89,14 @@ El mismo paquete también puede llevar versiones nativas en `native/`, como mues
 | --- | --- |
 | Un `.wasm` suelto, o un paquete cuya única versión es `plugin.wasm` | En WASM |
 | `plugin.wasm` y versiones nativas solo para otros sistemas | En WASM |
-| `plugin.wasm` y una versión nativa para el sistema operativo y la CPU del servidor | De forma nativa si su ID está en `trusted-plugins`. Si no, se rechaza, salvo que `wasm-plugins` lo nombre o sea `*` |
+| `plugin.wasm` y una versión nativa para el sistema operativo y la CPU del servidor | Nativa para los ID en `trusted-plugins`; WASM por defecto para el resto. Con `require-trusted-plugins=true`, se rechaza el paquete no listado salvo que `wasm-plugins` seleccione WASM |
 | `plugin.wasm`, con su ID en `wasm-plugins`, o `wasm-plugins=*` | En WASM, sea de confianza o no |
 
 La [guía de configuración](../guide/configuration.md#plugins) explica `trusted-plugins` y `wasm-plugins`.
 
 ## Capacidades
 
-Un plugin WASM pide capacidades en `plugin.toml` y las recibe con las mismas reglas que uno nativo: las que se conceden al pedirlas, más lo que concede `plugins/capabilities.toml` (consulta [Características y capacidades](../../plugins/api/HOST_API.md#features-and-capabilities)). Un ID en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, en WASM igual que de forma nativa.
+Un plugin WASM pide capacidades en `plugin.toml` y las recibe con las mismas reglas que uno nativo: las que se conceden al pedirlas, más lo que concede `plugins/capabilities.toml` (consulta [Características y capacidades](../../plugins/api/HOST_API.md#features-and-capabilities)). Un ID en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `mine_as_player` y `protect_mining`, en WASM igual que de forma nativa.
 
 ## Wasmtime
 

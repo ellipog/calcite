@@ -86,11 +86,12 @@ import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
-import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
-import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
+import server.i18n.{log_local_identity_inactive, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{updater_restart_busy}
+import server.i18n.{log_anti_seed_cracker, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
@@ -129,7 +130,7 @@ import std.env.{args, os, variable}
 import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
 import std.pool.{set_workers}
-import std.path.{parent_dir}
+import std.path.{is_absolute, parent_dir}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
 import std.io.{flush as io_flush, write as io_write}
 import std.term.{cooked, raw}
@@ -148,7 +149,9 @@ import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners, WorldId}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, file_date, join, level_path, read_compressed, read_gzipped}
+import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, exists, file_date, join, level_path, read_compressed, read_gzipped}
+import storage.worldgen_secret.{secret_id, secret_of, secret_tag}
+import worldgen.secret.{SECRET_BYTES, WorldSecret}
 import storage.upgrade.{UpgradeDimension, force_upgrade_told}
 import storage.region.{Compression}
 import server.chunk_jobs.{IoReport}
@@ -1500,6 +1503,53 @@ fn saved_root_lines(folder: WorldFolder?, dim: Identifier?, id: Identifier, link
     }
 }
 
+// With `seed-protection`, the world's secret, `data/calcite/worldgen_secret.dat`, read through
+// the link, so a replay has what the recording read; or, where there's none, 32 bytes from the
+// system's generator, drawn through the link, saved at once, before a chunk is generated from
+// them (D2491). None, after saying why, where there's a file that can't be taken, or a new one
+// can't be saved: the server doesn't start, as another secret would place what's generated from
+// then on apart from what was.
+fn worldgen_secret(folder: WorldFolder?, link: mut Link, out: mut Log, loc: Locale) -> WorldSecret? {
+    let name = "data/calcite/worldgen_secret.dat"
+    if let root = saved_root(folder, none, secret_id(), mut link, mut out) {
+        match secret_of(root) {
+            ok(s) => return some(s),
+            err(why) => {
+                say(mut out, Level.Error, log_seed_key_unusable(Locale.En, name, why.copy()), Look.Words(log_seed_key_unusable(loc, name, why)))
+                return none
+            },
+        }
+    }
+    if let f = folder {
+        if let ok(path) = SavedFiles.world(f).file(secret_id()) {
+            if exists(path) {
+                say(mut out, Level.Error, log_seed_key_unreadable(Locale.En, name), Look.Words(log_seed_key_unreadable(loc, name)))
+                return none
+            }
+        }
+    }
+    let secret = WorldSecret.of(link.random(SECRET_BYTES)) else {
+        say(mut out, Level.Error, log_seed_key_no_random(Locale.En), Look.Words(log_seed_key_no_random(loc)))
+        return none
+    }
+    if let f = folder {
+        var lines = List<Entry>()
+        match SavedFiles.world(f).save(secret_id(), secret_tag(secret), mut lines) {
+            ok => {},
+            err(e) => lines.push(Entry.error(e)),
+        }
+        if not lines.is_empty() {
+            for e in lines {
+                main_log(mut out, e)
+            }
+            say(mut out, Level.Error, log_seed_key_not_saved(Locale.En, name), Look.Words(log_seed_key_not_saved(loc, name)))
+            return none
+        }
+    }
+    say(mut out, Level.Info, log_seed_key_made(Locale.En, name), Look.Words(log_seed_key_made(loc, name)))
+    return some(secret)
+}
+
 // What the world saved of its random sequences, `data/minecraft/random_sequences.dat`, which
 // vanilla reads first, as the server's made, or fresh ones (CAL-153); then of its weather, clocks
 // and borders (CAL-105): `data/minecraft/weather.dat`,
@@ -1549,9 +1599,11 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
         }
     }
     var borders = List<BorderSettings>()
+    var dimension_settings = List<JavaHashMap<String, Tag>?>()
     for d in world.dims {
         var settings = BorderSettings.default()
-        if let root = saved_root(folder, some(d.id.copy()), border_id(), mut link, mut out) {
+        let saved = saved_root(folder, some(d.id.copy()), border_id(), mut link, mut out)
+        if let root = saved {
             var lines = List<Entry>()
             settings = BorderSettings.load(root, mut lines)
             for e in lines {
@@ -1559,6 +1611,7 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
             }
         }
         borders.push(settings)
+        dimension_settings.push(saved)
     }
     var seeds = List<i64>()
     for d in world.dims {
@@ -1667,7 +1720,7 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
         }
         fights.push(fight)
     }
-    return WorldState { weather: weather, clocks: clocks, borders: borders, advance_time: rules.advance_time, advance_weather: rules.advance_weather, pause_when_empty: props.pause_when_empty_seconds, max_world_size: props.max_world_size, max_chained: props.max_chained_neighbor_updates, water_source_conversion: rules.water_source_conversion, lava_source_conversion: rules.lava_source_conversion, seeds: seeds, spawn_rules: rules.spawn, random_tick_speed: rules.random_tick_speed, fire_spread_radius: rules.fire_spread_radius, max_snow: rules.max_snow, natural_regeneration: rules.natural_regeneration, cramming: rules.cramming, sleeping_percentage: rules.sleeping_percentage, max_block_modifications: rules.max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: tickets, sequences: sequences, block_drops: rules.block_drops, mob_griefing: rules.mob_griefing, mob_drops: rules.mob_drops, entity_drops: rules.entity_drops, damage_rules: rules.damage, movement_check: rules.movement_check, allow_flight: props.allow_flight, portal_delay: rules.portal_delay, portal_creative_delay: rules.portal_creative_delay, nether_portals: rules.nether_portals, pearls_vanish: rules.pearls_vanish, global_sounds: rules.global_sounds, keep_inventory: rules.keep_inventory, show_death_messages: rules.show_death_messages, show_advancement_messages: rules.show_advancement_messages, pvp: rules.pvp, locator_bar: rules.locator_bar, universal_anger: rules.universal_anger, forgive_dead_players: rules.forgive_dead_players, projectiles_can_break_blocks: rules.projectiles_can_break_blocks, explosions: rules.explosions, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: fights, game_rules: rules.map.copy(), stopwatches: stopwatches, raids: raids, raid_seeds: raid_seeds }
+    return WorldState { weather: weather, clocks: clocks, borders: borders, dimension_settings: dimension_settings, advance_time: rules.advance_time, advance_weather: rules.advance_weather, pause_when_empty: props.pause_when_empty_seconds, max_world_size: props.max_world_size, max_chained: props.max_chained_neighbor_updates, water_source_conversion: rules.water_source_conversion, lava_source_conversion: rules.lava_source_conversion, seeds: seeds, spawn_rules: rules.spawn, random_tick_speed: rules.random_tick_speed, fire_spread_radius: rules.fire_spread_radius, max_snow: rules.max_snow, natural_regeneration: rules.natural_regeneration, cramming: rules.cramming, sleeping_percentage: rules.sleeping_percentage, max_block_modifications: rules.max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: tickets, sequences: sequences, block_drops: rules.block_drops, mob_griefing: rules.mob_griefing, mob_drops: rules.mob_drops, entity_drops: rules.entity_drops, damage_rules: rules.damage, movement_check: rules.movement_check, allow_flight: props.allow_flight, portal_delay: rules.portal_delay, portal_creative_delay: rules.portal_creative_delay, nether_portals: rules.nether_portals, pearls_vanish: rules.pearls_vanish, global_sounds: rules.global_sounds, keep_inventory: rules.keep_inventory, show_death_messages: rules.show_death_messages, show_advancement_messages: rules.show_advancement_messages, pvp: rules.pvp, locator_bar: rules.locator_bar, universal_anger: rules.universal_anger, forgive_dead_players: rules.forgive_dead_players, projectiles_can_break_blocks: rules.projectiles_can_break_blocks, explosions: rules.explosions, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: fights, game_rules: rules.map.copy(), stopwatches: stopwatches, raids: raids, raid_seeds: raid_seeds }
 }
 
 fn tune_system_malloc() {
@@ -1974,6 +2027,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         Locale.En
     }
     out.set_locale(server_locale)
+    // What anti-xray has in effect, in the words of calcite.properties (D2490).
+    out.log("ServerMain", Level.Info, config.anti_xray_line(server_locale))
+    if config.fake_ores_bad() {
+        out.log("ServerMain", Level.Warn, log_anti_xray_fake_ores_bad(server_locale, String("calcite.properties"), config.anti_xray_fake_ores.copy()))
+    }
+    // Whether seed-protection is on (D2491).
+    out.write("ServerMain", Level.Info, log_anti_seed_cracker(Locale.En, config.anti_seed_cracker), Look.Words(log_anti_seed_cracker(server_locale, config.anti_seed_cracker)))
     // A server its supervisor started again after a crash says so first (CAL-1038).
     if let report = flag(arguments, "--after-crash") {
         out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words(console_after_crash(server_locale, report.copy())))
@@ -2463,6 +2523,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         }
     }
     if plugins_held { link.keep_boot_plugins_held() }
+    // Replaying a handoff doesn't pass --handoff on this command line.
+    let direct = not adopting and not link.has_adoption and flag(arguments, "--gate-socket") == none
+    let local_identity = config.local_identity_for(props.online_mode, props.server_ip, direct)
+    if not config.local_identity_provider.is_empty() and local_identity.is_empty() {
+        out.write("ServerMain", Level.Warn, log_local_identity_inactive(Locale.En, config.local_identity_provider.copy()), Look.Words(log_local_identity_inactive(server_locale, config.local_identity_provider.copy())))
+    }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
     var plugins = if (prewarming and not warming_plugins) or plugins_held {
         var host = PluginHost.empty()
@@ -2475,6 +2541,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
+        plugin_config.local_identity_provider = local_identity.copy()
         if folder != none or replaying != none {
             plugin_config.configure_dynamic_worlds(config.rescue_journal)
         }
@@ -2715,6 +2782,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             }
         }
     }
+    // With `seed-protection`, the world's features and structures are drawn from its secret,
+    // read or made before a chunk is generated (D2491).
+    if config.anti_seed_cracker {
+        let world_secret = worldgen_secret(folder, mut link, mut out, server_locale) else return
+        world.use_secret(world_secret)
+    }
     world.functions = function_files
     // Where its packs are found again, for `/reload` (D572).
     world.packs_setup = some(setup.copy())
@@ -2731,6 +2804,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     out.write("ServerMain", Level.Info, log_threads(Locale.En, pools.cpus, pools.generators, pools.readers(), pools.codec, pools.pool), Look.Words(log_threads(server_locale, pools.cpus, pools.generators, pools.readers(), pools.codec, pools.pool)))
     world.settings.rig_gate = config.rig_gate
     world.settings.rig_unpaced = config.rig_unpaced
+    world.settings.anti_xray = config.anti_xray_settings()
     world.settings.stage_times = flag(arguments, "--stage-times")
     // What panics inside the jobs whose panics are contained, for the crash rig (CAL-1046).
     if let directives = flag(arguments, "--contain-test") {
@@ -2921,6 +2995,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         rate_limit: props.rate_limit,
         login_throttle: config.login_throttle,
         plugin_auth_timeout_ticks: config.plugin_auth_timeout_ticks,
+        local_identity_provider: local_identity.copy(),
+        local_identity_chat_tag: config.local_identity_chat_tag,
         restart_transfer_address: config.restart_transfer_address.copy(),
         allowed_connection_ids: props.allowed_connection_ids.copy(),
         key_rotation_period_seconds: props.key_rotation_period_seconds,
@@ -2986,6 +3062,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         network.take_facts(facts)
     }
     network.install_plugins(plugins)
+    for e in network.note_startup_plugins() {
+        out.entry("Server thread", e)
+    }
     pulse.beat()
     network.set_restart_into_from_rcon(config.restart_into_from_rcon)
     // The packs the repository has from the start, as `configurePackRepository` found them, till
@@ -3102,6 +3181,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // nothing.
     if let f = folder {
         network.open_saving(PlayerFiles.open(f), f.path.copy())
+        if not config.world_templates.is_empty() {
+            let path = config.world_templates.copy()
+            network.set_world_templates(if is_absolute(path.copy()) { path.copy() } else { join(universe.copy(), path.copy()) })
+        }
     }
     network.use_stores(stores)
     network.defer_worlds(deferred_worlds)
@@ -3512,7 +3595,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     let upgrade_settings = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
-    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory(), upgrade_settings, restarting: handoff_flag != none))
+    let updater_test_port = if flag(arguments, "--hot-test") != none {
+        u16.parse(variable(String("CALCITE_UPDATER_TEST_PORT")) ?? String())
+    } else { none }
+    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory(), upgrade_settings, restarting: handoff_flag != none, test_port: updater_test_port))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if packet_dump != none {
@@ -3567,9 +3653,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         t.join()
     }
     network.stop_plugin_resource_pack()
-    // The holder, where one holds the server's place, ends with it (CAL-909).
-    restarter.say_exit(net!, 0)
-    if cold_exec {
+    let supervised_upgrade = cold_exec and restarter.ask_supervised_cold_upgrade(net!, update_exe.copy())
+    if not supervised_upgrade {
+        restarter.say_exit(net!, 0)
+    }
+    if cold_exec and not supervised_upgrade {
         let loc = out.locale()
         say(mut out, Level.Info, log_launch_upgraded(loc, update_exe.copy()), Look.Plain)
         match Command.new(update_exe).args(restarter.clean_args()).spawn() {
@@ -3912,6 +4000,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
         network.set_clock(unsafe { Timestamp.now() })
+        var need_flush = false
         for e in events {
             if let Event.Datagram(u) = e {
                 if serve_query(mut query, u, network, now) {
@@ -3921,7 +4010,13 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if restarter.takes(net, e) {
                 continue
             }
-            _ = network.handle(e, now)
+            let (_, nf) = network.handle_batched(e, now)
+            if nf {
+                need_flush = true
+            }
+        }
+        if need_flush {
+            network.flush_handled()
         }
         // Every stop signal that came is taken, so one that comes while the server is stopping
         // waits for nothing and changes nothing: the saves run to their end (CAL-571). SIGUSR2
@@ -3940,6 +4035,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
         }
         var ticked = false
+        var ran_console = false
         var tick_sprint_id: u64 = 0
         if not network.stopping() {
             // The clients the gate offered, new or held through a crash (CAL-1041, CAL-1042).
@@ -3957,6 +4053,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
             }
             while let input = console.next() {
+                ran_console = true
                 match input {
                     ConsoleInput.Line(line) => network.command(line),
                     ConsoleInput.Halt => network.halt(),
@@ -4007,6 +4104,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 if let ask = network.take_update() {
                     match ask {
                         UpdateAsk.Check => up.send(UpdateMsg.CheckUpdate),
+                        UpdateAsk.PluginSearch(term, client) => up.send(UpdateMsg.SearchPlugins(term, client)),
+                        UpdateAsk.PluginInstall(release, client) => {
+                            if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
+                            else { up.send(UpdateMsg.InstallPlugin(release, client)) }
+                        },
                         UpdateAsk.Rollback => {
                             if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
                             else { up.send(UpdateMsg.Rollback) }
@@ -4029,6 +4131,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 while let ev = up.next_event() {
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
+                        UpdateEvent.PluginLog(level, msg, client) => {
+                            network.tell_plugin_directory(client, msg.copy())
+                            say(mut out, level, msg, Look.Plain)
+                        },
                         UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
                             let loc = out.locale()
                             let windows = os() == "windows"
@@ -4342,7 +4448,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         // In the language a `calcite language` the tick ran set, stopping too, so a stop that
         // came after it in the tick shows its lines, a store's too, in it (CAL-1828).
-        if let new_loc = network.log_to(mut out) {
+        let flush_logs_now = ticked or network.stopping() or not network.ready() or deep_idle or rcon != none or bar != none or signalled or not handed_input.is_empty() or ran_console or out.buffered_stdout_len() >= 4096usize
+        if let new_loc = network.log_to_with(mut out, flush_logs_now) {
             updater_locale(mut updater, new_loc)
         }
         record(mut network, mut recorder)
@@ -4560,6 +4667,7 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     s.resource_assets = not config.plugin_resource_pack_bind.is_empty() and not config.plugin_resource_pack_url.is_empty()
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
+    s.require_trusted = config.require_trusted_plugins
     for id in parse_trusted(config.wasm_plugins.copy()) {
         if id == "*" {
             s.wasm_all = true

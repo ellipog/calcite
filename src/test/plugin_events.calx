@@ -5,7 +5,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.clocks.{CPU_MARK, ClockTape}
@@ -43,11 +43,12 @@ import std.time.{Instant}
 import test.support.hostile.{Client, Rig, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.loopback
 import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
+import test.support.plugin_player_input_events.{input_events, input_events_child}
 import world.digging.{START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
 const MIXED: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -65,6 +66,18 @@ pub struct Mixed {
     quit_unset: QuitUnset
     quit_watch: QuitWatch
     joined: Joined
+    started: Started
+    stopping: Stopping
+}
+
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "started")
+}
+
+@on("server_stopping")
+pub fn stopping(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "stopping")
 }
 
 @on("player_join")
@@ -1288,6 +1301,31 @@ fn logged(rig: mut Rig) -> String {
         }
     }
     return lines.join(", ")
+}
+
+fn server_lifecycle(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["alpha", "zeta"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.listens(EVENT_SERVER_STARTED) and host.listens(EVENT_SERVER_STOPPING), "missing lifecycle subscriptions")
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "lifecycle-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    assert(logged(mut rig).is_empty(), "lifecycle callback before startup finished")
+    rig.server.server_started()
+    rig.server.server_started()
+    let started = logged(mut rig)
+    assert(started == "started", "startup callbacks: {started}")
+    assert(not rig.server.stopping())
+    stopped(mut rig)
+    rig.server.halt()
+    let stopping = logged(mut rig)
+    assert(stopping == "stopping", "shutdown callbacks: {stopping}")
 }
 
 fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {
@@ -2659,7 +2697,7 @@ fn chat_watches(prebuilt: String?, publish: String?) {
             copy_dir_all(plugins, join(root.copy(), key))!
             remove_dir_all(dir)!
         } else {
-            run_child("plugin_events", "CALCITE_EVENT_CHAT_DIR", dir)
+            run_child("plugin_packet_events", "CALCITE_EVENT_CHAT_DIR", dir)
             println("{key} ok")
         }
     }
@@ -2904,9 +2942,9 @@ fn handshake_watches(prebuilt: String?, publish: String?) {
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), name))!
         } else {
-            run_child("plugin_events", "CALCITE_EVENT_HANDSHAKE_DIR", dir.copy(), true)
+            run_child("plugin_packet_events", "CALCITE_EVENT_HANDSHAKE_DIR", dir.copy(), true)
             for threads in [1usize, 4] {
-                run_child_on("plugin_events", "CALCITE_EVENT_HANDSHAKE_REPLAY_DIR", dir.copy(), threads, true)
+                run_child_on("plugin_packet_events", "CALCITE_EVENT_HANDSHAKE_REPLAY_DIR", dir.copy(), threads, true)
             }
             println("{kind} handshake cap and replay on 1 and 4 workers ok")
         }
@@ -3088,9 +3126,9 @@ fn censors(prebuilt: String?, publish: String?) {
         remove_dir_all(dir)!
         return
     }
-    run_child("plugin_events", "CALCITE_EVENT_CENSOR_DIR", dir.copy(), true)
+    run_child("plugin_packet_events", "CALCITE_EVENT_CENSOR_DIR", dir.copy(), true)
     for threads in [1usize, 4] {
-        run_child_on("plugin_events", "CALCITE_EVENT_CENSOR_REPLAY_DIR", dir.copy(), threads, true)
+        run_child_on("plugin_packet_events", "CALCITE_EVENT_CENSOR_REPLAY_DIR", dir.copy(), threads, true)
     }
     remove_dir_all(dir)!
     println("packet interceptions ok")
@@ -3424,11 +3462,11 @@ fn heralds(prebuilt: String?, publish: String?) {
         remove_dir_all(dir)!
         return
     }
-    run_child("plugin_events", "CALCITE_EVENT_HERALD_DIR", dir.copy(), true)
+    run_child("plugin_packet_events", "CALCITE_EVENT_HERALD_DIR", dir.copy(), true)
     for threads in [1usize, 4] {
-        run_child_on("plugin_events", "CALCITE_EVENT_HERALD_REPLAY_DIR", dir.copy(), threads, true)
+        run_child_on("plugin_packet_events", "CALCITE_EVENT_HERALD_REPLAY_DIR", dir.copy(), threads, true)
     }
-    run_child("plugin_events", "CALCITE_EVENT_HERALD_SPIN_DIR", dir.copy(), true)
+    run_child("plugin_packet_events", "CALCITE_EVENT_HERALD_SPIN_DIR", dir.copy(), true)
     remove_dir_all(dir)!
     println("clientbound interceptions ok")
 }
@@ -3464,25 +3502,71 @@ fn gates(prebuilt: String?, publish: String?) {
     println("net events ok")
 }
 
+fn packet_event_child() -> bool {
+    if let dir = variable("CALCITE_INPUT_EVENTS_DIR") {
+        input_events_child(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_HANDSHAKE_DIR") {
+        handshake_watched(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_HANDSHAKE_REPLAY_DIR") {
+        handshake_replayed(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_CHAT_DIR") {
+        chat_watch(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_CENSOR_DIR") {
+        censored(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_CENSOR_REPLAY_DIR") {
+        censor_replayed(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_HERALD_DIR") {
+        heralded(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_HERALD_REPLAY_DIR") {
+        herald_replayed(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_HERALD_SPIN_DIR") {
+        herald_spun(dir)
+        return true
+    }
+    return false
+}
+
+fn packet_events(prebuilt: String?, publish: String?) {
+    handshake_watches(prebuilt.copy(), publish.copy())
+    censors(prebuilt.copy(), publish.copy())
+    heralds(prebuilt.copy(), publish.copy())
+    chat_watches(prebuilt.copy(), publish.copy())
+    input_events(prebuilt, publish)
+}
+
+pub fn run_packet_events() {
+    if packet_event_child() { return }
+    packet_events(variable("CALCITE_EVENT_FIXTURES"), none)
+    println("ok")
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_EVENT_CHURN_DIR") {
         reconnect_churn(dir)
         return
     }
-    if let dir = variable("CALCITE_EVENT_HANDSHAKE_DIR") {
-        handshake_watched(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_HANDSHAKE_REPLAY_DIR") {
-        handshake_replayed(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_CHAT_DIR") {
-        chat_watch(dir)
-        return
-    }
     if let dir = variable("CALCITE_EVENT_NATIVE_DIR") {
         exercise(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_LIFECYCLE_DIR") {
+        server_lifecycle(dir)
         return
     }
     if let dir = variable("CALCITE_EVENT_LIVE_DIR") {
@@ -3525,26 +3609,6 @@ pub fn main() {
         crier_replayed(dir)
         return
     }
-    if let dir = variable("CALCITE_EVENT_CENSOR_DIR") {
-        censored(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_CENSOR_REPLAY_DIR") {
-        censor_replayed(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_HERALD_DIR") {
-        heralded(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_HERALD_REPLAY_DIR") {
-        herald_replayed(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_HERALD_SPIN_DIR") {
-        herald_spun(dir)
-        return
-    }
     hook_sets()
     origins()
     client_budget()
@@ -3585,6 +3649,7 @@ pub fn main() {
             let child = Command.new(current_exe()).arg("plugin_events").env("CALCITE_EVENT_NATIVE_DIR", dir.copy()).output()!
             assert(child.status.success(), "{child.text()}{child.error_text()}")
         }
+        run_child("plugin_events", "CALCITE_EVENT_LIFECYCLE_DIR", dir.copy(), true)
         run_child("plugin_events", "CALCITE_EVENT_CHURN_DIR", dir.copy(), true)
         remove_dir_all(dir)!
         println(if wasm { "WASM events ok" } else { "native events ok" })
@@ -3593,9 +3658,8 @@ pub fn main() {
     ushers(prebuilt.copy(), publish.copy())
     wardens(prebuilt.copy(), publish.copy())
     criers(prebuilt.copy(), publish.copy())
-    handshake_watches(prebuilt.copy(), publish.copy())
-    censors(prebuilt.copy(), publish.copy())
-    heralds(prebuilt.copy(), publish.copy())
-    chat_watches(prebuilt.copy(), publish.copy())
+    if publish != none {
+        packet_events(prebuilt, publish)
+    }
     println("ok")
 }

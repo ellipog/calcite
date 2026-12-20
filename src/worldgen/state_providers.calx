@@ -19,7 +19,6 @@ import worldgen.access.{BlockAccess}
 import worldgen.predicates.{Pred, PredAccess, Readers, list_of, read_full_state, read_ids, read_pred, read_state, test}
 import worldgen.providers.{IntProvider, read_int}
 import worldgen.survive.{Env}
-import worldgen.terrain.{compact_state, placed_state}
 
 /// A `BlockStateProvider`. Others it holds are indexes into the table they're read into.
 pub enum Provider {
@@ -107,17 +106,31 @@ impl Providers {
                     return false
                 }
                 var var_vals: [f32; 32] = [0.0f32; 32]
-                var n_vals: [f32; 32] = [0.0f32; 32]
                 slow.eval_col_y_f32(x, y0, dy, z, slow_scale, n, mut var_vals)
-                noise.eval_col_y(x, y0, dy, z, f64(scale), n, mut n_vals)
-                var picks: [i32; 32] = [0; 32]
-                var all_same = true
+                var locals: [i32; 32] = [0; 32]
+                var any_gt1 = false
                 for i in 0..n {
                     let local = i32.saturate(clamped_map(f64(var_vals[i]), -1.0, 1.0, f64(min), f64(max + 1)))
                     if local < 1 {
                         return false
                     }
-                    let pk = noise_pick(local, n_vals[i])
+                    locals[i] = local
+                    if local > 1 {
+                        any_gt1 = true
+                    }
+                }
+                if not any_gt1 {
+                    for i in 0..n {
+                        out[i] = noise_state(states, var_vals[i])
+                    }
+                    return true
+                }
+                var n_vals: [f32; 32] = [0.0f32; 32]
+                noise.eval_col_y(x, y0, dy, z, f64(scale), n, mut n_vals)
+                var picks: [i32; 32] = [0; 32]
+                var all_same = true
+                for i in 0..n {
+                    let pk = if locals[i] == 1 { 0 } else { noise_pick(locals[i], n_vals[i]) }
                     picks[i] = pk
                     if i > 0 and pk != picks[0] {
                         all_same = false
@@ -125,6 +138,12 @@ impl Providers {
                 }
                 if all_same {
                     let pk = picks[0]
+                    if pk == 0 {
+                        for i in 0..n {
+                            out[i] = noise_state(states, var_vals[i])
+                        }
+                        return true
+                    }
                     var s_vals: [f32; 32] = [0.0f32; 32]
                     slow.eval_col_y_f32(x + pk * 54545, y0, dy, z + pk * 34234, slow_scale, n, mut s_vals)
                     for i in 0..n {
@@ -139,6 +158,15 @@ impl Providers {
                         continue
                     }
                     let pk = picks[i]
+                    if pk == 0 {
+                        for j in i..n {
+                            if done[j] == 0u8 and picks[j] == 0 {
+                                out[j] = noise_state(states, var_vals[j])
+                                done[j] = 1u8
+                            }
+                        }
+                        continue
+                    }
                     var cnt: usize = 0
                     for j in i..n {
                         if done[j] == 0u8 and picks[j] == pk {
@@ -196,11 +224,11 @@ impl Providers {
                     return false
                 }
                 var var_vals: [f32; 64] = [0.0f32; 64]
-                var n_vals: [f32; 64] = [0.0f32; 64]
                 slow.eval_row_x_masked_f32(x0, y, z, slow_scale, mask, n, mut var_vals)
-                noise.eval_row_x_masked(x0, y, z, f64(scale), mask, n, mut n_vals)
-                var picks: [i32; 64] = [0; 64]
+                var locals: [i32; 64] = [0; 64]
+                var nmask: [u8; 64] = [0u8; 64]
                 var done: [u8; 64] = [0u8; 64]
+                var any_gt1 = false
                 for i in 0..n {
                     if mask[i] == 0u8 {
                         done[i] = 1u8
@@ -210,7 +238,32 @@ impl Providers {
                     if local < 1 {
                         return false
                     }
-                    picks[i] = noise_pick(local, n_vals[i])
+                    locals[i] = local
+                    if local == 1 {
+                        out[i] = noise_state(states, var_vals[i])
+                        done[i] = 1u8
+                    } else {
+                        nmask[i] = 1u8
+                        any_gt1 = true
+                    }
+                }
+                if not any_gt1 {
+                    return true
+                }
+                var n_vals: [f32; 64] = [0.0f32; 64]
+                noise.eval_row_x_masked(x0, y, z, f64(scale), nmask, n, mut n_vals)
+                var picks: [i32; 64] = [0; 64]
+                for i in 0..n {
+                    if done[i] != 0u8 {
+                        continue
+                    }
+                    let pk = noise_pick(locals[i], n_vals[i])
+                    if pk == 0 {
+                        out[i] = noise_state(states, var_vals[i])
+                        done[i] = 1u8
+                    } else {
+                        picks[i] = pk
+                    }
                 }
                 var pmask: [u8; 64] = [0u8; 64]
                 var s_vals: [f32; 64] = [0.0f32; 64]
@@ -258,6 +311,362 @@ impl Providers {
         }
     }
 
+    pub fn pts_noise_buf(self, p: usize, ax: [i32; 128], ay: [i32; 128], az: [i32; 128], m: usize, out: mut [u32; 128]) -> bool {
+        if m == 0usize {
+            return true
+        }
+        if m > 128usize {
+            return false
+        }
+        match self.table[p] {
+            Provider.Simple(s) => {
+                for i in 0..m {
+                    out[i] = s
+                }
+                return true
+            },
+            Provider.Noise { noise, scale, states } => {
+                if states.is_empty() {
+                    return false
+                }
+                var vals: [f32; 128] = [0.0f32; 128]
+                noise.eval_pts_3d_i32_128(ax, ay, az, f64(scale), 0.0f32, false, 0, 0, m, mut vals)
+                for i in 0..m {
+                    out[i] = noise_state(states, vals[i])
+                }
+                return true
+            },
+            Provider.DualNoise { noise, scale, states, slow, slow_scale, min, max } => {
+                if states.is_empty() or min < 1 or max > 31 {
+                    return false
+                }
+                var var_vals: [f32; 128] = [0.0f32; 128]
+                slow.eval_pts_3d_i32_128(ax, ay, az, 0.0, slow_scale, true, 0, 0, m, mut var_vals)
+                var locals: [i32; 128] = [0; 128]
+                var n_idx: [u8; 128] = [0u8; 128]
+                var pax: [i32; 128] = [0; 128]
+                var pay: [i32; 128] = [0; 128]
+                var paz: [i32; 128] = [0; 128]
+                var n_cnt: usize = 0
+                for k in 0..m {
+                    let local = i32.saturate(clamped_map(f64(var_vals[k]), -1.0, 1.0, f64(min), f64(max + 1)))
+                    if local < 1 {
+                        return false
+                    }
+                    locals[k] = local
+                    if local == 1 {
+                        out[k] = noise_state(states, var_vals[k])
+                    } else {
+                        n_idx[n_cnt] = u8.wrap(k)
+                        pax[n_cnt] = ax[k]
+                        pay[n_cnt] = ay[k]
+                        paz[n_cnt] = az[k]
+                        n_cnt += 1usize
+                    }
+                }
+                if n_cnt == 0usize {
+                    return true
+                }
+                var n_vals: [f32; 128] = [0.0f32; 128]
+                noise.eval_pts_3d_i32_128(pax, pay, paz, f64(scale), 0.0f32, false, 0, 0, n_cnt, mut n_vals)
+                var picks: [i32; 128] = [0; 128]
+                var pk_cnt: [usize; 32] = [0usize; 32]
+                var max_pk = 0
+                for ni in 0..n_cnt {
+                    let k = usize(n_idx[ni])
+                    let pk = noise_pick(locals[k], n_vals[ni])
+                    if pk < 0 or pk >= 32 {
+                        return false
+                    }
+                    picks[ni] = pk
+                    if pk == 0 {
+                        out[k] = noise_state(states, var_vals[k])
+                    } else {
+                        pk_cnt[usize.wrap(pk)] += 1usize
+                        if pk > max_pk { max_pk = pk }
+                    }
+                }
+                var p_idxs: [u8; 128] = [0u8; 128]
+                for pk in 1..max_pk + 1 {
+                    let pc = pk_cnt[usize.wrap(pk)]
+                    if pc == 0usize {
+                        continue
+                    }
+                    let dx = pk * 54545
+                    let dz = pk * 34234
+                    var c: usize = 0
+                    for ni in 0..n_cnt {
+                        if picks[ni] == pk {
+                            let k = usize(n_idx[ni])
+                            p_idxs[c] = u8.wrap(k)
+                            pax[c] = ax[k]
+                            pay[c] = ay[k]
+                            paz[c] = az[k]
+                            c += 1usize
+                        }
+                    }
+                    slow.eval_pts_3d_i32_128(pax, pay, paz, 0.0, slow_scale, true, dx, dz, pc, mut var_vals)
+                    for c2 in 0..pc {
+                        out[usize(p_idxs[c2])] = noise_state(states, var_vals[c2])
+                    }
+                }
+                return true
+            },
+            _ => return false,
+        }
+    }
+
+    pub fn pts_noise_all(self, p: usize, ax: List<i32>, ay: List<i32>, az: List<i32>, m: usize, out: mut List<u32>) -> bool {
+        if m == 0usize {
+            return true
+        }
+        match self.table[p] {
+            Provider.Simple(s) => {
+                for i in 0..m {
+                    out[i] = s
+                }
+                return true
+            },
+            Provider.Noise { noise, scale, states } => {
+                if states.is_empty() {
+                    return false
+                }
+                var vals: List<f32> = [0.0f32; m]
+                noise.eval_pts_3d_i32(ax, ay, az, f64(scale), 0.0f32, false, 0, 0, m, mut vals)
+                for i in 0..m {
+                    out[i] = noise_state(states, vals[i])
+                }
+                return true
+            },
+            Provider.DualNoise { noise, scale, states, slow, slow_scale, min, max } => {
+                if states.is_empty() or min < 1 or max > 31 {
+                    return false
+                }
+                var var_vals: List<f32> = [0.0f32; m]
+                slow.eval_pts_3d_i32(ax, ay, az, 0.0, slow_scale, true, 0, 0, m, mut var_vals)
+                var locals: List<i32> = [0; m]
+                var n_idx: List<usize> = List<usize>()
+                var pax: List<i32> = List<i32>()
+                var pay: List<i32> = List<i32>()
+                var paz: List<i32> = List<i32>()
+                for k in 0..m {
+                    let local = i32.saturate(clamped_map(f64(var_vals[k]), -1.0, 1.0, f64(min), f64(max + 1)))
+                    if local < 1 {
+                        return false
+                    }
+                    locals[k] = local
+                    if local == 1 {
+                        out[k] = noise_state(states, var_vals[k])
+                    } else {
+                        n_idx.push(k)
+                        pax.push(ax[k])
+                        pay.push(ay[k])
+                        paz.push(az[k])
+                    }
+                }
+                let n_cnt = n_idx.len()
+                if n_cnt == 0usize {
+                    return true
+                }
+                var n_vals: List<f32> = [0.0f32; n_cnt]
+                noise.eval_pts_3d_i32(pax, pay, paz, f64(scale), 0.0f32, false, 0, 0, n_cnt, mut n_vals)
+                var picks: List<i32> = [0; n_cnt]
+                var pk_cnt: [usize; 32] = [0usize; 32]
+                var max_pk = 0
+                for ni in 0..n_cnt {
+                    let k = n_idx[ni]
+                    let pk = noise_pick(locals[k], n_vals[ni])
+                    if pk < 0 or pk >= 32 {
+                        return false
+                    }
+                    picks[ni] = pk
+                    if pk == 0 {
+                        out[k] = noise_state(states, var_vals[k])
+                    } else {
+                        pk_cnt[usize.wrap(pk)] += 1usize
+                        if pk > max_pk { max_pk = pk }
+                    }
+                }
+                if max_pk == 0 {
+                    return true
+                }
+                var s_vals: List<f32> = [0.0f32; n_cnt]
+                var p_idxs: List<usize> = [0usize; n_cnt]
+                for pk in 1..max_pk + 1 {
+                    let pc = pk_cnt[usize.wrap(pk)]
+                    if pc == 0usize {
+                        continue
+                    }
+                    let dx = pk * 54545
+                    let dz = pk * 34234
+                    var c: usize = 0
+                    for ni in 0..n_cnt {
+                        if picks[ni] == pk {
+                            let k = n_idx[ni]
+                            p_idxs[c] = k
+                            pax[c] = ax[k]
+                            pay[c] = ay[k]
+                            paz[c] = az[k]
+                            c += 1usize
+                        }
+                    }
+                    slow.eval_pts_3d_i32(pax, pay, paz, 0.0, slow_scale, true, dx, dz, pc, mut s_vals)
+                    for c2 in 0..pc {
+                        out[p_idxs[c2]] = noise_state(states, s_vals[c2])
+                    }
+                }
+                return true
+            },
+            _ => return false,
+        }
+    }
+
+    pub fn pts_noise(self, p: usize, ax: List<i32>, ay: List<i32>, az: List<i32>, ak: List<u8>, target_kind: u8, n_act: usize, out: mut List<u32>) -> bool {
+        match self.table[p] {
+            Provider.Simple(s) => {
+                for i in 0..n_act {
+                    if ak[i] == target_kind {
+                        out[i] = s
+                    }
+                }
+                return true
+            },
+            Provider.Noise { noise, scale, states } => {
+                if states.is_empty() {
+                    return false
+                }
+                var m: usize = 0
+                for i in 0..n_act {
+                    if ak[i] == target_kind { m += 1usize }
+                }
+                if m == 0usize {
+                    return true
+                }
+                let sc = f64(scale)
+                var idxs: List<usize> = [0usize; m]
+                var xs: List<f64> = [0.0; m]
+                var ys: List<f64> = [0.0; m]
+                var zs: List<f64> = [0.0; m]
+                var vals: List<f32> = [0.0f32; m]
+                var j: usize = 0
+                for i in 0..n_act {
+                    if ak[i] == target_kind {
+                        idxs[j] = i
+                        xs[j] = f64(ax[i]) * sc
+                        ys[j] = f64(ay[i]) * sc
+                        zs[j] = f64(az[i]) * sc
+                        j += 1usize
+                    }
+                }
+                noise.eval_pts_3d(xs, ys, zs, m, mut vals)
+                for k in 0..m {
+                    out[idxs[k]] = noise_state(states, vals[k])
+                }
+                return true
+            },
+            Provider.DualNoise { noise, scale, states, slow, slow_scale, min, max } => {
+                if states.is_empty() or min < 1 or max > 31 {
+                    return false
+                }
+                var m: usize = 0
+                for i in 0..n_act {
+                    if ak[i] == target_kind { m += 1usize }
+                }
+                if m == 0usize {
+                    return true
+                }
+                var idxs: List<usize> = [0usize; m]
+                var pax: List<i32> = [0; m]
+                var pay: List<i32> = [0; m]
+                var paz: List<i32> = [0; m]
+                var j: usize = 0
+                for i in 0..n_act {
+                    if ak[i] == target_kind {
+                        idxs[j] = i
+                        pax[j] = ax[i]
+                        pay[j] = ay[i]
+                        paz[j] = az[i]
+                        j += 1usize
+                    }
+                }
+                var var_vals: List<f32> = [0.0f32; m]
+                slow.eval_pts_3d_i32(pax, pay, paz, 0.0, slow_scale, true, 0, 0, m, mut var_vals)
+                var locals: List<i32> = [0; m]
+                var n_idx: List<usize> = List<usize>()
+                var n_cnt: usize = 0
+                for k in 0..m {
+                    let local = i32.saturate(clamped_map(f64(var_vals[k]), -1.0, 1.0, f64(min), f64(max + 1)))
+                    if local < 1 {
+                        return false
+                    }
+                    locals[k] = local
+                    if local == 1 {
+                        out[idxs[k]] = noise_state(states, var_vals[k])
+                    } else {
+                        n_idx.push(k)
+                        let ii = idxs[k]
+                        pax[n_cnt] = ax[ii]
+                        pay[n_cnt] = ay[ii]
+                        paz[n_cnt] = az[ii]
+                        n_cnt += 1usize
+                    }
+                }
+                if n_cnt == 0usize {
+                    return true
+                }
+                var n_vals: List<f32> = [0.0f32; n_cnt]
+                noise.eval_pts_3d_i32(pax, pay, paz, f64(scale), 0.0f32, false, 0, 0, n_cnt, mut n_vals)
+                var picks: List<i32> = [0; n_cnt]
+                var pk_cnt: [usize; 32] = [0usize; 32]
+                var max_pk = 0
+                for ni in 0..n_cnt {
+                    let k = n_idx[ni]
+                    let pk = noise_pick(locals[k], n_vals[ni])
+                    if pk < 0 or pk >= 32 {
+                        return false
+                    }
+                    picks[ni] = pk
+                    if pk == 0 {
+                        out[idxs[k]] = noise_state(states, var_vals[k])
+                    } else {
+                        pk_cnt[usize.wrap(pk)] += 1usize
+                        if pk > max_pk { max_pk = pk }
+                    }
+                }
+                if max_pk == 0 {
+                    return true
+                }
+                var s_vals: List<f32> = [0.0f32; n_cnt]
+                var p_idxs: List<usize> = [0usize; n_cnt]
+                for pk in 1..max_pk + 1 {
+                    let pc = pk_cnt[usize.wrap(pk)]
+                    if pc == 0usize {
+                        continue
+                    }
+                    let dx = pk * 54545
+                    let dz = pk * 34234
+                    var c: usize = 0
+                    for ni in 0..n_cnt {
+                        if picks[ni] == pk {
+                            let ii = idxs[n_idx[ni]]
+                            p_idxs[c] = ii
+                            pax[c] = ax[ii]
+                            pay[c] = ay[ii]
+                            paz[c] = az[ii]
+                            c += 1usize
+                        }
+                    }
+                    slow.eval_pts_3d_i32(pax, pay, paz, 0.0, slow_scale, true, dx, dz, pc, mut s_vals)
+                    for c2 in 0..pc {
+                        out[p_idxs[c2]] = noise_state(states, s_vals[c2])
+                    }
+                }
+                return true
+            },
+            _ => return false,
+        }
+    }
+
     /// Evaluates a pure `Provider.Noise`, `Provider.DualNoise`, or `Provider.Simple` along a
     /// masked Z row `(x, y, z0 + i)` for `i in 0..n` (`n <= 32`) where `mask[i] != 0`.
     pub fn row_z_noise(self, p: usize, x: i32, y: i32, z0: i32, mask: [u8; 32], n: usize, out: mut [u32; 32]) -> bool {
@@ -280,11 +689,11 @@ impl Providers {
                     return false
                 }
                 var var_vals: [f32; 32] = [0.0f32; 32]
-                var n_vals: [f32; 32] = [0.0f32; 32]
                 slow.eval_row_z_masked_f32(x, y, z0, slow_scale, mask, n, mut var_vals)
-                noise.eval_row_z_masked(x, y, z0, f64(scale), mask, n, mut n_vals)
-                var picks: [i32; 32] = [0; 32]
+                var locals: [i32; 32] = [0; 32]
+                var nmask: [u8; 32] = [0u8; 32]
                 var done: [u8; 32] = [0u8; 32]
+                var any_gt1 = false
                 for i in 0..n {
                     if mask[i] == 0u8 {
                         done[i] = 1u8
@@ -294,7 +703,32 @@ impl Providers {
                     if local < 1 {
                         return false
                     }
-                    picks[i] = noise_pick(local, n_vals[i])
+                    locals[i] = local
+                    if local == 1 {
+                        out[i] = noise_state(states, var_vals[i])
+                        done[i] = 1u8
+                    } else {
+                        nmask[i] = 1u8
+                        any_gt1 = true
+                    }
+                }
+                if not any_gt1 {
+                    return true
+                }
+                var n_vals: [f32; 32] = [0.0f32; 32]
+                noise.eval_row_z_masked(x, y, z0, f64(scale), nmask, n, mut n_vals)
+                var picks: [i32; 32] = [0; 32]
+                for i in 0..n {
+                    if done[i] != 0u8 {
+                        continue
+                    }
+                    let pk = noise_pick(locals[i], n_vals[i])
+                    if pk == 0 {
+                        out[i] = noise_state(states, var_vals[i])
+                        done[i] = 1u8
+                    } else {
+                        picks[i] = pk
+                    }
                 }
                 var pmask: [u8; 32] = [0u8; 32]
                 var s_vals: [f32; 32] = [0.0f32; 32]
@@ -385,7 +819,7 @@ impl Providers {
             if typed != none {
                 fail "Both alternatives read successfully, can not pick the correct one"
             }
-            self.table.push(Provider.Simple(try compact_state(s, "state")))
+            self.table.push(Provider.Simple(s))
             return self.table.len() - 1
         }
         // Neither read: both errors, the typed one's first, as vanilla's message has them.
@@ -661,7 +1095,7 @@ pub fn optional_state<T: RandomSource, R: BlockAccess + PredAccess>(e: Env, ps: 
             if i < 0 or u32.wrap(i) >= prop.count {
                 fail Thrown { exception: "IllegalArgumentException", message: "Cannot set property {property} to {v} on {f.codec.blocks.name(f.block(s))}, it is not an allowed value" }
             }
-            return some(try placed_state(prop.set(s, u32.wrap(i)), "randomized_int"))
+            return some(prop.set(s, u32.wrap(i)))
         },
         Provider.Rotated { source, direction } => {
             let d = if direction >= 0 { direction } else { rand.next_int_below(6) }
@@ -674,7 +1108,7 @@ pub fn optional_state<T: RandomSource, R: BlockAccess + PredAccess>(e: Env, ps: 
             if d >= 2 {
                 s = try_exact(f, s, "facing", 4, direction_name(d))
             }
-            return some(try placed_state(s, "rotated"))
+            return some(s)
         },
         Provider.RuleBased { fallback, rules, thens } => {
             for i in 0..rules.len() {
@@ -697,7 +1131,7 @@ pub fn optional_state<T: RandomSource, R: BlockAccess + PredAccess>(e: Env, ps: 
         Provider.CopyProperties(source) => {
             let s = try get_state(e, ps, r, mut rand, source, x, y, z)
             let here = try r.state(f, x, y, z)
-            return some(try placed_state(with_properties_of(f, s, here), "copy_properties"))
+            return some(with_properties_of(f, s, here))
         },
         Provider.Noise { noise, scale, states } => {
             let v = noise.get(f64(x) * f64(scale), f64(y) * f64(scale), f64(z) * f64(scale))
@@ -715,18 +1149,23 @@ pub fn optional_state<T: RandomSource, R: BlockAccess + PredAccess>(e: Env, ps: 
         },
         Provider.DualNoise { noise, scale, states, slow, slow_scale, min, max } => {
             // `pos.getX() * slowScale` is an int times a float: in `float`.
-            let variety = f64(slow_at(slow, slow_scale, x, y, z))
-            let local = i32.saturate(clamped_map(variety, -1.0, 1.0, f64(min), f64(max + 1)))
-            let v = noise.get(f64(x) * f64(scale), f64(y) * f64(scale), f64(z) * f64(scale))
+            let v_slow = slow_at(slow, slow_scale, x, y, z)
+            let local = i32.saturate(clamped_map(f64(v_slow), -1.0, 1.0, f64(min), f64(max + 1)))
             if local < 1 {
                 // No state to pick from, which fails where vanilla's does.
+                let v = noise.get(f64(x) * f64(scale), f64(y) * f64(scale), f64(z) * f64(scale))
                 return some(noise_state(List<u32>(), v))
             }
+            if local == 1 {
+                return some(noise_state(states, v_slow))
+            }
+            let v = noise.get(f64(x) * f64(scale), f64(y) * f64(scale), f64(z) * f64(scale))
             // Vanilla works out a state for each of the `local` varieties, each from the slow
             // noise at a place of its own, then the noise picks one of them. Each is the same
             // wherever it's worked out, so only the one picked is (D304).
             let i = noise_pick(local, v)
-            return some(noise_state(states, slow_at(slow, slow_scale, x + i * 54545, y, z + i * 34234)))
+            let sv = if i == 0 { v_slow } else { slow_at(slow, slow_scale, x + i * 54545, y, z + i * 34234) }
+            return some(noise_state(states, sv))
         },
     }
 }

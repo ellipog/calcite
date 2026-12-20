@@ -24,7 +24,7 @@ A client pinged the server list. Changing the fields changes the reply.
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | no | The pinging connection. |
-| `protocol` | `u32` | no | The protocol version the client said it speaks. |
+| `protocol` | `u32` | yes | The protocol version the client said it speaks; changing it sets the protocol number in the status reply. |
 | `motd` | `text` | yes | The message of the day. |
 | `online` | `i32` | yes | The player count shown. |
 | `max_players` | `i32` | yes | The maximum shown. |
@@ -613,6 +613,10 @@ The server finished starting and listens for players.
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | no | `core` |
 
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | no | The Java TCP port at startup. Present only when the port is known and the configured local identity provider is active. Optional. |
+
 ## server_stopping
 
 The server is stopping, before it saves.
@@ -745,3 +749,130 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used, omitted for an attack. Optional. |
 | `hit` | `vec3` | no | The hit position relative to the entity, omitted for an attack. Optional. |
 | `secondary` | `bool` | no | Whether the player held sneak, omitted for an attack. Optional. |
+
+## player_death
+
+A player died, after Curse of Vanishing items are gone and before anything drops. With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Separate loot tables aren't in `drops`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | Where they died. |
+| `drops` | `list:item` | yes | The inventory and equipment stacks they drop, in slot order. |
+| `xp` | `i32` | yes | The experience they drop. |
+
+## player_swing
+
+A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The main hand. |
+| `item` | `item` | no | The main-hand stack, omitted when empty. Optional. |
+| `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
+
+## player_slot_change
+
+A client requested a different hotbar slot. Cancelling keeps the old slot and resends it to the client, without stopping item use.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `old_slot` | `i32` | no | The current hotbar slot, from 0 through 8. |
+| `new_slot` | `i32` | no | The requested hotbar slot, from 0 through 8. |
+
+## falling_block_land
+
+A falling block settled or will drop an item instead. It does not fire for a postponed landing or an expired entity.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The falling block entity, readable during the event. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it landed. |
+| `pos` | `block_pos` | no | The landing block position. |
+| `state` | `u32` | no | The block state that settled or fell. |
+| `dropped` | `bool` | no | Whether it drops as an item rather than settling. |
+
+## resource_pack_status
+
+A client reported a resource pack status. Configuration replies use net scope, and play replies use region scope. This does not change required pack handling.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 57 | 1.1 | net, region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection in configuration. Optional. |
+| `player` | [`handle:player`](README.md#handles) | no | The player in play. Optional. |
+| `pack` | `str` | no | The pack UUID in its standard hyphenated form. |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | no | The status reported by the client. |
+
+## player_break_check
+
+A player is about to mine a block. Cancelling prevents the break before the block, tool, drops or advancement rewards change.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | Its runtime block-state ID before mining. |
+| `op` | `i64` | no | The operation number in this server session. |
+| `origin` | `i64` | no | The direct break's operation number, equal to `op` for direct breaks. |
+| `secondary` | `bool` | no | Whether a plugin requested this break. |
+
+## player_mined
+
+A survival player successfully harvested a block. Only a direct break can start a new series of requests. Requires `mine_as_player`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | Its runtime block-state ID before mining. |
+| `op` | `i64` | no | The operation number in this server session. |
+| `origin` | `i64` | no | The direct break's operation number, equal to `op` for direct breaks. |
+| `secondary` | `bool` | no | Whether a plugin requested this break. |
+
+## player_break_result
+
+The result of `try_break_as_player`, delivered only to the requesting plugin while it remains enabled. Requires `mine_as_player`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The request number. |
+| `origin` | `i64` | no | The original direct break's operation number. |
+| `op` | `i64` | no | The attempted break's operation number, or zero if rejected before the break check. |
+| `pos` | `block_pos` | no | The requested block. |
+| `reason` | `str` | no | `mined` on success. Otherwise `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` or `not_harvestable`. |

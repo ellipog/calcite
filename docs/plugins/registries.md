@@ -121,7 +121,7 @@ The host calls the plugin that registered a custom block or entity type for each
 | Entity `tick` | After its own tick, as its turn ends. | Nothing. |
 | Entity `interact` | Before the default, as a player uses it. | 1 when the plugin handled it, so the default doesn't run, or nothing. |
 
-`physics`, `collide` and `hurt` are accepted but not called yet.
+`physics`: Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. `collide`: Reports overlaps only, without pushes. `hurt`: Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it.
 
 A delay is a little-endian `u32` of 1 to 72000 ticks after which the block ticks again, if it's still the same state then. Any other answer fails the call, and a call that fails changes nothing.
 
@@ -159,6 +159,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 ```
 
 A block's `on_neighbor`, `on_tick`, `on_random_tick` and `on_place` functions return a delay, 0 for none; `on_use` and an entity's `on_interact` return whether they handled the use; `on_break` and an entity's `on_tick` return nothing.
+
+A custom block names its block entity type in `block_entity`. With `ticks: 1b` on that type, its registering plugin receives a callback each tick the block entity is eligible to tick, in block entity order. The target is the block entity type's entry handle; the input is `BLOCK_CALLBACK_TICK` followed by `BlockTickCall`, and the answer must be empty. Use `block_entity_nbt_read` and `block_entity_nbt_merge` for its saved data. With `sync: 1b` (the default), changed data and initial chunk data are sent to clients that have a remap or a vanilla view of the type.
 
 ## Clients
 

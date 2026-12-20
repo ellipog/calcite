@@ -15,6 +15,10 @@ export default function config(phase: string): NextConfig {
 		typescript: { tsconfigPath: dev ? 'tsconfig.dev.json' : 'tsconfig.json' },
 		reactStrictMode: true,
 		poweredByHeader: false,
+		images: {
+			remotePatterns: [{ protocol: 'https', hostname: 'calcite-media.aaen.studio', port: '', pathname: '/media/*', search: '' }],
+			maximumRedirects: 0,
+		},
 		// The stylesheet stays a file. Next's experimental inlineCss saves the request the first paint
 		// waits on, but puts the stylesheet in the HTML three times, once as <style> and twice in the
 		// RSC payload: 104 KB of HTML became 328 KB, and on Lighthouse's mobile run the first paint
@@ -56,7 +60,7 @@ export default function config(phase: string): NextConfig {
 				afterFiles: [
 					{ source: '/', destination: '/en' },
 					{
-						source: '/:path((?!en(?:/|$)|zh(?:/|$)|ja(?:/|$)|es(?:/|$)|pt(?:/|$)|api(?:/|$)|_next(?:/|$)|download/archive(?:/|$)|brand(?:/|$)|components(?:/|$)|opengraph-image(?:/|$)|robots\\.txt$|sitemap\\.xml$|manifest\\.webmanifest$|favicon\\.ico$|icon\\.svg$|apple-icon\\.png$).*)',
+						source: `/:path((?!(?:${LOCALES.join('|')}|api)(?:/|$)|_next(?:/|$)|download/archive(?:/|$)|brand(?:/|$)|components(?:/|$)|opengraph-image(?:/|$)|robots\\.txt$|sitemap\\.xml$|manifest\\.webmanifest$|favicon\\.ico$|icon\\.svg$|apple-icon\\.png$).*)`,
 						destination: '/en/:path',
 					},
 				],

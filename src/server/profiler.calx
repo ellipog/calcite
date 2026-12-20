@@ -125,6 +125,224 @@ pub fn chunk_sub_id(i: usize) -> str {
     return if i < CHUNK_SUB_COUNT { CHUNK_SUB_IDS[i] } else { "eager_save" }
 }
 
+/// Anti-xray's parts (D2490). On the tick thread, inside the phases: the rays handed back and
+/// told what changed, the hidden blocks shown as players come to see them, the far sections
+/// shown, the reveal packets kept, the rays told of block changes, and the blocks uncovered sent
+/// and the fakes ended as blocks change. Off it: the watches and the reaches on its ray threads,
+/// and on the chunk writers, the blocks hidden and the fake ores.
+pub const XRAY_PART_COUNT: usize = 10
+pub const XRAY_RAYS: usize = 0
+pub const XRAY_SIGHT: usize = 1
+pub const XRAY_FAR: usize = 2
+pub const XRAY_KEEP: usize = 3
+pub const XRAY_BLOCKS: usize = 4
+pub const XRAY_REPAIR: usize = 5
+pub const XRAY_WATCH: usize = 6
+pub const XRAY_REACH: usize = 7
+pub const XRAY_WRITER: usize = 8
+pub const XRAY_FAKES: usize = 9
+/// The parts before it run on the tick thread; those from it, off it.
+pub const XRAY_TICK_PARTS: usize = 6
+/// A spike or a monitor line names anti-xray where it took at least this percent of the tick.
+pub const XRAY_NAMED_PERCENT: u64 = 10
+// The tick parts before it run inside `PHASE_NETWORK`, under which the tree puts them.
+const XRAY_NETWORK_PARTS: usize = 4
+// The ticks the ring keeps anti-xray's time of: 5 minutes, the longest `/mspt` shows. 4 numbers a
+// tick, 192 KB when full, and nothing while it's off.
+const XRAY_CAP: usize = 6000
+
+const XRAY_PART_IDS: [str; 10] = ["rays", "sight", "far", "keep", "block_changes", "repair", "watch", "reach", "writer", "decoys"]
+
+const XRAY_PART_LABELS: [str; 10] = [
+    "Rays handed back and told what changed",
+    "Hidden blocks shown as players come to see them",
+    "Far sections shown",
+    "Reveal packets kept",
+    "Rays told of block changes",
+    "Blocks uncovered and fakes ended",
+    "Line of sight: watches",
+    "Line of sight: reaches",
+    "Chunk packets: blocks hidden",
+    "Chunk packets: fake ores",
+]
+
+pub fn xray_part_id(i: usize) -> str {
+    return if i < XRAY_PART_COUNT { XRAY_PART_IDS[i] } else { "other" }
+}
+
+pub fn xray_part_label(i: usize) -> str {
+    return if i < XRAY_PART_COUNT { XRAY_PART_LABELS[i] } else { "Other" }
+}
+
+/// Where anti-xray's part `i` runs: `tick`, `ray_threads` or `chunk_writers`.
+pub fn xray_part_where(i: usize) -> str {
+    return if i < XRAY_TICK_PARTS { "tick" } else if i < XRAY_WRITER { "ray_threads" } else { "chunk_writers" }
+}
+
+/// What anti-xray did, counted since the server started; a session takes its end's less its
+/// start's (D2490).
+pub struct XrayCounts {
+    /// The chunk packets written hiding blocks, the blocks they sent as another, and apart, the
+    /// fake ores they were sent with, which a block hidden may be too.
+    pub chunks: u64 = 0
+    pub cells: u64 = 0
+    pub fakes: u64 = 0
+    /// The watches' steps, the lines they tried, and the steps the ray threads' budget cut
+    /// short; the reaches' walks.
+    pub steps: u64 = 0
+    pub lines: u64 = 0
+    pub cut: u64 = 0
+    pub walks: u64 = 0
+    /// The blocks sent players as they are and hidden again, a packet each; the packets that
+    /// showed a section's blocks at once; the block entities sent with them; and the bytes of
+    /// them all.
+    pub shown: u64 = 0
+    pub hidden: u64 = 0
+    pub reveals: u64 = 0
+    pub entities: u64 = 0
+    pub bytes: u64 = 0
+    /// The hidden blocks a change went out as another sent again as they are to a player who
+    /// sees them, and of those, the ones that waited a tick for the watch: shown late.
+    pub resent: u64 = 0
+    pub late: u64 = 0
+    /// The answers to a client that asked after a block hidden from it, and the asks past
+    /// `RESTATE_MOST` a tick left unanswered.
+    pub restates: u64 = 0
+    pub restates_capped: u64 = 0
+}
+
+impl XrayCounts {
+    /// These less `start`, each at least 0.
+    pub fn since(self, start: XrayCounts) -> XrayCounts {
+        return XrayCounts {
+            chunks: self.chunks.saturating_sub(start.chunks),
+            cells: self.cells.saturating_sub(start.cells),
+            fakes: self.fakes.saturating_sub(start.fakes),
+            steps: self.steps.saturating_sub(start.steps),
+            lines: self.lines.saturating_sub(start.lines),
+            cut: self.cut.saturating_sub(start.cut),
+            walks: self.walks.saturating_sub(start.walks),
+            shown: self.shown.saturating_sub(start.shown),
+            hidden: self.hidden.saturating_sub(start.hidden),
+            reveals: self.reveals.saturating_sub(start.reveals),
+            entities: self.entities.saturating_sub(start.entities),
+            bytes: self.bytes.saturating_sub(start.bytes),
+            resent: self.resent.saturating_sub(start.resent),
+            late: self.late.saturating_sub(start.late),
+            restates: self.restates.saturating_sub(start.restates),
+            restates_capped: self.restates_capped.saturating_sub(start.restates_capped),
+        }
+    }
+}
+
+/// What anti-xray holds in memory now, and the most of it, as read once a second, since the
+/// server started (D2490): the players' watches and reaches, the rays' terrain, the levels'
+/// reveal caches and the chunk packets they kept, and the blocks in the players' `ray_seen`.
+pub struct XrayMemory {
+    pub watch_bytes: u64 = 0
+    pub reach_bytes: u64 = 0
+    pub terrain_bytes: u64 = 0
+    pub reveal_bytes: u64 = 0
+    pub kept_packet_bytes: u64 = 0
+    pub ray_seen_cells: u64 = 0
+    pub terrain_bytes_peak: u64 = 0
+    pub reveal_bytes_peak: u64 = 0
+    pub kept_packet_bytes_peak: u64 = 0
+    pub ray_seen_cells_peak: u64 = 0
+}
+
+impl XrayMemory {
+    /// The bytes it holds now.
+    pub fn bytes(self) -> u64 {
+        return self.watch_bytes + self.reach_bytes + self.terrain_bytes + self.reveal_bytes + self.kept_packet_bytes
+    }
+}
+
+/// Anti-xray as a profile or a screen reads it: whether it's on, its mode and layers, what it
+/// counted, and its memory (D2490).
+pub struct XrayReport {
+    pub on: bool = false
+    pub mode: String = String()
+    pub layers: String = String()
+    pub counts: XrayCounts = XrayCounts()
+    pub memory: XrayMemory = XrayMemory()
+}
+
+/// One of anti-xray's parts, `XRAY_*`, over some ticks: its time, the ticks it ran in, and its
+/// most in one, 0 where that wasn't kept.
+pub struct XrayRow {
+    pub part: usize
+    pub total_ns: u64 = 0
+    pub ticks: u64 = 0
+    pub max_ns: u64 = 0
+}
+
+/// What anti-xray took over some ticks on the tick thread, on its ray threads and on the chunk
+/// writers, all the ticks' work, and how many there were (D2490).
+pub struct XrayShare {
+    pub tick_ns: u64 = 0
+    pub ray_ns: u64 = 0
+    pub writer_ns: u64 = 0
+    pub busy_ns: u64 = 0
+    pub ticks: usize = 0
+}
+
+impl XrayShare {
+    fn per(self, ns: u64) -> u64 {
+        return if self.ticks > 0 { ns / u64(self.ticks) } else { 0 }
+    }
+
+    /// Its nanoseconds a tick on the tick thread, on the ray threads, and on the chunk writers.
+    pub fn tick_per(self) -> u64 {
+        return self.per(self.tick_ns)
+    }
+
+    pub fn ray_per(self) -> u64 {
+        return self.per(self.ray_ns)
+    }
+
+    pub fn writer_per(self) -> u64 {
+        return self.per(self.writer_ns)
+    }
+
+    /// Its share of the ticks' work on the tick thread, in percent, at most 100.
+    pub fn percent(self) -> f64 {
+        if self.busy_ns == 0 { return 0.0 }
+        return ((f64.nearest(self.tick_ns) * 100.0) / f64.nearest(self.busy_ns)).min(100.0)
+    }
+}
+
+// What anti-xray took of a tick on its thread, and its part that took most and how much.
+struct XrayTop {
+    ns: u64 = 0
+    part: usize = 0
+    part_ns: u64 = 0
+}
+
+// `parts`' tick parts summed, and the one that took most.
+fn xray_top(parts: List<u64>) -> XrayTop {
+    var top = XrayTop()
+    for i in 0usize..XRAY_TICK_PARTS {
+        top.ns += parts[i]
+        if parts[i] > top.part_ns {
+            top.part_ns = parts[i]
+            top.part = i
+        }
+    }
+    return top
+}
+
+// `entry` with what anti-xray took of its tick, and its part that took most, where it took any.
+fn with_xray(entry: own SpikeEntry, top: XrayTop) -> SpikeEntry {
+    var e = entry
+    e.xray_ns = top.ns
+    if top.ns > 0 {
+        e.xray_part = String(xray_part_id(top.part))
+        e.xray_part_ns = top.part_ns
+    }
+    return e
+}
+
 fn zeros(n: usize) -> List<u64> {
     var out = List<u64>()
     for _ in 0..n {
@@ -345,6 +563,18 @@ pub struct SpikeEntry {
     pub plugin_top_ns: u64 = 0
     pub handler: String = String()
     pub handler_ns: u64 = 0
+    /// What anti-xray took of the tick on its thread, and its part that took most, `XRAY_*`'s
+    /// ID, and how much: empty where it took nothing (D2490).
+    pub xray_ns: u64 = 0
+    pub xray_part: String = String()
+    pub xray_part_ns: u64 = 0
+}
+
+impl SpikeEntry {
+    /// Whether anti-xray took a share of the tick worth naming, `XRAY_NAMED_PERCENT` (D2490).
+    pub fn names_xray(self) -> bool {
+        return self.xray_ns > 0 and self.xray_ns * 100 >= self.total_ns * XRAY_NAMED_PERCENT
+    }
 }
 
 /// One tick's full phase breakdown inside a profiling session.
@@ -353,8 +583,9 @@ pub struct TickSample {
     pub total_ns: u64
     pub flags: u8
     pub phases: List<u64>
-    /// What plugins took of it.
+    /// What plugins took of it, and anti-xray on the tick thread (D2490).
     pub plugin_ns: u64 = 0
+    pub xray_ns: u64 = 0
 }
 
 /// What plugins took over some ticks, all the work in them, and how many there were.
@@ -490,6 +721,8 @@ pub struct ServerSnapshot {
     /// which isn't in a tick the session counted (CAL-1733).
     pub plugins: List<PluginRow> = List<PluginRow>()
     pub plugin_pending: u64 = 0
+    /// Anti-xray as the session ends (D2490).
+    pub xray: XrayReport = XrayReport()
 }
 
 /// Options when starting a deep profiling session.
@@ -531,6 +764,13 @@ pub struct ProfileResult {
     pub plugin_ns: u64 = 0
     pub plugin_between_ns: u64 = 0
     pub top_plugins: List<(String, u64)> = List<(String, u64)>()
+    /// Whether anti-xray was on in the session, what it took of its ticks on the tick thread,
+    /// that as a share of their work, and what it took off it, on its ray threads and the chunk
+    /// writers (D2490).
+    pub xray_on: bool = false
+    pub xray_ns: u64 = 0
+    pub xray_share: f64 = 0.0
+    pub xray_off_ns: u64 = 0
 }
 
 /// Outcome of an asynchronous background upload to `/api/profiles`.
@@ -556,10 +796,47 @@ struct TickRing {
     spikes: List<SpikeEntry> = List<SpikeEntry>()
     spike_next: usize = 0
     total_spikes: u64 = 0
+    // What anti-xray took of the last `XRAY_CAP` ticks it was on in, on the tick thread, on its
+    // ray threads and on the chunk writers, beside their work; nothing while it's off (D2490).
+    xray_tick: List<u64> = List<u64>()
+    xray_rays: List<u64> = List<u64>()
+    xray_writers: List<u64> = List<u64>()
+    xray_busy: List<u64> = List<u64>()
+    xray_next: usize = 0
 }
 
 impl TickRing {
-    fn push_tick(mut self, tick_num: i32, at_ns: u64, at_ms: i64, total_ns: u64, phases: List<u64>, flags: u8, spike_threshold_ns: u64, plugin_ns: u64, top: PluginTop?) -> bool {
+    fn push_xray(mut self, tick_ns: u64, ray_ns: u64, writer_ns: u64, busy_ns: u64) {
+        if self.xray_tick.len() < XRAY_CAP {
+            self.xray_tick.push(tick_ns)
+            self.xray_rays.push(ray_ns)
+            self.xray_writers.push(writer_ns)
+            self.xray_busy.push(busy_ns)
+        } else {
+            self.xray_tick[self.xray_next] = tick_ns
+            self.xray_rays[self.xray_next] = ray_ns
+            self.xray_writers[self.xray_next] = writer_ns
+            self.xray_busy[self.xray_next] = busy_ns
+            self.xray_next = (self.xray_next + 1) % XRAY_CAP
+        }
+    }
+
+    // What anti-xray took over the last `max_ticks` ticks it was on in.
+    fn xray_window(self, max_ticks: usize) -> XrayShare {
+        let len = self.xray_tick.len()
+        let take = len.min(max_ticks)
+        var out = XrayShare { ticks: take }
+        for k in 0..take {
+            let idx = ring_back_idx(len, XRAY_CAP, self.xray_next, k)
+            out.tick_ns += self.xray_tick[idx]
+            out.ray_ns += self.xray_rays[idx]
+            out.writer_ns += self.xray_writers[idx]
+            out.busy_ns += self.xray_busy[idx]
+        }
+        return out
+    }
+
+    fn push_tick(mut self, tick_num: i32, at_ns: u64, at_ms: i64, total_ns: u64, phases: List<u64>, flags: u8, spike_threshold_ns: u64, plugin_ns: u64, top: PluginTop?, xray: XrayTop) -> bool {
         if self.at.len() < HISTORY_CAP {
             self.at.push(at_ns)
             self.busy.push(total_ns)
@@ -581,14 +858,14 @@ impl TickRing {
         }
         let is_spike = spike_threshold_ns > 0 and total_ns >= spike_threshold_ns and (flags & FLAG_PAUSED) == 0
         if is_spike {
-            let entry = with_plugins(SpikeEntry {
+            let entry = with_xray(with_plugins(SpikeEntry {
                 tick: tick_num,
                 at_ms: at_ms,
                 total_ns: total_ns,
                 flags: flags | FLAG_SPIKE,
                 dominant: dominant_phase(phases),
                 phases: phases.copy(),
-            }, plugin_ns, top)
+            }, plugin_ns, top), xray)
             self.total_spikes += 1
             if self.spikes.len() < SPIKE_CAP {
                 self.spikes.push(entry)
@@ -706,6 +983,9 @@ struct TickWork {
     phases: List<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     dim_phases: List<List<u64>> = List<List<u64>>()
     chunk_subs: List<List<u64>> = List<List<u64>>()
+    // Anti-xray's time in each of its parts, `XRAY_*`, where it's on (D2490).
+    xray: List<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    xray_on: bool = false
 }
 
 impl TickWork {
@@ -717,6 +997,12 @@ impl TickWork {
         self.flags = 0
         for i in 0..PHASE_COUNT {
             self.phases[i] = 0
+        }
+        if self.xray_on {
+            for i in 0..XRAY_PART_COUNT {
+                self.xray[i] = 0
+            }
+            self.xray_on = false
         }
         for d in 0..self.dim_phases.len() {
             for i in 0..PHASE_COUNT {
@@ -762,6 +1048,37 @@ struct ActiveSession {
     plugin_between_ns: u64 = 0
     plugin_skip_ns: u64 = 0
     plugins_at_start: List<PluginRow> = List<PluginRow>()
+    // The ticks anti-xray was on in, its time in them on the tick thread and its most in one,
+    // each of its parts' time, the ticks it ran in and its most in one, and what it had counted
+    // as the session started (D2490).
+    xray_ticks: u64 = 0
+    xray_ns: u64 = 0
+    xray_max: u64 = 0
+    xray_part_ns: List<u64> = List<u64>()
+    xray_part_ticks: List<u64> = List<u64>()
+    xray_part_max: List<u64> = List<u64>()
+    xray_at_start: XrayCounts = XrayCounts()
+}
+
+// Anti-xray's parts this tick, `parts`, and what it took of it on its thread, `top`, added to
+// session `s` (D2490).
+fn add_xray(s: mut ActiveSession, parts: List<u64>, top: XrayTop) {
+    if s.xray_part_ns.is_empty() {
+        s.xray_part_ns = zeros(XRAY_PART_COUNT)
+        s.xray_part_ticks = zeros(XRAY_PART_COUNT)
+        s.xray_part_max = zeros(XRAY_PART_COUNT)
+    }
+    s.xray_ticks += 1
+    s.xray_ns += top.ns
+    s.xray_max = s.xray_max.max(top.ns)
+    for i in 0..XRAY_PART_COUNT {
+        let v = parts[i]
+        if v > 0 {
+            s.xray_part_ns[i] += v
+            s.xray_part_ticks[i] += 1
+            s.xray_part_max[i] = s.xray_part_max[i].max(v)
+        }
+    }
 }
 
 // Plugins took `inside` of a tick the session counts and `outside` of the time around it: what
@@ -944,6 +1261,43 @@ impl Profiler {
         return self.ring.plugin_window(ticks)
     }
 
+    /// Anti-xray's time in each of its parts this tick, `XRAY_*`, given as the tick ends, before
+    /// `end_tick`, only where it's on (D2490).
+    pub fn xray_tick(mut self, parts: List<u64>) {
+        for i in 0..XRAY_PART_COUNT.min(parts.len()) {
+            self.cur.xray[i] = parts[i]
+        }
+        self.cur.xray_on = true
+    }
+
+    /// What anti-xray had counted as the session starts, which its end's counts are taken from
+    /// (D2490).
+    pub fn xray_at_start(mut self, counts: XrayCounts) {
+        if let s = mut self.session {
+            s.xray_at_start = counts
+        }
+    }
+
+    /// What anti-xray took over the last `ticks` ticks it was on in, and the work in them (D2490).
+    pub fn xray_share(self, ticks: usize) -> XrayShare {
+        return self.ring.xray_window(ticks)
+    }
+
+    /// Each of anti-xray's parts in the running session, the ticks it was on in, and what it had
+    /// counted as the session started; none without one (D2490).
+    pub fn xray_in_profile(self) -> (List<XrayRow>, u64, XrayCounts)? {
+        let s = self.session else return none
+        var rows = List<XrayRow>()
+        for i in 0..XRAY_PART_COUNT {
+            if s.xray_part_ns.is_empty() {
+                rows.push(XrayRow { part: i })
+            } else {
+                rows.push(XrayRow { part: i, total_ns: s.xray_part_ns[i], ticks: s.xray_part_ticks[i], max_ns: s.xray_part_max[i] })
+            }
+        }
+        return some((rows, s.xray_ticks, s.xray_at_start))
+    }
+
     /// Cancels an active session without writing or uploading.
     pub fn cancel(mut self) -> bool {
         if not self.active {
@@ -1100,14 +1454,23 @@ impl Profiler {
             accounted += self.cur.phases[i]
         }
         self.cur.phases[PHASE_OTHER] = if total_ns > accounted { total_ns - accounted } else { 0 }
+        let xray = if self.cur.xray_on { xray_top(self.cur.xray) } else { XrayTop() }
+        if self.cur.xray_on {
+            let rays = self.cur.xray[XRAY_WATCH] + self.cur.xray[XRAY_REACH]
+            let writers = self.cur.xray[XRAY_WRITER] + self.cur.xray[XRAY_FAKES]
+            self.ring.push_xray(xray.ns, rays, writers, total_ns)
+        }
 
-        let is_spike = self.ring.push_tick(self.cur.tick_num, self.cur.started_ns, self.cur.at_ms, total_ns, self.cur.phases, self.cur.flags, self.spike_threshold_ns, plugin_ns, top.copy())
+        let is_spike = self.ring.push_tick(self.cur.tick_num, self.cur.started_ns, self.cur.at_ms, total_ns, self.cur.phases, self.cur.flags, self.spike_threshold_ns, plugin_ns, top.copy(), xray)
         let flags = if is_spike { self.cur.flags | FLAG_SPIKE } else { self.cur.flags }
 
         if let s = mut self.session {
             s.ticks_total += 1
             s.total_work_ns += total_ns
             add_plugins(mut s, plugin_ns, between_ns)
+            if self.cur.xray_on {
+                add_xray(mut s, self.cur.xray, xray)
+            }
             s.hist.add(total_ns)
             for i in 0..PHASE_COUNT {
                 let v = self.cur.phases[i]
@@ -1136,7 +1499,7 @@ impl Profiler {
                     s.chunk_sub_totals[d][i] += self.cur.chunk_subs[d][i]
                 }
             }
-            let sample = TickSample { tick: self.cur.tick_num, total_ns: total_ns, flags: flags, phases: self.cur.phases.copy(), plugin_ns: plugin_ns }
+            let sample = TickSample { tick: self.cur.tick_num, total_ns: total_ns, flags: flags, phases: self.cur.phases.copy(), plugin_ns: plugin_ns, xray_ns: xray.ns }
             if s.timeline.len() < MAX_TIMELINE {
                 s.timeline.push(sample)
             } else {
@@ -1146,14 +1509,14 @@ impl Profiler {
             if is_spike {
                 s.total_spikes += 1
                 if s.spikes.len() < 128 {
-                    s.spikes.push(with_plugins(SpikeEntry {
+                    s.spikes.push(with_xray(with_plugins(SpikeEntry {
                         tick: self.cur.tick_num,
                         at_ms: self.cur.at_ms,
                         total_ns: total_ns,
                         flags: flags,
                         dominant: dominant_phase(self.cur.phases),
                         phases: self.cur.phases.copy(),
-                    }, plugin_ns, top.copy()))
+                    }, plugin_ns, top.copy()), xray))
                 }
             }
         }
@@ -1169,14 +1532,14 @@ impl Profiler {
                 self.monitor_skipped = 0
                 self.last_monitor_ns = now_m
                 return some((
-                    with_plugins(SpikeEntry {
+                    with_xray(with_plugins(SpikeEntry {
                         tick: self.cur.tick_num,
                         at_ms: self.cur.at_ms,
                         total_ns: total_ns,
                         flags: flags,
                         dominant: dominant_phase(self.cur.phases),
                         phases: self.cur.phases.copy(),
-                    }, plugin_ns, top),
+                    }, plugin_ns, top), xray),
                     skipped,
                 ))
             }
@@ -1350,6 +1713,10 @@ impl Profiler {
             plugin_ns: s.plugin_ns,
             plugin_between_ns: s.plugin_between_ns,
             top_plugins: top_plugins,
+            xray_on: s.xray_ticks > 0,
+            xray_ns: s.xray_ns,
+            xray_share: share_of(s.xray_ns, s.total_work_ns),
+            xray_off_ns: xray_off_ns(s),
         })
     }
 }
@@ -1493,6 +1860,24 @@ fn build_profile_tree(s: ActiveSession, dim_names: List<String>, ent_named: Map<
         accounted_root += tot
         var kids = List<TreeNode>()
         var sub_sum: u64 = 0
+        if p == PHASE_NETWORK and not s.xray_part_ns.is_empty() {
+            // Anti-xray's parts that run inside it (D2490).
+            var xkids = List<TreeNode>()
+            var xsum: u64 = 0
+            for i in 0usize..XRAY_NETWORK_PARTS {
+                let v = s.xray_part_ns[i]
+                if v > 0 {
+                    xsum += v
+                    xkids.push(TreeNode { name: String(xray_part_id(i)), total_ns: v, self_ns: v, calls: s.xray_part_ticks[i], max_ns: s.xray_part_max[i] })
+                }
+            }
+            if xsum > 0 {
+                let xtot = xsum.min(tot)
+                sub_sum += xtot
+                xkids.sort_by(|a, b| b.total_ns.cmp(a.total_ns))
+                kids.push(TreeNode { name: String("hide_ores"), total_ns: xtot, self_ns: 0, calls: s.xray_ticks, max_ns: 0, children: xkids })
+            }
+        }
         if p == PHASE_FUNCTIONS {
             var fns = List<(String, EntryStat)>()
             for (fid, st) in s.functions {
@@ -1650,6 +2035,107 @@ fn write_actor_array(w: mut JsonWriter, key: str, timed: Map<String, EntryStat>,
     w.end_array()
 }
 
+// `ns` as a share of `of`, in percent to two places, at most 100; 0 of nothing.
+fn share_of(ns: u64, of: u64) -> f64 {
+    return if of > 0 { round2((f64.nearest(ns) * 100.0) / f64.nearest(of)).min(100.0) } else { 0.0 }
+}
+
+// What anti-xray took off the tick thread in session `s`, on its ray threads and the chunk
+// writers (D2490).
+fn xray_off_ns(s: ActiveSession) -> u64 {
+    var off = 0u64
+    for i in XRAY_TICK_PARTS..s.xray_part_ns.len() {
+        off += s.xray_part_ns[i]
+    }
+    return off
+}
+
+// The session's `anti_xray`, where it was on in any of its ticks or is now (D2490): its mode and
+// layers; its time on the tick thread, a tick, as a share of the ticks' work and its most in one;
+// its time off it; each part's time, the ticks it ran in and its most in one; what it counted in
+// the session; and its memory now and at most since the server started. No player is named.
+fn write_xray(w: mut JsonWriter, s: ActiveSession, x: XrayReport) {
+    if s.xray_ticks == 0 and not x.on {
+        return
+    }
+    let per = f64(s.ticks_total.max(1))
+    var parts = zeros(XRAY_PART_COUNT)
+    var ticks = zeros(XRAY_PART_COUNT)
+    var most = zeros(XRAY_PART_COUNT)
+    if not s.xray_part_ns.is_empty() {
+        parts = s.xray_part_ns.copy()
+        ticks = s.xray_part_ticks.copy()
+        most = s.xray_part_max.copy()
+    }
+    w.name(String("hide_ores"))
+    w.begin_object()
+    w.name(String("on"))
+    w.bool(x.on)
+    jf_str(mut w, "mode", x.mode.copy())
+    jf_str(mut w, "layers", x.layers.copy())
+    jf_u64(mut w, "ticks", s.xray_ticks)
+    jf_u64(mut w, "tick_ns", s.xray_ns)
+    jf_f64(mut w, "tick_ms_per_tick", round2(f64.nearest(s.xray_ns) / 1000000.0 / per))
+    jf_f64(mut w, "tick_share", share_of(s.xray_ns, s.total_work_ns))
+    jf_u64(mut w, "tick_max_ns", s.xray_max)
+    let rays = parts[XRAY_WATCH] + parts[XRAY_REACH]
+    let writers = parts[XRAY_WRITER] + parts[XRAY_FAKES]
+    jf_u64(mut w, "ray_threads_ns", rays)
+    jf_f64(mut w, "ray_threads_ms_per_tick", round2(f64.nearest(rays) / 1000000.0 / per))
+    jf_u64(mut w, "chunk_writers_ns", writers)
+    jf_f64(mut w, "chunk_writers_ms_per_tick", round2(f64.nearest(writers) / 1000000.0 / per))
+    w.name(String("parts"))
+    w.begin_array()
+    for i in 0..XRAY_PART_COUNT {
+        w.begin_object()
+        jf_str(mut w, "id", String(xray_part_id(i)))
+        jf_str(mut w, "label", String(xray_part_label(i)))
+        jf_str(mut w, "where", String(xray_part_where(i)))
+        jf_u64(mut w, "total_ns", parts[i])
+        jf_f64(mut w, "ms_per_tick", round2(f64.nearest(parts[i]) / 1000000.0 / per))
+        jf_u64(mut w, "ticks", ticks[i])
+        jf_u64(mut w, "max_ns", most[i])
+        w.end_object()
+    }
+    w.end_array()
+    let c = x.counts.since(s.xray_at_start)
+    w.name(String("counts"))
+    w.begin_object()
+    jf_u64(mut w, "chunks_hidden", c.chunks)
+    jf_u64(mut w, "blocks_hidden", c.cells)
+    jf_u64(mut w, "decoys", c.fakes)
+    jf_u64(mut w, "watch_steps", c.steps)
+    jf_u64(mut w, "watch_lines", c.lines)
+    jf_u64(mut w, "watch_budget_cuts", c.cut)
+    jf_u64(mut w, "reach_walks", c.walks)
+    jf_u64(mut w, "blocks_shown", c.shown)
+    jf_u64(mut w, "blocks_hidden_again", c.hidden)
+    jf_u64(mut w, "section_reveals", c.reveals)
+    jf_u64(mut w, "block_entities_sent", c.entities)
+    jf_u64(mut w, "bytes_sent", c.bytes)
+    jf_u64(mut w, "changes_resent", c.resent)
+    jf_u64(mut w, "changes_resent_late", c.late)
+    jf_u64(mut w, "restates", c.restates)
+    jf_u64(mut w, "restates_capped", c.restates_capped)
+    w.end_object()
+    let m = x.memory
+    w.name(String("memory"))
+    w.begin_object()
+    jf_u64(mut w, "bytes", m.bytes())
+    jf_u64(mut w, "watch_bytes", m.watch_bytes)
+    jf_u64(mut w, "reach_bytes", m.reach_bytes)
+    jf_u64(mut w, "terrain_bytes", m.terrain_bytes)
+    jf_u64(mut w, "reveal_cache_bytes", m.reveal_bytes)
+    jf_u64(mut w, "kept_packet_bytes", m.kept_packet_bytes)
+    jf_u64(mut w, "ray_seen_blocks", m.ray_seen_cells)
+    jf_u64(mut w, "terrain_bytes_peak", m.terrain_bytes_peak)
+    jf_u64(mut w, "reveal_cache_bytes_peak", m.reveal_bytes_peak)
+    jf_u64(mut w, "kept_packet_bytes_peak", m.kept_packet_bytes_peak)
+    jf_u64(mut w, "ray_seen_blocks_peak", m.ray_seen_cells_peak)
+    w.end_object()
+    w.end_object()
+}
+
 // The session's `plugins`: each plugin's own time in it over `ticks` ticks, its totals, and
 // each handler that ran, the most time first (CAL-1733).
 fn write_plugins(w: mut JsonWriter, plugins: List<PluginRow>, ticks: i32) {
@@ -1766,6 +2252,11 @@ fn build_profile_json(
     jf_u64(mut w, "plugin_ns", s.plugin_ns)
     jf_f64(mut w, "plugin_share", if s.total_work_ns > 0 { round2((f64.nearest(s.plugin_ns) * 100.0) / f64.nearest(s.total_work_ns)).min(100.0) } else { 0.0 })
     jf_u64(mut w, "plugin_between_ns", s.plugin_between_ns)
+    if s.xray_ticks > 0 {
+        jf_u64(mut w, "xray_ns", s.xray_ns)
+        jf_f64(mut w, "xray_share", share_of(s.xray_ns, s.total_work_ns))
+        jf_u64(mut w, "xray_off_tick_ns", xray_off_ns(s))
+    }
     w.end_object()
 
     w.name(String("phases"))
@@ -1806,6 +2297,7 @@ fn build_profile_json(
     w.end_array()
 
     write_plugins(mut w, plugins, s.ticks_total)
+    write_xray(mut w, s, snap.xray)
 
     w.name(String("chunks"))
     w.begin_array()
@@ -1854,6 +2346,9 @@ fn build_profile_json(
         jf_i32(mut w, "t", t.tick)
         jf_u64(mut w, "ns", t.total_ns)
         jf_u64(mut w, "plugin_ns", t.plugin_ns)
+        if t.xray_ns > 0 {
+            jf_u64(mut w, "xray_ns", t.xray_ns)
+        }
         jf_i32(mut w, "flags", i32(t.flags))
         w.name(String("p"))
         w.begin_array()
@@ -1891,6 +2386,11 @@ fn build_profile_json(
             jf_u64(mut w, "plugin_top_ns", sp.plugin_top_ns)
             jf_str(mut w, "handler", sp.handler.copy())
             jf_u64(mut w, "handler_ns", sp.handler_ns)
+        }
+        if sp.xray_ns > 0 {
+            jf_u64(mut w, "xray_ns", sp.xray_ns)
+            jf_str(mut w, "xray_part", sp.xray_part.copy())
+            jf_u64(mut w, "xray_part_ns", sp.xray_part_ns)
         }
         w.name(String("p"))
         w.begin_array()

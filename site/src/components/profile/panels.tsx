@@ -7,31 +7,42 @@ import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/overlay';
+import { t as tpl } from '@/lib/i18n/client-en';
+import { profileNumbers, profileText } from '@/lib/i18n/profile';
+import { profilePhases } from '@/lib/i18n/profile-charts';
 import { cn } from '@/lib/cn';
-import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtRam, shortId, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
-import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, phaseLabel, Search, Seg, signed, Swatch, type Fill, type Fills } from './parts';
+import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
+import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, Search, Seg, Swatch, type Fill, type Fills } from './parts';
 
 const ACCEPT = '.json,.zip,application/json,application/zip';
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
-const n = (v: number) => v.toLocaleString('en-US');
+function usePanel() {
+	const { locale, intl } = useLocale();
+	const labels = profilePhases(locale);
+	const phaseLabel = (id: string, fallback = id) => Object.hasOwn(labels, id) ? labels[id as PhaseId].label : fallback;
+	return { locale, intl, ui: profileText(locale), phaseLabel, ...profileNumbers(locale) };
+}
 
 function useCopy() {
 	const toast = useToast();
-	return (text: string) => void navigator.clipboard.writeText(text).then(() => toast(`Copied ${text}`));
+	const { dict } = useLocale();
+	return (text: string) => void navigator.clipboard.writeText(text).then(() => toast(`${dict.code.copied} ${text}`));
 }
 
 /* ---- the landing ------------------------------------------------------------------------------ */
 
-const COMMANDS: { cmds: string[]; desc: string }[] = [
-	{ cmds: ['/profile start 30s'], desc: 'Records tick phases, entities, block entities and chunks.' },
-	{ cmds: ['/profile stop'], desc: 'Saves the profile and opens a private link, deleted when its tab closes.' },
-	{ cmds: ['/profile stop --share'], desc: 'Opens a link that lasts 24 hours instead.' },
-	{ cmds: ['/profile spikes'], desc: 'Lists recent lag spikes from the flight recorder.' },
-	{ cmds: ['/tps', '/mspt', '/health'], desc: 'Live TPS, MSPT percentiles, CPU, RAM and world counts.' },
-	{ cmds: ['--replay log.inputs --profile out.json'], desc: 'Profiles a replay, for an exact A/B diff.' },
-];
+const COMMANDS = [
+	{ cmds: ['/profile start 30s'], desc: 'start' },
+	{ cmds: ['/profile stop'], desc: 'stop' },
+	{ cmds: ['/profile stop --share'], desc: 'share' },
+	{ cmds: ['/profile spikes'], desc: 'spikes' },
+	{ cmds: ['/tps', '/mspt', '/health'], desc: 'stats' },
+	{ cmds: ['--replay log.inputs --profile out.json'], desc: 'replay' },
+] as const;
 
 export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSample: () => void }) {
+	const { dict } = useLocale();
+	const t = dict.profileLanding;
 	const copy = useCopy();
 	const [over, setOver] = useState(false);
 	const input = useRef<HTMLInputElement>(null);
@@ -39,7 +50,7 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 		<div className="wrap pt-14 pb-20 md:pt-20 md:pb-28">
 			<div className="grid gap-x-16 gap-y-14 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
 				<div className="grid content-start gap-8 md:gap-10">
-					<h1 className="font-display text-[clamp(52px,7vw,120px)] leading-[0.88] font-extrabold tracking-display">Profiler</h1>
+					<h1 className="font-display text-[clamp(52px,7vw,120px)] leading-[0.88] font-extrabold tracking-display">{dict.nav.profiler}</h1>
 					<div
 						onDragOver={(e) => {
 							e.preventDefault();
@@ -58,7 +69,7 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 					>
 						<div className="grid gap-8 border border-ink bg-paper px-6 py-10 sm:px-10 sm:py-14">
 							<div className="grid gap-4">
-								<p className="font-display text-[clamp(28px,2.8vw,40px)] leading-none font-bold tracking-[-0.025em]">{over ? 'Let go to open it' : 'Drop a profile'}</p>
+								<p className="font-display text-[clamp(28px,2.8vw,40px)] leading-none font-bold tracking-[-0.025em]">{over ? t.release : t.drop}</p>
 								<p className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[13px]">
 									<code>.calcite-profile.json</code>
 									<span aria-hidden>·</span>
@@ -66,12 +77,12 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 								</p>
 							</div>
 							<div className="grid auto-rows-fr gap-3 sm:grid-cols-2">
-								<Button onClick={() => input.current?.click()}>Choose file</Button>
+								<Button onClick={() => input.current?.click()}>{t.choose}</Button>
 								<Button variant="secondary" onClick={onSample}>
-									Load sample profile
+									{t.sample}
 								</Button>
 							</div>
-							<p className="rule-t pt-4 font-mono text-[12px] leading-normal">Read in your browser. Nothing is uploaded until you share it.</p>
+							<p className="rule-t pt-4 font-mono text-[12px] leading-normal">{t.privacy}</p>
 						</div>
 						<input
 							ref={input}
@@ -88,7 +99,7 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 				</div>
 
 				<section aria-labelledby="commands" className="lg:pt-[calc(clamp(52px,7vw,120px)*0.88_+_2.5rem)]">
-					<Head id="commands" title="Commands" />
+					<Head id="commands" title={t.commands} />
 					<dl className="grid">
 						{COMMANDS.map((c) => (
 							<div key={c.cmds[0]} className="grid gap-1.5 rule-b pt-3 pb-3.5 first:pt-0.5">
@@ -98,14 +109,14 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 											key={cmd}
 											type="button"
 											onClick={() => copy(cmd)}
-											aria-label={`Copy ${cmd}`}
+											aria-label={`${dict.code.copy} ${cmd}`}
 											className="text-left font-mono text-[13px] leading-snug text-ink underline decoration-dotted decoration-1 underline-offset-[5px] hover:decoration-solid hover:decoration-2"
 										>
 											{cmd}
 										</button>
 									))}
 								</dt>
-								<dd className="text-[14px] leading-normal">{c.desc}</dd>
+								<dd className="text-[14px] leading-normal">{t[c.desc]}</dd>
 							</div>
 						))}
 					</dl>
@@ -118,19 +129,20 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 /* ---- the header ------------------------------------------------------------------------------- */
 
 export function ProfileHeader({ profile, actions }: { profile: CalciteProfile; actions: ReactNode }) {
+	const { dict, intl } = useLocale();
 	const sv = profile.server;
-	const when = profile.created_at > 1e12 ? new Date(profile.created_at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }) : null;
+	const when = profile.created_at > 1e12 ? new Date(profile.created_at).toLocaleString(intl, { dateStyle: 'medium', timeStyle: 'short' }) : null;
 	const meta = [
 		`Minecraft ${sv.mc_version}`,
 		`${sv.brand} ${sv.calcite_commit}${sv.calcite_tag ? ` (${sv.calcite_tag})` : ''}`,
-		`${(profile.duration_ms / 1000).toFixed(1)} s`,
-		`${n(profile.tick_count)} ticks`,
+		`${(profile.duration_ms / 1000).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} s`,
+		tpl(dict.profileLanding.ticks, { n: profile.tick_count.toLocaleString(intl) }),
 		when,
 	].filter(Boolean);
 	return (
 		<div className="flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
 			<div className="min-w-0">
-				<h1 className="font-display text-[clamp(44px,5.4vw,84px)] leading-[0.88] font-extrabold tracking-display">Profile</h1>
+				<h1 className="font-display text-[clamp(44px,5.4vw,84px)] leading-[0.88] font-extrabold tracking-display">{dict.profileLanding.title}</h1>
 				<p className="mt-4 flex flex-wrap gap-x-2.5 gap-y-1 font-mono text-[12px] leading-normal tabular-nums">
 					{meta.map((m, i) => (
 						<span key={i} className="inline-flex gap-2.5">
@@ -167,6 +179,7 @@ export function Lifecycle({
 	onCopy: () => void;
 	onDelete: () => void;
 }) {
+	const { ui } = usePanel();
 	return (
 		<div className="mt-7 flex flex-wrap items-center gap-x-6 gap-y-3 border border-ink px-4 py-3 sm:px-5">
 			<span className="flex min-w-0 flex-1 basis-[22rem] items-center gap-3.5">
@@ -174,18 +187,18 @@ export function Lifecycle({
 				<span className="min-w-0 text-[15px] leading-snug">
 					{mode === 'ephemeral' && (
 						<>
-							<b className="font-bold">Private link.</b> Deleted when you close this tab. A reload keeps it.
+							<b className="font-bold">{ui.privateLink}</b> {ui.privateInfo}
 						</>
 					)}
 					{mode === 'shared' && (
 						<>
-							<b className="font-bold">Shared link.</b> {expiresIn ? `Expires in ${expiresIn}.` : 'Lasts 24 hours.'}
+							<b className="font-bold">{ui.sharedLink}</b> {expiresIn ? tpl(ui.expires, { time: expiresIn }) : ui.lasts}
 							{path && <code className="ml-2.5 font-mono text-[12px] break-all">{path}</code>}
 						</>
 					)}
 					{mode === 'local' && (
 						<>
-							<b className="font-bold">{isSample ? 'Sample profile.' : 'Local file.'}</b> Not uploaded.
+							<b className="font-bold">{isSample ? ui.sample : ui.local}</b> {ui.localInfo}
 						</>
 					)}
 				</span>
@@ -193,17 +206,17 @@ export function Lifecycle({
 			<span className="flex flex-wrap gap-2">
 				{mode !== 'shared' && (
 					<Button size="sm" busy={busy === 'share'} onClick={onShare}>
-						Share for 24h
+						{ui.share}
 					</Button>
 				)}
 				{mode === 'shared' && path && (
 					<Button size="sm" onClick={onCopy}>
-						Copy link
+						{ui.copyLink}
 					</Button>
 				)}
 				{canDelete && (
 					<Button size="sm" variant="secondary" busy={busy === 'delete'} onClick={onDelete}>
-						Delete now
+						{ui.remove}
 					</Button>
 				)}
 			</span>
@@ -214,21 +227,24 @@ export function Lifecycle({
 /* ---- the summary ------------------------------------------------------------------------------ */
 
 export function Overview({ profile }: { profile: CalciteProfile }) {
+	const { ui, locale, intl, fixed, percent } = usePanel();
 	const s = profile.summary, sv = profile.server;
 	const rate = Math.max(1, sv.tick_rate || 20);
+	const rateLabel = rate.toLocaleString(intl);
+	const minute = locale === 'nb' ? 'min' : 'm';
 	const budget = 1000 / rate;
-	const [ramNum, ramUnit] = fmtRam(sv.rss_bytes).split(' ');
+	const [ramNum, ramUnit] = fmtRam(sv.rss_bytes, locale).split(' ');
 	const over = profile.ticks.filter((t) => t.ns / 1e6 > budget).length;
 	const kpis: { label: string; value: string; unit?: string; note: string }[] = [
-		{ label: 'TPS', value: s.tps_avg.toFixed(1), unit: `/ ${rate}`, note: `5 s ${s.tps_5s.toFixed(1)} · 1 m ${s.tps_1m.toFixed(1)} · 5 m ${s.tps_5m.toFixed(1)}` },
-		{ label: 'Mean MSPT', value: s.mspt_mean.toFixed(2), unit: 'ms', note: `p50 ${s.mspt_p50.toFixed(2)} · p95 ${s.mspt_p95.toFixed(2)}` },
-		{ label: 'Slowest tick', value: s.mspt_max.toFixed(1), unit: 'ms', note: `p99 ${s.mspt_p99.toFixed(2)} · ${s.spike_count} ${s.spike_count === 1 ? 'spike' : 'spikes'}` },
-		{ label: 'Memory', value: ramNum, unit: ramUnit, note: `${sv.cpu_pct.toFixed(1)}% CPU · ${sv.cpus} cores` },
+		{ label: 'TPS', value: fixed(s.tps_avg, 1), unit: `/ ${rateLabel}`, note: `5 s ${fixed(s.tps_5s, 1)} · 1 ${minute} ${fixed(s.tps_1m, 1)} · 5 ${minute} ${fixed(s.tps_5m, 1)}` },
+		{ label: ui.avgMspt, value: fixed(s.mspt_mean, 2), unit: 'ms', note: `p50 ${fixed(s.mspt_p50, 2)} · p95 ${fixed(s.mspt_p95, 2)}` },
+		{ label: ui.slowTick, value: fixed(s.mspt_max, 1), unit: 'ms', note: `p99 ${fixed(s.mspt_p99, 2)} · ${s.spike_count} ${s.spike_count === 1 ? ui.spike : ui.spikes}` },
+		{ label: ui.memory, value: ramNum, unit: ramUnit, note: `${fixed(sv.cpu_pct, 1)}${percent} CPU · ${sv.cpus} ${ui.cores}` },
 		{
-			label: 'Players',
+			label: ui.players,
 			value: `${sv.players}`,
 			unit: `/ ${sv.max_players}`,
-			note: `${n(sum(profile.dimensions.map((d) => d.loaded_chunks)))} chunks · ${n(sum(profile.dimensions.map((d) => d.entities)))} entities`,
+			note: `${fixed(sum(profile.dimensions.map((d) => d.loaded_chunks)))} ${ui.chunks} · ${fixed(sum(profile.dimensions.map((d) => d.entities)))} ${ui.entitiesLower}`,
 		},
 	];
 
@@ -243,7 +259,7 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 	const maxNear = Math.abs(Math.min(s.mspt_max, top) - budget) / top < 0.14;
 
 	return (
-		<section aria-label="Summary" className="mt-10 rule">
+		<section aria-label={ui.summary} className="mt-10 rule">
 			<div className="grid grid-cols-2 lg:grid-cols-[1.35fr_1fr_1fr_1fr_1fr]">
 				{kpis.map((k, i) => (
 					<div key={k.label} className={cn('grid min-w-0 grid-rows-[auto_1fr_auto] px-5 py-5 lg:py-6', i === 0 && 'max-lg:col-span-2', i > 0 && 'max-lg:rule-t lg:rule-l', (i === 2 || i === 4) && 'max-lg:rule-l')}>
@@ -259,20 +275,20 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 
 			<div className="rule-t px-5 pt-5 pb-5">
 				<div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
-					<span className="label leading-none">Tick budget</span>
+					<span className="label leading-none">{ui.budget}</span>
 					<span className="font-mono text-[12px] tabular-nums">
-						{budget.toFixed(0)} ms at {rate} TPS · the mean uses {((s.mspt_mean / budget) * 100).toFixed(1)}%
+						{tpl(ui.budgetLine, { ms: fixed(budget), rate: rateLabel, percent: fixed(s.mspt_mean / budget * 100, 1) })}
 					</span>
 				</div>
 
-				<div className="relative mt-9 h-8" role="img" aria-label={`Mean ${s.mspt_mean.toFixed(2)} ms, p99 ${s.mspt_p99.toFixed(2)} ms, slowest ${s.mspt_max.toFixed(1)} ms, against a ${budget.toFixed(0)} ms budget`}>
+				<div className="relative mt-9 h-8" role="img" aria-label={tpl(ui.budgetAlt, { mean: fixed(s.mspt_mean, 2), p99: fixed(s.mspt_p99, 2), slow: fixed(s.mspt_max, 1), budget: fixed(budget) })}>
 					<i className="absolute inset-y-0 left-0 rule" style={{ width: at(budget) }} />
 					<i className="absolute inset-y-0 right-0 tint-12" style={{ left: at(budget) }} />
 					<i className="absolute inset-y-0 left-0 animate-line-in tint-50" style={{ width: at(s.mspt_p99) }} />
 					<i className="absolute inset-y-0 left-0 animate-line-in bg-ink" style={{ width: at(s.mspt_mean), minWidth: 2 }} />
 					<i className="absolute -top-2.5 -bottom-1.5 w-0.5 -translate-x-1/2 bg-ink" style={{ left: at(budget) }} />
 					<span className="absolute -top-8 -translate-x-1/2 bg-ink px-1.5 py-[3px] font-mono text-[10px] leading-none whitespace-nowrap text-paper tabular-nums" style={{ left: at(budget) }}>
-						{budget.toFixed(0)} ms
+						{fixed(budget, 0)} ms
 					</span>
 					<i className={cn('absolute -top-1.5 -bottom-1.5 w-0.5 bg-ink', maxOff ? 'right-0' : '-translate-x-1/2')} style={maxOff ? undefined : { left: at(s.mspt_max) }} />
 					{!maxNear && (
@@ -280,7 +296,7 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 							className={cn('absolute -top-8 font-mono text-[10px] leading-none whitespace-nowrap tabular-nums', maxOff ? 'right-0' : '-translate-x-1/2')}
 							style={maxOff ? undefined : { left: at(s.mspt_max) }}
 						>
-							slowest {s.mspt_max.toFixed(1)}
+							{ui.slowest} {fixed(s.mspt_max, 1)}
 							{maxOff && ' →'}
 						</span>
 					)}
@@ -288,24 +304,24 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 				<div aria-hidden className="relative mt-2.5 h-3 font-mono text-[10px] leading-none tabular-nums">
 					{axis.map((v, i) => (
 						<span key={v} className={cn('absolute top-0', i === 0 ? '' : (v / top) * 100 > 96 ? '-translate-x-full' : '-translate-x-1/2')} style={{ left: `${(v / top) * 100}%` }}>
-							{Number.isInteger(v) ? v : v.toFixed(1)}
+							{Number.isInteger(v) ? v : fixed(v, 1)}
 						</span>
 					))}
 				</div>
 
 				<div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-[11px] leading-none tabular-nums">
 					<span className="inline-flex items-center gap-1.5">
-						<i className="inline-block size-2.5 bg-ink" /> mean {s.mspt_mean.toFixed(2)} ms
+						<i className="inline-block size-2.5 bg-ink" /> {ui.mean} {fixed(s.mspt_mean, 2)} ms
 					</span>
 					<span className="inline-flex items-center gap-1.5">
-						<i className="inline-block size-2.5 border border-ink tint-50" /> p99 {s.mspt_p99.toFixed(2)} ms
+						<i className="inline-block size-2.5 border border-ink tint-50" /> p99 {fixed(s.mspt_p99, 2)} ms
 					</span>
 					<span className="inline-flex items-center gap-1.5">
-						<i className="inline-block h-2.5 w-0.5 bg-ink" /> slowest {s.mspt_max.toFixed(1)} ms
+						<i className="inline-block h-2.5 w-0.5 bg-ink" /> {ui.slowest} {fixed(s.mspt_max, 1)} ms
 					</span>
 					<span className="inline-flex items-center gap-1.5">
 						<i className="inline-block size-2.5 border border-ink tint-12" />
-						over budget {over > 0 ? <b className="bg-ink px-1 py-px font-normal text-paper">{n(over)}</b> : 0} of {n(profile.ticks.length)} ticks
+						{ui.over} {over > 0 ? <b className="bg-ink px-1 py-px font-normal text-paper">{fixed(over)}</b> : 0} {ui.of} {fixed(profile.ticks.length)} {ui.ticks}
 					</span>
 				</div>
 			</div>
@@ -315,24 +331,25 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 
 /* ---- findings --------------------------------------------------------------------------------- */
 
-const SEVERITY: Record<DiagnosticFinding['severity'], { label: string; mark: string }> = {
-	high: { label: 'High', mark: 'bg-ink' },
-	medium: { label: 'Medium', mark: 'border border-ink tint-50' },
-	info: { label: 'Note', mark: 'border border-ink' },
+const SEVERITY: Record<DiagnosticFinding['severity'], string> = {
+	high: 'bg-ink',
+	medium: 'border border-ink tint-50',
+	info: 'border border-ink',
 };
 
 export function Findings({ findings }: { findings: DiagnosticFinding[] }) {
+	const { ui } = usePanel();
 	const copy = useCopy();
 	if (findings.length === 0) return null;
 	return (
 		<section aria-labelledby="findings" className="mt-14">
-			<Head id="findings" title="Findings" className="mb-0" />
+			<Head id="findings" title={ui.findings} className="mb-0" />
 			<ol className="grid">
 				{findings.map((f, i) => (
 					<li key={i} className="grid grid-cols-[5.5rem_minmax(0,1fr)] items-baseline gap-x-5 gap-y-3 rule-b py-4 md:grid-cols-[6.5rem_minmax(0,1fr)_auto]">
 						<span className="label flex items-center gap-2 leading-none">
-							<i aria-hidden className={cn('inline-block size-2.5 flex-none translate-y-px', SEVERITY[f.severity].mark)} />
-							{SEVERITY[f.severity].label}
+							<i aria-hidden className={cn('inline-block size-2.5 flex-none translate-y-px', SEVERITY[f.severity])} />
+							{ui[f.severity]}
 						</span>
 						<div className="min-w-0">
 							<p className="font-display text-[17px] leading-snug font-bold tracking-[-0.01em]">{f.title}</p>
@@ -344,7 +361,7 @@ export function Findings({ findings }: { findings: DiagnosticFinding[] }) {
 								onClick={() => copy(f.actionCmd!)}
 								className="col-start-2 inline-flex items-baseline gap-2 justify-self-start rule px-3 py-2 text-left font-mono text-[12px] leading-none hover:[border-style:solid] md:col-start-3 md:justify-self-end"
 							>
-								<span className="label leading-none">Copy</span>
+								<span className="label leading-none">{ui.copy}</span>
 								{f.actionCmd}
 							</button>
 						)}
@@ -358,6 +375,7 @@ export function Findings({ findings }: { findings: DiagnosticFinding[] }) {
 /* ---- the A/B comparison ----------------------------------------------------------------------- */
 
 function Diverge({ v, max }: { v: number; max: number }) {
+	const { signed } = usePanel();
 	const w = `${Math.min(50, (Math.abs(v) / (max || 1)) * 50)}%`;
 	return (
 		<span className="inline-flex items-center justify-end gap-2.5">
@@ -371,39 +389,41 @@ function Diverge({ v, max }: { v: number; max: number }) {
 }
 
 function DeltaTable({ rows }: { rows: DiffRow[] }) {
+	const { ui, phaseLabel, fixed, signed, percent } = usePanel();
 	const max = Math.max(0.01, ...rows.map((r) => Math.abs(r.deltaMs)));
 	return (
 		<DataTable
-			cols={[{ label: 'Name' }, { label: 'Base', num: true }, { label: 'Compare', num: true }, { label: 'Change', num: true }, { label: '%', num: true }]}
+			cols={[{ label: ui.name }, { label: ui.base, num: true }, { label: ui.compare, num: true }, { label: ui.change, num: true }, { label: '%', num: true }]}
 			rows={rows.map((r) => ({
 				key: r.key,
-				cells: [r.label, r.baseMs.toFixed(2), r.headMs.toFixed(2), <Diverge key="d" v={r.deltaMs} max={max} />, `${signed(r.pct, 1)}%`],
+				cells: [phaseLabel(r.key, r.label), fixed(r.baseMs, 2), fixed(r.headMs, 2), <Diverge key="d" v={r.deltaMs} max={max} />, `${signed(r.pct, 1)}${percent}`],
 			}))}
 		/>
 	);
 }
 
 export function Compare({ base, head, diff, onClose }: { base: CalciteProfile; head: CalciteProfile; diff: ProfileDiff; onClose: () => void }) {
+	const { ui, fixed, signed } = usePanel();
 	const kpis = [
-		{ label: 'Mean MSPT', a: base.summary.mspt_mean, b: head.summary.mspt_mean, d: diff.msptMeanDelta, unit: 'ms', lower: true },
+		{ label: ui.avgMspt, a: base.summary.mspt_mean, b: head.summary.mspt_mean, d: diff.msptMeanDelta, unit: 'ms', lower: true },
 		{ label: 'p95 MSPT', a: base.summary.mspt_p95, b: head.summary.mspt_p95, d: diff.msptP95Delta, unit: 'ms', lower: true },
-		{ label: 'Slowest tick', a: base.summary.mspt_max, b: head.summary.mspt_max, d: diff.msptMaxDelta, unit: 'ms', lower: true },
+		{ label: ui.slowTick, a: base.summary.mspt_max, b: head.summary.mspt_max, d: diff.msptMaxDelta, unit: 'ms', lower: true },
 		{ label: 'TPS', a: base.summary.tps_avg, b: head.summary.tps_avg, d: diff.tpsDelta, unit: 'TPS', lower: false },
 	];
 	return (
 		<section aria-labelledby="compare" className="mt-14">
 			<Head
 				id="compare"
-				title="Compare"
+				title={ui.compare}
 				note={
 					<>
 						{base.server.calcite_commit} <span aria-hidden>→</span>
-						<span className="sr-only">against</span> {head.server.calcite_commit}
+						<span className="sr-only">{ui.against}</span> {head.server.calcite_commit}
 					</>
 				}
 			>
 				<Button size="sm" variant="secondary" onClick={onClose}>
-					Close
+					{ui.close}
 				</Button>
 			</Head>
 			<div className="grid grid-cols-2 rule lg:grid-cols-4">
@@ -421,7 +441,7 @@ export function Compare({ base, head, diff, onClose }: { base: CalciteProfile; h
 								<span className="ml-1.5 font-mono text-[13px] font-normal tracking-normal">{k.unit}</span>
 							</b>
 							<span className="block font-mono text-[12px] leading-normal tabular-nums">
-								{k.a.toFixed(2)} → {k.b.toFixed(2)}
+								{fixed(k.a, 2)} → {fixed(k.b, 2)}
 							</span>
 						</div>
 					);
@@ -429,19 +449,19 @@ export function Compare({ base, head, diff, onClose }: { base: CalciteProfile; h
 			</div>
 			<div className="mt-10 grid items-start gap-x-12 gap-y-10 xl:grid-cols-2">
 				<div className="min-w-0">
-					<Head level={3} title="Phases" note="ms / tick" />
+					<Head level={3} title={ui.phases} note="ms / tick" />
 					<DeltaTable rows={diff.phases} />
 				</div>
 				<div className="grid min-w-0 gap-10">
 					{diff.entities.length > 0 && (
 						<div>
-							<Head level={3} title="Entities" note="ms / tick, largest changes" />
+							<Head level={3} title={ui.entities} note={ui.largest} />
 							<DeltaTable rows={diff.entities.slice(0, 12)} />
 						</div>
 					)}
 					{diff.blockEntities.length > 0 && (
 						<div>
-							<Head level={3} title="Block entities" note="ms / tick, largest changes" />
+							<Head level={3} title={ui.blocks} note={ui.largest} />
 							<DeltaTable rows={diff.blockEntities.slice(0, 8)} />
 						</div>
 					)}
@@ -454,6 +474,7 @@ export function Compare({ base, head, diff, onClose }: { base: CalciteProfile; h
 /* ---- entities, block entities and functions --------------------------------------------------- */
 
 export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; ticks: number }) {
+	const { ui, fixed, percent } = usePanel();
 	const [kind, setKind] = useState<'entities' | 'be' | 'functions'>('entities');
 	const [needle, setNeedle] = useState('');
 	const [dimPick, setDimPick] = useState('all');
@@ -473,21 +494,21 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 		<div className="grid min-w-0 grid-cols-1 gap-5">
 			<div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
 				<Seg
-					label="Kind"
+					label={ui.kind}
 					value={kind}
 					onChange={setKind}
 					options={[
-						{ value: 'entities', label: `Entities ${profile.entities.length}` },
-						{ value: 'be', label: `Block entities ${profile.block_entities.length}` },
-						{ value: 'functions', label: `Functions ${profile.functions.length}` },
+						{ value: 'entities', label: `${ui.entities} ${profile.entities.length}` },
+						{ value: 'be', label: `${ui.blocks} ${profile.block_entities.length}` },
+						{ value: 'functions', label: `${ui.functions} ${profile.functions.length}` },
 					]}
 				/>
 				<div className="flex w-full flex-wrap items-end gap-x-5 gap-y-3 sm:w-auto">
 					{kind !== 'functions' && dims.length > 1 && (
 						<label className="block">
-							<span className="sr-only">Dimension</span>
+							<span className="sr-only">{ui.dimension}</span>
 							<select value={dim} onChange={(e) => setDimPick(e.target.value)} className="d-select rule py-2 pr-9 pl-3 font-mono text-[12px] leading-none text-ink">
-								<option value="all">All dimensions</option>
+								<option value="all">{ui.allDims}</option>
 								{dims.map((d) => (
 									<option key={d} value={d}>
 										{shortId(d)}
@@ -496,22 +517,22 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 							</select>
 						</label>
 					)}
-					<Search value={needle} onChange={setNeedle} label="Filter" placeholder={kind === 'functions' ? 'filter: namespace:path' : 'filter: villager, hopper'} />
+					<Search value={needle} onChange={setNeedle} label={ui.filter} placeholder={kind === 'functions' ? ui.filterFn : ui.filterEntity} />
 				</div>
 			</div>
 
 			{(q || dim !== 'all') && shown > 0 && (
 				<p className="font-mono text-[11px] leading-none tabular-nums">
-					{shown} of {of}
+					{shown} {ui.of} {of}
 				</p>
 			)}
 
 			{kind === 'functions' ? (
 				fns.length === 0 ? (
-					<Empty>{profile.functions.length === 0 ? 'No datapack functions ran while recording.' : 'No function matches.'}</Empty>
+					<Empty>{profile.functions.length === 0 ? ui.noFunctions : ui.noMatchFn}</Empty>
 				) : (
 					<DataTable
-						cols={[{ label: 'Function' }, { label: 'Share of tick', num: true }, { label: 'ms / tick', num: true }, { label: <><span className="normal-case">µs</span> / call</>, num: true }, { label: 'Slowest', num: true }, { label: 'Calls', num: true }]}
+						cols={[{ label: ui.fn }, { label: ui.shareTick, num: true }, { label: 'ms / tick', num: true }, { label: <><span className="normal-case">µs</span> {ui.perCall}</>, num: true }, { label: ui.slow, num: true }, { label: ui.calls, num: true }]}
 						rows={fns.map((f) => {
 							const share = (f.total_ns / total) * 100;
 							return {
@@ -520,23 +541,23 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 									<span key="id" className="break-all">
 										{f.id}
 									</span>,
-									<Meter key="m" value={share} max={topShare} label={`${share.toFixed(1)}%`} />,
+									<Meter key="m" value={share} max={topShare} label={`${fixed(share, 1)}${percent}`} />,
 									<b key="ms" className="font-medium">
-										{(f.total_ns / 1e6 / ticks).toFixed(3)}
+										{fixed(f.total_ns / 1e6 / ticks, 3)}
 									</b>,
-									(f.calls > 0 ? f.total_ns / 1e3 / f.calls : 0).toFixed(1),
-									`${(f.max_ns / 1e6).toFixed(2)} ms`,
-									n(f.calls),
+									fixed(f.calls > 0 ? f.total_ns / 1e3 / f.calls : 0, 1),
+									`${fixed(f.max_ns / 1e6, 2)} ms`,
+									fixed(f.calls),
 								],
 							};
 						})}
 					/>
 				)
 			) : rows.length === 0 ? (
-				<Empty>{source.length === 0 ? `No ${kind === 'be' ? 'block entities' : 'entities'} ticked while recording.` : 'Nothing matches.'}</Empty>
+				<Empty>{source.length === 0 ? kind === 'be' ? ui.noBlocks : ui.noEntities : ui.noMatch}</Empty>
 			) : (
 				<DataTable
-					cols={[{ label: 'Type' }, { label: 'Dimension' }, { label: 'Share of tick', num: true }, { label: 'ms / tick', num: true }, { label: 'Count', num: true }, { label: <><span className="normal-case">µs</span> each</>, num: true }, { label: 'Slowest', num: true }]}
+					cols={[{ label: 'Type' }, { label: ui.dimension }, { label: ui.shareTick, num: true }, { label: 'ms / tick', num: true }, { label: ui.count, num: true }, { label: <><span className="normal-case">µs</span> {ui.each}</>, num: true }, { label: ui.slow, num: true }]}
 					rows={rows.map((e) => {
 						const share = (e.total_ns / total) * 100;
 						return {
@@ -546,13 +567,13 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 								<span key="d" className="font-mono text-[12px]">
 									{shortId(e.dim)}
 								</span>,
-								<Meter key="m" value={share} max={topShare} label={`${share.toFixed(1)}%`} />,
+								<Meter key="m" value={share} max={topShare} label={`${fixed(share, 1)}${percent}`} />,
 								<b key="ms" className="font-medium">
-									{(e.total_ns / 1e6 / ticks).toFixed(3)}
+									{fixed(e.total_ns / 1e6 / ticks, 3)}
 								</b>,
-								n(e.count),
-								(e.calls > 0 ? e.total_ns / 1e3 / e.calls : 0).toFixed(1),
-								e.max_ns > 0 ? `${(e.max_ns / 1e6).toFixed(2)} ms` : '–',
+								fixed(e.count),
+								fixed(e.calls > 0 ? e.total_ns / 1e3 / e.calls : 0, 1),
+								e.max_ns > 0 ? `${fixed(e.max_ns / 1e6, 2)} ms` : '–',
 							],
 						};
 					})}
@@ -566,6 +587,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 
 /** Which phase has which fill: the three biggest by name, the rest together. */
 export function PhaseKey({ fills }: { fills: Fills }) {
+	const { ui, phaseLabel } = usePanel();
 	const by = (f: Fill) => TICK_PHASE_IDS.filter((id) => fills[id] === f);
 	return (
 		<p className="flex flex-wrap items-center gap-x-4 gap-y-2 font-mono text-[11px] leading-none">
@@ -578,7 +600,7 @@ export function PhaseKey({ fills }: { fills: Fills }) {
 			)}
 			{by(3).length > 0 && (
 				<span className="inline-flex items-center gap-1.5">
-					<Swatch fill={3} /> the rest
+					<Swatch fill={3} /> {ui.rest}
 				</span>
 			)}
 		</p>
@@ -586,15 +608,16 @@ export function PhaseKey({ fills }: { fills: Fills }) {
 }
 
 export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfile; fills: Fills; onShow: (tick: number) => void }) {
+	const { ui, locale, phaseLabel, fixed } = usePanel();
 	const { dict } = useLocale();
 	const recorded = useMemo(() => new Set(profile.ticks.map((t) => t.t)), [profile.ticks]);
-	if (profile.spikes.length === 0) return <Empty>No ticks over {profile.summary.spike_threshold_ms.toFixed(0)} ms.</Empty>;
+	if (profile.spikes.length === 0) return <Empty>{tpl(ui.noSpikes, { ms: fixed(profile.summary.spike_threshold_ms) })}</Empty>;
 	const rate = Math.max(1, profile.server.tick_rate || 20);
 	const budget = 1000 / rate;
 	return (
 		<div className="grid min-w-0 grid-cols-1 gap-5">
 			<DataTable
-				cols={[{ label: 'Tick' }, { label: 'Took', num: true }, { label: 'Mostly' }, { label: 'Split by phase' }, { label: 'During' }, { label: '', num: true }]}
+				cols={[{ label: 'Tick' }, { label: ui.took, num: true }, { label: ui.mostly }, { label: ui.split }, { label: ui.during }, { label: '', num: true }]}
 				rows={profile.spikes.map((sp, i) => {
 					const took = sp.ns / 1e6;
 					return {
@@ -602,36 +625,43 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 						cells: [
 							<span key="t" className="grid gap-1 leading-none tabular-nums">
 								<span>#{sp.t}</span>
-								<span className="text-[11px]">{sp.t >= profile.first_tick ? `+${((sp.t - profile.first_tick) / rate).toFixed(1)} s` : 'before start'}</span>
+								<span className="text-[11px]">{sp.t >= profile.first_tick ? `+${fixed((sp.t - profile.first_tick) / rate, 1)} s` : ui.before}</span>
 							</span>,
 							<span key="ms" className="inline-grid justify-items-end gap-1 leading-none">
-								<b className="font-medium">{took.toFixed(1)} ms</b>
-								<span className="text-[11px]">{(took / budget).toFixed(1)}× budget</span>
+								<b className="font-medium">{fixed(took, 1)} ms</b>
+								<span className="text-[11px]">{fixed(took / budget, 1)}{ui.budgetUnit}</span>
 							</span>,
 							<span key="d" className="flex items-center gap-2 text-[14px] whitespace-nowrap">
 								<Swatch fill={fills[sp.dominant as PhaseId] ?? 3} />
-								{sp.plugin ? (
+								{sp.plugin || xrayNamed(sp) ? (
 									<span className="grid gap-0.5">
 										<span>{phaseLabel(sp.dominant)}</span>
-										<span className="font-mono text-[11px]">
-											{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
-										</span>
+										{sp.plugin && (
+											<span className="font-mono text-[11px]">
+												{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
+											</span>
+										)}
+										{xrayNamed(sp) && (
+											<span className="font-mono text-[11px]">
+												{dict.profileXray.spike}: {fmtMs(sp.xray_ns ?? 0, locale)}{sp.xray_part ? ` (${sp.xray_part})` : ''}
+											</span>
+										)}
 									</span>
 								) : phaseLabel(sp.dominant)}
 							</span>,
 							<PhaseBar key="b" p={sp.p} fills={fills} className="w-40 sm:w-56" />,
 							<span key="f" className="flex gap-1.5">
-								{(sp.flags & FLAG_AUTOSAVE) !== 0 && <Flag solid>autosave</Flag>}
+								{(sp.flags & FLAG_AUTOSAVE) !== 0 && <Flag solid>{ui.autosave}</Flag>}
 								{(sp.flags & FLAG_JOURNAL) !== 0 && <Flag>journal</Flag>}
 								{(sp.flags & (FLAG_AUTOSAVE | FLAG_JOURNAL)) === 0 && <span className="font-mono text-[12px]">{'–'}</span>}
 							</span>,
 							recorded.has(sp.t) ? (
 								<Button key="go" size="sm" variant="secondary" onClick={() => onShow(sp.t)}>
-									Show in timeline
+									{ui.showTick}
 								</Button>
 							) : (
 								<span key="go" className="text-[12px]">
-									not in the timeline
+									{ui.missingTick}
 								</span>
 							),
 						],
@@ -684,49 +714,123 @@ export function PluginsPanel({ profile }: { profile: CalciteProfile }) {
 	);
 }
 
+/* ---- anti-xray --------------------------------------------------------------------------------- */
+
+// Whether anti-xray took a tenth of spike `sp` or more, as the server names it in a spike's line.
+function xrayNamed(sp: { ns: number; xray_ns?: number }): boolean {
+	return (sp.xray_ns ?? 0) > 0 && (sp.xray_ns ?? 0) * 10 >= sp.ns;
+}
+
+const XRAY_COUNT_KEYS = ['chunks_hidden', 'blocks_hidden', 'decoys', 'watch_steps', 'watch_lines', 'watch_budget_cuts', 'reach_walks', 'blocks_shown', 'blocks_hidden_again', 'section_reveals', 'changes_resent_late', 'restates', 'restates_capped'] as const;
+
+/** Anti-xray's cost: what it took on the tick thread, which can lag the server, apart from its ray threads and chunk writers, which can't; each part; what it did; and its memory. */
+export function XrayPanel({ profile }: { profile: CalciteProfile }) {
+	const { locale, fixed, percent } = usePanel();
+	const { dict, intl } = useLocale();
+	const t = dict.profileXray;
+	const x = profile.hide_ores;
+	if (!x) return <Empty>{t.off}</Empty>;
+	const count = new Intl.NumberFormat(intl);
+	const ms = (v: number) => `${fixed(v, 2)} ms`;
+	const perTick = (v: number) => t.perTick.replace('{ms}', ms(v));
+	const whereLabels = { tick: t.tickThread, ray_threads: t.rayThreads, chunk_writers: t.chunkWriters };
+	const partLabel = (id: string, label: string) => (t.parts as Record<string, string>)[id] ?? (label || id);
+	const where = (['tick', 'ray_threads', 'chunk_writers'] as const).map((w) => ({
+		w,
+		parts: x.parts.filter((p) => p.where === w),
+	}));
+	const mem = x.memory;
+	return (
+		<div className="grid min-w-0 gap-8">
+			<dl className="flex flex-wrap gap-x-8 gap-y-3">
+				<div><dt className="label">{t.layers}</dt><dd className="font-mono">{x.on ? x.layers || x.mode : t.offValue}</dd></div>
+				<div><dt className="label">{t.tickThread}</dt><dd className="font-mono tabular-nums">{perTick(x.tick_ms_per_tick)} ({fixed(x.tick_share, 2)}{percent})</dd></div>
+				<div><dt className="label">{t.longest}</dt><dd className="font-mono tabular-nums">{fmtMs(x.tick_max_ns, locale)}</dd></div>
+				<div><dt className="label">{t.rayThreads}</dt><dd className="font-mono tabular-nums">{perTick(x.ray_threads_ms_per_tick)}</dd></div>
+				<div><dt className="label">{t.chunkWriters}</dt><dd className="font-mono tabular-nums">{perTick(x.chunk_writers_ms_per_tick)}</dd></div>
+			</dl>
+			<p className="text-[13px]">{t.note}</p>
+			{where.map(({ w, parts }) => (
+				<section key={w} className="min-w-0">
+					<Head title={whereLabels[w]} level={3} />
+					<DataTable
+						cols={[{ label: t.part }, { label: t.time, num: true }, { label: t.aTick, num: true }, { label: t.ticks, num: true }, { label: t.longestCol, num: true }]}
+						rows={parts.map((p) => ({
+							key: p.id,
+							cells: [<span key="l" className="grid gap-0.5"><span>{partLabel(p.id, p.label)}</span><span className="font-mono text-[11px]">{p.id}</span></span>, fmtMs(p.total_ns, locale), ms(p.ms_per_tick), count.format(p.ticks), fmtMs(p.max_ns, locale)],
+						}))}
+					/>
+				</section>
+			))}
+			<section className="min-w-0">
+				<Head title={t.whatItDid} level={3} />
+				<DataTable
+					cols={[{ label: t.count }, { label: '', num: true }]}
+					rows={XRAY_COUNT_KEYS.filter((k) => k in x.counts).map((k) => ({ key: k, cells: [t.counts[k], count.format(x.counts[k])] }))}
+				/>
+			</section>
+			<section className="min-w-0">
+				<Head title={t.memory} level={3} note={t.now.replace('{size}', fmtRam(mem.bytes ?? 0, locale))} />
+				<DataTable
+					cols={[{ label: t.heldBy }, { label: t.nowCol, num: true }, { label: t.most, num: true }]}
+					rows={[
+						{ key: 'watch', cells: [t.memoryRows.watch, fmtRam(mem.watch_bytes ?? 0, locale), '–'] },
+						{ key: 'reach', cells: [t.memoryRows.reach, fmtRam(mem.reach_bytes ?? 0, locale), '–'] },
+						{ key: 'terrain', cells: [t.memoryRows.terrain, fmtRam(mem.terrain_bytes ?? 0, locale), fmtRam(mem.terrain_bytes_peak ?? 0, locale)] },
+						{ key: 'reveal', cells: [t.memoryRows.reveal, fmtRam(mem.reveal_cache_bytes ?? 0, locale), fmtRam(mem.reveal_cache_bytes_peak ?? 0, locale)] },
+						{ key: 'kept', cells: [t.memoryRows.kept, fmtRam(mem.kept_packet_bytes ?? 0, locale), fmtRam(mem.kept_packet_bytes_peak ?? 0, locale)] },
+						{ key: 'seen', cells: [t.memoryRows.seen, count.format(mem.ray_seen_blocks ?? 0), count.format(mem.ray_seen_blocks_peak ?? 0)] },
+					]}
+				/>
+			</section>
+		</div>
+	);
+}
+
 /* ---- workers and system ----------------------------------------------------------------------- */
 
 export function SystemPanel({ profile }: { profile: CalciteProfile }) {
+	const { ui, locale, intl, fixed, percent } = usePanel();
 	const sv = profile.server, wg = profile.worldgen;
 	const stages = [
-		{ label: 'Stronghold rings', ns: wg.strongholds_ns },
-		{ label: 'Structure starts', ns: wg.starts_ns },
-		{ label: 'Biomes', ns: wg.biomes_ns },
-		{ label: 'Terrain noise', ns: wg.terrain_ns },
-		{ label: 'Features and decoration', ns: wg.features_ns },
-		{ label: 'Finish and encode', ns: wg.finish_ns },
+		{ label: ui.rings, ns: wg.strongholds_ns },
+		{ label: ui.starts, ns: wg.starts_ns },
+		{ label: ui.biomes, ns: wg.biomes_ns },
+		{ label: ui.terrain, ns: wg.terrain_ns },
+		{ label: ui.features, ns: wg.features_ns },
+		{ label: ui.encode, ns: wg.finish_ns },
 	];
 	const wgTotal = sum(stages.map((st) => st.ns));
 	const wgTop = Math.max(1, ...stages.map((st) => st.ns));
 	const env: [string, string][] = [
 		['Server', `${sv.brand} ${sv.calcite_commit}${sv.calcite_tag ? ` (${sv.calcite_tag})` : ''}`],
 		['Minecraft', sv.mc_version],
-		['Platform', `${sv.os} / ${sv.arch}`],
-		['CPU', `${sv.cpus} cores · ${sv.cpu_pct.toFixed(1)}% used`],
-		['Memory', sv.memory_limit_bytes > 0 ? `${fmtRam(sv.rss_bytes)} of ${fmtRam(sv.memory_limit_bytes)}` : fmtRam(sv.rss_bytes)],
-		['Distances', `view ${sv.view_distance} · simulation ${sv.sim_distance}`],
-		['Chunk workers', sv.chunk_workers > 0 ? `${sv.chunk_workers}` : 'auto'],
-		['Uptime', fmtDuration(sv.uptime_ms)],
+		[ui.platform, `${sv.os} / ${sv.arch}`],
+		['CPU', `${sv.cpus} ${ui.cores} · ${fixed(sv.cpu_pct, 1)}${percent} ${ui.used}`],
+		[ui.memory, sv.memory_limit_bytes > 0 ? `${fmtRam(sv.rss_bytes, locale)} ${ui.of} ${fmtRam(sv.memory_limit_bytes, locale)}` : fmtRam(sv.rss_bytes, locale)],
+		[ui.distances, `${ui.view} ${sv.view_distance} · ${ui.simulation} ${sv.sim_distance}`],
+		[ui.workers, sv.chunk_workers > 0 ? `${sv.chunk_workers}` : 'auto'],
+		[ui.uptime, fmtDuration(sv.uptime_ms, locale)],
 	];
 	return (
 		<div className="grid min-w-0 grid-cols-1 gap-12">
 			{profile.dimensions.length > 0 && (
 				<section>
-					<Head level={3} title="Dimensions" />
+					<Head level={3} title={ui.dimensions} />
 					<DataTable
-						cols={[{ label: 'Dimension' }, { label: 'Loaded chunks', num: true }, { label: 'Ticking', num: true }, { label: 'Entities', num: true }, { label: 'Block entities', num: true }, { label: 'Block / fluid ticks', num: true }, { label: 'Chunk queue', num: true }]}
+						cols={[{ label: ui.dimension }, { label: ui.loadedChunks, num: true }, { label: ui.ticking, num: true }, { label: ui.entities, num: true }, { label: ui.blocks, num: true }, { label: ui.blockTicks, num: true }, { label: ui.queue, num: true }]}
 						rows={profile.dimensions.map((d) => ({
 							key: d.id,
-							cells: [shortId(d.id), n(d.loaded_chunks), n(d.ticking_chunks), n(d.entities), n(d.block_entities), `${n(d.pending_block_ticks)} / ${n(d.pending_fluid_ticks)}`, n(d.chunks_away)],
+							cells: [shortId(d.id), fixed(d.loaded_chunks), fixed(d.ticking_chunks), fixed(d.entities), fixed(d.block_entities), `${fixed(d.pending_block_ticks)} / ${fixed(d.pending_fluid_ticks)}`, fixed(d.chunks_away)],
 						}))}
 					/>
 				</section>
 			)}
 
 			<section>
-				<Head level={3} title="Worldgen workers" note={wgTotal > 0 ? `${(wgTotal / 1e6).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ms of worker time` : undefined} />
+				<Head level={3} title={ui.worldgen} note={wgTotal > 0 ? `${(wgTotal / 1e6).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ${ui.workerTime}` : undefined} />
 				{wgTotal === 0 ? (
-					<Empty>No chunks were generated while recording.</Empty>
+					<Empty>{ui.noneGenerated}</Empty>
 				) : (
 					<div className="grid">
 						{stages.map((st) => (
@@ -735,8 +839,8 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 								<span className="relative h-3 tint4-12">
 									<i className="absolute inset-y-0 left-0 bg-ink" style={{ width: `${(st.ns / wgTop) * 100}%`, minWidth: st.ns > 0 ? 1 : 0 }} />
 								</span>
-								<span className="text-right font-mono text-[13px] tabular-nums">{(st.ns / 1e6).toFixed(1)} ms</span>
-								<span className="text-right font-mono text-[13px] tabular-nums max-sm:hidden">{((st.ns / wgTotal) * 100).toFixed(1)}%</span>
+								<span className="text-right font-mono text-[13px] tabular-nums">{fixed(st.ns / 1e6, 1)} ms</span>
+								<span className="text-right font-mono text-[13px] tabular-nums max-sm:hidden">{fixed((st.ns / wgTotal) * 100, 1)}{percent}</span>
 							</div>
 						))}
 					</div>
@@ -744,7 +848,7 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 			</section>
 
 			<section>
-				<Head level={3} title="Environment" className="mb-0" />
+				<Head level={3} title={ui.environment} className="mb-0" />
 				<dl className="grid grid-cols-2 gap-x-6 sm:grid-cols-3 lg:grid-cols-4">
 					{env.map(([k, v]) => (
 						<div key={k} className="grid content-start gap-1.5 rule-b py-3.5">

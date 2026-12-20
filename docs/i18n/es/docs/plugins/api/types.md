@@ -241,6 +241,16 @@ En qué dirección viaja un paquete.
 | `serverbound` | 0 | Del cliente al servidor. |
 | `clientbound` | 1 | Del servidor al cliente. |
 
+### FrameDirection
+
+Valores de dirección empaquetados en `(target >> 8) & 0xFF` para llamadas `CallKind.frame`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `serverbound` | 0 | Del cliente al servidor. |
+| `clientbound` | 1 | Del servidor al cliente. |
+| `closed` | 2 | La conexión se cerró. La invocación es de solo lectura; las llamadas net mutables devuelven `wrong_phase`. |
+
 ### CallKind
 
 Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se lee con `invocation_input`.
@@ -260,6 +270,16 @@ Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se l
 | `rpc` | 10 | Un cliente del servidor de administración llamó a un método registrado con `rpc_register`. El objetivo es el identificador del método y la entrada es el texto JSON de `params` de la solicitud, vacío si no hay parámetros. El resultado se fija con `invocation_output` como texto JSON. Si no se fija, se devuelve `null`. Un estado negativo devuelve el error -32603 con el texto de salida, de hasta 1 KiB, como `data`. Al igual que un fallo de servicio, no se considera un fallo del plugin. Un pánico o un agotamiento del presupuesto devuelve el mismo error sin `data`. |
 | `callback` | 11 | Una función de retorno de un bloque o tipo de entidad personalizados, según `callbacks`. Se invoca en el plugin que registró el tipo. El objetivo es el identificador de la entrada del registro del tipo. La entrada es el bit `BlockCallback` o `EntityCallback` en un u32 en orden de bytes de menor a mayor, seguido de la disposición que indique la función. Se ejecuta en el hilo del tick, en la región del bloque o la entidad y dentro del presupuesto del tick. `use`, `break` e `interact` se ejecutan al actuar el jugador, el `tick` de una entidad al acabar su turno, y `neighbor`, `place`, `tick` y `random_tick` de un bloque al concluir el paso que los provocó, en el orden en que se produjeron. Puede leer los bloques de su región con `block_get`, `blocks_read` y `world_top_y`. La respuesta puede estar vacía. Para `use` e `interact` puede devolver un byte: 1 indica que el plugin se ocupó de la acción y no se ejecuta el código de la plantilla. Para `neighbor`, `tick`, `random_tick` y `place` puede devolver un u32 en orden de bytes de menor a mayor con un retraso de 1 a 72000 ticks, para programar un tick en esa posición si el bloque sigue en el mismo estado. Cualquier otra respuesta se considera un fallo. Una llamada fallida no hace nada más. |
 | `dialog` | 12 | La primera respuesta válida del jugador a un diálogo virtual se envía solo al plugin propietario y se procesa con el presupuesto de cliente. El objetivo es el identificador del objeto virtual. La entrada es un compuesto NBT con `player` (un Long con el identificador del jugador), `button` (un Int, con índice desde cero) y `fields` (un compuesto de Strings no confiables). Devuelve un estado, no un paquete. |
+| `service_undo` | 13 | Se deshizo una llamada a un servicio que solicitó el aviso. Se entrega al terminar la llamada exterior, en el ámbito de la llamada original, con su identificador de servicio y su entrada. |
+| `frame` | 14 | Una trama de protocolo en bruto en una conexión reclamada por este plugin con `connection_translate`, o su aviso de cierre. `target` empaqueta el estado del protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 hacia el servidor, 1 hacia el cliente, 2 cerrada) y el ID de paquete en red (`target >> 16`, o 0 al cerrar). La entrada (`packet_read` o `invocation_input`) es el cuerpo del paquete sin longitud ni ID, o vacío al cerrar. Usa `packet_cancel` para descartar, `packet_replace` para mantener el mismo ID con otro cuerpo, `frame_replace` para cambiar ID y cuerpo, y `frame_emit` para emitir tramas extra en cualquier dirección. En `closed`, la llamada es de solo lectura. Si una llamada `frame` falla, Calcite falla en modo cerrado y desconecta al cliente. |
+
+### TranslateFlag
+
+Opciones pasadas a `connection_translate` al reclamar una conexión para traducción de tramas en bruto. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `own_login` | 1 | El plugin controla el intercambio de inicio de sesión en lugar del flujo X25519 de 26.4.1 de Calcite. Calcite reenvía todas las tramas entrantes de login a llamadas `frame` y espera `connection_login_complete` o `connection_disconnect`. |
 
 ### BlockCallback
 
@@ -281,10 +301,10 @@ Las funciones de retorno de un tipo de entidad personalizado, un bit por funció
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `tick` | 1 | Su tick, después del de la plantilla. La entrada es `EntityTickCall`. |
-| `physics` | 2 | Su movimiento y su física. La entrada es `EntityPhysicsCall`. Todavía no se invoca. |
-| `collide` | 4 | Su colisión con otras entidades. La entrada es `EntityCollideCall`. Todavía no se invoca. |
+| `physics` | 2 | Su movimiento y su física. La entrada es `EntityPhysicsCall`. Se ejecuta después de `tick`; devuelve un `Vec3` para mover la entidad con colisiones o nada para dejarla en su sitio. |
+| `collide` | 4 | Su colisión con otras entidades. La entrada es `EntityCollideCall`. Solo notifica solapamientos; no empuja. |
 | `interact` | 8 | La interacción de un jugador con la entidad, antes de la lógica de la plantilla. La entrada es `EntityInteractCall`. |
-| `hurt` | 16 | El daño que recibe. La entrada es `EntityHurtCall`. Todavía no se invoca. |
+| `hurt` | 16 | El daño que recibe. La entrada es `EntityHurtCall`. Se ejecuta después de la cadena de combate; 1 acepta el golpe y 0 o ninguna respuesta lo ignora. |
 
 ### GoalSelector
 
@@ -348,6 +368,21 @@ Qué mano se usa en una interacción.
 | --- | --- | --- |
 | `main` | 0 | La mano principal. |
 | `off` | 1 | La mano secundaria. |
+
+### ResourcePackAction
+
+Estado del paquete de recursos comunicado por el cliente.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | Se cargó el paquete. |
+| `declined` | 1 | Rechazó el paquete. |
+| `failed_download` | 2 | Falló la descarga. |
+| `accepted` | 3 | Aceptó la oferta. |
+| `downloaded` | 4 | Terminó la descarga. |
+| `invalid_url` | 5 | La URL no era válida. |
+| `failed_reload` | 6 | Falló la carga del paquete descargado. |
+| `discarded` | 7 | Descartó el paquete. |
 
 ### VirtualInteractAction
 
@@ -722,7 +757,7 @@ La función de retorno `interact` de una entidad personalizada, después de los 
 
 ### EntityPhysicsCall
 
-La función de retorno `physics` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 72 bytes, con alineación de 8.
+La función de retorno `physics` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Se ejecuta después de `tick`; devuelve un `Vec3` para mover la entidad con colisiones o nada para dejarla en su sitio. 72 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -739,7 +774,7 @@ La función de retorno `physics` de una entidad personalizada, después de los 4
 
 ### EntityCollideCall
 
-La función de retorno `collide` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 32 bytes, con alineación de 8.
+La función de retorno `collide` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Solo notifica solapamientos; no empuja. 32 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -750,7 +785,7 @@ La función de retorno `collide` de una entidad personalizada, después de los 4
 
 ### EntityHurtCall
 
-La función de retorno `hurt` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 40 bytes, con alineación de 8.
+La función de retorno `hurt` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Se ejecuta después de la cadena de combate; 1 acepta el golpe y 0 o ninguna respuesta lo ignora. 40 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -760,6 +795,18 @@ La función de retorno `hurt` de una entidad personalizada, después de los 4 by
 | `attacker` | `u64` | 24 | El identificador del atacante, o 0 si no hay atacante. |
 | `amount` | `f32` | 32 | La cantidad de daño. |
 | `reserved` | `u32` | 36 | Cero. |
+
+### WorldBorderState
+
+El borde real de un mundo cargado. 40 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | Centro X en bloques. |
+| `center_z` | `f64` | 8 | Centro Z en bloques. |
+| `diameter` | `f64` | 16 | Diámetro actual en bloques. |
+| `target` | `f64` | 24 | Diámetro objetivo en bloques. |
+| `remaining_ticks` | `i64` | 32 | Ticks restantes de la transición, o cero. |
 
 ### DamageSource
 

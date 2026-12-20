@@ -24,7 +24,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | 否 | 发出探测请求的连接。 |
-| `protocol` | `u32` | 否 | 客户端声明使用的协议版本。 |
+| `protocol` | `u32` | 是 | 客户端声明使用的协议版本。 |
 | `motd` | `text` | 是 | 服务器的每日消息。 |
 | `online` | `i32` | 是 | 显示的玩家人数。 |
 | `max_players` | `i32` | 是 | 显示的人数上限。 |
@@ -613,6 +613,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | 否 | `core` |
 
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | 否 | 启动时的 Java 版 TCP 端口。只有端口已确定且配置的本地身份验证提供程序已启用时才会提供此字段。 可选。 |
+
 ## server_stopping
 
 服务器即将停止，尚未执行保存。
@@ -745,3 +749,130 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。攻击时省略。 可选。 |
 | `hit` | `vec3` | 否 | 命中点相对于实体的位置。攻击时省略。 可选。 |
 | `secondary` | `bool` | 否 | 玩家是否按住潜行键。攻击时省略。 可选。 |
+
+## player_death
+
+玩家死亡，此时带有消失诅咒的物品已经消失，尚未掉落任何东西。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。其他战利品表不在 `drops` 中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 死亡位置。 |
+| `drops` | `list:item` | 是 | 掉落的背包和装备物品堆，按槽位顺序排列。 |
+| `xp` | `i32` | 是 | 掉落的经验。 |
+
+## player_swing
+
+客户端请求挥手，服务器尚未处理。数据包不指定手，服务器使用主手。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 主手。 |
+| `item` | `item` | 否 | 主手中的物品堆，空手时省略。 可选。 |
+| `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
+
+## player_slot_change
+
+客户端请求切换快捷栏槽位。取消时保留并重发原槽位，不中断物品使用。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `old_slot` | `i32` | 否 | 当前槽位，范围为 0 到 8。 |
+| `new_slot` | `i32` | 否 | 请求的槽位，范围为 0 到 8。 |
+
+## falling_block_land
+
+下落方块已落地放置，或将改为掉落物品。落地推迟或实体超时时不触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 下落方块实体，在事件期间可读取。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 落地所在的世界。 |
+| `pos` | `block_pos` | 否 | 落地的方块位置。 |
+| `state` | `u32` | 否 | 落地或下落的方块状态。 |
+| `dropped` | `bool` | 否 | 是否掉落物品而非放置方块。 |
+
+## resource_pack_status
+
+客户端报告资源包状态。配置阶段使用网络作用域，游戏阶段使用区域作用域。不改变必需资源包的处理。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 57 | 1.1 | net, region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 配置阶段的连接。 可选。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 游戏阶段的玩家。 可选。 |
+| `pack` | `str` | 否 | 带连字符的资源包 UUID。 |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | 否 | 客户端报告的状态。 |
+
+## player_break_check
+
+玩家即将挖掉一个方块。取消此事件可在方块被移除、工具受损、掉落物生成或发放进度奖励之前阻止破坏。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `state` | `u32` | 否 | 挖掘前方块状态的运行时 ID。 |
+| `op` | `i64` | 否 | 本次服务器会话中的操作编号。 |
+| `origin` | `i64` | 否 | 直接破坏方块的操作编号。直接破坏时等于 `op`。 |
+| `secondary` | `bool` | 否 | 此次破坏是否由插件请求。 |
+
+## player_mined
+
+生存模式下的玩家成功采集了一个方块。只有玩家的直接破坏才能发起新一轮请求。需要 `mine_as_player`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `state` | `u32` | 否 | 挖掘前方块状态的运行时 ID。 |
+| `op` | `i64` | 否 | 本次服务器会话中的操作编号。 |
+| `origin` | `i64` | 否 | 直接破坏方块的操作编号。直接破坏时等于 `op`。 |
+| `secondary` | `bool` | 否 | 此次破坏是否由插件请求。 |
+
+## player_break_result
+
+`try_break_as_player` 的结果。仅发送给提出请求且仍启用的插件。需要 `mine_as_player`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | 请求编号。 |
+| `origin` | `i64` | 否 | 最初直接破坏方块的操作编号。 |
+| `op` | `i64` | 否 | 此次破坏尝试的操作编号。若在破坏检查前被拒绝，则为零。 |
+| `pos` | `block_pos` | 否 | 请求挖掘的方块。 |
+| `reason` | `str` | 否 | 成功时为 `mined`。否则为 `denied`、`offline`、`interrupted`、`wrong_world`、`wrong_region`、`out_of_reach`、`unloaded`、`stale`、`tool_changed` 或 `not_harvestable`。 |

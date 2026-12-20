@@ -70,6 +70,7 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | `player_abilities(player)` | Un `Abilities`: `flags` (1 invulnerable, 2 volando, 4 puede volar, 8 creativo: rompe bloques al instante y no gasta objetos), `fly_speed` y `walk_speed`. | `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | La `Entity` del jugador, para `entity_snapshot`. Reaparecer, cambiar de mundo o irse la invalida. | `unsupported` antes de que exista la entidad del jugador. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | El inventario del jugador, para esta llamada. Consulta [Inventarios](inventories.md). | `out_of_region`, `stale_handle`. |
+| `player_selected_slot(player)` | La ranura de la barra rápida seleccionada por el jugador, de `0` a `8` (las mismas ranuras que en `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Un `Merchant` para el menú de comercio que el jugador tiene abierto: la `entity` del comerciante, la experiencia de comercio (`xp`) y el nivel (`level`) de un aldeano, y `flags` (1 es un aldeano y no un comerciante ambulante; 2 tiene puesto de trabajo). Para un comerciante ambulante, `xp` y `level` valen 0. | `not_found` si no hay ningún menú de comercio abierto. `out_of_region`, `stale_handle`. |
 
 ## Cambiar un jugador {#changing-a-player}
@@ -88,6 +89,10 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | `player_connection(player)` | La conexión del jugador, para [payloads personalizados y paquetes sin procesar](raw-packets.md). En los handlers de `player_login` y `configuration_start`, también la del jugador del evento, que aún no está conectado. | `stale_handle` para un jugador que no está conectado o se está yendo. |
 
 Aún no están en el host: `player_kick`. Devuelve `unsupported`.
+
+## Bloqueos de jugadores {#player-bans}
+
+En comandos globales y callbacks programados, `moderation` permite usar `player_ban_create` para bloquear a un jugador por UUID. Tras vencer un bloqueo temporal, el primer intento de conexión pasa a las demás comprobaciones de acceso. Usa `player_ban_read` para consultar el bloqueo activo y `player_ban_pardon` con su identificador de entrada para retirarlo solo si sigue siendo el mismo.
 
 ## Equipos, prefijos y niveles de operador {#teams-prefixes-and-operator-levels}
 

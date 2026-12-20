@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 88 | 1.0 | region, global | なし | `core` | プロトコルバージョンに非依存 |
+| 88 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_config_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

@@ -1,6 +1,6 @@
 /// Checks every call to a storage instance is given up on once it passes its bound, which faults
 /// the instance for all three kinds, and that no save is lost to it (CAL-1886). The instance here
-/// takes 1.5 s over the one call it's told to, and the stores' bound is 0.2 s, set through
+/// takes 1.5 s over the one call it's told to, and the stores' bound is 0.4 s, set through
 /// `StoreOwners.set_call_bound_for_test`, unless a case says it's the default, `CALL_BOUND_NS`.
 ///
 /// - `unit`: a load past the bound fails as the bound passes, with one line naming the store, the
@@ -42,7 +42,7 @@
 ///   failed start drains them, the instance's last close, on the entities' IO thread, or a save
 ///   the chunks' IO thread is in as the drain begins, past the bound: the drain's lines say which
 ///   call it was, once, though nothing takes in what the threads did after it.
-/// - `words`: the two new lines in all five languages.
+/// - `words`: the two new lines in all six languages.
 module test.cal_1886
 
 import auth.services.{Services}
@@ -76,16 +76,16 @@ import test.world_store.{chunk_context}
 import world.pos.{BlockPos, ChunkPos}
 import world.random_sequences.{RandomSequences}
 
-// The stores' bound here, 0.2 s, in nanoseconds, and its words in a line.
-const BOUND_NS: u64 = 200000000
-const BOUND_WORDS: str = "0.2"
+// The stores' bound here, 0.4 s, in nanoseconds, and its words in a line.
+const BOUND_NS: u64 = 400000000
+const BOUND_WORDS: str = "0.4"
 
 // How long the slow call takes: well past the bound here, and well short of `CALL_BOUND_NS`.
 const SLOW_NS: u64 = 1500000000
 
-// How long the entity store's read waits before it's made, so it's asked after the chunk store's
-// load, and waits behind it.
-const BEHIND_NS: u64 = 50000000
+// How long the entity store's read waits after the chunk store's load enters the store, so the
+// chunk load always reaches its bound strictly first while the entity read still queues behind it.
+const BEHIND_NS: u64 = 80000000
 
 // The Overworld's region folder, as the journal's keys name it.
 const REGION: str = "dimensions/minecraft/overworld/region"
@@ -426,10 +426,13 @@ fn now() -> Instant {
     return unsafe { Instant.now() }
 }
 
-// The entity store's read of the chunk at the origin, on a thread of its own, made once
-// `BEHIND_NS` has passed, and sent back with what it read, its lines and how long it took.
+// The entity store's read of the chunk at the origin, on a thread of its own, made `BEHIND_NS`
+// after `go` signals that the slow chunk load has entered the store, and sent back with what it
+// read, its lines and how long it took.
 struct Behind {
     store: RecordStore
+    ready: Sender<bool>
+    go: Receiver<Instant>
     out: Sender<Waited>
 }
 
@@ -443,7 +446,11 @@ struct Waited {
 impl Task for Behind {
     fn run(own self) {
         var store = self.store
+        var ready = self.ready
+        var go = self.go
         var out = self.out
+        ready.send(true)
+        _ = go.wait()
         unsafe { sleep(BEHIND_NS) }
         var lines = List<Entry>()
         let began = now()
@@ -457,6 +464,7 @@ impl Task for Behind {
 // back as `Behind`'s is.
 struct AtOnce {
     store: RecordStore
+    ready: Sender<bool>
     go: Receiver<bool>
     out: Sender<Waited>
 }
@@ -464,8 +472,10 @@ struct AtOnce {
 impl Task for AtOnce {
     fn run(own self) {
         var store = self.store
+        var ready = self.ready
         var go = self.go
         var out = self.out
+        ready.send(true)
         _ = go.wait()
         var lines = List<Entry>()
         let began = now()
@@ -497,12 +507,17 @@ fn unit(dir: String) {
     tell(case.copy(), "load region")
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
-    var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
+    let load_started = Receiver<Instant>()
+    var inst = slow(case.copy(), false)
+    inst.started = some(load_started.sender())
+    var stores = owners.open_instance(overworld(), inst)!
     var chunk = stores.take(RecordKind.Chunk) ?? panic("cal_1886: unit: no chunk store")
     let entities = stores.take(RecordKind.Entities) ?? panic("cal_1886: unit: no entity store")
     var poi = stores.take(RecordKind.Poi) ?? panic("cal_1886: unit: no POI store")
     let waited = Receiver<Waited>()
-    _ = unsafe { Thread.spawn(Behind { store: entities, out: waited.sender() }) }
+    var behind_ready = Receiver<bool>()
+    _ = unsafe { Thread.spawn(Behind { store: entities, ready: behind_ready.sender(), go: load_started, out: waited.sender() }) }
+    _ = behind_ready.wait() ?? panic("cal_1886: unit: behind thread never started")
     // The load past the bound.
     let why = late(RecordKind.Chunk, "load")
     check(why.contains("`load`") and why.contains("{BOUND_WORDS} s") and why.contains("region store of minecraft:overworld in world"), "unit: the line is {why}")
@@ -618,9 +633,13 @@ fn losers(dir: String) {
         var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
         let waited = Receiver<Waited>()
         let go = Receiver<bool>()
+        var ready = Receiver<bool>()
         for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
             let store = stores.take(kind) ?? panic("cal_1886: losers: no {kind.folder()} store")
-            _ = unsafe { Thread.spawn(AtOnce { store: store, go: go.share(), out: waited.sender() }) }
+            _ = unsafe { Thread.spawn(AtOnce { store: store, ready: ready.sender(), go: go.share(), out: waited.sender() }) }
+        }
+        for _ in 0..3 {
+            _ = ready.wait() ?? panic("cal_1886: losers: round {round}: a thread never started")
         }
         var start = go.sender()
         for _ in 0..3 {
@@ -1518,7 +1537,7 @@ fn failing(what: str) {
 
 fn words() {
     var seen = List<String>()
-    for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+    for loc in Locale.all() {
         let said = store_line(StoreEvent.Late(String("save"), String("30")), RecordKind.Chunk, overworld()).words(loc)
         check(said.contains("`save`") and said.contains("30") and said.contains("region") and said.contains("minecraft:overworld") and said.contains("world"), "words: {said} doesn't name the store, the call and the bound")
         let recovering = log_rescue_recovering(loc, String("R/rescue"))

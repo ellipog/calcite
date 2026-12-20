@@ -13,6 +13,7 @@ import worldgen.facts.{Facts}
 const READ_EDGE: i32 = 1
 const READ_STATE: i32 = 2
 const READ_COLLISION: i32 = 3
+const READ_ROW: i32 = 4
 
 fn check(got: bool, what: str) {
     if not got {
@@ -75,6 +76,7 @@ fn key(x: i32, y: i32, z: i32) -> i64 {
 struct RecordingWorld {
     placed: Map<i64, u32>
     shulkers: Map<i64, f32>
+    batch: bool = false
     moving: bool = false
     pieces: Map<i64, List<(u32, f64, f64, f64)>> = Map<i64, List<(u32, f64, f64, f64)>>()
     reads: Sender<(i32, i32, i32, i32)>
@@ -93,6 +95,21 @@ impl CollisionBlocks for RecordingWorld {
         tx.send((READ_STATE, x, y, z))
         let k = key(x, y, z)
         return some(if self.placed.contains(k) { self.placed[k] } else { 0u32 })
+    }
+
+    fn swept_row(self, x0: i32, x1: i32, y: i32, z: i32, states: mut [u32; 16]) -> bool {
+        if self.batch and y == 1 and z == 0 {
+            var tx = self.reads.share()
+            tx.send((READ_ROW, x0, x1, 0))
+        }
+        if not self.batch or (x0 >> 4) == 0 {
+            return false
+        }
+        check((x0 >> 4) == (x1 >> 4), "swept row crossed chunks")
+        for x in x0..=x1 {
+            states[usize.wrap(x & 15)] = self.swept_state(x, y, z)!
+        }
+        return true
     }
 
     fn swept_edge(self, x: i32, y: i32, z: i32) {
@@ -164,6 +181,34 @@ fn expected_reads(b: Aabb, moving: bool) -> List<(i32, i32, i32, i32)> {
 
 fn same(got: f64, want: f64) -> bool {
     return got.to_bits() == want.to_bits()
+}
+
+fn check_row_boundaries(f: Facts, m: MovementStates) {
+    let stone = state(f, "minecraft:stone")
+    let b = Aabb.of(-21.75, 1.1, 0.2, -21.25, 1.9, 0.8)
+    let area = swept(b, 44.0, 0.0, 0.0)
+    var rx = Receiver<(i32, i32, i32, i32)>()
+    var placed = Map<i64, u32>()
+    for x in [-17, -16, -1, 0, 15, 16, 20] {
+        placed.insert(key(x, 1, 0), stone)
+    }
+    let w = RecordingWorld { batch: true, placed: placed, shulkers: Map<i64, f32>(), reads: rx.sender() }
+    let mover = Mover { y: 1.1, fall: 0.0 }
+    let c = m.colliders(f, w, area, mover)
+    var rows = List<(i32, i32)>()
+    var reads = List<(i32, i32, i32, i32)>()
+    for event in drain(mut rx) {
+        if event.0 == READ_ROW {
+            rows.push((event.1, event.2))
+        } else {
+            reads.push(event)
+        }
+    }
+    check(rows == [(-23, -17), (-16, -1), (0, 15), (16, 23)], "sweep did not resume batching after a refused row")
+    check(reads == expected_reads(area, false), "batched sweep changed read order")
+    check(c.at == [(-17, 1, 0), (-16, 1, 0), (-1, 1, 0), (0, 1, 0), (15, 1, 0), (16, 1, 0), (20, 1, 0)], "batched sweep lost or reordered blocks")
+    let (dx, dy, dz) = m.collide_move_direct(f, w, b, area, 44.0, 0.0, 0.0, mover)
+    check(same(dx, 4.25) and same(dy, 0.0) and same(dz, 0.0), "direct sweep missed the first wall")
 }
 
 fn check_read_sequence(f: Facts, m: MovementStates) {
@@ -343,6 +388,7 @@ fn check_mixed_grids_pistons_specials(f: Facts, m: MovementStates) {
 pub fn main() {
     let f = facts()
     let m = MovementStates.new(f)
+    check_row_boundaries(f, m)
     check_read_sequence(f, m)
     check_face_and_air_flags(f, m)
     check_mixed_grids_pistons_specials(f, m)

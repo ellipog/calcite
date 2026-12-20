@@ -241,6 +241,16 @@ Em que direção um pacote é enviado.
 | `serverbound` | 0 | Do cliente para o servidor. |
 | `clientbound` | 1 | Do servidor para o cliente. |
 
+### FrameDirection
+
+Valores de direção empacotados em `(target >> 8) & 0xFF` para invocações `CallKind.frame`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `serverbound` | 0 | Do cliente para o servidor. |
+| `clientbound` | 1 | Do servidor para o cliente. |
+| `closed` | 2 | A conexão foi fechada. A invocação é somente leitura; chamadas net mutáveis retornam `wrong_phase`. |
+
 ### CallKind
 
 Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela é lida com `invocation_input`.
@@ -260,6 +270,16 @@ Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela �
 | `rpc` | 10 | Um cliente do servidor de administração chamou um método registrado com `rpc_register`. O alvo é o handle do método e a entrada é o texto JSON de `params` da solicitação, vazio se não houver parâmetros. O resultado é definido com `invocation_output` como texto JSON. Se não for definido, a resposta é `null`. Um status negativo retorna o erro -32603 com até 1 KiB do texto de saída em `data`. Assim como uma falha de serviço, isso não é uma falha do plugin. Um pânico ou interrupção por esgotar o orçamento retorna o mesmo erro sem `data`. |
 | `callback` | 11 | Um callback de um bloco personalizado ou tipo de entidade personalizado, indicado em `callbacks`. É chamado no plugin que registrou o tipo. O alvo é o handle da entrada do tipo no registro. A entrada é o bit de `BlockCallback` ou `EntityCallback` em um u32 little-endian, seguido do layout indicado pelo callback. Executa na thread do tick, na região do bloco ou da entidade e dentro do orçamento do tick. `use`, `break` e `interact` executam quando o jogador age, o `tick` da entidade no fim do seu turno e `neighbor`, `place`, `tick` e `random_tick` do bloco no fim da etapa que os provocou, na ordem em que ocorreram. Pode ler os blocos da região com `block_get`, `blocks_read` e `world_top_y`. A resposta pode ser vazia. Para `use` e `interact`, pode retornar um byte: 1 indica que o plugin tratou a ação, então o código do modelo não roda. Para `neighbor`, `tick`, `random_tick` e `place`, pode retornar um u32 little-endian com um atraso de 1 a 72000 ticks para agendar um tick naquela posição, se o bloco continuar no mesmo estado. Qualquer outra resposta é uma falha. Uma chamada que falha não faz mais nada. |
 | `dialog` | 12 | A primeira resposta válida do jogador a um diálogo virtual é enviada apenas ao plugin proprietário e processada no orçamento do cliente. O alvo é o handle do objeto virtual. A entrada é um composto NBT com `player` (um Long com o handle do jogador), `button` (um Int com índice a partir de zero) e `fields` (um composto de Strings não confiáveis). O retorno é um status, não um pacote. |
+| `service_undo` | 13 | Uma chamada a um serviço que optou pela notificação foi desfeita. O aviso é entregue após a chamada externa terminar, no escopo da chamada original, com seu handle de serviço e sua entrada. |
+| `frame` | 14 | Um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`, ou seu aviso de fechamento. `target` empacota o estado do protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 servidor, 1 cliente, 2 fechada) e o ID do pacote na rede (`target >> 16`, ou 0 no fechamento). A entrada (`packet_read` ou `invocation_input`) é o corpo do pacote sem comprimento nem ID (vazio no fechamento). Use `packet_cancel` para descartar, `packet_replace` para manter o mesmo ID com novo corpo, `frame_replace` para trocar ID e corpo, e `frame_emit` para emitir quadros extras em qualquer direção. Em `closed`, a chamada é somente leitura. Se uma chamada `frame` falhar, o Calcite falha em modo fechado e desconecta o cliente. |
+
+### TranslateFlag
+
+Opções passadas para `connection_translate` ao reivindicar uma conexão para tradução de quadros brutos. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `own_login` | 1 | O plugin assume a troca de login na rede no lugar do fluxo X25519 26.4.1 do Calcite. O Calcite encaminha todos os quadros de login recebidos para chamadas `frame` e aguarda `connection_login_complete` ou `connection_disconnect`. |
 
 ### BlockCallback
 
@@ -281,10 +301,10 @@ Os callbacks de um tipo de entidade personalizado, um bit por callback, conforme
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `tick` | 1 | Seu tick, depois do tick do modelo. A entrada é `EntityTickCall`. |
-| `physics` | 2 | Seu movimento e sua física. A entrada é `EntityPhysicsCall`. Ainda não é chamado. |
-| `collide` | 4 | A colisão com outras entidades. A entrada é `EntityCollideCall`. Ainda não é chamado. |
+| `physics` | 2 | Seu movimento e sua física. A entrada é `EntityPhysicsCall`. Roda depois de `tick`; retorna um `Vec3` para mover a entidade com colisões, ou nada para deixá-la no lugar. |
+| `collide` | 4 | A colisão com outras entidades. A entrada é `EntityCollideCall`. Só informa sobreposições; não empurra. |
 | `interact` | 8 | A interação de um jogador com a entidade, antes da lógica do modelo. A entrada é `EntityInteractCall`. |
-| `hurt` | 16 | O dano que recebe. A entrada é `EntityHurtCall`. Ainda não é chamado. |
+| `hurt` | 16 | O dano que recebe. A entrada é `EntityHurtCall`. Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora. |
 
 ### GoalSelector
 
@@ -348,6 +368,21 @@ Qual mão é usada em uma interação.
 | --- | --- | --- |
 | `main` | 0 | A mão principal. |
 | `off` | 1 | A mão secundária. |
+
+### ResourcePackAction
+
+Estado de um pacote de recursos informado pelo cliente.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | O pacote foi carregado. |
+| `declined` | 1 | Recusou o pacote. |
+| `failed_download` | 2 | O download falhou. |
+| `accepted` | 3 | Aceitou a oferta. |
+| `downloaded` | 4 | O download terminou. |
+| `invalid_url` | 5 | A URL era inválida. |
+| `failed_reload` | 6 | Falhou ao carregar o pacote baixado. |
+| `discarded` | 7 | Descartou o pacote. |
 
 ### VirtualInteractAction
 
@@ -722,7 +757,7 @@ O callback `interact` de uma entidade personalizada, após os 4 bytes que codifi
 
 ### EntityPhysicsCall
 
-O callback `physics` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Ainda não é chamado. 72 bytes, com alinhamento de 8.
+O callback `physics` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Roda depois de `tick`; retorna um `Vec3` para mover a entidade com colisões, ou nada para deixá-la no lugar. 72 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -739,7 +774,7 @@ O callback `physics` de uma entidade personalizada, após os 4 bytes que codific
 
 ### EntityCollideCall
 
-O callback `collide` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Ainda não é chamado. 32 bytes, com alinhamento de 8.
+O callback `collide` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Só informa sobreposições; não empurra. 32 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -750,7 +785,7 @@ O callback `collide` de uma entidade personalizada, após os 4 bytes que codific
 
 ### EntityHurtCall
 
-O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Ainda não é chamado. 40 bytes, com alinhamento de 8.
+O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora. 40 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -760,6 +795,18 @@ O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam 
 | `attacker` | `u64` | 24 | O handle do atacante, ou 0 se não houver atacante. |
 | `amount` | `f32` | 32 | A quantidade de dano. |
 | `reserved` | `u32` | 36 | Zero. |
+
+### WorldBorderState
+
+A borda real de um mundo carregado. 40 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | Centro X em blocos. |
+| `center_z` | `f64` | 8 | Centro Z em blocos. |
+| `diameter` | `f64` | 16 | Diâmetro atual em blocos. |
+| `target` | `f64` | 24 | Diâmetro alvo em blocos. |
+| `remaining_ticks` | `i64` | 32 | Ticks restantes da transição, ou zero. |
 
 ### DamageSource
 
