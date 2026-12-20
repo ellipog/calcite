@@ -269,7 +269,7 @@ Returns 0 on success.
 
 ## connection_translate
 
-Claims exclusive raw-frame translation for the current connection during its handshake packet call. Once claimed, every inbound frame in status, login, configuration and play goes to this plugin as a `frame` call before Calcite decodes it, and every outbound frame Calcite sends goes to this plugin as a `frame` call after encoding (including observe-only and state-transition packets). Returns `wrong_phase` outside a handshake packet call, `bad_argument` for a non-positive protocol or unknown flag bit, `conflict` if another plugin already claimed the connection, and `stale_handle` for another connection.
+Claims exclusive raw-frame translation for the current connection during its handshake packet call. Once claimed, every inbound frame in status, login, configuration and play goes to this plugin as a `frame` call before Calcite decodes it, and every outbound frame Calcite sends goes to this plugin as a `frame` call after encoding (including observe-only and state-transition packets). Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` outside a handshake packet call, `bad_argument` for a non-positive protocol or unknown flag bit, `conflict` if another plugin already claimed the connection, and `stale_handle` for another connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -308,7 +308,7 @@ Returns 0 on success.
 
 ## frame_emit
 
-Emits a raw protocol frame on a connection this plugin claimed with `connection_translate`. `clientbound` frames go directly to the client wire in call order with `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope, the frame is applied on the network thread. Returns `denied` if this plugin did not claim the connection, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change limit.
+Emits a raw protocol frame on a connection this plugin claimed with `connection_translate`. `clientbound` frames go directly to the client wire in call order with `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope, the frame is applied on the network thread. Returns `denied` if this plugin did not claim the connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider calls, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change limit.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -347,7 +347,7 @@ Result: `bytes`. The stored bytes, or empty if unset.
 
 ## connection_state_write
 
-Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB; empty clears it). In a net call it is visible immediately to later reads in the same call and persists across calls on that connection until disconnected.
+Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB; empty clears it). Visible immediately to later reads in the same call and persists across calls on that connection until disconnected. Returns `wrong_phase` on `closed` or auth-provider calls.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ Returns 0 on success.
 
 ## connection_protocol_set
 
-Sets the client protocol version recorded on the current connection, which `connection_info` reports and online-mode X25519 session key derivation uses in login. Returns `bad_argument` for a non-positive protocol, `wrong_phase` after login encryption starts or in configuration/play, and `stale_handle` for another connection.
+Sets the client protocol version recorded on the current connection, which `connection_info` reports and online-mode X25519 session key derivation uses in login. Returns `denied` in `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`, `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, auth-provider calls, after login encryption starts, or in configuration/play, and `stale_handle` for another connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -403,7 +403,7 @@ Result: `bytes`. An unnamed binary NBT compound of connection and server protoco
 
 ## connection_disconnect
 
-Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet (`login_disconnect` in handshake login/transfer or login, `disconnect` in configuration or play, or closing cleanly in status). Allows plugins to replace Calcite's default incompatible-version refusal.
+Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet (`login_disconnect` in handshake login/transfer or login, `disconnect` in configuration or play, or closing cleanly in status or before a handshake arrives). Allows plugins to replace Calcite's default incompatible-version refusal. Returns `denied` in `PRIORITY_OBSERVE` and `wrong_phase` on `closed`, auth-provider calls, or while already translating a disconnect packet.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,7 +460,7 @@ Returns 0 on success.
 
 ## connection_login_complete
 
-Completes login for a connection this plugin claimed with `connection_translate` and `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (bans, whitelist, max players, `player_login` event and duplicate-login handling) without sending 26.4 login packets, then enters configuration immediately (default) or waits in `ProtocolSwitching` for `login_acknowledged` when `enter_configuration` is 0. Returns `denied` if this plugin did not claim the connection with `own_login`, `wrong_phase` outside login, and `bad_argument` for an invalid profile compound.
+Completes login for a connection this plugin claimed with `connection_translate` and `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (`pre_auth`, bans, whitelist, max players, `player_login` event and duplicate-login handling) without sending 26.4.1 login packets, then enters configuration immediately (default) or waits in `ProtocolSwitching` for `login_acknowledged` when `enter_configuration` is 0. Returns `denied` if this plugin did not claim the connection with `own_login` or in `PRIORITY_OBSERVE`, `wrong_phase` outside login, on `closed`, or if login completion was already started, and `bad_argument` for an invalid profile compound (over 1 MiB, invalid username, over 16 properties, or property `name`/`value`/`signature` over 64/32767/1024 UTF-16 units).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -473,13 +473,13 @@ int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, 
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | The claimed connection. |
-| `profile` | `bytes` | Unnamed binary NBT compound with `name` (String, required), optional `uuid` (String), optional `properties` (List of `{name, value, signature?}` compounds) and optional `enter_configuration` (Byte, default 1). |
+| `profile` | `bytes` | Unnamed binary NBT compound with `name` (String, required), optional `uuid` (dashed or 32-char hex String, or 4-element IntArray), optional `properties` (List of up to 16 `{name, value, signature?}` compounds) and optional `enter_configuration` (Byte or Int, default 1). |
 
 Returns 0 on success.
 
 ## registry_remap_fallback
 
-Sets a many-to-one outbound fallback mapping for one registry on the current connection, allowing multiple server IDs to map onto the same client ID (for example mapping newer blocks to stone). For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are `(server_id, client_id)`. An empty mapping clears the fallback. Returns `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and `stale_handle` for another connection.
+Sets a many-to-one outbound fallback mapping for one registry on the current connection, allowing multiple server IDs to map onto the same client ID (for example mapping newer blocks to stone). Replaces any existing bijective or fallback mapping on that registry. For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are `(server_id, client_id)`. An empty mapping clears an active fallback without disturbing a bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` in non-handshake packet hooks, `closed`, or auth-provider calls, `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and `stale_handle` for another connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

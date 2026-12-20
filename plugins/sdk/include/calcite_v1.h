@@ -266,6 +266,9 @@ extern "C" {
 #define CALCITE_V1_PROTOCOL_STATE_PLAY 4u
 #define CALCITE_V1_DIRECTION_SERVERBOUND 0u
 #define CALCITE_V1_DIRECTION_CLIENTBOUND 1u
+#define CALCITE_V1_FRAME_DIRECTION_SERVERBOUND 0u
+#define CALCITE_V1_FRAME_DIRECTION_CLIENTBOUND 1u
+#define CALCITE_V1_FRAME_DIRECTION_CLOSED 2u
 #define CALCITE_V1_CALL_KIND_EVENT 0u
 #define CALCITE_V1_CALL_KIND_COMMAND 1u
 #define CALCITE_V1_CALL_KIND_TASK 2u
@@ -1732,13 +1735,15 @@ CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, 
 /* Destroys a packet-only object, removing it from every player who sees it. (ID 114) */
 CALCITE_V1_IMPORT("virtual_destroy") int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 /* Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
- * callback may start one. (ID 115)
+ * callback and a translator plugin's login `frame` calls (excluding `closed`) may start one. (ID
+ * 115)
  */
 CALCITE_V1_IMPORT("async_http") int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
 /* Starts a file operation under `plugins/<id>/files/`, off the tick. (ID 116) */
 CALCITE_V1_IMPORT("async_file") int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
 /* Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth
- * provider's login callback may start one. (ID 117)
+ * provider's login callback and a translator plugin's login `frame` calls (excluding `closed`) may
+ * start one. (ID 117)
  */
 CALCITE_V1_IMPORT("async_sql") int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
 /* Opens a socket off the tick. Each message it receives completes the operation again. (ID 118) */
@@ -2151,9 +2156,9 @@ CALCITE_V1_IMPORT("try_break_as_player") int32_t calcite_v1_try_break_as_player(
  * call. Once claimed, every inbound frame in status, login, configuration and play goes to this
  * plugin as a `frame` call before Calcite decodes it, and every outbound frame Calcite sends goes
  * to this plugin as a `frame` call after encoding (including observe-only and state-transition
- * packets). Returns `wrong_phase` outside a handshake packet call, `bad_argument` for a
- * non-positive protocol or unknown flag bit, `conflict` if another plugin already claimed the
- * connection, and `stale_handle` for another connection. (ID 206)
+ * packets). Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` outside a handshake packet call,
+ * `bad_argument` for a non-positive protocol or unknown flag bit, `conflict` if another plugin
+ * already claimed the connection, and `stale_handle` for another connection. (ID 206)
  */
 CALCITE_V1_IMPORT("connection_translate") int32_t calcite_v1_connection_translate(uint64_t ctx, uint64_t connection, int32_t client_protocol, uint32_t flags);
 /* Replaces both the packet ID and body of the current `frame` call's packet. Inbound replacements
@@ -2169,9 +2174,10 @@ CALCITE_V1_IMPORT("frame_replace") int32_t calcite_v1_frame_replace(uint64_t ctx
  * `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed
  * directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope,
  * the frame is applied on the network thread. Returns `denied` if this plugin did not claim the
- * connection, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2
- * MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB
- * change limit. (ID 208)
+ * connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider calls,
+ * `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB,
+ * `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change
+ * limit. (ID 208)
  */
 CALCITE_V1_IMPORT("frame_emit") int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
 /* Reads this plugin's private per-connection byte buffer stored on `connection`, or returns empty
@@ -2180,14 +2186,17 @@ CALCITE_V1_IMPORT("frame_emit") int32_t calcite_v1_frame_emit(uint64_t ctx, uint
  */
 CALCITE_V1_IMPORT("connection_state_read") int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB; empty
- * clears it). In a net call it is visible immediately to later reads in the same call and persists
- * across calls on that connection until disconnected. (ID 210)
+ * clears it). Visible immediately to later reads in the same call and persists across calls on
+ * that connection until disconnected. Returns `wrong_phase` on `closed` or auth-provider calls.
+ * (ID 210)
  */
 CALCITE_V1_IMPORT("connection_state_write") int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
 /* Sets the client protocol version recorded on the current connection, which `connection_info`
- * reports and online-mode X25519 session key derivation uses in login. Returns `bad_argument` for
- * a non-positive protocol, `wrong_phase` after login encryption starts or in configuration/play,
- * and `stale_handle` for another connection. (ID 211)
+ * reports and online-mode X25519 session key derivation uses in login. Returns `denied` in
+ * `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`,
+ * `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, auth-provider calls,
+ * after login encryption starts, or in configuration/play, and `stale_handle` for another
+ * connection. (ID 211)
  */
 CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, int32_t protocol);
 /* Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the
@@ -2200,8 +2209,9 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
 CALCITE_V1_IMPORT("connection_info") int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet
  * (`login_disconnect` in handshake login/transfer or login, `disconnect` in configuration or play,
- * or closing cleanly in status). Allows plugins to replace Calcite's default incompatible-version
- * refusal. (ID 213)
+ * or closing cleanly in status or before a handshake arrives). Allows plugins to replace Calcite's
+ * default incompatible-version refusal. Returns `denied` in `PRIORITY_OBSERVE` and `wrong_phase`
+ * on `closed`, auth-provider calls, or while already translating a disconnect packet. (ID 213)
  */
 CALCITE_V1_IMPORT("connection_disconnect") int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
 /* Activates AES-128-CFB8 transport encryption on a connection this plugin claimed with
@@ -2219,20 +2229,25 @@ CALCITE_V1_IMPORT("connection_set_encryption") int32_t calcite_v1_connection_set
  */
 CALCITE_V1_IMPORT("connection_set_compression") int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
 /* Completes login for a connection this plugin claimed with `connection_translate` and
- * `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (bans, whitelist, max players,
- * `player_login` event and duplicate-login handling) without sending 26.4 login packets, then
- * enters configuration immediately (default) or waits in `ProtocolSwitching` for
+ * `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (`pre_auth`, bans, whitelist,
+ * max players, `player_login` event and duplicate-login handling) without sending 26.4.1 login
+ * packets, then enters configuration immediately (default) or waits in `ProtocolSwitching` for
  * `login_acknowledged` when `enter_configuration` is 0. Returns `denied` if this plugin did not
- * claim the connection with `own_login`, `wrong_phase` outside login, and `bad_argument` for an
- * invalid profile compound. (ID 216)
+ * claim the connection with `own_login` or in `PRIORITY_OBSERVE`, `wrong_phase` outside login, on
+ * `closed`, or if login completion was already started, and `bad_argument` for an invalid profile
+ * compound (over 1 MiB, invalid username, over 16 properties, or property
+ * `name`/`value`/`signature` over 64/32767/1024 UTF-16 units). (ID 216)
  */
 CALCITE_V1_IMPORT("connection_login_complete") int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
 /* Sets a many-to-one outbound fallback mapping for one registry on the current connection,
  * allowing multiple server IDs to map onto the same client ID (for example mapping newer blocks to
- * stone). For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for all other
- * registries, pairs are `(server_id, client_id)`. An empty mapping clears the fallback. Returns
- * `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an
- * out-of-range client ID, and `stale_handle` for another connection. (ID 217)
+ * stone). Replaces any existing bijective or fallback mapping on that registry. For `block`, pairs
+ * are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are
+ * `(server_id, client_id)`. An empty mapping clears an active fallback without disturbing a
+ * bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` in
+ * non-handshake packet hooks, `closed`, or auth-provider calls, `bad_argument` for an unknown
+ * registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and
+ * `stale_handle` for another connection. (ID 217)
  */
 CALCITE_V1_IMPORT("registry_remap_fallback") int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
 

@@ -457,6 +457,13 @@ pub const PROTOCOL_STATE_PLAY: u32 = 4
 pub const DIRECTION_SERVERBOUND: u32 = 0
 /// `Direction.clientbound`: From the server to the client.
 pub const DIRECTION_CLIENTBOUND: u32 = 1
+/// `FrameDirection.serverbound`: From the client to the server.
+pub const FRAME_DIRECTION_SERVERBOUND: u32 = 0
+/// `FrameDirection.clientbound`: From the server to the client.
+pub const FRAME_DIRECTION_CLIENTBOUND: u32 = 1
+/// `FrameDirection.closed`: The connection closed. The invocation is read-only; mutating net calls
+/// return `wrong_phase`.
+pub const FRAME_DIRECTION_CLOSED: u32 = 2
 /// `CallKind.event`: An event. The target is the event ID. Only when this plugin subscribes to the
 /// same event at multiple priorities, the high 32 bits hold the priority plus one. The input is an
 /// NBT compound of event fields.
@@ -519,13 +526,15 @@ pub const CALL_KIND_DIALOG: u32 = 12
 pub const CALL_KIND_SERVICE_UNDO: u32 = 13
 /// `CallKind.frame`: A raw protocol frame on a connection this plugin claimed with
 /// `connection_translate`, or its close notice. `target` packs the protocol state (`target &
-/// 0xFF`), direction (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed) and wire
-/// packet ID (`target >> 16`, or 0 on close). The input (`packet_read` or `invocation_input`) is
-/// the packet body without its length or packet ID, or empty on close. Use `packet_cancel` to drop,
-/// `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both
-/// packet ID and body, and `frame_emit` to emit extra frames in either direction.
+/// 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed) and
+/// wire packet ID (`target >> 16`, or 0 on close). The input (`packet_read` or `invocation_input`)
+/// is the packet body without its length or packet ID, or empty on close. Use `packet_cancel` to
+/// drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change
+/// both packet ID and body, and `frame_emit` to emit extra frames in either direction. On `closed`,
+/// the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects
+/// the client.
 pub const CALL_KIND_FRAME: u32 = 14
-/// `TranslateFlag.own_login`: The plugin owns the login wire exchange instead of Calcite's 26.4
+/// `TranslateFlag.own_login`: The plugin owns the login wire exchange instead of Calcite's 26.4.1
 /// X25519 flow. Calcite forwards all inbound login frames to `frame` calls and waits for
 /// `connection_login_complete` or `connection_disconnect`.
 pub const TRANSLATE_FLAG_OWN_LOGIN: u32 = 1
@@ -6328,7 +6337,7 @@ impl RegionCtx {
     }
 
     /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
-    /// callback may start one.
+    /// callback and a translator plugin's login `frame` calls (excluding `closed`) may start one.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -6339,7 +6348,8 @@ impl RegionCtx {
     }
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
-    /// auth provider's login callback may start one.
+    /// auth provider's login callback and a translator plugin's login `frame` calls (excluding
+    /// `closed`) may start one.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
@@ -6632,8 +6642,9 @@ impl RegionCtx {
     }
 
     /// Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB;
-    /// empty clears it). In a net call it is visible immediately to later reads in the same call
-    /// and persists across calls on that connection until disconnected.
+    /// empty clears it). Visible immediately to later reads in the same call and persists across
+    /// calls on that connection until disconnected. Returns `wrong_phase` on `closed` or
+    /// auth-provider calls.
     pub fn connection_state_write(self, connection: Connection, data: List<u8>) ! AbiError {
         try do_connection_state_write(self.token, connection, data)
     }
@@ -7033,7 +7044,7 @@ impl GlobalCtx {
     }
 
     /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
-    /// callback may start one.
+    /// callback and a translator plugin's login `frame` calls (excluding `closed`) may start one.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -7044,7 +7055,8 @@ impl GlobalCtx {
     }
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
-    /// auth provider's login callback may start one.
+    /// auth provider's login callback and a translator plugin's login `frame` calls (excluding
+    /// `closed`) may start one.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
@@ -7408,9 +7420,10 @@ impl GlobalCtx {
     /// `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed
     /// directly into Calcite's inbound packet handler without re-entering `frame`. From `global`
     /// scope, the frame is applied on the network thread. Returns `denied` if this plugin did not
-    /// claim the connection, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF`
-    /// or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the
-    /// call's 8 MiB change limit.
+    /// claim the connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider
+    /// calls, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2
+    /// MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB
+    /// change limit.
     pub fn frame_emit(self, connection: Connection, direction: u32, packet: u32, data: List<u8>) ! AbiError {
         try do_frame_emit(self.token, connection, direction, packet, data)
     }
@@ -7423,8 +7436,9 @@ impl GlobalCtx {
     }
 
     /// Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB;
-    /// empty clears it). In a net call it is visible immediately to later reads in the same call
-    /// and persists across calls on that connection until disconnected.
+    /// empty clears it). Visible immediately to later reads in the same call and persists across
+    /// calls on that connection until disconnected. Returns `wrong_phase` on `closed` or
+    /// auth-provider calls.
     pub fn connection_state_write(self, connection: Connection, data: List<u8>) ! AbiError {
         try do_connection_state_write(self.token, connection, data)
     }
@@ -7441,8 +7455,10 @@ impl GlobalCtx {
 
     /// Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect
     /// packet (`login_disconnect` in handshake login/transfer or login, `disconnect` in
-    /// configuration or play, or closing cleanly in status). Allows plugins to replace Calcite's
-    /// default incompatible-version refusal.
+    /// configuration or play, or closing cleanly in status or before a handshake arrives). Allows
+    /// plugins to replace Calcite's default incompatible-version refusal. Returns `denied` in
+    /// `PRIORITY_OBSERVE` and `wrong_phase` on `closed`, auth-provider calls, or while already
+    /// translating a disconnect packet.
     pub fn connection_disconnect(self, connection: Connection, reason: List<u8>) ! AbiError {
         try do_connection_disconnect(self.token, connection, reason)
     }
@@ -7466,12 +7482,15 @@ impl GlobalCtx {
     }
 
     /// Completes login for a connection this plugin claimed with `connection_translate` and
-    /// `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (bans, whitelist, max
-    /// players, `player_login` event and duplicate-login handling) without sending 26.4 login
-    /// packets, then enters configuration immediately (default) or waits in `ProtocolSwitching` for
-    /// `login_acknowledged` when `enter_configuration` is 0. Returns `denied` if this plugin did
-    /// not claim the connection with `own_login`, `wrong_phase` outside login, and `bad_argument`
-    /// for an invalid profile compound.
+    /// `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (`pre_auth`, bans,
+    /// whitelist, max players, `player_login` event and duplicate-login handling) without sending
+    /// 26.4.1 login packets, then enters configuration immediately (default) or waits in
+    /// `ProtocolSwitching` for `login_acknowledged` when `enter_configuration` is 0. Returns
+    /// `denied` if this plugin did not claim the connection with `own_login` or in
+    /// `PRIORITY_OBSERVE`, `wrong_phase` outside login, on `closed`, or if login completion was
+    /// already started, and `bad_argument` for an invalid profile compound (over 1 MiB, invalid
+    /// username, over 16 properties, or property `name`/`value`/`signature` over 64/32767/1024
+    /// UTF-16 units).
     pub fn connection_login_complete(self, connection: Connection, profile: List<u8>) ! AbiError {
         try do_connection_login_complete(self.token, connection, profile)
     }
@@ -7917,13 +7936,14 @@ impl NetCtx {
     }
 
     /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
-    /// callback may start one.
+    /// callback and a translator plugin's login `frame` calls (excluding `closed`) may start one.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
-    /// auth provider's login callback may start one.
+    /// auth provider's login callback and a translator plugin's login `frame` calls (excluding
+    /// `closed`) may start one.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
@@ -8027,9 +8047,10 @@ impl NetCtx {
     /// packet call. Once claimed, every inbound frame in status, login, configuration and play goes
     /// to this plugin as a `frame` call before Calcite decodes it, and every outbound frame Calcite
     /// sends goes to this plugin as a `frame` call after encoding (including observe-only and
-    /// state-transition packets). Returns `wrong_phase` outside a handshake packet call,
-    /// `bad_argument` for a non-positive protocol or unknown flag bit, `conflict` if another plugin
-    /// already claimed the connection, and `stale_handle` for another connection.
+    /// state-transition packets). Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` outside a
+    /// handshake packet call, `bad_argument` for a non-positive protocol or unknown flag bit,
+    /// `conflict` if another plugin already claimed the connection, and `stale_handle` for another
+    /// connection.
     pub fn connection_translate(self, connection: Connection, client_protocol: i32, flags: u32) ! AbiError {
         try do_connection_translate(self.token, connection, client_protocol, flags)
     }
@@ -8049,9 +8070,10 @@ impl NetCtx {
     /// `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed
     /// directly into Calcite's inbound packet handler without re-entering `frame`. From `global`
     /// scope, the frame is applied on the network thread. Returns `denied` if this plugin did not
-    /// claim the connection, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF`
-    /// or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the
-    /// call's 8 MiB change limit.
+    /// claim the connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider
+    /// calls, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2
+    /// MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB
+    /// change limit.
     pub fn frame_emit(self, connection: Connection, direction: u32, packet: u32, data: List<u8>) ! AbiError {
         try do_frame_emit(self.token, connection, direction, packet, data)
     }
@@ -8064,16 +8086,19 @@ impl NetCtx {
     }
 
     /// Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB;
-    /// empty clears it). In a net call it is visible immediately to later reads in the same call
-    /// and persists across calls on that connection until disconnected.
+    /// empty clears it). Visible immediately to later reads in the same call and persists across
+    /// calls on that connection until disconnected. Returns `wrong_phase` on `closed` or
+    /// auth-provider calls.
     pub fn connection_state_write(self, connection: Connection, data: List<u8>) ! AbiError {
         try do_connection_state_write(self.token, connection, data)
     }
 
     /// Sets the client protocol version recorded on the current connection, which `connection_info`
-    /// reports and online-mode X25519 session key derivation uses in login. Returns `bad_argument`
-    /// for a non-positive protocol, `wrong_phase` after login encryption starts or in
-    /// configuration/play, and `stale_handle` for another connection.
+    /// reports and online-mode X25519 session key derivation uses in login. Returns `denied` in
+    /// `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`,
+    /// `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, auth-provider calls,
+    /// after login encryption starts, or in configuration/play, and `stale_handle` for another
+    /// connection.
     pub fn connection_protocol_set(self, connection: Connection, protocol: i32) ! AbiError {
         try do_connection_protocol_set(self.token, connection, protocol)
     }
@@ -8090,8 +8115,10 @@ impl NetCtx {
 
     /// Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect
     /// packet (`login_disconnect` in handshake login/transfer or login, `disconnect` in
-    /// configuration or play, or closing cleanly in status). Allows plugins to replace Calcite's
-    /// default incompatible-version refusal.
+    /// configuration or play, or closing cleanly in status or before a handshake arrives). Allows
+    /// plugins to replace Calcite's default incompatible-version refusal. Returns `denied` in
+    /// `PRIORITY_OBSERVE` and `wrong_phase` on `closed`, auth-provider calls, or while already
+    /// translating a disconnect packet.
     pub fn connection_disconnect(self, connection: Connection, reason: List<u8>) ! AbiError {
         try do_connection_disconnect(self.token, connection, reason)
     }
@@ -8115,22 +8142,28 @@ impl NetCtx {
     }
 
     /// Completes login for a connection this plugin claimed with `connection_translate` and
-    /// `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (bans, whitelist, max
-    /// players, `player_login` event and duplicate-login handling) without sending 26.4 login
-    /// packets, then enters configuration immediately (default) or waits in `ProtocolSwitching` for
-    /// `login_acknowledged` when `enter_configuration` is 0. Returns `denied` if this plugin did
-    /// not claim the connection with `own_login`, `wrong_phase` outside login, and `bad_argument`
-    /// for an invalid profile compound.
+    /// `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (`pre_auth`, bans,
+    /// whitelist, max players, `player_login` event and duplicate-login handling) without sending
+    /// 26.4.1 login packets, then enters configuration immediately (default) or waits in
+    /// `ProtocolSwitching` for `login_acknowledged` when `enter_configuration` is 0. Returns
+    /// `denied` if this plugin did not claim the connection with `own_login` or in
+    /// `PRIORITY_OBSERVE`, `wrong_phase` outside login, on `closed`, or if login completion was
+    /// already started, and `bad_argument` for an invalid profile compound (over 1 MiB, invalid
+    /// username, over 16 properties, or property `name`/`value`/`signature` over 64/32767/1024
+    /// UTF-16 units).
     pub fn connection_login_complete(self, connection: Connection, profile: List<u8>) ! AbiError {
         try do_connection_login_complete(self.token, connection, profile)
     }
 
     /// Sets a many-to-one outbound fallback mapping for one registry on the current connection,
     /// allowing multiple server IDs to map onto the same client ID (for example mapping newer
-    /// blocks to stone). For `block`, pairs are `(server_block_state_id, client_block_state_id)`;
-    /// for all other registries, pairs are `(server_id, client_id)`. An empty mapping clears the
-    /// fallback. Returns `bad_argument` for an unknown registry, a length not divisible by 8, a
-    /// duplicate server ID or an out-of-range client ID, and `stale_handle` for another connection.
+    /// blocks to stone). Replaces any existing bijective or fallback mapping on that registry. For
+    /// `block`, pairs are `(server_block_state_id, client_block_state_id)`; for all other
+    /// registries, pairs are `(server_id, client_id)`. An empty mapping clears an active fallback
+    /// without disturbing a bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`,
+    /// `wrong_phase` in non-handshake packet hooks, `closed`, or auth-provider calls,
+    /// `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID
+    /// or an out-of-range client ID, and `stale_handle` for another connection.
     pub fn registry_remap_fallback(self, connection: Connection, registry: u32, mapping: List<u8>) ! AbiError {
         try do_registry_remap_fallback(self.token, connection, registry, mapping)
     }

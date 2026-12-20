@@ -12874,22 +12874,15 @@ impl Network {
             self.link.tell(c, "stopping\n")
         }
         self.server_stopping()
-        for slot in 0..self.connections.len() {
-            var con = self.take_conn(slot) else continue
-            if not con.gone and not con.closing and con.hooks.translator != none {
-                self.notify_translator_closed(mut con)
-            }
-            self.put_conn(slot, con)
-        }
-        self.stop_plugins(false)
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))
         self.logs.push(Entry.info(String("Saving players")).calcite(Look.Quiet))
         self.save_players()
-        // Tell every playing client the server closed and close their connections first, then run
-        // `PlayerList.removeAll()`'s disconnect/removal cleanup in join order before saving and
-        // closing chunks, POIs, entities and `scoreboard.dat` (CAL-1416).
+        // Tell every playing client the server closed and close their connections first (while
+        // translator plugins are still enabled so farewell disconnects translate to the client's
+        // protocol and `close` delivers `FRAME_DIRECTION_CLOSED`), then shut down plugins before
+        // `PlayerList.removeAll()`'s disconnect/removal cleanup and world save (CAL-1416).
         for i in self.by_joining() {
             if not self.playing(i) {
                 continue
@@ -12902,6 +12895,14 @@ impl Network {
             }
             self.put_conn(i, con)
         }
+        for slot in 0..self.connections.len() {
+            var con = self.take_conn(slot) else continue
+            if con.hooks.translator != none and not con.hooks.close_notified {
+                self.notify_translator_closed(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+        self.stop_plugins(false)
         var journal_fresh = false
         for i in self.by_joining() {
             if not self.playing(i) {
@@ -27033,41 +27034,41 @@ impl Network {
                             }
                         }
                         if not con.closing {
-                        journal_fresh = false
-                        match con.phase {
-                            Phase.Login => {
-                                self.clear_waypoint_defaults()
-                                self.tick_login(mut con)
-                            },
-                            Phase.Configuration => {
-                                self.clear_waypoint_defaults()
-                                self.tick_configuration(mut con, now)
-                            },
-                            Phase.Play => {
-                                if con.registry_configuring {
+                            journal_fresh = false
+                            match con.phase {
+                                Phase.Login => {
                                     self.clear_waypoint_defaults()
-                                    _ = self.keep_alive(mut con, now)
-                                } else if not con.carried.reconfiguring {
-                                    let wp_dim = con.player.dim
-                                    let wp_attr_ver = con.player.attributes.version()
-                                    if con.rejoin.remount != none {
+                                    self.tick_login(mut con)
+                                },
+                                Phase.Configuration => {
+                                    self.clear_waypoint_defaults()
+                                    self.tick_configuration(mut con, now)
+                                },
+                                Phase.Play => {
+                                    if con.registry_configuring {
                                         self.clear_waypoint_defaults()
+                                        _ = self.keep_alive(mut con, now)
+                                    } else if not con.carried.reconfiguring {
+                                        let wp_dim = con.player.dim
+                                        let wp_attr_ver = con.player.attributes.version()
+                                        if con.rejoin.remount != none {
+                                            self.clear_waypoint_defaults()
+                                        } else {
+                                            self.waypoint_defaults_valid = true
+                                        }
+                                        self.sequences_to(con.player.dim)
+                                        self.playing_slot = some(i)
+                                        play_rest = self.tick_play(mut con, now)
+                                        self.playing_slot = none
+                                        keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
                                     } else {
-                                        self.waypoint_defaults_valid = true
+                                        self.clear_waypoint_defaults()
                                     }
-                                    self.sequences_to(con.player.dim)
-                                    self.playing_slot = some(i)
-                                    play_rest = self.tick_play(mut con, now)
-                                    self.playing_slot = none
-                                    keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
-                                } else {
+                                },
+                                _ => {
                                     self.clear_waypoint_defaults()
-                                }
-                            },
-                            _ => {
-                                self.clear_waypoint_defaults()
-                            },
-                        }
+                                },
+                            }
                         }
                     }
                     if not keep_wp_cache {
@@ -28758,7 +28759,7 @@ impl Network {
     fn packet(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
         if con.phase != Phase.Handshake and con.hooks.translator != none {
             let state = phase_protocol_state(con.phase)
-            let was_own_login = con.hooks.own_login() and con.phase == Phase.Login and con.login == LoginState.Hello
+            let was_own_login = con.hooks.own_login() and con.phase == Phase.Login and con.login != LoginState.ProtocolSwitching
             var tr = Reader.new(body.copy())
             let pid_i32 = match tr.varint() {
                 ok(v) => v,
@@ -28771,8 +28772,11 @@ impl Network {
             let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, state, DIRECTION_SERVERBOUND, u32.wrap(pid_i32), payload)
             _ = self.swap_plugins_client(prev_client)
             self.restore_net_conn(prev_info)
-            self.flush_hooks(mut con)
             if not self.apply_frame_ops(mut con, now) {
+                return false
+            }
+            self.flush_hooks(mut con)
+            if con.closing {
                 return false
             }
             match res {
@@ -29011,10 +29015,13 @@ impl Network {
         }
         _ = self.swap_plugins_client(prev_client)
         self.restore_net_conn(prev_info)
-        self.flush_hooks(mut con)
         let now = self.handed_at
         if not self.apply_frame_ops(mut con, now) {
             self.close(mut con)
+            return false
+        }
+        self.flush_hooks(mut con)
+        if con.closing {
             return false
         }
         if cancelled {
@@ -29094,21 +29101,13 @@ impl Network {
         let changed = self.net_hooks.handshake_with(mut self.driver.value, mut con.hooks, p)
         _ = self.swap_plugins_client(prev_client)
         self.restore_net_conn(prev_info)
-        for op in con.hooks.take_frame_ops() {
-            match op {
-                FrameOp.Disconnect(reason_bytes) => {
-                    if changed.intention != ClientIntent.Status {
-                        self.refuse(mut con, decode_disconnect_reason(reason_bytes))
-                    }
-                    return false
-                },
-                other => con.hooks.frame_ops.push(other.copy()),
-            }
+        if not self.apply_frame_ops(mut con, now) {
+            return false
         }
         if not self.intention(mut con, changed, now) {
             return false
         }
-        return self.apply_frame_ops(mut con, now)
+        return self.drain_injected_in(mut con, now)
     }
 
     // The handshake, as `ServerHandshakePacketListenerImpl.handleIntention`.
@@ -29244,11 +29243,12 @@ impl Network {
             self.net_hooks.apply_settings(mut con.hooks, u32.wrap(plugin), actions)
             _ = self.net_hooks.apply(mut con.hooks, u32.wrap(plugin), state, actions)
         }
-        self.flush_hooks(mut con)
         let now = self.handed_at
         if not self.apply_frame_ops(mut con, now) {
             self.close(mut con)
+            return outcome
         }
+        self.flush_hooks(mut con)
         return outcome
     }
 
@@ -33217,7 +33217,7 @@ impl Network {
     }
 
     fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
-        if con.player.join_refused or not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
+        if self.halted or con.player.join_refused or not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
         let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, some(message))
         // A previous disconnect's snapshot predates any transfer to a survivor.
         if changed { journal_fresh = false }
@@ -34433,15 +34433,21 @@ impl Network {
             }
             return
         }
+        let active_translators = self.active_translator_plugins()
         let swapped = if self.allowed() {
             if let taken = self.driver.value.take() {
                 var driver = taken
+                driver.host.bindings.active_translators = active_translators
                 let swapped = driver.host.reloading() and driver.host.finish_reloads_with(mut self)
+                driver.host.bindings.active_translators.clear()
                 self.driver.value = some(driver)
                 swapped
             } else { false }
         } else if let d = mut self.driver.value {
-            d.host.reloading() and d.host.finish_reloads()
+            d.host.bindings.active_translators = active_translators
+            let swapped = d.host.reloading() and d.host.finish_reloads()
+            d.host.bindings.active_translators.clear()
+            swapped
         } else { false }
         let assets_changed = if let d = mut self.driver.value {
             let changed = d.host.assets_changed
@@ -35897,7 +35903,7 @@ impl Network {
                 Post.Intercept(plugin, subscription, connection, on) => self.intercept_for(plugin, subscription, connection, on),
                 Post.FrameEmit(plugin, connection, direction, raw) => self.post_frame_emit(plugin, connection, direction, raw.copy()),
                 Post.ConnState(plugin, connection, data) => self.post_conn_state(plugin, connection, data.copy()),
-                Post.Disconnect(connection, reason) => self.post_disconnect(connection, reason.copy()),
+                Post.Disconnect(plugin, connection, reason) => self.post_disconnect(plugin, connection, reason.copy()),
                 Post.SetEncryption(plugin, connection, in_k, in_iv, out_k, out_iv) => self.post_set_encryption(plugin, connection, in_k.copy(), in_iv.copy(), out_k.copy(), out_iv.copy()),
                 Post.SetCompression(plugin, connection, threshold) => self.post_set_compression(plugin, connection, threshold),
                 Post.LoginComplete(plugin, connection, profile) => self.post_login_complete(plugin, connection, profile.copy()),
@@ -35980,6 +35986,7 @@ impl Network {
             peer_ip: con.ip.copy(),
             peer_port: peer_port,
             login_ready: con.phase == Phase.Login and con.login == LoginState.Hello,
+            disconnecting: con.hooks.disconnecting,
             plugin_state: if con.hooks.plugin_state.is_empty() { Map<u32, List<u8>>() } else { con.hooks.plugin_state.copy() },
         }
     }
@@ -36082,6 +36089,22 @@ impl Network {
         return not con.closing
     }
 
+    fn active_translator_plugins(self) -> Set<u32> {
+        var out = Set<u32>()
+        for slot in 0..self.connections.len() {
+            if let cx_cb = self.connections[slot] {
+                if let con = cx_cb.value {
+                    if not con.gone and not con.closing {
+                        if let plugin = con.hooks.translator {
+                            out.insert(plugin)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     fn disconnect_with_reason_bytes(mut self, con: mut Connection, reason_bytes: List<u8>) {
         if con.hooks.disconnecting {
             return
@@ -36092,7 +36115,10 @@ impl Network {
         }
         let reason = decode_disconnect_reason(reason_bytes)
         if con.phase == Phase.Handshake {
-            self.refuse(mut con, reason)
+            let refuse = if let hs = con.hooks.handshake { hs.intention != ClientIntent.Status } else { false }
+            if refuse {
+                self.refuse(mut con, reason)
+            }
             return
         }
         self.disconnect(mut con, reason)
@@ -36101,6 +36127,7 @@ impl Network {
     fn complete_translator_login(mut self, con: mut Connection, profile_bytes: List<u8>, _now: u64) {
         if con.phase != Phase.Login or not con.hooks.own_login() or con.login != LoginState.Hello { return }
         let ok((profile, enter_config)) = parse_login_profile(profile_bytes) else return
+        con.login = LoginState.PreAuth
         con.name = some(profile.name.copy())
         con.profile = some(profile.copy())
         con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
@@ -36121,11 +36148,9 @@ impl Network {
     }
 
     fn complete_translator_login_verified(mut self, con: mut Connection) {
-        if con.closing or con.gone or con.phase != Phase.Login or not con.hooks.own_login() { return }
+        if con.closing or con.gone or con.phase != Phase.Login or not con.hooks.own_login() or con.login != LoginState.PreAuth { return }
         con.login = LoginState.Verifying
-        if not self.asks_restart_cookie(mut con) {
-            self.verify(mut con)
-        }
+        self.verify(mut con)
     }
 
     fn notify_translator_closed(mut self, con: mut Connection) {
@@ -36145,6 +36170,7 @@ impl Network {
     }
 
     fn post_frame_emit(mut self, plugin: u32, connection: u64, direction: u32, raw: own List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
         let slot = usize(AbiHandle { raw: connection }.index())
         if slot >= self.connections.len() { return }
         var held = self.take_conn(slot)
@@ -36165,6 +36191,7 @@ impl Network {
     }
 
     fn post_conn_state(mut self, plugin: u32, connection: u64, data: List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
         let slot = usize(AbiHandle { raw: connection }.index())
         if slot >= self.connections.len() { return }
         if let cx_cb = mut self.connections[slot] {
@@ -36176,7 +36203,8 @@ impl Network {
         }
     }
 
-    fn post_disconnect(mut self, connection: u64, reason: List<u8>) {
+    fn post_disconnect(mut self, plugin: u32, connection: u64, reason: List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
         let slot = usize(AbiHandle { raw: connection }.index())
         if slot >= self.connections.len() { return }
         var held = self.take_conn(slot)
@@ -36190,6 +36218,7 @@ impl Network {
     }
 
     fn post_set_encryption(mut self, plugin: u32, connection: u64, in_k: List<u8>, in_iv: List<u8>, out_k: List<u8>, out_iv: List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
         let slot = usize(AbiHandle { raw: connection }.index())
         if slot >= self.connections.len() { return }
         var held = self.take_conn(slot)
@@ -36204,6 +36233,7 @@ impl Network {
     }
 
     fn post_set_compression(mut self, plugin: u32, connection: u64, threshold: i32) {
+        if not self.plugin_enabled(usize(plugin)) { return }
         let slot = usize(AbiHandle { raw: connection }.index())
         if slot >= self.connections.len() { return }
         var held = self.take_conn(slot)
@@ -36218,6 +36248,7 @@ impl Network {
     }
 
     fn post_login_complete(mut self, plugin: u32, connection: u64, profile: List<u8>) {
+        if not self.plugin_enabled(usize(plugin)) { return }
         let slot = usize(AbiHandle { raw: connection }.index())
         if slot >= self.connections.len() { return }
         var held = self.take_conn(slot)
@@ -36321,14 +36352,15 @@ impl Network {
         self.restore_net_conn(prev_info)
         // Decoding continues on this player before the receive loop restores its slot.
         if state == PROTOCOL_STATE_PLAY { self.expire_player_change(mut con) }
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) {
+            self.close(mut con)
+            return
+        }
         if let step = result {
             self.plugin_step(mut con, step)
         } else {
             self.flush_hooks(mut con)
-        }
-        let now = self.handed_at
-        if not self.apply_frame_ops(mut con, now) {
-            self.close(mut con)
         }
     }
 
@@ -36345,44 +36377,51 @@ impl Network {
         if not answered {
             return false
         }
-        self.flush_hooks(mut con)
         let now = self.handed_at
         if not self.apply_frame_ops(mut con, now) {
             self.close(mut con)
+            return true
         }
+        self.flush_hooks(mut con)
         return true
     }
 
     // Sends what plugins queued for `con` in its current protocol state, dropping entries for any
     // other state or made during a protocol switch (CAL-1565). No interception sees them, as
-    // they're the plugins' own (CAL-2072).
+    // they're the plugins' own (CAL-2072). Loops while a translator's outbound frame call queues
+    // further outbox packets, bounded to prevent runaway recursion.
     fn flush_hooks(mut self, con: mut Connection) {
-        let allowed = plugin_state(con)
-        for o in con.hooks.take_outbox() {
-            let state = allowed else continue
-            if o.state != state {
-                continue
-            }
-            // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
-            if o.packet {
+        var rounds: usize = 0
+        while not con.hooks.outbox.is_empty() and not con.closing and not con.gone and rounds < 16 {
+            rounds += 1
+            let allowed = plugin_state(con)
+            for o in con.hooks.take_outbox() {
+                if con.closing or con.gone { return }
+                let state = allowed else continue
+                if o.state != state {
+                    continue
+                }
+                // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
+                if o.packet {
+                    self.plugin_bytes = true
+                    self.send_bytes(mut con, o.payload.copy())
+                    self.plugin_bytes = false
+                    continue
+                }
+                let id = match Identifier.parse(o.channel) {
+                    ok(i) => i,
+                    err(_) => continue,
+                }
                 self.plugin_bytes = true
-                self.send_bytes(mut con, o.payload.copy())
+                if o.state == PROTOCOL_STATE_LOGIN {
+                    self.send(mut con, ClientboundCustomQuery { transaction_id: o.transaction, channel: id, payload: o.payload.copy() }, State.Login)
+                } else if o.state == PROTOCOL_STATE_CONFIGURATION {
+                    self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Configuration)
+                } else if o.state == PROTOCOL_STATE_PLAY {
+                    self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
+                }
                 self.plugin_bytes = false
-                continue
             }
-            let id = match Identifier.parse(o.channel) {
-                ok(i) => i,
-                err(_) => continue,
-            }
-            self.plugin_bytes = true
-            if o.state == PROTOCOL_STATE_LOGIN {
-                self.send(mut con, ClientboundCustomQuery { transaction_id: o.transaction, channel: id, payload: o.payload.copy() }, State.Login)
-            } else if o.state == PROTOCOL_STATE_CONFIGURATION {
-                self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Configuration)
-            } else if o.state == PROTOCOL_STATE_PLAY {
-                self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
-            }
-            self.plugin_bytes = false
         }
     }
 
@@ -84710,6 +84749,9 @@ impl Network {
     fn reads_entity_type(self, con: Connection, kind: i32) -> bool {
         let id = u32.wrap(kind)
         if con.hooks.remap.has(REGISTRY_ENTITY_TYPE) {
+            if con.hooks.remap.is_fallback(REGISTRY_ENTITY_TYPE) {
+                return false
+            }
             return con.hooks.remap.gives(REGISTRY_ENTITY_TYPE, id)
         }
         return self.net_hooks.server_remap.gives(REGISTRY_ENTITY_TYPE, id)
@@ -148682,14 +148724,15 @@ impl Network {
             match self.intercept_out(mut con, sent_now.1, shown, client_ids) {
                 some(kept) => kept,
                 none => {
-                    // What the plugins sent goes in its place.
-                    self.flush_hooks(mut con)
+                    // What the plugins sent goes in its place, after any frame ops.
                     if not con.hooks.frame_ops.is_empty() {
                         let now = self.handed_at
                         if not self.apply_frame_ops(mut con, now) {
                             self.close(mut con)
+                            return
                         }
                     }
+                    self.flush_hooks(mut con)
                     return
                 },
             }
@@ -148699,14 +148742,15 @@ impl Network {
                 // A custom block entity's that a vanilla client isn't sent, with what an
                 // interception sent in its place.
                 ok(bytes) => if bytes.is_empty() {
-                    if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
-                        self.flush_hooks(mut con)
-                    }
                     if not con.hooks.frame_ops.is_empty() {
                         let now = self.handed_at
                         if not self.apply_frame_ops(mut con, now) {
                             self.close(mut con)
+                            return
                         }
+                    }
+                    if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
+                        self.flush_hooks(mut con)
                     }
                     return
                 } else {
@@ -148716,26 +148760,41 @@ impl Network {
                     // A plugin's replacement the client's IDs can't be put in: the packet as it
                     // was, said once per interception.
                     let original = unhooked else {
+                        if not con.hooks.frame_ops.is_empty() {
+                            let now = self.handed_at
+                            if not self.apply_frame_ops(mut con, now) {
+                                self.close(mut con)
+                                return
+                            }
+                        }
                         self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
                         return
                     }
                     if let state = out_state(con) { self.net_hooks.unmapped(mut self.driver.value, state, u32.wrap(sent_now.1)) }
                     match client_packet(con.hooks, self.net_hooks, con.outbound, original, self.packet_items, self.streams) {
                         ok(bytes) => if bytes.is_empty() {
-                            if not con.hooks.outbox.is_empty() {
-                                self.flush_hooks(mut con)
-                            }
                             if not con.hooks.frame_ops.is_empty() {
                                 let now = self.handed_at
                                 if not self.apply_frame_ops(mut con, now) {
                                     self.close(mut con)
+                                    return
                                 }
+                            }
+                            if not con.hooks.outbox.is_empty() {
+                                self.flush_hooks(mut con)
                             }
                             return
                         } else {
                             bytes
                         },
                         err(again) => {
+                            if not con.hooks.frame_ops.is_empty() {
+                                let now = self.handed_at
+                                if not self.apply_frame_ops(mut con, now) {
+                                    self.close(mut con)
+                                    return
+                                }
+                            }
                             self.unwritten(mut con, sent_now.0, sent_now.1, again.message)
                             return
                         },
@@ -148969,10 +149028,16 @@ impl Network {
             values.insert("fields", PluginTag.Compound(fields))
             var input = List<u8>()
             encode_plugin_tag(PluginTag.Compound(values), mut input)
+            var conn_snaps = self.all_conn_snapshots()
+            let cur_snap = self.conn_snapshot(con)
+            conn_snaps.insert(cur_snap.handle, cur_snap)
+            let shared_snaps = Shared(conn_snaps)
             if let d = mut self.driver.value {
+                d.host.bindings.conn_snapshots = some(shared_snaps)
                 d.host.client = player
                 _ = d.host.call(owner, "dialog", SCOPE_GLOBAL, PluginBudget.Client, CALL_KIND_DIALOG, object_handle(id).raw, input)
                 d.host.client = 0
+                d.host.bindings.conn_snapshots = none
             }
             return
         }
@@ -155752,11 +155817,14 @@ impl Network {
                 if let ok(bytes) = frame_event(fields) { input = bytes }
             }
         }
+        let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             let client = d.host.client
             d.host.client = 0
+            d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.new_tick()
             _ = d.host.dispatch_event(event, SCOPE_GLOBAL, input)
+            d.host.bindings.conn_snapshots = none
             d.host.client = client
         }
         self.queue_plugin_writes()
@@ -156948,14 +157016,6 @@ impl Network {
             return
         }
         self.server_stopping()
-        for slot in 0..self.connections.len() {
-            var con = self.take_conn(slot) else continue
-            if not con.gone and not con.closing and con.hooks.translator != none {
-                self.notify_translator_closed(mut con)
-            }
-            self.put_conn(slot, con)
-        }
-        self.stop_plugins(false)
         self.halted = true
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))
@@ -156984,7 +157044,18 @@ impl Network {
             con.handled = true
             self.put_conn(slot, con)
         }
+        // Send restart cookies, transfers and disconnect notices while translator plugins are
+        // still enabled so they translate cleanly to each client's protocol, then notify any
+        // remaining un-notified translated connections and stop plugins before saving the world.
         _ = self.restart_transfers(reason, target)
+        for slot in 0..self.connections.len() {
+            var con = self.take_conn(slot) else continue
+            if con.hooks.translator != none and not con.hooks.close_notified {
+                self.notify_translator_closed(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+        self.stop_plugins(false)
         // The world saved as `stop` saves it, without the players, who went with what they
         // ride and their pearls.
         if self.pregen_touched {

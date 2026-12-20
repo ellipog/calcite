@@ -20,7 +20,7 @@ import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_PACKET, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
 import plugin.abi_v1.{WorldBorderState}
@@ -51,7 +51,7 @@ import plugin.permissions.{Answer, PermissionProvider, valid_node}
 import plugin.abi_v1.{SCOPE_STORAGE}
 import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, field_fits, valid_console_line}
-import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
+import plugin.registries.{Def, PluginRegistries, decode_fallback, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.wire.{Reader as WireReader}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
@@ -305,6 +305,7 @@ pub struct ConnSnapshot {
     pub peer_ip: String = String()
     pub peer_port: u16 = 0
     pub login_ready: bool = false
+    pub disconnecting: bool = false
     pub plugin_state: Map<u32, List<u8>> = Map<u32, List<u8>>()
 }
 
@@ -343,6 +344,8 @@ pub struct NetCall {
     pub outbound: bool = false
     pub no_cancel: bool = false
     pub no_replace: bool = false
+    /// Whether this net hook runs at `PRIORITY_OBSERVE`.
+    pub observe: bool = false
 }
 
 impl NetCall {
@@ -691,7 +694,7 @@ pub enum Post {
     Intercept(u32, u64, u64, bool)
     FrameEmit(u32, u64, u32, List<u8>)
     ConnState(u32, u64, List<u8>)
-    Disconnect(u64, List<u8>)
+    Disconnect(u32, u64, List<u8>)
     SetEncryption(u32, u64, List<u8>, List<u8>, List<u8>, List<u8>)
     SetCompression(u32, u64, i32)
     LoginComplete(u32, u64, List<u8>)
@@ -1288,6 +1291,7 @@ pub struct Bindings {
     pub path_edits: Shared<List<PathEditReg>> = Shared(List<PathEditReg>())
     pub plugin: u32
     pub net: NetCall = NetCall()
+    pub active_translators: Set<u32> = Set<u32>()
     pub net_info: ConnSnapshot? = none
     pub conn_snapshots: Shared<Map<u64, ConnSnapshot>>? = none
     pub event: EventCall? = none
@@ -1883,7 +1887,7 @@ fn weigh(r: Routed) -> usize {
             Post.Intercept(_, _, _, _) => 0,
             Post.FrameEmit(_, _, _, raw) => raw.len(),
             Post.ConnState(_, _, data) => data.len(),
-            Post.Disconnect(_, reason) => reason.len(),
+            Post.Disconnect(_, _, reason) => reason.len(),
             Post.SetEncryption(_, _, _, _, _, _) => 64,
             Post.SetCompression(_, _, _) => 0,
             Post.LoginComplete(_, _, profile) => profile.len(),
@@ -2155,7 +2159,7 @@ impl CoreHost {
         return leave(s, e, status)
     }
 
-    fn resolve_conn_snapshot(self, ctx: CtxToken, connection: AbiHandle, read_only: bool = true) -> (i32, ConnSnapshot?, u64) {
+    fn resolve_conn_snapshot(self, ctx: CtxToken, connection: AbiHandle, read_only: bool = true, allow_observe: bool = false) -> (i32, ConnSnapshot?, u64) {
         if connection.kind() != HANDLE_CONNECTION {
             return (STATUS_BAD_HANDLE, none, 0u64)
         }
@@ -2165,8 +2169,11 @@ impl CoreHost {
         var live = 0u64
         if let b = s.value.bindings {
             if ctx.scope() == SCOPE_NET {
-                if not read_only and b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) {
+                let closed_frame = b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
+                if not read_only and (closed_frame or b.net.kind == CALL_KIND_PROVIDER) {
                     status = STATUS_WRONG_PHASE
+                } else if not read_only and b.net.observe and not allow_observe {
+                    status = STATUS_DENIED
                 } else {
                     status = b.net.check(connection)
                     if status == STATUS_OK {
@@ -2531,8 +2538,9 @@ impl CoreHost {
         let s = unsafe { state_at(self.state) }
         var allowed = false
         if let b = s.value.bindings {
+            let active_login_frame = b.net.kind == CALL_KIND_FRAME and b.net.state == PROTOCOL_STATE_LOGIN and ((b.net.target >> 8) & 0xFFu64) != u64(FRAME_DIRECTION_CLOSED)
             let translator_login = if let info = b.net_info {
-                b.net.kind == CALL_KIND_FRAME and b.net.state == PROTOCOL_STATE_LOGIN and info.translator == some(b.plugin)
+                active_login_frame and info.handle == b.net.connection and info.translator == some(b.plugin)
             } else { false }
             allowed = (b.net.auth and b.auth_owner == some(b.plugin)) or translator_login
         }
@@ -5560,11 +5568,17 @@ impl HostV1 for CoreHost {
         var status = STATUS_WRONG_PHASE
         if let b = s.value.bindings {
             if b.net.kind == CALL_KIND_PACKET and b.net.state == PROTOCOL_STATE_HANDSHAKE {
-                status = b.net.check(connection)
-                if status == STATUS_OK {
-                    if let info = b.net_info {
-                        if let owner = info.translator {
-                            if owner != b.plugin { status = STATUS_CONFLICT }
+                if b.net.observe {
+                    status = STATUS_DENIED
+                } else {
+                    status = b.net.check(connection)
+                    if status == STATUS_OK {
+                        if let info = b.net_info {
+                            if info.handle == b.net.connection {
+                                if let owner = info.translator {
+                                    if owner != b.plugin { status = STATUS_CONFLICT }
+                                }
+                            }
                         }
                     }
                 }
@@ -5667,7 +5681,7 @@ impl HostV1 for CoreHost {
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
-        let (rstatus, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        let (rstatus, _, live) = self.resolve_conn_snapshot(ctx, connection, false, allow_observe: true)
         if rstatus != STATUS_OK { return rstatus }
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
@@ -5691,14 +5705,26 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         var status = STATUS_WRONG_PHASE
         if let b = s.value.bindings {
-            if b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) {
+            let closed_frame = b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
+            if closed_frame or b.net.kind == CALL_KIND_PROVIDER {
                 status = STATUS_WRONG_PHASE
+            } else if b.net.observe {
+                status = STATUS_DENIED
             } else {
                 status = b.net.check(connection)
                 if status == STATUS_OK {
-                    let enc = if let info = b.net_info { info.handle == b.net.connection and info.encrypted } else { false }
-                    if b.net.state > PROTOCOL_STATE_LOGIN or enc {
-                        status = STATUS_WRONG_PHASE
+                    if let info = b.net_info {
+                        if info.handle == b.net.connection {
+                            if let owner = info.translator {
+                                if owner != b.plugin { status = STATUS_DENIED }
+                            }
+                        }
+                    }
+                    if status == STATUS_OK {
+                        let enc = if let info = b.net_info { info.handle == b.net.connection and info.encrypted } else { false }
+                        if b.net.state > PROTOCOL_STATE_LOGIN or enc {
+                            status = STATUS_WRONG_PHASE
+                        }
                     }
                 }
             }
@@ -5753,17 +5779,22 @@ impl HostV1 for CoreHost {
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
-        let (rstatus, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection, false)
         if rstatus != STATUS_OK { return rstatus }
+        let snap = rsnap!
+        if ctx.scope() == SCOPE_NET and snap.disconnecting {
+            return STATUS_WRONG_PHASE
+        }
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
+        let plugin = s.value.bindings!.plugin
         var status = STATUS_OK
         if not s.value.reserve(reason.len()) {
             status = STATUS_BUDGET_EXCEEDED
         } else if ctx.scope() == SCOPE_NET {
             e.value.actions.frame_ops.push(FrameOp.Disconnect(reason.copy()))
         } else {
-            e.value.posts.push(Post.Disconnect(live, reason.copy()))
+            e.value.posts.push(Post.Disconnect(plugin, live, reason.copy()))
         }
         return leave(s, e, status)
     }
@@ -5889,13 +5920,22 @@ impl HostV1 for CoreHost {
 
     fn registry_remap_fallback(mut self, ctx: CtxToken, connection: AbiHandle, registry: u32, mapping: List<u8>) -> i32 {
         var s = unsafe { state_at(self.state) }
-        if not s.value.reserve(mapping.len()) { return exhausted(s) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
-        var status = if net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) {
+        let closed_frame = net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
+        let bad_packet = net.kind == CALL_KIND_PACKET and net.state != PROTOCOL_STATE_HANDSHAKE
+        var status = if closed_frame or bad_packet or net.kind == CALL_KIND_PROVIDER {
             STATUS_WRONG_PHASE
+        } else if net.observe {
+            STATUS_DENIED
         } else {
             net.check(connection)
+        }
+        if status == STATUS_OK and decode_fallback(registry, mapping) == none {
+            status = STATUS_BAD_ARGUMENT
+        }
+        if status == STATUS_OK and not s.value.reserve(mapping.len()) {
+            status = STATUS_BUDGET_EXCEEDED
         }
         if status == STATUS_OK {
             status = e.value.actions.remap_fallback(registry, mapping)

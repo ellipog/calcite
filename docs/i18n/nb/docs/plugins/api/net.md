@@ -269,7 +269,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_translate
 
-Tar eksklusivt eierskap til rå rammeoversettelse for gjeldende tilkobling under handshake-pakkekallet. Deretter går hver innkommende ramme i status, login, configuration og play til denne pluginen som et `frame`-kall før Calcite dekoder den, og hver utgående ramme Calcite sender går til et `frame`-kall etter koding (inkludert kun-observerbare og tilstandsbyttende pakker). Gir `wrong_phase` utenfor handshake, `bad_argument` for ikke-positiv protokoll eller ukjente flagg, `conflict` hvis en annen plugin allerede har tatt tilkoblingen, og `stale_handle` for en annen tilkobling.
+Tar eksklusivt eierskap til rå rammeoversettelse for gjeldende tilkobling under handshake-pakkekallet. Deretter går hver innkommende ramme i status, login, configuration og play til denne pluginen som et `frame`-kall før Calcite dekoder den, og hver utgående ramme Calcite sender går til et `frame`-kall etter koding (inkludert kun-observerbare og tilstandsbyttende pakker). Gir `denied` i `PRIORITY_OBSERVE`, `wrong_phase` utenfor handshake, `bad_argument` for ikke-positiv protokoll eller ukjente flagg, `conflict` hvis en annen plugin allerede har tatt tilkoblingen, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -308,7 +308,7 @@ Returnerer 0 når kallet lykkes.
 
 ## frame_emit
 
-Sender en rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`. `clientbound`-rammer går rett til klienten i kallrekkefølge med `connection_set_encryption` og `connection_set_compression`; `serverbound`-rammer mates rett inn i Calcites pakkehåndterer uten å kalle `frame` på nytt. Fra `global`-kontekst anvendes rammen på nettverkstråden. Gir `denied` hvis pluginen ikke eier tilkoblingen, `bad_argument` ved ugyldig retning, ID over `0x7FFFFFFF` eller kropp over 2 MiB, `stale_handle` hvis tilkoblingen er borte, og `budget_exceeded` over 8 MiB.
+Sender en rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`. `clientbound`-rammer går rett til klienten i kallrekkefølge med `connection_set_encryption` og `connection_set_compression`; `serverbound`-rammer mates rett inn i Calcites pakkehåndterer uten å kalle `frame` på nytt. Fra `global`-kontekst anvendes rammen på nettverkstråden. Gir `denied` hvis pluginen ikke eier tilkoblingen eller i `PRIORITY_OBSERVE`, `wrong_phase` ved `closed` eller autentiseringsleverandørkall, `bad_argument` ved ugyldig retning, ID over `0x7FFFFFFF` eller kropp over 2 MiB, `stale_handle` hvis tilkoblingen er borte, og `budget_exceeded` over 8 MiB.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -347,7 +347,7 @@ Resultat: `bytes`. De lagrede bytene, eller tom hvis ikke satt.
 
 ## connection_state_write
 
-Lagrer denne pluginens private bytebuffer per tilkobling på `connection` (opptil 256 KiB; tom fjerner den). I et nettverkskall er den synlig umiddelbart for senere lesinger i samme kall og beholdes mellom kall til tilkoblingen lukkes.
+Lagrer denne pluginens private bytebuffer per tilkobling på `connection` (opptil 256 KiB; tom fjerner den). Synlig umiddelbart for senere lesinger i samme kall og beholdes mellom kall til tilkoblingen lukkes. Gir `wrong_phase` ved `closed` eller autentiseringsleverandørkall.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_protocol_set
 
-Setter klientens protokollversjon registrert på gjeldende tilkobling, som `connection_info` rapporterer og X25519-nøkkelutledningen bruker i online-modus. Gir `bad_argument` for ikke-positiv protokoll, `wrong_phase` etter at kryptering starter eller i configuration/play, og `stale_handle` for en annen tilkobling.
+Setter klientens protokollversjon registrert på gjeldende tilkobling, som `connection_info` rapporterer og X25519-nøkkelutledningen bruker i online-modus. Gir `denied` i `PRIORITY_OBSERVE` eller hvis en annen plugin tok tilkoblingen med `connection_translate`, `bad_argument` for ikke-positiv protokoll, `wrong_phase` ved `closed`, autentiseringsleverandørkall, etter at kryptering starter eller i configuration/play, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -403,7 +403,7 @@ Resultat: `bytes`. En navnløs binær NBT-compound med tilkoblings- og servermet
 
 ## connection_disconnect
 
-Kobler fra `connection` på en ryddig måte med `reason`, og sender riktig frakoblingspakke for tilstanden (`login_disconnect` ved handshake login/transfer eller login, `disconnect` i configuration eller play, eller lukker i status). Lar plugins erstatte Calcites standardmelding for inkompatibel versjon.
+Kobler fra `connection` på en ryddig måte med `reason`, og sender riktig frakoblingspakke for tilstanden (`login_disconnect` ved handshake login/transfer eller login, `disconnect` i configuration eller play, eller lukker i status eller før handshake er mottatt). Gir `denied` i `PRIORITY_OBSERVE` og `wrong_phase` ved `closed`, autentiseringsleverandørkall eller mens en frakoblingspakke allerede oversettes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,7 +460,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_login_complete
 
-Fullfører innlogging for en tilkobling tatt over med `connection_translate` og `TRANSLATE_FLAG_OWN_LOGIN`. Kjører Calcites vanlige tilgangssjekker (utestengelser, hviteliste, spillerbegrensning, `player_login`-hendelse og duplikat-innlogging) uten å sende 26.4-innloggingspakker, og går direkte til configuration (standard) eller venter på `login_acknowledged` når `enter_configuration` er 0. Gir `denied` hvis pluginen ikke tok tilkoblingen med `own_login`, `wrong_phase` utenfor login og `bad_argument` ved ugyldig profil.
+Fullfører innlogging for en tilkobling tatt over med `connection_translate` og `TRANSLATE_FLAG_OWN_LOGIN`. Kjører Calcites vanlige tilgangssjekker (`pre_auth`, utestengelser, hviteliste, spillerbegrensning, `player_login`-hendelse og duplikat-innlogging) uten å sende 26.4.1-innloggingspakker, og går direkte til configuration (standard) eller venter på `login_acknowledged` når `enter_configuration` er 0. Gir `denied` hvis pluginen ikke tok tilkoblingen med `own_login` eller i `PRIORITY_OBSERVE`, `wrong_phase` utenfor login, ved `closed` eller hvis fullføring allerede er startet, og `bad_argument` ved ugyldig profil.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -473,13 +473,13 @@ int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen som er tatt over. |
-| `profile` | `bytes` | Navnløs binær NBT-compound med `name` (String, påkrevd), valgfri `uuid` (String), valgfri `properties` (liste av `{name, value, signature?}`) og valgfri `enter_configuration` (Byte, standard 1). |
+| `profile` | `bytes` | Navnløs binær NBT-compound med `name` (String, påkrevd), valgfri `uuid` (String med/uten bindestreker eller IntArray med 4 elementer), valgfri `properties` (liste med opptil 16 `{name, value, signature?}`) og valgfri `enter_configuration` (Byte eller Int, standard 1). |
 
 Returnerer 0 når kallet lykkes.
 
 ## registry_remap_fallback
 
-Setter en utgående mange-til-én-reservetilordning for et register på gjeldende tilkobling, slik at flere server-ID-er kan peke til samme klient-ID (for eksempel nye blokker til stein). For `block` er parene `(server_block_state_id, client_block_state_id)`; for øvrige registre `(server_id, client_id)`. Tom tilordning fjerner den. Gir `bad_argument` for ukjent register, lengde ikke delelig på 8, duplikat server-ID eller klient-ID utenfor gyldig område, og `stale_handle` for en annen tilkobling.
+Setter en utgående mange-til-én-reservetilordning for et register på gjeldende tilkobling, slik at flere server-ID-er kan peke til samme klient-ID (for eksempel nye blokker til stein). Erstatter enhver eksisterende bijektiv eller reservetilordning på det registeret. For `block` er parene `(server_block_state_id, client_block_state_id)`; for øvrige registre `(server_id, client_id)`. Tom tilordning fjerner en aktiv reservetilordning uten å røre en bijektiv `registry_remap`. Gir `denied` i `PRIORITY_OBSERVE`, `wrong_phase` i pakkehooker utenfor handshake, `closed` eller autentiseringsleverandørkall, `bad_argument` ved ugyldige argumenter og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

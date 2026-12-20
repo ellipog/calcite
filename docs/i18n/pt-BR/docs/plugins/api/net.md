@@ -269,7 +269,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_translate
 
-Reivindica a tradução exclusiva de quadros brutos para a conexão atual durante a chamada de pacote do handshake. Depois disso, todo quadro recebido em status, login, configuration e play vai para este plugin como chamada `frame` antes de ser decodificado, e todo quadro enviado pelo Calcite passa por `frame` após a codificação (incluindo pacotes apenas observáveis e de mudança de estado). Retorna `wrong_phase` fora do handshake, `bad_argument` para protocolo não positivo ou flag desconhecida, `conflict` se outro plugin já reivindicou a conexão e `stale_handle` para outra conexão.
+Reivindica a tradução exclusiva de quadros brutos para a conexão atual durante a chamada de pacote do handshake. Depois disso, todo quadro recebido em status, login, configuration e play vai para este plugin como chamada `frame` antes de ser decodificado, e todo quadro enviado pelo Calcite passa por `frame` após a codificação (incluindo pacotes apenas observáveis e de mudança de estado). Retorna `denied` em `PRIORITY_OBSERVE`, `wrong_phase` fora do handshake, `bad_argument` para protocolo não positivo ou flag desconhecida, `conflict` se outro plugin já reivindicou a conexão e `stale_handle` para outra conexão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -308,7 +308,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## frame_emit
 
-Emite um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`. Quadros `clientbound` vão direto ao cliente na ordem das chamadas com `connection_set_encryption` e `connection_set_compression`; quadros `serverbound` entram direto no tratador de pacotes do Calcite sem chamar `frame` novamente. Do escopo `global`, o quadro é aplicado na thread de rede. Retorna `denied` se o plugin não reivindicou a conexão, `bad_argument` para direção, ID ou tamanho inválido, `stale_handle` se a conexão fechou e `budget_exceeded` acima de 8 MiB.
+Emite um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`. Quadros `clientbound` vão direto ao cliente na ordem das chamadas com `connection_set_encryption` e `connection_set_compression`; quadros `serverbound` entram direto no tratador de pacotes do Calcite sem chamar `frame` novamente. Do escopo `global`, o quadro é aplicado na thread de rede. Retorna `denied` se o plugin não reivindicou a conexão ou em `PRIORITY_OBSERVE`, `wrong_phase` em `closed` ou chamadas de provedor de autenticação, `bad_argument` para direção, ID ou tamanho inválido, `stale_handle` se a conexão fechou e `budget_exceeded` acima de 8 MiB.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -347,7 +347,7 @@ Resultado: `bytes`. Os bytes salvos, ou vazio se não definido.
 
 ## connection_state_write
 
-Salva o buffer privado de bytes por conexão deste plugin em `connection` (até 256 KiB; vazio limpa). Em uma chamada de rede fica visível imediatamente para leituras seguintes e persiste entre chamadas até a desconexão.
+Salva o buffer privado de bytes por conexão deste plugin em `connection` (até 256 KiB; vazio limpa). Fica visível imediatamente para leituras seguintes na mesma chamada e persiste entre chamadas até a desconexão. Retorna `wrong_phase` em `closed` ou chamadas de provedor de autenticação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_protocol_set
 
-Define a versão de protocolo do cliente registrada na conexão atual, usada por `connection_info` e na derivação de chaves X25519 no modo online. Retorna `bad_argument` para protocolo não positivo, `wrong_phase` após iniciar criptografia ou em configuration/play e `stale_handle` para outra conexão.
+Define a versão de protocolo do cliente registrada na conexão atual, usada por `connection_info` e na derivação de chaves X25519 no modo online. Retorna `denied` em `PRIORITY_OBSERVE` ou se outro plugin reivindicou a conexão com `connection_translate`, `bad_argument` para protocolo não positivo, `wrong_phase` em `closed`, chamadas de provedor de autenticação, após iniciar criptografia ou em configuration/play, e `stale_handle` para outra conexão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -403,7 +403,7 @@ Resultado: `bytes`. Um composto NBT binário sem nome com os metadados da conex�
 
 ## connection_disconnect
 
-Desconecta `connection` de forma limpa com `reason`, enviando o pacote de desconexão apropriado ao estado (`login_disconnect` em handshake login/transfer ou login, `disconnect` em configuration ou play, ou fecha em status). Permite substituir a recusa padrão de versão incompatível.
+Desconecta `connection` de forma limpa com `reason`, enviando o pacote de desconexão apropriado ao estado (`login_disconnect` em handshake login/transfer ou login, `disconnect` em configuration ou play, ou fecha em status ou antes do handshake). Retorna `denied` em `PRIORITY_OBSERVE` e `wrong_phase` em `closed`, chamadas de provedor de autenticação ou enquanto já traduz um pacote de desconexão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,7 +460,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_login_complete
 
-Conclui o login de uma conexão reivindicada com `connection_translate` e `TRANSLATE_FLAG_OWN_LOGIN`. Executa as verificações normais de acesso do Calcite (banimentos, whitelist, limite de jogadores, evento `player_login` e login duplicado) sem enviar pacotes de login 26.4, entrando em configuration imediatamente (padrão) ou aguardando `login_acknowledged` quando `enter_configuration` for 0. Retorna `denied` se o plugin não reivindicou com `own_login`, `wrong_phase` fora de login e `bad_argument` para perfil inválido.
+Conclui o login de uma conexão reivindicada com `connection_translate` e `TRANSLATE_FLAG_OWN_LOGIN`. Executa as verificações normais de acesso do Calcite (`pre_auth`, banimentos, whitelist, limite de jogadores, evento `player_login` e login duplicado) sem enviar pacotes de login 26.4.1, entrando em configuration imediatamente (padrão) ou aguardando `login_acknowledged` quando `enter_configuration` for 0. Retorna `denied` se o plugin não reivindicou com `own_login` ou em `PRIORITY_OBSERVE`, `wrong_phase` fora de login, em `closed` ou se já iniciado, e `bad_argument` para perfil inválido.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -473,13 +473,13 @@ int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | A conexão reivindicada. |
-| `profile` | `bytes` | Composto NBT binário sem nome com `name` (String, obrigatório), `uuid` opcional (String), `properties` opcional (lista de `{name, value, signature?}`) e `enter_configuration` opcional (Byte, padrão 1). |
+| `profile` | `bytes` | Composto NBT binário sem nome com `name` (String, obrigatório), `uuid` opcional (String com/sem hífens ou IntArray de 4 elementos), `properties` opcional (lista de até 16 `{name, value, signature?}`) e `enter_configuration` opcional (Byte ou Int, padrão 1). |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## registry_remap_fallback
 
-Define um mapeamento de fallback muitos-para-um de saída para um registro na conexão atual, permitindo que vários IDs do servidor mapeiem para o mesmo ID do cliente (por exemplo, blocos novos para pedra). Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para os demais registros, `(server_id, client_id)`. Um mapeamento vazio limpa o fallback. Retorna `bad_argument` para registro desconhecido, comprimento não múltiplo de 8, ID de servidor duplicado ou ID de cliente fora do intervalo, e `stale_handle` para outra conexão.
+Define um mapeamento de fallback muitos-para-um de saída para um registro na conexão atual, permitindo que vários IDs do servidor mapeiem para o mesmo ID do cliente (por exemplo, blocos novos para pedra). Substitui qualquer mapeamento bijetivo ou de fallback existente nesse registro. Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para os demais registros, `(server_id, client_id)`. Um mapeamento vazio limpa um fallback ativo sem afetar um `registry_remap` bijetivo. Retorna `denied` em `PRIORITY_OBSERVE`, `wrong_phase` em hooks de pacote fora do handshake, `closed` ou provedor de autenticação, `bad_argument` para argumentos inválidos e `stale_handle` para outra conexão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

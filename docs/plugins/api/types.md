@@ -241,6 +241,16 @@ Which way a packet travels.
 | `serverbound` | 0 | From the client to the server. |
 | `clientbound` | 1 | From the server to the client. |
 
+### FrameDirection
+
+Direction values packed into `(target >> 8) & 0xFF` for `CallKind.frame` invocations.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `serverbound` | 0 | From the client to the server. |
+| `clientbound` | 1 | From the server to the client. |
+| `closed` | 2 | The connection closed. The invocation is read-only; mutating net calls return `wrong_phase`. |
+
 ### CallKind
 
 Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read with `invocation_input`.
@@ -261,7 +271,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` as its turn ends, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read the blocks of its region with `block_get`, `blocks_read` and `world_top_y`. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
 | `dialog` | 12 | The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of untrusted Strings). Its return value is a status, not a packet. |
 | `service_undo` | 13 | An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input. |
-| `frame` | 14 | A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close notice. `target` packs the protocol state (`target & 0xFF`), direction (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed) and wire packet ID (`target >> 16`, or 0 on close). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, or empty on close. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction. |
+| `frame` | 14 | A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed) and wire packet ID (`target >> 16`, or 0 on close). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, or empty on close. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction. On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client. |
 
 ### TranslateFlag
 
@@ -269,7 +279,7 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `own_login` | 1 | The plugin owns the login wire exchange instead of Calcite's 26.4 X25519 flow. Calcite forwards all inbound login frames to `frame` calls and waits for `connection_login_complete` or `connection_disconnect`. |
+| `own_login` | 1 | The plugin owns the login wire exchange instead of Calcite's 26.4.1 X25519 flow. Calcite forwards all inbound login frames to `frame` calls and waits for `connection_login_complete` or `connection_disconnect`. |
 
 ### BlockCallback
 

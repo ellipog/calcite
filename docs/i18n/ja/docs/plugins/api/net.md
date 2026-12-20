@@ -269,7 +269,7 @@ int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uin
 
 ## connection_translate
 
-ハンドシェイクのパケット呼び出し中に現在の接続の生フレーム変換を排他取得します。取得後は status、login、configuration、play の全受信フレームがデコード前に `frame` 呼び出しへ渡され、Calcite の全送信フレームもエンコード後に `frame` 呼び出しへ渡されます（観測専用や状態遷移パケットを含む）。ハンドシェイク外では `wrong_phase`、プロトコルが非正または不明なフラグでは `bad_argument`、他プラグインが取得済みなら `conflict`、別の接続では `stale_handle` を返します。
+ハンドシェイクのパケット呼び出し中に現在の接続の生フレーム変換を排他取得します。取得後は status、login、configuration、play の全受信フレームがデコード前に `frame` 呼び出しへ渡され、Calcite の全送信フレームもエンコード後に `frame` 呼び出しへ渡されます（観測専用や状態遷移パケットを含む）。`PRIORITY_OBSERVE` では `denied`、ハンドシェイク外では `wrong_phase`、プロトコルが非正または不明なフラグでは `bad_argument`、他プラグインが取得済みなら `conflict`、別の接続では `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -308,7 +308,7 @@ int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* d
 
 ## frame_emit
 
-`connection_translate` で取得した接続に生フレームを送出します。`clientbound` は `connection_set_encryption`・`connection_set_compression` と呼び出し順を保ってクライアントへ直接送信され、`serverbound` は `frame` を再入せずに Calcite の受信ハンドラへ直接渡されます。`global` スコープからの呼び出しはネットワークスレッドで適用されます。未取得の接続では `denied`、不正な方向・ID・サイズでは `bad_argument`、切断済みなら `stale_handle`、8 MiB 超では `budget_exceeded` を返します。
+`connection_translate` で取得した接続に生フレームを送出します。`clientbound` は `connection_set_encryption`・`connection_set_compression` と呼び出し順を保ってクライアントへ直接送信され、`serverbound` は `frame` を再入せずに Calcite の受信ハンドラへ直接渡されます。`global` スコープからの呼び出しはネットワークスレッドで適用されます。未取得接続または `PRIORITY_OBSERVE` では `denied`、`closed` または認証プロバイダー呼び出しでは `wrong_phase`、不正な方向・ID・サイズでは `bad_argument`、切断済みなら `stale_handle`、8 MiB 超では `budget_exceeded` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -347,7 +347,7 @@ int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint
 
 ## connection_state_write
 
-`connection` にこのプラグイン専用の接続ごとバイトバッファを保存します（最大 256 KiB、空で消去）。ネット呼び出し内では同一呼び出しの後続読み取りから即座に参照でき、切断まで保持されます。
+`connection` にこのプラグイン専用の接続ごとバイトバッファを保存します（最大 256 KiB、空で消去）。同一呼び出し内の後続読み取りから即座に参照でき、切断まで保持されます。`closed` または認証プロバイダー呼び出しでは `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, con
 
 ## connection_protocol_set
 
-現在の接続に記録されるクライアントプロトコル番号を設定します。`connection_info` とオンラインモードの X25519 セッション鍵導出に使用されます。非正の値では `bad_argument`、暗号化開始後や configuration/play では `wrong_phase`、別接続では `stale_handle` を返します。
+現在の接続に記録されるクライアントプロトコル番号を設定します。`connection_info` とオンラインモードの X25519 セッション鍵導出に使用されます。`PRIORITY_OBSERVE` または別プラグインが `connection_translate` で取得済みなら `denied`、非正の値では `bad_argument`、`closed`・認証プロバイダー呼び出し・暗号化開始後・configuration/play では `wrong_phase`、別接続では `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -403,7 +403,7 @@ int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* o
 
 ## connection_disconnect
 
-`connection` を `reason` で正常切断します。状態に応じた切断パケット（handshake の login/transfer または login では `login_disconnect`、configuration/play では `disconnect`、status ではそのまま切断）を送信します。デフォルトのバージョン不一致メッセージを差し替えられます。
+`connection` を `reason` で正常切断します。状態に応じた切断パケット（handshake の login/transfer または login では `login_disconnect`、configuration/play では `disconnect`、status またはハンドシェイク受信前ではそのまま切断）を送信します。`PRIORITY_OBSERVE` では `denied`、`closed`・認証プロバイダー呼び出し・切断パケット変換中では `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,7 +460,7 @@ int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection,
 
 ## connection_login_complete
 
-`connection_translate` と `TRANSLATE_FLAG_OWN_LOGIN` で取得した接続のログインを完了します。26.4 ログインパケットを送らずに Calcite の通常の入室検査（BAN、ホワイトリスト、人数上限、`player_login` イベント、重複ログイン処理）を実行し、既定では即座に configuration へ移行します（`enter_configuration` が 0 の場合は `login_acknowledged` 待ち）。`own_login` 未取得は `denied`、login 外は `wrong_phase`、不正なプロフィールは `bad_argument` を返します。
+`connection_translate` と `TRANSLATE_FLAG_OWN_LOGIN` で取得した接続のログインを完了します。26.4.1 ログインパケットを送らずに Calcite の通常の入室検査（`pre_auth`、BAN、ホワイトリスト、人数上限、`player_login` イベント、重複ログイン処理）を実行し、既定では即座に configuration へ移行します（`enter_configuration` が 0 の場合は `login_acknowledged` 待ち）。`own_login` 未取得や `PRIORITY_OBSERVE` では `denied`、login 外・`closed`・開始済みでは `wrong_phase`、不正なプロフィールは `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -473,13 +473,13 @@ int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | 取得済みの接続。 |
-| `profile` | `bytes` | `name` (String、必須)、任意の `uuid` (String)、任意の `properties` (`{name, value, signature?}` のリスト)、任意の `enter_configuration` (Byte、既定 1) を持つ無名バイナリ NBT コンパウンド。 |
+| `profile` | `bytes` | `name` (String、必須)、任意の `uuid` (ハイフン有無の String または長さ 4 の IntArray)、任意の `properties` (最大 16 個の `{name, value, signature?}` リスト)、任意の `enter_configuration` (Byte または Int、既定 1) を持つ無名バイナリ NBT コンパウンド。 |
 
 成功時は 0 を返します。
 
 ## registry_remap_fallback
 
-現在の接続のレジストリに対して多対一の送信フォールバック対応を設定します（例: 新ブロックを石へマップ）。`block` では `(server_block_state_id, client_block_state_id)`、それ以外では `(server_id, client_id)` の組を渡します。空配列で解除します。不明なレジストリ・8 バイト倍数でない長さ・サーバーID重複・範囲外クライアントIDは `bad_argument`、別接続は `stale_handle` を返します。
+現在の接続のレジストリに対して多対一の送信フォールバック対応を設定します（例: 新ブロックを石へマップ）。そのレジストリの既存の全単射・フォールバック対応を置き換えます。`block` では `(server_block_state_id, client_block_state_id)`、それ以外では `(server_id, client_id)` の組を渡します。空配列は有効なフォールバックのみを解除し、全単射の `registry_remap` は維持します。`PRIORITY_OBSERVE` では `denied`、ハンドシェイク以外のパケットフック・`closed`・認証プロバイダー呼び出しでは `wrong_phase`、不正な引数は `bad_argument`、別接続は `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
