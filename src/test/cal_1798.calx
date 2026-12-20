@@ -1,0 +1,522 @@
+/// Regression tests for CAL-1798: once a dimension's chunk jobs go quiet, its spare readers and
+/// savers end, down to one reader, and one saver where the generator's thread has started, and
+/// start again as work comes. Covered:
+/// - a registry fence after a retirement counts only the workers left, through the generator's
+///   thread and without it;
+/// - reads, saves, a seal and an unseal after a retirement;
+/// - exactly one `Done.Drained` and one `Done.Closed` on close;
+/// - the saved chunks' bytes the same as without a retirement;
+/// - three dimensions, one never asked for anything, which starts no chunk threads at all.
+module test.cal_1798
+
+import json.tree.{parse}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import pack.data.{Data, Place}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag as RegTag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, SavedChunk, Whole}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.fs.{is_dir, list, make_dir_all, read, read_text, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import world.chunk.{Chunk}
+import world.pos.{ChunkPos}
+import worldgen.flat_gen.{FlatGen}
+import worldgen.generator.{GenSetup, Worker}
+
+const DEADLINE_NS: u64 = 30000000000
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// A flat generator with nothing to decorate, as CAL-1765's tests make it.
+fn make_fast_setup() -> (ChunkContext, GenSetup) {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    var b_idx: usize = 0
+    var f_idx: usize = 0
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        if names[i] == "block" {
+            b_idx = i
+        }
+        if names[i] == "fluid" {
+            f_idx = i
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    biomes.tags.push(RegTag { name: Identifier { namespace: "minecraft", path: "mineshaft_blocking" }, values: [] })
+    let regs = Registries { synced: [biomes.copy()], builtin: builtin.copy(), world: [] }
+    let table = block_states(regs)!
+    let fmt = ChunkFormat.new(regs)!
+    let ctx = ChunkContext { format: fmt, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+
+    let noise_json = String(#"{"base_octave":-1}"#)
+    let noise_names: List<str> = [
+        "clay_bands_offset",
+        "surface",
+        "surface_secondary",
+        "badlands_pillar",
+        "badlands_pillar_roof",
+        "badlands_surface",
+        "iceberg_pillar",
+        "iceberg_pillar_roof",
+        "iceberg_surface",
+    ]
+    var files = List<(String, Place)>()
+    for n in noise_names {
+        files.push(("data/minecraft/worldgen/noise/{n}.json", Place.Bytes(noise_json.to_bytes())))
+    }
+    let biome_json = String(#"{"has_precipitation":false,"temperature":0.8,"downfall":0.4,"carvers":[],"features":[]}"#)
+    files.push((String("data/minecraft/worldgen/biome/plains.json"), Place.Bytes(biome_json.to_bytes())))
+    let empty_tag = String(#"{"values":[]}"#)
+    files.push((String("data/minecraft/tags/worldgen/feature/can_spawn_from_bone_meal.json"), Place.Bytes(empty_tag.to_bytes())))
+    let data = Shared(Data.new([], files))
+
+    let inline_json = parse(String(#"{"legacy_random_source":false,"disable_mob_generation":true,"sea_level":63,"default_fluid":"minecraft:water","noise":{"min_y":-64,"height":384},"noise_router":{"temperature":0.0,"vegetation":0.0,"continents":0.0,"erosion":0.0,"depth":0.0,"ridges":0.0,"final_density":0.0,"chunk_surface_level":0.0},"material_rule":{"type":"minecraft:sequence","sequence":[]}}"#))!
+    let source_json = parse(String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#))!
+    let setup = GenSetup {
+        settings: String("minecraft:overworld"),
+        inline_settings: some(inline_json),
+        blocks: builtin[b_idx].copy(),
+        fluids: builtin[f_idx].copy(),
+        biomes: biomes,
+        table: table,
+        uncarvable: [],
+        seed: 1798,
+        source: some(source_json),
+        data: some(data.copy()),
+        flat: some(FlatGen { layers: [1] }),
+        structures: false,
+    }
+    match Worker.new(data.value.copy(), setup.copy()) {
+        ok(_) => {},
+        err(e) => panic("Worker.new failed: {e}"),
+    }
+    return (ctx, setup)
+}
+
+fn fresh_dir(root: String, name: str) -> String {
+    let dir = join(root, name)
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    make_dir_all(dir.copy())!
+    return dir
+}
+
+fn empty_rest() -> PackedRest {
+    let empty_structures = parse_compound("\{\}")!
+    return PackedRest.of(ChunkRest { block_entities: [], block_ticks: [], fluid_ticks: [], post_processing: [], structures: empty_structures })
+}
+
+fn plain_whole(ctx: ChunkContext, i: i64) -> Whole {
+    var chunk = Chunk.new(ctx.table, -64, 24, 0)
+    _ = chunk.set_block(ctx.table, 0, -64, 0, 1)
+    return Whole { chunk: Shared(chunk), rest: empty_rest(), last_update: 100 + i, inhabited: i }
+}
+
+fn read_chunk_nbt(storage: mut RegionStorage, pos: ChunkPos) -> Tag {
+    var lines = List<Entry>()
+    return match storage.read(pos, mut lines) {
+        ok(some(root)) => root,
+        _ => panic("missing saved chunk ({pos.x}, {pos.z})"),
+    }
+}
+
+fn tag_i64(root: Tag, key: str) -> i64 {
+    let Tag.Compound(m) = root else panic("expected compound root")
+    let v = m.find(String(key)) else panic("missing i64 key {key}")
+    let Tag.Long(n) = v else panic("key {key} is not Long")
+    return n
+}
+
+// How many of this process's threads are chunk readers and how many savers, by their names, where
+// the system says (Linux). One that ends as it's looked at isn't counted.
+fn chunk_threads() -> (usize, usize)? {
+    let tasks = String("/proc/self/task")
+    if not is_dir(tasks.copy()) {
+        return none
+    }
+    let ids = match list(tasks.copy()) {
+        ok(l) => l,
+        err(_) => return none,
+    }
+    var readers = 0usize
+    var savers = 0usize
+    for id in ids {
+        let comm = match read_text(join(tasks.copy(), "{id}/comm")) {
+            ok(t) => t ?? String(),
+            err(_) => String(),
+        }
+        let name = comm.trim()
+        if name == "Chunk worker" {
+            readers += 1
+        } else if name == "Chunk saver" {
+            savers += 1
+        }
+    }
+    return some((readers, savers))
+}
+
+// The context with chunks saved uncompressed, which a saver given it writes in the region file.
+fn stored_context(ctx: ChunkContext) -> ChunkContext {
+    var c = ctx.copy()
+    c.compression = Compression.Stored
+    return c
+}
+
+// The compression byte a chunk's saved with in its region file, `r.0.0.mca`.
+fn compression_byte(dir: String, pos: ChunkPos) -> u8 {
+    let bytes = read(join(dir, "r.0.0.mca"))!
+    let i = usize.wrap(pos.x + pos.z * 32) * 4
+    let sector = (usize(bytes[i]) << 16) | (usize(bytes[i + 1]) << 8) | usize(bytes[i + 2])
+    check(sector > 0, "chunk ({pos.x}, {pos.z}) isn't in its region file")
+    return bytes[sector * 4096 + 4]
+}
+
+struct CloseCounts {
+    drained: usize = 0
+    closed: usize = 0
+    refs_saved: usize = 0
+}
+
+fn record_done(d: Done, counts: mut CloseCounts) {
+    match d {
+        Done.Drained => counts.drained += 1,
+        Done.Closed(_, _) => counts.closed += 1,
+        Done.RefsSaved(_, _) => counts.refs_saved += 1,
+        _ => {},
+    }
+}
+
+fn drain_now(jobs: mut ChunkJobs, counts: mut CloseCounts) {
+    var pending = jobs.take_done()
+    while let d = pending.pop_first() {
+        record_done(d, mut counts)
+    }
+}
+
+fn wait_for_drained(net: Net, jobs: mut ChunkJobs, counts: mut CloseCounts, label: str) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    drain_now(mut jobs, mut counts)
+    while counts.drained == 0 {
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "{label}: timed out waiting for Done.Drained")
+        net.poll(50, mut events)
+        drain_now(mut jobs, mut counts)
+    }
+}
+
+fn wait_for_closed(net: Net, jobs: mut ChunkJobs, counts: mut CloseCounts, label: str) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    drain_now(mut jobs, mut counts)
+    while counts.closed == 0 {
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "{label}: timed out waiting for Done.Closed")
+        net.poll(50, mut events)
+        drain_now(mut jobs, mut counts)
+    }
+}
+
+fn wait_for_refs_saved(net: Net, jobs: mut ChunkJobs, want: usize, counts: mut CloseCounts, label: str) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    drain_now(mut jobs, mut counts)
+    while counts.refs_saved < want {
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "{label}: timed out waiting for Done.RefsSaved")
+        net.poll(50, mut events)
+        drain_now(mut jobs, mut counts)
+    }
+}
+
+fn wait_for_chunk(net: Net, jobs: mut ChunkJobs, target: ChunkPos, counts: mut CloseCounts) -> SavedChunk {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "timed out waiting for chunk {target.x}, {target.z}")
+        net.poll(20, mut events)
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    if pos == target {
+                        if let Loaded.Saved(sc) = loaded {
+                            while let rest_d = pending.pop_first() {
+                                record_done(rest_d, mut counts)
+                            }
+                            return sc
+                        }
+                        panic("expected Loaded.Saved for chunk {target.x}, {target.z}")
+                    }
+                },
+                Done.Redecorated(pos, sc) => {
+                    if pos == target {
+                        while let rest_d = pending.pop_first() {
+                            record_done(rest_d, mut counts)
+                        }
+                        return sc
+                    }
+                },
+                _ => record_done(d, mut counts),
+            }
+        }
+    }
+}
+
+// Polls the jobs till they've as many readers and savers as asked.
+fn wait_for_workers(net: Net, jobs: mut ChunkJobs, readers: usize, savers: usize, counts: mut CloseCounts, label: str) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    drain_now(mut jobs, mut counts)
+    while jobs.threads() != readers or jobs.saver_count() != savers {
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "{label}: wanted {readers} readers and {savers} savers, have {jobs.threads()} and {jobs.saver_count()}")
+        net.poll(20, mut events)
+        drain_now(mut jobs, mut counts)
+    }
+}
+
+// Polls till the process runs just that many chunk reader and saver threads, where the system says.
+fn wait_for_chunk_threads(net: Net, readers: usize, savers: usize, label: str) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        let got = chunk_threads() else return
+        let (r, s) = got
+        if r == readers and s == savers {
+            return
+        }
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "{label}: {r} chunk reader and {s} saver threads run, wanted {readers} and {savers}")
+        net.poll(20, mut events)
+    }
+}
+
+// A registry fence and install, as a datapack reload hands the workers a context.
+fn fence_and_install(jobs: mut ChunkJobs, ctx: ChunkContext, label: str) {
+    var barrier = jobs.fence_registry_workers(none)
+    check(barrier.wait(DEADLINE_NS), "{label}: registry fence timed out")
+    check(jobs.refresh_registry_workers(ctx.copy(), barrier, none), "{label}: registry install failed")
+}
+
+// Jobs over a region folder that let it go as they close, as an anvil world's do at the stop: their
+// IO thread ends once it's closed, and their readers and savers once the jobs are dropped after.
+fn opened(dir: String, ctx: ChunkContext, setup: own GenSetup?, net: Net) -> ChunkJobs {
+    var jobs = ChunkJobs.new(dir, ctx.copy(), setup, net.waker()!, 4, false)
+    jobs.close_permanently_on_stop()
+    return jobs
+}
+
+fn close_with_generator(net: Net, jobs: mut ChunkJobs, counts: mut CloseCounts, label: str) {
+    jobs.close()
+    wait_for_drained(net, mut jobs, mut counts, label)
+    // A message through the generator's inbox and back, after which a second `Done.Drained` would
+    // have been taken.
+    let before = counts.refs_saved
+    jobs.refs_saved(ChunkPos { x: 9999, z: 9999 })
+    wait_for_refs_saved(net, mut jobs, before + 1, mut counts, label)
+    check(counts.drained == 1, "{label}: expected 1 Done.Drained, got {counts.drained}")
+    check(counts.closed == 0, "{label}: Done.Closed before close_io")
+    jobs.close_io()
+    wait_for_closed(net, mut jobs, mut counts, label)
+    drain_now(mut jobs, mut counts)
+    check(counts.drained == 1, "{label}: expected 1 Done.Drained in all, got {counts.drained}")
+    check(counts.closed == 1, "{label}: expected 1 Done.Closed in all, got {counts.closed}")
+    check(jobs.closing() == 0, "{label}: closing should reach 0, got {jobs.closing()}")
+}
+
+// Generates two chunks, saves them, reads one back and closes, with spare workers started after
+// the generator's thread, retired or not, and a registry fence after that has the next saves
+// stored uncompressed. Gives the saved chunks' bytes.
+fn run_gen_case(root: String, name: str, ctx: ChunkContext, setup: GenSetup, retire: bool) -> List<List<u8>> {
+    let dir = fresh_dir(root, name)
+    let net = Net.new()!
+    // The chunk threads from before all ended as their jobs closed.
+    wait_for_chunk_threads(net, 0, 0, name)
+    var jobs = opened(dir.copy(), ctx, some(setup.copy()), net)
+    var counts = CloseCounts {}
+    let p0 = ChunkPos { x: 0, z: 0 }
+    let p1 = ChunkPos { x: 1, z: 0 }
+    jobs.ask_chunk(p0)
+    let sc0 = wait_for_chunk(net, mut jobs, p0, mut counts)
+    check(jobs.drains(), "{name}: the generator's thread should have started")
+    check(jobs.saver_count() == 1, "{name}: expected the generator's saver, got {jobs.saver_count()}")
+    let readers = jobs.threads()
+    jobs.add_workers_for_test(3, 2)
+    check(jobs.threads() == readers + 3 and jobs.saver_count() == 3, "{name}: spare workers didn't start")
+    jobs.save_chunk(p0, Whole { chunk: sc0.chunk.copy(), rest: sc0.rest!.copy(), light_on: true }, none)
+    if retire {
+        jobs.retire_after_for_test(0)
+        wait_for_workers(net, mut jobs, 1, 1, mut counts, name)
+        wait_for_chunk_threads(net, 1, 1, name)
+    } else {
+        var events = List<Event>()
+        for _ in 0..20 {
+            net.poll(10, mut events)
+            drain_now(mut jobs, mut counts)
+        }
+        check(jobs.threads() == readers + 3 and jobs.saver_count() == 3, "{name}: workers ended before the jobs had been quiet a minute")
+        wait_for_chunk_threads(net, readers + 3, 3, name)
+    }
+    let stored = stored_context(ctx)
+    fence_and_install(mut jobs, stored, name)
+    jobs.ask_chunk(p1)
+    let sc1 = wait_for_chunk(net, mut jobs, p1, mut counts)
+    jobs.save_chunk(p1, Whole { chunk: sc1.chunk.copy(), rest: sc1.rest!.copy(), light_on: true }, none)
+    jobs.ask_chunk(p0)
+    _ = wait_for_chunk(net, mut jobs, p0, mut counts)
+    if retire {
+        // Started again and retired again, the fence's context with them.
+        jobs.add_workers_for_test(1, 1)
+        wait_for_workers(net, mut jobs, 1, 1, mut counts, name)
+        wait_for_chunk_threads(net, 1, 1, name)
+        fence_and_install(mut jobs, stored, name)
+    }
+    close_with_generator(net, mut jobs, mut counts, name)
+    check(jobs.gen_inits() == 1, "{name}: expected one generator init, got {jobs.gen_inits()}")
+    check(compression_byte(dir.copy(), p0) == Compression.Deflate.id(), "{name}: chunk saved before the fence wasn't deflated")
+    check(compression_byte(dir.copy(), p1) == Compression.Stored.id(), "{name}: chunk saved after the fence missed its context")
+    var store = RegionStorage.new(dir.copy(), false)
+    var bytes = List<List<u8>>()
+    bytes.push(encode_tag(read_chunk_nbt(mut store, p0), Compression.Deflate))
+    bytes.push(encode_tag(read_chunk_nbt(mut store, p1), Compression.Deflate))
+    return bytes
+}
+
+// 1. With the generator's thread: one reader and one saver stay; the fence goes through it.
+fn test_retire_with_generator(root: String, ctx: ChunkContext, setup: GenSetup) {
+    let retired = run_gen_case(root.copy(), "gen_retired", ctx.copy(), setup.copy(), true)
+    let kept = run_gen_case(root, "gen_kept", ctx, setup, false)
+    check(retired == kept, String("chunks saved after a retirement differ from those saved without one"))
+    println("ok retire_with_generator")
+}
+
+// 2. Without a generator: one reader stays, for saved starts, and no saver; saves start one again.
+// A retirement asked while the IO thread's sealed waits for the unseal, ahead of the save asked
+// after it; a refreshed context reaches the saver kept and one started after.
+fn test_retire_without_generator(root: String, ctx: ChunkContext) {
+    let dir = fresh_dir(root, "plain")
+    let net = Net.new()!
+    wait_for_chunk_threads(net, 0, 0, "plain")
+    var jobs = opened(dir.copy(), ctx, none, net)
+    var counts = CloseCounts {}
+    check(jobs.threads() == 0 and jobs.saver_count() == 0, String("jobs asked nothing started workers"))
+    for i in 0..4 {
+        jobs.save_chunk(ChunkPos { x: i, z: 0 }, plain_whole(ctx, i64(i)), none)
+    }
+    jobs.add_workers_for_test(2, 2)
+    let readers = jobs.threads()
+    let savers = jobs.saver_count()
+    check(readers == 2 and savers >= 3, "expected 2 readers and 3 or more savers, got {readers} and {savers}")
+    jobs.flush()
+    wait_for_chunk_threads(net, readers, savers, "plain started")
+
+    let (why, released) = jobs.seal()
+    check(why == none and released, String("seal failed"))
+    jobs.retire_after_for_test(0)
+    wait_for_workers(net, mut jobs, 1, 0, mut counts, "plain sealed")
+    jobs.save_chunk(ChunkPos { x: 4, z: 0 }, plain_whole(ctx, 4), none)
+    check(jobs.saver_count() == 1, "a save after a retirement should start one saver, got {jobs.saver_count()}")
+    wait_for_chunk_threads(net, readers, savers + 1, "plain sealed")
+    jobs.unseal()
+    wait_for_chunk_threads(net, 1, 1, "plain unsealed")
+    check(jobs.read_starts_running(ChunkPos { x: 0, z: 0 }) != none, String("saved starts unread with the last reader kept"))
+
+    let stored = stored_context(ctx)
+    fence_and_install(mut jobs, stored, "plain")
+    jobs.save_chunk(ChunkPos { x: 5, z: 0 }, plain_whole(ctx, 5), none)
+    wait_for_workers(net, mut jobs, 1, 0, mut counts, "plain refreshed")
+    wait_for_chunk_threads(net, 1, 0, "plain refreshed")
+    jobs.save_chunk(ChunkPos { x: 6, z: 0 }, plain_whole(ctx, 6), none)
+    check(jobs.saver_count() == 1, "a save after the second retirement should start one saver, got {jobs.saver_count()}")
+    jobs.ask_chunk(ChunkPos { x: 6, z: 0 })
+    _ = wait_for_chunk(net, mut jobs, ChunkPos { x: 6, z: 0 }, mut counts)
+
+    jobs.close()
+    wait_for_closed(net, mut jobs, mut counts, "plain")
+    drain_now(mut jobs, mut counts)
+    check(counts.drained == 0 and counts.closed == 1, "plain: expected no Done.Drained and 1 Done.Closed, got {counts.drained} and {counts.closed}")
+    var store = RegionStorage.new(dir.copy(), false)
+    for i in 0..7 {
+        let root_i = read_chunk_nbt(mut store, ChunkPos { x: i, z: 0 })
+        check(tag_i64(root_i, "LastUpdate") == 100 + i64(i), "plain: wrong LastUpdate for chunk {i}")
+        let want = if i < 5 { Compression.Deflate.id() } else { Compression.Stored.id() }
+        check(compression_byte(dir.copy(), ChunkPos { x: i, z: 0 }) == want, "plain: chunk {i} saved with the wrong context")
+    }
+    println("ok retire_without_generator")
+}
+
+// 3. Three dimensions: two generate and go quiet, one is never asked for anything; a fence and a
+// close across all three.
+fn test_three_dimensions(root: String, ctx: ChunkContext, setup: GenSetup) {
+    let net = Net.new()!
+    wait_for_chunk_threads(net, 0, 0, "three dimensions")
+    var over = opened(fresh_dir(root.copy(), "dim_overworld"), ctx, some(setup.copy()), net)
+    var nether = opened(fresh_dir(root.copy(), "dim_nether"), ctx, some(setup.copy()), net)
+    var end = opened(fresh_dir(root, "dim_end"), ctx, some(setup.copy()), net)
+    var over_counts = CloseCounts {}
+    var nether_counts = CloseCounts {}
+    var end_counts = CloseCounts {}
+    let p0 = ChunkPos { x: 0, z: 0 }
+    over.ask_chunk(p0)
+    end.ask_chunk(p0)
+    _ = wait_for_chunk(net, mut over, p0, mut over_counts)
+    _ = wait_for_chunk(net, mut end, p0, mut end_counts)
+    over.add_workers_for_test(2, 2)
+    end.add_workers_for_test(2, 2)
+    over.retire_after_for_test(0)
+    end.retire_after_for_test(0)
+    nether.retire_after_for_test(0)
+    wait_for_workers(net, mut over, 1, 1, mut over_counts, "overworld")
+    wait_for_workers(net, mut end, 1, 1, mut end_counts, "end")
+    wait_for_chunk_threads(net, 2, 2, "three dimensions")
+    drain_now(mut nether, mut nether_counts)
+    check(nether.threads() == 0 and nether.saver_count() == 0 and not nether.drains(), String("a dimension asked nothing started chunk threads"))
+
+    fence_and_install(mut over, ctx, "overworld")
+    fence_and_install(mut nether, ctx, "nether")
+    fence_and_install(mut end, ctx, "end")
+
+    nether.close()
+    drain_now(mut nether, mut nether_counts)
+    check(nether.closing() == 0 and nether_counts.closed == 0 and nether.gen_inits() == 0, String("nether: closing what never started should tell nothing"))
+    close_with_generator(net, mut over, mut over_counts, "overworld")
+    close_with_generator(net, mut end, mut end_counts, "end")
+    println("ok three_dimensions")
+}
+
+pub fn main() {
+    let root = join(temp_dir()!, "calcite-test-cal-1798")
+    if is_dir(root.copy()) {
+        remove_dir_all(root.copy())!
+    }
+    make_dir_all(root.copy())!
+    let (ctx, setup) = make_fast_setup()
+    test_retire_with_generator(root.copy(), ctx.copy(), setup.copy())
+    test_retire_without_generator(root.copy(), ctx.copy())
+    test_three_dimensions(root.copy(), ctx, setup)
+    remove_dir_all(root)!
+    println("ok")
+}
