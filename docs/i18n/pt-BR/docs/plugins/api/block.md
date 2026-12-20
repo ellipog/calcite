@@ -259,7 +259,7 @@ Lê um bloco em um chunk completo de um mundo publicado, inclusive fora da regi�
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, global | nenhuma | `core` | independente da versão do protocolo |
+| 224 | 1.5 | region, global | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

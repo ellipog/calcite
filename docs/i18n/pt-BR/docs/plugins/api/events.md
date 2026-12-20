@@ -860,6 +860,8 @@ Um jogador no modo sobrevivência conseguiu minerar um bloco. Só uma quebra dir
 | `op` | `i64` | não | O número da operação nesta sessão do servidor. |
 | `origin` | `i64` | não | O número da operação da quebra direta. É igual a `op` nas quebras diretas. |
 | `secondary` | `bool` | não | Indica se um plugin solicitou esta quebra. |
+| `xp` | `i32` | não | Experiência direta que permanece na fila após a edição das recompensas. Zero quando indisponível. |
+| `instant_xp` | `bool` | sim | Defina como true para solicitar a coleta imediata desta recompensa. O padrão é false. O servidor repara os equipamentos elegíveis e entrega o restante ao jogador. |
 
 ## player_break_result
 
@@ -876,3 +878,64 @@ O resultado de `try_break_as_player`. Apenas o plugin que fez a solicitação o 
 | `op` | `i64` | não | O número da operação da tentativa ou zero se ela foi rejeitada antes da verificação da quebra. |
 | `pos` | `block_pos` | não | O bloco solicitado. |
 | `reason` | `str` | não | `mined` em caso de sucesso. Caso contrário, `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` ou `not_harvestable`. |
+
+## virtual_menu
+
+Notificação somente leitura para o proprietário de um menu monitorado. Os manipuladores habituais de `container_open` e `inventory_click` ainda podem cancelar a ação.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 61 | 1.4 | region | não | `virtual` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `uuid` | `str` | não | O UUID do jogador em letras minúsculas e com hífens, mesmo após a desconexão. |
+| `view` | `i64` | não | O número de visualização retornado por `inventory_track_virtual`. |
+| `key` | `i64` | não | O número que o plugin forneceu ao começar a monitorar o menu. |
+| `phase` | [`enum:VirtualMenuPhase`](types.md#virtualmenuphase) | não | O que aconteceu com esta visualização. |
+| `size` | `i32` | não | O número de espaços de exibição acima do inventário do jogador. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador, apenas enquanto estiver conectado. Opcional. |
+| `slot` | `i32` | não | O slot, ou -999 se o clique foi fora da janela. Opcional. |
+| `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. Opcional. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. Opcional. |
+| `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | Um instantâneo somente leitura na ordem dos espaços do menu, válido apenas durante este callback. Opcional. |
+
+## block_break_check
+
+Antes de simular a quebra do bloco pelo jogador, com dados da entidade de bloco. Exige `action_audit`. O veto é definitivo. Permite apenas consultas, mensagens de log e cancelamento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 62 | 1.4 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `record` | `nbt` | não | Registro imutável da ação. Veja os campos no guia de eventos. |
+
+## block_break_committed
+
+Após o jogador remover um bloco. Exige `action_audit`. O registro cobre o alvo e os itens rastreados até o contêiner de origem, sem incluir o tick inteiro.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 63 | 1.4 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `record` | `nbt` | não | Registro imutável da ação. Veja os campos no guia de eventos. |
+
+## item_pickup_committed
+
+Após a coleta de um item do chão alterar o inventário do jogador, mesmo em coletas parciais. Exige `action_audit`. Um UUID igual não descarta a possibilidade de fusão de pilhas.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 64 | 1.4 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `record` | `nbt` | não | Registro imutável da ação. Veja os campos no guia de eventos. |

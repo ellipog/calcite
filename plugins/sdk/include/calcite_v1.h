@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 4u
-#define CALCITE_V1_ABI_VERSION 0x10004u
-#define CALCITE_V1_FN_COUNT 224u
+#define CALCITE_V1_ABI_MINOR 5u
+#define CALCITE_V1_ABI_VERSION 0x10005u
+#define CALCITE_V1_FN_COUNT 227u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -143,6 +143,7 @@ extern "C" {
 #define CALCITE_V1_CAP_MODERATION 20u
 #define CALCITE_V1_CAP_MINE_AS_PLAYER 21u
 #define CALCITE_V1_CAP_PROTECT_MINING 22u
+#define CALCITE_V1_CAP_ACTION_AUDIT 23u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -395,6 +396,10 @@ extern "C" {
 #define CALCITE_V1_BLOCK_RULE_ACTION_VANILLA 0u
 #define CALCITE_V1_BLOCK_RULE_ACTION_KEEP 1u
 #define CALCITE_V1_BLOCK_RULE_ACTION_SET 2u
+#define CALCITE_V1_VIRTUAL_MENU_PHASE_OPENED 0u
+#define CALCITE_V1_VIRTUAL_MENU_PHASE_CLICK 1u
+#define CALCITE_V1_VIRTUAL_MENU_PHASE_CLOSED 2u
+#define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -457,6 +462,10 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BREAK_CHECK 58u
 #define CALCITE_V1_EVENT_PLAYER_MINED 59u
 #define CALCITE_V1_EVENT_PLAYER_BREAK_RESULT 60u
+#define CALCITE_V1_EVENT_VIRTUAL_MENU 61u
+#define CALCITE_V1_EVENT_BLOCK_BREAK_CHECK 62u
+#define CALCITE_V1_EVENT_BLOCK_BREAK_COMMITTED 63u
+#define CALCITE_V1_EVENT_ITEM_PICKUP_COMMITTED 64u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1342,6 +1351,9 @@ typedef struct CalciteHostV1 {
     int32_t (*storage_file_read_at)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*storage_file_write_at)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
     int32_t (*storage_file_size)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+    int32_t (*inventory_track_virtual)(void* host, uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+    int32_t (*inventory_edit_virtual)(void* host, uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+    int32_t (*inventory_close_virtual)(void* host, uint64_t ctx, uint64_t player, int64_t view);
     int32_t (*terrain_block_get)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
     int32_t (*terrain_top_y)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
     int32_t (*terrain_request)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t z);
@@ -2266,20 +2278,32 @@ CALCITE_V1_IMPORT("storage_file_read_at") int32_t calcite_v1_storage_file_read_a
 CALCITE_V1_IMPORT("storage_file_write_at") int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
 /* Returns the size of a regular store file. A missing file returns not_found. (ID 220) */
 CALCITE_V1_IMPORT("storage_file_size") int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+/* Track a pending virtual menu once during the call that opens it. Only the owner receives
+ * `virtual_menu` notifications. Wait for `opened` before editing or closing the view. (ID 221)
+ */
+CALCITE_V1_IMPORT("inventory_track_virtual") int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+/* Edit a copy of the displayed slots in your open menu. Changes apply together when the call
+ * succeeds and the same view is still open. (ID 222)
+ */
+CALCITE_V1_IMPORT("inventory_edit_virtual") int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+/* Queue a close for your open menu. It takes effect after a successful call only if the same view
+ * is still open. (ID 223)
+ */
+CALCITE_V1_IMPORT("inventory_close_virtual") int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
 /* Reads one block in a published world's full chunk, including outside the calling region. Returns
  * pending if the chunk is not full. Never loads terrain. X and Z must be within world bounds; Y
- * must be within build height. (ID 221)
+ * must be within build height. (ID 224)
  */
 CALCITE_V1_IMPORT("terrain_block_get") int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* Reads one live heightmap column in a published world's full chunk, including outside the calling
  * region. Returns pending if the chunk is not full. Never loads terrain. Worldgen heightmaps are
- * not accepted. (ID 222)
+ * not accepted. (ID 225)
  */
 CALCITE_V1_IMPORT("terrain_top_y") int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* Queues a temporary loading ticket for one destination chunk after a successful call. Applies on
  * a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or
  * terrain_block_get. At most 16 tickets may be pending or active across the server; returns
- * budget_exceeded when full. (ID 223)
+ * budget_exceeded when full. (ID 226)
  */
 CALCITE_V1_IMPORT("terrain_request") int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
 

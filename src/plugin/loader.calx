@@ -29,11 +29,13 @@ module plugin.loader
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK_CHECK}
+import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
 import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
@@ -44,11 +46,12 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
-import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, services_at}
+import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
 import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
@@ -1464,6 +1467,8 @@ impl ProviderFrame {
         }
         b.subject = some(subject)
         b.event = none
+        b.menu_owner = none
+        b.menu_serial = 0
         b.plugin = b.permissions!
         let input = permission_input(player, node)
         var services = unsafe { services_at(b.services) }
@@ -2086,6 +2091,8 @@ impl Router {
         b.query_service = query != none
         if b.query_service { b.voter = none }
         b.lent = true
+        b.menu_owner = none
+        b.menu_serial = 0
         if layer { b.mob = lending.mob.copy() }
         // Release the frame before the call runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
@@ -2590,6 +2597,20 @@ fn provider_conflict_ops() {
     ])
 }
 
+struct PluginNotice {
+    subject: usize
+    before: usize
+    loading: bool
+}
+
+enum PluginChange {
+    Enabled
+    Unload
+    Reload
+    Faults
+    Budget
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -2645,7 +2666,11 @@ pub struct PluginHost {
     terrain_scratch: TerrainScratch? = none
     // Plugin index and priority mask in successful load order, per built-in event, at its ID.
     events: List<List<(usize, u32)>> = []
+    plugin_changes: Deque<(usize, PluginChange)> = Deque<(usize, PluginChange)>()
     next_snapshot: u64 = 0
+    // The high 47 bits of a view number count eligible calls across plugin reloads.
+    // The low 16 bits distinguish menus opened in the same call.
+    menu_serial: i64 = 0
     // Plugin index and priority mask in load order, per plugin event, by its ID (CAL-2085). Each
     // change makes a new map, so a copy taken before a reload stays as it was.
     plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
@@ -2732,6 +2757,10 @@ pub struct PluginHost {
 // Observe-only handlers cannot stop a break, including when they fail.
 fn mining_guard(mask: u32) -> bool {
     return mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
+}
+
+fn mining_check(event: u32) -> bool {
+    return event == EVENT_PLAYER_BREAK_CHECK or event == EVENT_BLOCK_BREAK_CHECK
 }
 
 impl PluginHost {
@@ -2938,6 +2967,9 @@ impl PluginHost {
             var c = candidates[i].copy_out()
             var compiled = if c.foreign { ready.modules.remove(c.artifact.hash.copy()) } else { none }
             if host.load_one(mut c, policy, mut tape, compiled.take()) {
+                let slot = host.plugins.len() - 1
+                host.queue_change(slot, PluginChange.Enabled)
+                host.publish_changes(true)
                 continue
             }
             refused += 1
@@ -3100,7 +3132,8 @@ impl PluginHost {
             if d.soft {
                 continue
             }
-            if not self.load_order.contains(d.id.copy()) {
+            let dependency = self.find(d.id.copy())
+            if dependency == none or not self.plugins[dependency!].enabled {
                 self.notices.push(Notice.Refused(id.copy(), Problem.DependencyFailed(d.id.copy())))
                 return false
             }
@@ -4220,6 +4253,16 @@ impl PluginHost {
     fn settle_reports(mut self, i: usize, reports: own List<StageReport>, unavailable: bool) {
         if unavailable { self.notices.push(Notice.TerrainHeapUnavailable(self.plugins[i].manifest.id.copy())) }
         if self.plugins[i].guard.disabled and self.plugins[i].enabled {
+            // Worker guards settle on the owner. Use the fault that crossed
+            // the window, not an earlier or later failure in the same batch.
+            for report in reports {
+                if let f = report.fault {
+                    if f.disabled {
+                        self.plugins[i].guard.budget_trip = f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel
+                        break
+                    }
+                }
+            }
             self.disable_plugin(i)
         }
         for report in reports {
@@ -4392,9 +4435,22 @@ impl PluginHost {
             self.subscribed_to(i, EVENT_PLAYER_MINED) and self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) {
                 self.bindings.mining = some((id.copy(), 256usize - self.mines.len()))
             }
+        // A service or permission provider called by the owner cannot act on its views.
+        if scope == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
+            (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)) and
+            not self.bindings.lent and not self.bindings.serving and self.bindings.subject == none {
+            let epoch = self.plugins[i].reload_epoch
+            if self.menu_serial < 0x7fffffffffff and self.menu_owner_live(i, epoch) {
+                self.menu_serial += 1
+                self.bindings.menu_serial = self.menu_serial << 16
+                self.bindings.menu_owner = some((u32.wrap(i), epoch))
+            }
+        }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
+        self.bindings.menu_owner = none
+        self.bindings.menu_serial = 0
         self.bindings.mining = none
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
@@ -4424,6 +4480,11 @@ impl PluginHost {
         }
         self.end_service_call(token, mut out)
         if out.fault == none and out.status != none and out.code() >= 0 {
+            for change in out.effects.virtual_inventories {
+                if change.failed or change.op == VirtualMenuOp.Open { continue }
+                if let target = change.tracked { self.bindings.pending_views.insert(target.view) }
+            }
+            self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
             for request in out.effects.mines {
                 self.mines.push((i, self.plugins[i].reload_epoch, request))
             }
@@ -4487,7 +4548,6 @@ impl PluginHost {
             self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
-        self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
         // The IDs and seeds a call that spawned drew are drawn for the calls after it; a call that
         // faulted spawned nothing, so what it drew is drawn again (CAL-1592).
         if let draws = out.effects.draws.take() { self.bindings.draws = some(draws) }
@@ -4539,7 +4599,9 @@ impl PluginHost {
         let clocks = usize.wrap(clock_count)
         let routes = usize.wrap(route_count)
         if clock_count < 0 or route_count < 0 or clocks > self.clocks_unmatched().1 or routes > self.routes_unmatched().1 { return false }
+        var budget_trip = false
         if let t = mut self.clocks {
+            if disabled and clocks != 0 { budget_trip = t.value.next_call_over_budget() }
             if not t.value.skip(clocks) { return false }
         }
         if let t = mut self.routes {
@@ -4555,6 +4617,7 @@ impl PluginHost {
             let i = usize(owner)
             if not self.settings.replays or i >= self.plugins.len() or not self.plugins[i].enabled { return false }
             let claims = self.worldgen_claim_count()
+            self.plugins[i].guard.budget_trip = budget_trip
             self.plugins[i].guard.disable()
             self.disable_plugin(i)
             self.resolve_after_disables(claims)
@@ -4581,12 +4644,60 @@ impl PluginHost {
         _ = self.take_auth_answer(token)
     }
 
+    // A failure can happen in a service borrowed by another callback. Never call
+    // listeners here. The owner and every borrowed plugin must be back first.
+    fn queue_change(mut self, i: usize, change: PluginChange) {
+        let event = if change == PluginChange.Enabled { EVENT_PLUGIN_ENABLED } else { EVENT_PLUGIN_DISABLED }
+        if self.hooks.has(event) { self.plugin_changes.push_last((i, change)) }
+    }
+
+    // Only called between callbacks. A listener that trips its guard appends to
+    // the same queue, behind the remaining priorities and any paired reload.
+    fn publish_changes(mut self, loading: bool, before: usize? = none) {
+        if self.plugin_changes.is_empty() or self.bindings.event != none or self.bindings.service_ctx != 0 { return }
+        let saved = self.bindings.plugin
+        let client = self.client
+        let unrouted = self.bindings.unrouted
+        self.client = 0
+        if self.unload_prepared { self.bindings.unrouted = true }
+        while let (subject, change) = self.plugin_changes.pop_first() {
+            let end = before ?? self.plugins.len()
+            self.plugin_change(subject, change, end, loading)
+        }
+        self.bindings.unrouted = unrouted
+        self.bindings.plugin = saved
+        self.client = client
+    }
+
+    fn plugin_change(mut self, subject: usize, change: PluginChange, before: usize, loading: bool) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("plugin"), Tag.Str(self.plugins[subject].manifest.id.copy()))
+        let reason = match change {
+            PluginChange.Enabled => "",
+            PluginChange.Unload => "unload",
+            PluginChange.Reload => "reload",
+            PluginChange.Faults => "faults",
+            PluginChange.Budget => "budget",
+        }
+        if change != PluginChange.Enabled { fields.insert(String("reason"), Tag.Str(String(reason))) }
+        let ok(input) = frame_event(fields) else return
+        let notice = some(PluginNotice { subject: subject, before: before, loading: loading })
+        if change == PluginChange.Enabled {
+            _ = self.dispatch(EVENT_PLUGIN_ENABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+        } else {
+            _ = self.dispatch(EVENT_PLUGIN_DISABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+        }
+    }
+
     // Disable only after callbacks have released the slot.
     fn disable_plugin(mut self, i: usize) {
-        let pre = usize(EVENT_PLAYER_BREAK_CHECK)
-        if self.plugins[i].enabled and pre < self.events.len() {
-            for (plugin, mask) in self.events[pre] {
-                if plugin == i and mining_guard(mask) {
+        if self.plugins[i].enabled {
+            let change = if self.plugins[i].guard.budget_trip { PluginChange.Budget } else { PluginChange.Faults }
+            self.queue_change(i, change)
+            for event in [EVENT_PLAYER_BREAK_CHECK, EVENT_BLOCK_BREAK_CHECK] {
+                let pre = usize(event)
+                if pre >= self.events.len() { continue }
+                if self.events[pre].any(|entry| entry.0 == i and mining_guard(entry.1)) {
                     self.notices.push(Notice.MiningBlocked(self.plugins[i].manifest.id.copy()))
                     break
                 }
@@ -4632,7 +4743,7 @@ impl PluginHost {
         for e in 0..self.events.len() {
             for (plugin, mask) in self.events[e] {
                 // Losing the last protection handler must not turn a refused break into a grant.
-                let protects = u32.wrap(e) == EVENT_PLAYER_BREAK_CHECK and mining_guard(mask)
+                let protects = mining_check(u32.wrap(e)) and mining_guard(mask)
                 if self.plugins[plugin].enabled or protects {
                     _ = hooks.add(u32.wrap(e))
                     break
@@ -4672,11 +4783,13 @@ impl PluginHost {
         // is, not a fault, so clients sending bad requests can't get its plugin disabled (CAL-2090).
         let faults = kind != CALL_KIND_RPC
         let winner = self.bindings.permissions
-        var voting = winner != none and winner != some(u32.wrap(i)) and self.services != none
+        // Like on_unload, a notification during shutdown cannot borrow a
+        // service or permission provider that may already have shut down.
+        var voting = not self.bindings.unrouted and winner != none and winner != some(u32.wrap(i)) and self.services != none
         if voting {
             if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
         }
-        if self.routes_services(i, scope) or self.layered() {
+        if not self.bindings.unrouted and (self.routes_services(i, scope) or self.layered()) {
             return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input, faults)
         }
         if not voting {
@@ -4704,6 +4817,22 @@ impl PluginHost {
             if subscriber == plugin { return true }
         }
         return false
+    }
+
+    /// A view belongs to the plugin instance that opened it, even across an in-place reload.
+    pub fn menu_owner_live(self, owner: usize, epoch: u64) -> bool {
+        return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
+            self.calls_run(owner) and not self.plugins[owner].guard.disabled and
+            self.plugins[owner].granted & (1u64 << CAP_VIRTUAL) != 0 and self.subscribed_to(owner, EVENT_VIRTUAL_MENU)
+    }
+
+    /// Deliver a notification after the originating call has returned. The slot snapshot is
+    /// read-only and, like other inventory event handles, expires when the handler returns.
+    pub fn dispatch_virtual_menu(mut self, owner: usize, epoch: u64, input: List<u8>, slots: Shared<List<Tag?>>?) -> EventOutcome {
+        if self.bindings.event != none or self.bindings.menu_owner != none or self.bindings.service_ctx != 0 or not self.menu_owner_live(owner, epoch) {
+            return EventOutcome { skipped: true }
+        }
+        return self.dispatch(EVENT_VIRTUAL_MENU, SCOPE_REGION, input, none, false, slots, only: some(owner))
     }
 
     /// Whether an enabled plugin subscribes to the built-in event `event`.
@@ -4754,11 +4883,12 @@ impl PluginHost {
         return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, live_inventory: bool = false) -> EventOutcome {
+    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
         if info.scopes & scope_bit(scope) == 0 { return outcome }
+        if event == EVENT_VIRTUAL_MENU and only == none { return EventOutcome { skipped: true } }
         let at = usize(event)
         var current = input.copy()
         var frame = original
@@ -4766,9 +4896,10 @@ impl PluginHost {
         // An event fired for what a client sent runs on the budget for clients, and what the
         // client did is refused where a handler that could cancel it didn't run, so a flood
         // can't get past a check (CAL-2019).
-        let lifecycle = event == EVENT_PLAYER_JOIN or event == EVENT_PLAYER_QUIT or event == EVENT_PLAYER_TRANSFER or event == EVENT_HOT_RESTART_ADOPT
-        let budget = if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
-        let tick_limited = event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
+        let lifecycle = event == EVENT_PLAYER_JOIN or event == EVENT_PLAYER_KICK or event == EVENT_PLAYER_QUIT or event == EVENT_PLAYER_TRANSFER or event == EVENT_HOT_RESTART_ADOPT
+        let load_call = if let n = notice { n.loading } else { false }
+        let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
+        let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         var unjudged = false
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
@@ -4776,6 +4907,11 @@ impl PluginHost {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
+                if let n = notice {
+                    // No self notification. During reverse shutdown, later plugins
+                    // have already run on_unload and cannot be called again.
+                    if plugin == n.subject or plugin >= n.before or not self.calls_run(plugin) { continue }
+                }
                 let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
                 var call_input = current.copy()
@@ -4791,10 +4927,10 @@ impl PluginHost {
                     }
                     snapshot = some((h, slots.copy()))
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
                 self.bindings.event = none
-                if event == EVENT_PLAYER_BREAK_CHECK and not observe and (out.fault != none or out.status == none or out.code() < 0) {
+                if mining_check(event) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
                     unjudged = true
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
@@ -4804,7 +4940,7 @@ impl PluginHost {
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
-                if unjudged and event == EVENT_PLAYER_BREAK_CHECK { outcome.cancelled = true }
+                if unjudged and mining_check(event) { outcome.cancelled = true }
                 if not out.effects.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
                     var shown = contents!.value.copy()
                     for (slot, stack) in out.effects.container_slots {
@@ -4968,6 +5104,7 @@ impl PluginHost {
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
         }
+        if not self.unload_prepared { self.publish_changes(false) }
     }
 
     pub fn leave_tick(mut self) {
@@ -5139,10 +5276,17 @@ impl PluginHost {
     // A handoff must save on_unload while it still owns the world. Keep the runtimes and
     // registrations until takeover, since a failed restart resumes this server.
     pub fn prepare_unload(mut self) {
+        self.run_unloads(false)
+    }
+
+    // A failed handoff can resume this host. Only final shutdown retires
+    // instances here, while earlier listeners are still running.
+    fn run_unloads(mut self, final_stop: bool) {
         if self.unload_prepared { return }
         self.unload_prepared = true
         for p in self.plugins { if let pool = p.pool { pool.pause() } }
         self.collect_terrain()
+        self.publish_changes(true)
         if let s = mut self.services { s.value.commit_writes() }
         let worlds = if not self.dimensions.is_empty() { some(Shared(self.dimensions.copy())) } else { none }
         var at = self.load_order.len()
@@ -5165,6 +5309,10 @@ impl PluginHost {
                 var p = self.plugins.remove(i)
                 self.drain_logs(mut p)
                 self.plugins.insert(i, p)
+                if final_stop {
+                    self.queue_change(i, PluginChange.Unload)
+                    self.publish_changes(true, some(i))
+                }
             }
         }
     }
@@ -5181,10 +5329,11 @@ impl PluginHost {
         // Wake waiters even on revoked plans, after all successors are settled.
         for p in self.plugins { if let pool = p.pool { pool.release(p.enabled) } }
         self.unload_prepared = false
+        self.publish_changes(true)
     }
 
     pub fn shutdown(mut self) {
-        self.prepare_unload()
+        self.run_unloads(true)
         // Recording or replaying, what's not settled by the last tick stays out of the log, as
         // a replay settles nothing past its log's last tick (CAL-1689).
         if not self.settings.terrain_inputs { self.drain_terrain(true) }
@@ -5216,6 +5365,7 @@ impl PluginHost {
             }
         }
         self.load_order.clear()
+        self.plugin_changes.clear()
         self.replay_choices.clear()
         self.generation_policy = Selection()
         self.stage_claims.clear()
@@ -6973,6 +7123,7 @@ impl PluginHost {
     fn swap_all<R: ReloadRegistries>(mut self, versions: own List<Readied>, registries: mut R) -> bool {
         var readied = versions
         var swapped = false
+        if not self.unload_prepared { self.publish_changes(true) }
         while not readied.is_empty() {
             var r = readied.remove(0)
             self.ask_version(mut r)
@@ -6980,6 +7131,7 @@ impl PluginHost {
             if self.swap_in(r, precompiled, readied, mut registries) {
                 swapped = true
             }
+            if not self.unload_prepared { self.publish_changes(true) }
         }
         return swapped
     }
@@ -7337,6 +7489,9 @@ impl PluginHost {
         if was_trades or is_trades { self.resolve_trades() }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
+        // The old version is only gone now, after the replacement committed.
+        self.queue_change(i, PluginChange.Reload)
+        self.queue_change(i, PluginChange.Enabled)
         _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
         return true
     }

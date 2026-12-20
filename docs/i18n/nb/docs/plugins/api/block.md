@@ -259,7 +259,7 @@ Leser en blokk i en ferdig chunk i en publisert verden, også utenfor regionen t
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, global | ingen | `core` | versjonsuavhengig |
+| 224 | 1.5 | region, global | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

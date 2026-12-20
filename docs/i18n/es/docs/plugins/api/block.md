@@ -259,7 +259,7 @@ Lee un bloque en un chunk completo de un mundo publicado, incluso fuera de la re
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 224 | 1.5 | region, global | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

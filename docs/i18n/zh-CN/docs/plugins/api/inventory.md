@@ -124,3 +124,60 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 | `component` | [`handle:registry_entry`](README.md#handles) | 数据组件类型。 |
 
 结果： `bytes`. NBT 格式的组件值；物品堆没有该组件时返回空值。
+
+## inventory_track_virtual
+
+在打开虚拟菜单的调用中，为待打开的菜单启用一次跟踪。只有菜单所有者会收到 `virtual_menu` 通知。请等到收到 `opened` 后再编辑或关闭视图。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 221 | 1.4 | region | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | `inventory_open_virtual` 返回的物品栏。 |
+| `key` | `i64` | 插件指定的非负数，可以为零。 |
+
+结果： `i64`. 此玩家的正整数视图编号，仅在本次服务器运行期间有效。
+
+## inventory_edit_virtual
+
+编辑插件已打开菜单的显示槽位副本。调用成功且同一视图仍处于打开状态时，所有更改将一并生效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 222 | 1.4 | region | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 正在此区域查看菜单的玩家。 |
+| `view` | `i64` | `inventory_track_virtual` 返回的视图编号。 |
+
+结果： [`handle:inventory`](README.md#handles). 仅在本次调用期间有效的可写副本。使用 `inventory_set` 写入需要 `world_write`。
+
+## inventory_close_virtual
+
+将关闭插件已打开菜单的请求加入队列。仅在调用成功且同一视图仍处于打开状态时关闭。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 223 | 1.4 | region | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 正在此区域查看菜单的玩家。 |
+| `view` | `i64` | `inventory_track_virtual` 返回的视图编号。 |
+
+成功时返回 0。

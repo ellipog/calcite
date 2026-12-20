@@ -259,7 +259,7 @@ Reads one block in a published world's full chunk, including outside the calling
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, global | none | `core` | version-resilient |
+| 224 | 1.5 | region, global | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

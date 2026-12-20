@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-A plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `mine_as_player`, and `protect_mining`, which require explicit grants. Auto-loading an unlisted native plugin grants no extra host capabilities, but these grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
+A plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `mine_as_player`, `protect_mining`, and `action_audit`, which require explicit grants. Auto-loading an unlisted native plugin grants no extra host capabilities, but these grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 

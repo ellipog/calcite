@@ -381,7 +381,7 @@ Leser en kolonne fra et høydekart i en ferdig chunk i en publisert verden, ogs�
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region, global | ingen | `core` | versjonsuavhengig |
+| 225 | 1.5 | region, global | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ Legger en midlertidig lastetillatelse for målchunken i kø etter et vellykket k
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 226 | 1.5 | region, global | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
