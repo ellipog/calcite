@@ -1,7 +1,7 @@
 /// Pure-Calx SIMD ore-vein, flat predicate, environment scan, and placement chain kernels.
 module worldgen.features_fast
 
-import worldgen.noise_simd.{floor_i32}
+import worldgen.noise_simd.{floor_i32, simplex2}
 
 pub unsafe fn ore_vein_gen_xoro(
     data: *f64, size: i32,
@@ -381,7 +381,7 @@ unsafe fn ore_adj_air(
     height: i32,
     states_ptrs: *const usize, states_lens: *const usize,
     flag_bits: *const u32, air_flag: u32,
-    cu: usize, sp: *const u16, cur_len: usize,
+    cdx: u32, cdz: u32, cu: usize, sp: *const u16, cur_len: usize,
     ry: i32, s_idx: usize, xl: usize, zl: usize
 ) -> bool {
     unsafe {
@@ -392,22 +392,22 @@ unsafe fn ore_adj_air(
         let ry_sh = usize.wrap(ry) << 8usize
         if zl > 0usize {
             if (flag_bits.read_at(usize(sp.read_at(s_idx - 16usize))) & air_flag) != 0u32 { return true }
-        } else if ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu - 3usize, ry_sh | (15usize << 4usize) | xl) {
+        } else if cdz == 0u32 or ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu - 3usize, ry_sh | (15usize << 4usize) | xl) {
             return true
         }
         if zl < 15usize {
             if s_idx + 16usize >= cur_len or (flag_bits.read_at(usize(sp.read_at(s_idx + 16usize))) & air_flag) != 0u32 { return true }
-        } else if ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu + 3usize, ry_sh | xl) {
+        } else if cdz == 2u32 or ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu + 3usize, ry_sh | xl) {
             return true
         }
         if xl > 0usize {
             if (flag_bits.read_at(usize(sp.read_at(s_idx - 1usize))) & air_flag) != 0u32 { return true }
-        } else if ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu - 1usize, ry_sh | (zl << 4usize) | 15usize) {
+        } else if cdx == 0u32 or ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu - 1usize, ry_sh | (zl << 4usize) | 15usize) {
             return true
         }
         if xl < 15usize {
             if s_idx + 1usize >= cur_len or (flag_bits.read_at(usize(sp.read_at(s_idx + 1usize))) & air_flag) != 0u32 { return true }
-        } else if ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu + 1usize, ry_sh | (zl << 4usize)) {
+        } else if cdx == 2u32 or ore_chunk_idx_is_air(states_ptrs, states_lens, flag_bits, air_flag, cu + 1usize, ry_sh | (zl << 4usize)) {
             return true
         }
         return false
@@ -526,7 +526,7 @@ pub unsafe fn ore_vein_place(
                             var skip_air = false
                             if discard > 0.0f32 {
                                 let check_air = discard >= 1.0f32 or ore_xoro_next_float(xoro_io) < discard
-                                if check_air and ore_adj_air(height, states_ptrs, states_lens, flag_bits, air_flag, cu, sp, cur_len, ry, s_idx, xl, zl) {
+                                if check_air and ore_adj_air(height, states_ptrs, states_lens, flag_bits, air_flag, cdx, cdz, cu, sp, cur_len, ry, s_idx, xl, zl) {
                                     skip_air = true
                                 }
                             }
@@ -745,9 +745,46 @@ unsafe fn pred_eval_rec(rc: PredRegionCtx, pp: PredProg, node: u32, x: i32, y: i
                 let by0 = y + min_y + pp.dys.read_at(chu)
                 let by1 = y + max_y + pp.dys.read_at(chu)
                 if u32.wrap((bx0 >> 4) - rc.r_cx + 1) < 3u32 and u32.wrap((bx1 >> 4) - rc.r_cx + 1) < 3u32 and u32.wrap((bz0 >> 4) - rc.r_cz + 1) < 3u32 and u32.wrap((bz1 >> 4) - rc.r_cz + 1) < 3u32 {
-                    let si = usize(u32.wrap(pp.as_p.read_at(chu)))
-                    let air_ok = if cop == 1u8 { pred_in_set(rc, rc.air_state, pp.set_ptrs.read_at(si), pp.set_lens.read_at(si)) } else { (rc.facts.read_at(usize(rc.air_state)) & rc.replaceable_flag) != 0u32 }
-                    let void_ok = if cop == 1u8 { pred_in_set(rc, rc.void_air_state, pp.set_ptrs.read_at(si), pp.set_lens.read_at(si)) } else { (rc.facts.read_at(usize(rc.void_air_state)) & rc.replaceable_flag) != 0u32 }
+                    var wp = 0usize
+                    var wl = 0usize
+                    var cw = -1
+                    var cmask = 0u64
+                    if cop == 1u8 {
+                        let si = usize(u32.wrap(pp.as_p.read_at(chu)))
+                        wp = pp.set_ptrs.read_at(si)
+                        wl = pp.set_lens.read_at(si)
+                        cw = pp.cs_p.read_at(chu)
+                        if cw == -2 {
+                            return if bx0 <= bx1 and by0 <= by1 and bz0 <= bz1 { 0 } else { 1 }
+                        }
+                        if cw >= 0 {
+                            cmask = u64(u32.wrap(pp.bs_p.read_at(chu))) | (u64(u32.wrap(pp.ds_p.read_at(chu))) << 32u64)
+                        }
+                    }
+                    let air_ok = if cop == 1u8 {
+                        if cw >= 0 {
+                            if usize(rc.air_state) < rc.blocks_of_len {
+                                let ab = u32(rc.blocks_of.read_at(usize(rc.air_state)))
+                                i32.wrap(ab >> 6u32) == cw and (cmask & (1u64 << u64(ab & 63u32))) != 0u64
+                            } else { false }
+                        } else {
+                            pred_in_set(rc, rc.air_state, wp, wl)
+                        }
+                    } else {
+                        (rc.facts.read_at(usize(rc.air_state)) & rc.replaceable_flag) != 0u32
+                    }
+                    let void_ok = if cop == 1u8 {
+                        if cw >= 0 {
+                            if usize(rc.void_air_state) < rc.blocks_of_len {
+                                let vb = u32(rc.blocks_of.read_at(usize(rc.void_air_state)))
+                                i32.wrap(vb >> 6u32) == cw and (cmask & (1u64 << u64(vb & 63u32))) != 0u64
+                            } else { false }
+                        } else {
+                            pred_in_set(rc, rc.void_air_state, wp, wl)
+                        }
+                    } else {
+                        (rc.facts.read_at(usize(rc.void_air_state)) & rc.replaceable_flag) != 0u32
+                    }
                     var bx = bx0
                     while bx <= bx1 {
                         let cdx = u32.wrap((bx >> 4) - rc.r_cx + 1)
@@ -765,18 +802,31 @@ unsafe fn pred_eval_rec(rc: PredRegionCtx, pp: PredProg, node: u32, x: i32, y: i
                                 let ry = by - rc.r_min_y
                                 if u32.wrap(ry) >= u32.wrap(rc.r_height) {
                                     if not void_ok { return 0 }
+                                    by += 1
                                 } else {
                                     let sec = u32.wrap(ry >> 4)
                                     if (mask & (1u64 << u64(sec))) == 0u64 {
                                         if not air_ok { return 0 }
+                                        by = rc.r_min_y + ((ry >> 4) + 1) * 16
                                     } else {
                                         let idx = (usize.wrap(ry) << 8usize) | xz_off
                                         let st = if idx < cur_len { u32(sp.read_at(idx)) } else { rc.air_state }
-                                        let matched = if cop == 1u8 { pred_in_set(rc, st, pp.set_ptrs.read_at(si), pp.set_lens.read_at(si)) } else { (rc.facts.read_at(usize(st)) & rc.replaceable_flag) != 0u32 }
+                                        let matched = if cop == 1u8 {
+                                            if cw >= 0 {
+                                                if usize(st) < rc.blocks_of_len {
+                                                    let blk = u32(rc.blocks_of.read_at(usize(st)))
+                                                    i32.wrap(blk >> 6u32) == cw and (cmask & (1u64 << u64(blk & 63u32))) != 0u64
+                                                } else { false }
+                                            } else {
+                                                pred_in_set(rc, st, wp, wl)
+                                            }
+                                        } else {
+                                            (rc.facts.read_at(usize(st)) & rc.replaceable_flag) != 0u32
+                                        }
                                         if not matched { return 0 }
+                                        by += 1
                                     }
                                 }
-                                by += 1
                             }
                             bz += 1
                         }
@@ -1297,11 +1347,27 @@ unsafe fn place_sample_ip(
     }
 }
 
+const BPER_BY_BITS: [usize; 33] = [
+    1usize,
+    64usize, 32usize, 21usize, 16usize, 12usize, 10usize, 9usize, 8usize,
+    7usize, 6usize, 5usize, 5usize, 4usize, 4usize, 4usize, 4usize,
+    3usize, 3usize, 3usize, 3usize, 3usize, 2usize, 2usize, 2usize,
+    2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize,
+]
+
+const BDIV_BY_BITS: [u32; 33] = [
+    0u32,
+    67108865u32, 134217729u32, 204522253u32, 268435457u32, 357913942u32, 429496730u32, 477218589u32, 536870913u32,
+    613566757u32, 715827883u32, 858993460u32, 858993460u32, 1073741825u32, 1073741825u32, 1073741825u32, 1073741825u32,
+    1431655766u32, 1431655766u32, 1431655766u32, 1431655766u32, 1431655766u32, 2147483649u32, 2147483649u32, 2147483649u32,
+    2147483649u32, 2147483649u32, 2147483649u32, 2147483649u32, 2147483649u32, 2147483649u32, 2147483649u32, 2147483649u32,
+]
+
 pub unsafe fn place_step(
     reg_d: *const usize,
     env_d: *const usize,
     fp_d: *const usize,
-    placed_idx: usize, top_i: i32,
+    placed_idx: usize, top_i: i32, biome_skip: i32,
     xoro_io: *u64,
     stk: *i32, stk_len_io: *i32, stk_cap: i32,
     wg_mask_out: *u32,
@@ -1324,6 +1390,7 @@ pub unsafe fn place_step(
         let in_biome_bits = env_d.read_at(13usize).to_ptr<u64>()
         let in_biome_words = env_d.read_at(14usize)
         let in_biome_count = env_d.read_at(15usize)
+        let info_perms = env_d.read_at(16usize).to_ptr<u8>()
 
         let c_min_y = i32.wrap(env_d.read_at(0usize))
         let c_depth = i32.wrap(env_d.read_at(1usize))
@@ -1373,6 +1440,8 @@ pub unsafe fn place_step(
         let ip_a = fp_d.read_at(8usize).to_ptr<i32>()
         let ip_b = fp_d.read_at(9usize).to_ptr<i32>()
         let ip_c = fp_d.read_at(10usize).to_ptr<i32>()
+        let m_d0 = fp_d.read_at(22usize).to_ptr<f64>()
+        let m_d1 = fp_d.read_at(23usize).to_ptr<f64>()
 
         var lo = xoro_io.read_at(0usize)
         var hi = xoro_io.read_at(1usize)
@@ -1425,39 +1494,43 @@ pub unsafe fn place_step(
                     }
                 } else if op == 2u8 {
                     if top_i == 0 or p_word >= in_biome_words or bio_n_sec <= 0 { paused = true; break }
-                    let cdx = u32.wrap((px >> 4) - r_cx + 1)
-                    let cdz = u32.wrap((pz >> 4) - r_cz + 1)
-                    if cdx >= 3u32 or cdz >= 3u32 { paused = true; break }
-                    var cy = py
-                    if cy < r_min_y { cy = r_min_y } else if cy > max_y_r { cy = max_y_r }
-                    let c = usize(cdz * 3u32 + cdx)
-                    let sec = usize.wrap((cy - r_min_y) >> 4)
-                    let b_slot = c * usize.wrap(bio_n_sec) + sec
-                    var b = bio_single.read_at(b_slot)
-                    if b < 0 {
-                        let bits = bio_bits.read_at(b_slot)
-                        if bits == 0u8 { paused = true; break }
-                        let bi_idx = usize.wrap(((((cy & 15) << 4) | (pz & 15)) << 4) | (px & 15))
-                        let bw = i32(bits)
-                        let bper = usize.wrap(64 / bw)
-                        let bcell = bi_idx / bper
-                        let bshift = i32.wrap((bi_idx - bcell * bper) * usize(bits))
-                        let bmask = if bw == 32 { 0xFFFFFFFFu32 } else { (1u32 << u32.wrap(bw)) - 1u32 }
-                        let blp = bio_longs.read_at(b_slot).to_ptr<i64>()
-                        let braw = u32.wrap(blp.read_at(bcell) >>> bshift) & bmask
-                        if bio_is_global.read_at(b_slot) != 0u8 {
-                            b = i32.wrap(braw)
-                        } else {
-                            let bpp = bio_pal.read_at(b_slot).to_ptr<u32>()
-                            b = i32.wrap(bpp.read_at(usize(braw)))
-                        }
-                    }
-                    if b < 0 or usize.wrap(b) >= in_biome_count { paused = true; break }
-                    if (in_biome_bits.read_at(usize.wrap(b) * in_biome_words + p_word) & p_bit) != 0u64 {
+                    if biome_skip != 0 and (px >> 4) == r_cx and (pz >> 4) == r_cz {
                         mi += 1
                     } else {
-                        drop_item = true
-                        break
+                        let cdx = u32.wrap((px >> 4) - r_cx + 1)
+                        let cdz = u32.wrap((pz >> 4) - r_cz + 1)
+                        if cdx >= 3u32 or cdz >= 3u32 { paused = true; break }
+                        var cy = py
+                        if cy < r_min_y { cy = r_min_y } else if cy > max_y_r { cy = max_y_r }
+                        let c = usize(cdz * 3u32 + cdx)
+                        let sec = usize.wrap((cy - r_min_y) >> 4)
+                        let b_slot = c * usize.wrap(bio_n_sec) + sec
+                        var b = bio_single.read_at(b_slot)
+                        if b < 0 {
+                            let bits = bio_bits.read_at(b_slot)
+                            if bits == 0u8 { paused = true; break }
+                            let bi_idx = usize.wrap(((((cy & 15) << 4) | (pz & 15)) << 4) | (px & 15))
+                            let bu = usize(bits)
+                            let bper = BPER_BY_BITS[bu]
+                            let bcell = usize.wrap((u64(bi_idx) * u64(BDIV_BY_BITS[bu])) >> 32u64)
+                            let bshift = i32.wrap((bi_idx - bcell * bper) * bu)
+                            let bmask = if bu == 32usize { 0xFFFFFFFFu32 } else { (1u32 << u32.wrap(bu)) - 1u32 }
+                            let blp = bio_longs.read_at(b_slot).to_ptr<i64>()
+                            let braw = u32.wrap(blp.read_at(bcell) >>> bshift) & bmask
+                            if bio_is_global.read_at(b_slot) != 0u8 {
+                                b = i32.wrap(braw)
+                            } else {
+                                let bpp = bio_pal.read_at(b_slot).to_ptr<u32>()
+                                b = i32.wrap(bpp.read_at(usize(braw)))
+                            }
+                        }
+                        if b < 0 or usize.wrap(b) >= in_biome_count { paused = true; break }
+                        if (in_biome_bits.read_at(usize.wrap(b) * in_biome_words + p_word) & p_bit) != 0u64 {
+                            mi += 1
+                        } else {
+                            drop_item = true
+                            break
+                        }
                     }
                 } else if op == 3u8 {
                     let res = pred_eval_inline(rc, pp, u32.wrap(m_a.read_at(miu)), px, py, pz)
@@ -1582,9 +1655,22 @@ pub unsafe fn place_step(
                     let ocean = op_ptr.to_ptr<i32>().read_at(col)
                     let surf = sp_ptr.to_ptr<i32>().read_at(col)
                     if surf - ocean <= m_a.read_at(miu) { mi += 1 } else { drop_item = true; break }
-                } else if op == 12u8 {
-                    let (ok_c, cnt) = place_sample_ip(ip_op, ip_a, ip_b, ip_c, u32.wrap(m_a.read_at(miu)), mut lo, mut hi)
-                    if not ok_c { paused = true; break }
+                } else if op == 12u8 or op == 14u8 or op == 15u8 {
+                    var cnt = 0
+                    if op == 12u8 {
+                        let (ok_c, cv) = place_sample_ip(ip_op, ip_a, ip_b, ip_c, u32.wrap(m_a.read_at(miu)), mut lo, mut hi)
+                        if not ok_c { paused = true; break }
+                        cnt = cv
+                    } else if op == 14u8 {
+                        if info_perms.addr() == 0usize { paused = true; break }
+                        let factor = m_d0.read_at(miu)
+                        let nv = f64(simplex2(info_perms, 0.0, 0.0, f64(px) / factor, f64(pz) / factor))
+                        cnt = i32.saturate(((nv + m_d1.read_at(miu)) * f64(m_a.read_at(miu))).ceil())
+                    } else {
+                        if info_perms.addr() == 0usize { paused = true; break }
+                        let nv = f64(simplex2(info_perms, 0.0, 0.0, f64(px) / 200.0, f64(pz) / 200.0))
+                        cnt = if nv < m_d0.read_at(miu) { m_a.read_at(miu) } else { m_b.read_at(miu) }
+                    }
                     if cnt <= 0 {
                         drop_item = true
                         break

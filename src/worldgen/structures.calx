@@ -27,7 +27,7 @@ import worldgen.pieces.{Start}
 import worldgen.predicates.{limited, list_of, vec3}
 import worldgen.providers.{HeightProvider, read_height}
 import worldgen.secret.{Keyed, name_word}
-import worldgen.scattered.{PortalSetup, buried_treasure, desert_pyramid, igloo, jungle_temple, monument, nether_fossil, ocean_ruin, read_portal_setups, ruined_portal, shipwreck, swamp_hut}
+import worldgen.scattered.{PortalSetup, buried_treasure, desert_pyramid, igloo, jungle_temple, monument_bits, nether_fossil, ocean_ruin, read_portal_setups, ruined_portal, shipwreck, swamp_hut}
 import worldgen.stronghold.{stronghold}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.sampler.{Program}
@@ -76,14 +76,16 @@ pub struct StructureSet {
 }
 
 /// A `Structure`: its type, the biomes it may start in, its step and terrain adaptation, and
-/// its own fields, which its type reads.
+/// its config.
 pub struct Structure {
     pub id: String
     pub kind: String
     pub biomes: List<i32>
+    pub biomes_lo: u64 = 0u64
+    pub biomes_hi: u64 = 0u64
+    pub biomes_fast: bool = false
     pub step: i32
     pub adaptation: i32
-    pub fields: List<Member>
     pub config: Config
 }
 
@@ -102,8 +104,8 @@ pub enum Config {
     Mineshaft(bool)
     Fortress
     Stronghold
-    /// `OceanMonumentStructure`: the biomes it may be surrounded by.
-    Monument(List<i32>)
+    /// `OceanMonumentStructure`: the biomes it may be surrounded by, with a precomputed `[u64; 2]` bitset.
+    Monument { surrounding: List<i32>, lo: u64, hi: u64, fast: bool }
     Mansion
     EndCity
     /// A type that's no structure type, which vanilla's `STRUCTURE_TYPE.byNameCodec()` refuses.
@@ -390,7 +392,8 @@ fn read_structure_direct(biomes: Registry, id: own String, value: Json) -> Struc
         }
     }
     let config = try read_config(biomes, kind, m, if adaptation == ADAPT_NONE { 0 } else { 12 })
-    return Structure { id: id, kind: kind, biomes: set, step: step, adaptation: adaptation, fields: m.copy(), config: config }
+    let (blo, bhi, bfast) = biome_bits(set)
+    return Structure { id: id, kind: kind, biomes: set, biomes_lo: blo, biomes_hi: bhi, biomes_fast: bfast, step: step, adaptation: adaptation, config: config }
 }
 
 // The type's own fields.
@@ -424,7 +427,9 @@ fn read_config(biomes: Registry, kind: String, m: List<Member>, adaptation_edge:
     } else if kind == "minecraft:fortress" {
         return Config.Fortress
     } else if kind == "minecraft:ocean_monument" {
-        return Config.Monument(try holder_set(biomes, Json.Str(String("#minecraft:required_ocean_monument_surrounding"))))
+        let sur = try holder_set(biomes, Json.Str(String("#minecraft:required_ocean_monument_surrounding")))
+        let (slo, shi, sfast) = biome_bits(sur)
+        return Config.Monument { surrounding: sur, lo: slo, hi: shi, fast: sfast }
     } else if kind == "minecraft:end_city" {
         return Config.EndCity
     } else if kind == "minecraft:woodland_mansion" {
@@ -510,9 +515,13 @@ pub struct StructureState {
     /// order.
     pub possible: List<usize>
     possible_biomes: List<i32>
+    possible_biomes_lo: u64 = 0u64
+    possible_biomes_hi: u64 = 0u64
+    possible_biomes_fast: bool = false
     rings_made: bool
     ring_sets: List<usize>
     ring_lists: List<List<(i32, i32)>>
+    ring_hashes: List<OpenHashSet<i64>> = List<OpenHashSet<i64>>()
     /// `getDimensionOrigin`: the chunk the generator's `getOrigin` gives, which a
     /// `dimension_origin` placement places at. The chunk at the origin until it's set, as a
     /// flat level's is.
@@ -533,13 +542,25 @@ impl StructureState {
 
     /// `createState` for a noise generator: the sets the source's biomes allow.
     pub fn new(s: Structures, possible_biomes: List<i32>, seed: i64) -> StructureState {
+        let (plo, phi, pfast) = biome_bits(possible_biomes)
         var possible = List<usize>()
         for i in 0..s.registered {
-            if set_has_biomes(s, i, possible_biomes) {
+            if set_has_biomes_bits(s, i, possible_biomes, plo, phi, pfast) {
                 possible.push(i)
             }
         }
-        return StructureState { seed: seed, ring_seed: seed, possible: possible, possible_biomes: possible_biomes.copy(), rings_made: false, ring_sets: List<usize>(), ring_lists: List<List<(i32, i32)>>() }
+        return StructureState {
+            seed: seed,
+            ring_seed: seed,
+            possible: possible,
+            possible_biomes: possible_biomes.copy(),
+            possible_biomes_lo: plo,
+            possible_biomes_hi: phi,
+            possible_biomes_fast: pfast,
+            rings_made: false,
+            ring_sets: List<usize>(),
+            ring_lists: List<List<(i32, i32)>>(),
+        }
     }
 
     /// `generatePositions`' searches, for each possible set in rings with a structure the
@@ -549,7 +570,7 @@ impl StructureState {
         for set in self.possible {
             match s.sets[set].placement {
                 Placement.Rings { distance, spread, count, preferred, .. } => {
-                    if set_has_biomes(s, set, self.possible_biomes) {
+                    if set_has_biomes_bits(s, set, self.possible_biomes, self.possible_biomes_lo, self.possible_biomes_hi, self.possible_biomes_fast) {
                         searches_of(mut out, set, self.ring_seed, self.keyed, s.sets[set].id, distance, spread, count, preferred)
                     }
                 },
@@ -579,6 +600,9 @@ impl StructureState {
         if not self.possible.contains(set) or not s.sets[set].structures.contains(st) {
             return false
         }
+        if s.structures[st].biomes_fast and self.possible_biomes_fast {
+            return ((s.structures[st].biomes_lo & self.possible_biomes_lo) | (s.structures[st].biomes_hi & self.possible_biomes_hi)) != 0u64
+        }
         for b in s.structures[st].biomes {
             if self.possible_biomes.contains(b) {
                 return true
@@ -596,6 +620,12 @@ impl StructureState {
     pub fn set_rings(mut self, rings: own Rings) {
         self.ring_sets = rings.sets
         self.ring_lists = rings.lists
+        var hashes = List<OpenHashSet<i64>>()
+        hashes.reserve(self.ring_lists.len())
+        for list in self.ring_lists {
+            hashes.push(build_ring_hash(list))
+        }
+        self.ring_hashes = hashes
         self.rings_made = true
     }
 
@@ -620,7 +650,7 @@ impl StructureState {
         for set in self.possible {
             match s.sets[set].placement {
                 Placement.Rings { distance, spread, count, preferred, .. } => {
-                    if set_has_biomes(s, set, self.possible_biomes) {
+                    if set_has_biomes_bits(s, set, self.possible_biomes, self.possible_biomes_lo, self.possible_biomes_hi, self.possible_biomes_fast) {
                         var searches = List<RingSearch>()
                         searches_of(mut searches, set, self.ring_seed, self.keyed, s.sets[set].id, distance, spread, count, preferred)
                         var list = List<(i32, i32)>()
@@ -628,6 +658,7 @@ impl StructureState {
                             list.push(try ring_search(mut biomes, p, searches.remove(0)))
                         }
                         self.ring_sets.push(set)
+                        self.ring_hashes.push(build_ring_hash(list))
                         self.ring_lists.push(list)
                     }
                 },
@@ -661,14 +692,7 @@ impl StructureState {
                     }
                 }
                 let ri = ring_i else return false
-                var found = false
-                for (rx, rz) in self.ring_lists[ri] {
-                    if rx == x and rz == z {
-                        found = true
-                        break
-                    }
-                }
-                if not found {
+                if ri >= self.ring_hashes.len() or not self.ring_hashes[ri].contains(ring_key(x, z)) {
                     return false
                 }
                 return try self.spreading_allows(s, mut biomes, p, common, x, z)
@@ -683,6 +707,35 @@ impl StructureState {
         }
         if let other = common.exclusion {
             let range = common.exclusion_chunks
+            match s.sets[other].placement {
+                Placement.RandomSpread { common: o_common, spacing, separation, triangular } => {
+                    if spacing > 0 {
+                        let gx0 = (x - range).floor_div(spacing)
+                        let gx1 = (x + range).floor_div(spacing)
+                        let gz0 = (z - range).floor_div(spacing)
+                        let gz1 = (z + range).floor_div(spacing)
+                        for gx in gx0..gx1 + 1 {
+                            for gz in gz0..gz1 + 1 {
+                                let (px, pz) = potential_chunk_cell(self.seed, self.keyed, o_common.salt, spacing, separation, triangular, gx, gz)
+                                if px >= x - range and px <= x + range and pz >= z - range and pz <= z + range {
+                                    if try self.spreading_allows(s, mut biomes, p, o_common, px, pz) {
+                                        return false
+                                    }
+                                }
+                            }
+                        }
+                        return true
+                    }
+                },
+                Placement.DimensionOrigin => {
+                    let (ox, oz) = self.origin
+                    if ox >= x - range and ox <= x + range and oz >= z - range and oz <= z + range {
+                        return false
+                    }
+                    return true
+                },
+                _ => {},
+            }
             for tx in x - range..x + range + 1 {
                 for tz in z - range..z + range + 1 {
                     if try self.is_structure_chunk(s, mut biomes, p, other, tx, tz) {
@@ -695,9 +748,45 @@ impl StructureState {
     }
 }
 
+@inline
+fn ring_key(x: i32, z: i32) -> i64 {
+    return (i64(x) << 32) | (i64(z) & 0xFFFFFFFFi64)
+}
+
+fn build_ring_hash(list: List<(i32, i32)>) -> OpenHashSet<i64> {
+    var set = OpenHashSet<i64>()
+    for (rx, rz) in list {
+        set.insert(ring_key(rx, rz))
+    }
+    return set
+}
+
+fn biome_bits(list: List<i32>) -> (u64, u64, bool) {
+    var lo = 0u64
+    var hi = 0u64
+    for b in list {
+        if b < 0 or b >= 128 {
+            return (0u64, 0u64, false)
+        }
+        let bit = 1u64 << u32.wrap(b & 63)
+        if b < 64 {
+            lo |= bit
+        } else {
+            hi |= bit
+        }
+    }
+    return (lo, hi, true)
+}
+
 // Whether a structure of the set may start in one of the biomes.
-fn set_has_biomes(s: Structures, set: usize, possible_biomes: List<i32>) -> bool {
+fn set_has_biomes_bits(s: Structures, set: usize, possible_biomes: List<i32>, plo: u64, phi: u64, pfast: bool) -> bool {
     for st in s.sets[set].structures {
+        if s.structures[st].biomes_fast and pfast {
+            if ((s.structures[st].biomes_lo & plo) | (s.structures[st].biomes_hi & phi)) != 0u64 {
+                return true
+            }
+            continue
+        }
         for b in s.structures[st].biomes {
             if possible_biomes.contains(b) {
                 return true
@@ -707,12 +796,8 @@ fn set_has_biomes(s: Structures, set: usize, possible_biomes: List<i32>) -> bool
     return false
 }
 
-/// `RandomSpreadStructurePlacement.getPotentialStructureChunk`: the chunk the grid cell of the
-/// chunk places in, drawn from the seed and the salt, or with `seed-protection` from `keyed`
-/// (D2491).
-pub fn potential_chunk(seed: i64, keyed: Keyed?, salt: i32, spacing: i32, separation: i32, triangular: bool, x: i32, z: i32) -> (i32, i32) {
-    let gx = x.floor_div(spacing)
-    let gz = z.floor_div(spacing)
+/// `RandomSpreadStructurePlacement.getPotentialStructureChunk` for grid cell `(gx, gz)`.
+pub fn potential_chunk_cell(seed: i64, keyed: Keyed?, salt: i32, spacing: i32, separation: i32, triangular: bool, gx: i32, gz: i32) -> (i32, i32) {
     let limit = spacing - separation
     if limit == 1 {
         return (gx * spacing, gz * spacing)
@@ -733,6 +818,13 @@ pub fn potential_chunk(seed: i64, keyed: Keyed?, salt: i32, spacing: i32, separa
         sz = random.next_int_below(limit)
     }
     return (gx * spacing + sx, gz * spacing + sz)
+}
+
+/// `RandomSpreadStructurePlacement.getPotentialStructureChunk`: the chunk the grid cell of the
+/// chunk places in, drawn from the seed and the salt, or with `seed-protection` from `keyed`
+/// (D2491).
+pub fn potential_chunk(seed: i64, keyed: Keyed?, salt: i32, spacing: i32, separation: i32, triangular: bool, x: i32, z: i32) -> (i32, i32) {
+    return potential_chunk_cell(seed, keyed, salt, spacing, separation, triangular, x.floor_div(spacing), z.floor_div(spacing))
 }
 
 // The frequency reducers, each drawing from the seed as its method does, or with
@@ -902,32 +994,126 @@ pub fn start_tag_at(start: Start, chunk_x: i32, chunk_z: i32) -> Tag {
     return Tag.Compound(tag)
 }
 
+/// Precomputed per-4x4-block candidate masks for `state.possible`, hoisting `potential_chunk`
+/// from 16 calls per chunk block down to 1-4 calls per set.
+pub struct BlockSpreadCache {
+    x0: i32
+    z0: i32
+    // Parallel to `state.possible`:
+    // 0 = check `is_structure_chunk` normally, 1 = impossible in this 4x4 block, 2 = check `masks[pi]`.
+    status: List<u8>
+    masks: List<u16>
+}
+
+/// Computes `BlockSpreadCache` for the 4x4 chunk block starting at `(x0, z0)`.
+pub fn prepare_block_spread(s: Structures, state: StructureState, x0: i32, z0: i32) -> BlockSpreadCache {
+    let x1 = x0 + 3
+    let z1 = z0 + 3
+    let n = state.possible.len()
+    var status = List<u8>()
+    var masks = List<u16>()
+    status.reserve(n)
+    masks.reserve(n)
+    for pi in 0..n {
+        let set = state.possible[pi]
+        match s.sets[set].placement {
+            Placement.RandomSpread { common, spacing, separation, triangular } => {
+                if spacing >= 4 {
+                    let gx0 = x0.floor_div(spacing)
+                    let gx1 = x1.floor_div(spacing)
+                    let gz0 = z0.floor_div(spacing)
+                    let gz1 = z1.floor_div(spacing)
+                    var mask: u16 = 0u16
+                    for gx in gx0..gx1 + 1 {
+                        for gz in gz0..gz1 + 1 {
+                            let (px, pz) = potential_chunk_cell(state.seed, state.keyed, common.salt, spacing, separation, triangular, gx, gz)
+                            if px >= x0 and px <= x1 and pz >= z0 and pz <= z1 {
+                                mask |= u16.wrap(1u32 << u32.wrap(((pz - z0) << 2) | (px - x0)))
+                            }
+                        }
+                    }
+                    status.push(if mask == 0u16 { 1u8 } else { 2u8 })
+                    masks.push(mask)
+                } else {
+                    status.push(0u8)
+                    masks.push(0u16)
+                }
+            },
+            Placement.DimensionOrigin => {
+                let (ox, oz) = state.origin
+                if ox >= x0 and ox <= x1 and oz >= z0 and oz <= z1 {
+                    status.push(2u8)
+                    masks.push(u16.wrap(1u32 << u32.wrap(((oz - z0) << 2) | (ox - x0))))
+                } else {
+                    status.push(1u8)
+                    masks.push(0u16)
+                }
+            },
+            Placement.Rings { .. } => {
+                status.push(0u8)
+                masks.push(0u16)
+            },
+        }
+    }
+    return BlockSpreadCache { x0: x0, z0: z0, status: status, masks: masks }
+}
+
 /// `ChunkGenerator.createStructures` of a chunk with no starts yet: for each set the world may
 /// place, in order, that places in the chunk and has no start there yet, its structure, or one
 /// picked by weight and tried until one starts.
 pub fn create_structures(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, x: i32, z: i32) -> List<Start> ! Thrown {
+    let empty = BlockSpreadCache { x0: 0, z0: 0, status: List<u8>(), masks: List<u16>() }
+    return try create_structures_opt(mut w, mut pools, zip, s, mut state, x, z, false, empty)
+}
+
+/// `create_structures` accelerated by a precomputed `BlockSpreadCache` for the containing 4x4 block.
+pub fn create_structures_in_block(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, x: i32, z: i32, cache: BlockSpreadCache) -> List<Start> ! Thrown {
+    return try create_structures_opt(mut w, mut pools, zip, s, mut state, x, z, true, cache)
+}
+
+fn create_structures_opt(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, x: i32, z: i32, has_cache: bool, cache: BlockSpreadCache) -> List<Start> ! Thrown {
     var out = List<Start>()
-    var started_ids = Set<String>()
-    var indexed_starts = 0usize
+    var first_st: usize = 0usize
+    var first_empty = false
+    var started_flags = List<bool>()
+    var started_empty = false
     let n_possible = state.possible.len()
     for pi in 0..n_possible {
         let set = state.possible[pi]
+        if has_cache {
+            let st_code = cache.status[pi]
+            if st_code == 1u8 {
+                continue
+            }
+            if st_code == 2u8 {
+                let bit = u16.wrap(1u32 << u32.wrap(((z - cache.z0) << 2) | (x - cache.x0)))
+                if (cache.masks[pi] & bit) == 0u16 {
+                    continue
+                }
+            }
+        }
         if not out.is_empty() {
             var started = false
             if out.len() == 1usize {
                 for st in s.sets[set].structures {
-                    if out[0].id == s.structures[st].id {
+                    if s.structures[st].id.is_empty() {
+                        if first_empty {
+                            started = true
+                            break
+                        }
+                    } else if not first_empty and st == first_st {
                         started = true
                         break
                     }
                 }
             } else {
-                while indexed_starts < out.len() {
-                    started_ids.insert(out[indexed_starts].id.copy())
-                    indexed_starts += 1usize
-                }
                 for st in s.sets[set].structures {
-                    if started_ids.contains(s.structures[st].id) {
+                    if s.structures[st].id.is_empty() {
+                        if started_empty {
+                            started = true
+                            break
+                        }
+                    } else if started_flags[st] {
                         started = true
                         break
                     }
@@ -937,10 +1123,51 @@ pub fn create_structures(w: mut StructureWorld, pools: mut Pools, zip: Data, s: 
                 continue
             }
         }
-        if not try state.is_structure_chunk(s, mut w.biomes, w.functions.value.program, set, x, z) {
+        var allowed_chunk = true
+        if has_cache {
+            if cache.status[pi] == 2u8 {
+                match s.sets[set].placement {
+                    Placement.RandomSpread { common, .. } => {
+                        allowed_chunk = try state.spreading_allows(s, mut w.biomes, w.functions.value.program, common, x, z)
+                    },
+                    Placement.DimensionOrigin => {
+                        allowed_chunk = true
+                    },
+                    _ => {
+                        allowed_chunk = try state.is_structure_chunk(s, mut w.biomes, w.functions.value.program, set, x, z)
+                    },
+                }
+            } else {
+                allowed_chunk = try state.is_structure_chunk(s, mut w.biomes, w.functions.value.program, set, x, z)
+            }
+        } else {
+            allowed_chunk = try state.is_structure_chunk(s, mut w.biomes, w.functions.value.program, set, x, z)
+        }
+        if not allowed_chunk {
             continue
         }
-        if let start = try start_of_set(mut w, mut pools, zip, s, set, x, z) {
+        if let (st_idx, start) = try start_of_set_idx(mut w, mut pools, zip, s, set, x, z) {
+            let is_empty_id = s.structures[st_idx].id.is_empty()
+            if out.is_empty() {
+                first_st = st_idx
+                first_empty = is_empty_id
+            } else if out.len() == 1usize {
+                started_flags = [false; s.structures.len()]
+                if first_empty {
+                    started_empty = true
+                } else {
+                    started_flags[first_st] = true
+                }
+                if is_empty_id {
+                    started_empty = true
+                } else {
+                    started_flags[st_idx] = true
+                }
+            } else if is_empty_id {
+                started_empty = true
+            } else {
+                started_flags[st_idx] = true
+            }
             out.push(start)
         }
     }
@@ -950,17 +1177,31 @@ pub fn create_structures(w: mut StructureWorld, pools: mut Pools, zip: Data, s: 
 /// What `createStructures` starts in the chunk by the set `set`, which places there: its
 /// structure, or one picked by weight and tried until one starts; none where none does.
 pub fn start_of_set(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, set: usize, x: i32, z: i32) -> Start? ! Thrown {
-    if s.sets[set].structures.len() == 1 {
-        return try generate(mut w, mut pools, zip, s, s.sets[set].structures[0], x, z)
+    if let (_, start) = try start_of_set_idx(mut w, mut pools, zip, s, set, x, z) {
+        return some(start)
     }
-    let entries = s.sets[set].structures.copy()
+    return none
+}
+
+fn start_of_set_idx(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, set: usize, x: i32, z: i32) -> (usize, Start)? ! Thrown {
+    if s.sets[set].structures.len() == 1 {
+        let st_idx = s.sets[set].structures[0]
+        if let start = try generate(mut w, mut pools, zip, s, st_idx, x, z) {
+            return some((st_idx, start))
+        }
+        return none
+    }
+    let n = s.sets[set].structures.len()
     var options = List<usize>()
     var weights = List<i32>()
+    options.reserve(n)
+    weights.reserve(n)
     var total = 0
-    for i in 0..entries.len() {
-        options.push(entries[i])
-        weights.push(s.sets[set].weights[i])
-        total += s.sets[set].weights[i]
+    for i in 0..n {
+        options.push(s.sets[set].structures[i])
+        let w_i = s.sets[set].weights[i]
+        weights.push(w_i)
+        total += w_i
     }
     var random = WorldgenRandom.new(LegacyRandom.new(0))
     w.seed_start(mut random, x, z, 0)
@@ -974,8 +1215,9 @@ pub fn start_of_set(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Struc
             }
             index += 1
         }
-        if let start = try generate(mut w, mut pools, zip, s, options[index], x, z) {
-            return some(start)
+        let st_idx = options[index]
+        if let start = try generate(mut w, mut pools, zip, s, st_idx, x, z) {
+            return some((st_idx, start))
         }
         _ = options.remove(index)
         total -= weights.remove(index)
@@ -1006,7 +1248,7 @@ fn generate_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, st: St
         Config.Mineshaft(mesa) => try mineshaft(mut w, x, z, st.biomes, mut random, mesa),
         Config.Fortress => try fortress(mut w, x, z, st.biomes, mut random),
         Config.Stronghold => try stronghold(mut w, x, z, st.biomes, mut random),
-        Config.Monument(surrounding) => try monument(mut w, x, z, st.biomes, mut random, surrounding),
+        Config.Monument { surrounding, lo, hi, fast } => try monument_bits(mut w, x, z, st.biomes, mut random, surrounding, lo, hi, fast),
         Config.Mansion => try mansion(mut w, zip, x, z, st.biomes, mut random),
         Config.EndCity => try end_city(mut w, zip, x, z, st.biomes, mut random),
         Config.Other => fail Thrown { exception: "Unimplemented", message: "the {st.kind} structure" },

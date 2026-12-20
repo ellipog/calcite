@@ -123,6 +123,12 @@ pub struct Templates {
     // The IDs asked for here, `getOrCreate`, since the last reload, each told the service once
     // (CAL-967). Reading them again for a reload isn't asking.
     asked: Set<String> = Set<String>()
+    // Parallel to `list`: true when the template at index `i` is currently recorded in `asked`,
+    // letting `get_or_create` return on a single `ids.get(id)` lookup without hashing `asked`.
+    ids_asked: List<bool> = List<bool>()
+    // The service snapshot epoch and entry count already merged into this cache.
+    snap_epoch: u64 = 0u64
+    snap_len: usize = 0usize
 }
 
 impl Templates {
@@ -142,45 +148,96 @@ impl Templates {
     /// loaded it yet, it's loaded here, and given to the service for the rest. What loading it
     /// logs goes in `logged`, by whoever loads it.
     pub fn get_or_create(mut self, zip: Data, facts: Facts, id: String) -> usize ! String {
-        // Asked for, so `structureRepository` holds it from now, an empty one where it's
-        // nowhere, which the service's other askers find (CAL-967).
-        if not self.asked.contains(id) {
-            self.asked.insert(id.copy())
-            if let link = self.service.take() {
-                var to = link
-                to.send(TemplateAsk.Asked(id.copy(), self.reloads))
-                self.service = some(to)
-            }
-        }
         if let i = self.ids.get(id) {
+            if i < self.ids_asked.len() and self.ids_asked[i] {
+                return i
+            }
+            if not self.asked.contains(id) {
+                self.asked.insert(id.copy())
+                if let link = self.service.take() {
+                    var to = link
+                    to.send(TemplateAsk.Asked(id.copy(), self.reloads))
+                    self.service = some(to)
+                }
+            }
+            while self.ids_asked.len() <= i {
+                self.ids_asked.push(false)
+            }
+            self.ids_asked[i] = true
             return i
         }
-        let loaded = try self.fetch(zip, facts, id)
+        // Asked for, so `structureRepository` holds it from now, an empty one where it's
+        // nowhere, which the service's other askers find (CAL-967). With a service, fold `Asked`
+        // into `LoadAsked` so a cache miss sends one RPC instead of two.
+        var mark_asked = false
+        if not self.asked.contains(id) {
+            self.asked.insert(id.copy())
+            mark_asked = true
+        }
+        let loaded = try self.fetch(zip, facts, id, mark_asked)
         self.list.push(loaded)
         let i = self.list.len() - 1
         self.ids.insert(id.copy(), i)
+        while self.ids_asked.len() <= i {
+            self.ids_asked.push(false)
+        }
+        self.ids_asked[i] = true
         return i
+    }
+
+    // Merges entries newly loaded by the service into this worker's local cache so subsequent
+    // lookups avoid blocking on `TemplateService`.
+    fn merge_snapshot(mut self, epoch: u64, snap: Shared<List<Shared<SnapEntry>>>, skip_id: String) {
+        let start = if epoch == self.snap_epoch { self.snap_len } else { 0usize }
+        let total = snap.value.len()
+        var i = start
+        while i < total {
+            if snap.value[i].value.id.value != skip_id and not self.ids.contains(snap.value[i].value.id.value) {
+                self.list.push(snap.value[i].value.template.copy())
+                let idx = self.list.len() - 1
+                self.ids.insert(snap.value[i].value.id.value.copy(), idx)
+                if not self.asked.contains(snap.value[i].value.id.value) {
+                    self.asked.insert(snap.value[i].value.id.value.copy())
+                }
+                while self.ids_asked.len() <= idx {
+                    self.ids_asked.push(false)
+                }
+                self.ids_asked[idx] = true
+            }
+            i += 1
+        }
+        self.snap_epoch = epoch
+        self.snap_len = total
     }
 
     // The template `id` as `get_or_create` finds one it doesn't hold: from the service, or read
     // here, from the reloaded packs where there's been a reload, else `zip`.
-    fn fetch(mut self, zip: Data, facts: Facts, id: String) -> Shared<Template> ! String {
+    fn fetch(mut self, zip: Data, facts: Facts, id: String, mark_asked: bool) -> Shared<Template> ! String {
         if let reloaded = self.data.copy() {
-            return try self.fetch_from(reloaded.value, facts, id)
+            return try self.fetch_from(reloaded.value, facts, id, mark_asked)
         }
-        return try self.fetch_from(zip, facts, id)
+        return try self.fetch_from(zip, facts, id, mark_asked)
     }
 
-    fn fetch_from(mut self, zip: Data, facts: Facts, id: String) -> Shared<Template> ! String {
+    fn fetch_from(mut self, zip: Data, facts: Facts, id: String, mark_asked: bool) -> Shared<Template> ! String {
         if let link = self.service.take() {
             var to = link
             var back = Receiver<TemplateAnswer>()
-            to.send(TemplateAsk.Load(id.copy(), back.sender(), self.reloads))
+            if mark_asked {
+                to.send(TemplateAsk.LoadAsked(id.copy(), back.sender(), self.reloads, self.snap_epoch, self.snap_len))
+            } else {
+                to.send(TemplateAsk.Load(id.copy(), back.sender(), self.reloads))
+            }
             let answer = back.wait()
             var template: Shared<Template>? = none
+            var snap_got: (u64, Shared<List<Shared<SnapEntry>>>)? = none
             var failed: String? = none
             match answer {
                 some(TemplateAnswer.Loaded(t)) => template = some(t),
+                some(TemplateAnswer.LoadedSnap(t, epoch, snap)) => {
+                    template = some(t)
+                    snap_got = some((epoch, snap))
+                },
                 some(TemplateAnswer.Failed(e)) => failed = some(e),
                 some(TemplateAnswer.Yours) => {
                     self.looked_up_in(zip, id)
@@ -204,6 +261,9 @@ impl Templates {
                 fail e
             }
             let found = template else fail "no template {id}"
+            if let (epoch, snap) = snap_got {
+                self.merge_snapshot(epoch, snap, id)
+            }
             return found
         }
         self.looked_up_in(zip, id)
@@ -222,13 +282,16 @@ impl Templates {
         self.reloads = reloads
         self.looked = Set<String>()
         self.asked = Set<String>()
+        self.ids_asked = List<bool>()
+        self.snap_epoch = 0u64
+        self.snap_len = 0usize
         var held = List<(String, usize)>()
         for (id, i) in self.ids {
             held.push((id.copy(), i))
         }
         var out = List<usize>()
         for (id, i) in held {
-            match self.fetch_from(data.value, facts, id) {
+            match self.fetch_from(data.value, facts, id, false) {
                 ok(t) => {
                     self.list[i] = t
                     out.push(i)
@@ -313,14 +376,25 @@ impl Templates {
         match t {
             some(held) => {
                 if let i = self.ids.get(id) {
+                    if i < self.ids_asked.len() {
+                        self.ids_asked[i] = false
+                    }
                     self.list[i] = held.copy()
                     return some(i)
                 }
                 self.list.push(held.copy())
-                self.ids.insert(id.copy(), self.list.len() - 1)
+                let idx = self.list.len() - 1
+                self.ids.insert(id.copy(), idx)
+                while self.ids_asked.len() <= idx {
+                    self.ids_asked.push(false)
+                }
             },
             none => {
-                _ = self.ids.remove(id)
+                if let i = self.ids.remove(id) {
+                    if i < self.ids_asked.len() {
+                        self.ids_asked[i] = false
+                    }
+                }
             },
         }
         return none
@@ -346,6 +420,12 @@ impl Templates {
 
 extern "C" fn cx_alloc_idle()
 
+/// One entry in the immutable template snapshot shared by `TemplateService`.
+pub struct SnapEntry {
+    id: Shared<String>
+    template: Shared<Template>
+}
+
 /// What the templates' service is asked or told: a template, with where its answer goes; the
 /// template an asker was given to load, loaded, or why it couldn't be; to let go of those it
 /// loaded, as the generator does of what it cached once it's been quiet a while; or a template a
@@ -356,9 +436,11 @@ extern "C" fn cx_alloc_idle()
 /// and its answer carry how many reloads the asker has taken in, so one read from packs a reload
 /// has let go of is handed to no one else. Or that a template was asked for, `getOrCreate`, by an
 /// asker that's taken in so many reloads, `Asked`, or whether one was, `Made`, with where the
-/// answer goes (CAL-967).
+/// answer goes (CAL-967). `LoadAsked` combines `Asked` and `Load` and carries the asker's
+/// snapshot epoch and length so `TemplateService` can piggyback newly loaded templates.
 pub enum TemplateAsk {
     Load(String, Sender<TemplateAnswer>, usize)
+    LoadAsked(String, Sender<TemplateAnswer>, usize, u64, usize)
     Done(String, Shared<Template>, usize)
     Failed(String, String, usize)
     Forget
@@ -368,13 +450,97 @@ pub enum TemplateAsk {
     Asked(String, usize)
 }
 
-/// The service's answer: the template, why it couldn't be loaded, or that no one has loaded it
-/// yet, so the asker loads it and tells the service; or, to `Made`, whether it was asked for.
+/// The service's answer: the template, optionally accompanied by the service's current snapshot
+/// of loaded+asked templates, why it couldn't be loaded, or that no one has loaded it yet, so the
+/// asker loads it and tells the service; or, to `Made`, whether it was asked for.
 pub enum TemplateAnswer {
     Loaded(Shared<Template>)
+    LoadedSnap(Shared<Template>, u64, Shared<List<Shared<SnapEntry>>>)
     Failed(String)
     Yours
     Asked(bool)
+}
+
+struct Waiter {
+    back: Sender<TemplateAnswer>
+    want_snap: bool
+    snap_epoch: u64
+    snap_len: usize
+}
+
+fn record_snap(id: own String, t: own Shared<Template>, snap_log: mut List<Shared<SnapEntry>>, snap_ids: mut Set<String>, snap_dirty: mut bool, snap_need_rebuild: bool) {
+    if snap_need_rebuild or snap_ids.contains(id) {
+        return
+    }
+    snap_log.push(Shared(SnapEntry { id: Shared(id.copy()), template: t }))
+    snap_ids.insert(id)
+    snap_dirty = true
+}
+
+fn send_loaded(to: mut Sender<TemplateAnswer>, t: own Shared<Template>, want_snap: bool, c_epoch: u64, c_len: usize, loaded: Map<String, Shared<Template>>, saved: Map<String, Shared<Template>>, asked: Set<String>, snap_log: mut List<Shared<SnapEntry>>, snap_ids: mut Set<String>, snap_cache: mut Shared<List<Shared<SnapEntry>>>?, snap_dirty: mut bool, snap_need_rebuild: mut bool, snap_epoch: u64) {
+    if not want_snap {
+        to.send(TemplateAnswer.Loaded(t))
+        return
+    }
+    if snap_need_rebuild {
+        snap_log = List<Shared<SnapEntry>>()
+        snap_ids = Set<String>()
+        for (sid, st) in loaded {
+            if asked.contains(sid) and not saved.contains(sid) {
+                snap_log.push(Shared(SnapEntry { id: Shared(sid.copy()), template: st.copy() }))
+                snap_ids.insert(sid.copy())
+            }
+        }
+        snap_need_rebuild = false
+        snap_dirty = true
+    }
+    if c_epoch == snap_epoch and c_len >= snap_log.len() {
+        to.send(TemplateAnswer.Loaded(t))
+        return
+    }
+    if snap_dirty {
+        let built = Shared(snap_log.copy())
+        snap_cache = some(built.copy())
+        snap_dirty = false
+        to.send(TemplateAnswer.LoadedSnap(t, snap_epoch, built))
+        return
+    }
+    if let held = snap_cache {
+        to.send(TemplateAnswer.LoadedSnap(t, snap_epoch, held.copy()))
+        return
+    }
+    let built = Shared(snap_log.copy())
+    snap_cache = some(built.copy())
+    to.send(TemplateAnswer.LoadedSnap(t, snap_epoch, built))
+}
+
+fn handle_load(id: own String, back: own Sender<TemplateAnswer>, taken_in: usize, mark_asked: bool, c_epoch: u64, c_len: usize, reloads: usize, loaded: Map<String, Shared<Template>>, saved: Map<String, Shared<Template>>, loading: mut Map<String, List<Waiter>>, asked: mut Set<String>, snap_log: mut List<Shared<SnapEntry>>, snap_ids: mut Set<String>, snap_cache: mut Shared<List<Shared<SnapEntry>>>?, snap_dirty: mut bool, snap_need_rebuild: mut bool, snap_epoch: u64) {
+    var to = back
+    if taken_in != reloads {
+        // An asker still reading the packs a reload let go of loads it itself,
+        // and what it loads isn't kept.
+        to.send(TemplateAnswer.Yours)
+        return
+    }
+    if mark_asked {
+        asked.insert(id.copy())
+    }
+    if saved.contains(id) {
+        send_loaded(mut to, saved[id].copy(), mark_asked, c_epoch, c_len, loaded, saved, asked, mut snap_log, mut snap_ids, mut snap_cache, mut snap_dirty, mut snap_need_rebuild, snap_epoch)
+    } else if loaded.contains(id) {
+        let t = loaded[id].copy()
+        if asked.contains(id) {
+            record_snap(id.copy(), t.copy(), mut snap_log, mut snap_ids, mut snap_dirty, snap_need_rebuild)
+        }
+        send_loaded(mut to, t, mark_asked, c_epoch, c_len, loaded, saved, asked, mut snap_log, mut snap_ids, mut snap_cache, mut snap_dirty, mut snap_need_rebuild, snap_epoch)
+    } else if loading.contains(id) {
+        var waiting = loading.remove(id.copy()) ?? List<Waiter>()
+        waiting.push(Waiter { back: to, want_snap: mark_asked, snap_epoch: c_epoch, snap_len: c_len })
+        loading.insert(id, waiting)
+    } else {
+        loading.insert(id, List<Waiter>())
+        to.send(TemplateAnswer.Yours)
+    }
 }
 
 /// The templates' service: on a thread of its own, it hands every worker that asks for a
@@ -398,57 +564,63 @@ impl Task for TemplateService {
         // go of with them (CAL-833).
         var saved = Map<String, Shared<Template>>()
         // The templates being loaded, with who else is waiting for each.
-        var loading = Map<String, List<Sender<TemplateAnswer>>>()
+        var loading = Map<String, List<Waiter>>()
         // How many reloads it's been told of (CAL-826).
         var reloads: usize = 0
         // The templates asked for since the last reload, `getOrCreate`, which keeps an empty one
         // for one that's nowhere, `structureRepository`, so a lookup finds that after, not a miss,
         // until it's saved, let go of or reloaded. Not let go of with those loaded (CAL-967).
         var asked = Set<String>()
+        // Append-only snapshot of `loaded ∩ asked` (excluding `saved`), piggybacked on
+        // `LoadAsked` replies so workers absorb all templates other workers already loaded.
+        var snap_log = List<Shared<SnapEntry>>()
+        var snap_ids = Set<String>()
+        var snap_cache: Shared<List<Shared<SnapEntry>>>? = none
+        var snap_dirty = false
+        var snap_need_rebuild = false
+        var snap_epoch: u64 = 1u64
         while let ask = asks.wait() {
             match ask {
                 TemplateAsk.Load(id, back, taken_in) => {
-                    var to = back
-                    if taken_in != reloads {
-                        // An asker still reading the packs a reload let go of loads it itself,
-                        // and what it loads isn't kept.
-                        to.send(TemplateAnswer.Yours)
-                    } else if saved.contains(id) {
-                        to.send(TemplateAnswer.Loaded(saved[id].copy()))
-                    } else if loaded.contains(id) {
-                        to.send(TemplateAnswer.Loaded(loaded[id].copy()))
-                    } else if loading.contains(id) {
-                        var waiting = loading.remove(id) ?? List<Sender<TemplateAnswer>>()
-                        waiting.push(to)
-                        loading.insert(id, waiting)
-                    } else {
-                        loading.insert(id, List<Sender<TemplateAnswer>>())
-                        to.send(TemplateAnswer.Yours)
-                    }
+                    handle_load(id, back, taken_in, false, 0u64, 0usize, reloads, loaded, saved, mut loading, mut asked, mut snap_log, mut snap_ids, mut snap_cache, mut snap_dirty, mut snap_need_rebuild, snap_epoch)
+                },
+                TemplateAsk.LoadAsked(id, back, taken_in, c_epoch, c_len) => {
+                    handle_load(id, back, taken_in, true, c_epoch, c_len, reloads, loaded, saved, mut loading, mut asked, mut snap_log, mut snap_ids, mut snap_cache, mut snap_dirty, mut snap_need_rebuild, snap_epoch)
                 },
                 TemplateAsk.Done(id, t, taken_in) => {
                     if taken_in != reloads {
                         continue
                     }
-                    var waiting = loading.remove(id) ?? List<Sender<TemplateAnswer>>()
-                    while let w = waiting.pop() {
-                        var to = w
-                        to.send(TemplateAnswer.Loaded(t.copy()))
+                    loaded.insert(id.copy(), t.copy())
+                    if asked.contains(id) and not saved.contains(id) {
+                        record_snap(id.copy(), t.copy(), mut snap_log, mut snap_ids, mut snap_dirty, snap_need_rebuild)
                     }
-                    loaded.insert(id, t)
+                    var waiting = loading.remove(id) ?? List<Waiter>()
+                    while let w = waiting.pop() {
+                        let Waiter { back: back, want_snap: want_snap, snap_epoch: c_epoch, snap_len: c_len } = w
+                        var to = back
+                        send_loaded(mut to, t.copy(), want_snap, c_epoch, c_len, loaded, saved, asked, mut snap_log, mut snap_ids, mut snap_cache, mut snap_dirty, mut snap_need_rebuild, snap_epoch)
+                    }
                 },
                 TemplateAsk.Failed(id, e, taken_in) => {
                     if taken_in != reloads {
                         continue
                     }
-                    var waiting = loading.remove(id) ?? List<Sender<TemplateAnswer>>()
+                    var waiting = loading.remove(id) ?? List<Waiter>()
                     while let w = waiting.pop() {
-                        var to = w
+                        let Waiter { back: back, .. } = w
+                        var to = back
                         to.send(TemplateAnswer.Failed(e.copy()))
                     }
                 },
                 TemplateAsk.Forget => {
                     loaded = Map<String, Shared<Template>>()
+                    snap_log = List<Shared<SnapEntry>>()
+                    snap_ids = Set<String>()
+                    snap_cache = none
+                    snap_dirty = false
+                    snap_need_rebuild = false
+                    snap_epoch += 1u64
                     unsafe { cx_alloc_idle() }
                 },
                 TemplateAsk.Saved(id, t) => {
@@ -457,6 +629,14 @@ impl Task for TemplateService {
                     // with it (CAL-967).
                     _ = loaded.remove(id)
                     asked.remove(id)
+                    if snap_ids.contains(id) {
+                        snap_log = List<Shared<SnapEntry>>()
+                        snap_ids = Set<String>()
+                        snap_cache = none
+                        snap_dirty = false
+                        snap_need_rebuild = true
+                        snap_epoch += 1u64
+                    }
                     match t {
                         some(held) => saved.insert(id, held),
                         none => {
@@ -474,14 +654,21 @@ impl Task for TemplateService {
                     loaded = Map<String, Shared<Template>>()
                     saved = Map<String, Shared<Template>>()
                     asked = Set<String>()
+                    snap_log = List<Shared<SnapEntry>>()
+                    snap_ids = Set<String>()
+                    snap_cache = none
+                    snap_dirty = false
+                    snap_need_rebuild = false
+                    snap_epoch += 1u64
                     var ids = List<String>()
                     for (id, _) in loading {
                         ids.push(id.copy())
                     }
                     for id in ids {
-                        var waiting = loading.remove(id) ?? List<Sender<TemplateAnswer>>()
+                        var waiting = loading.remove(id) ?? List<Waiter>()
                         while let w = waiting.pop() {
-                            var to = w
+                            let Waiter { back: back, .. } = w
+                            var to = back
                             to.send(TemplateAnswer.Yours)
                         }
                     }
@@ -491,6 +678,9 @@ impl Task for TemplateService {
                 // One asked for by an asker still on the packs a reload let go of isn't kept.
                 TemplateAsk.Asked(id, taken_in) => {
                     if taken_in == reloads {
+                        if loaded.contains(id) and not saved.contains(id) {
+                            record_snap(id.copy(), loaded[id].copy(), mut snap_log, mut snap_ids, mut snap_dirty, snap_need_rebuild)
+                        }
                         asked.insert(id)
                     }
                 },

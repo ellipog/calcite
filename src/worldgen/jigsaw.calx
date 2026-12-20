@@ -872,6 +872,9 @@ fn pool_key(id: String) -> String {
 
 // `PoolAliasLookup.lookup`.
 fn lookup(bound: List<(String, String)>, pool: String) -> String {
+    if bound.is_empty() {
+        return pool.copy()
+    }
     for (alias, target) in bound {
         if alias == pool {
             return target.copy()
@@ -1055,12 +1058,14 @@ pub fn jigsaw_from(w: mut StructureWorld, pools: mut Pools, zip: Data, px: i32, 
         let js = try shuffled_jigsaws(mut w, mut pools, zip, center_pool, center_index, px, py, pz, rotation, mut random)
         var found = false
         for j in js {
-            if j.name == some(name.copy()) {
-                ax = j.x
-                ay = j.y
-                az = j.z
-                found = true
-                break
+            if let jn = j.name {
+                if jn == name {
+                    ax = j.x
+                    ay = j.y
+                    az = j.z
+                    found = true
+                    break
+                }
             }
         }
         if not found {
@@ -1133,6 +1138,7 @@ pub fn jigsaw_from(w: mut StructureWorld, pools: mut Pools, zip: Data, px: i32, 
         }
     }
     var out = List<Piece>()
+    out.reserve(placer.pieces.len())
     for p in placer.pieces {
         let data = JigsawPiece {
             x: p.x, y: p.y, z: p.z, ground: p.ground, element: element_tag(pools.list[p.pool].elements[p.index]), rotation: p.rotation,
@@ -1209,13 +1215,13 @@ fn place_children(w: mut StructureWorld, pools: mut Pools, zip: Data, p: mut Pla
             w.logged.push(Entry.warn("Empty or non-existent pool: {pool_name}"))
             continue
         }
-        if pools.list[target_pool].templates.is_empty() and pool_name != empty_pool() {
+        if pools.list[target_pool].templates.is_empty() and pool_name != "minecraft:empty" {
             w.logged.push(Entry.warn("Empty or non-existent pool: {pool_name}"))
             continue
         }
         let fallback_name = pools.list[target_pool].fallback.copy()
         let fallback = try pools.get(zip, fallback_name) else fail Thrown { exception: "IllegalStateException", message: "Failed to get element ResourceKey[minecraft:worldgen/template_pool / {fallback_name}]" }
-        if pools.list[fallback].templates.is_empty() and fallback_name != empty_pool() {
+        if pools.list[fallback].templates.is_empty() and fallback_name != "minecraft:empty" {
             w.logged.push(Entry.warn("Empty or non-existent fallback pool: {registered(fallback_name)}"))
             continue
         }
@@ -1229,50 +1235,119 @@ fn place_children(w: mut StructureWorld, pools: mut Pools, zip: Data, p: mut Pla
         }
         // `getShuffledTemplates` of the pool, unless at the deepest, then of its fallback.
         var targets = List<(usize, usize)>()
+        let target_cap = (if depth != p.max_depth { pools.list[target_pool].templates.len() } else { 0usize }) + pools.list[fallback].templates.len()
+        targets.reserve(target_cap)
         if depth != p.max_depth {
-            for i in shuffled(pools.list[target_pool].templates, mut random) {
-                targets.push((target_pool, i))
-            }
+            append_shuffled(mut targets, target_pool, pools.list[target_pool].templates, mut random)
         }
-        for i in shuffled(pools.list[fallback].templates, mut random) {
-            targets.push((fallback, i))
-        }
+        append_shuffled(mut targets, fallback, pools.list[fallback].templates, mut random)
         var placed = false
         for (tp, ti) in targets {
             if pools.list[tp].elements[ti].kind == ElementKind.Empty {
                 break
             }
             let t_rigid = pools.list[tp].elements[ti].rigid
-            for turn_index in shuffled([0, 1, 2, 3], mut random) {
-                let tr = i32.wrap(turn_index)
-                let tjs = try shuffled_jigsaws(mut w, mut pools, zip, tp, ti, 0, 0, 0, tr, mut random)
-                let hack = try box_of(mut w, zip, pools.list[tp].elements[ti], 0, 0, 0, tr)
+            let single_t: usize? = match pools.list[tp].elements[ti].kind {
+                ElementKind.Single | ElementKind.Legacy => some(try w.template(zip, pools.list[tp].elements[ti].location.copy())),
+                _ => none,
+            }
+            var turns: [i32; 4] = [0, 1, 2, 3]
+            var rem = 4usize
+            while rem > 1usize {
+                let j = usize.wrap(random.next_int_below(i32.wrap(rem)))
+                let tmp = turns[rem - 1usize]
+                turns[rem - 1usize] = turns[j]
+                turns[j] = tmp
+                rem -= 1usize
+            }
+            var single_order = List<usize>()
+            var expand_cached: i32? = none
+            for tr in turns {
+                var single_chosen: Shared<List<Jigsaw>>? = none
+                var other_tjs = List<Jigsaw>()
+                var hack = Bounds { min_x: 0, min_y: 0, min_z: 0, max_x: 0, max_y: 0, max_z: 0 }
+                if let t_idx = single_t {
+                    single_chosen = some(try template_jigsaws_order_into(mut w, mut pools, t_idx, 0, 0, 0, mut random, mut single_order))
+                    hack = w.templates.list[t_idx].value.bounding_box(Settings { rotation: tr }, 0, 0, 0)
+                } else {
+                    other_tjs = try shuffled_jigsaws(mut w, mut pools, zip, tp, ti, 0, 0, 0, tr, mut random)
+                    hack = try box_of(mut w, zip, pools.list[tp].elements[ti], 0, 0, 0, tr)
+                }
                 var expand_to = 0
                 if p.expansion_hack and hack.max_y - hack.min_y + 1 <= 16 {
-                    for tj in tjs {
-                        if not hack.inside(tj.x + step_x(tj.front), tj.y + step_y(tj.front), tj.z + step_z(tj.front)) {
-                            continue
-                        }
-                        var size = 0
-                        if let child = try pools.get(zip, lookup(p.bound, tj.pool)) {
-                            size = try max_size(mut w, mut pools, zip, child)
-                            let child_fallback = pools.list[child].fallback.copy()
-                            if let cf = try pools.get(zip, child_fallback) {
-                                size = size.max(try max_size(mut w, mut pools, zip, cf))
+                    if let t_idx = single_t {
+                        if let cached_exp = expand_cached {
+                            expand_to = cached_exp
+                        } else if let chosen = single_chosen {
+                            let hack0 = if tr == 0 { hack } else { w.templates.list[t_idx].value.bounding_box(Settings { rotation: 0 }, 0, 0, 0) }
+                            for idx in single_order {
+                                let hx = chosen.value[idx].x
+                                let hy = chosen.value[idx].y
+                                let hz = chosen.value[idx].z
+                                let hfront = chosen.value[idx].front
+                                if not hack0.inside(hx + step_x(hfront), hy + step_y(hfront), hz + step_z(hfront)) {
+                                    continue
+                                }
+                                var size = 0
+                                let child_name = if p.bound.is_empty() { chosen.value[idx].pool.copy() } else { lookup(p.bound, chosen.value[idx].pool) }
+                                if let child = try pools.get(zip, child_name) {
+                                    size = try max_size(mut w, mut pools, zip, child)
+                                    let child_fallback = pools.list[child].fallback.copy()
+                                    if let cf = try pools.get(zip, child_fallback) {
+                                        size = size.max(try max_size(mut w, mut pools, zip, cf))
+                                    }
+                                }
+                                expand_to = expand_to.max(size)
                             }
+                            expand_cached = some(expand_to)
                         }
-                        expand_to = expand_to.max(size)
+                    } else {
+                        for tj in other_tjs {
+                            if not hack.inside(tj.x + step_x(tj.front), tj.y + step_y(tj.front), tj.z + step_z(tj.front)) {
+                                continue
+                            }
+                            var size = 0
+                            let child_name = if p.bound.is_empty() { tj.pool.copy() } else { lookup(p.bound, tj.pool) }
+                            if let child = try pools.get(zip, child_name) {
+                                size = try max_size(mut w, mut pools, zip, child)
+                                let child_fallback = pools.list[child].fallback.copy()
+                                if let cf = try pools.get(zip, child_fallback) {
+                                    size = size.max(try max_size(mut w, mut pools, zip, cf))
+                                }
+                            }
+                            expand_to = expand_to.max(size)
+                        }
                     }
                 }
-                for tj in tjs {
-                    if not can_attach(sj, tj) {
-                        continue
+                let cand_len = if single_t != none { single_order.len() } else { other_tjs.len() }
+                for ci in 0..cand_len {
+                    var rx = 0
+                    var ry = 0
+                    var rz = 0
+                    var tj_local_y = 0
+                    var raw = Bounds { min_x: 0, min_y: 0, min_z: 0, max_x: 0, max_y: 0, max_z: 0 }
+                    if let t_idx = single_t {
+                        let chosen = single_chosen else continue
+                        let raw_idx = single_order[ci]
+                        if not can_attach_turned(sj, chosen.value[raw_idx], tr) {
+                            continue
+                        }
+                        let (tx_l, ty_l, tz_l) = transform(chosen.value[raw_idx].x, chosen.value[raw_idx].y, chosen.value[raw_idx].z, 0, tr, 0, 0)
+                        rx = tx - tx_l
+                        ry = ty - ty_l
+                        rz = tz - tz_l
+                        tj_local_y = ty_l
+                        raw = w.templates.list[t_idx].value.bounding_box(Settings { rotation: tr }, rx, ry, rz)
+                    } else {
+                        if not can_attach(sj, other_tjs[ci]) {
+                            continue
+                        }
+                        rx = tx - other_tjs[ci].x
+                        ry = ty - other_tjs[ci].y
+                        rz = tz - other_tjs[ci].z
+                        tj_local_y = other_tjs[ci].y
+                        raw = try box_of(mut w, zip, pools.list[tp].elements[ti], rx, ry, rz, tr)
                     }
-                    let rx = tx - tj.x
-                    let ry = ty - tj.y
-                    let rz = tz - tj.z
-                    let raw = try box_of(mut w, zip, pools.list[tp].elements[ti], rx, ry, rz, tr)
-                    let tj_local_y = tj.y
                     let delta_y = sj_local_y - tj_local_y + step_y(sj.front)
                     var target_box_y = 0
                     if src_rigid and t_rigid {
@@ -1330,6 +1405,20 @@ fn place_children(w: mut StructureWorld, pools: mut Pools, zip: Data, p: mut Pla
     }
 }
 
+// `JigsawBlock.canAttach` for a raw unrotated target jigsaw placed at `rotation`, avoiding copying strings.
+fn can_attach_turned(source: Jigsaw, target: Jigsaw, rotation: i32) -> bool {
+    if source.front != opposite(turn(rotation, target.front)) {
+        return false
+    }
+    if not source.rollable and source.top != turn(rotation, target.top) {
+        return false
+    }
+    if let name = target.name {
+        return source.target == name
+    }
+    return true
+}
+
 // `JigsawBlock.canAttach`.
 fn can_attach(source: Jigsaw, target: Jigsaw) -> bool {
     if source.front != opposite(target.front) {
@@ -1344,16 +1433,22 @@ fn can_attach(source: Jigsaw, target: Jigsaw) -> bool {
     return true
 }
 
-// `Util.shuffledCopy`.
-fn shuffled<T: RandomSource>(items: List<usize>, random: mut T) -> List<usize> {
-    var out = items.copy()
-    var i = out.len()
-    while i > 1 {
-        let j = usize.wrap(random.next_int_below(i32.wrap(i)))
-        out.swap(i - 1, j)
-        i -= 1
+// `Util.shuffledCopy` appended directly into `out` without an intermediate list allocation.
+fn append_shuffled<T: RandomSource>(out: mut List<(usize, usize)>, pool: usize, items: List<usize>, random: mut T) {
+    let start = out.len()
+    let n = items.len()
+    if n == 0usize {
+        return
     }
-    return out
+    for i in items {
+        out.push((pool, i))
+    }
+    var k = n
+    while k > 1usize {
+        let j = usize.wrap(random.next_int_below(i32.wrap(k)))
+        out.swap(start + k - 1usize, start + j)
+        k -= 1usize
+    }
 }
 
 // `getMaxSize`: the tallest of the pool's elements but the empty one, at no turn.
@@ -1503,11 +1598,11 @@ fn element_jigsaws(w: mut StructureWorld, pools: mut Pools, zip: Data, e: Elemen
     return try template_jigsaws(mut w, mut pools, zip, e.location.copy(), x, y, z, rotation, mut random)
 }
 
-fn template_jigsaws(w: mut StructureWorld, pools: mut Pools, zip: Data, location: own String, x: i32, y: i32, z: i32, rotation: i32, random: mut WorldgenRandom<LegacyRandom>) -> List<Jigsaw> ! Thrown {
-    let t = try w.template(zip, location)
+fn template_jigsaws_order_into(w: mut StructureWorld, pools: mut Pools, t: usize, x: i32, y: i32, z: i32, random: mut WorldgenRandom<LegacyRandom>, order: mut List<usize>) -> Shared<List<Jigsaw>> ! Thrown {
+    order.clear()
     let count = w.templates.list[t].value.palettes.len()
     if count == 0 {
-        return List<Jigsaw>()
+        return Shared(List<Jigsaw>())
     }
     // `getRandomPalette`, from the position.
     var seeded = LegacyRandom.new(position_seed(x, y, z))
@@ -1515,9 +1610,8 @@ fn template_jigsaws(w: mut StructureWorld, pools: mut Pools, zip: Data, location
     let chosen = try palette_jigsaws(mut w, mut pools, t, pi)
     let n = chosen.value.len()
     if n == 0 {
-        return List<Jigsaw>()
+        return chosen
     }
-    var order = List<usize>()
     order.reserve(n)
     for idx in 0..n {
         order.push(idx)
@@ -1535,6 +1629,17 @@ fn template_jigsaws(w: mut StructureWorld, pools: mut Pools, zip: Data, location
             order.swap(b - 1, b)
             b -= 1
         }
+    }
+    return chosen
+}
+
+fn template_jigsaws(w: mut StructureWorld, pools: mut Pools, zip: Data, location: own String, x: i32, y: i32, z: i32, rotation: i32, random: mut WorldgenRandom<LegacyRandom>) -> List<Jigsaw> ! Thrown {
+    let t = try w.template(zip, location)
+    var order = List<usize>()
+    let chosen = try template_jigsaws_order_into(mut w, mut pools, t, x, y, z, mut random, mut order)
+    let n = order.len()
+    if n == 0 {
+        return List<Jigsaw>()
     }
     var out = List<Jigsaw>()
     out.reserve(n)

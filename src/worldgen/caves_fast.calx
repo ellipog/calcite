@@ -1,6 +1,8 @@
 /// Pure-Calx SIMD geode voxel classification and active-list packing kernels.
 module worldgen.caves_fast
 
+import std.memory.{uninit}
+
 pub unsafe fn geode_row(
     bx0: i32, row_n: usize, px_s: *const i32, yz2_s: *const f64, n_pts: usize,
     coarse_d2: f64, noise_margin: f64, outer_crust: f64, inner_air: f64,
@@ -169,14 +171,22 @@ pub unsafe fn geode_classify_box_direct(
         var c_in = 0
         var c_mid = 0
         var c_out = 0
+        var hit_iz0 = nz
+        var hit_iz1 = -1
+        var hit_iy0 = ny
+        var hit_iy1 = -1
+        var hit_ix0 = nx
+        var hit_ix1 = -1
         let vstep = f64x4.load_array([0.0, 1.0, 2.0, 3.0])
         let vone = f64x4.splat(1.0)
         let vinf = f64x4.splat(1.0e300)
         let vcoarse = f64x4.splat(coarse_d2)
         let vnmul = f64x4.splat(noise_mul)
         let vouter = f64x4.splat(outer_crust)
-        var dz2_s = [0.0; 16]
-        var xz2_s = [0.0; 16]
+        var dz2_s: [f64; 16] = uninit()
+        var xz2_s: [f64; 16] = uninit()
+        var d2_buf: [f64; 64] = uninit()
+        var d2_sca: [f64; 16] = uninit()
 
         var iz = iz0
         while iz <= iz1 {
@@ -190,6 +200,7 @@ pub unsafe fn geode_classify_box_direct(
             }
             if min_z2 > coarse_d2 { iz += 1; continue }
             let z_base = usize.wrap(iz) * nxy_u
+            var z_hit = false
             var ix = ix0
             while ix <= ix1 {
                 let bx = bx0 + ix
@@ -204,6 +215,7 @@ pub unsafe fn geode_classify_box_direct(
                 let col_base = z_base + usize.wrap(ix) * ny_u
                 let np = vol_noise.add(col_base)
                 let kp = vol_kind.add(col_base)
+                var col_hit = false
                 var iy = iy0
                 while iy + 4 <= iy1 + 1 {
                     let vby = f64x4.splat(f64(by0 + iy)) + vstep
@@ -211,6 +223,7 @@ pub unsafe fn geode_classify_box_direct(
                     for i in 0..n_pts {
                         let ddy = vby - f64x4.splat(f64(py_s.read_at(i)))
                         let d2 = ddy * ddy + f64x4.splat(xz2_s[i])
+                        d2.store(d2_buf.as_mut_ptr().add(i * 4usize))
                         vmin_d2 = vmin_d2.fast_min(d2)
                     }
                     let active = vmin_d2.le(vcoarse).movemask()
@@ -218,8 +231,7 @@ pub unsafe fn geode_classify_box_direct(
                     let vnoff = f32x4.load(np.add(usize.wrap(iy))).to_f64x4() * vnmul
                     var vsh = f64x4.splat(0.0)
                     for i in 0..n_pts {
-                        let ddy = vby - f64x4.splat(f64(py_s.read_at(i)))
-                        let d2 = ddy * ddy + f64x4.splat(xz2_s[i])
+                        let d2 = f64x4.load(d2_buf.as_ptr().add(i * 4usize))
                         let inv = vone / d2.sqrt()
                         vsh = vsh + (inv + vnoff)
                     }
@@ -229,10 +241,15 @@ pub unsafe fn geode_classify_box_direct(
                     for j in 0..4usize {
                         if (hits & (1u32 << u32.wrap(j))) == 0u32 { continue }
                         let sh = sh4[j]
-                        if sh >= inner_air { kp.write_at(usize.wrap(iy) + j, 1u8); c_fill += 1 }
-                        else if sh >= innermost { kp.write_at(usize.wrap(iy) + j, 3u8); c_in += 1 }
-                        else if sh >= inner_crust { kp.write_at(usize.wrap(iy) + j, 4u8); c_mid += 1 }
-                        else { kp.write_at(usize.wrap(iy) + j, 5u8); c_out += 1 }
+                        let iyu = usize.wrap(iy) + j
+                        let iyj = iy + i32.wrap(j)
+                        if sh >= inner_air { kp.write_at(iyu, 1u8); c_fill += 1 }
+                        else if sh >= innermost { kp.write_at(iyu, 3u8); c_in += 1 }
+                        else if sh >= inner_crust { kp.write_at(iyu, 4u8); c_mid += 1 }
+                        else { kp.write_at(iyu, 5u8); c_out += 1 }
+                        if iyj < hit_iy0 { hit_iy0 = iyj }
+                        if iyj > hit_iy1 { hit_iy1 = iyj }
+                        col_hit = true
                     }
                     iy += 4
                 }
@@ -242,6 +259,7 @@ pub unsafe fn geode_classify_box_direct(
                     for i in 0..n_pts {
                         let ddy = f64(by - py_s.read_at(i))
                         let d2 = ddy * ddy + xz2_s[i]
+                        d2_sca[i] = d2
                         if d2 < min_d2 { min_d2 = d2 }
                     }
                     if min_d2 > coarse_d2 { iy += 1; continue }
@@ -249,17 +267,28 @@ pub unsafe fn geode_classify_box_direct(
                     let noff = f64(np.read_at(iyu)) * noise_mul
                     var sh = 0.0
                     for i in 0..n_pts {
-                        let ddy = f64(by - py_s.read_at(i))
-                        sh += 1.0 / (ddy * ddy + xz2_s[i]).sqrt() + noff
+                        sh += 1.0 / d2_sca[i].sqrt() + noff
                     }
                     if sh < outer_crust { iy += 1; continue }
                     if sh >= inner_air { kp.write_at(iyu, 1u8); c_fill += 1 }
                     else if sh >= innermost { kp.write_at(iyu, 3u8); c_in += 1 }
                     else if sh >= inner_crust { kp.write_at(iyu, 4u8); c_mid += 1 }
                     else { kp.write_at(iyu, 5u8); c_out += 1 }
+                    if iy < hit_iy0 { hit_iy0 = iy }
+                    if iy > hit_iy1 { hit_iy1 = iy }
+                    col_hit = true
                     iy += 1
                 }
+                if col_hit {
+                    if ix < hit_ix0 { hit_ix0 = ix }
+                    if ix > hit_ix1 { hit_ix1 = ix }
+                    z_hit = true
+                }
                 ix += 1
+            }
+            if z_hit {
+                if iz < hit_iz0 { hit_iz0 = iz }
+                if iz > hit_iz1 { hit_iz1 = iz }
             }
             iz += 1
         }
@@ -267,12 +296,12 @@ pub unsafe fn geode_classify_box_direct(
         counts_out.write_at(1usize, c_in)
         counts_out.write_at(2usize, c_mid)
         counts_out.write_at(3usize, c_out)
-        bounds_out.write_at(0usize, iz0)
-        bounds_out.write_at(1usize, iz1)
-        bounds_out.write_at(2usize, iy0)
-        bounds_out.write_at(3usize, iy1)
-        bounds_out.write_at(4usize, ix0)
-        bounds_out.write_at(5usize, ix1)
+        bounds_out.write_at(0usize, hit_iz0)
+        bounds_out.write_at(1usize, hit_iz1)
+        bounds_out.write_at(2usize, hit_iy0)
+        bounds_out.write_at(3usize, hit_iy1)
+        bounds_out.write_at(4usize, hit_ix0)
+        bounds_out.write_at(5usize, hit_ix1)
         return c_fill + c_in + c_mid + c_out
     }
 }

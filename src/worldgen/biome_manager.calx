@@ -797,9 +797,9 @@ pub struct SourceBiomes {
     // Reused across `chunk` / `chunk_fixed` calls so scratch buffers and cache tables aren't
     // reallocated on every chunk.
     chunk_ctx: Context
-    // 512-entry direct-mapped 2D climate cache `(qx, qz) -> (qt, qh, qc, qe, qw)` for `at()` / `valid_in_range()`.
+    // 2048-entry direct-mapped 2D climate cache `(qx, qz) -> (qt, qh, qc, qe, qw)` as `i32` for `at()` / `valid_in_range()`.
     c2d_key: List<i64> = List<i64>()
-    c2d_q: List<i64> = List<i64>()
+    c2d_q: List<i32> = List<i32>()
     c2d_ok: u8 = 0u8
 }
 
@@ -846,6 +846,12 @@ impl SourceBiomes {
     /// preserving exact `last` state and short-circuit order.
     pub fn valid_in_range(mut self, p: Program, qx: i32, low: i32, high: i32, qz: i32, allowed: List<i32>) -> bool ! Thrown {
         return try self.source.valid_in_column_cached(p, mut self.uncached, mut self.chunk_ctx, self.climate, qx, low, high, qz, allowed, mut self.last, mut self.c2d_key, mut self.c2d_q, mut self.c2d_ok)
+    }
+
+    /// Whether every quart `qy in low..=high` at `(qx, qz)` has a biome in the bitset
+    /// `(b0, b1)` (or `fallback` when `not fast`), preserving exact `last` state and order.
+    pub fn all_in_range_bits(mut self, p: Program, qx: i32, low: i32, high: i32, qz: i32, b0: u64, b1: u64, fast: bool, fallback: List<i32>) -> bool ! Thrown {
+        return try self.source.all_in_column_cached(p, mut self.uncached, mut self.chunk_ctx, self.climate, qx, low, high, qz, b0, b1, fast, fallback, mut self.last, mut self.c2d_key, mut self.c2d_q, mut self.c2d_ok)
     }
 
     /// The caching resolver's biome at a quart, `createCachingResolver`, as a search asks it
@@ -1373,8 +1379,13 @@ impl CachedChunkBiomes {
         let high_q = ((min_y + height) >> 2) - 1
         let min_sec = min_y >> 4
         // Fast stage 1: check chunk-wide biome uniformity directly on the 9 quart chunks (zero allocs, zero fiddles).
+        // On the first mismatch `(mx, mz, my)`, fill `nb` prefix with `first_b` and gather only the remaining entries once.
         let first_b = chunks[4].value[0]
         var chunk_uniform = true
+        var mx = 0
+        var mz = 0
+        var my = 0
+        var diff_b = first_b
         for x in 0..6 {
             let qx = min_qx + x
             let dx = (qx >> 2) - cx + 1
@@ -1390,8 +1401,13 @@ impl CachedChunkBiomes {
                         let qy = min_qy + y
                         let cy = if qy < low_q { low_q } else { qy.min(high_q) }
                         let ci = usize.wrap((((cy >> 2) - min_sec) << 6) | xz_off | ((cy & 3) << 2))
-                        if cp.add(ci).read() != first_b {
+                        let vb = cp.add(ci).read()
+                        if vb != first_b {
                             chunk_uniform = false
+                            mx = x
+                            mz = z
+                            my = y
+                            diff_b = vb
                             break
                         }
                     }
@@ -1413,25 +1429,32 @@ impl CachedChunkBiomes {
             }
             return out
         }
-        // Stage 2: mixed chunk — populate only the 6x6xY noise_biomes grid (14 KiB); compute fiddles lazily per non-uniform 4x4x4 cell.
+        // Stage 2: mixed chunk: populate the 6x6xY noise_biomes grid from the first mismatch onward.
         let total = usize.wrap(36 * y_size)
         if nb.len() < total {
             nb = [0; total]
         }
+        let prefix = usize.wrap((mx * 6 + mz) * y_size + my)
         unsafe {
             let nbp = nb.as_mut_ptr()
-            for x in 0..6 {
+            for pi in 0usize..prefix {
+                nbp.add(pi).write(first_b)
+            }
+            nbp.add(prefix).write(diff_b)
+            for x in mx..6 {
                 let qx = min_qx + x
                 let dx = (qx >> 2) - cx + 1
                 let qx_off = (qx & 3) << 4
-                for z in 0..6 {
+                let z_start = if x == mx { mz } else { 0 }
+                for z in z_start..6 {
                     let qz = min_qz + z
                     let dz = (qz >> 2) - cz + 1
                     let c = usize.wrap(dz * 3 + dx)
                     let xz_off = qx_off | (qz & 3)
                     let col_base = usize.wrap((x * 6 + z) * y_size)
+                    let y_start = if x == mx and z == mz { my + 1 } else { 0 }
                     let cp = chunks[c].value.as_ptr()
-                    for y in 0..y_size {
+                    for y in y_start..y_size {
                         let qy = min_qy + y
                         let cy = if qy < low_q { low_q } else { qy.min(high_q) }
                         let ci = usize.wrap((((cy >> 2) - min_sec) << 6) | xz_off | ((cy & 3) << 2))

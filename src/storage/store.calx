@@ -1457,6 +1457,86 @@ impl RecordStore {
         return out
     }
 
+    /// As `write`, taking ownership of `records` so Anvil payloads move into the region files
+    /// without copying their bytes.
+    pub fn write_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) -> WriteFailures {
+        var out = WriteFailures()
+        if let why = self.after_close() {
+            lines.push(store_error(self.line_of(StoreEvent.Closed)))
+            for (pos, _) in records {
+                out.failed.push((pos, why.copy()))
+            }
+            return out
+        }
+        if let Backend.Instance(link) = self.backend {
+            if link.health != none and not link.takes_mutations {
+                for (pos, _) in records {
+                    out.failed.push((pos, String("the store requires a synced journal revision")))
+                }
+                return out
+            }
+        }
+        if self.sections {
+            let Backend.Instance(link) = mut self.backend else panic("section writes require a provider")
+            for (pos, bytes) in records {
+                let payload = bytes else {
+                    out.failed.push((pos, String("a chunk record may not be deleted")))
+                    continue
+                }
+                match read_section_state(payload.copy()) {
+                    ok(state) => {
+                        if let why = done_of(link.ask(self.kind, Call.MutateSections(pos, state))) {
+                            out.failed.push((pos, why))
+                        }
+                    },
+                    err(why) => out.failed.push((pos, why)),
+                }
+            }
+            link.tell_in(mut lines)
+            return out
+        }
+        var first_refused: usize = records.len()
+        var first_why: StoreEvent? = none
+        for i in 0..records.len() {
+            let pos = records[i].0
+            if let why = self.refusal(pos, records[i].1) {
+                first_refused = i
+                first_why = some(why)
+                break
+            }
+        }
+        if let why = first_why {
+            var pending_why: StoreEvent? = some(why)
+            var pending = records
+            pending.reverse()
+            var kept = List<(ChunkPos, List<u8>?)>()
+            kept.reserve(pending.len() - 1)
+            var idx: usize = 0
+            while let item = pending.pop() {
+                if idx < first_refused {
+                    kept.push(item)
+                } else if idx == first_refused {
+                    if let w = pending_why.take() {
+                        let line = self.line_of(w)
+                        out.failed.push((item.0, line.words(Locale.En)))
+                        lines.push(store_error(line))
+                    }
+                } else if let r = self.refusal(item.0, item.1) {
+                    let rl = self.line_of(r)
+                    out.failed.push((item.0, rl.words(Locale.En)))
+                    lines.push(store_error(rl))
+                } else {
+                    kept.push(item)
+                }
+                idx += 1
+            }
+            self.write_checked_owned(kept, now, mut lines, mut out)
+            return out
+        }
+        self.write_checked_owned(records, now, mut lines, mut out)
+        return out
+    }
+
     /// Opens the provider without reading or writing a record, using the normal call deadline.
     pub fn open_provider(mut self, lines: mut List<Entry>) -> String? {
         if let why = self.after_close() { return some(why) }
@@ -1626,6 +1706,31 @@ impl RecordStore {
                     ok => {},
                     err(e) => {
                         for (pos, _) in records {
+                            out.failed.push((pos, "{e}"))
+                        }
+                    },
+                }
+            },
+            Backend.Instance(link) => {
+                write_instance(mut link, kind, records, id, mut lines, mut out)
+                link.tell_in(mut lines)
+            },
+        }
+    }
+
+    fn write_checked_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures) {
+        if records.is_empty() {
+            return
+        }
+        let kind = self.kind
+        let id = self.id.copy()
+        match mut self.backend {
+            Backend.Anvil(storage) => {
+                var owned_records = records
+                match storage.write_taking(mut owned_records, now, mut lines) {
+                    ok => {},
+                    err(e) => {
+                        for (pos, _) in owned_records {
                             out.failed.push((pos, "{e}"))
                         }
                     },
