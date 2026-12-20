@@ -385,7 +385,7 @@ Returns 0 on success.
 
 ## connection_info
 
-Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

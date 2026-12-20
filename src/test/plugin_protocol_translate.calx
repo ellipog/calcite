@@ -19,17 +19,17 @@ import plugin.abi_v1.{
     AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, CAP_EVENTS, CAP_RAW_PACKETS,
     DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, FEATURE_CORE,
     FEATURE_RAW_PACKETS, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL,
-    PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN,
-    PROTOCOL_STATE_PLAY, REGISTRY_BIOME, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET,
-    STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE,
-    TRANSLATE_FLAG_OWN_LOGIN,
+    PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE,
+    PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BIOME, REGISTRY_BLOCK, SCOPE_GLOBAL,
+    SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE,
+    STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN,
 }
 import plugin.bundle.{native_ext}
 import plugin.host.{Bindings, ConnSnapshot, HostBox, NetCall, collect_effects, parse_login_profile}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.net_hooks.{
     ConnHooks, FRAME_DIRECTION_CLOSED, FrameOp, FrameResult, NetActions, NetHooks, NetPlugins,
-    body, connection_handle, packet_bytes,
+    body, connection_handle, frame_target, packet_bytes,
 }
 import plugin.notices.{why}
 import plugin.registries.{RemapTable}
@@ -44,7 +44,7 @@ import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
-import server.client_ids.{client_packet}
+import server.client_ids.{client_packet, mapped, shares_view, view_only}
 import server.configuration.{Configuration}
 import server.i18n.{Locale}
 import server.link.{Link}
@@ -127,7 +127,7 @@ fn fallback_remapping() {
 
     // Map two different server block states (10, 20) to the same client block state (1).
     check("{t.set_fallback_for_client(REGISTRY_BLOCK, pairs([(10u32, 1u32), (20u32, 1u32)]))}", "{STATUS_OK}", "many-to-one block fallback")
-    yes(t.has(REGISTRY_BLOCK) and t.is_fallback(REGISTRY_BLOCK) and t.count == 1, "block fallback active")
+    yes(t.has_state_fallbacks() and t.is_fallback(REGISTRY_BLOCK) and not t.has(REGISTRY_BLOCK) and t.count == 0, "block fallback active without masking bijective maps")
     yes(t.block_state_id(10) == some(1u32), "state 10 -> 1")
     yes(t.block_state_id(20) == some(1u32), "state 20 -> 1")
     yes(t.block_state_id(5) == some(5u32), "unmapped state 5 stays 5")
@@ -138,10 +138,11 @@ fn fallback_remapping() {
     check("{t.set_fallback_for_client(REGISTRY_BLOCK, pairs([(10u32, 1u32), (10u32, 2u32)]))}", "{STATUS_BAD_ARGUMENT}", "duplicate server ID")
     check("{t.set_fallback_for_client(REGISTRY_BLOCK, pairs([(10u32, u32.MAX)]))}", "{STATUS_BAD_ARGUMENT}", "client ID out of range")
 
-    // Verify `ClientboundBlockUpdate` remaps both states 10 and 20 to 1.
+    // Verify `ClientboundBlockUpdate` remaps both states 10 and 20 to 1, and `mapped`/`shares_view`/`view_only` stay accurate.
     var con = ConnHooks { handle: 1 }
     con.remap = t.copy()
     let hooks = NetHooks()
+    yes(mapped(con, hooks) and not shares_view(con, hooks) and not view_only(con, hooks), "mapped true, view_only/shares_view false with block fallbacks")
     for state in [10i32, 20i32] {
         let raw = packet(ClientboundBlockUpdate { pos: BlockPos { x: 1, y: 2, z: 3 }, state: state }, State.Play)
         let remapped = client_packet(con, hooks, State.Play, raw, none, none)!
@@ -153,7 +154,7 @@ fn fallback_remapping() {
 
     // Many-to-one fallback on a synced data-driven registry (biome) must NOT break ClientboundRegistryData.
     check("{con.remap.set_fallback_for_client(REGISTRY_BIOME, pairs([(1u32, 0u32), (2u32, 0u32)]))}", "{STATUS_OK}", "many-to-one biome fallback")
-    yes(con.remap.is_fallback(REGISTRY_BIOME) and con.remap.count == 2, "biome fallback active")
+    yes(con.remap.is_fallback(REGISTRY_BIOME) and con.remap.count == 1, "biome fallback active")
     check("{con.remap.apply(REGISTRY_BIOME, 1)} {con.remap.apply(REGISTRY_BIOME, 2)}", "0 0", "biome fallback apply")
     let reg_pkt = packet(
         ClientboundRegistryData {
@@ -169,10 +170,13 @@ fn fallback_remapping() {
     let out_reg = client_packet(con, hooks, State.Configuration, reg_pkt.copy(), none, none)!
     yes(out_reg == reg_pkt, "registry_data skips permutation for many-to-one fallback")
 
-    // Clearing restores count and flags.
-    check("{con.remap.set_fallback_for_client(REGISTRY_BLOCK, [])}", "{STATUS_OK}", "clear block fallback")
+    // Calling bijective `set_for_client(REGISTRY_BLOCK, [])` clears block state fallbacks too.
+    check("{con.remap.set_for_client(RemapTable(), REGISTRY_BLOCK, [])}", "{STATUS_OK}", "registry_remap empty clears block state_fallbacks")
+    yes(not con.remap.has_state_fallbacks() and not con.remap.is_fallback(REGISTRY_BLOCK), "block state_fallbacks cleared by set_for_client")
+
+    // Clearing biome fallback restores count and flags.
     check("{con.remap.set_fallback_for_client(REGISTRY_BIOME, [])}", "{STATUS_OK}", "clear biome fallback")
-    yes(not con.remap.has(REGISTRY_BLOCK) and not con.remap.has(REGISTRY_BIOME) and con.remap.count == 0, "cleared fallbacks")
+    yes(not con.remap.has(REGISTRY_BLOCK) and not con.remap.has(REGISTRY_BIOME) and not con.remap.has_any_fallback() and con.remap.count == 0, "cleared fallbacks")
 }
 
 // ---------------------------------------------------------------------------
@@ -193,8 +197,9 @@ fn host_v1_calls() {
     }
 
     // ConnSnapshot NBT round-trip.
+    let live = connection_handle(0, 1)
     let snap = ConnSnapshot {
-        handle: 77,
+        handle: live.raw,
         protocol: 778,
         server_protocol: PROTOCOL_VERSION,
         server_version: String("26.4.1"),
@@ -210,9 +215,10 @@ fn host_v1_calls() {
         port: 25565,
         peer_ip: String("127.0.0.1"),
         peer_port: 54321,
+        login_ready: true,
     }
     let m = read_nbt_compound(snap.to_nbt_bytes()!)
-    yes(m["handle"] == Tag.Long(77i64) and m["protocol"] == Tag.Int(778i32) and m["server_protocol"] == Tag.Int(PROTOCOL_VERSION), "snapshot header fields")
+    yes(m["handle"] == Tag.Long(i64.wrap(live.raw)) and m["protocol"] == Tag.Int(778i32) and m["server_protocol"] == Tag.Int(PROTOCOL_VERSION), "snapshot header fields")
     yes(m["online_mode"] == Tag.Byte(1i8) and m["translated"] == Tag.Byte(1i8) and m["compressed"] == Tag.Byte(1i8), "snapshot flags")
     yes(m["host"] == Tag.Str(String("play.example.com")) and m["peer_ip"] == Tag.Str(String("127.0.0.1")), "snapshot strings")
 
@@ -220,7 +226,6 @@ fn host_v1_calls() {
     let granted = (1u64 << u64(CAP_RAW_PACKETS)) | (1u64 << u64(CAP_EVENTS))
     let features = (1u64 << u64(FEATURE_CORE)) | (1u64 << u64(FEATURE_RAW_PACKETS)) | (1u64 << u64(FEATURE_ASYNC_IO))
     let current = AbiHandle.make(HANDLE_CONNECTION, 0, 0)
-    let live = connection_handle(0, 1)
 
     // Handshake packet call: connection_translate, connection_info, state read/write, protocol_set, fallback remap.
     var h = HostBox.new(String("refract"), granted, features)
@@ -273,15 +278,84 @@ fn host_v1_calls() {
     check("{host.frame_emit(ftok, current, 2, 0x10, [7u8])}", "{STATUS_BAD_ARGUMENT}", "frame_emit bad direction")
     check("{host.connection_set_encryption(ftok, current, [1u8; 15])}", "{STATUS_BAD_ARGUMENT}", "encryption bad key length")
     check("{host.connection_set_encryption(ftok, current, [1u8; 16])}", "{STATUS_OK}", "encryption 16-byte symmetric key")
-    check("{host.connection_set_encryption(ftok, current, [2u8; 64])}", "{STATUS_OK}", "encryption 64-byte split keys")
+    check("{host.connection_set_encryption(ftok, current, [2u8; 64])}", "{STATUS_WRONG_PHASE}", "duplicate encryption in same invocation rejected")
     check("{host.connection_set_compression(ftok, current, -2)}", "{STATUS_BAD_ARGUMENT}", "compression < -1")
     check("{host.connection_set_compression(ftok, current, 256)}", "{STATUS_OK}", "compression 256")
     check("{host.connection_set_compression(ftok, current, -1)}", "{STATUS_OK}", "compression disable")
     check("{host.connection_login_complete(ftok, current, profile_nbt("Steve", none, none))}", "{STATUS_OK}", "login_complete")
+    check("{host.connection_login_complete(ftok, current, profile_nbt("Steve", none, none))}", "{STATUS_WRONG_PHASE}", "duplicate login_complete in same invocation rejected")
     check("{host.connection_disconnect(ftok, current, nbt_text("bye"))}", "{STATUS_OK}", "connection_disconnect")
     var unused_buf = List<u8>()
     check("{host.connection_info(ftok, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), mut unused_buf)}", "{STATUS_BAD_HANDLE}", "non-connection handle")
     check("{host.connection_info(ftok, connection_handle(1, 2), mut unused_buf)}", "{STATUS_STALE_HANDLE}", "other connection in net call")
+    _ = collect_effects(state_addr, true)
+    h.end()
+
+    // Separate login invocation testing 64-byte split encryption keys and login_ready=false rejection.
+    var b2b = Bindings.empty(none)
+    b2b.plugin = 1
+    b2b.net = NetCall {
+        connection: live.raw,
+        state: PROTOCOL_STATE_LOGIN,
+        kind: CALL_KIND_FRAME,
+        target: frame_target(PROTOCOL_STATE_LOGIN, DIRECTION_SERVERBOUND, 0x56),
+    }
+    var unready_snap = snap.copy()
+    unready_snap.login_ready = false
+    b2b.net_info = some(unready_snap)
+    _ = h.attach(b2b)
+    let ftok2 = h.begin(SCOPE_NET, false, [])
+    check("{host.connection_set_encryption(ftok2, current, [2u8; 64])}", "{STATUS_OK}", "encryption 64-byte split keys")
+    check("{host.connection_login_complete(ftok2, current, profile_nbt("Steve", none, none))}", "{STATUS_WRONG_PHASE}", "login_complete rejected when not in Hello state")
+    _ = collect_effects(state_addr, true)
+    h.end()
+
+    // FRAME_DIRECTION_CLOSED rejects mutating/wire-emitting net calls while allowing read-only info/state reads.
+    var b_closed = Bindings.empty(none)
+    b_closed.plugin = 1
+    b_closed.net = NetCall {
+        connection: live.raw,
+        state: PROTOCOL_STATE_PLAY,
+        kind: CALL_KIND_FRAME,
+        target: frame_target(PROTOCOL_STATE_PLAY, FRAME_DIRECTION_CLOSED, 0),
+    }
+    b_closed.net_info = some(snap.copy())
+    _ = h.attach(b_closed)
+    let ctok = h.begin(SCOPE_NET, false, [])
+    var cbuf = List<u8>()
+    check("{host.connection_info(ctok, current, mut cbuf)}", "{STATUS_OK}", "connection_info allowed in closed notification")
+    check("{host.connection_state_read(ctok, current, mut cbuf)}", "{STATUS_OK}", "connection_state_read allowed in closed notification")
+    check("{host.frame_emit(ctok, current, DIRECTION_CLIENTBOUND, 1, [0u8])}", "{STATUS_WRONG_PHASE}", "frame_emit rejected in closed notification")
+    check("{host.connection_state_write(ctok, current, [1u8])}", "{STATUS_WRONG_PHASE}", "connection_state_write rejected in closed notification")
+    check("{host.connection_protocol_set(ctok, current, 778)}", "{STATUS_WRONG_PHASE}", "connection_protocol_set rejected in closed notification")
+    check("{host.connection_disconnect(ctok, current, nbt_text("x"))}", "{STATUS_WRONG_PHASE}", "connection_disconnect rejected in closed notification")
+    check("{host.connection_set_encryption(ctok, current, [1u8; 16])}", "{STATUS_WRONG_PHASE}", "connection_set_encryption rejected in closed notification")
+    check("{host.connection_set_compression(ctok, current, 256)}", "{STATUS_WRONG_PHASE}", "connection_set_compression rejected in closed notification")
+    check("{host.connection_login_complete(ctok, current, profile_nbt("Steve", none, none))}", "{STATUS_WRONG_PHASE}", "connection_login_complete rejected in closed notification")
+    check("{host.registry_remap_fallback(ctok, current, REGISTRY_BLOCK, [])}", "{STATUS_WRONG_PHASE}", "registry_remap_fallback rejected in closed notification")
+    _ = collect_effects(state_addr, true)
+    h.end()
+
+    // Defensive check: mismatched net_info.handle never leaks another connection's metadata/state.
+    var b_stale = Bindings.empty(none)
+    b_stale.plugin = 1
+    let other_live = connection_handle(2, 5)
+    b_stale.net = NetCall {
+        connection: other_live.raw,
+        state: PROTOCOL_STATE_LOGIN,
+        kind: CALL_KIND_PACKET,
+        target: 0,
+    }
+    var secret_snap = snap.copy()
+    secret_snap.plugin_state.insert(1, [0xDEu8, 0xAD])
+    b_stale.net_info = some(secret_snap)
+    _ = h.attach(b_stale)
+    let stok = h.begin(SCOPE_NET, false, [])
+    var sbuf = List<u8>()
+    check("{host.connection_state_read(stok, current, mut sbuf)}", "{STATUS_OK}", "state read on fresh conn")
+    yes(sbuf.is_empty(), "mismatched net_info does not leak other connection state")
+    check("{host.connection_info(stok, current, mut sbuf)}", "{STATUS_OK}", "info read on fresh conn")
+    yes(read_nbt_compound(sbuf)["handle"] == Tag.Long(i64.wrap(other_live.raw)), "info reports current handle, not stale net_info")
     _ = collect_effects(state_addr, true)
     h.end()
 
@@ -318,6 +392,9 @@ fn host_v1_calls() {
     yes(not gbuf.is_empty(), "global connection_info wrote bytes")
     check("{host.frame_emit(gtok, live, DIRECTION_CLIENTBOUND, 5, [1u8, 2])}", "{STATUS_OK}", "frame_emit in global scope")
     check("{host.connection_state_write(gtok, live, [9u8])}", "{STATUS_OK}", "state_write in global scope")
+    var gstate = List<u8>()
+    check("{host.connection_state_read(gtok, live, mut gstate)}", "{STATUS_OK}", "state_read in global scope")
+    yes(gstate == [9u8], "global same-call state_write visible to state_read")
     check("{host.connection_disconnect(gtok, live, nbt_text("kicked"))}", "{STATUS_OK}", "disconnect in global scope")
     let effects = collect_effects(state_addr, true)
     yes(effects.posts.len() == 3, "3 global posts queued, got {effects.posts.len()}")
@@ -356,6 +433,8 @@ impl NetPlugins for UnitTranslator {
                 _ = out.emit_frame(DIRECTION_CLIENTBOUND, 21, [1u8])
             } else if pid == 11 {
                 _ = out.cancel()
+            } else if pid == 12 {
+                out.failed = true
             }
         }
         _ = connection
@@ -385,10 +464,25 @@ fn net_hooks_translation() {
         _ => panic("expected Dropped"),
     }
 
+    // Any failed CALL_KIND_FRAME must fail closed (`Disabled`), never fall back to untranslated `Pass`.
+    match h.translate_frame_with(mut tr, mut con, PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, 12, [4u8]) {
+        FrameResult.Disabled => {},
+        _ => panic("expected Disabled on frame call failure"),
+    }
+
     h.translate_closed_with(mut tr, con, PROTOCOL_STATE_PLAY)
     let done = tr.take()!
     check("{done.closed_count}", "1", "closed notification fired once")
-    check(done.seen.join("|"), "frame:4:4:0:10:2|frame:4:4:1:11:1|closed:4:4", "frame trace")
+    check(done.seen.join("|"), "frame:4:4:0:10:2|frame:4:4:1:11:1|frame:4:4:1:12:1|closed:4:4", "frame trace")
+
+    // PRIORITY_OBSERVE handshake hook cannot claim connection_translate or mutate connection state.
+    var h_obs = NetHooks()
+    check("{h_obs.intercept_handshake(4, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_OBSERVE)}", "{STATUS_OK}", "observe handshake hook")
+    h_obs.freeze()
+    var tr_obs: UnitTranslator? = some(UnitTranslator())
+    var con_obs = ConnHooks { handle: 56 }
+    _ = h_obs.handshake_with(mut tr_obs, mut con_obs, hs)
+    yes(con_obs.translator == none and not con_obs.plugin_state.contains(4), "observe handshake cannot claim translation or mutate state")
 }
 
 // ---------------------------------------------------------------------------
@@ -815,6 +909,79 @@ fn tcp_own_login_encryption_and_compression() {
 }
 
 // ---------------------------------------------------------------------------
+// 6b. Live TCP: TRANSLATE_FLAG_OWN_LOGIN with enter_configuration = 0 & hot_restart_refused
+// ---------------------------------------------------------------------------
+
+struct OwnLoginAckTranslator {}
+
+impl NetPlugins for OwnLoginAckTranslator {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = plugin
+        _ = connection
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            var r = Reader.new(input.copy())
+            var p = ClientIntention.read(mut r)!
+            p.protocol_version = PROTOCOL_VERSION
+            _ = out.replace(body(p))
+            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN))
+            return out
+        }
+        if kind != CALL_KIND_FRAME { return out }
+        let state = u32.wrap(target & 0xFFu64)
+        let dir = u32.wrap((target >> 8) & 0xFFu64)
+        let pid = u32.wrap(target >> 16)
+        if state == PROTOCOL_STATE_LOGIN and dir == DIRECTION_SERVERBOUND and pid == 0x55 {
+            _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x7A, [9u8])
+            out.frame_ops.push(FrameOp.CompleteLogin(profile_nbt("AckPlayer", none, some(false))))
+        }
+        return out
+    }
+}
+
+fn tcp_own_login_ack_and_hot_restart_refused() {
+    var h = NetHooks()
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    h.plugins = OwnLoginAckTranslator()
+    h.freeze()
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+
+    // Translated connection must refuse in-place socket hot restart (so transfer restart runs instead).
+    yes(rig.server.hot_restart_refused() != none, "hot_restart_refused rejects active translated connection")
+
+    rig.send(packet_bytes(0x55, []))
+    rig.tick(50)
+    let f1 = rig.clients[0].frame() ?? panic("expected custom 0x7A frame")
+    var r1 = Reader.new(f1)
+    check("{r1.varint()!}", "{0x7A}", "0x7A custom login reply")
+
+    // Now send ServerboundLoginAcknowledged: must pass through CALL_KIND_FRAME into Configuration!
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig.tick(50)
+    var saw_finish_cfg = false
+    while let frame = rig.clients[0].frame() {
+        var rd = Reader.new(frame)
+        if rd.varint()! == ClientboundFinishConfiguration.id(State.Configuration) {
+            saw_finish_cfg = true
+        }
+    }
+    yes(saw_finish_cfg, "enter_configuration=0 lets ServerboundLoginAcknowledged pass into Configuration")
+
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    var saw_play = false
+    while let frame = rig.clients[0].frame() {
+        var rd = Reader.new(frame)
+        if rd.varint()! == ClientboundLogin.id(State.Play) {
+            saw_play = true
+        }
+    }
+    yes(saw_play, "enter_configuration=0 transitions cleanly into Play")
+}
+
+// ---------------------------------------------------------------------------
 // 7. Full native Calx 1.3 SDK plugin end-to-end (runs whenever `calx` is available)
 // ---------------------------------------------------------------------------
 
@@ -822,7 +989,7 @@ const NATIVE_TRANSLATOR_SRC: str = #"
 import calcite.{
     AbiError, CALL_KIND_FRAME, CALL_KIND_PACKET, Connection, DIRECTION_CLIENTBOUND,
     DIRECTION_SERVERBOUND, GlobalCtx, NetCtx, PRIORITY_NORMAL, PROTOCOL_STATE_HANDSHAKE,
-    PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK,
+    PROTOCOL_STATE_LOGIN, Player, REGISTRY_BLOCK, RegionCtx,
 }
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, Text, from_bytes, to_bytes}
@@ -859,6 +1026,7 @@ fn read_varint(data: List<u8>, at: mut usize) -> i32 {
 @plugin(id: "refract_e2e")
 pub struct RefractE2e {
     on_ping: OnPing
+    on_join: OnJoin
     wire: WirePart
 }
 
@@ -866,9 +1034,28 @@ pub struct RefractE2e {
 pub fn on_ping(ctx: NetCtx, e: Event) ! AbiError {
     let cfg = try ctx.config_read()
     let proto: u32 = e.get("protocol") ?? 0
+    if proto == 99 {
+        try ctx.connection_disconnect(CURRENT, [])
+        return
+    }
     if proto == 778 {
         try ctx.event_set_field("protocol", to_bytes(Tag.Int(778)))
         try ctx.event_set_field("motd", try Text.plain("cfg:{cfg.trim()}").component(ctx))
+    }
+}
+
+@on("player_join")
+pub fn on_join(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw: i64 = e.get("player") ?? 0
+    let conn = try ctx.player_connection(Player { raw: u64.wrap(raw) })
+    let st = try ctx.connection_state_read(conn)
+    let info_bytes = try ctx.connection_info(conn)
+    if st == [7u8, 8, 9] and not info_bytes.is_empty() {
+        if let ok(Tag.Compound(m)) = from_bytes(info_bytes) {
+            if m.contains("protocol") and m["protocol"] == Tag.Int(778i32) {
+                try ctx.connection_state_write(conn, [9u8, 9])
+            }
+        }
     }
 }
 
@@ -886,6 +1073,13 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
             return
         }
         if proto == 778 {
+            // Verify connection_info during handshake includes real host and port.
+            let hs_info = try net.connection_info(CURRENT)
+            if let ok(Tag.Compound(hm)) = from_bytes(hs_info) {
+                if not hm.contains("host") or hm["host"] != Tag.String(String("localhost")) or not hm.contains("port") or hm["port"] != Tag.Int(25565i32) {
+                    return
+                }
+            }
             var rewritten = List<u8>()
             write_varint(mut rewritten, 779)
             rewritten.extend(rest)
@@ -915,6 +1109,13 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
                     }
                 }
             }
+        }
+        if dir == DIRECTION_SERVERBOUND and state == 4 and pid == 0x7E {
+            let st = try net.connection_state_read(CURRENT)
+            if st == [9u8, 9] {
+                try net.frame_emit(CURRENT, DIRECTION_CLIENTBOUND, 0x7F, [0x99u8])
+            }
+            try net.packet_cancel()
         }
     }
 }
@@ -1004,6 +1205,15 @@ fn native_plugin_sdk_e2e() {
     rig.net.close(rig.clients[0].conn)
     rig.settle()
 
+    // 7a2. Status ping with protocol 99 -> connection_disconnect in net_event closes without sending status JSON.
+    let c1b = rig.net.connect("127.0.0.1", port)!
+    rig.clients = [Client { conn: c1b, codec: Codec.new() }]
+    rig.clients[0].server_conn = some(loopback.accept(rig.net, mut rig.server, rig.now, mut rig.clients))
+    rig.settle()
+    rig.send(packet(ClientIntention { protocol_version: 99, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake))
+    rig.send(packet(ServerboundStatusRequest {}, State.Status))
+    yes(rig.clients[0].closed and rig.clients[0].frame() == none, "connection_disconnect in status_ping closed without status reply")
+
     // 7b. Handshake with protocol 47 -> SDK plugin refuses with custom message.
     let c2 = rig.net.connect("127.0.0.1", port)!
     rig.clients = [Client { conn: c2, codec: Codec.new() }]
@@ -1032,6 +1242,23 @@ fn native_plugin_sdk_e2e() {
     check("{er.varint()!}", "{0x65}", "SDK emitted 0x65")
     yes(er.rest() == [0x42u8], "SDK emitted 0x65 payload")
 
+    // Complete Configuration -> Play so @on("player_join") runs in SCOPE_REGION, reads connection_info
+    // and connection_state_read via conn_snapshots, and updates state to [9, 9] via Post.ConnState!
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig.tick(50)
+    while let _ = rig.clients[0].frame() {}
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    rig.server.flush_plugin_posts()
+    rig.tick(50)
+    while let _ = rig.clients[0].frame() {}
+    rig.send(packet_bytes(0x7E, []))
+    let confirm = rig.clients[0].frame() ?? panic("expected 0x7F proving SCOPE_REGION player_join read conn_snapshots and wrote state")
+    var cr = Reader.new(confirm)
+    check("{cr.varint()!}", "{0x7F}", "0x7F confirm frame")
+    yes(cr.rest() == [0x99u8], "0x7F payload")
+
     if let d = mut rig.server.driver.value {
         d.host.shutdown()
     }
@@ -1045,6 +1272,7 @@ pub fn main() {
     tcp_handshake_disconnect_and_online_778()
     tcp_raw_frame_translation()
     tcp_own_login_encryption_and_compression()
+    tcp_own_login_ack_and_hot_restart_refused()
     native_plugin_sdk_e2e()
     println("ok")
 }

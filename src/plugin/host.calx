@@ -304,6 +304,7 @@ pub struct ConnSnapshot {
     pub port: u16 = 0
     pub peer_ip: String = String()
     pub peer_port: u16 = 0
+    pub login_ready: bool = false
     pub plugin_state: Map<u32, List<u8>> = Map<u32, List<u8>>()
 }
 
@@ -2154,7 +2155,7 @@ impl CoreHost {
         return leave(s, e, status)
     }
 
-    fn resolve_conn_snapshot(self, ctx: CtxToken, connection: AbiHandle) -> (i32, ConnSnapshot?, u64) {
+    fn resolve_conn_snapshot(self, ctx: CtxToken, connection: AbiHandle, read_only: bool = true) -> (i32, ConnSnapshot?, u64) {
         if connection.kind() != HANDLE_CONNECTION {
             return (STATUS_BAD_HANDLE, none, 0u64)
         }
@@ -2164,14 +2165,22 @@ impl CoreHost {
         var live = 0u64
         if let b = s.value.bindings {
             if ctx.scope() == SCOPE_NET {
-                status = b.net.check(connection)
-                if status == STATUS_OK {
-                    if let info = b.net_info {
-                        snap = some(info.copy())
-                    } else {
-                        snap = some(ConnSnapshot { handle: b.net.connection, state: b.net.state })
+                if not read_only and b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) {
+                    status = STATUS_WRONG_PHASE
+                } else {
+                    status = b.net.check(connection)
+                    if status == STATUS_OK {
+                        if let info = b.net_info {
+                            if info.handle == b.net.connection {
+                                snap = some(info.copy())
+                            } else {
+                                snap = some(ConnSnapshot { handle: b.net.connection, state: b.net.state })
+                            }
+                        } else {
+                            snap = some(ConnSnapshot { handle: b.net.connection, state: b.net.state })
+                        }
+                        live = b.net.connection
                     }
-                    live = b.net.connection
                 }
             } else if connection.generation() == 0 {
                 status = STATUS_STALE_HANDLE
@@ -5596,7 +5605,7 @@ impl HostV1 for CoreHost {
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
-        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection)
+        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection, false)
         if rstatus != STATUS_OK { return rstatus }
         let snap = rsnap!
         var s = unsafe { state_at(self.state) }
@@ -5618,16 +5627,26 @@ impl HostV1 for CoreHost {
     }
 
     fn connection_state_read(mut self, ctx: CtxToken, connection: AbiHandle, out: mut List<u8>) -> i32 {
-        let (rstatus, rsnap, _) = self.resolve_conn_snapshot(ctx, connection)
+        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection, true)
         if rstatus != STATUS_OK { return rstatus }
         let snap = rsnap!
         var s = unsafe { state_at(self.state) }
         let plugin = s.value.bindings!.plugin
         var found: List<u8>? = none
-        if ctx.scope() == SCOPE_NET and s.value.effects != 0 {
+        if s.value.effects != 0 {
             let e = s.value.changes()
-            if let written = e.value.actions.state_write {
-                found = some(written.copy())
+            if ctx.scope() == SCOPE_NET {
+                if let written = e.value.actions.state_write {
+                    found = some(written.copy())
+                }
+            } else {
+                for post in e.value.posts {
+                    if let Post.ConnState(p, c, data) = post {
+                        if p == plugin and c == live {
+                            found = some(data.copy())
+                        }
+                    }
+                }
             }
             unsafe { _ = e.into_ptr() }
         }
@@ -5648,7 +5667,7 @@ impl HostV1 for CoreHost {
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
-        let (rstatus, _, live) = self.resolve_conn_snapshot(ctx, connection)
+        let (rstatus, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
         if rstatus != STATUS_OK { return rstatus }
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
@@ -5672,11 +5691,15 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         var status = STATUS_WRONG_PHASE
         if let b = s.value.bindings {
-            status = b.net.check(connection)
-            if status == STATUS_OK {
-                let enc = if let info = b.net_info { info.encrypted } else { false }
-                if b.net.state > PROTOCOL_STATE_LOGIN or enc {
-                    status = STATUS_WRONG_PHASE
+            if b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) {
+                status = STATUS_WRONG_PHASE
+            } else {
+                status = b.net.check(connection)
+                if status == STATUS_OK {
+                    let enc = if let info = b.net_info { info.handle == b.net.connection and info.encrypted } else { false }
+                    if b.net.state > PROTOCOL_STATE_LOGIN or enc {
+                        status = STATUS_WRONG_PHASE
+                    }
                 }
             }
         }
@@ -5691,7 +5714,7 @@ impl HostV1 for CoreHost {
     }
 
     fn connection_info(mut self, ctx: CtxToken, connection: AbiHandle, out: mut List<u8>) -> i32 {
-        let (rstatus, rsnap, _) = self.resolve_conn_snapshot(ctx, connection)
+        let (rstatus, rsnap, _) = self.resolve_conn_snapshot(ctx, connection, true)
         if rstatus != STATUS_OK { return rstatus }
         var snap = rsnap!
         if ctx.scope() == SCOPE_NET {
@@ -5730,7 +5753,7 @@ impl HostV1 for CoreHost {
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
-        let (rstatus, _, live) = self.resolve_conn_snapshot(ctx, connection)
+        let (rstatus, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
         if rstatus != STATUS_OK { return rstatus }
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
@@ -5751,7 +5774,7 @@ impl HostV1 for CoreHost {
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
-        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection)
+        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection, false)
         if rstatus != STATUS_OK { return rstatus }
         let snap = rsnap!
         var s = unsafe { state_at(self.state) }
@@ -5760,6 +5783,21 @@ impl HostV1 for CoreHost {
         var status = if snap.translator == some(plugin) { STATUS_OK } else { STATUS_DENIED }
         if status == STATUS_OK and (snap.state != PROTOCOL_STATE_LOGIN or snap.encrypted) {
             status = STATUS_WRONG_PHASE
+        }
+        if status == STATUS_OK {
+            var already = false
+            if ctx.scope() == SCOPE_NET {
+                for op in e.value.actions.frame_ops {
+                    if let FrameOp.SetEncryption(_, _, _, _) = op { already = true }
+                }
+            } else {
+                for post in e.value.posts {
+                    if let Post.SetEncryption(_, c, _, _, _, _) = post {
+                        if c == live { already = true }
+                    }
+                }
+            }
+            if already { status = STATUS_WRONG_PHASE }
         }
         if status == STATUS_OK and not s.value.reserve(64) {
             status = STATUS_BUDGET_EXCEEDED
@@ -5784,7 +5822,7 @@ impl HostV1 for CoreHost {
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
-        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection)
+        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection, false)
         if rstatus != STATUS_OK { return rstatus }
         let snap = rsnap!
         var s = unsafe { state_at(self.state) }
@@ -5811,15 +5849,30 @@ impl HostV1 for CoreHost {
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
-        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection)
+        let (rstatus, rsnap, live) = self.resolve_conn_snapshot(ctx, connection, false)
         if rstatus != STATUS_OK { return rstatus }
         let snap = rsnap!
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let plugin = s.value.bindings!.plugin
         var status = if snap.translator == some(plugin) and (snap.translate_flags & TRANSLATE_FLAG_OWN_LOGIN) != 0 { STATUS_OK } else { STATUS_DENIED }
-        if status == STATUS_OK and snap.state != PROTOCOL_STATE_LOGIN {
+        if status == STATUS_OK and (snap.state != PROTOCOL_STATE_LOGIN or not snap.login_ready) {
             status = STATUS_WRONG_PHASE
+        }
+        if status == STATUS_OK {
+            var already = false
+            if ctx.scope() == SCOPE_NET {
+                for op in e.value.actions.frame_ops {
+                    if let FrameOp.CompleteLogin(_) = op { already = true }
+                }
+            } else {
+                for post in e.value.posts {
+                    if let Post.LoginComplete(_, c, _) = post {
+                        if c == live { already = true }
+                    }
+                }
+            }
+            if already { status = STATUS_WRONG_PHASE }
         }
         if status == STATUS_OK and not s.value.reserve(profile.len()) {
             status = STATUS_BUDGET_EXCEEDED
@@ -5839,7 +5892,11 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(mapping.len()) { return exhausted(s) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
-        var status = net.check(connection)
+        var status = if net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) {
+            STATUS_WRONG_PHASE
+        } else {
+            net.check(connection)
+        }
         if status == STATUS_OK {
             status = e.value.actions.remap_fallback(registry, mapping)
         }
