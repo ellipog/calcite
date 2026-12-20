@@ -31,11 +31,12 @@ module world.entities
 import world.hopper_reach.{HopperWorld, ReachedBox, ReachedItem, Shearable, Wearer}
 import math.mth.{RAD_TO_DEG, floor, table_atan2, table_cos, table_sin, wrap_degrees}
 import nbt.tag.{MAX_DEPTH, Tag}
+import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
-import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, push_between}
+import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, insecure_uuid, push_between}
 import chat.component.{Component}
 import world.combat.{Blame}
 import server.log.{Entry}
@@ -2820,7 +2821,7 @@ impl Entities {
     }
 
     pub fn can_use_compact_falling(self) -> bool {
-        return self.width == 1 and not self.has_mobs() and not self.check_entities
+        return self.width == 1 and not self.check_entities
     }
 
     pub fn compact_falling_live_accessible(self) -> usize {
@@ -2965,6 +2966,21 @@ impl Entities {
     }
 
     /// Whether any live compact falling block resides in chunk `(cx, cz)`.
+    pub fn compact_has_uuid(self, uuid: (i64, i64)) -> bool {
+        if self.compact_live == 0usize {
+            return false
+        }
+        for cf in self.compact_falling {
+            if cf.alive {
+                var rng = LegacyRandom.new(cf.seed)
+                if insecure_uuid(mut rng) == uuid {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     pub fn has_compact_in_chunk(self, cx: i32, cz: i32) -> bool {
         if self.compact_live == 0usize {
             return false
@@ -5025,6 +5041,19 @@ impl Entities {
                             if box.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                                 return false
                             }
+                        }
+                    }
+                }
+            }
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive {
+                    let fx = f64(cf.bx) + 0.5
+                    let fz = f64(cf.bz) + 0.5
+                    if fx - 0.49 < b.max_x and fx + 0.49 > b.min_x and cf.y < b.max_y and cf.y + 0.98 > b.min_y and fz - 0.49 < b.max_z and fz + 0.49 > b.min_z {
+                        if self.chunk_accessible(ChunkPos { x: cf.bx >> 4, z: cf.bz >> 4 }.pack()) {
+                            return false
                         }
                     }
                 }
@@ -13921,6 +13950,17 @@ impl Entities {
         if not self.found(b, except, 2047 | KNOTS | FANGS | BOLTS | FALLING | BOATS | CARTS | HANGING | OMENS | PROPS).is_empty() {
             return true
         }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != except {
+                    let fx = f64(cf.bx) + 0.5
+                    let fz = f64(cf.bz) + 0.5
+                    if fx - 0.49 < b.max_x and fx + 0.49 > b.min_x and cf.y < b.max_y and cf.y + 0.98 > b.min_y and fz - 0.49 < b.max_z and fz + 0.49 > b.min_z {
+                        return true
+                    }
+                }
+            }
+        }
         return not self.parts_reached(b, except).is_empty()
     }
 
@@ -15117,6 +15157,17 @@ impl Entities {
                     }
                 },
                 _ => all += 1,
+            }
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != id {
+                    let fx = f64(cf.bx) + 0.5
+                    let fz = f64(cf.bz) + 0.5
+                    if fx - 0.49 < b.max_x and fx + 0.49 > b.min_x and cf.y < b.max_y and cf.y + 0.98 > b.min_y and fz - 0.49 < b.max_z and fz + 0.49 > b.min_z {
+                        all += 1
+                    }
+                }
             }
         }
         all += i32.wrap(self.parts_reached(b, id).len())
@@ -16775,7 +16826,9 @@ impl Entities {
         var floor0_ok = false
         var floor1_st: u32 = u32.MAX
         var floor1_ok = false
-        let allow_land = can_fast_land and self.mob_ids.is_empty()
+        let allow_land = can_fast_land
+        let has_mobs_here = not self.mob_ids.is_empty()
+        let nav_spheres = if allow_land and has_mobs_here { self.nav_spheres_conservative() } else { List<(f64, f64, f64, f64)>() }
         let max_y = self.max_y
         while self.compact_cursor < self.compact_end {
             let idx = self.compact_cursor
@@ -16876,25 +16929,49 @@ impl Entities {
                         ok_f
                     }
                     if floor_ok {
-                        let (placed_ok, dirty_lv) = blocks.fast_land_block(f, bx, land_y, bz, st)
-                        if placed_ok {
-                            let vmask = self.compact_falling[idx].viewers
-                            if vmask != 0u64 {
-                                self.compact_removed.push((self.compact_falling[idx].id, bx, land_y, bz, st, vmask))
-                                self.compact_falling[idx].viewers = 0u64
+                        var hit_nav = false
+                        if not nav_spheres.is_empty() {
+                            let nfx = f64(bx) + 0.5
+                            let nfy = f64(land_y) + 0.5
+                            let nfz = f64(bz) + 0.5
+                            for (mx, my, mz, r_sq) in nav_spheres {
+                                let ndx = nfx - mx
+                                let ndy = nfy - my
+                                let ndz = nfz - mz
+                                if ndx * ndx + ndy * ndy + ndz * ndz < r_sq {
+                                    hit_nav = true
+                                    break
+                                }
                             }
-                            self.compact_falling[idx].alive = false
-                            self.compact_live -= 1usize
-                            self.compact_cursor += 1
-                            if not self.fell_away.is_empty() {
-                                self.fell_away.clear()
+                        }
+                        if not hit_nav {
+                            let (placed_ok, dirty_lv) = blocks.fast_land_block(f, bx, land_y, bz, st)
+                            if placed_ok {
+                                if has_mobs_here {
+                                    if let cache = mut self.path_types {
+                                        if not cache.is_empty() {
+                                            cache.invalidate(bx, land_y, bz)
+                                        }
+                                    }
+                                }
+                                let vmask = self.compact_falling[idx].viewers
+                                if vmask != 0u64 {
+                                    self.compact_removed.push((self.compact_falling[idx].id, bx, land_y, bz, st, vmask))
+                                    self.compact_falling[idx].viewers = 0u64
+                                }
+                                self.compact_falling[idx].alive = false
+                                self.compact_live -= 1usize
+                                self.compact_cursor += 1
+                                if not self.fell_away.is_empty() {
+                                    self.fell_away.clear()
+                                }
+                                ran += 1
+                                if dirty_lv {
+                                    land_dirty = true
+                                    break
+                                }
+                                continue
                             }
-                            ran += 1
-                            if dirty_lv {
-                                land_dirty = true
-                                break
-                            }
-                            continue
                         }
                     }
                 }
@@ -17375,7 +17452,7 @@ impl Entities {
             near_y: if self.near_players_ready { self.near_players_y.copy() } else { List<f64>() },
             near_z: if self.near_players_ready { self.near_players_z.copy() } else { List<f64>() },
         }
-        if max_lanes <= 1usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
+        if max_lanes <= 1usize or self.compact_live > 0usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
             return (0usize, empty_cfg)
         }
         self.iso_non_iso_cells.clear()
@@ -23610,6 +23687,25 @@ impl Entities {
         mob.set_nav_recompute_state_for_test(last_recompute, delayed)
         self.give_back_mob(mob)
         return ok_move
+    }
+
+    fn nav_spheres_conservative(self) -> List<(f64, f64, f64, f64)> {
+        var spheres = List<(f64, f64, f64, f64)>()
+        if not self.mob_ids.is_empty() {
+            for id in self.mob_ids {
+                if let idx = self.at.get(id) {
+                    if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
+                        if let Entity.Mob(__mb) = slot.value {
+                            let mob = __mb.value else panic("empty mob")
+                            if let sp = mob.nav_recompute_sphere() {
+                                spheres.push(sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return spheres
     }
 
     /// Collects the active `shouldRecomputePath` spheres `(mx, my, mz, r_sq)` for all non-delayed
