@@ -7,7 +7,7 @@ import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar}
 import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
-import plugin.abi_v1.{EVENT_TICK_START, LOG_LEVEL_WARN, SCOPE_GLOBAL}
+import plugin.abi_v1.{EVENT_TICK_START, LOG_LEVEL_WARN, SCOPE_GLOBAL, WORLDGEN_STAGE_TERRAIN}
 import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -28,6 +28,7 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read_text, remove_dir, remove_dir_all, rename, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
+import std.plugin.{Heap, memory}
 import std.pool.{set_workers, workers as pool_workers}
 import std.process.{Command, Stdio, current_exe}
 import std.thread.{sleep}
@@ -53,6 +54,7 @@ import worldgen.pieces.{Start}
 import worldgen.sampler.{Context, sample}
 import worldgen.structures.{Rings}
 import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, RecordedStarts, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_recorded_starts, encode_terrain}
+import worldgen.worker_cache
 
 // Marks the first blocks of the section at Y 304, the second with two more than the dimension
 // type's ID, and sets a biome cell there, logs at the chunks the waves ask for, and fails:
@@ -750,18 +752,21 @@ const WORKER_CACHE: str = #"
 import calcite.abi
 import calcite.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_STAGE}
 import std.bytes.{u32_le}
+import std.registration
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
     if abi.worldgen_claim(ctx, "*", 1, 0, 4, mut claim) != 0 { return -1 }
     if abi.provider_claim_ops(ctx, claim, 17) >= 0 { return -1 }
+    if not registration.set(1, 42) { return -1 }
     return abi.provider_claim_ops(ctx, claim, 25)
 }
 
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
     var input = List<u8>()
+    if registration.get(1) != some(42i64) { return -1 }
     if abi.invocation_input(ctx, mut input) != i32.wrap(len) or len < 4 { return -1 }
     let op = u32_le(input, 0)
     if op == PROVIDER_WORLDGEN_OP_INIT {
@@ -784,6 +789,28 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
     return abi.worldgen_section_write(ctx, 19, section)
 }
 "#
+
+fn worker_cache_store_pressure(world: World, dir: String, builds: Builds, wasm: String) {
+    if os() != "linux" { return }
+    var host = wasm_host(world, "{dir}/cache-store-pressure", builds, wasm, "ridge_worker_cache", false, true)
+    let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+    let table = world.ctx.table.copy()
+    let source = Chunk.new(table, -64, 24, 0)
+    var occupied = List<Heap>()
+    for _ in memory().1..1023usize { occupied.push(Heap.new(1048576)) }
+    worker_cache.begin()
+    for x in 0..2 {
+        var chunk = source.copy()
+        var vanilla = true
+        let TerrainResult.Replaced(id) = hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, x, 0, table, source, mut chunk, mut vanilla, none, none) else panic("one free slot did not suffice for WASM init and stage")
+        assert(id == "ridge" and not vanilla)
+        assert(chunk.block(0, 304, 0) == 3)
+        if x == 0 { _ = occupied.pop() }
+    }
+    worker_cache.end(false)
+    occupied.clear()
+    host.shutdown()
+}
 
 fn worker_cache_chunks(world: World, dir: String, builds: Builds, wasm: String?) -> Map<i64, Chunk> {
     let name = "ridge_worker_cache"
@@ -2848,6 +2875,7 @@ pub fn run_replay_stages_wasm() {
     if let (dir, builds) = child_builds([("ridge", String(WORKER_CACHE))]) {
         let native_cache = worker_cache_chunks(make_world_only(), dir, builds, none)
         if let wasm = wasm_builds(dir, builds, stages) {
+            worker_cache_store_pressure(make_world_only(), dir, builds, wasm)
             let wasm_cache = worker_cache_chunks(make_world_only(), dir, builds, some(wasm.copy()))
             for (pos, chunk) in native_cache { same(chunk, wasm_cache[pos], "native and WASM worker cache") }
             live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))
