@@ -381,3 +381,45 @@ int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | 相对文件名。 |
 
 结果： `u64`. 以字节为单位的文件大小。
+
+## brain_sensor_edit
+
+按名称移除或调整使用 Brain 的生物类型的原生传感器。按注册顺序应用编辑。没有匹配项或目标位置越界时，不修改该 Brain。不支持目标驱动的类型。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 228 | 1.5 | global, 仅加载阶段 | `providers` | `providers` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `target` | `str` | 生物类型，例如 `minecraft:villager`。 |
+| `sensor` | `str` | 原生传感器名称，例如 `nearest_living_entities`。 |
+| `order` | `i32` | 传感器列表中从 0 开始的目标位置，或用 -1 移除。 |
+
+成功时返回 0。
+
+## brain_behavior_edit
+
+按名称移除或调整使用 Brain 的生物类型的某个活动中的原生行为。按注册顺序应用编辑。没有匹配项或目标位置越界时，不修改该 Brain。不支持目标驱动的类型。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 229 | 1.5 | global, 仅加载阶段 | `providers` | `providers` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `target` | `str` | 生物类型，例如 `minecraft:villager`。 |
+| `activity` | `str` | 原生活动名称，例如 `core`。 |
+| `behavior` | `str` | 原生行为名称，例如 `move_to_target`。 |
+| `occurrence` | `u32` | 该名称在活动中的出现序号，从 0 开始。 |
+| `order` | `i32` | 活动中从 0 开始的目标位置，或用 -1 移除。 |
+
+成功时返回 0。

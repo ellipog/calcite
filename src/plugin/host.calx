@@ -82,7 +82,8 @@ import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
-import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, goal_driven, queue_order, species_named}
+import world.brain.{BrainEdit}
+import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, brain_driven, goal_driven, queue_order, species_named}
 import world.states.{ExtraBlock, StateCodec}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
@@ -241,6 +242,7 @@ pub struct Registration {
     /// The goal edits of every plugin enabled before it, then its own, in the order they were
     /// made (CAL-1853).
     pub goals: List<GoalEditReg> = List<GoalEditReg>()
+    pub brains: List<(u32, i32, BrainEdit)> = []
     /// The path edits of every plugin enabled before it, then its own, as `goals` (CAL-2138).
     pub paths: List<PathEditReg> = List<PathEditReg>()
     pub permission_priority: i32? = none
@@ -1359,6 +1361,7 @@ pub struct Bindings {
     /// The enabled plugins' goal edits, in load order, then each plugin's in call order
     /// (CAL-1853).
     pub goal_edits: Shared<List<GoalEditReg>> = Shared(List<GoalEditReg>())
+    pub brain_edits: Shared<List<(u32, i32, BrainEdit)>> = Shared([])
     /// The enabled plugins' path edits, in the same order (CAL-2138).
     pub path_edits: Shared<List<PathEditReg>> = Shared(List<PathEditReg>())
     pub plugin: u32
@@ -1512,6 +1515,7 @@ impl Bindings {
         }
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
+        self.brain_edits = Shared(registration.brains)
         self.path_edits = Shared(registration.paths)
         if registration.auth_claimed {
             self.auth_owner = some(self.plugin)
@@ -1549,6 +1553,16 @@ impl Bindings {
         }
         if dropped { self.goal_edits = Shared(kept) }
         return dropped
+    }
+
+    pub fn drop_brain_edits(mut self, plugin: u32) -> bool {
+        var kept = List<(u32, i32, BrainEdit)>()
+        for (p, species, edit) in self.brain_edits.value {
+            if p != plugin { kept.push((p, species, edit.copy())) }
+        }
+        if kept.len() == self.brain_edits.value.len() { return false }
+        self.brain_edits = Shared(kept)
+        return true
     }
 
     pub fn net_hooks(self) -> NetHooks {
@@ -1746,7 +1760,7 @@ impl CoreState {
         var e = self.changes()
         if e.value.load == none {
             let b = self.bindings else panic("registration outside plugin dispatch")
-            var reg = Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), paths: b.path_edits.value.copy() }
+            var reg = Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), brains: b.brain_edits.value.copy(), paths: b.path_edits.value.copy() }
             if b.check_reload {
                 reg.custom.check_reload(append: b.append_reload)
                 reg.hooks.check_reload()
@@ -3255,6 +3269,23 @@ impl CoreHost {
         return (leave(s, e, STATUS_OK), given)
     }
 
+    fn brain_edit(self, ctx: CtxToken, target: String, edit: own BrainEdit, bytes: usize) -> i32 {
+        if self.features & (1u64 << FEATURE_PROVIDERS) == 0 { return STATUS_UNSUPPORTED }
+        if not valid_target(target) or target == "*" { return STATUS_BAD_ARGUMENT }
+        let species = species_named(target) else return STATUS_UNSUPPORTED
+        if not brain_driven(species) { return STATUS_UNSUPPORTED }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(bytes + 24) { return exhausted(s) }
+        var e = s.value.registration()
+        if let reg = mut e.value.load { reg.brains.push((plugin, species, edit)) }
+        return leave(s, e, STATUS_OK)
+    }
+
     // A path edit kept with the plugin's load registration, `edit` for its plugin's (CAL-2138), as
     // a goal edit is: a block state's of a state some block has, custom blocks' as numbered so
     // far.
@@ -4354,7 +4385,7 @@ impl HostV1 for CoreHost {
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) or key == "*" { return STATUS_UNSUPPORTED }
             let species = species_named(key) else return STATUS_UNSUPPORTED
-            if not goal_driven(species) { return STATUS_UNSUPPORTED }
+            if not goal_driven(species) and not brain_driven(species) { return STATUS_UNSUPPORTED }
         } else if auth and key == "local:identity" {
             if mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
         } else if mode != PROVIDER_MODE_REPLACE or (if worldgen { not valid_target(key) } else { key != "*" }) {
@@ -4504,6 +4535,16 @@ impl HostV1 for CoreHost {
         if priority < -1 { return STATUS_BAD_ARGUMENT }
         let (status, _) = self.goal_edit(ctx, GoalEditReg { plugin: 0, target: target.copy(), targets: selector == GOAL_SELECTOR_TARGETS, kind: GOAL_EDIT_REMOVE, name: goal.copy(), priority: priority }, selector)
         return status
+    }
+
+    fn brain_sensor_edit(mut self, ctx: CtxToken, target: String, sensor: String, order: i32) -> i32 {
+        if order < -1 or sensor.is_empty() { return STATUS_BAD_ARGUMENT }
+        return self.brain_edit(ctx, target, BrainEdit.Sensor(sensor.copy(), order), sensor.len())
+    }
+
+    fn brain_behavior_edit(mut self, ctx: CtxToken, target: String, activity: String, behavior: String, occurrence: u32, order: i32) -> i32 {
+        if order < -1 or activity.is_empty() or behavior.is_empty() { return STATUS_BAD_ARGUMENT }
+        return self.brain_edit(ctx, target, BrainEdit.Behavior(activity.copy(), behavior.copy(), occurrence, order), activity.len() + behavior.len())
     }
 
     fn goal_move(mut self, ctx: CtxToken, target: String, selector: u32, goal: String, priority: i32, to: i32) -> i32 {
