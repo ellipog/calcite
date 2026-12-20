@@ -66,7 +66,7 @@ import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
@@ -2029,6 +2029,7 @@ struct LentLevels {
     at: u64
     count: usize
     first: usize = 0
+    unloading: ChunkPos? = none
     active: (usize, u64)? = none
 }
 
@@ -2075,10 +2076,15 @@ impl LentWorlds for LentLevels {
 
     fn full(self, dim: usize, cx: i32, cz: i32) -> bool {
         let lent = self.level(dim) else return false
+        if self.unloading == some(ChunkPos { x: cx, z: cz }) { return true }
         let level = unsafe { level_at(lent.at) }
         let full = level.value.full(ChunkPos { x: cx, z: cz })
         unsafe { _ = level.into_ptr() }
         return full
+    }
+
+    fn writable(self, dim: usize, cx: i32, cz: i32) -> bool {
+        return self.unloading != some(ChunkPos { x: cx, z: cz }) and self.full(dim, cx, cz)
     }
 
     fn states(self, dim: usize) -> u32 {
@@ -2146,7 +2152,8 @@ impl LentWorlds for LentLevels {
     fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
         let lent = self.level(dim) else return none
         let level = unsafe { level_at(lent.at) }
-        let nbt = level.value.plugin_chunk_nbt(ChunkPos { x: cx, z: cz })
+        let pos = ChunkPos { x: cx, z: cz }
+        let nbt = level.value.plugin_chunk_nbt(pos, self.unloading == some(pos))
         unsafe { _ = level.into_ptr() }
         return nbt
     }
@@ -2517,6 +2524,62 @@ fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: Block
     let edited = outcome.fields else return proposed
     let Tag.Int(power) = edited["new_power"] else return proposed
     return power.max(0).min(15)
+}
+
+struct ChunkEventFrame {
+    at: u64
+    dim: usize
+    worlds: Shared<List<(u64, String)>>
+    owners: Shared<Owners>
+}
+
+impl ChunkEventFrame {
+    fn tick_unload(self, level: mut Level, link: mut Link, budget: (Instant, u64)?) {
+        level.tick_unload_with(budget, true, |here, pos| self.dispatch(here, pos, none, mut link))
+    }
+
+    fn save_all_flush(self, level: mut Level, link: mut Link) {
+        level.save_all_flush_with(true, |here, pos| self.dispatch(here, pos, none, mut link))
+    }
+
+    fn take_full_changes(self, level: mut Level, link: mut Link) -> List<(ChunkPos, FullChange)> {
+        return level.take_full_changes_with(true, |here, pos, fresh| self.dispatch(here, pos, some(fresh), mut link))
+    }
+
+    fn dispatch(self, here: u64, pos: ChunkPos, generated: bool?, link: mut Link) {
+        let region = self.owners.value.of(self.dim, pos.x, pos.z)
+        if region == GLOBAL { return }
+        let (world, name) = self.worlds.value[self.dim]
+        if world == 0 { return }
+        var driver = unsafe { driver_at(self.at) }
+        if let d = mut driver.value {
+            dispatch_chunk_event(mut d.host, self, here, region, world, name, pos, generated, mut link)
+        }
+        unsafe { _ = driver.into_ptr() }
+    }
+}
+
+fn dispatch_chunk_event(host: mut PluginHost, frame: ChunkEventFrame, here: u64, region: u32, world: u64, name: String, pos: ChunkPos, generated: bool?, link: mut Link) {
+    let event = if generated == none { EVENT_CHUNK_UNLOAD } else { EVENT_CHUNK_LOAD }
+    if not host.listens(event) or host.bindings.service_ctx != 0 { return }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    if let fresh = generated { fields.insert(String("generated"), Tag.Byte(if fresh { 1 } else { 0 })) }
+    let ok(input) = frame_event(fields) else return
+    let client = host.client
+    host.client = 0
+    host.bindings.region = region
+    host.bindings.region_world = world
+    host.bindings.worlds = some(frame.worlds.copy())
+    host.bindings.owners = some(frame.owners.copy())
+    host.bindings.levels = some(LentLevels { at: here, count: 1, first: frame.dim, unloading: if generated == none { some(pos) } else { none } })
+    if generated == none {
+        host.dispatch_chunk_event(EVENT_CHUNK_UNLOAD, input, name, pos.x, pos.z, mut link)
+    } else {
+        host.dispatch_chunk_event(EVENT_CHUNK_LOAD, input, name, pos.x, pos.z, mut link)
+    }
+    unbind_mob_ai(mut host)
+    host.client = client
 }
 
 // The network's plugin driver, the value of its box at `addr`, borrowed where it is, which the
@@ -13395,7 +13458,7 @@ impl Network {
                 self.entity_drops(d)
                 let who = FLUSH_WAITS - i32.wrap(d)
                 self.light_waits_from_log(d, who)
-                self.levels[d].save_all_flush()
+                self.save_chunks_flush(d)
                 self.light_waits_back(d)
                 self.light_waits_taken(d, who, "as a flush saved")
                 self.save_all_entity_chunks(d)
@@ -18769,7 +18832,13 @@ impl Network {
         self.levels[d].tick_pois()
         let p_unld_0 = self.profiler.clock_ns()
         self.profiler.add_chunk_sub(d, CHUNK_SUB_POIS, p_unld_0 - p_poi_0)
-        self.levels[d].tick_unload(self.unload_budget)
+        if self.chunk_plugins_listen(EVENT_CHUNK_UNLOAD) {
+            let frame = self.chunk_event_frame(d)
+            frame.tick_unload(mut self.levels[d], mut self.link, self.unload_budget)
+            self.queue_plugin_writes()
+        } else {
+            self.levels[d].tick_unload(self.unload_budget)
+        }
         let p_esave_0 = self.profiler.clock_ns()
         self.profiler.add_chunk_sub(d, CHUNK_SUB_UNLOAD, p_esave_0 - p_unld_0)
         // The chunks changed in play saved soon after, as `processUnloads` ends with
@@ -31499,6 +31568,7 @@ impl Network {
         // (CAL-1737) is recorded, and a replay forces it: a host replacing another carries on
         // with its verdicts and its tape.
         var next = host
+        next.start_chunk_events(mut self.link)
         next.bindings.world_borders = some(self.plugin_border_view())
         let (world_clocks, world_weather) = self.plugin_world_features()
         next.bindings.world_clocks = some(world_clocks)
@@ -33725,6 +33795,25 @@ impl Network {
         return d.host.listens(event)
     }
 
+    fn chunk_event_frame(mut self, dim: usize) -> ChunkEventFrame {
+        let at = self.driver_at()
+        return ChunkEventFrame { at: at, dim: dim, worlds: Shared(self.plugin_worlds()), owners: Shared(self.regions.entity_owners.copy()) }
+    }
+
+    fn chunk_plugins_listen(self, event: u32) -> bool {
+        return self.plugins_listen(event) and self.link.allows_chunk_events()
+    }
+
+    fn save_chunks_flush(mut self, d: usize) {
+        if not self.chunk_plugins_listen(EVENT_CHUNK_UNLOAD) {
+            self.levels[d].save_all_flush()
+            return
+        }
+        let frame = self.chunk_event_frame(d)
+        frame.save_all_flush(mut self.levels[d], mut self.link)
+        self.queue_plugin_writes()
+    }
+
     // Says whose packet the plugins' net calls that follow are for, `plugin_client`'s, which they
     // run on the budget for clients for; 0 for the server's own (CAL-2019).
     fn swap_plugins_client(mut self, client: u64) -> u64 {
@@ -35268,6 +35357,7 @@ impl Network {
         // entities as they are now, for the hits after it in the tick (CAL-2186).
         self.frame_combat()
         self.hooks = self.driver.value!.host.hooks
+        if let d = mut self.driver.value { d.host.start_chunk_events(mut self.link) }
         // The rest of the barrier calls the claims of the plugins now in place (CAL-2203).
         self.reframe_rules()
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
@@ -83074,7 +83164,14 @@ impl Network {
                 self.pair_opened(d, pos)
             }
         }
-        let changes = self.levels[d].take_full_changes()
+        let changes = if self.levels_ready and self.chunk_plugins_listen(EVENT_CHUNK_LOAD) {
+            let frame = self.chunk_event_frame(d)
+            let changes = frame.take_full_changes(mut self.levels[d], mut self.link)
+            self.queue_plugin_writes()
+            changes
+        } else {
+            self.levels[d].take_full_changes()
+        }
         // The run that came to be full, each with the reach its promotion waits for, whose
         // entities are tracked in the order they're promoted once it's all added (CAL-1387), and
         // the wave that ranked it (CAL-1392).
@@ -130638,6 +130735,12 @@ impl Network {
 
     pub fn chunk_full_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
         return self.levels[d].full(ChunkPos { x: cx, z: cz })
+    }
+
+    pub fn chunk_lifecycle_for_test(self, d: usize, cx: i32, cz: i32) -> (u32, bool, bool) {
+        let k = ChunkPos { x: cx, z: cz }.pack()
+        let held = self.levels[d].dm.holder(k) != none or self.levels[d].dm.unloading(k) != none
+        return (self.regions.entity_owners.of(d, cx, cz), self.levels[d].is_told_full(k), held)
     }
 
     /// The packet of the chunk at `cx`, `cz` in level `d` with the server's own IDs, which a client

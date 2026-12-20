@@ -30,8 +30,9 @@ import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATU
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK_CHECK}
+import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
-import plugin.async_io.{Completion, IoTape}
+import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
@@ -55,6 +56,7 @@ import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
+import std.net.{Net}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
@@ -2833,6 +2835,65 @@ fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
 }
 
 @test
+fn chunk_event_handles_after_restart() {
+    var tape = LiveInputs {}
+    var old = PluginHost.empty()
+    old.open_services(mut tape)
+    old.load_order.push(String("chunks"))
+    _ = old.hooks.add(EVENT_CHUNK_LOAD)
+    let persistent = if let s = mut old.services {
+        s.value.remember_chunk(String("minecraft:overworld"), 4, 5)!
+    } else { panic("missing old services") }
+    let before = old.carry_services()!.encode()
+    var recorded = MemoryTape.recording()
+    old.start_chunk_events(mut recorded)
+    old.start_chunk_events(mut recorded)
+    assert(recorded.kept.len() == 1 and recorded.kept[0].len() == 4, "one epoch per host")
+    let expired = if let s = mut old.services {
+        let handle = s.value.begin_chunk_event((String("minecraft:overworld"), 4, 5), mut recorded)!
+        s.value.end_chunk_event()
+        handle
+    } else { panic("missing old services") }
+    let bytes = old.carry_services()!.encode()
+    old.load_order.clear()
+    assert(bytes[0] == 7 and bytes == before, "event handles must not change the v7 handoff")
+
+    var replay = PluginHost.empty()
+    replay.open_services(mut tape)
+    _ = replay.hooks.add(EVENT_CHUNK_LOAD)
+    var playback = MemoryTape.replaying(recorded.kept.copy())
+    replay.start_chunk_events(mut playback)
+    let replayed = mut replay.services else panic("missing replay services")
+    assert(replayed.value.begin_chunk_event((String("minecraft:overworld"), 4, 5), mut playback)!.raw == expired.raw)
+    replayed.value.end_chunk_event()
+
+    var restarted = PluginHost.empty()
+    restarted.settings.carried = some(Carried.decode(bytes)!)
+    restarted.open_services(mut tape)
+    _ = restarted.hooks.add(EVENT_CHUNK_LOAD)
+    var different = recorded.kept[0].copy()
+    different[0] ^= 1
+    var restart_tape = MemoryTape.replaying([different])
+    restarted.start_chunk_events(mut restart_tape)
+    let s = mut restarted.services else panic("missing restarted services")
+    let active = s.value.begin_chunk_event((String("minecraft:overworld"), 6, 7), mut restart_tape)!
+    assert(s.value.chunk_location(expired) == none, "expired event handle resolved after restart")
+    assert(s.value.chunk_location(active) == some((String("minecraft:overworld"), 6, 7)))
+    assert(s.value.chunk_location(persistent) == some((String("minecraft:overworld"), 4, 5)))
+    s.value.end_chunk_event()
+}
+
+@test
+fn no_chunk_epoch_without_plugins() {
+    let net = Net.new()!
+    var before = Link.record(net)
+    var after = Link.record(net)
+    var host = PluginHost.empty()
+    host.start_chunk_events(mut after)
+    assert(after.take_log() == before.take_log(), "zero-plugin input log gained an epoch")
+}
+
+@test
 fn provider_conflict_ops() {
     let target = String("minecraft:stone")
     let first = 1u32
@@ -4954,9 +5015,9 @@ impl PluginHost {
         let ok(input) = frame_event(fields) else return
         let notice = some(PluginNotice { subject: subject, before: before, loading: loading })
         if change == PluginChange.Enabled {
-            _ = self.dispatch(EVENT_PLUGIN_ENABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+            _ = self.dispatch_without_tape(EVENT_PLUGIN_ENABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
         } else {
-            _ = self.dispatch(EVENT_PLUGIN_DISABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+            _ = self.dispatch_without_tape(EVENT_PLUGIN_DISABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
         }
     }
 
@@ -5103,12 +5164,17 @@ impl PluginHost {
         if self.bindings.event != none or self.bindings.menu_owner != none or self.bindings.service_ctx != 0 or not self.menu_owner_live(owner, epoch) {
             return EventOutcome { skipped: true }
         }
-        return self.dispatch(EVENT_VIRTUAL_MENU, SCOPE_REGION, input, none, false, slots, only: some(owner))
+        return self.dispatch_without_tape(EVENT_VIRTUAL_MENU, SCOPE_REGION, input, none, false, slots, only: some(owner))
     }
 
     /// Whether an enabled plugin subscribes to the built-in event `event`.
     pub fn listens(self, event: u32) -> bool {
         return self.hooks.has(event)
+    }
+
+    pub fn start_chunk_events<T: IoTape>(mut self, tape: mut T) {
+        if not self.listens(EVENT_CHUNK_LOAD) and not self.listens(EVENT_CHUNK_UNLOAD) { return }
+        if let s = mut self.services { s.value.start_chunk_epoch(mut tape) }
     }
 
     /// Dispatch a built-in event and return its final cancellation state. Only a plugin
@@ -5120,16 +5186,20 @@ impl PluginHost {
     /// Dispatch a built-in event and return what its handlers made of it. Each handler gets the
     /// fields as the ones before it left them; a fault drops what that handler set.
     pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>, entity: EventEntity? = none) -> EventOutcome {
-        return self.dispatch(event, scope, input, none, true, none, entity: entity)
+        return self.dispatch_without_tape(event, scope, input, none, true, none, entity: entity)
     }
 
     pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>, live: bool) -> EventOutcome {
-        return self.dispatch(event, SCOPE_REGION, input, none, true, some(slots), live_inventory: live)
+        return self.dispatch_without_tape(event, SCOPE_REGION, input, none, true, some(slots), live_inventory: live)
+    }
+
+    pub fn dispatch_chunk_event(mut self, event: u32, input: List<u8>, world: String, x: i32, z: i32, tape: mut Link) {
+        _ = self.dispatch(event, SCOPE_REGION, input, none, false, none, mut tape, some((world.copy(), x, z)))
     }
 
     pub fn dispatch_owned_event(mut self, event: u32, scope: u32, input: List<u8>, owner: String) -> EventOutcome {
         let plugin = self.find(owner) else return EventOutcome()
-        return self.dispatch(event, scope, input, none, false, none, only: some(plugin))
+        return self.dispatch_without_tape(event, scope, input, none, false, none, only: some(plugin))
     }
 
     pub fn virtual_interaction_owner(self, id: u64, who: Uuid) -> String? {
@@ -5140,7 +5210,7 @@ impl PluginHost {
     /// Dispatch a built-in event that starts cancelled where `cancelled` says so, as a login the
     /// server refuses does. With no handler to run, it ends as it started.
     pub fn dispatch_from(mut self, event: u32, scope: u32, input: List<u8>, cancelled: bool) -> EventOutcome {
-        return self.dispatch(event, scope, input, none, true, none, [], cancelled)
+        return self.dispatch_without_tape(event, scope, input, none, true, none, [], cancelled)
     }
 
     /// Dispatch `block_break`. Where `cancellable` is false, the break already under way as its
@@ -5151,10 +5221,15 @@ impl PluginHost {
         let frame = Shared(Tag.Compound(fields))
         var input = List<u8>()
         if let err(_) = frame.value.write_any(mut input) { return EventOutcome() }
-        return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
+        return self.dispatch_without_tape(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
+    fn dispatch_without_tape(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
+        var tape = LiveInputs {}
+        return self.dispatch(event, scope, input, original, cancellable, inventory, mut tape, none, fixed, cancelled, only, entity, notice, live_inventory)
+    }
+
+    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -5198,9 +5273,25 @@ impl PluginHost {
                     }
                     snapshot = some((h, slots.copy()))
                 }
+                if let location = chunk {
+                    let services = mut self.services else return outcome
+                    let h = services.value.begin_chunk_event(location, mut tape) else return outcome
+                    var fields = compound_of(current)
+                    fields.insert(String("chunk"), Tag.Long(i64.wrap(h.raw)))
+                    call_input = match frame_event(fields) {
+                        ok(bytes) => bytes,
+                        err(_) => {
+                            services.value.end_chunk_event()
+                            return outcome
+                        },
+                    }
+                }
                 self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
                 self.bindings.event = none
+                if chunk != none {
+                    if let services = mut self.services { services.value.end_chunk_event() }
+                }
                 if mining_check(event) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
                     unjudged = true
                 }
