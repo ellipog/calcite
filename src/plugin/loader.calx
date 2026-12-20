@@ -37,7 +37,7 @@ import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_Q
 import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
-import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
+import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.storage.{Owner, SessionRecord}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
@@ -48,6 +48,7 @@ import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInve
 import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
+import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
@@ -56,7 +57,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, WorldChange}
+import plugin.host.{BanChange, MineRequest, WorldChange}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
@@ -367,6 +368,8 @@ pub enum Notice {
     Log(String, u32, String)
     /// A fault in a plugin's call.
     Faulted(Fault)
+    /// A protection handler was disabled. Its checks now refuse every break.
+    MiningBlocked(String)
     /// Deferred work ran after the server started listening: its name and microseconds.
     Deferred(String, u64)
     /// A plugin replaced a packet a client sent with bytes that don't read as one, and the
@@ -2664,6 +2667,8 @@ pub struct PluginHost {
     /// if its call succeeded, for the server to set at the end of the step that made them
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
+    mines: List<(usize, u64, MineRequest)> = []
+    pub ready_mines: List<(usize, u64, MineRequest)> = []
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
@@ -2720,6 +2725,11 @@ pub struct PluginHost {
     reports_out: Shared<ReportQueue>? = none
     report_writer: Thread? = none
     deadline_watch: Shared<DeadlineWatch>? = none
+}
+
+// Observe-only handlers cannot stop a break, including when they fail.
+fn mining_guard(mask: u32) -> bool {
+    return mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
 }
 
 impl PluginHost {
@@ -4371,7 +4381,14 @@ impl PluginHost {
         if for_client { self.plugins[i].guard.client = self.client }
         let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         let saved_cutoff = if tick_limited { 0u64 } else { self.plugins[i].guard.swap_tick_cutoff(0) }
+        if scope == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
+            (kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND) or
+                (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_PLAYER_MINED and not self.bindings.secondary_break)) and
+            self.subscribed_to(i, EVENT_PLAYER_MINED) and self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) {
+                self.bindings.mining = some((id.copy(), 256usize - self.mines.len()))
+            }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        self.bindings.mining = none
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -4400,6 +4417,9 @@ impl PluginHost {
         }
         self.end_service_call(token, mut out)
         if out.fault == none and out.status != none and out.code() >= 0 {
+            for request in out.effects.mines {
+                self.mines.push((i, self.plugins[i].reload_epoch, request))
+            }
             if let answer = out.effects.auth_completion {
                 self.remove_auth_token(answer.token)
                 self.auth_answers.insert(answer.token, answer.copy())
@@ -4553,6 +4573,15 @@ impl PluginHost {
 
     // Disable only after callbacks have released the slot.
     fn disable_plugin(mut self, i: usize) {
+        let pre = usize(EVENT_PLAYER_BREAK_CHECK)
+        if self.plugins[i].enabled and pre < self.events.len() {
+            for (plugin, mask) in self.events[pre] {
+                if plugin == i and mining_guard(mask) {
+                    self.notices.push(Notice.MiningBlocked(self.plugins[i].manifest.id.copy()))
+                    break
+                }
+            }
+        }
         if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
         let id = self.plugins[i].manifest.id.copy()
         self.drop_services(id)
@@ -4587,14 +4616,14 @@ impl PluginHost {
     }
 
     // The events an enabled plugin subscribes to, again, after a plugin is disabled or the
-    // plugins change: an event whose only subscribers are disabled goes as if no plugin were
-    // loaded (D2315). One pass over the subscriber lists, stopping at each event's first enabled
-    // subscriber, with no allocation.
+    // plugins change (D2315). Events other than protection checks keep only enabled subscribers.
     pub fn rebuild_hooks(mut self) {
         var hooks = ActiveHooks()
         for e in 0..self.events.len() {
-            for (plugin, _) in self.events[e] {
-                if self.plugins[plugin].enabled {
+            for (plugin, mask) in self.events[e] {
+                // Losing the last protection handler must not turn a refused break into a grant.
+                let protects = u32.wrap(e) == EVENT_PLAYER_BREAK_CHECK and mining_guard(mask)
+                if self.plugins[plugin].enabled or protects {
                     _ = hooks.add(u32.wrap(e))
                     break
                 }
@@ -4656,6 +4685,15 @@ impl PluginHost {
             if f.disabled { self.disable_plugin(owner) }
         }
         return out
+    }
+
+    fn subscribed_to(self, plugin: usize, event: u32) -> bool {
+        let at = usize(event)
+        if at >= self.events.len() { return false }
+        for (subscriber, _) in self.events[at] {
+            if subscriber == plugin { return true }
+        }
+        return false
     }
 
     /// Whether an enabled plugin subscribes to the built-in event `event`.
@@ -4745,6 +4783,9 @@ impl PluginHost {
                 self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, entity: entity })
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
                 self.bindings.event = none
+                if event == EVENT_PLAYER_BREAK_CHECK and not observe and (out.fault != none or out.status == none or out.code() < 0) {
+                    unjudged = true
+                }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skipped = true
                     if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
@@ -4752,6 +4793,7 @@ impl PluginHost {
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
+                if unjudged and event == EVENT_PLAYER_BREAK_CHECK { outcome.cancelled = true }
                 if out.effects.event_input.is_empty() { continue }
                 current = out.effects.event_input.copy()
                 frame = out.effects.break_frame.copy()
@@ -4892,6 +4934,12 @@ impl PluginHost {
         self.collect_terrain()
         // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
         self.call_clock.forget()
+        // Keep the set fixed for the whole tick, including work queued by callbacks in it.
+        if self.ready_mines.is_empty() and not self.mines.is_empty() {
+            // Limit work independently of queue space. A break may set off more callbacks.
+            let count = self.mines.len().min(16)
+            for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
+        }
         self.permission_tick += 1
         self.waiting_clients.clear()
         for p in mut self.plugins {
