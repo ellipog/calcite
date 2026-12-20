@@ -61,6 +61,8 @@ Kall `world_border(world)` fra en global kontekst for å lese sentrum av verdens
 
 Med `world_write` kan en global plugin også endre PvP (`world_set_pvp`), regelen for spawning av mobs (`world_set_spawning`), vanskelighetsgraden (`world_set_difficulty`), standardklokken (`world_set_time`) og været (`world_set_weather`) i den valgte verdenen. Disse endringene trer også i kraft ved tickbarrieren etter et vellykket kall.
 
+`terrain_block_get` og `terrain_top_y` kan lese terreng på et mål utenfor regionen som gjør kallet. De returnerer `pending` til målchunken er helt innlastet, og laster den aldri inn selv. Med `world_write` kan `terrain_request` sette en kortvarig lasteticket i kø uten å flytte en spiller. Sjekk på nytt i en senere tick i stedet for å vente i et tilbakekall.
+
 ## Blokker {#blocks}
 
 Ved skriving angir du [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate)-flagg som for `setBlock` i vanilla. Vanlig verdi er `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. Skriving krever `world_write`.
