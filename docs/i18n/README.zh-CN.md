@@ -45,7 +45,7 @@
 - [编写第一个 Calx 插件](zh-CN/docs/plugins/first-plugin.md) · [打包插件](zh-CN/docs/plugins/packaging.md) · [API 参考](../plugins/api/README.md)
 - [源代码](../../src/README.md)：Calcite 的各 Calx 模块及其测试
 - [对照测试平台](../../rig/README.md)：Calcite 如何逐比特与原版进行一致性校验
-- [基准测试](../../bench/README.md)：每次提交的 100 玩家服务端计时；加载与不加载 Terralith、Terratonic 时与原版、Paper、C2ME 的世界生成对比；Mojang 官方客户端加入与飞行时的加载及内存数据；以及与原版的光照引擎对比
+- [基准测试](../../bench/README.md)：每次提交的 100 玩家服务端计时；加载与不加载 Terralith、Terratonic 时与 Pumpkin、原版、Paper、C2ME 的世界生成对比；Mojang 官方客户端加入与飞行时的加载及内存数据；以及与原版的光照引擎对比
 - [数据生成器与数据表](../../oracle/datagen/README.md)：从原版 JAR 生成、供 Calcite 代码生成器读取的数据表
 - [网站](../../site/README.md)：基于上述文件构建的官方网站与品牌规范
 

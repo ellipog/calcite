@@ -45,7 +45,7 @@
 - [初めての Calx プラグイン](ja/docs/plugins/first-plugin.md) · [プラグインのパッケージ化](ja/docs/plugins/packaging.md) · [API リファレンス](../plugins/api/README.md)
 - [ソースコード](../../src/README.md)：Calcite の各 Calx モジュールとそのテスト
 - [オラクル検証基盤](../../rig/README.md)：Calcite をバニラとビット単位で検証する仕組み
-- [ベンチマーク](../../bench/README.md)：コミットごとの 100 プレイヤー負荷計測、Terralith・Terratonic あり／なしでのバニラ・Paper・C2ME とのワールド生成比較、Mojang 公式クライアントの参加・飛行とメモリ計測、バニラとのライティングエンジン比較
+- [ベンチマーク](../../bench/README.md)：コミットごとの 100 プレイヤー負荷計測、Terralith・Terratonic あり／なしでの Pumpkin・バニラ・Paper・C2ME とのワールド生成比較、Mojang 公式クライアントの参加・飛行とメモリ計測、バニラとのライティングエンジン比較
 - [データジェネレータとテーブル](../../oracle/datagen/README.md)：バニラ JAR から生成され、Calcite のコード生成が読み込むデータテーブル
 - [Web サイト](../../site/README.md)：上記ファイルから構築される公開サイトとブランドガイド
 

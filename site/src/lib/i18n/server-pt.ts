@@ -219,7 +219,7 @@ export const SERVER_PT: ServerDict = {
 			],
 			pointsRightVanilla: [
 				'Calcite em {commit}. Pumpkin {pumpkin} (Anvil, ZLib nível 6, iluminação padrão) com ChunkLoader {chunkloader} (lote 256, sem auto-throttle). Vanilla no Fabric {fabric}, Paper {paper} e C2ME {c2me}, cada um com Chunky {chunky}, em {othersCommit}.',
-				'O Pumpkin não tem ajuste de threads de geração, então abaixo de 32 threads ele é fixado com taskset (P-cores primeiro) e roda livre em 32, chegando a 1.346 chunks por segundo. O Paper chegou a cerca de 827 com 16 threads e o vanilla estabilizou entre 230 e 253 a partir de 8 threads.',
+				'O Pumpkin não tem ajuste de threads de geração, então abaixo de 32 threads ele é fixado com taskset (P-cores primeiro) e roda livre em 32, chegando a 1.346 chunks por segundo. O Paper atingiu o pico de cerca de 827 com 16 threads e o vanilla estabilizou entre 230 e 253 a partir de 8 threads.',
 				'O rig compara, bloco a bloco, a geração do Overworld, do Nether e do End do Calcite com a do vanilla, na grade de seeds dele. Os .mca salvos pelo Pumpkin chegam a minecraft:full com luz de céu e de bloco preenchidas, sem o composto structures.',
 				'O benchmark do próprio C2ME usa um raio de 3.072 blocos, o que leva horas no vanilla com 1 thread. Este é menor, para que os cinco servidores rodem em seis quantidades de threads, em três passadas.',
 			],
@@ -229,6 +229,7 @@ export const SERVER_PT: ServerDict = {
 				'O rig confere uma amostra de 264 dos chunks que o Calcite gera com os datapacks, e todos são iguais ao vanilla no que precisa ser igual.',
 				'O benchmark do próprio C2ME usa um raio de 3.072 blocos, o que leva horas no vanilla com 1 thread. Este é menor, para que os quatro servidores rodem em seis quantidades de threads, em três passadas.',
 			],
+			listSep: ', ',
 			andOthers: ' e ',
 		},
 		light: {

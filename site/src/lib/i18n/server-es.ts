@@ -190,7 +190,7 @@ export const SERVER_ES: ServerDict = {
 			title: 'Generación de mundo',
 			switchLabel: 'Datapacks',
 			leadVanillaBefore: 'Generación vanilla pasando por todo el servidor (generado, iluminado, guardado y comprimido) junto a Pumpkin, C2ME, Paper y vanilla en la misma máquina. Calcite usa su propio comando ',
-			leadVanillaAfter: ', Pumpkin usa ChunkLoader, y vanilla, Paper y C2ME usan Chunky. Calcite generó {rp1} veces más chunks por segundo que Pumpkin en un hilo ({r1} veces más que C2ME) y {rp32} veces más en 32 ({r32} veces más que C2ME).',
+			leadVanillaAfter: ', Pumpkin usa ChunkLoader, y vanilla, Paper y C2ME usan Chunky. Calcite alcanzó {rp1} veces la tasa de Pumpkin en un hilo ({r1} veces la de C2ME) y {rp32} veces la de Pumpkin en 32 ({r32} veces la de C2ME).',
 			leadPacksBefore: 'C2ME publica un benchmark que genera un mundo con Terralith y Terratonic junto a Paper y vanilla. Calcite lo ejecuta con su propio comando ',
 			leadPacksAfter: ', y vanilla, Paper y C2ME lo hacen con Chunky en la misma máquina y con la misma configuración de C2ME. Calcite generó {r1} veces más chunks por segundo que C2ME en un hilo y {r32} veces más en 32.',
 			figCpsTitle: 'Chunks por segundo',
@@ -219,7 +219,7 @@ export const SERVER_ES: ServerDict = {
 			],
 			pointsRightVanilla: [
 				'Calcite en {commit}. Pumpkin {pumpkin} (Anvil, ZLib nivel 6, iluminación por defecto) con ChunkLoader {chunkloader} (lote 256, sin auto-throttle). Vanilla sobre Fabric {fabric}, Paper {paper} y C2ME {c2me}, todos con Chunky {chunky}, en {othersCommit}.',
-				'Pumpkin no tiene ajuste de hilos de generación, así que por debajo de 32 hilos se fija con taskset (P-cores primero) y corre sin límite en 32, alcanzando 1,346 chunks/s. Paper alcanzó unos 827 con 16 hilos y vanilla se estabilizó entre 230 y 253 desde 8 hilos.',
+				'Pumpkin no tiene ajuste de hilos de generación, así que por debajo de 32 hilos se fija con taskset (P-cores primero) y corre sin límite en 32, alcanzando 1,346 chunks/s. Paper alcanzó su máximo en unos 827 con 16 hilos y vanilla se estabilizó entre 230 y 253 desde 8 hilos en adelante.',
 				'El banco de pruebas verifica el Overworld, el Nether y el End de Calcite frente a vanilla bloque por bloque en su cuadrícula de semillas. Los .mca guardados por Pumpkin llegan a minecraft:full con luz de cielo y de bloque, sin compuesto structures.',
 				'El benchmark original de C2ME usa un radio de 3,072 bloques, que le lleva horas a vanilla en un hilo. Este es menor para poder medir los cinco servidores en seis cantidades de hilos durante tres pasadas.',
 			],
@@ -229,6 +229,7 @@ export const SERVER_ES: ServerDict = {
 				'El banco de pruebas revisa una muestra de 264 chunks generados por Calcite con los packs y todos coinciden con vanilla.',
 				'El benchmark original de C2ME usa un radio de 3,072 bloques, que le lleva horas a vanilla en un hilo. Este es menor para poder medir los cuatro servidores en seis cantidades de hilos durante tres pasadas.',
 			],
+			listSep: ', ',
 			andOthers: ' y ',
 		},
 		light: {

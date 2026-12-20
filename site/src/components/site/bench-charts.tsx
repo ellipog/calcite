@@ -60,7 +60,7 @@ export function ThreadsChart({ which = 'worldgen' }: { which?: 'worldgen' | 'pac
 			endW: 138,
 			tip: (x, v) =>
 				PK
-					? `<b>${t(x === 1 ? bc.threadsOne : bc.threadsMany, { n: x })}</b><br>Calcite ${t(bc.chunksPerSec, { v: fmt(v[0][1], intl) })}<br>Pumpkin ${fmt(v[1][1], intl)}<br>C2ME ${fmt(v[2][1], intl)}<br>${t(bc.asFast, { x: fmt(v[0][1] / Math.max(v[1][1], v[2][1]), intl, 2) })}`
+					? `<b>${t(x === 1 ? bc.threadsOne : bc.threadsMany, { n: x })}</b><br>Calcite ${t(bc.chunksPerSec, { v: fmt(v[0][1], intl) })}<br>Pumpkin ${fmt(v[1][1], intl)} (${t(bc.asFast, { x: fmt(v[0][1] / v[1][1], intl, 2) })})<br>C2ME ${fmt(v[2][1], intl)} (${t(bc.asFast, { x: fmt(v[0][1] / v[2][1], intl, 2) })})`
 					: `<b>${t(x === 1 ? bc.threadsOne : bc.threadsMany, { n: x })}</b><br>Calcite ${t(bc.chunksPerSec, { v: fmt(v[0][1], intl) })}<br>C2ME ${fmt(v[1][1], intl)}<br>${t(bc.asFast, { x: fmt(v[0][1] / v[1][1], intl, 2) })}`,
 		}),
 		[W, PK, C2, which, intl, bc],

@@ -111,8 +111,20 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 		const el = box.current;
 		if (!el) return;
 		const cps = rates.split(' ').map(Number), calm = still();
-		// One pixel per chunk. CSS scales the four maps together, including between integer zoom levels.
+		cvs.current.length = cps.length;
+		notes.current.length = cps.length;
+		// One pixel per chunk. CSS scales the maps together, including between integer zoom levels.
 		const img = new ImageData(SIDE, SIDE), u32 = new Uint32Array(img.data.buffer);
+		// Reset reused canvases and notes immediately so toggling packs never leaves stale output.
+		if (!calm) {
+			for (let k = 0; k < TOTAL; k++) u32[k] = AHEAD[k] ? INK : 0;
+			for (let i = 0; i < cps.length; i++) {
+				const c = cvs.current[i], note = notes.current[i];
+				if (c) c.getContext('2d')!.putImageData(img, 0, 0);
+				if (note) note.textContent = '\u00a0';
+			}
+			if (clock.current) clock.current.textContent = '';
+		}
 		const was = cps.map(() => -1);
 		let raf = 0, on = false, last = 0, elapsed = 0, world: Uint8Array | null = null;
 
@@ -179,7 +191,7 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 			<div ref={box} className="bleed rule-t rule-b">
 				<div className={cn('wrap grid grid-cols-2 gap-x-8', packs ? 'lg:grid-cols-4 lg:gap-x-12' : 'sm:grid-cols-3 lg:grid-cols-5 lg:gap-x-8')}>
 					{rows.map((r, i) => (
-						<div key={r.name} className={cn('min-w-0 py-7 lg:py-9', i >= 2 && 'max-sm:rule-t', packs ? i >= 2 && 'max-lg:rule-t' : i >= 3 && 'sm:max-lg:rule-t')}>
+						<div key={r.name} className={cn('min-w-0 py-7 lg:py-9', packs && i >= 2 && 'max-lg:rule-t', !packs && i >= 2 && 'max-sm:rule-t', !packs && i >= 3 && 'sm:max-lg:rule-t')}>
 							<div>
 								<canvas
 									width={SIDE}

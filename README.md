@@ -45,7 +45,7 @@ There's no release yet. Each night the newest commit whose tests passed is built
 - [Write your first Calx plugin](docs/plugins/first-plugin.md) · [Package a plugin](docs/plugins/packaging.md) · [API reference](docs/plugins/api/README.md)
 - [Source](src/README.md): Calcite's Calx modules and their tests
 - [Oracle rig](rig/README.md): how Calcite is checked against vanilla, bit for bit
-- [Benchmarks](bench/README.md): the server timed with 100 players, per commit; generating a world, with Terralith and Terratonic beside vanilla, Paper and C2ME, and without; Mojang's own client joining and flying, with the server's memory; and the light engine against vanilla's
+- [Benchmarks](bench/README.md): the server timed with 100 players, per commit; generating a world, with Terralith and Terratonic beside vanilla, Paper and C2ME, and without them beside Pumpkin, vanilla, Paper and C2ME; Mojang's own client joining and flying, with the server's memory; and the light engine against vanilla's
 - [Data generator and tables](oracle/datagen/README.md): the tables Calcite's codegen reads, generated from the jar
 - [Website](site/README.md): the public site and the brand guide, built from the files above
 

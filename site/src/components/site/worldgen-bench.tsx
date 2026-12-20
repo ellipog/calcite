@@ -77,8 +77,9 @@ export function WorldgenBench({
 	const othersCommit = withPacks ? P.othersCommit : W.othersCommit;
 	const passes = withPacks ? P.passes : W.passes;
 
-	const ratioC2me = (th: number) => calcite.find((r) => r.threads === th)!.cps / c2me.find((r) => r.threads === th)!.cps;
-	const ratioPumpkin = (th: number) => calcite.find((r) => r.threads === th)!.cps / W.pumpkin.find((r) => r.threads === th)!.cps;
+	const atCps = (runs: readonly { threads: number; cps: number }[], th: number) => runs.find((r) => r.threads === th)!.cps;
+	const ratioC2me = (th: number) => atCps(calcite, th) / atCps(c2me, th);
+	const ratioPumpkin = (th: number) => (pumpkin ? atCps(calcite, th) / atCps(pumpkin, th) : 0);
 	const leftPoints = (withPacks ? copy.pointsLeftPacks : copy.pointsLeftVanilla).map((pt) =>
 		tpl(pt, { packs: P.packs.join(' & '), seed: P.seed, warmup: P.warmup, radius: n0(P.radius), chunks: n0(P.chunks), passes }),
 	);
@@ -105,16 +106,16 @@ export function WorldgenBench({
 		{ label: copy.cols[5], num: true },
 		...(showMemory ? [{ label: copy.memCol, num: true }] : []),
 	];
-	const rows = calcite.map((r, i) => [
+	const rows = calcite.map((r) => [
 		<button key="threads" type="button" aria-label={threadLabel(r.threads)} aria-pressed={threads === r.threads}
 			className="min-w-9 rule py-1 hover:underline aria-pressed:bg-ink aria-pressed:text-paper" onClick={() => setThreads(r.threads)}>
 			{r.threads}
 		</button>,
 		<b key="c">{f1(r.cps)}</b>,
-		...(pumpkin ? [f1(pumpkin[i].cps)] : []),
-		f1(c2me[i].cps),
-		f1(paper[i].cps),
-		f1(vanilla[i].cps),
+		...(pumpkin ? [f1(atCps(pumpkin, r.threads))] : []),
+		f1(atCps(c2me, r.threads)),
+		f1(atCps(paper, r.threads)),
+		f1(atCps(vanilla, r.threads)),
 		r.cpu,
 		...(showMemory ? [n0(r.mem)] : []),
 	]);
@@ -135,12 +136,12 @@ export function WorldgenBench({
 						<Link href={pregenHref} className="link">
 							<code className="font-mono text-[0.9em]">pregen</code>
 						</Link>
-						{tpl(withPacks ? copy.leadPacksAfter : copy.leadVanillaAfter, {
-							r1: f2(ratioC2me(1)),
-							r32: f2(ratioC2me(32)),
-							rp1: f2(ratioPumpkin(1)),
-							rp32: f2(ratioPumpkin(32)),
-						})}
+						{tpl(
+							withPacks ? copy.leadPacksAfter : copy.leadVanillaAfter,
+							withPacks
+								? { r1: f2(ratioC2me(1)), r32: f2(ratioC2me(32)) }
+								: { r1: f2(ratioC2me(1)), r32: f2(ratioC2me(32)), rp1: f2(ratioPumpkin(1)), rp32: f2(ratioPumpkin(32)) },
+						)}
 					</p>
 				}
 			/>
@@ -201,7 +202,7 @@ export function WorldgenBench({
 				</a>
 				{!withPacks && (
 					<>
-						{', '}
+						{copy.listSep}
 						<a href={`${SITE.blob}bench/results/pumpkin-worldgen-linux.json`} className="link">
 							bench/results/pumpkin-worldgen-linux.json
 						</a>

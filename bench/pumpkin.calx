@@ -128,15 +128,22 @@ struct CpuSlot {
     sibling_rank: i64
 }
 
+fn has_taskset() -> bool {
+    return match Command.new("taskset").arg("--version").output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+}
+
 // Orders logical CPUs so Pumpkin gets distinct physical P-cores first, then P-core HT siblings,
 // then E-cores. Returns none when `threads` covers all logical CPUs or on non-Linux hosts.
-fn cpu_affinity_for_threads(threads: i64) -> String? {
+fn cpu_affinity_for_threads(threads: i64) -> (String?, i64) {
     if platform() != "linux" {
-        return none
+        return (none, 0)
     }
-    let out = match Command.new("lscpu").arg("-p=CPU,CORE,MAXMHZ").output() {
-        ok(o) => if o.status.success() { o.text() } else { return none },
-        err(_) => return none,
+    let out = match Command.new("lscpu").arg("-p=CPU,CORE,MAXMHZ").env("LC_ALL", "C").output() {
+        ok(o) => if o.status.success() { o.text() } else { return (none, 0) },
+        err(_) => return (none, 0),
     }
     var slots: List<CpuSlot> = []
     var seen_cores = LinkedMap<i64, i64>()
@@ -163,8 +170,12 @@ fn cpu_affinity_for_threads(threads: i64) -> String? {
         seen_cores.insert(core, rank + 1)
         slots.push(CpuSlot { cpu: cpu, core: core, max_mhz: mhz, sibling_rank: rank })
     }
-    if slots.is_empty() or threads >= i64.wrap(slots.len()) {
-        return none
+    let total_cpus = i64.wrap(slots.len())
+    if slots.is_empty() or threads >= total_cpus {
+        return (none, total_cpus)
+    }
+    if not has_taskset() {
+        die("pumpkin: taskset is required on Linux to cap threads ({threads} < {total_cpus} logical CPUs)")
     }
 
     // Partition into P-core primary, P-core HT siblings, E-core primary, and remaining.
@@ -219,9 +230,9 @@ fn cpu_affinity_for_threads(threads: i64) -> String? {
         k += 1
     }
     if picked.is_empty() {
-        return none
+        return (none, total_cpus)
     }
-    return some(picked)
+    return (some(picked), total_cpus)
 }
 
 fn append_log(file: String, line: String) {
@@ -288,7 +299,7 @@ fn prepare_run_dir(folder: String, chunkloader_wasm: String) {
 }
 
 fn run_chunkloader_area(
-    p: Child,
+    p: mut Child,
     lines: mut List<String>,
     console_log: String,
     x: i64,
@@ -305,6 +316,7 @@ fn run_chunkloader_area(
         ok => {},
         err(e) => {
             p.kill()
+            _ = p.wait()
             die("pumpkin: writing chunkloader command: {e}")
         }
     }
@@ -327,7 +339,6 @@ fn run_chunkloader_area(
                 took = now
                 break
             }
-            continue
         }
         if let st = p.try_wait() {
             while let line = p.read_line(1) {
@@ -346,6 +357,7 @@ fn run_chunkloader_area(
         }
         if unsafe { Instant.now() }.secs_since(began) > 14400.0 {
             p.kill()
+            _ = p.wait()
             die("pumpkin: ChunkLoader timed out:\n{tail_lines(lines, 25)}")
         }
     }
@@ -365,10 +377,11 @@ fn run_chunkloader_area(
         }
     }
 
+    let cps = if took > 0.0 { f64.nearest(chunks) / took } else { 0.0 }
     var out = LinkedMap<String, Json>()
     out.insert(String("chunks"), Json.Int(chunks))
     out.insert(String("seconds"), Json.Float(took))
-    out.insert(String("chunks_per_second"), Json.Float(f64.nearest(chunks) / took))
+    out.insert(String("chunks_per_second"), Json.Float(cps))
     out.insert(String("steady_chunks_per_second"), if let s = steady { Json.Float(s) } else { Json.Null })
     return Json.Object(out)
 }
@@ -379,14 +392,15 @@ fn save_and_stop(p: mut Child, lines: mut List<String>, console_log: String) -> 
         err(_) => {},
     }
     let save_start = unsafe { Instant.now() }
+    var saved = false
     loop {
         if let line = p.read_line(50) {
             lines.push(line.copy())
             append_log(console_log.copy(), line.copy())
             if line.contains("Saved the game") {
+                saved = true
                 break
             }
-            continue
         }
         if let _ = p.try_wait() {
             break
@@ -395,17 +409,21 @@ fn save_and_stop(p: mut Child, lines: mut List<String>, console_log: String) -> 
             break
         }
     }
+    if not saved {
+        println("  pumpkin: warning: save-all did not confirm within 120 s")
+        flush()
+    }
 
     match p.write_text("stop\n") {
         ok => {},
         err(_) => {},
     }
     let stop_start = unsafe { Instant.now() }
+    var forced_kill = false
     loop {
         if let line = p.read_line(50) {
             lines.push(line.copy())
             append_log(console_log.copy(), line)
-            continue
         }
         if let _ = p.try_wait() {
             while let line = p.read_line(1) {
@@ -416,10 +434,17 @@ fn save_and_stop(p: mut Child, lines: mut List<String>, console_log: String) -> 
         }
         if unsafe { Instant.now() }.secs_since(stop_start) > 300.0 {
             p.kill()
+            forced_kill = true
             break
         }
     }
     let ended = p.wait()
+    if forced_kill {
+        die("pumpkin: server hung during stop and had to be killed:\n{tail_lines(lines, 25)}")
+    }
+    if not ended.status.success() {
+        die("pumpkin: server exited with {ended.status}:\n{tail_lines(lines, 25)}")
+    }
     let usage = unsafe { ended.status.usage() }
     return (f64.nearest(usage.cpu_ns) / 1000000000.0, f64.nearest(usage.peak_memory) / 1048576.0)
 }
@@ -446,7 +471,11 @@ pub fn one_pumpkin_run(
         err(e) => die("pumpkin: regex: {e}"),
     }
 
-    let affinity = cpu_affinity_for_threads(threads)
+    let (affinity, total_cpus) = cpu_affinity_for_threads(threads)
+    if let _ = affinity {} else if total_cpus == 0 {
+        println("  pumpkin, {threads} threads: warning: CPU affinity pinning unavailable on this host; running unrestricted")
+        flush()
+    }
     let cmd = if let mask = affinity.copy() {
         Command.new("taskset").args([String("-c"), mask, pumpkin_bin.copy()])
     } else {
@@ -469,7 +498,6 @@ pub fn one_pumpkin_run(
                 ready = true
                 break
             }
-            continue
         }
         if let _ = p.try_wait() {
             break
@@ -484,18 +512,18 @@ pub fn one_pumpkin_run(
         die("pumpkin: server didn't start:\n{tail_lines(lines, 25)}")
     }
 
-    let warm = run_chunkloader_area(p, mut lines, console_log.copy(), WARMUP_X, WARMUP_Z, warmup_radius, mut run_rx, mut fin_rx)
+    let warm = run_chunkloader_area(mut p, mut lines, console_log.copy(), WARMUP_X, WARMUP_Z, warmup_radius, mut run_rx, mut fin_rx)
     let w_chunks = i64.saturate(json_num(warm.get(String("chunks")) ?? Json.Int(0)) ?? 0.0)
     let w_cps = json_num(warm.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0
     println("  pumpkin, {threads} threads: warm-up {w_chunks} chunks, {w_cps:.1} a second")
     flush()
 
-    let measured = run_chunkloader_area(p, mut lines, console_log.copy(), MEASURED_X, MEASURED_Z, measured_radius, mut run_rx, mut fin_rx)
+    let measured = run_chunkloader_area(mut p, mut lines, console_log.copy(), MEASURED_X, MEASURED_Z, measured_radius, mut run_rx, mut fin_rx)
     let (cpu_s, peak_mib) = save_and_stop(mut p, mut lines, console_log)
 
     var problems: List<Json> = []
     for line in lines {
-        if line.contains(" ERROR ") or line.contains("PANIC") or line.contains("panicked") {
+        if line.contains(" ERROR") or line.contains("[ERROR]") or line.contains("ERROR:") or line.contains("PANIC") or line.contains("panicked") {
             if problems.len() < 50 {
                 problems.push(Json.Str(line.copy()))
             }
@@ -556,7 +584,20 @@ pub fn build_pumpkin_record(passes: i64, warmup_radius: i64, measured_radius: i6
     rec.insert(String("measured"), area_json(MEASURED_X, MEASURED_Z, measured_radius))
     rec.insert(String("pumpkin"), Json.Object(p_meta))
     rec.insert(String("chunkloader"), Json.Object(cl_meta))
-    rec.insert(String("thread_capping"), Json.Str(String("taskset (P-cores first) on Linux when threads < logical CPUs; unrestricted at max threads")))
+    var any_pinned = false
+    for r in runs {
+        if let Json.Str(aff) = r.get(String("affinity")) ?? Json.Null {
+            if aff != "all" {
+                any_pinned = true
+            }
+        }
+    }
+    let capping_desc = if any_pinned {
+        "taskset (P-cores first) on Linux when threads < logical CPUs; unrestricted at max threads"
+    } else {
+        "unrestricted (no CPU affinity pinning applied)"
+    }
+    rec.insert(String("thread_capping"), Json.Str(String(capping_desc)))
     rec.insert(String("runs"), Json.Array(runs.copy()))
     return Json.Object(rec)
 }
@@ -573,6 +614,9 @@ struct Args {
 
 pub fn main() {
     let args = Args.parse()
+    if args.radius <= 0 {
+        die("pumpkin: --radius must be positive")
+    }
     if args.record and args.radius != MEASURED_RADIUS {
         die("pumpkin: only the measured radius {MEASURED_RADIUS} is recorded")
     }

@@ -168,6 +168,7 @@ export interface ServerDict {
 			pointsLeftPacks: [string, string, string, string];
 			pointsRightVanilla: [string, string, string, string];
 			pointsRightPacks: [string, string, string, string];
+			listSep: string;
 			andOthers: string;
 		};
 		light: {
@@ -453,6 +454,7 @@ export const SERVER_EN: ServerDict = {
 				'The rig checks a sample of 264 of the chunks Calcite generates with the packs, and every one has what must be vanilla’s.',
 				'C2ME’s own benchmark uses a 3,072-block radius, which takes vanilla hours on one thread. This one is smaller so all four servers can run across six thread counts over three passes.',
 			],
+			listSep: ', ',
 			andOthers: ' and ',
 		},
 		light: {

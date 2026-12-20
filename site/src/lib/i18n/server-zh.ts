@@ -219,7 +219,7 @@ export const SERVER_ZH: ServerDict = {
 			],
 			pointsRightVanilla: [
 				'Calcite 提交 {commit}；Pumpkin {pumpkin}（Anvil、ZLib 级别 6、默认光照）配 ChunkLoader {chunkloader}（批次 256、关闭自动节流）；原版运行于 Fabric {fabric}，Paper {paper}，C2ME {c2me}，均配 Chunky {chunky}（提交 {othersCommit}）。',
-				'Pumpkin 未提供世界生成工作线程数配置，因此在 32 线程以下使用 taskset（优先大核）限制可用逻辑核心，32 线程时不设限并达到每秒 1,346 个区块；Paper 在 16 线程约每秒 827 区块，原版从 8 线程起稳定在约每秒 230 至 253 区块。',
+				'Pumpkin 未提供世界生成工作线程数配置，因此在 32 线程以下使用 taskset（P 核优先）限制可用逻辑核心，32 线程时不设限并达到每秒 1,346 个区块；Paper 在 16 线程达到约每秒 827 区块的峰值，原版从 8 线程起稳定在约每秒 230 至 253 区块。',
 				'对照测试平台在种子网格上逐方块校验 Calcite 的主世界、下界与末地生成结果。Pumpkin 写入的 .mca 区块均达到 minecraft:full 并包含天空与方块光照，但不包含 structures 复合标签。',
 				'C2ME 原基准采用 3,072 格半径，原版单线程需数小时；此处缩小半径，以便五个服务端在六个线程档位下完成三轮轮换对比。',
 			],
@@ -229,6 +229,7 @@ export const SERVER_ZH: ServerDict = {
 				'对照测试平台抽检了 Calcite 启用数据包生成的 264 个区块，全部与原版预期一致。',
 				'C2ME 原基准采用 3,072 格半径，原版单线程需数小时；此处缩小半径，以便四个服务端在六个线程档位下完成三轮轮换对比。',
 			],
+			listSep: '、',
 			andOthers: ' 与 ',
 		},
 		light: {

@@ -161,7 +161,7 @@ export default function Components() {
 								label="Docs"
 								tabs={[
 									{ title: 'Overview', content: <p>A Minecraft server written in Calx, made to match vanilla to the tick.</p> },
-									{ title: 'Worldgen', content: <p>Vanilla&apos;s worldgen, checked against the real thing on a grid of seeds, at 150.6 chunks a second on one thread.</p> },
+									{ title: 'Worldgen', content: <p>Vanilla&apos;s worldgen, checked against the real thing on a grid of seeds, at {fmt(DATA.worldgen.runs[0].cps)} chunks a second on one thread.</p> },
 									{ title: 'Plugins', content: <p>Plugins are written in Calx, and each one runs inside a tick budget.</p> },
 									{ title: 'Benchmarks', content: <p>Measured with Mojang&apos;s own client at render distance 32, on the machines in the README.</p> },
 								]}

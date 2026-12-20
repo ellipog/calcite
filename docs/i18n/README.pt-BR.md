@@ -45,7 +45,7 @@ Ainda não saiu nenhuma versão. Toda noite, o commit mais recente cujos testes 
 - [Crie seu primeiro plugin em Calx](pt-BR/docs/plugins/first-plugin.md) · [Empacote um plugin](pt-BR/docs/plugins/packaging.md) · [Referência da API](../plugins/api/README.md)
 - [Código-fonte](../../src/README.md): os módulos do Calcite em Calx e seus testes
 - [Oracle rig](../../rig/README.md): como o Calcite é conferido com o vanilla, bit a bit
-- [Benchmarks](../../bench/README.md): o servidor cronometrado com 100 jogadores, por commit; a geração de um mundo, com Terralith e Terratonic ao lado de vanilla, Paper e C2ME, e sem eles; o cliente da Mojang entrando e voando, com a memória do servidor; e o motor de luz contra o do vanilla
+- [Benchmarks](../../bench/README.md): o servidor cronometrado com 100 jogadores, por commit; a geração de um mundo, com Terralith e Terratonic ao lado de vanilla, Paper e C2ME, e sem eles ao lado de Pumpkin, vanilla, Paper e C2ME; o cliente da Mojang entrando e voando, com a memória do servidor; e o motor de luz contra o do vanilla
 - [Gerador de dados e tabelas](../../oracle/datagen/README.md): as tabelas que o codegen do Calcite lê, geradas a partir do jar
 - [Site](../../site/README.md): o site público e o guia da marca, gerados a partir dos arquivos acima
 

@@ -27,9 +27,10 @@ import { Cap, Section, Wm } from './_parts';
 
 const fmt = (v: number, d = 1) => v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 const threads = (n: number) => `${n} thread${n > 1 ? 's' : ''}`;
-// Vanilla's own worldgen through the whole server, Calcite beside C2ME (data.ts).
+// Vanilla's own worldgen through the whole server, Calcite beside Pumpkin and C2ME (data.ts).
+const PK = Object.fromEntries(DATA.worldgen.pumpkin.map((r) => [r.threads, r.cps]));
 const C2 = Object.fromEntries(DATA.worldgen.c2me.map((r) => [r.threads, r.cps]));
-const GEN = DATA.worldgen.runs.map((r) => ({ th: r.threads, now: r.cps, c2me: C2[r.threads], cpu: r.cpu }));
+const GEN = DATA.worldgen.runs.map((r) => ({ th: r.threads, now: r.cps, pumpkin: PK[r.threads], c2me: C2[r.threads], cpu: r.cpu }));
 const FLY = DATA.flight.runs;
 
 /* ---- 08 · UI: a few of them, and the sheet with all of them ----------------------------------- */
@@ -89,10 +90,11 @@ export function Charts() {
 			yFmt: (v) => v.toLocaleString('en-US'),
 			series: [
 				{ pts: GEN.map((r) => [r.th, r.now] as const), area: 0.62, markers: true, end: `<b>Calcite</b> · ${fmt(last.now, 0)}` },
+				{ pts: GEN.map((r) => [r.th, r.pumpkin] as const), dashed: true, markers: true, end: `Pumpkin · ${fmt(last.pumpkin, 0)}` },
 				{ pts: GEN.map((r) => [r.th, r.c2me] as const), dotted: true, markers: true, end: `C2ME · ${fmt(last.c2me, 0)}` },
 			],
 			endW: 138,
-			tip: (x, v) => `<b>${threads(x)}</b><br>Calcite ${fmt(v[0][1])} chunks/s<br>C2ME ${fmt(v[1][1])}<br>${fmt(v[0][1] / v[1][1], 2)}× as fast`,
+			tip: (x, v) => `<b>${threads(x)}</b><br>Calcite ${fmt(v[0][1])} chunks/s<br>Pumpkin ${fmt(v[1][1])} (${fmt(v[0][1] / v[1][1], 2)}×)<br>C2ME ${fmt(v[2][1])} (${fmt(v[0][1] / v[2][1], 2)}×)`,
 		}),
 		[last],
 	);
@@ -146,11 +148,15 @@ export function Charts() {
 							Calcite
 						</span>
 						<span>
+							<i className="mr-[7px] inline-block w-4 border-t-2 border-dashed border-ink align-[3px]" />
+							Pumpkin
+						</span>
+						<span>
 							<i className="mr-[7px] inline-block h-0.5 w-4 bg-(image:--u50) bg-size-[8px_2px] align-[3px]" />
 							C2ME
 						</span>
 					</div>
-					<LineChart cfg={gen} className="h-[260px]" label="Line chart: chunks a second by thread count, Calcite and C2ME" />
+					<LineChart cfg={gen} className="h-[260px]" label="Line chart: chunks a second by thread count, Calcite, Pumpkin and C2ME" />
 				</figure>
 				<figure className="m-0">
 					<figcaption className={fig}>
@@ -165,10 +171,10 @@ export function Charts() {
 				</figure>
 			</div>
 			<Disclosure summary="Table view" className="mt-7">
-				<Table className="mt-2" columns={[{ label: 'threads' }, { label: 'Calcite', num: true }, { label: 'C2ME', num: true }, { label: 'CPU time', num: true }]} rows={GEN.map((r) => [r.th, fmt(r.now), fmt(r.c2me), `${r.cpu} s`])} />
+				<Table className="mt-2" columns={[{ label: 'threads' }, { label: 'Calcite', num: true }, { label: 'Pumpkin', num: true }, { label: 'C2ME', num: true }, { label: 'CPU time', num: true }]} rows={GEN.map((r) => [r.th, fmt(r.now), fmt(r.pumpkin), fmt(r.c2me), `${r.cpu} s`])} />
 				<Table className="mt-5" columns={[{ label: 'flight' }, { label: 'on average', num: true }, { label: 'at least', num: true }, { label: 'samples', num: true }]} rows={Object.entries(FLY).map(([v, f]) => [`${v}× vanilla's speed`, `${fmt(f.had[0])}%`, `${fmt(f.had[1])}%`, f.samples.length])} />
 			</Disclosure>
-			<Cap>The real-client flights from bench/results/{DATA.flight.file}, and vanilla&apos;s worldgen, no packs, through the whole server, from worldgen-linux.json and others-worldgen-linux.json: all on the reference machine, an i9-13900K.</Cap>
+			<Cap>The real-client flights from bench/results/{DATA.flight.file}, and vanilla&apos;s worldgen, no packs, through the whole server, from worldgen-linux.json, pumpkin-worldgen-linux.json and others-worldgen-linux.json: all on the reference machine, an i9-13900K.</Cap>
 			<Rules className="mt-[22px]" items={['Lines are one dot thick, 2 px, with square ends and corners. Bars are square at both ends.', "A bar chart's longest bar fills its width, less room for its value, so a chart that switches what it shows rescales to it.",'Light gridlines of sparse dots, labels in mono outside the plot, values at the line ends. Where a gridline crosses the dense part of an area it turns to paper dots.', 'The reveal is a front of the 8×8 matrix rising from the baseline in 50 ms steps, once. With reduced motion, the chart is simply there.', 'Hover or focus a chart for its values; arrow keys step through them. Every chart has a table view.', 'Two measures, two charts. Never a second axis.']} />
 		</Section>
 	);
