@@ -181,32 +181,54 @@ pub struct LootCheck {
 /// modifiers, slot sources, loot tables and float and int providers, each registry's entries in
 /// their order, each checked as its root in the context its type gives it, a table its `type`'s
 /// parameters and the rest all of them.
+///
+/// Each root is checked on its own, at once on `std.pool`'s threads (CAL-1817): a root's check
+/// reads only the loot data and changes only its own `Checker`, and the problems are taken in the
+/// roots' order, so they come out as one checker going through the roots in turn finds them.
 pub fn check_loot(reloadable: List<Registry>) -> LootCheck {
     let data = Shared(LootData.of(reloadable))
-    var k = Checker { allowed: List<String>(), problems: List<(String, String, bool)>(), data: some(data.copy()) }
+    var roots = List<(usize, usize)>()
     for kind in 0..KIND_COUNT {
-        let names = data.value.names[kind].copy()
-        for i in 0..names.len() {
-            let value = data.value.values[kind][i].copy()
-            var set = String("generic")
-            if kind == TABLE {
-                if let Tag.Str(t) = member(value, "type") ?? Tag.End {
-                    set = t.trim_prefix("minecraft:")
-                }
-            }
-            k.allowed = allowed_in(set)
-            k.entered = [entered_key(kind, names[i])]
-            k.value(kind, value, "\{{names[i]}@minecraft:{kind_name(kind)}\}")
-            if k.overflowed {
-                return LootCheck { problems: List<LootProblem>(), overflowed: true }
-            }
+        for i in 0..data.value.names[kind].len() {
+            roots.push((kind, i))
         }
     }
+    var checked = List<Checker>()
+    checked.reserve(roots.len())
+    for _ in 0..roots.len() {
+        checked.push(Checker { allowed: List<String>(), problems: List<(String, String, bool)>() })
+    }
+    parallel for j in 0usize..roots.len() {
+        let (kind, i) = roots[j]
+        checked[j] = check_root(data, kind, i)
+    }
     var out = List<LootProblem>()
-    for (path, description, fatal) in k.problems {
-        out.push(LootProblem { path: path.copy(), description: description.copy(), fatal: fatal })
+    for k in checked {
+        // One that goes on without end stops the check, as vanilla's stack overflow does.
+        if k.overflowed {
+            return LootCheck { problems: List<LootProblem>(), overflowed: true }
+        }
+        for (path, description, fatal) in k.problems {
+            out.push(LootProblem { path: path.copy(), description: description.copy(), fatal: fatal })
+        }
     }
     return LootCheck { problems: out, overflowed: false }
+}
+
+// The loot data's root `i` of the registry `kind` checked in the context its type gives it.
+fn check_root(data: Shared<LootData>, kind: usize, i: usize) -> Checker {
+    let name = data.value.names[kind][i].copy()
+    let value = data.value.values[kind][i].copy()
+    var set = String("generic")
+    if kind == TABLE {
+        if let Tag.Str(t) = member(value, "type") ?? Tag.End {
+            set = t.trim_prefix("minecraft:")
+        }
+    }
+    var k = Checker { allowed: allowed_in(set), problems: List<(String, String, bool)>(), data: some(data.copy()) }
+    k.entered = [entered_key(kind, name)]
+    k.value(kind, value, "\{{name}@minecraft:{kind_name(kind)}\}")
+    return k
 }
 
 /// `ServerAdvancementManager.validate` of each advancement of `reloadable`'s `advancement`
@@ -338,6 +360,34 @@ struct LootData {
 
 impl LootData {
     fn of(reloadable: List<Registry>) -> LootData {
+        // Each entry's NBT read at once on `std.pool`'s threads (CAL-1817), then taken in order.
+        var jobs = List<(usize, usize)>()
+        for k in 0..KIND_COUNT {
+            let kind = kind_name(k)
+            for at in 0..reloadable.len() {
+                if reloadable[at].name.namespace != "minecraft" or reloadable[at].name.path != kind {
+                    continue
+                }
+                for i in 0..reloadable[at].entries.len().min(reloadable[at].contents.len()) {
+                    jobs.push((at, i))
+                }
+            }
+        }
+        var read: List<Tag?> = List<Tag?>()
+        read.reserve(jobs.len())
+        for _ in 0..jobs.len() {
+            read.push(none)
+        }
+        parallel for j in 0usize..jobs.len() {
+            let (at, i) = jobs[j]
+            var pos: usize = 0
+            var accounter = Accounter.unlimited()
+            read[j] = match read_any(reloadable[at].contents[i], mut pos, mut accounter) {
+                ok(t) => some(t),
+                err(_) => none,
+            }
+        }
+        var next: usize = 0
         var out = LootData { names: List<List<String>>(), places: List<JavaHashMap<String, usize>>(), values: List<List<Tag>>(), tags: List<JavaHashMap<String, List<String>>>() }
         for k in 0..KIND_COUNT {
             let kind = kind_name(k)
@@ -353,12 +403,9 @@ impl LootData {
                     if i >= r.contents.len() {
                         break
                     }
-                    var pos: usize = 0
-                    var accounter = Accounter.unlimited()
-                    let value = match read_any(r.contents[i], mut pos, mut accounter) {
-                        ok(t) => t,
-                        err(_) => continue,
-                    }
+                    let j = next
+                    next += 1
+                    let value = read[j].take() else continue
                     let name = r.entries[i].to_string()
                     places.insert(name.copy(), values.len())
                     names.push(name)

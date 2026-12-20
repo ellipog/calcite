@@ -1,0 +1,146 @@
+module rig.registry_load_bench
+
+// Times `registry.load.load_registries` on vanilla's data pack, in process, on 1 and more
+// threads (CAL-1817). Every run's registries and log lines must come out byte for byte the same
+// on every thread count, or the run stops.
+//
+//     calx run --release src/rig/registry_load_bench.calx
+//     calx run --release src/rig/registry_load_bench.calx -- --threads 1,8 --runs 9 --reload
+
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import registry.load.{load_registries, reload_registries}
+import rig.nbt.{load_language}
+import server.log.{Entry}
+import std.cli.{cli}
+import std.pool.{set_workers, workers}
+import std.process.{exit}
+import std.time.{Instant}
+import test.support.registry_digest.{load_digest}
+
+@cli(name: "registry-load")
+struct Args {
+    /// The thread counts to run, in order.
+    threads: String = "1,2,4,8,16,32"
+    /// Timed runs of each thread count; the median and the range are given.
+    runs: i64 = 7
+    /// Untimed runs before them.
+    warmup: i64 = 2
+    /// Time `/reload`'s `reload_registries` as well.
+    reload: bool = false
+}
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+fn ms(later: Instant, earlier: Instant) -> f64 {
+    return f64.nearest(later.nanos_since(earlier)) / 1000000.0
+}
+
+fn sorted(values: List<f64>) -> List<f64> {
+    var out = values.copy()
+    for i in 1..out.len() {
+        let key = out[i]
+        var j = i
+        while j > 0 and out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    return out
+}
+
+fn median(values: List<f64>) -> f64 {
+    let ordered = sorted(values)
+    let n = ordered.len()
+    if n % 2 == 1 {
+        return ordered[n / 2]
+    }
+    return (ordered[n / 2 - 1] + ordered[n / 2]) * 0.5
+}
+
+fn thread_counts(text: String) -> List<i64> {
+    var out = List<i64>()
+    for part in text.split(",") {
+        let n = i64.parse(part.trim()) ?? die("registry-load: '{part}' isn't a thread count")
+        if n < 1 {
+            die("registry-load: thread counts must be positive")
+        }
+        out.push(n)
+    }
+    return out
+}
+
+fn fixed(v: f64) -> String {
+    let whole = i64.saturate(v * 10.0 + 0.5)
+    return "{whole / 10}.{whole % 10}"
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.runs < 1 or args.warmup < 0 {
+        die(String("registry-load: --runs must be at least 1 and --warmup at least 0"))
+    }
+    let zip = match vanilla_jar(String("oracle/jars/server-26.4.1.jar")) {
+        ok(z) => z,
+        err(e) => die("registry-load: {e}"),
+    }
+    let resources = vanilla_only(zip)
+    let lang = match load_language() {
+        ok(l) => l,
+        err(e) => die("registry-load: {e}"),
+    }
+    var expected: String? = none
+    var expected_reload: String? = none
+    for threads in thread_counts(args.threads) {
+        set_workers(usize.wrap(threads))
+        var times = List<f64>()
+        var reload_times = List<f64>()
+        for run in 0..args.warmup + args.runs {
+            var logs = List<Entry>()
+            let start = unsafe { Instant.now() }
+            let loaded = load_registries(resources, some(lang.copy()), mut logs)
+            let end = unsafe { Instant.now() }
+            let digest = load_digest(loaded, logs)
+            match expected {
+                some(e) => if e != digest {
+                    die("registry-load: {threads} threads gave {digest}, not {e}")
+                },
+                none => expected = some(digest),
+            }
+            if run >= args.warmup {
+                times.push(ms(end, start))
+            }
+            if args.reload {
+                let old = loaded else die("registry-load: vanilla's registries didn't load")
+                var reload_logs = List<Entry>()
+                let again_start = unsafe { Instant.now() }
+                let again = reload_registries(resources, old, some(lang.copy()), mut reload_logs)
+                let again_end = unsafe { Instant.now() }
+                let reload_digest = load_digest(again, reload_logs)
+                match expected_reload {
+                    some(e) => if e != reload_digest {
+                        die("registry-load: /reload on {threads} threads gave {reload_digest}, not {e}")
+                    },
+                    none => expected_reload = some(reload_digest),
+                }
+                if run >= args.warmup {
+                    reload_times.push(ms(again_end, again_start))
+                }
+            }
+        }
+        let ordered = sorted(times)
+        var line = "threads {threads} (pool {unsafe { workers() }}): load median {fixed(median(times))} ms, min {fixed(ordered[0])}, max {fixed(ordered[ordered.len() - 1])}"
+        if args.reload {
+            let r = sorted(reload_times)
+            line.push_str("; reload median {fixed(median(reload_times))} ms, min {fixed(r[0])}, max {fixed(r[r.len() - 1])}")
+        }
+        println(line)
+    }
+    println("digest {expected ?? String()}")
+    if args.reload {
+        println("reload digest {expected_reload ?? String()}")
+    }
+}
