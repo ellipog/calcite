@@ -52,6 +52,8 @@ impl Recipe {
 /// The recipes, and what clients are sent of them.
 pub struct Recipes {
     pub all: List<Recipe> = List<Recipe>()
+    /// Plugin recipe IDs in this table, excluding pack collisions and missing patterns.
+    pub declared: Set<String> = Set<String>()
     /// Each property set's key and its items' network IDs, in order, as
     /// `getSynchronizedItemProperties` gives them.
     pub item_sets: List<(Identifier, List<i32>)> = List<(Identifier, List<i32>)>()
@@ -418,21 +420,48 @@ pub struct Brewing {
     pub output: Tag
 }
 
+// The table for menus already contains the packs. For running stations
+// append only the extra recipes to the cooking and brewing lists in Loot.
+// Check both against the same pack IDs, including after a reload.
+fn append_registered(table: mut Registry, packs: Registry, registered: List<(Identifier, List<u8>)>, logs: mut List<Entry>) {
+    for (id, raw) in registered {
+        if packs.id(id) != none {
+            logs.push(Entry.warn("Skipped plugin recipe {id.to_string()} because a data pack supplies it"))
+            continue
+        }
+        table.add(id.copy(), none)
+        table.contents.push(raw.copy())
+    }
+}
+
+pub fn registered_stations(r: Registries, registered: List<(Identifier, List<u8>)>) -> (List<Cooking>, List<Brewing>) {
+    let at = r.find_reloadable(String("recipe")) else return ([], [])
+    let i = r.find_builtin(String("item")) else return ([], [])
+    var table = Registry.new(r.reloadable[at].name.copy(), false)
+    var ignored = List<Entry>()
+    append_registered(mut table, r.reloadable[at], registered, mut ignored)
+    let lookup = RecipeLookup.new(r.builtin[i], r)
+    return (cooking_in(table, r.builtin[i], lookup), brewing_in(table, r.builtin[i], lookup))
+}
+
 /// The brewing recipes of `r`'s `recipe` registry, `RecipeType.BREWING`'s, in the registry's
 /// order, as `RecipeMap` lists them for `getRecipeFor`; being special, none's left out as
 /// impossible to place (CAL-337).
 pub fn brewing_of(r: Registries) -> List<Brewing> {
     let at = r.find_reloadable(String("recipe")) else return List<Brewing>()
     let i = r.find_builtin(String("item")) else return List<Brewing>()
-    let lookup = RecipeLookup.new(r.builtin[i], r)
+    return brewing_in(r.reloadable[at], r.builtin[i], RecipeLookup.new(r.builtin[i], r))
+}
+
+fn brewing_in(registry: Registry, items: Registry, lookup: RecipeLookup) -> List<Brewing> {
     var out = List<Brewing>()
-    for k in 0..r.reloadable[at].entries.len() {
-        if k >= r.reloadable[at].contents.len() {
+    for k in 0..registry.entries.len() {
+        if k >= registry.contents.len() {
             break
         }
         var pos: usize = 0
         var accounter = Accounter.unlimited()
-        let value = match read_any(r.reloadable[at].contents[k], mut pos, mut accounter) {
+        let value = match read_any(registry.contents[k], mut pos, mut accounter) {
             ok(v) => v,
             err(_) => continue,
         }
@@ -441,7 +470,7 @@ pub fn brewing_of(r: Registries) -> List<Brewing> {
         }
         let input = field(value, "input")
         let reagent = field(value, "reagent")
-        out.push(Brewing { id: r.reloadable[at].entries[k].to_string(), input: ingredient_of(field(input, "item"), r.builtin[i], lookup), input_potions: potions_of(input), reagent: ingredient_of(field(reagent, "item"), r.builtin[i], lookup), reagent_potions: potions_of(reagent), output: field(value, "output") })
+        out.push(Brewing { id: registry.entries[k].to_string(), input: ingredient_of(field(input, "item"), items, lookup), input_potions: potions_of(input), reagent: ingredient_of(field(reagent, "item"), items, lookup), reagent_potions: potions_of(reagent), output: field(value, "output") })
     }
     return out
 }
@@ -505,6 +534,10 @@ pub struct Crafting {
     pub height: usize = 0
     pub cells: List<i32> = List<i32>()
     pub ingredients: List<Ingredient> = List<Ingredient>()
+    /// A player must take this recipe so its plugin can check the craft.
+    pub player_only: bool = false
+    /// Explicit component requirements by ingredient index for manual crafting.
+    pub required: Shared<Map<usize, Tag>>? = none
     pub parts: List<(String, Ingredient)> = List<(String, Ingredient)>()
 }
 
@@ -577,6 +610,16 @@ impl Recipes {
         let at = r.find_reloadable(String("recipe")) else return Recipes()
         let i = r.find_builtin(String("item")) else return Recipes()
         return made(r.reloadable[at], r.builtin[i], r, streams, mut logs)
+    }
+
+    /// Append the successful plugin declarations before building the grid indexes
+    /// and client displays. Data packs keep priority even after a pack reload.
+    pub fn with_registered(r: Registries, streams: Streams, logs: mut List<Entry>, registered: List<(Identifier, List<u8>)>) -> Recipes {
+        let at = r.find_reloadable(String("recipe")) else return Recipes()
+        let i = r.find_builtin(String("item")) else return Recipes()
+        var table = r.reloadable[at].copy()
+        append_registered(mut table, r.reloadable[at], registered, mut logs)
+        return made(table, r.builtin[i], r, streams, mut logs, plugin_start: some(r.reloadable[at].entries.len()))
     }
 
     /// The recipe of the whole ID `id`, by its place in `all`, `RecipeManager.byKey`.
@@ -852,7 +895,7 @@ impl RecipeLookup {
 
 // The recipes of `registry`, with what clients are sent of them, against the item registry
 // `items`.
-fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, logs: mut List<Entry>) -> Recipes {
+fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, logs: mut List<Entry>, plugin_start: usize? = none) -> Recipes {
     let lookup = RecipeLookup.new(items, r)
     var out = Recipes()
     let count = registry.entries.len().min(registry.contents.len())
@@ -865,8 +908,23 @@ fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, lo
             err(_) => continue,
         }
         let kind = text(field(value, "type"))
+        let from_plugin = k >= (plugin_start ?? count)
+        if from_plugin {
+            // Plugins load before the synced registries. Check the pattern
+            // on each rebuild, before publishing a match or a client display.
+            if kind == "minecraft:smithing_trim" {
+                let pattern = text(field(value, "pattern"))
+                if network_id(r, String("minecraft:trim_pattern"), pattern.copy()) == none {
+                    logs.push(Entry.warn("Skipped plugin recipe {registry.entries[k].to_string()} because trim pattern {pattern} is unavailable"))
+                    continue
+                }
+            }
+            out.declared.insert(registry.entries[k].to_string())
+        }
         if kind.starts_with("minecraft:crafting_") {
-            out.crafting.push(crafting_of(out.all.len(), kind, value, items, lookup))
+            var row = crafting_of(out.all.len(), kind, value, items, lookup)
+            if from_plugin { row.player_only = field(value, "calcite:player_only") == Tag.Byte(1) }
+            out.crafting.push(row)
         }
         out.all.push(Recipe { id: registry.entries[k].copy(), kind: kind, value: value, raw: registry.contents[k].copy() })
     }
@@ -943,6 +1001,7 @@ fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, lo
 // its order, `create`; none where it's special or one of them holds no items.
 fn placing_of(recipe: Recipe, given: List<Tag>?, items: Registry, lookup: RecipeLookup) -> Placing {
     var out = Placing()
+    if manual_recipe(recipe.value) { return out }
     let ingredients = given else return out
     if ingredients.is_empty() {
         return out
@@ -1199,6 +1258,7 @@ fn material_counts(value: Tag) -> (i32, i32) {
 // written in `problems`.
 fn recipe_displays(recipe: Recipe, items: Registry, lookup: RecipeLookup, streams: Streams, r: Registries, problems: mut List<String>) -> List<List<u8>> {
     var out = List<List<u8>>()
+    if manual_recipe(recipe.value) { return out }
     if recipe.kind == "minecraft:crafting_shaped" {
         var w = Writer.new()
         display_kind(lookup, "crafting_shaped", mut w)
@@ -1428,6 +1488,25 @@ fn transmuted_display(result: Tag, input: Tag, size: i32, items: Registry, looku
     }
 }
 
+// The wire ingredient is just an item set. Keep manual recipes out of the
+// book's placement indexes and displays so the ID-only picker never moves
+// a stack that fails the server-side component checks.
+fn manual_recipe(value: Tag) -> bool {
+    let Tag.Compound(root) = value else return false
+    return root.contains("calcite:ingredients")
+}
+
+// Use symbol names for shaped recipes, original ingredient indices otherwise.
+fn requirements(value: Tag, symbols: List<String>, count: usize) -> Shared<Map<usize, Tag>>? {
+    let Tag.Compound(fields) = field(value, "calcite:ingredients") else return none
+    var checks = Map<usize, Tag>()
+    for i in 0..count {
+        let key = if symbols.is_empty() { "{i}" } else { symbols[i].copy() }
+        if let expected = fields.find(key) { checks.insert(i, expected.copy()) }
+    }
+    return some(Shared(checks))
+}
+
 // The crafting recipe at `at` of the serializer `kind`, `value`, with its ingredients' items.
 fn crafting_of(at: usize, kind: String, value: Tag, items: Registry, lookup: RecipeLookup) -> Crafting {
     var c = Crafting { at: at, kind: kind.copy() }
@@ -1466,6 +1545,7 @@ fn crafting_of(at: usize, kind: String, value: Tag, items: Registry, lookup: Rec
                 c.cells.push(place)
             }
         }
+        c.required = requirements(value, symbols, c.ingredients.len())
         return c
     }
     if kind == "minecraft:crafting_shapeless" {
@@ -1477,6 +1557,7 @@ fn crafting_of(at: usize, kind: String, value: Tag, items: Registry, lookup: Rec
             },
             _ => {},
         }
+        c.required = requirements(value, [], c.ingredients.len())
         return c
     }
     for name in ["input", "material", "target", "dye", "source", "back", "left", "right", "front", "map", "shell", "fuel", "star", "trail", "twinkle", "banner"] {

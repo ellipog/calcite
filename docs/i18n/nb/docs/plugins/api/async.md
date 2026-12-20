@@ -143,3 +143,22 @@ int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
 | `op` | [`handle:async_op`](README.md#handles) | Operasjonen. |
 
 Returnerer 0 når kallet lykkes.
+
+## async_udp_listen
+
+Lytter utenfor tikket. Første vellykkede svar bekrefter at porten er åpnet. Senere tilbakekall gir grupper av datagrammer til kit.udp_messages. Ikke tilgjengelig ved opptak eller avspilling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | global | `udp_listen` | `async_io` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `address` | `str` | En lokal IP-adresse eller localhost og en port fra 1024 til 65535. |
+| `callback` | `u32` | Callbacknummeret. |
+
+Resultat: [`handle:async_op`](README.md#handles). Lytteren. Bruk kit.udp_reply for å svare og async_cancel for å lukke den.

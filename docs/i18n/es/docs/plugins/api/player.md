@@ -821,3 +821,58 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | La cadena `entry` que devuelve `player_ban_read`. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_skin
+
+Lee la propiedad de texturas visible de un jugador conectado en la última instantánea. No incluye cambios pendientes. Usa `kit.player_head` para obtener una cabeza con esta apariencia o una cabeza sin textura si falta la propiedad.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador conectado. |
+
+Resultado: `bytes`. Compuesto NBT sin nombre con la cadena value y la cadena opcional signature, o un compuesto vacío para la apariencia predeterminada.
+
+## player_set_skin
+
+Solicita una capa de textura temporal para este complemento. Las capas nuevas van primero. Las actualizaciones conservan su posición. Otros clientes pueden rechazar la textura o la firma. No modifica la cuenta ni fuerza una reaparición local. El cliente del jugador recibe el cambio al reaparecer o cambiar de dimensión de forma normal fuera del modo espectador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 234 | 1.6 | global, region | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador conectado. |
+| `skin` | `bytes` | Compuesto NBT sin nombre con value en Base64 y signature opcional en Base64. Usa una propiedad de texturas normal con URL de texturas de Minecraft. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_reset_skin
+
+Quita solo la capa de textura de este complemento. Las capas también caducan al desconectarse el jugador, al descargar el complemento y al recargarlo correctamente.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador conectado. |
+
+Devuelve 0 si la operación se completa correctamente.

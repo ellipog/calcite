@@ -342,6 +342,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `recipe` | `str` | 否 | 配方 ID。 |
 | `result` | `item` | 是 | 结果。 |
+| `grid` | `nbt` | 否 | 本次合成开始时的原料堆。按行排列，以从零开始的格子编号为键，省略空格。 |
+| `width` | `i32` | 否 | 合成栏宽度。背包为 2，工作台为 3。 |
+| `batch` | `i32` | 否 | 这次点击中的合成序号，从 1 开始。 |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击操作。 |
+| `button` | `i32` | 否 | 鼠标按钮或快捷栏按键。 |
 
 ## entity_spawn
 
@@ -400,6 +405,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `weapon` | `item` | 否 | 击杀者在该生物死亡时所用武器的快照。 可选。 |
 | `drops` | `list:item` | 是 | 掉落的物品。 |
 | `xp` | `i32` | 是 | 掉落的经验值。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 导致受害者死亡的伤害类型（如已知）。 可选。 |
+| `attacker` | [`handle:player`](README.md#handles) | 否 | 造成致命伤害的在线玩家（如已知）。获得击杀归属的玩家可能不同。 可选。 |
+| `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
 
 ## entity_heal
 
@@ -417,7 +425,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## effect_apply
 
-生物实体即将获得状态效果。
+在对单个目标施加药水或消耗品效果前触发。取消仅跳过本次效果。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -427,8 +435,18 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 状态效果。 |
-| `duration` | `i32` | 是 | 持续的游戏刻数；-1 表示无限。 |
-| `amplifier` | `i32` | 是 | 等级减一。 |
+| `duration` | `i32` | 是 | 经游戏缩放后的持续时间。可设为正整数游戏刻或代表无限的 -1。瞬间效果的该字段为只读。 |
+| `amplifier` | `i32` | 是 | 等级减一，范围为 0 到 255。 |
+| `cause` | `str` | 否 | 效果的施加方式，取值为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。 |
+| `instant` | `bool` | 否 | 效果的类型是否为瞬间效果。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 接受效果的玩家。目标为生物时省略。 可选。 |
+| `potion` | `str` | 否 | 基础药水的命名空间 ID，保留 `long_` 或 `strong_` 前缀。没有基础药水时省略。 可选。 |
+| `source_uuid` | `str` | 否 | 使用者、投掷者、区域效果云所有者或射手的 UUID。未知时省略。 可选。 |
+| `flags` | `u32` | 是 | 与 entity_add_effect 的标志位相同。环境效果为 1，粒子为 2，图标为 4，可相加。瞬间效果的标志位只读。 |
+| `current_duration` | `i32` | 否 | 发送事件时同类生效效果的剩余刻数。-1 表示无限。目标没有该效果时省略。 可选。 |
+| `current_amplifier` | `i32` | 否 | 该生效效果的放大倍数，不含隐藏效果。 可选。 |
+| `current_flags` | `u32` | 否 | 该生效效果的显示标记，与 flags 使用相同的位。 可选。 |
+| `cloud_uuid` | `str` | 否 | 区域效果云的 UUID。同一朵云多次施加效果时该值不变。仅在效果来自云时提供。 可选。 |
 
 ## projectile_hit
 
@@ -764,6 +782,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 死亡位置。 |
 | `drops` | `list:item` | 是 | 掉落的背包和装备物品堆，按槽位顺序排列。 |
 | `xp` | `i32` | 是 | 掉落的经验。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 导致受害者死亡的伤害类型（如已知）。 可选。 |
+| `attacker` | [`handle:player`](README.md#handles) | 否 | 造成致命伤害的在线玩家（如已知）。获得击杀归属的玩家可能不同。 可选。 |
+| `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
+| `killer` | [`handle:player`](README.md#handles) | 否 | 获得击杀归属的在线玩家（如有）。 可选。 |
+| `weapon` | `item` | 否 | 受害者死亡时获得击杀归属的玩家的武器快照。 可选。 |
 
 ## player_swing
 
@@ -939,3 +962,89 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `record` | `nbt` | 否 | 不可修改的操作记录。字段说明见事件指南。 |
+
+## brew
+
+在有效酿造的最后一刻、消耗原料前触发。取消时保留输入并暂停本批酿造。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 65 | 1.6 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 酿造台所在的世界。 |
+| `pos` | `block_pos` | 否 | 酿造台的位置。 |
+| `ingredient` | `item` | 否 | 酿造台消耗一个原料前的物品堆。 |
+| `bottles` | `nbt` | 否 | 以有瓶子的槽位（`0`、`1`、`2`）为键的输入物品堆。 |
+| `recipes` | `nbt` | 否 | 以瓶子槽位为键的匹配配方 ID。 |
+| `results` | `nbt` | 是 | 以瓶子槽位为键的输出物品堆。一次性替换整个复合标签，保留原有键，每个改动的槽位只能放一个物品。 |
+| `ticks` | `i32` | 否 | 本批酿造的总游戏刻数。 |
+
+## brew_start
+
+酿造台消耗一份燃料开始新一批酿造后触发。载入已保存的酿造进度时不会再次触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 66 | 1.6 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 酿造台所在的世界。 |
+| `pos` | `block_pos` | 否 | 酿造台的位置。 |
+| `ingredient` | `item` | 否 | 酿造台消耗一个原料前的物品堆。 |
+| `bottles` | `nbt` | 否 | 以有瓶子的槽位（`0`、`1`、`2`）为键的输入物品堆。 |
+| `recipes` | `nbt` | 否 | 以瓶子槽位为键的匹配配方 ID。 |
+| `ticks` | `i32` | 是 | 计算出的酿造时间。设为 1 到 32767 游戏刻可同时更改剩余时间和总时间。 |
+
+## player_use_item
+
+玩家使用手中物品之前，不针对方块或实体。客户端也可能在交互未被处理后发送此请求。取消时，正常使用和替代冷却都不会发生。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 67 | 1.6 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `item` | `item` | 否 | 物品堆叠。 |
+| `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
+| `handled` | `bool` | 是 | 设为 true 可替代正常使用。服务器保留物品，只应用指定的冷却时间。 |
+| `cooldown_ticks` | `i32` | 是 | 替代使用时，0 表示无冷却，1 到 72000 表示物品原冷却组的游戏刻数。 |
+
+## player_crafted
+
+整个点击操作提交后，按顺序逐批通知合成结果。被拒绝的点击不会触发通知。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 68 | 1.6 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `recipe` | `str` | 否 | 配方 ID。 |
+| `result` | `item` | 否 | 已批准的配方产物，尚未进行地图处理或丢弃物品的修改。 |
+| `grid` | `nbt` | 否 | 本次合成开始时的原料堆。按行排列，以从零开始的格子编号为键，省略空格。 |
+| `width` | `i32` | 否 | 合成栏宽度。背包为 2，工作台为 3。 |
+| `batch` | `i32` | 否 | 这次点击中的合成序号，从 1 开始。 |
+| `batches` | `i32` | 否 | 本次点击实际提交的总批数。 |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击操作。 |
+| `button` | `i32` | 否 | 鼠标按钮或快捷栏按键。 |
+
+## player_effect_removed
+
+在线玩家的一个效果已移除。下次插件同步时按移除顺序通知。隐藏效果生效属于更新。死亡时静默重置或断开连接不会触发本事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 69 | 1.6 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 被移除的状态效果。 |
+| `active_again` | `bool` | 否 | 发送通知时，同类效果是否已再次生效。 |

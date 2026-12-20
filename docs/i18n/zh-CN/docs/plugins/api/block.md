@@ -271,3 +271,24 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块位置。 |
 
 结果： `u32`. 方块状态的运行时 ID。
+
+## blocks_transform
+
+先镜像再旋转长方体区域内的方块状态。位置和状态遵循原版结构放置规则。自定义状态保留原 ID。此操作不会读写世界中的方块。缓冲区不含方块实体数据或实体。无法访问区域当前的注册表时返回 `wrong_phase`。范围、缓冲区长度、状态 ID、镜像或旋转参数无效时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 只使用各边长度，包含两端，最多 4,096 个方块。 |
+| `states` | `bytes` | `blocks_read` 返回的字节，按 Y、Z、X 的顺序排列，每个方块用一个小端序 `u32` 表示。 |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | 首先应用的镜像。 |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | 镜像后应用的旋转。 |
+
+结果： `bytes`. 与 `blocks_write` 格式相同，从变换后各坐标最小的角开始。旋转 90° 时交换 X 和 Z 轴的长度。Y 轴长度不变。

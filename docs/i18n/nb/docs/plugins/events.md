@@ -161,6 +161,8 @@ Attributtene utfører disse kallene. En plugin uten SDK-et må gjøre dem selv.
 
 ## Hendelser {#events}
 
+Klienten kan sende `"player_use_item"` for begge hender, også etter at et samspill ikke gjorde noe. Spilleren sikter ikke nødvendigvis i luften. Les `hand`, `item` og `sneaking`. Sett `handled` til true for egen bruk og velg eventuelt `cooldown_ticks` (0 til 72000). Stabelen beholdes, med gjenstandens vanlige gruppe for ventetid. Avbryting har forrang og starter ingen ventetid. Tom hånd, tilskuermodus eller aktiv ventetid gir ingen hendelse.
+
 `"player_swing"` ser klientens forespørsel om å svinge armen før serveren behandler den. Hendelsen oppgir hovedhånden, eventuelt item i hånden og om spilleren sniker ifølge serveren. `"player_slot_change"` kan avvise bytte til en annen plass på hurtiglinjen. Serveren sender den gamle plassen på nytt og lar eventuell bruk av et item fortsette.
 
 `"falling_block_land"` melder om plassering eller et sluppet item ved landing. Les den fallende entiteten mens håndtereren kjører. `"resource_pack_status"` oppgir pakkens UUID og handlingen klienten meldte om. Under konfigurering får du en tilkobling i nettverkets virkeområde, og under spill en spiller i regionens virkeområde. En plugin som håndterer begge, kan bruke en rå kontekstverdi av typen `u64` og velge handling ut fra hvilket felt som finnes.
@@ -204,6 +206,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"command_preprocess"` | ja | `player`, `command`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand` |
+| `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 
 En spiller som ble overført ved hot restart, får `"hot_restart_adopt"` i stedet for `"player_join"`, aldri begge. `how` angir om spilleren ble værende i spillet, gikk gjennom konfigureringen på nytt eller ble sendt bort ved overføring og kom tilbake. Ingen får beskjed om at spilleren kom inn, så det vises ingen melding.
 
@@ -245,9 +248,12 @@ Det valgfrie feltet `filter_mask` er en sammensatt verdi med `type` satt til `pa
 | `"virtual_menu"` | nei | `uuid`, `view`, `key`, `phase`, `size`, `player`, `slot`, `button`, `action`, `carried`, `inventory` |
 | `"container_open"` | ja | `player`, `pos`, `inventory` |
 | `"container_close"` | nei | `player`, `inventory` |
-| `"craft_item"` | ja | `player`, `recipe`, `result`* |
+| `"craft_item"` | ja | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
+| `"player_crafted"` | nei | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 
-`"craft_item"` utløses etter `"inventory_click"` når en spiller kan ta et resultat fra rutenettet i inventaret eller fra en arbeidsbenk. En forhåndsvisning eller et klikk som ikke tar noe, utløser ingen hendelse. Ved Skift+klikk eller Ctrl+Q behandles hvert parti i rekkefølge. `recipe` inneholder oppskrifts-ID-en. Endring av `result` påvirker det spilleren får, uten å endre ingrediensene eller restene. Gjenstander som spilleren kaster, går deretter gjennom `"item_drop"`. Avbrytes et parti eller et kast, byttes menyen ut eller skrives det til spillerens inventar, forkastes hele det ventende klikket. Behandlerens egne endringer blir stående.
+`"craft_item"` utløses etter `"inventory_click"` når en spiller kan ta et resultat fra rutenettet i inventaret eller fra en arbeidsbenk. En forhåndsvisning eller et klikk som ikke tar noe, utløser ingen hendelse. Ved Skift+klikk eller Ctrl+Q behandles hvert parti i rekkefølge. `recipe` inneholder oppskrifts-ID-en. Endring av `result` påvirker det spilleren får, uten å endre ingrediensene eller restene. Gjenstander som spilleren kaster, går deretter gjennom `"item_drop"`. Avbrytes et parti eller et kast, byttes menyen ut eller skrives det til spillerens inventar, forkastes hele det ventende klikket. Behandlerens egne endringer blir stående. Når du bruker Skift og klikker, sjekker serveren om det sist godkjente resultatet fortsatt får plass når den viste stabelen ikke lenger gjør det. Hver omgang må godkjennes på nytt.
+
+Bruk `"player_crafted"` for å telle fullførte oppskrifter. Hver runde rapporteres i rekkefølge når hele klikket er gjennomført og eventuelle kast er godkjent. Avvises den andre runden, rapporteres ingen av dem. Feltene kan bare leses. `batch` starter på 1 og `batches` er antall runder i klikket. `result` inkluderer endringer fra `"craft_item"` før kart behandles og kastede gjenstander endres. Det er ingen garanti for at gjenstanden havner i inventaret.
 
 `"item_pickup"` utløses når spilleren kan plukke opp minst én gjenstand. `item` er hele stabelen. Ved avbryting blir den liggende på bakken til neste forsøk. Endringer i inventaret skjer før overføringen, så spilleren kan få færre eller ingen gjenstander selv med tillatelse. En behandler som ber om å fjerne enheten, bør også avbryte opptaket.
 
@@ -302,11 +308,24 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"entity_damage"` | ja | `entity`, `source`, `attacker`, `amount`*, `knockback`* |
 | `"entity_death"` | nei | `entity`, `killer`, `weapon`, `drops`*, `xp`* |
 | `"entity_heal"` | ja | `entity`, `amount`*, `reason` |
-| `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`* |
+| `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`, `potion`, `source_uuid`, `flags`*, `current_duration`, `current_amplifier`, `current_flags`, `cloud_uuid` |
+| `"player_effect_removed"` | nei | `player`, `effect`, `active_again` |
 | `"projectile_hit"` | ja | `projectile`, `entity`, `pos` |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | ja | `entity`, `target`* |
 | `"portal_use"` | ja | `entity`, `from`, `to`* |
+
+`"effect_apply"` utløses én gang per effekt og mottaker når en gjenstand forbrukes, ved kasteeliksirer, ved effektskyer (også fra vedvarende eliksirer) og når en pil med effekt treffer en spiller eller en skapning. `cause` er `drink`, `consume`, `splash`, `cloud` eller `arrow`. `potion` skiller `minecraft:swiftness`, `minecraft:long_swiftness` og `minecraft:strong_swiftness`, selv om alle gir fart. En tilpasset blanding kan mangle grunneliksir. For doser av typen `cloud` identifiserer `cloud_uuid` skyen og `source_uuid` eieren hvis den er kjent. Registrer sky, mål og effekt sammen for å gi en bonus bare én gang per sky. Flere skyer kan ha samme eier.
+
+`"player_effect_removed"` Dette skrivebeskyttede varselet leveres i rekkefølge ved neste synkronisering når siste lag utløper eller en kommando eller gjenstand fjerner effekten. Det gjelder ikke når en skjult effekt tar over, ved stille nullstilling etter død eller ved frakobling. Sjekk `active_again` før du stopper en tidtaker.
+
+`flags` — Samme biter som i `entity_add_effect`. Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikon. Skrivebeskyttet for øyeblikkelige effekter.
+
+`drink` gjelder effekter fra `minecraft:potion_contents`. `consume` gjelder `minecraft:apply_effects` i `minecraft:consumable.on_consume_effects` når gruppen er trukket ut. En gjenstand kan utløse begge. Å avbryte én effekt påvirker ikke resten av gruppen. Totemer behandles separat. `consume` gjelder også mistenkelig stuing og illevarslende flasker. Gjenstanden forbrukes selv om en effekt avbrytes.
+
+Les `current_duration`, `current_amplifier` og `current_flags` før du forlenger en dose. Disse skrivebeskyttede feltene beskriver den aktive effekten av samme type, uten skjulte lag. Alle tre utelates hvis målet ikke har effekten. Varigheten -1 betyr uendelig. Alle dosene fra én pil med effekt ser de samme effektene som ved treffet.
+
+Sett `duration` etter spillets skalering til et positivt antall tick eller `-1` for ubegrenset varighet. Hvis `instant` er sann, kan bare `amplifier` endres. Avbryt for å hoppe over denne dosen. Spillet håndterer flasken, skyen og de andre mottakerne som vanlig. Avbryt `"item_consumed"` først for å hindre at spilleren drikker. Vanlige regler for kombinasjon og immunitet gjelder fortsatt. Å avbryte endrer ikke skaden eller tilbakeslaget fra pilen. Kommandoer og spektralpiler utløser ikke hendelsen.
 
 ### Verden {#world}
 
@@ -314,10 +333,34 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | --- | --- | --- |
 | `"chunk_load"` | nei | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | nei | `world`, `chunk` |
+| `"brew_start"` | nei | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
+| `"brew"` | ja | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
 | `"block_physics"` | ja | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | nei | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | ja | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | ja | `world`, `raining`*, `thundering`* |
+
+`"brew_start"` kjøres én gang når stativet bruker brensel på en ny omgang. Startverdien i `ticks` tar høyde for brenselets hastighet. Bruk et heltall fra 1 til 32767 for å endre bryggetiden og fremdriftslinjen samtidig. En lagret omgang fortsetter uten en ny start. Stativet sjekker oppskriftene igjen før `"brew"`.
+
+`"brew"` kjøres én gang i stativets region når en omgang er klar. Slå opp samme plass i `bottles`, `recipes` og `results`. Sett hele `results` i ett kall. Tomme plasser og flasker uten resultat kan ikke få nye resultater. En avvist endring bevarer de siste gyldige resultatene.
+
+Et avbrudd bevarer både flaskene og ingrediensen uten å gi restprodukter. Bryggingen har allerede brukt brenselet. Ny brygging og påfyll venter til en flaske eller ingrediensen endres, oppskriftene eller stativet lastes på nytt, eller den siste lytteren fjernes. Det holder ikke å endre brenselet.
+
+Hvis `kettle` er et aktivert programtillegg som bruker maskinkode eller Wasm, legger du denne filen i `plugins/kettle/data/kettle/recipe/infusion.json` før serveren starter. Oppskriften bruker en valgfri `minecraft:potion` og ett ametystskår. Hvis flasken på plass 0 passer, inneholder `recipes["0"]` ID-en `kettle:infusion`.
+
+```json
+{
+  "type": "minecraft:brewing",
+  "input": { "item": "minecraft:potion" },
+  "reagent": { "item": "minecraft:amethyst_shard" },
+  "output": {
+    "id": "minecraft:potion",
+    "components": { "minecraft:potion_contents": { "potion": "minecraft:healing" } }
+  }
+}
+```
+
+Kjør `/reload` etter at du har endret filen. Ved vellykket omlasting beholder en pågående brygging tiden sin og sjekker gjeldende oppskrift når den er ferdig. Et stativ på pause kan starte en ny omgang hvis innholdet fortsatt passer og det har brensel. Omlasting endrer ikke ferdige flasker.
 
 `"block_physics"` kjører på tickbudsjettet i regionen til blokken som reagerer, før håndtereren for naboendringer. `source` er posisjonen som startet varslingen, også når den ble videresendt. Avbrudd hopper over denne reaksjonen. Kildeendringen og separate formoppdateringer påvirkes ikke.
 
@@ -360,6 +403,6 @@ Når en annen plugin er ferdig med å laste, får en plugin som allerede lytter,
 
 En vellykket omlasting gir `"plugin_disabled"` med `reload` i `reason`, deretter `"plugin_enabled"`. Hvis innlastingen eller utskiftingen blir avvist, sendes det ikke varsel om aktivering eller omlasting. Hvis en plugin deaktiveres, er årsaken `budget` ved overskredet tids- eller drivstoffgrense og `faults` ved panikk eller feilstatus. Verten varsler etter at det mislykkede kallet er avsluttet, ved neste tikk eller før omlasting eller avslutning. Hvis en lytter feiler, venter varslet om det til alle har fått det pågående varslet. Ved endelig avslutning lastes pluginene ut i omvendt rekkefølge, og bare gjenværende lyttere får `unload`. En overlevering som kan reverseres, sender ingen slike varsler.
 
-Utløses nå: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`. Serveren utløser ikke de øvrige hendelsene ennå, og `"tick_start"` utløses bare i den globale instansen.
+Utløses nå: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_use_item"`, `"player_teleport"`, `"player_transfer"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`. Serveren utløser ikke de øvrige hendelsene ennå, og `"tick_start"` utløses bare i den globale instansen.
 
 Hendelsen `"container_open"` utløses etter at en eventuell loot-tabell er pakket ut og før menyen åpnes. Håndtaket `inventory` er bare gyldig i denne håndtereren. Les det med `inventory_size` og `inventory_get`. For blokker med inventar, enderkister og kjøretøy med inventar kan håndterere som ikke bare observerer, også bruke `inventory_set` når spilleren ikke er tilskuer. Senere håndterere ser endringene, men de lagres bare hvis menyen åpnes. Avbrudd hindrer at menyen åpnes og synkroniserer spillerens inventar på nytt uten å angre genereringen av loot.

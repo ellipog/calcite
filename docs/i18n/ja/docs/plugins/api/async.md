@@ -143,3 +143,22 @@ int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
 | `op` | [`handle:async_op`](README.md#handles) | 操作。 |
 
 成功時は 0 を返します。
+
+## async_udp_listen
+
+ティック外で待ち受けます。最初の成功はバインドの完了を示し、以降のコールバックは kit.udp_messages 用のデータグラム群を渡します。記録中と再生中は使用できません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | global | `udp_listen` | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `address` | `str` | ローカル IP アドレスまたは localhost と、1024 から 65535 までのポート番号。 |
+| `callback` | `u32` | コールバック番号。 |
+
+結果: [`handle:async_op`](README.md#handles). 待ち受け用ソケット。返信には kit.udp_reply、終了には async_cancel を使います。

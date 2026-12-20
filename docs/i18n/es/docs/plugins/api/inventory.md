@@ -181,3 +181,60 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 | `view` | `i64` | El número de vista que devolvió `inventory_track_virtual`. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## inventory_set_virtual_title
+
+Cambia el título al editar un cofre virtual en seguimiento. El título y las ranuras se aplican juntos sin cerrar la vista. Si una escritura falla, se descarta la edición.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.6 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | La edición devuelta por `inventory_edit_virtual` en esta llamada. |
+| `title` | `bytes` | El título como componente de texto NBT. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_grant_sequence
+
+Lee el último número de entrega confirmado para este complemento y el remitente de un comando de región. Verifica la entrega en un comando posterior. Aceptar la solicitud no confirma la entrega. Los números solo valen en la sesión y el proceso actuales.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 236 | 1.6 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador que envió el comando. |
+
+Resultado: `i64`. Cero antes de la primera entrega y después el último número confirmado.
+
+## player_grant_items
+
+Prepara una entrega indivisible en las 36 ranuras del inventario y la barra rápida. Sin espacio devuelve denied, incluso en creativo. Un número repetido o saltado o una edición incompatible devuelve conflict. No suelta objetos ni cambia el equipo. Tras ejecutar el comando y los demás cambios, solo entrega si la sesión, la posición, la selección y el inventario siguen iguales. Una respuesta de error anula la entrega. Comprueba player_grant_sequence después.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador que envió el comando. |
+| `sequence` | `i64` | El número siguiente, a partir de uno. Para reintentar en la misma sesión usa el mismo número. |
+| `items` | `bytes` | Lista NBT sin nombre de 1 a 36 pilas válidas, hasta 262144 bytes. Cada pila debe respetar su límite. |
+
+Devuelve 0 si la operación se completa correctamente.

@@ -47,3 +47,22 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 | `properties` | `bytes` | En NBT-compound med egenskaper og innstillinger for hver tilstand. |
 
 Resultat: `u32`. Blokkens første tilstands-ID. Resten følger i rekkefølge etter et tallsystem med blandet grunntall.
+
+## recipe_register
+
+Registrer en oppskrift ved lasting. Bruk prefikset `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapakker har forrang. Endringer krever omstart av serveren. Grensen er 256 oppskrifter per programtillegg og 1024 totalt. Sett `player_only` til true for formede, formløse og transmutasjonsoppskrifter for å utelate dem fra automatisk produksjon og blanding av fargestoffer. Kontroller spillerens tillatelser i `craft_item`. Standardverdien er false. For rustningsdekor angir du en navngitt `pattern` i stedet for `result`. Serveren hopper over oppskrifter som mangler et tilgjengelig mønster.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 232 | 1.6 | global, bare i innlastingsfasen | `registries` | `custom_registries` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Oppskrifts-ID i navnerommet til dette programtillegget, opptil 256 byte. |
+| `definition` | `str` | JSON i datapakkeformat, opptil 8192 byte. Resultater og ingredienser i rutenettet kan bruke innebygde gjenstander eller varianter som programtillegget allerede har registrert med en innebygd gjenstand som grunnlag. I rutenettet krever `{item, components}` nøyaktig samsvar for hver angitt komponent, også når gjenstandens standardverdi gjelder. Slike oppskrifter vises ikke i oppskriftsboken. Resultater og kontroller i rutenettet støtter navn, beskrivelse, gjenstandsmodell, egendefinerte modelldata, `minecraft:potion_contents` og `minecraft:potion_duration_scale` (flyttall 0–64). En eliksir kan kombinere en innebygd grunneliksir og opptil 32 egendefinerte effekter (1–1000000 tikk, forsterker 0–255). Stasjoner tar innebygde ID-er eller ikke-tomme lister med slike ID-er. Varmebehandling og steinhogging bruker ett `ingredient`. Varmebehandling krever `cookingtime` (1–32767 tikk). Valgfri `experience` kan være 0–32767, men må være 0 for leirbål. Ved brygging er `input` og `reagent` objekter med `item` og et valgfritt filter for grunneliksirer i `potion_contents.potions`. `output` gir én gjenstand per flaske som passer. Smiing krever `base`, tillater `template` og `addition` som valgfrie felt og gir én gjenstand i `result`. Transmutasjon bruker separate vanlige ID-er eller lister uten overlapp for `input` og `material`. Endringene i komponentene til inngangselementet kopieres til ett annet vanlig `result` uten overstyringer. `material_count` angir et fast antall plasser fra 1 til 8, som standard 1. For brygging kan du også filtrere `potion_contents.effects` med `contains`, `count` og `size`. Hver test knytter effekt-ID-er til valgfrie intervaller for `duration` og `amplifier` og boolske `ambient` og `visible`. Hver liste og test godtar 1 til 32 oppføringer. Angir du både `potions` og `effects`, må begge stemme. |
+
+Returnerer 0 når kallet lykkes.

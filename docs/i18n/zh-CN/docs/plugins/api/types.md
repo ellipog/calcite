@@ -79,6 +79,27 @@ description: calcite_v1 的枚举及批量记录布局。
 | `motion_blocking` | 4 | 阻挡移动或含有流体的最高方块。 |
 | `motion_blocking_no_leaves` | 5 | 与 `motion_blocking` 相同，但不计树叶。 |
 
+### BlockMirror
+
+旋转前对所选方块进行镜像的方向。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `none` | 0 | 不进行镜像。 |
+| `left_right` | 1 | 反转 Z 轴，交换南北方向。 |
+| `front_back` | 2 | 反转 X 轴，交换东西方向。 |
+
+### BlockRotation
+
+从上方看，绕 Y 轴旋转的方向和角度。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `none` | 0 | 不旋转。 |
+| `clockwise_90` | 1 | 顺时针旋转 90°，从北转向东。 |
+| `clockwise_180` | 2 | 旋转 180°。 |
+| `counterclockwise_90` | 3 | 逆时针旋转 90°，从北转向西。 |
+
 ### BlockUpdate
 
 以原版 `setBlock` 标志表示如何应用方块变更。通常同时使用 `neighbors` 和 `clients`。 位集合。

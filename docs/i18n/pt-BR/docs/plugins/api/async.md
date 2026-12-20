@@ -143,3 +143,22 @@ int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
 | `op` | [`handle:async_op`](README.md#handles) | A operação. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## async_udp_listen
+
+Escuta fora do tick. O primeiro sucesso confirma a abertura da porta. Os próximos callbacks entregam lotes de datagramas para kit.udp_messages. Indisponível durante a gravação ou reprodução.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | global | `udp_listen` | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `address` | `str` | Um IP local literal ou localhost e uma porta de 1024 a 65535. |
+| `callback` | `u32` | O número do callback. |
+
+Resultado: [`handle:async_op`](README.md#handles). O socket de escuta. Use kit.udp_reply para responder e async_cancel para fechá-lo.

@@ -181,3 +181,60 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 | `view` | `i64` | `inventory_track_virtual` が返したビュー番号。 |
 
 成功時は 0 を返します。
+
+## inventory_set_virtual_title
+
+追跡中の仮想チェストの編集に新しいタイトルを設定します。画面を閉じずにタイトルとスロットを同時に反映します。書き込みに失敗すると編集全体が破棄されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.6 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | この呼び出しで `inventory_edit_virtual` が返した編集用のインベントリ。 |
+| `title` | `bytes` | NBT テキストコンポーネントで表したタイトル。 |
+
+成功時は 0 を返します。
+
+## player_grant_sequence
+
+リージョンコマンドの送信者について、このプラグインが最後に確定した付与番号を読みます。予約だけでは確定しないため、後続のコマンドで確認します。番号は現在のセッションとサーバープロセス内でのみ有効です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 236 | 1.6 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このコマンドを送信したプレイヤー。 |
+
+結果: `i64`. 最初の付与前はゼロ、その後は最後に確定した番号。
+
+## player_grant_items
+
+送信者のホットバーとインベントリの計36スロットに、全量を一括で追加する予約を行います。空き不足はクリエイティブでも denied、重複、欠番、スロット変更との競合は conflict です。ドロップや装備の変更はありません。コマンドが成功し、他の変更の適用後もセッション、位置、選択スロット、所持品が同じ場合のみ確定します。失敗の応答で破棄されます。後で player_grant_sequence を確認します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このコマンドを送信したプレイヤー。 |
+| `sequence` | `i64` | 1から始まる次の番号。同じセッションで再試行するときは同じ番号を使用します。 |
+| `items` | `bytes` | 有効なアイテムスタック1〜36個の無名NBTリスト。上限は262144バイトで、各スタックは個別の上限以内にします。 |
+
+成功時は 0 を返します。

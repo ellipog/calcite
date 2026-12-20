@@ -9,9 +9,9 @@
 module test.plugin_io
 
 import plugin.abi_v1.{
-    CAPS_GRANTED, CAP_FILES, CAP_NET_HTTP, CAP_SOCKETS, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
-    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
-    STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
+    CAPS_GRANTED, CAP_FILES, CAP_NET_HTTP, CAP_SOCKETS, CAP_SQLITE, CAP_UDP_LISTEN, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
+    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, FN_ASYNC_UDP_LISTEN, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
+    STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
     CtxToken, check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MemoryTape, host_port, http_result, read_request, sandboxed}
@@ -26,7 +26,8 @@ import std.http.{Header}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Certificate, Conn, Event, Ip, Net, resolve}
+import protocol.wire.{Reader, Writer}
+import std.net.{Address, Certificate, Conn, Event, Ip, Net, resolve}
 import std.path
 import std.process.{Command, which}
 import std.thread.{sleep}
@@ -579,6 +580,7 @@ fn sockets_gate(dir: String) {
     _ = host.add_plugin(String("chat"), "{plugins}/chat", 1u64 << u64(CAP_SOCKETS))
     let chat = host.begin(String("chat"), SCOPE_GLOBAL, none, false, [])
     let chat_now = host.invocation(chat) ?? panic("missing context for chat")
+    same(check_call(FN_ASYNC_UDP_LISTEN, chat, chat_now), STATUS_MISSING_CAPABILITY, "outbound sockets do not grant a listener")
     same(check_call(FN_ASYNC_SOCKET, chat, chat_now), STATUS_OK, "a socket with sockets")
     same(check_call(FN_ASYNC_HTTP, chat, chat_now), STATUS_MISSING_CAPABILITY, "no HTTP without net_http")
     _ = host.end(chat)
@@ -1255,6 +1257,140 @@ fn probation(dir: String) {
     assert(not exists(path.join(root, "removed/files/log")))
 }
 
+// Only synthetic data and loopback peers take part.
+fn listener_bind(host: mut ServiceHost, tape: mut Link, g: CtxToken, address: String) -> AbiHandle {
+    var op = AbiHandle { raw: 0 }
+    same(host.async_udp_listen(g, address, 91, mut op), STATUS_OK, "queued listener")
+    for _ in 0..2000 {
+        for c in host.cut(mut tape) {
+            assert(c.op == op.raw and c.callback == 91 and c.plugin == "listen")
+            assert(snbt(c.result).contains("ok:1") and not snbt(c.result).contains("data"), "listener bind {snbt(c.result)}")
+            host.deliver(c)
+            return op
+        }
+        unsafe { sleep(1000000) }
+    }
+    panic("listener never bound")
+}
+
+fn listener_test(dir: String) {
+    let net = Net.new()!
+    let reserved = net.bind_udp("127.0.0.1", 0)!
+    let port = reserved.port()
+    let address = "127.0.0.1:{port}"
+    let target = Address { ip: Ip.V4([127, 0, 0, 1]), port: port }
+    let mask = 1u64 << u64(CAP_UDP_LISTEN)
+    for replay in [false, true] {
+        var disabled = ServiceHost.new(dir.copy(), dir.copy(), 1, replay, OneWorld {}, live_services: replay)
+        _ = disabled.add_plugin("listen", "{dir}/listen", mask)
+        let token = disabled.begin("listen", SCOPE_GLOBAL, none, false, [])
+        var unused = AbiHandle { raw: 0 }
+        same(disabled.async_udp_listen(token, address, 7, mut unused), STATUS_DENIED, "no recording or replay of datagrams")
+        _ = disabled.end(token)
+        assert(disabled.io.in_flight() == 0)
+        disabled.stop()
+    }
+    var host = ServiceHost.new(dir.copy(), dir.copy(), 1, false, OneWorld {}, live_services: true)
+    _ = host.add_plugin("listen", "{dir}/listen", mask)
+    _ = host.add_plugin("other", "{dir}/other", mask)
+    let g = host.begin("listen", SCOPE_GLOBAL, none, false, [])
+    let now = host.invocation(g) else panic("listener call")
+    same(check_call(FN_ASYNC_UDP_LISTEN, g, now), STATUS_OK, "explicit listener grant")
+    var unused = AbiHandle { raw: 0 }
+    for bad in ["127.0.0.1:0", "127.0.0.1:53", "127.0.0.1:65536", "example.invalid:30000", ""] {
+        same(host.async_udp_listen(g, String(bad), 1, mut unused), STATUS_BAD_ARGUMENT, "reject address")
+    }
+    same(host.async_socket(g, 0xffffffffu32, address, 1, mut unused), STATUS_BAD_ARGUMENT, "private kind cannot be opened as an ordinary socket")
+    let a = net.bind_udp("127.0.0.1", 0)!
+    let b = net.bind_udp("127.0.0.1", 0)!
+    var tape = Link.live(Net.new()!)
+    reserved.close()
+    let op = listener_bind(mut host, mut tape, g, address)
+    let other = host.begin("other", SCOPE_GLOBAL, none, false, [])
+    var result = List<u8>()
+    same(host.async_result(other, op, mut result), STATUS_NOT_FOUND, "private listener read")
+    same(host.async_cancel(other, op), STATUS_NOT_FOUND, "private listener cancel")
+    same(host.async_send(other, op, [1u8]), STATUS_NOT_FOUND, "private listener send")
+    _ = host.end(other)
+    same(host.async_send(g, op, [1u8]), STATUS_BAD_ARGUMENT, "short reply")
+    let long: List<u8> = [0; 4105]
+    same(host.async_send(g, op, long), STATUS_BAD_ARGUMENT, "oversized reply")
+    a.send_to(long, target)!
+    a.send_to([1], target)!
+    a.send_to([3], target)!
+    b.send_to([2], target)!
+    var first = 0i64
+    var second = 0i64
+    var received = 0
+    for _ in 0..2000 {
+        for c in host.cut(mut tape) {
+            assert(c.op == op.raw and c.callback == 91)
+            host.deliver(c)
+            assert(host.async_result(g, op, mut result) > 0 and result == c.result)
+            var offset = 0usize
+            let Tag.Compound(fields) = decode_any(result, mut offset)! else panic("bad listener result")
+            let Tag.ByteArray(raw) = fields.find("data") else panic("missing batch")
+            var bytes = List<u8>()
+            for x in raw { bytes.push(u8.wrap(x)) }
+            var rd = Reader.new(bytes)
+            while rd.left() != 0 {
+                let peer = rd.i64()!
+                assert(peer != 0 and rd.u16()! == 1)
+                let key = rd.u8()!
+                if key == 1 {
+                    assert(first == 0)
+                    first = peer
+                } else if key == 3 {
+                    assert(peer == first)
+                } else {
+                    assert(key == 2 and second == 0)
+                    second = peer
+                }
+                received += 1
+                if key != 3 {
+                    var w = Writer.new()
+                    w.i64(peer)
+                    w.u8(key + 10)
+                    same(host.async_send(g, op, w.into_bytes()), STATUS_OK, "reply to the matching peer")
+                }
+            }
+        }
+        if received >= 3 { break }
+        unsafe { sleep(1000000) }
+    }
+    assert(received == 3 and first != 0 and second != 0 and first != second)
+    var events = List<Event>()
+    var got_a = false
+    var got_b = false
+    for _ in 0..2000 {
+        net.poll(1, mut events)
+        if let msg = a.receive_from() {
+            assert(not got_a and msg.bytes == [11u8] and msg.from.port == port)
+            got_a = true
+        }
+        if let msg = b.receive_from() {
+            assert(not got_b and msg.bytes == [12u8] and msg.from.port == port)
+            got_b = true
+        }
+        if got_a and got_b { break }
+    }
+    assert(got_a and got_b)
+    a.send_to([1], target)!
+    same(host.async_cancel(g, op), STATUS_OK, "close a listener")
+    same(host.async_send(g, op, []), STATUS_STALE_HANDLE, "closed listener")
+    let next = listener_bind(mut host, mut tape, g, address)
+    assert(next.raw != op.raw)
+    _ = host.end(g)
+    host.remove_plugin("listen")
+    assert(host.io.in_flight() == 0)
+    host.stop()
+    let final_socket = net.bind_udp("127.0.0.1", port)!
+    final_socket.close()
+    a.close()
+    b.close()
+    println("live UDP listener: two peers, repeated route, reply, grant, size, replay, cancellation and unload checked")
+}
+
 fn probation_sends(dir: String) {
     let server = Net.new()!
     let udp = server.bind_udp("127.0.0.1", 0)!
@@ -1349,6 +1485,7 @@ fn task_clock(dir: String) {
 pub fn main() {
     let dir = temp_dir()!
     probation(dir)
+    listener_test(dir)
     probation_sends(dir)
     task_clock(dir)
     guarded_requests(dir)

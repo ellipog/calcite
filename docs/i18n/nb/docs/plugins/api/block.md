@@ -271,3 +271,24 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokkposisjonen. |
 
 Resultat: `u32`. Blokktilstandens ID ved kjøring.
+
+## blocks_transform
+
+Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla. Egendefinerte tilstander beholder ID-ene sine. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkenheter eller enheter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Bare målene teller, med begge endepunktene inkludert. Grensen er 4 096 blokker. |
+| `states` | `bytes` | Bytene fra `blocks_read`, én `u32` i little-endian-format per blokk i rekkefølgen Y, Z, X. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speilvendingen som utføres først. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Rotasjonen etter speilvendingen. |
+
+Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Y er uendret.

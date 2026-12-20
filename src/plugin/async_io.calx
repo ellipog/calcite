@@ -383,6 +383,73 @@ fn peer_ip(ip: Ip) -> Ip {
     return ip
 }
 
+// This internal kind is never accepted by async_socket. Only a live,
+// explicitly granted listener can reach it.
+const LISTEN_UDP: u32 = 0xffffffffu32
+const MAX_LISTENERS: usize = 8
+const MAX_DATAGRAM: usize = 4096
+const MAX_PEERS: usize = 1024
+const PEER_CUTS: u64 = 1200
+const BATCH_MESSAGES: usize = 256
+const BATCH_BYTES: usize = 262144
+
+// Driver-owned. The guest sees routing labels, never network addresses.
+// A label identifies a recent endpoint, not an authenticated player.
+struct UdpInbox {
+    routes: Map<String, u64> = Map<String, u64>()
+    peers: Map<u64, (Address, u64)> = Map<u64, (Address, u64)>()
+    cut: u64 = 0
+    messages: usize = 0
+    handle: u64
+    batch: Writer? = none
+}
+
+impl UdpInbox {
+    fn accept(mut self, from: Address, data: List<u8>, next: mut u64) {
+        if data.len() > MAX_DATAGRAM or self.messages >= BATCH_MESSAGES { return }
+        if self.batch == none { self.batch = some(Writer.new()) }
+        let batch = mut self.batch else return
+        if batch.len() + 10 + data.len() > BATCH_BYTES { return }
+        let key = from.to_string()
+        var route = self.routes.get(key) ?? 0u64
+        if route == 0 {
+            if self.peers.len() >= MAX_PEERS or next == 0xffffffffffffffffu64 { return }
+            next += 1
+            route = next
+            self.routes.insert(key, route)
+        }
+        self.peers.insert(route, (from, self.cut))
+        batch.i64(i64.wrap(route))
+        batch.u16(u16.wrap(data.len()))
+        batch.raw(data)
+        self.messages += 1
+    }
+
+    fn collect(mut self) -> List<u8>? {
+        self.cut += 1
+        if self.cut % 20 == 0 {
+            var stale = List<u64>()
+            for (id, peer) in self.peers {
+                if self.cut - peer.1 >= PEER_CUTS { stale.push(id) }
+            }
+            for id in stale {
+                if let (address, _) = self.peers.remove(id) { _ = self.routes.remove(address.to_string()) }
+            }
+        }
+        if self.messages == 0 { return none }
+        let batch = self.batch.take() else return none
+        self.messages = 0
+        return some(batch.into_bytes())
+    }
+
+    fn destination(self, data: List<u8>) -> Address? {
+        if data.len() < 8 or data.len() > MAX_DATAGRAM + 8 { return none }
+        var r = Reader.new(data[..8].copy())
+        let (to, _) = self.peers.get(u64.wrap(r.i64()!)) else return none
+        return some(to)
+    }
+}
+
 // --- the driver ----------------------------------------------------------------------------------
 
 // What the driver thread is asked: to start an operation, by its handle, to send on a socket, to
@@ -406,6 +473,7 @@ enum Live {
     Resolving(u16, List<u8>)
     Tcp(Conn)
     Udp(Udp, Address)
+    Listener(Udp)
     Ws(WebSocket)
 }
 
@@ -532,6 +600,8 @@ impl Task for Lookup {
 // The driver's state.
 struct DriverState {
     live: SortedMap<u64, Live>
+    listeners: Map<u64, UdpInbox> = Map<u64, UdpInbox>()
+    last_route: u64 = 0
     requests: usize = 0
     lookups: Map<u64, Thread> = Map<u64, Thread>()
     resolved: Receiver<(u64, Ip?)>
@@ -568,6 +638,9 @@ impl Task for Driver {
                     },
                     Command.Collect(reply) => {
                         s.poll()
+                        for inbox in mut s.listeners.values() {
+                            if let payload = inbox.collect() { s.done.push((inbox.handle, success(some(payload)), false)) }
+                        }
                         var to = reply
                         to.send(s.done.copy())
                         s.done.clear()
@@ -670,6 +743,21 @@ impl DriverState {
             return
         }
         let ip = if host == "localhost" { Ip.V4([127, 0, 0, 1]) } else { peer_ip(Ip.parse(host) ?? Ip.V4([127, 0, 0, 1])) }
+        if k == LISTEN_UDP {
+            if self.listeners.len() >= MAX_LISTENERS {
+                self.done.push((h, failure(String("too many UDP listeners")), true))
+                return
+            }
+            match n.bind_udp(ip.to_string(), port) {
+                ok(u) => {
+                    self.live.insert(h, Live.Listener(u))
+                    self.listeners.insert(h, UdpInbox { handle: h })
+                    self.done.push((h, success(none), false))
+                },
+                err(e) => self.done.push((h, failure("{e}"), true)),
+            }
+            return
+        }
         match n.bind_udp(if ip.is_v4() { String("0.0.0.0") } else { String("::") }, 0) {
             ok(u) => self.live.insert(h, Live.Udp(u, Address { ip: ip, port: port })),
             err(e) => self.done.push((h, failure("{e}"), true)),
@@ -699,6 +787,14 @@ impl DriverState {
                     if let n = self.net {
                         n.write(conn, data)
                         n.flush()
+                    }
+                },
+                Live.Listener(sock) => {
+                    // UDP is best effort. Expired routes and failed sends must not
+                    // close a shared listener or spoil another player's stream.
+                    let inbox = self.listeners.find(h) else return
+                    if let addr = inbox.destination(data) {
+                        if let err(_) = sock.send_to(data[8..].copy(), addr) {}
                     }
                 },
                 Live.Udp(u, to) => {
@@ -733,6 +829,10 @@ impl DriverState {
                     n.close(conn, 0)
                 }
                 _ = self.conns.remove(conn.id())
+            },
+            some(Live.Listener(sock)) => {
+                _ = self.listeners.remove(h)
+                sock.close()
             },
             some(Live.Udp(u, _)) => u.close(),
             some(Live.Ws(ws)) => self.close_ws(h, ws),
@@ -891,14 +991,31 @@ impl DriverState {
                     }
                 },
                 Event.Datagram(u) => {
+                    var listener: u64? = none
                     var owner: (u64, Address)? = none
                     for (h, l) in self.live {
+                        if let Live.Listener(sock) = l {
+                            if sock.id() == u.id() {
+                                listener = some(h)
+                                break
+                            }
+                        }
                         if let Live.Udp(sock, peer) = l {
                             if sock.id() == u.id() {
                                 owner = some((h, peer))
                                 break
                             }
                         }
+                    }
+                    if let h = listener {
+                        if let inbox = mut self.listeners.find(h) {
+                            // Return to driver commands even under sustained load.
+                            for _ in 0..256 {
+                                let incoming = u.receive_from() else break
+                                inbox.accept(incoming.from, incoming.bytes, mut self.last_route)
+                            }
+                        }
+                        continue
                     }
                     while let d = u.receive_from() {
                         if let (h, peer) = owner {
@@ -1033,6 +1150,7 @@ struct Op {
     plugin: String
     callback: u32
     socket: bool
+    listening: bool = false
     last: List<u8>?
     start_failure: List<u8>? = none
     player: u64? = none
@@ -1490,6 +1608,18 @@ impl AsyncIo {
         } else {
             return (STATUS_BAD_ARGUMENT, 0)
         }
+        return self.queue_socket(mut queue, plugin, kind_of, address, callback)
+    }
+
+    pub fn listen_udp(mut self, queue: mut IoQueue?, plugin: String, address: String, callback: u32) -> (i32, u64) {
+        if self.replays { return (STATUS_DENIED, 0) }
+        if address.len() > 96 { return (STATUS_BAD_ARGUMENT, 0) }
+        let (host, port) = host_port(address) else return (STATUS_BAD_ARGUMENT, 0)
+        if port < 1024 or (host != "localhost" and Ip.parse(host) == none) { return (STATUS_BAD_ARGUMENT, 0) }
+        return self.queue_socket(mut queue, plugin, LISTEN_UDP, address, callback)
+    }
+
+    fn queue_socket(mut self, queue: mut IoQueue?, plugin: String, kind_of: u32, address: String, callback: u32) -> (i32, u64) {
         let queued = match queue {
             some(q) => q.queued_of(plugin),
             none => 0,
@@ -1543,6 +1673,7 @@ impl AsyncIo {
     /// `async_send`: bytes on `plugin`'s open socket.
     pub fn send(mut self, queue: mut IoQueue?, plugin: String, handle: u64, data: List<u8>, prior: i32? = none) -> i32 {
         let status = self.owned(plugin, handle)
+        if status == STATUS_OK and self.ops[handle].listening and (data.len() < 8 or data.len() > MAX_DATAGRAM + 8) { return STATUS_BAD_ARGUMENT }
         if let q = mut queue {
             // One a region started this tick isn't in the table till the barrier.
             if q.global or self.holding {
@@ -1819,6 +1950,7 @@ impl AsyncIo {
 
     fn start_socket(mut self, h: u64, plugin: String, callback: u32, kind_of: u32, address: String) {
         self.add(h, plugin, callback, true)
+        self.ops[h].listening = kind_of == LISTEN_UDP
         self.submit(h, Submission.Socket(kind_of, address.copy()))
     }
 
@@ -1872,6 +2004,9 @@ impl AsyncIo {
         var live = List<Tag>()
         if not tape.tape_replays() and not self.replays {
             for (h, bytes, ends) in self.gather() {
+                // A recording or replay must never receive a live datagram,
+                // including a late completion queued just before a cancel.
+                if not self.ops.contains(h) or (self.ops[h].listening and not tape.allows_live_services()) { continue }
                 var m = LinkedMap<String, Tag>()
                 m.insert(String("op"), Tag.Long(i64.wrap(h)))
                 m.insert(String("result"), Tag.ByteArray(signed(bytes)))

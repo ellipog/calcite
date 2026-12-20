@@ -342,6 +342,11 @@ A player is taking a crafting result.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `recipe` | `str` | no | The recipe's ID. |
 | `result` | `item` | yes | The result. |
+| `grid` | `nbt` | no | Input stacks at the start of this batch, keyed by zero-based slot in row order. Empty slots are omitted. |
+| `width` | `i32` | no | Grid width, 2 for the inventory or 3 for a table. |
+| `batch` | `i32` | no | Batch number in this click, starting at one. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `button` | `i32` | no | The mouse button or hotbar key. |
 
 ## entity_spawn
 
@@ -400,6 +405,9 @@ A mob died.
 | `weapon` | `item` | no | The killer's weapon at death, as a snapshot. Optional. |
 | `drops` | `list:item` | yes | What it drops. |
 | `xp` | `i32` | yes | The experience it drops. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | Damage type that killed the victim, when known. Optional. |
+| `attacker` | [`handle:player`](README.md#handles) | no | Connected player who caused the lethal damage, if known. Kill credit can differ. Optional. |
+| `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
 
 ## entity_heal
 
@@ -417,7 +425,7 @@ A living entity is about to heal.
 
 ## effect_apply
 
-A living entity is about to get a mob effect.
+Before a potion or consumable effect reaches one target. Cancelling skips this dose alone.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -427,8 +435,18 @@ A living entity is about to get a mob effect.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | no | The mob effect. |
-| `duration` | `i32` | yes | Ticks, or -1 for infinite. |
-| `amplifier` | `i32` | yes | The level minus one. |
+| `duration` | `i32` | yes | Ticks after vanilla scaling, or -1 for infinite. Set a positive value or -1. Read-only for instant effects. |
+| `amplifier` | `i32` | yes | Level minus one, from 0 to 255. |
+| `cause` | `str` | no | How it was delivered. One of `drink`, `consume`, `splash`, `cloud` or `arrow`. |
+| `instant` | `bool` | no | Whether this is an instantaneous effect type. |
+| `player` | [`handle:player`](README.md#handles) | no | The player receiving the effect, omitted for mobs. Optional. |
+| `potion` | `str` | no | The namespaced base potion ID, including any `long_` or `strong_` prefix. Absent for custom effects with no base potion. Optional. |
+| `source_uuid` | `str` | no | The UUID of the consumer, thrower, cloud owner or resolved shooter, if known. Optional. |
+| `flags` | `u32` | yes | The same bits as entity_add_effect. Add 1 for ambient, 2 for particles and 4 for the icon. Read-only for instant effects. |
+| `current_duration` | `i32` | no | Ticks left on the active effect of this type at dispatch, or -1 for infinite. Absent if the target has none. Optional. |
+| `current_amplifier` | `i32` | no | Amplifier of that active effect. Hidden effects are excluded. Optional. |
+| `current_flags` | `u32` | no | Display flags of that active effect, using the same bits as flags. Optional. |
+| `cloud_uuid` | `str` | no | The area effect cloud's UUID. Repeated doses from that cloud share this value. Only present for cloud doses. Optional. |
 
 ## projectile_hit
 
@@ -764,6 +782,11 @@ A player died, after Curse of Vanishing items are gone and before anything drops
 | `pos` | `block_pos` | no | Where they died. |
 | `drops` | `list:item` | yes | The inventory and equipment stacks they drop, in slot order. |
 | `xp` | `i32` | yes | The experience they drop. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | Damage type that killed the victim, when known. Optional. |
+| `attacker` | [`handle:player`](README.md#handles) | no | Connected player who caused the lethal damage, if known. Kill credit can differ. Optional. |
+| `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
+| `killer` | [`handle:player`](README.md#handles) | no | Connected player credited for the kill, if any. Optional. |
+| `weapon` | `item` | no | The credited player's weapon at death, as a snapshot. Optional. |
 
 ## player_swing
 
@@ -939,3 +962,89 @@ After a dropped item changes a player's inventory, including a partial pickup. R
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `record` | `nbt` | no | The immutable action record. See the events guide for its fields. |
+
+## brew
+
+On the last tick of a valid brew, before consuming the ingredient. Cancelling keeps the inputs and pauses the batch.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 65 | 1.6 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The stand's world. |
+| `pos` | `block_pos` | no | The brewing stand. |
+| `ingredient` | `item` | no | The ingredient stack before the stand takes one. |
+| `bottles` | `nbt` | no | Input stacks keyed by occupied bottle slot (`0`, `1`, `2`). |
+| `recipes` | `nbt` | no | Matched recipe IDs keyed by bottle slot. |
+| `results` | `nbt` | yes | Output stacks keyed by bottle slot. Replace the compound in one edit, keeping the same keys and one item per changed slot. |
+| `ticks` | `i32` | no | The batch's total brewing time in ticks. |
+
+## brew_start
+
+After the brewing stand spends one fuel charge to start a new batch. A saved cook does not start again on load.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 66 | 1.6 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The stand's world. |
+| `pos` | `block_pos` | no | The brewing stand. |
+| `ingredient` | `item` | no | The ingredient stack before the stand takes one. |
+| `bottles` | `nbt` | no | Input stacks keyed by occupied bottle slot (`0`, `1`, `2`). |
+| `recipes` | `nbt` | no | Matched recipe IDs keyed by bottle slot. |
+| `ticks` | `i32` | yes | The computed cook time. Set 1 to 32767 ticks to change both remaining and total time. |
+
+## player_use_item
+
+Before a player uses a held stack outside a targeted block or entity interaction. A client can request this after an interaction passes. Cancelling prevents both normal use and the replacement cooldown.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 67 | 1.6 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `item` | `item` | no | The held stack. |
+| `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
+| `handled` | `bool` | yes | Set true to replace normal use. The server keeps the item and applies only the requested cooldown. |
+| `cooldown_ticks` | `i32` | yes | For a handled use, 0 for no cooldown or 1 to 72000 ticks for the stack's normal cooldown group. |
+
+## player_crafted
+
+One batch of a player craft, reported in order after the entire click commits. A rejected click sends no notifications.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 68 | 1.6 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `result` | `item` | no | The approved recipe output before map processing or changes to a thrown item. |
+| `grid` | `nbt` | no | Input stacks at the start of this batch, keyed by zero-based slot in row order. Empty slots are omitted. |
+| `width` | `i32` | no | Grid width, 2 for the inventory or 3 for a table. |
+| `batch` | `i32` | no | Batch number in this click, starting at one. |
+| `batches` | `i32` | no | The total number of committed batches in this click. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `button` | `i32` | no | The mouse button or hotbar key. |
+
+## player_effect_removed
+
+An effect left a connected player's active list. Delivered in removal order at the next plugin barrier. Promoting a hidden effect is an update. Silent resets on death or disconnect do not fire this event.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 69 | 1.6 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The removed mob effect. |
+| `active_again` | `bool` | no | Whether the same effect type is active again when the notification runs. |

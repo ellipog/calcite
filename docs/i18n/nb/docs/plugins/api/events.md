@@ -342,6 +342,11 @@ En spiller tar resultatet av en craftingoppskrift.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `recipe` | `str` | nei | Oppskriftens ID. |
 | `result` | `item` | ja | Resultatet. |
+| `grid` | `nbt` | nei | Stabler ved starten av denne runden, med plassnummer fra null i radrekkefølge. Tomme plasser utelates. |
+| `width` | `i32` | nei | Bredden på rutenettet, 2 i inventaret eller 3 på arbeidsbenken. |
+| `batch` | `i32` | nei | Rundens nummer i dette klikket, fra én. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
+| `button` | `i32` | nei | Museknappen eller hurtigtasten. |
 
 ## entity_spawn
 
@@ -400,6 +405,9 @@ En mob døde.
 | `weapon` | `item` | nei | Et øyeblikksbilde av våpenet til den som drepte moben, da den døde. Valgfritt. |
 | `drops` | `list:item` | ja | Hva blokken slipper. |
 | `xp` | `i32` | ja | Hvor mye erfaring blokken gir. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen som tok livet av offeret, hvis den er kjent. Valgfritt. |
+| `attacker` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som forårsaket den dødelige skaden, hvis kjent. En annen kan få æren for drapet. Valgfritt. |
+| `direct` | `bool` | nei | Om enheten som forårsaket skaden selv påførte den, når begge enhetene er kjent. Valgfritt. |
 
 ## entity_heal
 
@@ -417,7 +425,7 @@ En levende entitet er i ferd med å få tilbake helse.
 
 ## effect_apply
 
-En levende entitet skal få en mob-effekt.
+Før en effekt fra en eliksir eller en forbruksgjenstand gis til én mottaker. Avbrudd hopper bare over denne dosen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -427,8 +435,18 @@ En levende entitet skal få en mob-effekt.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | nei | Mob-effekten. |
-| `duration` | `i32` | ja | Antall tick, eller -1 for ubegrenset varighet. |
-| `amplifier` | `i32` | ja | Nivået minus én. |
+| `duration` | `i32` | ja | Antall tick etter spillets skalering, eller -1 for ubegrenset varighet. Angi et positivt tall eller -1. Kan bare leses for øyeblikkelige effekter. |
+| `amplifier` | `i32` | ja | Nivået minus én, fra 0 til 255. |
+| `cause` | `str` | nei | Hvordan effekten ble gitt. Verdien er `drink`, `consume`, `splash`, `cloud` eller `arrow`. |
+| `instant` | `bool` | nei | Om effekten er av en type som virker øyeblikkelig. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som får effekten. Utelates for skapninger. Valgfritt. |
+| `potion` | `str` | nei | ID-en til grunneliksiren med navnerom og eventuelt prefikset `long_` eller `strong_`. Utelates hvis effekten ikke har en grunneliksir. Valgfritt. |
+| `source_uuid` | `str` | nei | UUID-en til den som brukte gjenstanden, kastet eliksiren eller skjøt pilen, eller til eieren av skyen, hvis kjent. Valgfritt. |
+| `flags` | `u32` | ja | Samme biter som i entity_add_effect. Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikon. Skrivebeskyttet for øyeblikkelige effekter. |
+| `current_duration` | `i32` | nei | Ticks igjen av den aktive effekten av denne typen når hendelsen sendes, eller -1 for uendelig. Utelates hvis målet ikke har effekten. Valgfritt. |
+| `current_amplifier` | `i32` | nei | Forsterkeren til den aktive effekten. Skjulte effekter er utelatt. Valgfritt. |
+| `current_flags` | `u32` | nei | Visningsflagg for den aktive effekten, med samme biter som flags. Valgfritt. |
+| `cloud_uuid` | `str` | nei | UUID-en til effektskyen. Gjentatte doser fra samme sky har samme verdi. Finnes bare for doser fra en sky. Valgfritt. |
 
 ## projectile_hit
 
@@ -764,6 +782,11 @@ En spiller døde. Hendelsen skjer etter at items med Curse of Vanishing er borte
 | `pos` | `block_pos` | nei | Hvor spilleren døde. |
 | `drops` | `list:item` | ja | Stablene fra inventaret og utstyret som spilleren slipper, i plassrekkefølge. |
 | `xp` | `i32` | ja | Hvor mye erfaring spilleren slipper. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen som tok livet av offeret, hvis den er kjent. Valgfritt. |
+| `attacker` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som forårsaket den dødelige skaden, hvis kjent. En annen kan få æren for drapet. Valgfritt. |
+| `direct` | `bool` | nei | Om enheten som forårsaket skaden selv påførte den, når begge enhetene er kjent. Valgfritt. |
+| `killer` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som får æren for drapet, hvis det finnes en. Valgfritt. |
+| `weapon` | `item` | nei | Øyeblikksbilde av våpenet til spilleren som får æren for drapet, da offeret døde. Valgfritt. |
 
 ## player_swing
 
@@ -939,3 +962,89 @@ Etter at en spiller plukker opp gjenstander og inventaret endres, også ved delv
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+
+## brew
+
+Ved siste tick av en gyldig brygging, før ingrediensen brukes. Avbrudd bevarer innholdet og setter bryggingen på pause.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 65 | 1.6 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen bryggestativet er i. |
+| `pos` | `block_pos` | nei | Bryggestativet. |
+| `ingredient` | `item` | nei | Ingredienstabelen før stativet tar én. |
+| `bottles` | `nbt` | nei | Stabler etter opptatt flaskeplass (`0`, `1`, `2`). |
+| `recipes` | `nbt` | nei | Oppskriftenes ID-er etter flaskeplass. |
+| `results` | `nbt` | ja | Resultatstabler etter flaskeplass. Erstatt hele samlingen i én endring, med samme nøkler og én gjenstand per endret plass. |
+| `ticks` | `i32` | nei | Samlet bryggetid i ticks. |
+
+## brew_start
+
+Når stativet har brukt én enhet brensel for å starte en ny omgang. En lagret omgang starter ikke på nytt ved innlasting.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 66 | 1.6 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen bryggestativet er i. |
+| `pos` | `block_pos` | nei | Bryggestativet. |
+| `ingredient` | `item` | nei | Ingredienstabelen før stativet tar én. |
+| `bottles` | `nbt` | nei | Stabler etter opptatt flaskeplass (`0`, `1`, `2`). |
+| `recipes` | `nbt` | nei | Oppskriftenes ID-er etter flaskeplass. |
+| `ticks` | `i32` | ja | Beregnet bryggetid. Sett 1 til 32767 ticks for å endre både total og gjenstående tid. |
+
+## player_use_item
+
+Før en spiller bruker en gjenstand uten å sikte handlingen mot en blokk eller en entitet. Klienten kan også be om dette etter et ubesvart samspill. Avbryting hindrer både vanlig bruk og den nye ventetiden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 67 | 1.6 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
+| `item` | `item` | nei | Stabelen. |
+| `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
+| `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. Serveren beholder gjenstanden og bruker bare den angitte ventetiden. |
+| `cooldown_ticks` | `i32` | ja | Ved erstattet bruk betyr 0 ingen ventetid og 1 til 72000 antall tikk for gjenstandens vanlige gruppe. |
+
+## player_crafted
+
+Én produksjonsrunde, i rekkefølge etter at hele klikket er gjennomført. Avviste klikk gir ingen varsler.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 68 | 1.6 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `recipe` | `str` | nei | Oppskriftens ID. |
+| `result` | `item` | nei | Det godkjente resultatet før kart behandles og kastede gjenstander endres. |
+| `grid` | `nbt` | nei | Stabler ved starten av denne runden, med plassnummer fra null i radrekkefølge. Tomme plasser utelates. |
+| `width` | `i32` | nei | Bredden på rutenettet, 2 i inventaret eller 3 på arbeidsbenken. |
+| `batch` | `i32` | nei | Rundens nummer i dette klikket, fra én. |
+| `batches` | `i32` | nei | Totalt antall gjennomførte runder i dette klikket. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
+| `button` | `i32` | nei | Museknappen eller hurtigtasten. |
+
+## player_effect_removed
+
+En effekt ble fjernet fra en tilkoblet spiller. Varslene leveres i rekkefølge ved neste synkronisering. En skjult effekt som tar over, er en oppdatering. Stille nullstilling ved død eller frakobling utløser ikke hendelsen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 69 | 1.6 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten som ble fjernet. |
+| `active_again` | `bool` | nei | Om samme type effekt er aktiv igjen når varselet leveres. |

@@ -42,12 +42,13 @@ const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persiste
 
 const BUILDER: str = #"
 import calcite.{AbiError, BlockBox, BlockPos, Chunk, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, TASK_OWNER_CHUNK, World}
+import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90, BLOCK_ROTATION_NONE}
 import calcite.attrs.{command, on, plugin, task}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, decode_named, encode_any, parse_snbt}
 
-@plugin(id: "builder", name: "Builder", version: "1.0.0")
+@plugin(id: "builder", name: "Builder", version: "1.0.0", api: "1.6")
 pub struct Builder {
     put: Put
     look: Look
@@ -55,6 +56,7 @@ pub struct Builder {
     top: Top
     terrain: Terrain
     scan: Scan
+    clipboard: Clipboard
     tiles: Tiles
     bad_box: BadBox
     budget: Budget
@@ -295,6 +297,65 @@ fn scan_at(ctx: RegionCtx, box: BlockBox, state: i32) -> String ! AbiError {
 pub fn scan(ctx: RegionCtx, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: i32) -> Text {
     let box = BlockBox { min_x: x0, min_y: y0, min_z: z0, max_x: x1, max_y: y1, max_z: z1 }
     return Text.plain(match scan_at(ctx, box, state) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+// Reflect north/south, then turn clockwise. In a rectangular selection the
+// two operations transpose X and Z. The same pair transposes them back.
+fn clipboard_at(ctx: RegionCtx, mode: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let source = BlockBox { min_x: 18, min_y: -58, min_z: 20, max_x: 19, max_y: -57, max_z: 22 }
+    let target = BlockBox { min_x: 24, min_y: -58, min_z: 20, max_x: 26, max_y: -57, max_z: 21 }
+    if mode == 2 {
+        // Reinterpret a whole section as a row, then a column. Neither
+        // box is a world location. Their inclusive lengths are both 4,096.
+        let cube = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -49, max_z: 15 }
+        let row = BlockBox { min_x: 2147479552, min_y: 2, min_z: -8, max_x: 2147483647, max_y: 2, max_z: -8 }
+        let column = BlockBox { min_x: 1, min_y: 2, min_z: -2147483647 - 1, max_x: 1, max_y: 2, max_z: -2147479553 }
+        let whole = try ctx.blocks_read(world, cube)
+        let along = try ctx.blocks_transform(row, whole.copy(), BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90)
+        let back = try ctx.blocks_transform(column, along, BLOCK_MIRROR_NONE, BLOCK_ROTATION_COUNTERCLOCKWISE_90)
+        if whole.len() != 16384 or back != whole { return String("line mismatch.") }
+        var one = List<u8>()
+        let east = try ctx.block_state_resolve(String("minecraft:orange_glazed_terracotta[facing=east]"))
+        let west = try ctx.block_state_resolve(String("minecraft:orange_glazed_terracotta[facing=west]"))
+        put_u32_le(mut one, east)
+        let single = BlockBox { min_x: 1, min_y: 2, min_z: 3, max_x: 1, max_y: 2, max_z: 3 }
+        let flipped = try ctx.blocks_transform(single, one, BLOCK_MIRROR_FRONT_BACK, BLOCK_ROTATION_NONE)
+        if flipped.len() != 4 or u32_le(flipped, 0) != west { return String("single mismatch.") }
+        return String("line and single verified.")
+    }
+    let data = try ctx.blocks_read(world, source)
+    if mode == 3 {
+        let huge = BlockBox { min_x: -2147483647 - 1, min_y: 0, min_z: 0, max_x: 2147483647, max_y: 0, max_z: 0 }
+        let reverse = BlockBox { min_x: 1, min_y: 0, min_z: 0, max_x: 0, max_y: 0, max_z: 0 }
+        var corrupt_state = data.copy()
+        corrupt_state[47] = 255u8
+        let invalid = transform_code(ctx, source, corrupt_state, 0u32, 0u32)
+        let missing = transform_code(ctx, source, [0u8; 47], 0u32, 0u32)
+        let wide = transform_code(ctx, huge, [], 0u32, 0u32)
+        let flipped = transform_code(ctx, reverse, [], 0u32, 0u32)
+        let reflection = transform_code(ctx, source, data.copy(), 3u32, 0u32)
+        let turn = transform_code(ctx, source, data, 0u32, 4u32)
+        return "refused {invalid} {missing} {wide} {flipped} {reflection} {turn}."
+    }
+    let changed = try ctx.blocks_transform(source, data.copy(), BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_90)
+    let undone = try ctx.blocks_transform(target, changed.copy(), BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_90)
+    if undone != data { return String("rectangle mismatch.") }
+    if mode == 0 { return String("rectangle verified.") }
+    let old = try ctx.blocks_read(world, target)
+    try ctx.blocks_write(world, target, changed, 3u32)
+    let still = try ctx.blocks_read(world, target)
+    if still != old { return String("write visible early.") }
+    return String("rectangle queued.")
+}
+
+fn transform_code(ctx: RegionCtx, box: BlockBox, data: List<u8>, mirror: u32, rotation: u32) -> i32 {
+    return match ctx.blocks_transform(box, data, mirror, rotation) { ok(_) => 0, err(e) => e.code }
+}
+
+@command("bclipboard")
+pub fn clipboard(ctx: RegionCtx, mode: i32) -> Text {
+    return Text.plain(match clipboard_at(ctx, mode) { ok(s) => s, err(e) => "status {e.code}." })
 }
 
 // Four states in a 2 by 1 by 2 box, in Y, then Z, then X order.
@@ -572,6 +633,7 @@ fn statuses() {
     let state = h.attach(b.copy())
     var ctx = h.begin(SCOPE_REGION, false, [])
     check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_UNSUPPORTED, String("a write with no world lent"))
+    check(host.blocks_transform(ctx, cube, states_of(4096, 1u32), 0u32, 0u32, mut out) == STATUS_WRONG_PHASE and out.is_empty(), String("no registry to transform with"))
     check(host.block_get(ctx, overworld, floor, mut got) == STATUS_UNSUPPORTED, String("a read with no world lent"))
     h.end()
 
@@ -676,6 +738,7 @@ fn statuses() {
         check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_WRONG_PHASE, "a box in a permission vote, lent {lent}")
         check(host.block_get(ctx, overworld, floor, mut got) == STATUS_WRONG_PHASE, "a read in a permission vote, lent {lent}")
         check(host.blocks_read(ctx, overworld, cube, mut out) == STATUS_WRONG_PHASE, "a box read in a permission vote, lent {lent}")
+        check(host.blocks_transform(ctx, cube, states_of(4096, 1u32), 0u32, 0u32, mut out) == STATUS_WRONG_PHASE, "a transform in a permission vote, lent {lent}")
         check(host.world_top_y(ctx, overworld, 1, 2, 1, mut top) == STATUS_WRONG_PHASE, "the top in a permission vote, lent {lent}")
         h.end()
     }
@@ -901,6 +964,43 @@ fn loot_and_heal(rig: mut Rig, steve: usize, runtime: String) {
     println("{runtime}: seeded container loot matches data merge, item consumption heals and clamps")
 }
 
+fn clipboard_roundtrip(rig: mut Rig, steve: usize) {
+    // The second layer distinguishes a transposed row from a transposed
+    // stack of rows. Check the destination independently of the inverse.
+    let source: List<str> = [
+        "minecraft:oak_log[axis=x]", "minecraft:gold_block",
+        "minecraft:iron_block", "minecraft:diamond_block",
+        "minecraft:blue_glazed_terracotta[facing=north]", "minecraft:emerald_block",
+        "minecraft:orange_glazed_terracotta[facing=east]", "minecraft:air",
+        "minecraft:air", "minecraft:air",
+        "minecraft:air", "minecraft:air",
+    ]
+    let expected: List<str> = [
+        "minecraft:oak_log[axis=z]", "minecraft:iron_block", "minecraft:blue_glazed_terracotta[facing=west]",
+        "minecraft:gold_block", "minecraft:diamond_block", "minecraft:emerald_block",
+        "minecraft:orange_glazed_terracotta[facing=south]", "minecraft:air", "minecraft:air",
+        "minecraft:air", "minecraft:air", "minecraft:air",
+    ]
+    for i in 0..12 {
+        rig.console("setblock {18 + i % 2} {-58 + i / 6} {20 + (i / 2) % 3} {source[usize.wrap(i)]}")
+    }
+    rig.console("fill 24 -58 20 26 -57 21 minecraft:stone")
+    rig.tick()
+    _ = expect(mut rig, steve, "bclipboard 0", "rectangle verified.")
+    _ = expect(mut rig, steve, "bclipboard 2", "line and single verified.")
+    _ = expect(mut rig, steve, "bclipboard 3", "refused -1 -1 -1 -1 -1 -1.")
+    for i in 0..12 {
+        check(holds(mut rig, 24 + i % 3, -58 + i / 6, 20 + (i / 3) % 2, "minecraft:stone"), "pure transform changed target {i}")
+    }
+    _ = expect(mut rig, steve, "bclipboard 1", "rectangle queued.")
+    for i in 0..12 {
+        let block = source[usize.wrap(i)]
+        let moved = expected[usize.wrap(i)]
+        check(holds(mut rig, 18 + i % 2, -58 + i / 6, 20 + (i / 2) % 3, block), "clipboard changed source {i}: {block}")
+        check(holds(mut rig, 24 + i % 3, -58 + i / 6, 20 + (i / 3) % 2, moved), "clipboard target {i}: expected {moved}")
+    }
+}
+
 fn chunk_data_roundtrip(rig: mut Rig, steve: usize, stone: u32) {
     rig.clients[steve].listening = true
     rig.console(String("setblock 3 -60 3 minecraft:white_banner"))
@@ -970,6 +1070,9 @@ fn exercise(dir: String, runtime: String) {
     for (x, z, state) in [(14, 6, s.stone), (15, 6, s.dirt), (14, 7, s.planks), (15, 7, s.stone)] {
         _ = expect(mut rig, steve, "bget {x} -60 {z}", "is {state}.")
     }
+
+    clipboard_roundtrip(mut rig, steve)
+    println("{runtime}: clipboard orientations, 4,096 cells, refusals, source and deferred paste verified")
 
     // 2: the change is sent to clients, and with 0 it isn't.
     for (x, flags, sent) in [(2, 0, false), (6, 2, true)] {
@@ -1112,6 +1215,7 @@ fn recorded(dir: String) {
     check(rig.server.driver.value!.host.plugins[0].runtime == (if is_file(join(dir.copy(), "plugins/builder.{native_ext()}")) { "native" } else { "wasm" }), String("unexpected terrain fixture runtime"))
     rig.server.reseed_levels(0, 1685)
     let steve = prepared(mut rig)
+    clipboard_roundtrip(mut rig, steve)
     let s = states(mut rig)
     let teleport = rig.clients[steve].teleport
     _ = expect(mut rig, steve, "bterrain 0 4096 -61 0", "status -18.")
@@ -1176,7 +1280,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm"), String("building builder needs calx"))
+            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm", "1.6"), String("building builder needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

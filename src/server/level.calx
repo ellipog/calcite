@@ -115,7 +115,7 @@ import world.vibrations.{Carried, EntityListener, Hearing, post_chunk_reads}
 import world.warden_tracker.{MOST_WARNINGS}
 import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{FLUID_VANILLA, FluidRules, VanillaFluidRules, tick_fluid_with}
-import world.brewing.{BrewingState, brewing_tick, loaded_ingredient}
+import world.brewing.{BrewDecision, BrewOffer, BrewingState, brewing_tick, loaded_ingredient, offer_brew}
 import world.furnace.{campfire_tick, furnace_tick}
 import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
@@ -3716,6 +3716,10 @@ pub struct Level {
     // What each brewing stand's block entity keeps unsaved, by its place, packed, which goes with
     // it (CAL-337).
     brewing: Map<i64, BrewingState> = Map<i64, BrewingState>()
+    pub watch_brews: bool = false
+    pub watch_brew_starts: bool = false
+    pub started_brew: BrewOffer? = none
+    pub pending_brew: (u32, BrewOffer)? = none
     // What its hoppers keep unsaved, the game time each last ticked (CAL-277).
     hoppers: Hoppers? = none
     /// How many bees let out of hives couldn't be added and stayed in, `bee_back`, ever, which a
@@ -15126,20 +15130,21 @@ impl Level {
         let state = self.own_state(chunk_k, pos.x, pos.y, pos.z) else return
         var lit = 0
         var timer = 0
-        var total = 0
         var found = false
         if let chunk = self.columns.block_entities.find(chunk_k) {
             if let Tag.Compound(tags) = chunk.find(pos) {
                 lit = if let Tag.Int(v) = tags.find("lit_time_remaining") { v } else { 0 }
                 timer = if let Tag.Int(v) = tags.find("cooking_time_spent") { v } else { 0 }
-                total = if let Tag.Int(v) = tags.find("cooking_total_time") { v } else { 0 }
                 found = true
             }
         }
         if not found {
             return
         }
-        if lit > 1 and timer >= 0 and timer + 1 < total and f.state_lit(state) {
+        // A lit furnace can be empty, blocked, or have just spent its
+        // last input. Only reuse a successful canBurn for these stacks
+        // and recipe. A timer alone cannot establish that after a reload.
+        if lit > 1 and timer > 0 and f.state_lit(state) and self.cooking_progress(state, pos) != none {
             let cur_epoch = if let loot = self.world_loot() { some(loot.value.epoch) } else { none }
             if let ep = cur_epoch {
                 self.furnace_cooking_valid.insert(p, ep)
@@ -15364,6 +15369,32 @@ impl Level {
             }
         }
         return true
+    }
+
+    fn brew_offer_at(self, pos: BlockPos, first: bool, finishing: bool) -> BrewOffer? {
+        let loot = self.loot else return none
+        let saved = self.block_entity_tag(pos.x, pos.y, pos.z) else return none
+        var hint: String? = none
+        if not first {
+            if let previous = self.brewing.find(pos.pack()) { hint = previous.hint.copy() }
+        }
+        return offer_brew(loot.value, saved, hint, finishing)
+    }
+
+    // A brew callback can queue writes, but they run after this tick,
+    // just as a hopper ticking later sees the complete brew and remainder.
+    pub fn complete_brew(mut self, x: i32, y: i32, z: i32, state: u32, decision: own BrewDecision) {
+        let shared = self.env.copy() else return
+        let Env { facts: f, .. } = shared.value
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        let brewed = self.brewing.remove(p) ?? BrewingState()
+        let first = self.resumed_first
+        let had = self.dropped.len()
+        match brewing_tick(f, mut self, state, x, y, z, brewed, first, true, some(decision)) {
+            ok(after) => self.brewing.insert(p, after),
+            err(thrown) => self.report(thrown.message),
+        }
+        self.stopped_for_drops = self.dropped.len() > had
     }
 
     fn resume_block_entities_in(mut self) -> (i32, i32, i32)? {
@@ -15708,17 +15739,37 @@ impl Level {
                 return some((t.pos.x, t.pos.y, t.pos.z))
             }
             if ticker == BREWING_TICKER {
+                let before = if self.watch_brews or self.watch_brew_starts {
+                    self.block_entity_int(t.pos.x, t.pos.y, t.pos.z, "BrewTime") ?? 0
+                } else {
+                    0
+                }
+                if self.watch_brews and before == 1 {
+                    if let offer = self.brew_offer_at(t.pos, was_first, true) {
+                        self.pending_brew = some((state, offer))
+                        self.ticker_at = i
+                        self.resumed_first = was_first
+                        return some((t.pos.x, t.pos.y, t.pos.z))
+                    }
+                }
                 let had = self.dropped.len()
                 // `BrewingStandBlockEntity.serverTick` (CAL-337), apart as a furnace's is.
                 let brewed = self.brewing.remove(p) ?? BrewingState()
-                match brewing_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, brewed, t.first) {
+                let watched = self.watch_brews
+                match brewing_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, brewed, t.first, watched, none) {
                     ok(after) => self.brewing.insert(p, after),
                     err(thrown) => self.report(thrown.message),
+                }
+                // A newly charged stand has computed the actual cook time,
+                // including this fuel's speed and any loot-context draws.
+                if self.watch_brew_starts and before <= 0 and (self.block_entity_int(t.pos.x, t.pos.y, t.pos.z, "BrewTime") ?? 0) > 0 {
+                    let offer = self.brew_offer_at(t.pos, false, false)
+                    self.started_brew = offer
                 }
                 self.be_done(be_t0, t.kind, t.pos)
                 // Crafting remainder items dropped by brewing spawn synchronously before later
                 // block entities tick (CAL-1468).
-                if self.dropped.len() > had or self.hearing_waits() {
+                if self.started_brew != none or self.dropped.len() > had or self.hearing_waits() {
                     self.stopped_for_drops = self.dropped.len() > had
                     self.ticker_at = i
                     return some((t.pos.x, t.pos.y, t.pos.z))
@@ -30545,7 +30596,7 @@ impl BlockLevel for Level {
             found = cache.get(recipes.value, input, items, mut warned)
             self.crafter_recipes = some(cache)
         } else {
-            found = find_crafting(recipes.value, input, items, mut warned)
+            found = find_crafting(recipes.value, input, items, mut warned, automated: true)
         }
         var out: (usize, Tag?, List<Tag?>)? = none
         if let at = found {
