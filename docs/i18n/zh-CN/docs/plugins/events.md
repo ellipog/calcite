@@ -48,7 +48,7 @@ fn announce(ctx: RegionCtx, e: Event, what: str) ! AbiError {
 
 ## 顺序与取消 {#order-and-cancelling}
 
-`@on` 接受一个优先级：`Priority.Early`、`Priority.Normal`（默认）、`Priority.Late` 或 `Priority.Observe`。处理函数按此顺序运行。同一优先级内，插件按依赖顺序运行，然后按 ID 排序。已取消的事件仍会传给后面的处理函数，它们可以撤销取消。`Observe` 处理函数能看到结果，但无法更改。
+`@on` 接受一个优先级：`Priority.Early`、`Priority.Normal`（默认）、`Priority.Late` 或 `Priority.Observe`。处理函数按此顺序运行。同一优先级内，插件按依赖顺序运行，然后按 ID 排序。已取消的事件仍会传给后面的处理函数，它们可以撤销取消。`Observe` 处理函数能看到结果，但无法更改。`player_break_check` 中的否决不可撤销。
 
 处理函数所做的事（例如传送或物品栏更改）会在它返回时提交，即使后面的处理函数取消了该事件。只应针对实际发生之事行动的插件，应在能看到结果的 `Observe` 处理函数中进行。
 
@@ -229,7 +229,9 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
+| `"player_break_check"` | 是 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary` |
 | `"block_break"` | 是 | `player`、`pos`、`state`、`drops`*、`xp`* |
+| `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary` |
 | `"block_place"` | 是 | `player`、`pos`、`state`*、`against` |
 | `"item_drop"` | 是 | `player`、`item`* |
 | `"item_pickup"` | 是 | `player`、`entity`、`item` |
@@ -238,6 +240,20 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"container_open"` | 是 | `player`、`pos`、`inventory` |
 | `"container_close"` | 否 | `player`、`inventory` |
 | `"craft_item"` | 是 | `player`、`recipe`、`result`* |
+
+要在移除前保护方块，请使用 `"player_break_check"`。它也适用于插件请求的破坏。最初的敲击可能已经触发了方块效果。处理器可以查询、记录日志或取消。后续处理器不能撤销已有的否决。
+
+观察者只需 `events`。能否决破坏的处理器还需显式授予 `protect_mining`，受信任的插件也不例外。处理器出错时服务器会阻止此次破坏。如果插件因多次出错而被停用，挖掘将一直被阻止，直到管理员修复或移除插件并重启服务器。
+
+检查时请使用玩家的 UUID 和本地规则。可以读取插件数据或配置，但不能在此调用 `permission_check`、物品栏函数或其他服务。
+
+要请求挖掘其他方块，请在 API 1.2 清单中声明 `events` 和 `mine_as_player`。即使是受信任的插件，管理员也必须在 `plugins/capabilities.toml` 中显式授予 `mine_as_player`。在区域实例中订阅 `"player_mined"`，在全局实例中订阅 `"player_break_result"`。
+
+等待生存模式下 `secondary = false` 的成功采集事件。在区域内调用 `try_break_as_player(player, world, pos, expected, origin)`，传入目标方块的确切状态和原始操作编号。只有最近一次直接采集才能授权请求，有效期最多为 200 个游戏刻。插件负责选择目标并控制节奏。服务器会在之后的游戏刻重新检查玩家、世界、区域、触及距离、方块和工具。
+
+请从直接挖掘事件、区域命令或为该玩家安排的任务中发送请求。如果工具损坏、起始操作过期或目标方块发生变化，调用可能立即返回 `STATUS_CONFLICT`。若目标在入队后发生变化，结果为 `stale`。服务器最多允许 256 个请求排队，每刻最多处理 16 个。
+
+请保留返回的请求编号。只有提出请求的插件会收到结果。仅当 `reason` 为 `mined` 时才计为成功。请求触发的破坏有自己的 `op`，并沿用原来的 `origin`。开始新一轮请求时，请忽略 `secondary = true` 的事件。重新加载或禁用插件时，请清除尚未收到结果的请求编号。回调预算耗尽时可能收不到结果。没有收到结果并不代表方块还在原处。
 
 这些交互使用客户端预算。取消方块或实体交互会跳过原本的操作。对于 `"player_interact_entity"`，生物和其他非玩家目标也有实体句柄，但在此回调中无法用 `entity_snapshot` 读取它们。取消 `"inventory_click"` 会重新发送菜单和光标物品，不执行点击。其物品栏是按菜单槽位排列的只读快照，仅在该处理函数内有效。
 
@@ -285,6 +301,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `"tick_start"` | 否 | `tick` |
 | `"tick_end"` | 否 | `tick` |
+| `"player_break_result"` | 否 | `request`、`origin`、`op`、`pos`、`reason` |
 | `"datapack_reload"` | 否 | |
 | `"server_started"` | 否 | |
 | `"server_stopping"` | 否 | |
@@ -296,6 +313,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"server_started"` 在启动完成时触发一次。正常停服或通过转移玩家停服时，`"server_stopping"` 会在卸载插件和最终保存之前触发。热重启中可恢复的冻结阶段不会触发 `"server_stopping"`。两个事件均在全局实例中运行，使用新的刻预算。
 
-当前已触发：`"block_break"`、`"block_physics"`、`"block_place"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"piston_move"`、`"player_change_world"`、`"player_chat"`、`"player_death"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`、`"weather_change"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"block_physics"`、`"block_place"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_death"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`、`"weather_change"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
 
 `"container_open"` 在战利品表生成物品后、菜单打开前触发。其 `inventory` 是只在当前处理函数中有效的只读快照，可用 `inventory_size` 和 `inventory_get` 读取。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。

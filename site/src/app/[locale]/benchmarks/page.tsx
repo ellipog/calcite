@@ -63,6 +63,7 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 	const bm = sd.benchmarks;
 	const intl = INTL_LOCALE[locale];
 	const f1 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+	const percent = (v: number) => (v / 100).toLocaleString(intl, { style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 });
 	const f2 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 	const n0 = (v: number) => Math.round(v).toLocaleString(intl);
 	const lp = (p: string) => localePath(locale, p);
@@ -107,7 +108,7 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 							items={[
 								{ label: bm.client.stat95Label, value: `${f2(f25.join.p95)} s`, note: tpl(bm.client.stat95Note, { chunks: n0(f25.join.chunks) }) },
 								{ label: bm.client.statAllLabel, value: `${f2(f25.join.all)} s`, note: tpl(bm.client.statAllNote, { chunks: n0(f25.join.chunks) }) },
-								{ label: bm.client.statFlyLabel, value: `${f1(f25.had[0])}%`, note: tpl(bm.client.statFlyNote, { blocks: f1(f25.blocks), least: f1(f25.had[1]) }) },
+								{ label: bm.client.statFlyLabel, value: percent(f25.had[0]), note: tpl(bm.client.statFlyNote, { blocks: f1(f25.blocks), least: f1(f25.had[1]) }) },
 								{ label: bm.client.statMemLabel, value: `${n0(f25.memory.still)} MiB`, note: tpl(bm.client.statMemNote, { view: C.view, idle: n0(f25.memory.idle), peak: n0(f25.memory.peak) }) },
 							]}
 						/>
@@ -133,8 +134,8 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 											[bm.client.rows[1], `${f2(f25.join.all)} s`, `${f2(f100.join.all)} s`],
 											[bm.client.rows[2], f1(f25.blocks), f1(f100.blocks)],
 											[bm.client.rows[3], f1(f25.sent), f1(f100.sent)],
-											[bm.client.rows[4], `${f1(f25.had[0])}%`, `${f1(f100.had[0])}%`],
-											[bm.client.rows[5], `${f1(f25.had[1])}%`, `${f1(f100.had[1])}%`],
+											[bm.client.rows[4], percent(f25.had[0]), percent(f100.had[0])],
+											[bm.client.rows[5], percent(f25.had[1]), percent(f100.had[1])],
 											[bm.client.rows[6], `${f2(f25.mspt.mean)} ms`, `${f2(f100.mspt.mean)} ms`],
 											[bm.client.rows[7], `${f2(f25.mspt.p99)} ms`, `${f2(f100.mspt.p99)} ms`],
 											[bm.client.rows[8], `${f1(f25.memory.idle)} MiB`, `${f1(f100.memory.idle)} MiB`],

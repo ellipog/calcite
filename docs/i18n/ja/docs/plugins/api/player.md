@@ -763,3 +763,61 @@ int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t*
 | `player` | [`handle:player`](README.md#handles) | この領域にいるプレイヤー。 |
 
 結果: `u32`. 選択されているホットバーのスロット番号（0〜8）。
+
+## player_ban_create
+
+グローバルコマンドまたはスケジュールされたコールバックが成功すると、プレイヤーを BAN します。有効な BAN や同じプレイヤーへの保留中の変更があれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | global | `moderation` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `name` | `str` | プレイヤー名。 |
+| `expires` | `i64` | 有効期限を Unix 時刻のミリ秒で指定します。0 は無期限です。保存時は秒単位に切り上げます。 |
+| `reason` | `str` | BAN の理由。空文字列なら既定の理由を使います。 |
+
+成功時は 0 を返します。
+
+## player_ban_read
+
+グローバルコマンドまたはスケジュールされたコールバックで、有効な BAN を読み取ります。保留中の変更は含めません。有効な BAN がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | global | `moderation` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+
+結果: `bytes`. 文字列の `entry`、`name`、`source`、Unix 時刻のミリ秒で表す `created`、省略可能な `expires`（Unix 時刻のミリ秒）と `reason` を含む NBT コンパウンド。`entry` はサーバーを再起動すると無効になります。
+
+## player_ban_pardon
+
+グローバルコマンドまたはスケジュールされたコールバックが成功し、同じ BAN エントリーが有効な場合に限り解除します。有効な BAN がなければ `not_found`、別のエントリーや保留中の変更があれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | global | `moderation` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `entry` | `str` | `player_ban_read` が返す `entry` 文字列。 |
+
+成功時は 0 を返します。

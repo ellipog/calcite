@@ -7,7 +7,7 @@ description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した c
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.1。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.2。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -167,6 +167,9 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `modded_clients` | 17 | いいえ | カスタムペイロードのチャンネルと設定タスクを登録し、カスタムペイロードを送信し、接続ごとにレジストリ ID を再割り当てします。また、MOD 入りのクライアントだけに表示される `base` のないアイテムや、バニラのクライアントにはサーバーと異なる形で表示されるブロック、バニラの `template` と寸法が異なるエンティティを登録します。 |
 | `session_op` | 18 | いいえ | オンラインプレイヤーのオペレーターレベルを切断まで上書きします。信頼済みプラグインでも明示的な許可が必要です。 |
 | `management_rpc` | 19 | いいえ | 管理サーバーの JSON-RPC API にメソッドを登録します。クライアントは管理用シークレットで呼び出します。 |
+| `moderation` | 20 | いいえ | プレイヤーの BAN を読み取り、作成し、条件付きで解除します。 |
+| `mine_as_player` | 21 | いいえ | プレイヤーがブロックを採掘した後、サバイバルモードでの追加の採掘を要求します。 |
+| `protect_mining` | 22 | いいえ | ブロックが除去される前にプレイヤーの採掘を拒否します。信頼済みのプラグインでも管理者による明示的な付与が必要です。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -194,6 +197,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
+| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
+| `mine_as_player` | `try_break_as_player` |
 
 ## エクスポート {#exports}
 

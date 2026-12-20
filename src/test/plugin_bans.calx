@@ -1,0 +1,141 @@
+module test.plugin_bans
+
+import auth.profile.{GameProfile}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.time.{Timestamp}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const NOW: i64 = 1793275200000
+const CODE: str = #"
+import calcite.{GlobalCtx, Uuid}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Event, Phrase, Text}
+import std.nbt.{Tag}
+
+@plugin(id: "moderator")
+pub struct Moderator {
+    create: Create
+    read: Read
+    lift: Lift
+}
+
+fn target() -> Uuid {
+    return Uuid { most: @MOST@, least: @LEAST@ }
+}
+
+@command("ban-test-create")
+pub fn create(ctx: GlobalCtx, millis: i32) -> Text {
+    let now = ctx.server_now_millis()!
+    match ctx.player_ban_create(target(), "TestBob", now + i64(millis), "temporary") {
+        ok => return Text.plain("created"),
+        err(e) => return Text.plain("status:{e.code}"),
+    }
+}
+
+@command("ban-test-read")
+pub fn read(ctx: GlobalCtx) -> Text {
+    let bytes = match ctx.player_ban_read(target()) {
+        ok(value) => value,
+        err(e) => return Text.plain("status:{e.code}"),
+    }
+    let entry = Event.read(0, bytes)!
+    let Tag.String(guard) = entry.fields["entry"] else return Text.plain("invalid entry")
+    let Tag.String(name) = entry.fields["name"] else return Text.plain("invalid name")
+    let Tag.String(source) = entry.fields["source"] else return Text.plain("invalid source")
+    let created = entry.get<i64>("created")!
+    let expires = entry.get<i64>("expires") ?? 0
+    let reason = if let Tag.String(value) = entry.fields.find(String("reason")) {
+        value.copy()
+    } else {
+        String("-")
+    }
+    return Text.plain("{guard} {name} {source} {created} {expires} {reason}")
+}
+
+@command("ban-test-lift")
+pub fn lift(ctx: GlobalCtx, guard: Phrase) -> Text {
+    match ctx.player_ban_pardon(target(), guard.text) {
+        ok => return Text.plain("pardoned"),
+        err(e) => return Text.plain("status:{e.code}"),
+    }
+}
+"#
+
+fn test(dir: String, runtime: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), trusted: ["moderator"] }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    let host = PluginHost.start(settings, [])
+    assert(host.load_order == [String("moderator")] and host.plugins[0].runtime == runtime, "loading moderator as {runtime}")
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.set_clock(Timestamp { unix_ms: NOW })
+    let bob = rig.join("TestBob")
+    let empty = answer(mut rig, "ban-test-read")
+    assert(empty == "status:-9", "reading before a ban: {empty}")
+    assert(answer(mut rig, "ban-test-create -1") == "status:-1")
+    assert(answer(mut rig, "ban-test-create 15000") == "created")
+    assert(rig.clients[bob].closed)
+    let old = answer(mut rig, "ban-test-read").split_whitespace()
+    assert(old[1..] == [String("TestBob"), String("moderator"), "{NOW}", "{NOW + 15000}", String("temporary")])
+    assert(answer(mut rig, "ban-test-create 30000") == "status:-12")
+
+    assert(answer(mut rig, "pardon TestBob").contains("TestBob"))
+    assert(answer(mut rig, "ban-test-read") == "status:-9")
+    let missing = answer(mut rig, "ban-test-lift \"{old[0]}\"")
+    assert(missing == "status:-9", "pardoning a missing ban: {missing}")
+    assert(answer(mut rig, "ban TestBob permanent").contains("TestBob"))
+    let permanent = answer(mut rig, "ban-test-read").split_whitespace()
+    assert(permanent[0] != old[0] and permanent[1..] == [String("TestBob"), String("Rcon"), "{NOW}", String("0"), String("permanent")])
+    rig.server.set_clock(Timestamp { unix_ms: NOW + 15001 })
+    let stale = answer(mut rig, "ban-test-lift \"{old[0]}\"")
+    assert(stale == "status:-12", "pardoning with a stale entry: {stale}")
+    let denied = rig.hello("TestBob")
+    rig.until_finished(denied)
+    assert(rig.clients[denied].closed and rig.clients[denied].login_finishes == 0)
+
+    let pardoned = answer(mut rig, "ban-test-lift \"{permanent[0]}\"")
+    assert(pardoned == "pardoned", "pardoning the current entry: {pardoned}")
+    assert(answer(mut rig, "ban-test-read") == "status:-9")
+    assert(answer(mut rig, "ban-test-create 15000") == "created")
+    rig.server.set_clock(Timestamp { unix_ms: NOW + 31000 })
+    let still_banned = rig.hello("TestBob")
+    rig.until_finished(still_banned)
+    assert(rig.clients[still_banned].closed and rig.clients[still_banned].login_finishes == 0)
+    rig.server.set_clock(Timestamp { unix_ms: NOW + 31001 })
+    assert(answer(mut rig, "ban-test-read") == "status:-9")
+    let first = rig.join("TestBob")
+    assert(not rig.clients[first].closed and rig.clients[first].login_finishes == 1)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TEST_BANS_DIR") {
+        test(dir, variable("CALCITE_TEST_BANS_RUNTIME")!)
+        return
+    }
+    let uuid = GameProfile.offline("TestBob").id
+    let code = String(CODE).replace("@MOST@", "{u64.wrap(uuid.most)}").replace("@LEAST@", "{u64.wrap(uuid.least)}")
+    let runtimes = fixture_runtimes(none, "CALCITE_TEST_BANS_PUBLISH", ["moderator"])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both moderation runtimes")
+    for runtime in runtimes {
+        let dir = temp_dir()!
+        assert(build_plugin(dir.copy(), "moderator", code.copy(), #""commands", "moderation""#, runtime == "wasm"))
+        let child = Command.new(current_exe()).arg("plugin_bans").env("CALCITE_TEST_BANS_DIR", dir.copy()).env("CALCITE_TEST_BANS_RUNTIME", String(runtime)).output()!
+        assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        remove_dir_all(dir)!
+        println("moderator-{runtime} ok")
+    }
+    println("ok")
+}

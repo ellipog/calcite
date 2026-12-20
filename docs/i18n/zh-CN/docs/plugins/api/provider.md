@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `provider` | `provider` | 提供程序的 ID。 |
-| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。 |
+| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。`auth` 的目标留空时仅处理直接离线登录。 |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | 包装或替换。 |
 | `priority` | `i32` | 值越大，包装时越先运行，替换时优先获选。 |
 

@@ -7,7 +7,7 @@ description: La ABI de plugins calcite_v1, generada a partir de su única defini
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.1, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.2, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -167,6 +167,9 @@ El plugin solicita capacidades en `plugin.toml`. Las que se conceden al solicita
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
 | `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Requiere un permiso explícito, incluso para plugins de confianza. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
+| `moderation` | 20 | no | Lee, crea y elimina condicionalmente vetos de jugadores. |
+| `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. |
+| `protect_mining` | 22 | no | Veta la extracción antes de retirar el bloque. Requiere permiso explícito del operador, incluso para los plugins de confianza. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -194,6 +197,8 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
+| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
+| `mine_as_player` | `try_break_as_player` |
 
 ## Exportaciones {#exports}
 

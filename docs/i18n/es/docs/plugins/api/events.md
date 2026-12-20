@@ -613,6 +613,10 @@ El servidor terminó de iniciarse y ya admite conexiones de jugadores.
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | no | `core` |
 
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | no | El puerto TCP de Java al arrancar. Solo aparece si se conoce el puerto y está activo el proveedor de identidad local configurado. Opcional. |
+
 ## server_stopping
 
 El servidor se está deteniendo, antes de guardar.
@@ -820,3 +824,55 @@ El cliente comunicó un estado del paquete. En configuración se usa el ámbito 
 | `player` | [`handle:player`](README.md#handles) | no | El jugador en juego. Opcional. |
 | `pack` | `str` | no | El UUID del paquete con guiones. |
 | `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | no | El estado comunicado. |
+
+## player_break_check
+
+Un jugador está a punto de minar un bloque. Cancelar evita la rotura antes de que cambien el bloque, la herramienta, los objetos que se sueltan o las recompensas de los progresos.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `state` | `u32` | no | El ID del estado del bloque en tiempo de ejecución antes de la extracción. |
+| `op` | `i64` | no | El número de operación en esta sesión del servidor. |
+| `origin` | `i64` | no | El número de operación de la rotura directa. Coincide con `op` si la rotura es directa. |
+| `secondary` | `bool` | no | Indica si un plugin solicitó esta rotura. |
+
+## player_mined
+
+Un jugador en supervivencia extrajo un bloque. Solo una rotura directa puede iniciar otra serie de solicitudes. Requiere `mine_as_player`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `state` | `u32` | no | El ID del estado del bloque en tiempo de ejecución antes de la extracción. |
+| `op` | `i64` | no | El número de operación en esta sesión del servidor. |
+| `origin` | `i64` | no | El número de operación de la rotura directa. Coincide con `op` si la rotura es directa. |
+| `secondary` | `bool` | no | Indica si un plugin solicitó esta rotura. |
+
+## player_break_result
+
+El resultado de `try_break_as_player`. Solo lo recibe el plugin que lo solicitó si sigue activo. Requiere `mine_as_player`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número de solicitud. |
+| `origin` | `i64` | no | El número de operación de la rotura directa original. |
+| `op` | `i64` | no | El número de operación del intento o cero si se rechazó antes de comprobar la rotura. |
+| `pos` | `block_pos` | no | El bloque solicitado. |
+| `reason` | `str` | no | `mined` si se extrajo el bloque. En caso contrario, `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` o `not_harvestable`. |

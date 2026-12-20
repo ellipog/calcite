@@ -24,7 +24,7 @@ type Chosen = Partial<Record<FacetKey, string>>;
 
 export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; projects: Project[]; shelves: Shelf[]; event: StoreEvent | null }) {
 	const { d, locale, categories } = useStore();
-	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale]) : listed), [listed, event, locale]);
+	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale] ?? event.title.en) : listed), [listed, event, locale]);
 	const [query, setQuery] = useState('');
 	const [sort, setSort] = useState<Sort>('auto');
 	const [chosen, setChosen] = useState<Chosen>({});

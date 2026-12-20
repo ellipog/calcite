@@ -229,7 +229,7 @@ Returns 0 on success.
 
 ## auth_complete
 
-Decides an offline login. In the provider call, use the connection handle. In a later global callback, use the login token from the provider call. A decision only applies if the callback succeeds.
+Decides a login handled by an auth provider. In the provider call, use the connection handle. In a later global callback, use the login token from the provider call. A decision only applies if the callback succeeds.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

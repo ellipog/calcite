@@ -1,0 +1,83 @@
+---
+title: Oppgaver og meldinger
+description: Kjør kode senere eller med faste mellomrom, og send data mellom instansene av en plugin og til andre plugins.
+---
+
+# Oppgaver og meldinger
+
+En oppgave kaller en funksjon i en plugin etter en forsinkelse, én gang eller gjentatte ganger. Den kjører der eieren befinner seg når tiden er inne. En melding overfører byte mellom to instanser av en plugin eller til en annen plugin. Den kommer alltid fram i en senere fase, etter at kallet som sendte den, er ferdig. Dataene oppgaven eller meldingen trenger, følger med som byte.
+
+Hvis en håndterer feiler, forkastes alle oppgavene den planla og meldingene den sendte, sammen med resten av endringene.
+
+## Eksempel {#example}
+
+Hvert femte minutt sender den globale instansen et tips til hver påloggede spiller. Meldingen behandles i regionen der spilleren befinner seg når meldingen kommer fram.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Player, RegionCtx, Uuid}
+import calcite.attrs.{every, message, plugin}
+import calcite.kit.{Delivery, Text, To, tell}
+
+@plugin(id: "tips", name: "Tips", version: "0.1.0")
+pub struct Tips {
+    round: Round
+    tip: Tip
+}
+
+@message(region: "show")
+pub struct Tip {
+    player: Uuid
+    text: String
+}
+
+@every(ticks: 6000)
+pub fn round(ctx: GlobalCtx) ! AbiError {
+    for info in try ctx.server_players() {
+        let tip = Tip { player: Uuid { most: info.uuid_most, least: info.uuid_least }, text: String("Sneak to stand on the edge of a block.") }
+        try tip.send(ctx, To.Player(Player { raw: info.player }), Delivery())
+    }
+}
+
+pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
+    let player = try ctx.player_by_uuid(m.player)
+    try tell(ctx, player, Text.plain(m.text))
+}
+```
+
+`@every` planlegger en gjentakende oppgave på den globale instansen når pluginen lastes inn. Verken oppgaver eller meldinger mellom pluginens egne instanser krever noen rettighet.
+
+## Oppgaver {#tasks}
+
+En oppgave følger en eier av typen `TaskOn`. Eieren er enten `TaskOn.Global`, den globale instansen, eller `TaskOn.Player(p)`, en spiller. En global oppgave kjører i den globale fasen med en `GlobalCtx`. En spilleroppgave kjører i verdensfasen med en `RegionCtx` i regionen der spilleren befinner seg, og forsvinner når spilleren går ut. `TaskOn.Entity` og `TaskOn.Chunk` finnes i API-et, men tjenestene for oppgaver og meldinger kan ennå ikke identifisere entiteter og chunker. Forsøk på å planlegge oppgaver for dem feiler derfor med `stale_handle`.
+
+`delay` og `period` angis i tick. En oppgave som planlegges i tick T, kjører første gang i tick T + `delay`. En `delay` på 0 teller som 1, så en oppgave kjører aldri i samme tick som den ble planlagt. Med `period` over 0 kjører den deretter på nytt for hvert intervall på `period` tick til den avbrytes eller eieren forsvinner. Med 0 kjører den én gang.
+
+Pluginen velger et tall som identifiserer funksjonen som skal kalles. Hosten sender tallet tilbake sammen med bytene som ble angitt da oppgaven ble planlagt. `@task` på `fn(ctx: RegionCtx, captures: List<u8>)`, eller det samme med `GlobalCtx`, velger tallet og lager funksjonen `after(ctx, on, delay, period, captures)` for delen. Denne funksjonen planlegger oppgaven. Bruk `RegionCtx` for en oppgave som følger en spiller, og `GlobalCtx` for en global oppgave. `@every(ticks:, delay:)` på `fn(ctx: GlobalCtx)` er en global tidsstyrt oppgave uten medfølgende data. Dataene kan være opptil 64 KiB. Ta med det oppgaven trenger for å finne målet igjen, for eksempel spillerens UUID, slik [Homes-eksempelet](../../../../../plugins/samples/homes/homes.calx) gjør i ventetiden før teleportering.
+
+En plugin kan ha opptil 65 536 oppgaver. Oppgaver som planlegges i en region, blir registrert ved barrieren på slutten av ticken. Hvis flere regioner vil bruke de siste ledige plassene i samme tick, prioriteres de med lavest region-ID. Deretter gjelder rekkefølgen oppgavene ble planlagt i. Hosten logger hver avviste oppgave, og handlet blir ugyldig.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `task_schedule(owner, key, delay, period, callback, captures)` | Planlegger en oppgave og returnerer handlet. `owner` er en `TASK_OWNER_*` og `key` er handlet, eller 0 for den globale instansen. Du kan bruke `schedule(ctx, on, delay, period, callback, captures)` og `@task` via `after`. Region eller global instans. | `bad_argument` ved ukjent eier, mer enn 64 KiB medfølgende data eller 65 536 oppgaver i pluginen. `bad_handle` hvis nøkkelen er et handle av feil type for eieren. `stale_handle` for en spiller som var frakoblet ved starten av ticken, og for alle entiteter og chunker. |
+| `task_cancel(task)` | Avbryter en oppgave, også en som skal kjøre i denne ticken og ennå ikke har kjørt. Du kan bruke `cancel_task(ctx, task)`. Region eller global instans. | `bad_handle` hvis handlet ikke viser til en oppgave. `stale_handle` hvis en engangsoppgave har kjørt, oppgaven ble avbrutt, eieren forsvant eller oppgaven tilhører en annen plugin. |
+
+## Meldinger {#messages}
+
+En melding sendes til en `To`. Velg `To.Global` for pluginens globale instans eller `To.Player(p)` for regionen der spilleren befinner seg når meldingen kommer fram. `To.Entity` og `To.Chunk` feiler foreløpig med `stale_handle`, som for oppgaver.
+
+Mottakeren skiller meldingene fra hverandre ved hjelp av et kanalnummer. En struktur med `@message(channel:, region:, global:)` sendes med strukturens egen `send(ctx, to, how)`, som koder den som NBT. Den leses fra kanalen, som vanligvis får et nummer basert på navnet til strukturen. `region` og `global` angir hvilke funksjoner som håndterer meldingen ved mottak, henholdsvis `fn(ctx: RegionCtx, m: Self) ! AbiError` og det samme med `GlobalCtx`. Hvis det ikke finnes en håndterer ved mottak, forkastes meldingen. Håndtereren får ikke vite hvem som sendte meldingen eller hvilken spiller den ble sendt til, så ta dette med i meldingen.
+
+`Delivery` angir hva som skjer hvis spilleren har forlatt serveren når meldingen skal leveres. Som standard forkastes meldingen. Med `Delivery { offline_keep: true }` beholdes den til spilleren kommer tilbake. Serveren kan beholde opptil 1 024 meldinger på til sammen 8 MiB. Meldinger utover dette forkastes. `load: true` ber hosten laste inn chunken når målet er en chunk. Det har ingen virkning før sending til chunker støttes.
+
+Hosten ruter meldinger ved barrieren på slutten av hver tick og ved starten av den globale fasen og verdensfasen. Hver melding går til neste fase der målet kjører. Rekkefølgen er fast. Først kommer lagrede meldinger, deretter meldingene fra den globale instansen og så meldingene fra regionene i stigende rekkefølge etter region-ID. Meldingene fra hver avsender kommer i den rekkefølgen de ble sendt. En melding fra den globale instansen når spillerens region i verdensfasen i samme tick. En melding fra en region til den globale instansen kommer fram i neste globale fase. Det er senere i samme tick hvis den ble sendt i pakkefasen. En melding fra en region til en spiller kommer fram i pakkefasen i neste tick. I dag kjører serveren hele verdenen som én region.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `message_send(target, key, channel, payload, flags)` | Sender data på en kanal til en av pluginens egne instanser. `target` er en `MESSAGE_TARGET_*` og `key` er handlet, eller 0 for den globale instansen. `flags` følger `Delivery` med 1 for å beholde meldingen for en frakoblet spiller og 2 for å laste inn en chunk. Du kan bruke `send(ctx, to, channel, payload, how)` eller en `@message`-strukturs `send`. Region, global instans eller nettverkskall. Ved nettverkskall sendes meldingen først når kallet er fullført uten feil. | `bad_argument` ved ukjent mål, `flags` over 3 eller mer enn 1 MiB data. `bad_handle` og `stale_handle` som for `task_schedule`. |
+| `message_send_plugin(plugin, channel, payload)` | Sender data på en kanal til den globale instansen av en annen plugin, angitt med ID. Krever `messaging`, som innvilges på forespørsel. Du kan bruke `send_plugin(ctx, plugin, channel, payload)`. Region eller global instans. | `missing_capability` uten `messaging`. `not_found` hvis pluginen ikke er lastet inn. `bad_argument` ved mer enn 1 MiB data. |
+
+Mottakerpluginen får dataene på kanalen i den globale instansen på samme måte som den får sine egne meldinger. En `@message`-struktur der med eksplisitt `channel:` og en `global`-håndterer leser dataene. Avsenderen oppgir derfor kanalen og NBT-dataene for en struktur med de samme feltene, for eksempel `send_plugin(ctx, String("other"), 7, to_bytes(m.to_nbt()))`.
+
+Når en plugin lastes ut, forkastes oppgavene og alle meldinger til og fra pluginen.
+
+Se [oppgaver](../../../../../docs/plugins/api/task.md) og [meldinger](../../../../../docs/plugins/api/message.md).

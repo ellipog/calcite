@@ -1647,4 +1647,36 @@ int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world) {
     return t->world_delete(t->host, ctx, world);
 }
 
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 202u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_ban_create) + sizeof(t->player_ban_create) || t->player_ban_create == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_ban_create(t->host, ctx, uuid_ptr, uuid_len, name_ptr, name_len, expires, reason_ptr, reason_len);
+}
+
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 203u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_ban_read) + sizeof(t->player_ban_read) || t->player_ban_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_ban_read(t->host, ctx, uuid_ptr, uuid_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 204u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_ban_pardon) + sizeof(t->player_ban_pardon) || t->player_ban_pardon == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_ban_pardon(t->host, ctx, uuid_ptr, uuid_len, entry_ptr, entry_len);
+}
+
+int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 205u || (size_t)t->struct_size < offsetof(CalciteHostV1, try_break_as_player) + sizeof(t->try_break_as_player) || t->try_break_as_player == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->try_break_as_player(t->host, ctx, player, world, pos_ptr, pos_len, expected, origin, out);
+}
+
 #endif

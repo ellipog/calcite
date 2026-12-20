@@ -142,6 +142,10 @@ Tanto com `@export_fn` quanto com `@export_service`, chame um handler que declar
 
 Qualquer plugin carregado pode procurar um serviço e chamá-lo. O host define `caller`, então um plugin não pode chamar como se fosse outro, e um serviço que age por quem chama, ou que confia no que recebe, verifica `caller` primeiro e recusa plugins que não conhece.
 
+Se um serviço precisa de entradas que não são gravadas, use `@export_service("live:bank", version: "1.2.0")` ou passe `live:bank` a `service_export`. Só a exportação leva `live:`. Use `bank` em `@service_fn` e `service_lookup`. Exportar `bank` e `live:bank` no mesmo plugin retorna `conflict`. Buscar `live:bank` retorna `bad_argument`. O servidor nega essas exportações quando `record-inputs` está ativado ou durante a reprodução.
+
+Um plugin pode exportar até 256 serviços. O nome público ocupa de 1 a 128 bytes, sem contar `live:`. Use letras minúsculas `a-z`, `0-9`, `_` e `-` em segmentos não vazios separados por pontos. A versão exportada admite até 128 bytes e o requisito de versão na busca admite até 256 bytes.
+
 Este banco guarda um total de moedas e exporta um serviço de depósito, só para a loja, que soma ao total e responde com o novo total como texto:
 
 ```calx
@@ -215,6 +219,8 @@ Um plugin não pode chamar os próprios serviços, nem um plugin que já está r
 
 Uma [recarga ao vivo](reloading.md#services) do plugin do serviço mantém o handle quando a nova versão dele exporta o serviço de novo numa versão que atende a cada requisito com que quem chama o buscou, então quem chama continua chamando a nova versão. Se não, o handle fica obsoleto.
 
+Se o plugin mantém um recurso durante toda a vida do processo, defina `reloadable = false` no nível superior de `plugin.toml`. O valor padrão é `true`. Se qualquer uma das versões definir `false`, é preciso reiniciar para substituir o plugin. O [provedor de identidade local](providers.md#authentication) ativo sempre exige reinicialização.
+
 Em `plugin.toml`, liste os nomes exportados em `query_services = ["lookup"]` para permitir chamadas de `sense` e `act` de `mob_ai`. Os demais serviços retornam `denied`. Consultas podem ler e responder; alterações no host, sorteios aleatórios, chamadas aninhadas e ordens de mob retornam `wrong_phase`. WASM usa uma instância descartável com os registros da carga, não a memória ativa. Código nativo confiável não deve alterar estado persistente fora da ABI. A reprodução devolve o status e os bytes registrados, inclusive recusas por orçamento ou atrasos, sem executar o serviço.
 
 ## Tempo {#time}
@@ -225,7 +231,7 @@ Uma chamada também roda no tempo de quem chama. O teto dela é o menor entre o 
 
 O serviço para no teto: um nativo quando o combustível acaba, um WebAssembly quando o combustível ou o tempo acaba, e então recebe uma instância nova para a próxima chamada. Uma chamada que para no teto ou termina depois dele é desfeita, e quem chama recebe `budget_exceeded` como status. Quando o teto era o orçamento do próprio serviço, porque sobrava mais para quem chama, um serviço que para nele ou termina mais de 2 ms depois dele recebe `service_failed`, como um serviço que esgota o próprio orçamento: quem chama consegue distinguir o orçamento do serviço acabando do seu próprio. Quem chama em WebAssembly não gera um trap, e quando uma chamada esgota o orçamento de roteamento, toda chamada de serviço seguinte dentro da mesma chamada mais externa devolve `budget_exceeded` sem começar, em qualquer profundidade.
 
-Quem chama paga pelo tempo da chamada até o teto e nunca mais que isso, então depois de uma chamada parada ou atrasada ainda tem a reserva. Quem chama e depois continua além do próprio orçamento tem uma falha grave como sempre. Ninguém tem culpa por uma chamada que para no teto ou termina até 2 ms depois dele (18 ms para um serviço WebAssembly no Windows). Um serviço que termina mais tarde que isso tem culpa, não quem o chama, mesmo dentro do próprio orçamento: um serviço nativo que dorme, por exemplo, não para por combustível. Uma chamada em que o serviço tem uma falha grave é tempo do serviço, relatório incluído, e não é cobrada de quem chama.
+Quem chama paga pelo tempo da chamada até o teto e nunca mais que isso, então depois de uma chamada parada ou atrasada ainda tem a reserva. Quem chama e depois continua além do próprio orçamento tem uma falha grave como sempre. Ninguém tem culpa por uma chamada que para no teto ou termina até 2 ms depois dele (18 ms para um serviço WebAssembly no Windows). Um serviço que termina mais tarde que isso tem culpa, não quem o chama, mesmo dentro do próprio orçamento: um serviço nativo que dorme, por exemplo, não para por combustível. Uma chamada em que o serviço tem uma falha grave é tempo do serviço, relatório incluído, e não é cobrada de quem chama. Isso vale tanto para o tempo decorrido quanto para o tempo de CPU.
 
 Um serviço paga do mesmo jeito pelos serviços que chama: o tempo deles é dele, então cada nível de uma cadeia recebe menos e fica com o próprio 1 ms. Ainda assim, o tick espera um serviço até ele parar, o que pode ser depois do teto. O combustível conta voltas de laço e chamadas, não tempo, então um serviço nativo para mais tarde quanto mais devagar o código dele roda para o combustível, e um que espera, como um que dorme, só para quando retorna. Um serviço WebAssembly também para por tempo, no máximo cerca de 1 ms depois do teto, ou cerca de 16 ms no Windows, onde o temporizador do sistema anda em passos de 15,6 ms.
 
@@ -273,7 +279,7 @@ Um panic, uma parada por orçamento, uma chamada pulada ou um resultado que não
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `service_export(name, version)` | Exporta um serviço e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome ou versão inválidos, `conflict` quando o plugin já exporta esse nome. |
+| `service_export(name, version)` | Exporta um serviço e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome ou versão inválidos, `conflict` quando o plugin já exporta esse nome. `denied` ao exportar um serviço ao vivo durante a gravação ou reprodução. `budget_exceeded` ao atingir o limite de serviços ou handles. |
 | `service_lookup(plugin, name, version)` | Encontra um serviço de outro plugin cuja versão atende a um requisito, como `^1.2`, e retorna seu handle. Região, instância global e thread de rede. | `not_found` quando o plugin não está carregado ou não exporta esse serviço, `bad_argument` para um ID, nome ou requisito malformado. |
 | `service_call(service, function, input)` | Chama uma função de um serviço, pelo índice, no escopo de quem chama, e retorna seu resultado. O serviço define o que `input` e o resultado contêm. Região, instância global e thread de rede. | Os status abaixo. |
 | `rpc_register(name, description)` | Registra um método RPC de gerenciamento, `plugin:<id>/<name>`, e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome que não tenha de 1 a 64 caracteres de `a-z`, `0-9`, `_`, `-`, `.` e `/`, ou que comece ou termine com `/`, ou para uma descrição com mais de 256 bytes; `conflict` quando o plugin já registrou esse nome; `missing_capability` sem `management_rpc`. |

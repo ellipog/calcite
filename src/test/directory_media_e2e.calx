@@ -13,7 +13,7 @@ module test.directory_media_e2e
 
 import directory.settings.{MediaSettings}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
@@ -157,7 +157,7 @@ fn uncached_image(port: u16, url: String, sha: String) {
     check(partial.status == 206 and partial.body == whole.body[size - 10..].copy(), "the uncached suffix: HTTP {partial.status}")
     check(header(partial.headers.copy(), "Content-Range") == some("bytes {size - 10}-{size - 1}/{size}"), "the suffix range")
     let conditional = at_media("GET", port, url.copy(), [h("Range", "bytes=0-9"), h("If-None-Match", "\"other\", W/{tag}")])
-    check(conditional.status == 304 and conditional.body.is_empty() and header(conditional.headers.copy(), "ETag") == some(tag), "the weak tag takes precedence over the range")
+    check(conditional.status == 304 and conditional.body.is_empty() and header(conditional.headers.copy(), "ETag") == some(tag.copy()), "the weak tag takes precedence over the range")
     check(header(conditional.headers.copy(), "Cache-Control") == some(String("public, max-age=31536000, immutable")), "the uncached 304 keeps the public cache policy")
     let head = at_media("HEAD", port, url.copy(), [h("Range", "bytes=0-9")])
     check(head.status == 206 and head.body.is_empty() and header(head.headers.copy(), "Content-Length") == some(String("10")), "the range on HEAD")
@@ -165,6 +165,12 @@ fn uncached_image(port: u16, url: String, sha: String) {
     check(past.status == 416 and past.body.is_empty() and header(past.headers.copy(), "Content-Range") == some("bytes */{size}"), "the unsatisfiable range")
     let fallback = at_media("GET", port, url.copy(), [h("Range", "bytes=0-9"), h("If-Range", "\"other\"")])
     check(fallback.status == 200 and fallback.body == whole.body, "a nonmatching If-Range gets the whole image")
+    let weak_range = at_media("GET", port, url.copy(), [h("Range", "bytes=0-9"), h("If-Range", "W/{tag}")])
+    check(weak_range.status == 200 and weak_range.body == whole.body and header(weak_range.headers.copy(), "Content-Range") == none, "a weak If-Range cannot select a range")
+    let unmatched = at_media("GET", port, url.copy(), [h("Range", "bytes={size - 2}-{size + 10}"), h("If-None-Match", "\"other\"")])
+    check(unmatched.status == 206 and unmatched.body == whole.body[size - 2..].copy() and header(unmatched.headers.copy(), "Content-Range") == some("bytes {size - 2}-{size - 1}/{size}"), "a nonmatching validator leaves the clamped range in effect")
+    let wildcard = at_media("HEAD", port, url, [h("Range", "bytes={size}-"), h("If-None-Match", "*")])
+    check(wildcard.status == 304 and wildcard.body.is_empty() and header(wildcard.headers.copy(), "Content-Range") == none, "the wildcard on HEAD takes precedence over an unsatisfiable range")
 }
 
 fn no_stale_media(port: u16, url: String, sha: String, what: str) {
@@ -292,8 +298,14 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     check(gallery.len() == 1 and str_at(gallery[0].copy(), "/url") == "{MEDIA}media/{photo_sha}.jpg" and str_at(gallery[0].copy(), "/alt") == "The world map", "the gallery: {gallery.len()}")
     let photo_url = "{MEDIA}media/{photo_sha}.jpg"
     if remote != none {
-        make_dir_all("{dir}/cache/media/{photo_sha}.jpg/occupied")!
+        let cache_path = "{dir}/cache/media/{photo_sha}.jpg"
+        make_dir_all("{cache_path}/occupied")!
         uncached_image(mport, photo_url.copy(), photo_sha.copy())
+        check(exists("{cache_path}/occupied"), "uncached responses did not replace the blocked destination")
+        remove_dir_all(cache_path.copy())!
+        let refilled = at_media("GET", mport, photo_url.copy(), [])
+        check(refilled.status == 200 and digest(refilled.body.copy()) == photo_sha, "the next request serves the verified photo")
+        check(read(cache_path)! == refilled.body, "the cache fills once its destination is free")
     }
     check(at_media("GET", mport, photo_url.copy(), []).status == 200, "the photo public")
 

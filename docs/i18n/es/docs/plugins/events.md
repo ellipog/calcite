@@ -48,7 +48,7 @@ El plugin solicita la capacidad `events` en `plugin.toml`, que se concede al sol
 
 ## Orden y cancelación {#order-and-cancelling}
 
-`@on` recibe una prioridad: `Priority.Early`, `Priority.Normal` (la predeterminada), `Priority.Late` o `Priority.Observe`. Los manejadores se ejecutan en ese orden; dentro de una misma prioridad, los plugins se ejecutan en orden de dependencias y después por ID. Un evento cancelado sigue pasando a los manejadores posteriores, que pueden anular la cancelación. Los manejadores `Observe` ven el resultado y no pueden cambiarlo.
+`@on` recibe una prioridad: `Priority.Early`, `Priority.Normal` (la predeterminada), `Priority.Late` o `Priority.Observe`. Los manejadores se ejecutan en ese orden; dentro de una misma prioridad, los plugins se ejecutan en orden de dependencias y después por ID. Un evento cancelado sigue pasando a los manejadores posteriores, que pueden anular la cancelación. Los manejadores `Observe` ven el resultado y no pueden cambiarlo. El veto de `player_break_check` es definitivo.
 
 Lo que hace un manejador, como un teletransporte o un cambio de inventario, queda confirmado cuando retorna, aunque un manejador posterior cancele el evento. Un plugin que solo debe actuar sobre lo que de verdad ocurrió lo hace en un manejador `Observe`, que ve el resultado.
 
@@ -229,7 +229,9 @@ El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pas
 
 | Evento | Cancelable | Campos |
 | --- | --- | --- |
+| `"player_break_check"` | sí | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
 | `"block_break"` | sí | `player`, `pos`, `state`, `drops`*, `xp`* |
+| `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
 | `"block_place"` | sí | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | sí | `player`, `item`* |
 | `"item_pickup"` | sí | `player`, `entity`, `item` |
@@ -238,6 +240,20 @@ El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pas
 | `"container_open"` | sí | `player`, `pos`, `inventory` |
 | `"container_close"` | no | `player`, `inventory` |
 | `"craft_item"` | sí | `player`, `recipe`, `result`* |
+
+Usa `"player_break_check"` para proteger un bloque antes de que se elimine, incluso si un plugin pidió la rotura. El primer golpe ya puede haber activado un efecto del bloque. Un manejador puede consultar, registrar o cancelar. Los manejadores posteriores no pueden anular un veto.
+
+Un observador solo necesita `events`. Un manejador con derecho a veto también necesita que el operador le conceda `protect_mining` explícitamente, incluso en un plugin de confianza. Si el manejador falla, el servidor rechaza la rotura. Si el plugin se desactiva por fallos repetidos, la minería queda bloqueada hasta que se repare o retire el plugin y se reinicie el servidor.
+
+Para comprobar la acción, usa el UUID del jugador y una regla local. Puedes leer datos o la configuración del plugin. Aquí no se permite llamar a `permission_check`, funciones de inventario ni otros servicios.
+
+Para solicitar otro bloque, declara `events` y `mine_as_player` en el manifiesto de la API 1.2. El operador debe conceder `mine_as_player` de forma explícita en `plugins/capabilities.toml` incluso a los plugins de confianza. Suscríbete a `"player_mined"` en la región y a `"player_break_result"` en la instancia global.
+
+Espera a que el jugador extraiga un bloque en supervivencia con `secondary = false`. Llama a `try_break_as_player(player, world, pos, expected, origin)` en la región con el estado exacto del bloque de destino y el número de operación original. Solo la última extracción directa autoriza solicitudes, durante un máximo de 200 ticks. El plugin elige los objetivos y el ritmo. En un tick posterior el servidor vuelve a comprobar el jugador, el mundo, la región, el alcance, el bloque y la herramienta.
+
+Envía la solicitud desde el evento directo, un comando de región o una tarea programada para ese jugador. Si se rompe la herramienta, caduca el origen o cambia el bloque, puedes recibir `STATUS_CONFLICT` de inmediato. Si el bloque cambia después de entrar en la cola, recibes `stale`. El servidor admite 256 solicitudes en la cola y procesa hasta 16 por tick.
+
+Conserva el número de solicitud devuelto. Solo el plugin solicitante recibe el resultado. Cuenta la extracción solo cuando `reason` sea `mined`. Cada rotura solicitada lleva su propio `op` y el mismo `origin`. Al iniciar una serie, ignora los eventos con `secondary = true`. Descarta los identificadores pendientes al recargar o desactivar el plugin. Puedes perder un resultado si agotas el presupuesto de ejecución. La falta de respuesta no garantiza que el bloque siga ahí.
 
 Estas interacciones usan el presupuesto del cliente. Al cancelar una interacción con un bloque o una entidad, se omite la acción habitual. `"player_interact_entity"` incluye un identificador para criaturas y otras entidades que no son jugadores, pero `entity_snapshot` no puede leerlas desde este manejador. Al cancelar `"inventory_click"`, se vuelven a enviar el menú y el objeto del cursor sin aplicar el clic. Su inventario es una instantánea de solo lectura en el orden de las ranuras del menú, válida solo durante el manejador.
 
@@ -285,6 +301,7 @@ El evento `"piston_move"` se ejecuta en la región del pistón antes de que se e
 | --- | --- | --- |
 | `"tick_start"` | no | `tick` |
 | `"tick_end"` | no | `tick` |
+| `"player_break_result"` | no | `request`, `origin`, `op`, `pos`, `reason` |
 | `"datapack_reload"` | no | |
 | `"server_started"` | no | |
 | `"server_stopping"` | no | |
@@ -296,6 +313,6 @@ El evento `"piston_move"` se ejecuta en la región del pistón antes de que se e
 
 `"server_started"` se dispara una vez al completar el arranque. `"server_stopping"` se dispara antes de descargar los plugins y antes del guardado final al detener el servidor o cerrarlo con transferencia de jugadores. La pausa reversible de un reinicio en caliente no dispara `"server_stopping"`. Ambos eventos usan la instancia global y un presupuesto de tick nuevo.
 
-Se disparan hoy: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`, `"weather_change"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`, `"weather_change"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
 
 El evento `"container_open"` se dispara después de generar el botín, si lo hay, y antes de abrir el menú. Su `inventory` es una instantánea de solo lectura válida durante ese manejador. Se lee con `inventory_size` e `inventory_get`. Cancelar impide que se abra el menú y resincroniza el inventario del jugador sin deshacer la generación del botín.

@@ -613,6 +613,10 @@ The server finished starting and listens for players.
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | no | `core` |
 
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | no | The Java TCP port at startup. Present only when the port is known and the configured local identity provider is active. Optional. |
+
 ## server_stopping
 
 The server is stopping, before it saves.
@@ -820,3 +824,55 @@ A client reported a resource pack status. Configuration replies use net scope, a
 | `player` | [`handle:player`](README.md#handles) | no | The player in play. Optional. |
 | `pack` | `str` | no | The pack UUID in its standard hyphenated form. |
 | `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | no | The status reported by the client. |
+
+## player_break_check
+
+A player is about to mine a block. Cancelling prevents the break before the block, tool, drops or advancement rewards change.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | Its runtime block-state ID before mining. |
+| `op` | `i64` | no | The operation number in this server session. |
+| `origin` | `i64` | no | The direct break's operation number, equal to `op` for direct breaks. |
+| `secondary` | `bool` | no | Whether a plugin requested this break. |
+
+## player_mined
+
+A survival player successfully harvested a block. Only a direct break can start a new series of requests. Requires `mine_as_player`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | Its runtime block-state ID before mining. |
+| `op` | `i64` | no | The operation number in this server session. |
+| `origin` | `i64` | no | The direct break's operation number, equal to `op` for direct breaks. |
+| `secondary` | `bool` | no | Whether a plugin requested this break. |
+
+## player_break_result
+
+The result of `try_break_as_player`, delivered only to the requesting plugin while it remains enabled. Requires `mine_as_player`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The request number. |
+| `origin` | `i64` | no | The original direct break's operation number. |
+| `op` | `i64` | no | The attempted break's operation number, or zero if rejected before the break check. |
+| `pos` | `block_pos` | no | The requested block. |
+| `reason` | `str` | no | `mined` on success. Otherwise `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` or `not_harvestable`. |
