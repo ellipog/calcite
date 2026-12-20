@@ -320,3 +320,64 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | Et relativt filnavn, eller tomt for å synkronisere lagermappen. |
 
 Returnerer 0 når kallet lykkes.
+
+## storage_file_read_at
+
+Leser inntil `len` byte fra en vanlig fil i lageret, fra `offset`. Manglende fil gir `not_found`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `store` | `u64` | Det aktive lagerhandlet fra open. |
+| `name` | `str` | Et relativt filnavn. |
+| `offset` | `u64` | Første byte som leses. |
+| `len` | `u32` | Største antall byte som kan leses, inntil 16 MiB. |
+
+Resultat: `bytes`. Bytene som ble lest. Resultatet er tomt ved eller etter slutten av filen.
+
+## storage_file_write_at
+
+Skriver fra `offset` uten å avkorte filen. Oppretter filen hvis den mangler og fyller tomrom med nullbyte. Skrivingen er ikke atomisk og synkroniserer ikke filen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `store` | `u64` | Det aktive lagerhandlet fra open. |
+| `name` | `str` | Et relativt filnavn. |
+| `offset` | `u64` | Første byte som skrives. |
+| `data` | `bytes` | Bytene som skal skrives, inntil 16 MiB. |
+
+Returnerer 0 når kallet lykkes.
+
+## storage_file_size
+
+Returnerer størrelsen på en vanlig fil i lageret. Manglende fil gir `not_found`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `store` | `u64` | Det aktive lagerhandlet fra open. |
+| `name` | `str` | Et relativt filnavn. |
+
+Resultat: `u64`. Størrelsen i byte.
