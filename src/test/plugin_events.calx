@@ -6,20 +6,29 @@ import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{AbiHandle, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{AbiHandle, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, EVENT_TICK_END, EVENT_TICK_START, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.clocks.{CPU_MARK, ClockTape}
 import plugin.hooks.{ActiveHooks, HOOK_WORDS, HookSet}
 import plugin.host.{Post}
 import plugin.isolation.{Budget, CLIENT_ADDRESS, CLIENT_SHARES, Clocked, FaultKind, Guard, Outcome}
-import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import plugin.abi_v1.{STATUS_NOT_FOUND}
+import plugin.clocks.{Decision, encode}
+import plugin.isolation.{CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER}
+import std.thread.{sleep}
 import plugin.net_hooks.{packet_bytes}
 import plugin.notices.{why}
+import pack.repository.{Setup}
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD, LIFETIME_SAVED}
+import plugin.storage.{DataFiles, DiskFiles, Owner, Store}
+import storage.players.{PlayerFiles}
+import test.disconnect_journal_save.{wait_saves}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ClientboundPlayerChat, FilterMask, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
 import protocol.codec.{Codec}
-import protocol.common.{ClientboundTransfer, ServerboundCustomPayload}
+import protocol.common.{ClientboundDisconnect, ClientboundTransfer, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundFinishConfiguration}
 import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -44,24 +53,29 @@ import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
 import test.support.hostile.{Client, Rig, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.loopback
-import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
+import test.support.plugin_fixture.{case_workers, closed as client_closed, run_child, run_child_on, system_chats}
 import test.support.plugin_player_input_events.{input_events, input_events_child}
 import world.clocks.{Clocks}
 import world.digging.{START_DESTROY_BLOCK}
+import world.modes.{Difficulty, GameType}
 import world.pos.{BlockPos, ChunkPos}
 import world.tickets.{TicketStorage}
 import world.weather.{Weather}
 
 const MIXED: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, STATUS_NOT_FOUND}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "zeta")
 pub struct Mixed {
+    saving: Saving
+    reloaded: Reloaded
     second_phase: FirstNormal
     last: Watch
     first: Early
@@ -75,6 +89,61 @@ pub struct Mixed {
     joined: Joined
     started: Started
     stopping: Stopping
+    up_early: UpEarly
+    up_watch: UpWatch
+    down_early: DownEarly
+    down_watch: DownWatch
+}
+
+// These hooks share the existing two event fixtures. Only the lifecycle
+// case adds the named peers. The ordinary alpha run stays quiet.
+fn transition(ctx: GlobalCtx, e: Event, disabled: bool, first: bool) ! AbiError {
+    let Tag.String(id) = e.fields["plugin"] else fail AbiError { code: -1 }
+    if id == "alpha" { return }
+    if id == "zeta" { fail AbiError { code: -1 } }
+    let err(cancel) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+    let err(edit) = ctx.event_set_field("plugin", to_bytes(Tag.String("another"))) else fail AbiError { code: -1 }
+    if cancel.code != STATUS_DENIED or edit.code != STATUS_DENIED { fail AbiError { code: -1 } }
+    let stage = if first { "early" } else { "observe" }
+    if disabled {
+        let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -1 }
+        if e.fields.len() != 2 { fail AbiError { code: -1 } }
+        if reason == "unload" and id == "probe" and not first {
+            // Even a handle still visible to the directory cannot call back
+            // into an instance whose on_unload has already returned.
+            match ctx.service_lookup("probe", "probe.active", "^1.0") {
+                ok(service) => {
+                    let err(stopped) = ctx.service_call(service, 0, []) else fail AbiError { code: -1 }
+                    if stopped.code != STATUS_DENIED { fail stopped }
+                },
+                err(missing) => { if missing.code != STATUS_NOT_FOUND { fail missing } },
+            }
+        }
+        try ctx.log(LOG_LEVEL_INFO, "{stage} -{id} {reason}")
+    } else {
+        if e.fields.len() != 1 { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "{stage} +{id}")
+    }
+}
+
+@on("plugin_enabled", priority: Priority.Early)
+pub fn up_early(ctx: GlobalCtx, e: Event) ! AbiError {
+    try transition(ctx, e, false, true)
+}
+
+@on("plugin_enabled", priority: Priority.Observe)
+pub fn up_watch(ctx: GlobalCtx, e: Event) ! AbiError {
+    try transition(ctx, e, false, false)
+}
+
+@on("plugin_disabled", priority: Priority.Early)
+pub fn down_early(ctx: GlobalCtx, e: Event) ! AbiError {
+    try transition(ctx, e, true, true)
+}
+
+@on("plugin_disabled", priority: Priority.Observe)
+pub fn down_watch(ctx: GlobalCtx, e: Event) ! AbiError {
+    try transition(ctx, e, true, false)
 }
 
 @on("server_started")
@@ -122,6 +191,33 @@ pub fn watch(ctx: RegionCtx, _e: Event) ! AbiError {
             try ctx.log(LOG_LEVEL_INFO, "observe {try ctx.event_cancelled()}")
         }
     }
+}
+
+fn notice(ctx: GlobalCtx, e: Event, name: str) ! AbiError {
+    assert(e.fields.is_empty() and not (try ctx.event_cancelled()))
+    let err(refused) = Event.cancel(ctx, true) else panic("cancelled a notification")
+    assert(refused.code == STATUS_DENIED)
+    let world = try ctx.world_by_name("minecraft:overworld")
+    assert((try ctx.world_name(world)) == "minecraft:overworld")
+    let err(absent) = ctx.player_by_name("OfflineVisitor") else panic("unexpected player")
+    assert(absent.code == STATUS_NOT_FOUND)
+    try ctx.log(LOG_LEVEL_INFO, String(name))
+}
+
+@on("autosave")
+pub fn saving(ctx: GlobalCtx, e: Event) ! AbiError {
+    try notice(ctx, e, "autosave")
+    let old = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "Saves")
+    assert(old.is_empty() or old.len() == 10)
+    let count: u8 = if old.is_empty() { 1 } else { old[8] + 1 }
+    let record: List<u8> = [10u8, 3, 0, 1, 110, 0, 0, 0, count, 0]
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "Saves", record.copy())
+    assert((try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "Saves")) == record)
+}
+
+@on("datapack_reload")
+pub fn reloaded(ctx: GlobalCtx, e: Event) ! AbiError {
+    try notice(ctx, e, "datapack_reload")
 }
 
 fn tried(ctx: RegionCtx, field: str, value: List<u8>) -> i32 {
@@ -178,11 +274,31 @@ pub fn quit_watch(ctx: RegionCtx, e: Event) ! AbiError {
 
 const LEGACY: str = #"
 import calcite.abi
+import calcite.{CALL_KIND_RELOAD, CALL_KIND_SERVICE, EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED, GlobalCtx}
 import calcite.{CALL_KIND_EVENT, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE_BLOCK, LOG_LEVEL_INFO, PRIORITY_NORMAL}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var handle = 0u64
+    let id = GlobalCtx { token: ctx }.plugin_id()!
+    if id == "refused" { return -1 }
+    if id == "probe" {
+        let exported = abi.service_export(ctx, "probe.active", "1.0.0", mut handle)
+        if exported != 0 { return exported }
+        return abi.event_subscribe(ctx, EVENT_PLAYER_KICK, PRIORITY_NORMAL, mut handle)
+    }
+    if id == "trap" { return abi.event_subscribe(ctx, EVENT_PLUGIN_DISABLED, PRIORITY_NORMAL, mut handle) }
+    if id == "later" or id == "subject" {
+        // Discover the dependency that was already up before this plugin subscribed.
+        let found = abi.service_lookup(ctx, "probe", "probe.active", "^1.0", mut handle)
+        if found != 0 { return found }
+        if id == "subject" { return abi.event_subscribe(ctx, EVENT_PLAYER_MOVE_BLOCK, PRIORITY_NORMAL, mut handle) }
+        let up = abi.event_subscribe(ctx, EVENT_PLUGIN_ENABLED, PRIORITY_NORMAL, mut handle)
+        if up != 0 { return up }
+        let down = abi.event_subscribe(ctx, EVENT_PLUGIN_DISABLED, PRIORITY_NORMAL, mut handle)
+        if down != 0 { return down }
+        return abi.log(ctx, LOG_LEVEL_INFO, "found probe")
+    }
     let moved = abi.event_subscribe(ctx, EVENT_PLAYER_MOVE_BLOCK, PRIORITY_NORMAL, mut handle)
     if moved != 0 { return moved }
     return abi.event_subscribe(ctx, EVENT_PLAYER_KICK, PRIORITY_NORMAL, mut handle)
@@ -190,6 +306,16 @@ fn load(ctx: u64) -> i32 {
 
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind == CALL_KIND_RELOAD or kind == CALL_KIND_SERVICE { return 0 }
+    if kind == CALL_KIND_EVENT {
+        if target == u64(EVENT_PLUGIN_ENABLED) { return abi.log(ctx, LOG_LEVEL_INFO, "up") }
+        if target == u64(EVENT_PLUGIN_DISABLED) {
+            let id = GlobalCtx { token: ctx }.plugin_id()!
+            if id == "trap" { return -1 }
+            return abi.log(ctx, LOG_LEVEL_INFO, "down")
+        }
+        if target == u64(EVENT_PLAYER_KICK) { return 0 }
+    }
     if kind != CALL_KIND_EVENT or target != u64(EVENT_PLAYER_MOVE_BLOCK) { return -1 }
     if len > 2 {
         if abi.event_cancel(ctx, true) != 0 { return 0 }
@@ -341,6 +467,59 @@ pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
 @on("player_join")
 pub fn joined(_ctx: RegionCtx, _e: Event) ! AbiError {
     fail AbiError { code: -1 }
+}
+"#
+
+const KICK_WATCH: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "kickwatch")
+pub struct Kickwatch {
+    decide: Decide
+    observed: Observed
+    quit: Quit
+}
+
+fn reason(e: Event) -> String {
+    let tag = e.fields.find(String("reason")) else return String("missing")
+    return match tag {
+        Tag.String(s) => s.copy(),
+        Tag.Compound(_) => String("component"),
+        _ => String("other"),
+    }
+}
+
+@on("player_kick")
+pub fn decide(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    let given = reason(e)
+    try ctx.log(LOG_LEVEL_INFO, "kick {name} {given}")
+    if given == "stay" or (given == "group" and name == "Steve") {
+        try Event.cancel(ctx, true)
+    } else if given == "group" {
+        try ctx.event_set_field("reason", to_bytes(Tag.String("changed")))
+    }
+}
+
+@on("player_kick", priority: Priority.Observe)
+pub fn observed(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    if let err(f) = Event.cancel(ctx, false) {
+        if f.code == STATUS_DENIED {
+            try ctx.log(LOG_LEVEL_INFO, "saw {name} {reason(e)} {try ctx.event_cancelled()}")
+        }
+    }
+}
+
+@on("player_quit")
+pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try ctx.log(LOG_LEVEL_INFO, "quit {try ctx.player_name(player)}")
 }
 "#
 
@@ -1111,6 +1290,149 @@ fn quit_fields(host: mut PluginHost, fault: bool) {
     assert(not outcome.changed("player") and outcome.field("player") == some(Tag.Long(player)), "player kept")
 }
 
+// Reuse the event fixture binaries in a private directory. The SDK observer
+// runs at both ends of each event, and a v1 observer in the middle.
+fn change_lines(host: mut PluginHost) -> List<String> {
+    var changes = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Log(id, _, text) => {
+                if id == "later" or text.starts_with("early +") or text.starts_with("early -") or text.starts_with("observe +") or text.starts_with("observe -") {
+                    changes.push(text.copy())
+                }
+            },
+            Notice.Refused(id, problem) => {
+                if id != "refused" or problem != Problem.OnLoad(-1) { panic("{id}: {why(problem, Locale.En)}") }
+                changes.push("refused")
+            },
+            Notice.NotReloaded(id, _, problem) => {
+                if id != "subject" or problem != Problem.OnLoad(STATUS_NOT_FOUND) { panic("{id}: {why(problem, Locale.En)}") }
+                changes.push("retained")
+            },
+            Notice.Reloaded(id, _, _, _, _) => changes.push("swapped {id}"),
+            Notice.Faulted(f) => {
+                assert(f.disabled, "unexpected recoverable fault in {f.plugin}: {f.message}")
+                changes.push("trip {f.plugin} {f.kind.name()}")
+            },
+            _ => {},
+        }
+    }
+    return changes
+}
+
+fn expect_changes(host: mut PluginHost, expected: List<String>) {
+    let actual = change_lines(mut host)
+    assert(actual == expected, "plugin changes: {actual}, wanted {expected}")
+}
+
+fn replace_subject(host: mut PluginHost, succeeds: bool) {
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("subject")]), false) else panic("no reload")
+    let begin = unsafe { Instant.now() }
+    var done = false
+    while host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(begin) < 60.0, "plugin reload timed out")
+        unsafe { sleep(5000000) }
+        if host.finish_reloads() { done = true }
+    }
+    assert(done == succeeds)
+}
+
+// A recording skips the provider and any nested calls on replay. Peeking at
+// the first verdict must neither consume it nor attribute a nested overrun.
+fn provider_clock_reason() {
+    for fault in [CLOCK_NONE, CLOCK_OVER, CLOCK_EPOCH, CLOCK_FUEL] {
+        var tape = ClockTape.new()
+        let inner = if fault == CLOCK_NONE { CLOCK_OVER } else { CLOCK_NONE }
+        tape.replay(encode([Decision.Call(Clocked { ms: 5, fault: fault }), Decision.Call(Clocked { ms: 5, fault: inner }), Decision.Gate(false)]))
+        assert(tape.next_call_over_budget() == (fault != CLOCK_NONE))
+        assert(tape.next_call_over_budget() == (fault != CLOCK_NONE))
+        assert(tape.skip(2) and tape.unmatched() == (0u64, 1usize))
+        assert(not tape.next_call_over_budget())
+        assert(tape.skip(1) and tape.unmatched() == (0u64, 0usize) and not tape.damaged())
+    }
+}
+
+fn plugin_transitions(root: String, cascade: bool, handoff: bool = false) {
+    provider_clock_reason()
+    let dir = join(root.copy(), if handoff { "handoff" } else if cascade { "nested" } else { "changes" })
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let ext = if is_file("{root}/plugins/alpha.wasm") { "wasm" } else { native_ext() }
+    write("{plugins}/zeta.{ext}", read("{root}/plugins/zeta.{ext}")!)!
+    write_text("{plugins}/zeta.toml", "id = \"zeta\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"messaging\", \"persistence\"]\n")!
+    let plain = read("{root}/plugins/alpha.{ext}")!
+    var ids: List<String> = ["zeta", "probe", "later"]
+    if cascade { ids.push("trap") }
+    ids.push("subject")
+    let active = ids.copy()
+    ids.push("refused")
+    for i in 1..ids.len() {
+        let id = ids[i].copy()
+        write("{plugins}/{id}.{ext}", plain.copy())!
+        write_text("{plugins}/{id}.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"messaging\"]\n[dependencies]\n{ids[i - 1]} = \"*\"\n")!
+    }
+    var settings = Settings { dir: plugins, cache: "{dir}/cache", reports: "{dir}/reports", universe: dir, trusted: ids, fault_limit: 1, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    var startup: List<String> = ["early +probe", "observe +probe", "found probe", "early +later", "observe +later"]
+    if cascade { startup.extend(["early +trap", "up", "observe +trap"]) }
+    startup.extend(["early +subject", "up", "observe +subject", "refused"])
+    expect_changes(mut host, startup)
+    assert(host.load_order == active)
+    let subject = host.find(String("subject"))!
+    if handoff {
+        // Once a new process takes over no listeners are left on this host.
+        let zeta = host.find(String("zeta"))!
+        let expected_calls = host.plugins[zeta].guard.calls + 1
+        host.prepare_unload()
+        assert(host.plugins[zeta].guard.calls == expected_calls)
+        host.prepare_unload()
+        assert(host.plugins[zeta].guard.calls == expected_calls)
+        host.shutdown()
+        assert(host.plugins[zeta].guard.calls == expected_calls)
+        expect_changes(mut host, [])
+        return
+    }
+    if cascade {
+        // A second listener trips while disable is being delivered. The first
+        // event must reach the observe phase before the next one starts.
+        host.new_tick()
+        _ = host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, [10, 1, 0, 1, 120, 1, 0])
+        assert(not host.plugins[subject].enabled)
+        expect_changes(mut host, ["trip subject failed"])
+        host.new_tick()
+        expect_changes(mut host, ["early -subject faults", "down", "trip trap failed", "observe -subject faults", "early -trap faults", "down", "observe -trap faults"])
+        host.new_tick()
+        expect_changes(mut host, [])
+        host.shutdown()
+        expect_changes(mut host, ["early -later unload", "observe -later unload", "early -probe unload", "observe -probe unload"])
+    } else {
+        // Preparing a handoff can still be reversed. No plugin went away.
+        host.prepare_unload()
+        host.resume_services()
+        expect_changes(mut host, [])
+        replace_subject(mut host, true)
+        expect_changes(mut host, ["swapped subject", "early -subject reload", "down", "observe -subject reload", "early +subject", "up", "observe +subject"])
+        host.new_tick()
+        let probe = host.find(String("probe"))!
+        host.force_clock(probe, some(Clocked { ms: 500, fault: CLOCK_OVER }))
+        _ = host.dispatch_event(EVENT_PLAYER_KICK, SCOPE_REGION, [10, 0])
+        expect_changes(mut host, ["trip probe over_budget"])
+        host.new_tick()
+        expect_changes(mut host, ["early -probe budget", "down", "observe -probe budget"])
+        // on_load now fails its service lookup after the old version's unload.
+        // It must not announce a reload or lose the version that still works.
+        let epoch = host.plugins[subject].reload_epoch
+        replace_subject(mut host, false)
+        expect_changes(mut host, ["retained"])
+        assert(host.plugins[subject].enabled and host.plugins[subject].reload_epoch == epoch)
+        host.shutdown()
+        expect_changes(mut host, ["early -subject unload", "down", "observe -subject unload", "early -later unload", "observe -later unload"])
+    }
+    host.shutdown()
+    expect_changes(mut host, [])
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["alpha", "zeta"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     settings.budgets.tick_ms = 500
@@ -1179,7 +1501,7 @@ fn hook_sets() {
     make_dir_all(join(dir.copy(), "plugins"))!
     var host = PluginHost.start(Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }, [])
     assert(host.hooks.is_empty() and not host.listens(EVENT_PLAYER_JOIN), "no plugins")
-    for e in [EVENT_PLAYER_LOGIN, EVENT_PLAYER_TRANSFER, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_MOVE, EVENT_TAB_COMPLETE] {
+    for e in [EVENT_PLAYER_LOGIN, EVENT_PLAYER_KICK, EVENT_PLAYER_TRANSFER, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_MOVE, EVENT_TAB_COMPLETE] {
         assert(not host.listens(e), "no plugins, yet event {e} is handled")
     }
     host.shutdown()
@@ -1310,29 +1632,430 @@ fn logged(rig: mut Rig) -> String {
     return lines.join(", ")
 }
 
+const PULSE: str = #"
+import calcite.{AbiError, BlockPos, EVENT_TICK_END, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, SCOPE_GLOBAL, SCOPE_REGION, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, World}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "pulse")
+pub struct Pulse {
+    beginning: Beginning
+    finished: Finished
+    observed: Observed
+}
+
+fn time_field(e: Event) -> i64 ! AbiError {
+    let Tag.Long(n) = e.fields.find(String("tick")) else fail AbiError { code: -1 }
+    return n
+}
+
+@on("tick_start")
+pub fn beginning(ctx: GlobalCtx, e: Event) ! AbiError {
+    let n = try time_field(e)
+    assert((try ctx.server_tick()) == n)
+    try ctx.log(LOG_LEVEL_INFO, "start {n}")
+}
+
+// Loading is deliberately asynchronous. The owner may read a state or see an unloaded chunk.
+// A different owner must be turned away without loading it.
+fn claimed(ctx: RegionCtx, world: World, x: i32) -> bool ! AbiError {
+    return match ctx.block_get(world, BlockPos { x: x, y: -60, z: 0 }) {
+        ok(_) => true,
+        err(failure) => {
+            if failure.code == STATUS_OUT_OF_REGION { return false }
+            if failure.code == STATUS_NOT_FOUND { return true }
+            fail failure
+        },
+    }
+}
+
+@on("tick_end")
+pub fn finished(token: u64, e: Event) ! AbiError {
+    // One built-in subscription receives both contexts. The calls below are common to both.
+    let n = try time_field(e)
+    let scope = u32.wrap((token >> 56) & 15)
+    let ctx = GlobalCtx { token: token }
+    assert((try ctx.server_tick()) == n)
+    assert(not (try ctx.event_cancelled()))
+    let cancel = match ctx.event_cancel(true) {
+        ok => 0,
+        err(failure) => failure.code,
+    }
+    let edit = match ctx.event_set_field("tick", to_bytes(Tag.Long(-1))) {
+        ok => 0,
+        err(failure) => failure.code,
+    }
+    let nested = match ctx.event_fire(EVENT_TICK_END, [10, 0]) {
+        ok(_) => 0,
+        err(failure) => failure.code,
+    }
+    assert(cancel == STATUS_DENIED and edit == STATUS_DENIED and nested == STATUS_NOT_FOUND)
+    if scope == SCOPE_REGION {
+        let regional = RegionCtx { token: token }
+        let world = try regional.world_by_name("minecraft:overworld")
+        assert((try regional.world_name(world)) == "minecraft:overworld")
+        let west = try claimed(regional, world, 0)
+        let east = try claimed(regional, world, 2048)
+        assert(west or east)
+        let label = if west and east { "both" } else if west { "west" } else { "east" }
+        try regional.log(LOG_LEVEL_INFO, "{label} {n}")
+    } else {
+        assert(scope == SCOPE_GLOBAL)
+        try ctx.log(LOG_LEVEL_INFO, "global {n}")
+    }
+}
+
+@on("tick_end", priority: Priority.Observe)
+pub fn observed(token: u64, e: Event) ! AbiError {
+    let ctx = GlobalCtx { token: token }
+    assert(not (try ctx.event_cancelled()))
+    let n = try time_field(e)
+    assert((try ctx.server_tick()) == n)
+    try ctx.log(LOG_LEVEL_INFO, "observe {n}")
+}
+"#
+
+const MISFIRE: str = #"
+import calcite.{AbiError, GlobalCtx, SCOPE_GLOBAL}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "misfire")
+pub struct Misfire {
+    deliberate: Deliberate
+}
+
+@on("tick_end", priority: Priority.Early)
+pub fn deliberate(token: u64, _e: Event) ! AbiError {
+    if ((token >> 56) & 15) != u64(SCOPE_GLOBAL) { return }
+    let ctx = GlobalCtx { token: token }
+    if (try ctx.server_tick()) == 102 { fail AbiError { code: -1 } }
+}
+"#
+
+fn edge_host(dir: String, replaying: bool) -> PluginHost {
+    var settings = Settings {
+        dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"),
+        universe: dir.copy(), trusted: ["misfire", "pulse"], replays: replaying, fault_limit: 1,
+        wasm: some(WasmConfig { allow_download: variable("CI") != none }),
+    }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for notice in host.take_notices() {
+        if let Notice.Refused(id, problem) = notice { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.listens(EVENT_TICK_END) and host.listens(EVENT_TICK_START))
+    assert(host.find(String("misfire")) != none and host.find(String("pulse")) != none)
+    return host
+}
+
+fn edge_log(host: mut PluginHost) -> String {
+    var lines = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+        if let Notice.Faulted(f) = n { lines.push("faulted {f.plugin}") }
+    }
+    assert(host.bindings.region == 0 and host.bindings.region_world == 0 and host.bindings.region_player == 0)
+    assert(host.bindings.owners == none and host.bindings.online == none and host.bindings.levels == none)
+    return lines.join(", ")
+}
+
+fn edge_tick(rig: mut Rig, expected: String) {
+    let before = rig.server.driver.value!.host.permission_tick
+    rig.tick()
+    let d = mut rig.server.driver.value else panic("missing host")
+    let seen = edge_log(mut d.host)
+    assert(seen == expected, "wanted {expected}, saw {seen}")
+    assert(d.host.permission_tick == before + 1, "tick_end restarted the tick budget")
+}
+
+// One start per outer step. World callbacks stop only at the empty-server pause.
+// While frozen, two steps have the same game time but a different owner snapshot.
+fn edge_expectations() -> List<String> {
+    var lines: List<String> = [
+        "start 100, global 101, observe 101",
+        "start 101, faulted misfire, global 102, observe 102",
+        "start 102, global 103, observe 103",
+        "start 103, west 104, observe 104, east 104, observe 104, global 104, observe 104",
+        "start 104, west 104, observe 104, east 104, observe 104, global 104, observe 104",
+        "start 104, both 104, observe 104, global 104, observe 104",
+    ]
+    for n in 104..117 { lines.push("start {n}, global {n + 1}, observe {n + 1}") }
+    lines.push("start 117")
+    lines.push("start 117")
+    return lines
+}
+
+// RCON commands are recorded inputs. Run live actors separately, then make the same checks on
+// the ordinary tick path and both replay worker counts.
+fn edge_scene(dir: String, replaying: bool, split: bool) {
+    let threads = case_workers()
+    if replaying { set_workers(threads) }
+    let tape = join(dir.copy(), "edge.inputs")
+    let net = Net.new()!
+    let link = if replaying { Link.replay(read(tape.copy())!)! } else if split { Link.live(net) } else { Link.record(net) }
+    let folder = if split { "split" } else { "edge" }
+    var server = open_server_on(load_vanilla_data(), link, join(dir.copy(), String(folder)), true, not replaying)
+    server.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], pause_when_empty: 1, seeds: [] })
+    server.set_game_time_for_test(0, 100)
+    server.install_plugins(edge_host(dir, replaying))
+    if split { server.enable_live_actors() }
+    let expected = edge_expectations()
+    if replaying {
+        let report = server.replay_all()
+        assert(report.same() and report.compared >= 6, "{threads} workers: {report.to_string()}")
+        let d = mut server.driver.value else panic("missing replay host")
+        let seen = edge_log(mut d.host)
+        assert(seen == expected.join(", "), "replay callbacks: {seen}")
+        let (missing, extra) = d.host.clocks_unmatched()
+        assert(missing == 0 and extra == 0, "replay missed {missing} and left {extra} clock decisions")
+        d.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for _ in 0..400 {
+        if rig.server.ready() { break }
+        rig.tick()
+    }
+    assert(rig.server.ready() and logged(mut rig).is_empty(), "callbacks before level preparation")
+    for i in 0..expected.len() {
+        if i == 3 {
+            rig.console("forceload add 0 0")
+            rig.console("forceload add 2048 0")
+        }
+        if i == 4 { rig.console("tick freeze") }
+        if i == 5 { rig.console("forceload remove 2048 0") }
+        if i == 6 {
+            rig.console("forceload remove 0 0")
+            rig.console("tick unfreeze")
+        }
+        edge_tick(mut rig, expected[i])
+        if i == 1 {
+            let d = rig.server.driver.value else panic("missing host")
+            assert(not d.host.plugins[d.host.find(String("misfire"))!].enabled, "failed plugin still subscribed")
+            assert(d.host.plugins[d.host.find(String("pulse"))!].enabled, "healthy subscriber lost")
+        }
+    }
+    if not split {
+        // The six RCON commands log their changes. take_logs records those lines on the
+        // link before take_log drains the tape, just as replay_all consumes them on replay.
+        let recorded_lines = rig.server.take_logs()
+        assert(recorded_lines.len() >= 6, "missing command output on the recording")
+        write(tape, rig.server.take_log())!
+    }
+    stopped(mut rig)
+}
+
+fn tick_edges(prebuilt: String?, publish: String?) {
+    for wasm in [false, true] {
+        let kind = if wasm { String("wasm") } else { String("native") }
+        let name = "edges-{kind}"
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            if wasm and not is_dir(join(root.copy(), String("wasm"))) and not is_dir(join(root.copy(), name.copy())) {
+                remove_dir_all(dir)!
+                continue
+            }
+            copy_dir_all(join(root.copy(), name.copy()), plugins.copy())!
+        } else {
+            if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+                remove_dir_all(dir)!
+                println("WASM tick_end checks skipped: need wasm-ld and Wasmtime")
+                continue
+            }
+            let calx = variable("CALX") ?? which("calx") else panic("tick_end fixtures require calx")
+            make_dir_all(plugins.copy())!
+            copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+            build(dir, calx, "pulse", PULSE, "", wasm, caps: "\"events\", \"messaging\"")
+            build(dir, calx, "misfire", MISFIRE, "", wasm)
+        }
+        if let root = publish {
+            copy_dir_all(plugins, join(root.copy(), name))!
+        } else {
+            run_child("plugin_events", "CALCITE_EDGE_SPLIT", dir.copy(), true)
+            run_child("plugin_events", "CALCITE_EDGE_RECORD", dir.copy(), true)
+            for threads in [1usize, 4usize] {
+                run_child_on("plugin_events", "CALCITE_EDGE_REPLAY", dir.copy(), threads, true)
+            }
+            println("{kind} tick_end split and whole cadence, scope, faults and regional replay checked")
+        }
+        remove_dir_all(dir)!
+    }
+}
+
+fn edge_child() -> bool {
+    if let dir = variable("CALCITE_EDGE_SPLIT") {
+        edge_scene(dir, false, true)
+        return true
+    }
+    if let dir = variable("CALCITE_EDGE_RECORD") {
+        edge_scene(dir, false, false)
+        return true
+    }
+    if let dir = variable("CALCITE_EDGE_REPLAY") {
+        edge_scene(dir, true, false)
+        return true
+    }
+    return false
+}
+
+pub fn tick_end_tests() {
+    if edge_child() { return }
+    tick_edges(variable("CALCITE_EVENT_FIXTURES"), variable("CALCITE_BUILD_EVENT_FIXTURES"))
+}
+
+fn saved_count(dir: String, expected: u8) {
+    let disk: dyn DataFiles = DiskFiles { root: dir.copy() }
+    var store = Store.new()
+    assert(store.load(disk, String("zeta"), Owner.Global) == none)
+    let record = store.read(disk, String("zeta"), Owner.Global, LIFETIME_SAVED, String("Saves"))
+    assert(record == [10u8, 3, 0, 1, 110, 0, 0, 0, expected, 0], "saved plugin record: {record}")
+}
+
+// The tick that finishes preparing the levels still returns before the game loop.
+// Record those ticks too so replay reaches the same first gameplay tick.
+fn ready_for_saves(rig: mut Rig) {
+    for _ in 0..400 {
+        if rig.server.ready() { break }
+        rig.tick()
+    }
+    assert(rig.server.ready(), "level preparation timed out")
+}
+
+// Record one ordinary scheduled autosave and replay it from the same empty plugin store.
+// Replaying must settle the logical save without writing another file beside the world.
+fn replay_autosave(dir: String, replaying: bool) {
+    let folder = join(dir.copy(), "autosave-replay")
+    make_dir_all(folder.copy())!
+    let tape = join(folder.copy(), "save.inputs")
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: folder.copy(), replays: replaying, trusted: ["alpha", "zeta"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    let host = PluginHost.start(settings, [])
+    let net = Net.new()!
+    let link = if replaying { Link.replay(read(tape.copy())!)! } else { Link.record(net) }
+    var server = open_server_on(load_vanilla_data(), link, join(folder.copy(), "world"), true, not replaying)
+    server.install_plugins(host)
+    server.set_autosave_in(1)
+    if replaying {
+        set_workers(case_workers())
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        if let d = mut server.driver.value {
+            var seen = 0
+            for n in d.host.take_notices() {
+                if let Notice.Log(_, _, text) = n {
+                    if text == "autosave" { seen += 1 }
+                }
+            }
+            assert(seen == 1, "replay autosave count: {seen}")
+            d.host.shutdown()
+        }
+    } else {
+        let port = server.listen("127.0.0.1", 0)!
+        var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+        ready_for_saves(mut rig)
+        assert(logged(mut rig).is_empty(), "autosave during level preparation")
+        rig.tick()
+        assert(logged(mut rig) == "autosave")
+        write(tape, rig.server.take_log())!
+        stopped(mut rig)
+    }
+    assert(not is_file(join(folder, "plugins-data/zeta/global.dat")))
+}
+
 fn server_lifecycle(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["alpha", "zeta"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.universe = dir.copy()
     settings.budgets.tick_ms = 500
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
     assert(host.listens(EVENT_SERVER_STARTED) and host.listens(EVENT_SERVER_STOPPING), "missing lifecycle subscriptions")
+    assert(host.listens(EVENT_AUTOSAVE) and host.listens(EVENT_DATAPACK_RELOAD), "missing data subscriptions")
     let net = Net.new()!
-    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "lifecycle-world"), true)
+    let runtime = host.plugins[host.find(String("zeta"))!].runtime.copy()
+    let packs = join(dir.copy(), "datapacks")
+    make_dir_all(packs.copy())!
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(Setup {
+        datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES,
+        config: DataPacks { enabled: ["vanilla"], disabled: [] },
+    })
+    v.world.allow = some(AllowList.nothing())
+    let world = join(dir.copy(), "lifecycle-world")
+    var server = open_server_on(v, Link.live(net), world.copy(), true)
+    let data = LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, DataPacks { enabled: ["vanilla"], disabled: [] }, VANILLA_FEATURES)
+    server.set_level(some(data), String("world"), String("calcite"))
+    make_dir_all("{world}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world.copy())
+    server.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], pause_when_empty: 1, seeds: [] })
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    ready_for_saves(mut rig)
     assert(logged(mut rig).is_empty(), "lifecycle callback before startup finished")
     rig.server.server_started()
     rig.server.server_started()
     let started = logged(mut rig)
     assert(started == "started", "startup callbacks: {started}")
+
+    let before = rig.server.driver.value!.host.permission_tick
+    rig.server.set_autosave_in(2)
+    rig.tick()
+    rig.console("save-all")
+    assert(logged(mut rig).is_empty(), "manual save or early autosave")
+    rig.tick()
+    let saved = logged(mut rig)
+    assert(saved == "autosave", "autosave callbacks: {saved}")
+    wait_saves(mut rig)
+    saved_count(dir, 1)
+    rig.tick()
+    assert(logged(mut rig).is_empty(), "repeated autosave")
+
+    // A recursive loot table fails validation. Only the successful retry can notify.
+    let pack = join(packs, "events")
+    make_dir_all("{pack}/data/rig/loot_table")!
+    write_text("{pack}/pack.mcmeta", String(#"{"pack":{"description":"events","min_format":129,"max_format":129}}"#))!
+    let table = "{pack}/data/rig/loot_table/self.json"
+    write_text(table.copy(), String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:loot_table","value":"rig:self"}]}]}"#))!
+    _ = rig.server.take_logs()
+    rig.console("reload")
+    assert(rig.server.take_logs().any(|e| e.message.contains("Failed to execute reload")), "bad pack loaded")
+    assert(logged(mut rig).is_empty(), "notified a failed reload")
+    write_text(table, String(#"{"pools":[]}"#))!
+    rig.console("reload")
+    let reloaded = logged(mut rig)
+    assert(reloaded == "datapack_reload", "reload callbacks: {reloaded}")
+    assert(rig.server.driver.value!.host.permission_tick == before + 3, "server event reset the tick budget")
+    rig.console("datapack disable \"file/events\"")
+    assert(logged(mut rig) == "datapack_reload", "disabling a pack did not reload exactly once")
+    rig.console("datapack disable \"file/events\"")
+    assert(logged(mut rig).is_empty(), "refused selection fired reload")
+    rig.console("datapack enable \"file/events\"")
+    assert(logged(mut rig) == "datapack_reload", "enabling a pack did not reload exactly once")
+
+    for _ in 3..19 { rig.tick() }
+    assert(logged(mut rig).is_empty(), "autosave before pause")
+    rig.tick()
+    assert(logged(mut rig) == "autosave", "missing pause autosave")
+    wait_saves(mut rig)
+    saved_count(dir, 2)
+    rig.tick()
+    assert(logged(mut rig).is_empty(), "repeated pause autosave")
     assert(not rig.server.stopping())
     stopped(mut rig)
     rig.server.halt()
     let stopping = logged(mut rig)
     assert(stopping == "stopping", "shutdown callbacks: {stopping}")
+    run_child("plugin_events", "CALCITE_EVENT_SAVE_RECORD_DIR", dir.copy(), true)
+    for threads in [1usize, 4usize] {
+        run_child_on("plugin_events", "CALCITE_EVENT_SAVE_REPLAY_DIR", dir.copy(), threads, true)
+    }
+    println("{runtime} autosave and datapack reload checked")
 }
 
 const CHUNKS: str = #"
@@ -2073,6 +2796,112 @@ fn step(rig: mut Rig, c: usize, x: f64) {
     rig.tick()
 }
 
+fn kick_host(dir: String, replays: bool) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins")
+    let runtime = if is_file(join(plugins.copy(), "kickwatch.wasm")) { "wasm" } else { "native" }
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["kickwatch"], fault_limit: 1, replays: replays, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    assert(host.load_order == [String("kickwatch")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    return host
+}
+
+// Wait for the client to see the disconnect, then for the server to process the quit.
+fn kicked_with(rig: mut Rig, client: usize, expected: Component) {
+    for _ in 0..100 {
+        if rig.clients[client].closed { break }
+        rig.wait_step()
+    }
+    assert(rig.clients[client].closed, "the server kept {rig.clients[client].name}")
+    let packets = bodies(mut rig, client, ClientboundDisconnect.id(State.Play))
+    assert(packets.len() == 1, "disconnect count: {packets.len()}")
+    var input = Reader.new(packets[0].copy())
+    let sent = ClientboundDisconnect.read(mut input)!
+    assert(sent.reason.to_nbt() == expected.to_nbt(), "wrong disconnect: {sent.reason.get_string(Language.empty())}")
+    rig.tick()
+    rig.tick()
+}
+
+fn kick_commands(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(kick_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.tick()
+    for c in [steve, alex] { rig.clients[c].play_bytes = some([]) }
+    _ = replied(mut rig, "kick Nobody stay")
+    let missing = logged(mut rig)
+    assert(missing.is_empty(), "unknown target: {missing}")
+    _ = replied(mut rig, "scoreboard objectives add kicks dummy")
+    let refused = replied(mut rig, "execute store result score #one kicks run kick Steve stay")
+    rig.tick()
+    let kept = logged(mut rig)
+    assert(kept == "kick Steve stay, saw Steve stay true", "cancellation: {kept}")
+    let zero = replied(mut rig, "execute if score #one kicks matches 0")
+    assert(refused.is_empty() and zero.contains("Test passed"), "cancelled kick: {refused} / {zero}")
+    let id = ClientboundDisconnect.id(State.Play)
+    let cancelled = bodies(mut rig, steve, id)
+    assert(cancelled.is_empty() and not rig.clients[steve].closed, "Steve disconnected after cancellation")
+
+    // The cancellation applies only to Steve. Both the moderator and Alex see the edit.
+    let feedback = replied(mut rig, "execute store result score #two kicks run kick @a group")
+    assert(feedback.contains("Alex") and feedback.contains("changed") and not feedback.contains("Steve") and not feedback.contains("group"), "kick @a: {feedback}")
+    // Before the next tick, a closing connection may still be selectable.
+    let duplicate = replied(mut rig, "kick Alex stale")
+    assert(not duplicate.contains("stale"), "counted a duplicate kick: {duplicate}")
+    kicked_with(mut rig, alex, Component.literal("changed"))
+    let one = replied(mut rig, "execute if score #two kicks matches 1")
+    assert(one.contains("Test passed"), "kick @a count: {one}")
+    let group = logged(mut rig)
+    let kept_one = "kick Steve group, saw Steve group true"
+    let removed = "kick Alex group, saw Alex changed false"
+    assert(group == "{kept_one}, {removed}, quit Alex" or group == "{removed}, {kept_one}, quit Alex", "kick @a events: {group}")
+    let skipped = bodies(mut rig, steve, id)
+    assert(skipped.is_empty() and not rig.clients[steve].closed, "kick @a disconnected Steve")
+
+    // Leave a translated reason untouched, including the packet's component form.
+    _ = replied(mut rig, "kick Steve")
+    kicked_with(mut rig, steve, Component.translatable("multiplayer.disconnect.kicked", []))
+    let plain = logged(mut rig)
+    assert(plain == "kick Steve component, saw Steve component false, quit Steve", "default kick: {plain}")
+
+    // A ban and a peer closing their own socket still fire only player_quit.
+    let sam = rig.join("Sam")
+    rig.tick()
+    rig.clients[sam].play_bytes = some([])
+    _ = replied(mut rig, "ban Sam stay")
+    kicked_with(mut rig, sam, Component.translatable("multiplayer.disconnect.banned", []))
+    let pat = rig.join("Pat")
+    rig.tick()
+    client_closed(mut rig, pat)
+    rig.tick()
+    let mandatory = logged(mut rig)
+    assert(mandatory == "quit Sam, quit Pat", "other disconnects: {mandatory}")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "kick.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("kick cancellation, edits, counts, stale target, ban and quit order checked")
+}
+
+fn kick_replayed(dir: String) {
+    let threads = case_workers()
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let log = read(join(dir.copy(), "kick.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(kick_host(dir.copy(), true))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver.value { d.host.shutdown() }
+    set_workers(prior)
+    println("kick recording matches on {threads} workers")
+}
+
 // The usher on a live server, recorded in `usher.log` for `usher_replayed`.
 fn ushered(dir: String) {
     let net = Net.new()!
@@ -2729,6 +3558,38 @@ fn warden_replayed(dir: String) {
     assert(missing == 0 and left == 0, "{threads} workers: of {calls} taped calls, {skipped} skipped, {missing} the recording didn't have, {left} it had left")
     if let d = mut server.driver.value { d.host.shutdown() }
     set_workers(prior)
+}
+
+fn kick_watchers(prebuilt: String?, publish: String?) {
+    for wasm in [false, true] {
+        let kind = if wasm { "wasm" } else { "native" }
+        let name = "kickwatch-{kind}"
+        if let root = prebuilt {
+            if wasm and not is_dir(join(root.copy(), name.copy())) { continue }
+        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+            continue
+        }
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), name.copy()), plugins.copy())!
+        } else {
+            let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+            make_dir_all(plugins.copy())!
+            copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+            build(dir.copy(), calx, "kickwatch", KICK_WATCH, "", wasm)
+        }
+        if let root = publish {
+            copy_dir_all(plugins, join(root.copy(), name))!
+        } else {
+            run_child("plugin_events", "CALCITE_EVENT_KICK_DIR", dir.copy(), true)
+            for threads in [1usize, 4] {
+                run_child_on("plugin_events", "CALCITE_EVENT_KICK_REPLAY_DIR", dir.copy(), threads, true)
+            }
+            println("{kind} kick events and replay on 1 and 4 workers ok")
+        }
+        remove_dir_all(dir)!
+    }
 }
 
 // The usher in a folder of its own, native. Recorded once, then replayed on one worker and on
@@ -3779,12 +4640,27 @@ pub fn main() {
         chunk_replayed(dir)
         return
     }
+    if let dir = variable("CALCITE_EVENT_CHANGES_DIR") {
+        plugin_transitions(dir, false)
+        plugin_transitions(dir.copy(), true)
+        plugin_transitions(dir, false, true)
+        return
+    }
+    if edge_child() { return }
     if let dir = variable("CALCITE_EVENT_CHURN_DIR") {
         reconnect_churn(dir)
         return
     }
     if let dir = variable("CALCITE_EVENT_NATIVE_DIR") {
         exercise(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_SAVE_RECORD_DIR") {
+        replay_autosave(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_SAVE_REPLAY_DIR") {
+        replay_autosave(dir, true)
         return
     }
     if let dir = variable("CALCITE_EVENT_LIFECYCLE_DIR") {
@@ -3801,6 +4677,14 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_EVENT_VELOCITY_DIR") {
         velocity(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_KICK_DIR") {
+        kick_commands(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_KICK_REPLAY_DIR") {
+        kick_replayed(dir)
         return
     }
     if let dir = variable("CALCITE_EVENT_USHER_DIR") {
@@ -3857,7 +4741,7 @@ pub fn main() {
             let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
             make_dir_all(plugins.copy())!
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-            build(dir, calx, "zeta", MIXED, "", wasm)
+            build(dir, calx, "zeta", MIXED, "", wasm, "\"events\", \"persistence\"")
             build(dir, calx, "alpha", LEGACY, "[dependencies]\nzeta = \"*\"", wasm)
         }
         if let root = publish {
@@ -3872,12 +4756,15 @@ pub fn main() {
             let child = Command.new(current_exe()).arg("plugin_events").env("CALCITE_EVENT_NATIVE_DIR", dir.copy()).output()!
             assert(child.status.success(), "{child.text()}{child.error_text()}")
         }
+        run_child("plugin_events", "CALCITE_EVENT_CHANGES_DIR", dir.copy(), true)
         run_child("plugin_events", "CALCITE_EVENT_LIFECYCLE_DIR", dir.copy(), true)
         run_child("plugin_events", "CALCITE_EVENT_CHURN_DIR", dir.copy(), true)
         remove_dir_all(dir)!
         println(if wasm { "WASM events ok" } else { "native events ok" })
     }
+    tick_edges(prebuilt.copy(), publish.copy())
     gates(prebuilt.copy(), publish.copy())
+    kick_watchers(prebuilt.copy(), publish.copy())
     ushers(prebuilt.copy(), publish.copy())
     wardens(prebuilt.copy(), publish.copy())
     criers(prebuilt.copy(), publish.copy())

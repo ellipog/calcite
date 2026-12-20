@@ -98,6 +98,7 @@ export const STORE_NB: StoreDict = {
 		trustNative: 'Native kode kjører direkte på maskinen uten sandbox. Legg bare til {id} i {setting} hvis du stoler på denne binærfilen, for eksempel når require-trusted-plugins er slått på.',
 		capabilities: 'Rettigheter',
 		grant: '(må gis eksplisitt til plugins som ikke står på listen)',
+		ownerGrant: '(servereieren må gi denne rettigheten)',
 	},
 	capabilities: {
 		events: 'Reagerer på hendelser i spillet',
@@ -118,6 +119,8 @@ export const STORE_NB: StoreDict = {
 		raw_packets: 'Leser, endrer og forkaster nettverkspakker som spillerne sender og mottar',
 		auth: 'Håndterer innlogging for spillere',
 		modded_clients: 'Kommuniserer med klienter som har mods',
+		session_op: 'Gir operatørtilgang for én økt',
+		management_rpc: 'Håndterer forespørsler om serveradministrasjon',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

@@ -124,3 +124,60 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 | `component` | [`handle:registry_entry`](README.md#handles) | Typen datakomponent. |
 
 Resultat: `bytes`. Verdien til komponenten som NBT, eller tomt hvis komponenten mangler i stabelen.
+
+## inventory_track_virtual
+
+Begynn å følge en virtuell meny én gang i kallet som åpner den. Bare eieren mottar varsler fra `virtual_menu`. Vent på `opened` før du redigerer eller lukker visningen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 221 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventaret som `inventory_open_virtual` returnerte. |
+| `key` | `i64` | Et tall som programtillegget velger. Det kan være null eller større. |
+
+Resultat: `i64`. Et positivt visningsnummer for denne spilleren, bare gyldig til serveren stopper.
+
+## inventory_edit_virtual
+
+Rediger en kopi av plassene som vises i den åpne menyen din. Endringene trer i kraft samlet hvis kallet lykkes og samme visning fortsatt er åpen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 222 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som ser på menyen i denne regionen. |
+| `view` | `i64` | Visningsnummeret som `inventory_track_virtual` returnerte. |
+
+Resultat: [`handle:inventory`](README.md#handles). En redigerbar kopi som bare er gyldig under dette kallet. Skriving med `inventory_set` krever `world_write`.
+
+## inventory_close_virtual
+
+Legger en forespørsel om å lukke den åpne menyen din i kø. Menyen lukkes bare hvis kallet lykkes og samme visning fortsatt er åpen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 223 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som ser på menyen i denne regionen. |
+| `view` | `i64` | Visningsnummeret som `inventory_track_virtual` returnerte. |
+
+Returnerer 0 når kallet lykkes.

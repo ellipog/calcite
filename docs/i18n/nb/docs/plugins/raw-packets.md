@@ -131,6 +131,8 @@ Hver pakke går til alle aktiverte kroker for denne pakketypen på tilkoblingen 
 
 Først legges pluginenes falske blokker inn i pakken, så kjører krokene, og til slutt setter tilkoblingens [tilordning av register-ID-er](#registry-remapping) inn klientens ID-er. Krokene leser og skriver dermed serverens ID-er. Erstatninger på opptil 1 MiB sendes som angitt. Calcite leser dem ikke. Uleselig innhold kobler derfor fra klienten, som ved `packet_send`. Hvis tilordningen av register-ID-er på en tilkobling ikke kan lese en erstatning, sendes pakken slik den var før erstatningen. Serveren logger dette første gang hver krok gjør det.
 
+Tre unntak bruker allerede klientens ID-er når kroken kjører: partiklene og lyden i `explode`, blokktilstanden i `add_entity` for en fallende blokk, og ID-ene for fortryllelser og fyrlyseffekter i `container_set_data`. Bruk klientens ID-er når du erstatter disse feltene.
+
 Alle kroker for serverpakker er i utgangspunktet på for alle tilkoblinger. `packet_intercept_for` slår en krok av eller på for alle eller én tilkobling, slik at pluginen bare trenger å fange opp pakker for aktuelle tilkoblinger. Fra et nettverkskall gjelder endringen pakker som sendes etter at kallet returnerer. Fra en region eller den globale instansen gjelder den fra starten av neste tick. Ved ny innlasting får hver krok innstillingen fra den nye versjonen for hver tilkobling.
 
 Calcite klargjør vanligvis chunker på andre tråder på forhånd. Hvis en krok for `level_chunk_with_light` er på for en tilkobling, klargjøres chunkene i stedet på nettverkstråden under sending. Da koster de mer å sende.

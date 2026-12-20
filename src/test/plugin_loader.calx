@@ -32,6 +32,7 @@ import plugin.abi_v1.{
     FN_TAKE_RESULT, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT,
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, FN_EVENT_SUBSCRIBE, FN_TRY_BREAK_AS_PLAYER, PRIORITY_NORMAL, PRIORITY_OBSERVE}
 import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
@@ -59,7 +60,7 @@ import plugin.host.{Post}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSetPlayerTeam}
 import protocol.state.{Bound, State}
-import plugin.isolation.{Budget, Clocked, Fault, FaultKind, FaultWindow, Guard, NativeTiming, write_report}
+import plugin.isolation.{Budget, Clocked, Fault, FaultKind, FaultWindow, Guard, NativeTiming, ReportQueue, write_report}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
@@ -79,6 +80,7 @@ import std.c.{CLibrary}
 import std.env.{os, script, variable}
 import std.fs.{FsError, append_text, copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha256}
+import std.memory.{Global}
 import std.panic.{Context, Panic, context, pop_context}
 import std.path.{join, parent_dir}
 import std.plugin.{Heap, Stop, memory}
@@ -201,7 +203,7 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 23, "the session and management RPC capability bits")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 24, "the session and management RPC capability bits")
     check(capability_bit(String("moderation")) == some(CAP_MODERATION), "the moderation capability bit")
     let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {})!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
@@ -211,6 +213,11 @@ fn capabilities() {
     check(mining.decide("trusted", asked_mining).granted == 0 and mining.decide("both", asked_mining).granted == 0, "mine and protect require explicit grants even when trusted")
     check(mining.decide("dig", asked_mining).granted == 1u64 << u64(CAP_MINE_AS_PLAYER), "mining does not grant veto authority")
     check(mining.decide("watch", asked_mining).granted == 1u64 << u64(CAP_PROTECT_MINING), "protection cannot mine")
+    check(capability_bit(String("action_audit")) == some(CAP_ACTION_AUDIT), "the action audit capability bit")
+    let audit = Policy.parse("[plugins.allow]\ngrant = [\"action_audit\"]\n[plugins.block]\ngrant = [\"action_audit\"]\ndeny = [\"action_audit\"]", ["trusted", "block"], Budgets {})!
+    check(audit.decide("trusted", ["action_audit"]).granted == 0, "even a trusted plugin needs an audit grant")
+    check(audit.decide("block", ["action_audit"]).granted == 0, "denying action audit takes priority")
+    check(audit.decide("allow", ["action_audit"]).granted == 1u64 << u64(CAP_ACTION_AUDIT), "the explicit audit grant")
     // Management RPC is the operator's to grant, in `capabilities.toml` or by trusting the plugin,
     // never on request (CAL-2090).
     let rpc = 1u64 << u64(CAP_MANAGEMENT_RPC)
@@ -712,6 +719,26 @@ fn mining_grants() {
     let out: List<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
     let ptr = bytes_at(out)
     let bindings = Bindings.empty(none)
+    let audit = 1u64 << u64(CAP_ACTION_AUDIT)
+    for extra in [0u64, 1u64 << u64(CAP_MINE_AS_PLAYER), 1u64 << u64(CAP_PROTECT_MINING), audit] {
+        var h = HostBox.new("probe", CAPS_GRANTED | extra, FEATURES_ALL)
+        let state = h.attach(bindings)
+        let load = h.begin(SCOPE_GLOBAL, true, [])
+        let allowed = extra == audit
+        let expected = if allowed { STATUS_OK } else { STATUS_MISSING_CAPABILITY }
+        for event in [EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED] {
+            for priority in [PRIORITY_NORMAL, PRIORITY_OBSERVE] {
+                check(h.dispatch(FN_EVENT_SUBSCRIBE, load, [u64(event), u64(priority), ptr]) == expected, "only action_audit sees records, even at observe priority")
+            }
+        }
+        if allowed {
+            check(h.dispatch(FN_EVENT_SUBSCRIBE, load, [u64(EVENT_PLAYER_MINED), u64(PRIORITY_NORMAL), ptr]) == STATUS_MISSING_CAPABILITY, "audit cannot queue mining")
+        }
+        if let registered = collect_effects(state, true).load {
+            check(registered.events.contains(EVENT_ITEM_PICKUP_COMMITTED) == allowed, "no denied record listener")
+        } else { check(not allowed, "missing audit subscriptions") }
+        h.end()
+    }
     let pre = u64(EVENT_PLAYER_BREAK_CHECK)
     let normal = u64(PRIORITY_NORMAL)
     for (extra, controls, mines) in [(0u64, false, false), (1u64 << u64(CAP_MINE_AS_PLAYER), false, true), (1u64 << u64(CAP_PROTECT_MINING), true, false)] {
@@ -2423,6 +2450,66 @@ fn reenter(at: u64, n: u32) -> i32 {
     }
 }
 
+struct LegacyHost {
+    bind: extern "C" fn(*const u64) -> i32
+    table: u64
+}
+
+const LEGACY_HOST_SIZE: u32 = 88
+extern "C" fn cx_plugin_bind(descriptor: *const u8) -> i32
+
+@export_c("calcite_test_bind_legacy_host", host: true)
+fn bind_legacy_host(host: *const u64) -> i32 {
+    unsafe {
+        let state = Global<LegacyHost>.take()!
+        let address: [u64; 1] = [state.table]
+        let words = address.as_ptr().cast<*u64>().read()
+        for i in 0usize..usize(LEGACY_HOST_SIZE / 8) { words.add(i).write(host.add(i).read()) }
+        words.cast<u32>().add(1).write(LEGACY_HOST_SIZE)
+        return (state.bind)(words)
+    }
+}
+
+fn legacy_native_report(scratch: String, demo: String) {
+    let file = join(scratch.copy(), "legacy-report.{native_ext()}")
+    copy(demo, file.copy())!
+    let host_words = Box([0u64; 11])
+    let (guest, entry, bound_table) = unsafe {
+        let lib = CLibrary.open(file)!
+        let info = lib.symbol("calx_plugin_info").to_fn<extern "C" fn() -> *const u64>()()
+        var proxy: [u64; 8] = [0; 8]
+        for i in 0..proxy.len() { proxy[i] = info.add(i).read() }
+        let bind = info.add(7).cast<extern "C" fn(*const u64) -> i32>().read()
+        let ptr = host_words.into_ptr()
+        Global<LegacyHost>.put(LegacyHost { bind: bind, table: u64(ptr.addr()) })
+        let intercept: extern "C" fn(*const u64) -> i32 = bind_legacy_host
+        proxy[7] = u64(intercept.addr())
+        check(cx_plugin_bind(proxy.as_ptr().cast<u8>()) == 0, "bind the native guest without the raw frame callback")
+        if let unused = Global<LegacyHost>.take() {
+            _ = unused
+            panic("the legacy host bind was bypassed")
+        }
+        lib.symbol("calx_init").to_fn<extern "C" fn()>()()
+        let on_call = u64(lib.symbol("calcite_v1_on_call").addr())
+        (lib, on_call, ptr.to_box())
+    }
+    let (queue, writer) = ReportQueue.start(join(scratch, "legacy-reports"))
+    var guard = Guard.new("legacy", Budgets {}, 5, 60)!
+    guard.reports_out = some(queue.copy())
+    let fault = guard.run("legacy call", Budget.Load, true, || run_call(entry, 0, 4, 9, 0)).fault!
+    check(fault.kind == FaultKind.Panicked and fault.message.contains("index 9"), "legacy native panic was not contained: {fault.message}")
+    queue.value.flush()
+    let report = read_text(fault.report!)!!
+    check(report.contains("\n\tat ") and report.contains(".on_call"), "legacy native panic report lost the guest trace: {report}")
+    queue.value.stop()
+    writer.join()
+    unsafe {
+        _ = guest.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>()()
+        guest.close()
+    }
+    _ = bound_table
+}
+
 const SPIN_BODY: str = #"
     var i: u64 = 0
     loop {
@@ -3609,6 +3696,7 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     let again = compile(demo_request)!
     check(again.cached and again.is_safe_only(), "an unchanged source plugin retains its safe build")
     concurrent_slots(scratch.copy(), again.library_path())
+    legacy_native_report(scratch.copy(), again.library_path())
     native_aliases(scratch.copy(), again.library_path())
 
     // A bundle and a loose library made from demo's build load in parallel, in ID order.

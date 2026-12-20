@@ -79,6 +79,10 @@ permissions = "ranks"
 
 `calcite.properties` 中的 `plugin-auth-timeout-ticks` 默认为 100 个刻（20 TPS 时为五秒）。延期不会延长正常的登录期限。
 
+如果已通过验证的本地玩家因白名单限制而无法加入，Calcite 可以向控制台和有权添加玩家的用户提示 `/whitelist add .Guest#0123456789abcdef`。点击提示会填入命令，请核对名称后再发送。常规权限检查和 `command_preprocess` 仍然生效。批准后，请玩家重新连接。
+
+申请使用的名称必须以 `.` 开头，后接 1 至 15 个 ASCII 字母、数字、下划线或连字符。内存中最多保留 64 个申请，每个申请有效期为五分钟。后缀标识单次申请。`/whitelist add .Guest` 也可以指定唯一匹配的有效申请或已连接且通过验证的访客。仅有缓存的名称无法获批。`/whitelist remove .Guest` 匹配白名单中的完整名称，忽略大小写，按字面匹配标点符号。匹配到多个名称时命令会失败。
+
 只有已通过验证且没有 Java 聊天会话的本地桥接程序才能通过 `calcite:local_chat_v1` 发送非空白的 UTF-8 纯文本（1–256 个 UTF-16 代码单元）。它不能指定命令、发送者或签名。消息仍会经过常规的聊天拒绝检查、过滤、`player_chat` 和反垃圾消息检查。转发的聊天默认带有 `[桥接]` 标记（在 `calcite.properties` 中设置 `local-identity-chat-tag=false` 可隐藏），不附带 Java 玩家签名。
 
 ## 权限检查 {#permission-checks}
@@ -410,7 +414,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | 提供者 | 功能 | 操作 | 覆盖范围 |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | 某个维度的区块生成，可整体接管或按阶段接管。见[世界生成](worldgen.md)。 |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。存储文件支持 `storage_file_read_at`、`storage_file_write_at` 和 `storage_file_size`。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | 某种生物的 AI，分为只读阶段和修改阶段，以及插件添加的 goal。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然生成器和特殊生成器。 |

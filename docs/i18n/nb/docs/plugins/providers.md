@@ -79,6 +79,10 @@ Kall [`auth_complete`](api/net.md#auth_complete) med `connection` før du return
 
 Standardverdien for `plugin-auth-timeout-ticks` i `calcite.properties` er 100 tick (fem sekunder ved 20 TPS). Utsettelse forlenger aldri den vanlige tidsfristen for innlogging.
 
+Hvis hvitelisten avviser en bekreftet lokal spiller, kan Calcite foreslå `/whitelist add .Guest#0123456789abcdef` i konsollen og for spillere med tillatelse til å legge til navn. Klikk for å fylle ut kommandoen, sjekk navnet og send den. Vanlige tillatelser og `command_preprocess` gjelder fortsatt. Be spilleren koble til på nytt etter godkjenning.
+
+Navnet i en forespørsel må begynne med `.` etterfulgt av 1–15 ASCII-bokstaver, sifre, understreker eller bindestreker. Opptil 64 forespørsler lagres i minnet i fem minutter hver. Endelsen identifiserer én forespørsel. `/whitelist add .Guest` godtar også en entydig, gyldig forespørsel eller en tilkoblet, bekreftet gjest. Et hurtigbufret navn alene er ikke nok. `/whitelist remove .Guest` sammenligner hele navnet på listen, inkludert tegnsetting, uten å skille mellom store og små bokstaver. Flere treff gjør at kommandoen mislykkes.
+
 Bare en autentisert lokal bro uten Java-chatøkt kan sende ikke-blank ren UTF-8-tekst på `calcite:local_chat_v1` (1–256 UTF-16-kodeenheter). Den kan ikke sende kommando, avsender eller signatur. Vanlige chatavslag, filtrering, `player_chat` og spamsjekker gjelder. Oversatt chat får `[Bro]`-merket som standard (sett `local-identity-chat-tag=false` i `calcite.properties` for å skjule det) og har ingen signatur fra en Java-spiller.
 
 ## Tilgangssjekker {#permission-checks}
@@ -408,7 +412,7 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 | Leverandør | Funksjon | Operasjoner | Hva de dekker |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | Generering av chunker i en dimensjon, samlet eller trinnvis. Se [Verdensgenerering](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Hvor chunkene i en verden lagres. Se [lagring av chunker](../../../../../docs/plugins/STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Hvor chunkene i en verden lagres. Lagerfiler støtter `storage_file_read_at`, `storage_file_write_at` og `storage_file_size`. Se [lagring av chunker](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | AI-en til en mobtype, med én fase som bare leser og én som kan endre, samt mål lagt til av plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Stisøk og nodekostnader for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturlig spawning og spesielle spawnere. |

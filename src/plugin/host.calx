@@ -16,8 +16,10 @@ import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
+import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
@@ -42,7 +44,7 @@ import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.abi_v1.{EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
@@ -637,6 +639,7 @@ pub fn player_slot_id(slot: u32) -> i32 {
 
 /// A player's own inventory as plugin calls see it, `PLAYER_SLOTS` stacks.
 pub struct PlayerItems {
+    pub display: (VirtualMenu, Shared<List<Tag?>>)? = none
     pub player: u64
     pub slots: List<Tag?>
 }
@@ -648,7 +651,30 @@ pub struct InventoryChange {
     pub stack: Tag?
 }
 
+/// A menu is bound to one session and one loaded instance. Only display
+/// slots are editable. Neither the cursor nor the player's bag is part of it.
+pub struct VirtualMenu {
+    pub owner: u32
+    pub epoch: u64
+    pub view: i64
+    pub key: i64
+    pub uuid: ProfileId
+    pub size: i32
+    pub revision: u64 = 0
+}
+
+pub enum VirtualMenuOp {
+    Open
+    Edit
+    Close
+}
+
 pub struct VirtualInventoryOpen {
+    pub op: VirtualMenuOp = VirtualMenuOp.Open
+    pub failed: bool = false
+    pub tracked: VirtualMenu? = none
+    pub creator: (u32, u64)? = none
+    pub uuid: ProfileId
     pub handle: AbiHandle
     pub player: u64
     pub menu: String
@@ -993,6 +1019,25 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
         let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
         if info.ty == "text" {
             fields.insert(name.copy(), try checked_message(tag, bindings.text_codecs))
+        } else if (call.event == EVENT_ITEM_DROP and name == "item") or (call.event == EVENT_CRAFT_ITEM and name == "result") {
+            // A no-op keeps the original. A changed craft can end up on the
+            // ground, including a partial shift-click's overflow.
+            if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
+            let codecs = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
+            let Tag.Compound(raw) = tag else fail STATUS_BAD_ARGUMENT
+            if let Tag.Compound(patch) = raw.find("components") {
+                for (key, _) in patch {
+                    if codecs.value.wire_only(key) { fail STATUS_BAD_ARGUMENT }
+                }
+            }
+            let stack = codecs.value.stack(tag, false) else fail STATUS_BAD_ARGUMENT
+            if strict_error(codecs.value, stack.copy()) != none or not stack.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) or not codecs.value.fits_in_save(stack, ENTITY_ITEM_DEPTH) {
+                fail STATUS_BAD_ARGUMENT
+            }
+            if let data = codecs.value.component(stack.copy(), String(CUSTOM_DATA)) {
+                if has_marker(data) { fail STATUS_BAD_ARGUMENT }
+            }
+            fields.insert(name.copy(), stack)
         } else if info.ty == "list:item" {
             // An unchanged spill keeps its own spawn semantics, even when it
             // contains a broken tool that cannot be spawned as a replacement.
@@ -1212,6 +1257,9 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
+    pub menu_owner: (u32, u64)? = none
+    pub menu_serial: i64 = 0
+    pub pending_views: Set<i64> = Set<i64>()
     // Only the plugin owning this top-level call can spend its queue budget.
     pub mining: (String, usize)? = none
     pub secondary_break: bool = false
@@ -1510,6 +1558,7 @@ pub struct CoreState {
     kept: List<u8> = List<u8>()
     kept_set: bool = false
     error: List<u8> = List<u8>()
+    storage_failure: String? = none
     // Each line logged: its level, its length as 4 bytes little-endian, then its UTF-8.
     logs: List<u8> = List<u8>()
     log_bytes: usize = 0
@@ -1605,6 +1654,7 @@ impl CoreState {
             self.kept_set = false
         }
         if not self.error.is_empty() { self.error.clear() }
+        self.storage_failure = none
         self.log_bytes = 0
         self.log_lines = 0
         // A `mob_ai` call draws from its own stream, apart from every vanilla one (CAL-1568).
@@ -2047,6 +2097,15 @@ impl CoreHost {
         return files
     }
 
+    fn storage_file_status(self, status: i32, failure: String?) -> i32 {
+        if let detail = failure {
+            var s = unsafe { state_at(self.state) }
+            s.value.storage_failure = some(detail.copy())
+            unsafe { _ = s.into_ptr() }
+        }
+        return status
+    }
+
     fn world_open_status(self, world: AbiHandle) -> i32 {
         var host = self
         var state = 0u32
@@ -2468,14 +2527,90 @@ impl CoreHost {
         return if inventory == handle { some(slots) } else { none }
     }
 
-    fn virtual_inventory(self, inventory: AbiHandle) -> List<Tag?>? {
+    fn menu_grant(self) -> (u32, u64, i64)? {
+        let s = unsafe { state_at(self.state) }
+        var grant: (u32, u64, i64)? = none
+        if let b = s.value.bindings {
+            if let (owner, epoch) = b.menu_owner {
+                if b.plugin == owner and b.menu_serial > 0 and not b.lent and not b.serving and b.subject == none and b.mob == none {
+                    grant = some((owner, epoch, b.menu_serial))
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return grant
+    }
+
+    fn menu_display(self, player: u64) -> (VirtualMenu, Shared<List<Tag?>>)? {
+        let s = unsafe { state_at(self.state) }
+        let inventories = if let b = s.value.bindings { b.inventories.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        let all = inventories else return none
+        for p in all.value {
+            if p.player == player { return p.display.copy() }
+        }
+        return none
+    }
+
+    fn queue_menu_change(self, player: AbiHandle, view: i64, op: VirtualMenuOp, out: mut AbiHandle) -> i32 {
+        if view <= 0 { return STATUS_BAD_ARGUMENT }
+        let (owner, epoch, _) = self.menu_grant() else return STATUS_DENIED
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let (menu, contents) = self.menu_display(player.raw) else return STATUS_STALE_HANDLE
+        if menu.view != view { return STATUS_STALE_HANDLE }
+        if menu.owner != owner { return STATUS_DENIED }
+        if menu.epoch != epoch { return STATUS_STALE_HANDLE }
         var s = unsafe { state_at(self.state) }
-        var found: List<Tag?>? = none
-        if s.value.effects != 0 {
+        // Earlier handlers may have staged an edit or close for this view
+        // since the display snapshot was taken.
+        var pending = if let b = s.value.bindings { b.pending_views.contains(view) } else { false }
+        var e = s.value.changes()
+        for change in e.value.virtual_inventories {
+            if let target = change.tracked {
+                if target.view == view {
+                    pending = true
+                    break
+                }
+            }
+        }
+        if pending { return leave(s, e, STATUS_CONFLICT) }
+        // Charge for a copy before exposing a writable buffer. Repeated writes
+        // still count against the ordinary inventory_set budget.
+        var slots = List<Tag?>()
+        var handle = AbiHandle { raw: 0 }
+        if op == VirtualMenuOp.Edit {
+            var bytes = List<u8>()
+            for item in contents.value {
+                if let stack = item {
+                    if let err(_) = stack.write_any(mut bytes) { return leave(s, e, STATUS_INTERNAL) }
+                }
+            }
+            if not s.value.reserve(bytes.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+            slots = contents.value.copy()
+            s.value.next_inventory = (s.value.next_inventory + 1) & INVENTORY_SERIAL_MASK
+            handle = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(s.value.next_inventory), u32.wrap(s.value.next_inventory >> 32))
+        } else if not s.value.reserve(0) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.virtual_inventories.push(VirtualInventoryOpen { op: op, tracked: some(menu), uuid: menu.uuid, handle: handle, player: player.raw, menu: String(), title: Component.empty(), slots: slots })
+        out = handle
+        return leave(s, e, STATUS_OK)
+    }
+
+    // Inspect just the requested display slot. Filling a chest one slot at a
+    // time must not clone all the previously supplied stacks on every write.
+    fn virtual_inventory(self, inventory: AbiHandle, read: u32? = none) -> (usize, usize, Tag?)? {
+        var s = unsafe { state_at(self.state) }
+        var found: (usize, usize, Tag?)? = none
+        if inventory.raw != 0 and s.value.effects != 0 {
             let e = s.value.changes()
-            for open in e.value.virtual_inventories {
-                if open.handle == inventory {
-                    found = some(open.slots.copy())
+            for n in 0..e.value.virtual_inventories.len() {
+                if e.value.virtual_inventories[n].handle == inventory {
+                    let size = e.value.virtual_inventories[n].slots.len()
+                    var item: Tag? = none
+                    if let slot = read {
+                        if usize(slot) < size { item = e.value.virtual_inventories[n].slots[usize(slot)].copy() }
+                    }
+                    found = some((n, size, item))
                     break
                 }
             }
@@ -3496,7 +3631,7 @@ impl HostV1 for CoreHost {
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
         if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
-        if let slots = self.virtual_inventory(inventory) { return i32.wrap(slots.len()) }
+        if let (_, size, _) = self.virtual_inventory(inventory) { return i32.wrap(size) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
     }
@@ -3515,9 +3650,9 @@ impl HostV1 for CoreHost {
             }
             unsafe { _ = s.into_ptr() }
             item
-        } else if let slots = self.virtual_inventory(inventory) {
-            if usize(slot) >= slots.len() { return STATUS_BAD_ARGUMENT }
-            slots[usize(slot)].copy()
+        } else if let (_, size, item) = self.virtual_inventory(inventory, some(slot)) {
+            if usize(slot) >= size { return STATUS_BAD_ARGUMENT }
+            item
         } else {
             let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
             var s = unsafe { state_at(self.state) }
@@ -3553,20 +3688,25 @@ impl HostV1 for CoreHost {
             e.value.container_slots.push((usize(slot), stack))
             return leave(s, e, STATUS_OK)
         }
-        if let slots = self.virtual_inventory(inventory) {
-            if usize(slot) >= slots.len() { return STATUS_BAD_ARGUMENT }
-            let (read, stack) = read_stack(item, self.item_codecs())
-            if read != STATUS_OK { return read }
-            var s = unsafe { state_at(self.state) }
-            if not s.value.reserve(item.len()) { return exhausted(s) }
-            var e = s.value.changes()
-            for open in mut e.value.virtual_inventories {
-                if open.handle == inventory {
-                    open.slots[usize(slot)] = stack
-                    break
-                }
+        if let (index, size, _) = self.virtual_inventory(inventory) {
+            let decoded: (i32, Tag?) = if usize(slot) >= size {
+                (STATUS_BAD_ARGUMENT, none)
+            } else {
+                read_stack(item, self.item_codecs())
             }
-            return leave(s, e, STATUS_OK)
+            let (read, stack) = decoded
+            var s = unsafe { state_at(self.state) }
+            var e = s.value.changes()
+            var status = read
+            if status == STATUS_OK and not s.value.reserve(item.len()) { status = STATUS_BUDGET_EXCEEDED }
+            if status == STATUS_OK {
+                e.value.virtual_inventories[index].slots[usize(slot)] = stack
+            } else {
+                // A plugin can handle a write error and still return success.
+                // Discard the whole tracked edit even in that case.
+                e.value.virtual_inventories[index].failed = true
+            }
+            return leave(s, e, status)
         }
         let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
@@ -3603,7 +3743,7 @@ impl HostV1 for CoreHost {
         let ok(component) = Component.read(mut reader) else return STATUS_BAD_ARGUMENT
         var s = unsafe { state_at(self.state) }
         if let event = s.value.event() {
-            if event.event == EVENT_CONTAINER_OPEN {
+            if event.event == EVENT_CONTAINER_OPEN or event.event == EVENT_CONTAINER_CLOSE {
                 unsafe { _ = s.into_ptr() }
                 return STATUS_DENIED
             }
@@ -3614,8 +3754,41 @@ impl HostV1 for CoreHost {
         var slots = List<Tag?>()
         for _ in 0..size { slots.push(none) }
         var e = s.value.changes()
-        e.value.virtual_inventories.push(VirtualInventoryOpen { handle: out, player: player.raw, menu: name, title: component, slots: slots })
+        let creator = if let b = s.value.bindings { b.menu_owner } else { none }
+        let uuid = ProfileId { most: i64.wrap(p.info.uuid_most), least: i64.wrap(p.info.uuid_least) }
+        e.value.virtual_inventories.push(VirtualInventoryOpen { handle: out, player: player.raw, menu: name, title: component, slots: slots, creator: creator, uuid: uuid })
         return leave(s, e, STATUS_OK)
+    }
+
+    // Allocate a view in the deterministic range assigned to this call.
+    // Inventory handles are short-lived, random and unsuitable for replay.
+    fn inventory_track_virtual(mut self, ctx: CtxToken, inventory: AbiHandle, key: i64, out: mut i64) -> i32 {
+        if key < 0 { return STATUS_BAD_ARGUMENT }
+        let (owner, epoch, serial) = self.menu_grant() else return STATUS_DENIED
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        for i in 0..e.value.virtual_inventories.len() {
+            if e.value.virtual_inventories[i].handle != inventory { continue }
+            if e.value.virtual_inventories[i].op != VirtualMenuOp.Open or e.value.virtual_inventories[i].creator != some((owner, epoch)) {
+                return leave(s, e, STATUS_DENIED)
+            }
+            if e.value.virtual_inventories[i].tracked != none { return leave(s, e, STATUS_CONFLICT) }
+            if i >= 65535 { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+            out = serial + i64.wrap(i) + 1
+            let tracked = VirtualMenu { owner: owner, epoch: epoch, view: out, key: key, uuid: e.value.virtual_inventories[i].uuid, size: i32.wrap(e.value.virtual_inventories[i].slots.len()) }
+            e.value.virtual_inventories[i].tracked = some(tracked)
+            return leave(s, e, STATUS_OK)
+        }
+        return leave(s, e, STATUS_STALE_HANDLE)
+    }
+
+    fn inventory_edit_virtual(mut self, ctx: CtxToken, player: AbiHandle, view: i64, out: mut AbiHandle) -> i32 {
+        return self.queue_menu_change(player, view, VirtualMenuOp.Edit, mut out)
+    }
+
+    fn inventory_close_virtual(mut self, ctx: CtxToken, player: AbiHandle, view: i64) -> i32 {
+        var unused = AbiHandle { raw: 0 }
+        return self.queue_menu_change(player, view, VirtualMenuOp.Close, mut unused)
     }
 
     // `ItemStack.CODEC` reads the stack and `validateStrict` checks it, as an item argument's
@@ -5260,8 +5433,13 @@ impl HostV1 for CoreHost {
     }
 
     fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
+        if event == EVENT_VIRTUAL_MENU and self.has_capability(ctx, CAP_VIRTUAL) == 0 { return STATUS_MISSING_CAPABILITY }
         if event == EVENT_PLAYER_BREAK_CHECK and priority < PRIORITY_OBSERVE and self.has_capability(ctx, CAP_PROTECT_MINING) == 0 {
             return STATUS_MISSING_CAPABILITY
+        }
+        if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED {
+            // Observers also receive the full record.
+            if self.has_capability(ctx, CAP_ACTION_AUDIT) == 0 { return STATUS_MISSING_CAPABILITY }
         }
         if event == EVENT_PLAYER_MINED or event == EVENT_PLAYER_BREAK_RESULT {
             if self.has_capability(ctx, CAP_MINE_AS_PLAYER) == 0 { return STATUS_MISSING_CAPABILITY }
@@ -5306,7 +5484,7 @@ impl HostV1 for CoreHost {
         var writable: bool? = none
         if let b = s.value.bindings {
             if let ev = b.event {
-                writable = some(ev.writable and (ev.event != EVENT_PLAYER_BREAK_CHECK or cancelled))
+                writable = some(ev.writable and (cancelled or (ev.event != EVENT_PLAYER_BREAK_CHECK and ev.event != EVENT_BLOCK_BREAK_CHECK)))
             }
         }
         let can_write = writable else {
@@ -6572,8 +6750,12 @@ impl HostV1 for CoreHost {
         let live = s.value.live
         let query = if let b = s.value.bindings { b.query_service } else { false }
         var preflight = false
+        var audit = false
         if let b = s.value.bindings {
-            if let ev = b.event { preflight = ev.event == EVENT_PLAYER_BREAK_CHECK }
+            if let ev = b.event {
+                preflight = ev.event == EVENT_PLAYER_BREAK_CHECK or ev.event == EVENT_BLOCK_BREAK_CHECK
+                audit = ev.event == EVENT_BLOCK_BREAK_CHECK or ev.event == EVENT_BLOCK_BREAK_COMMITTED or ev.event == EVENT_ITEM_PICKUP_COMMITTED
+            }
         }
         unsafe {
             _ = s.into_ptr()
@@ -6581,7 +6763,7 @@ impl HostV1 for CoreHost {
         if live == 0 or ctx.raw != live {
             return none
         }
-        return some(Invocation { token: ctx, granted: self.granted, features: self.features, query: query, break_check: preflight })
+        return some(Invocation { token: ctx, granted: self.granted, features: self.features, query: query, break_check: preflight, audit: audit })
     }
 
     fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
@@ -6697,35 +6879,88 @@ impl HostV1 for CoreHost {
 
     fn storage_file_read(mut self, ctx: CtxToken, store: u64, name: String, out: mut List<u8>) -> i32 {
         return match self.storage_files(ctx, store) {
-            ok(files) => files.read(name, mut out),
+            ok(grant) => {
+                var files = grant
+                let status = files.read(name, mut out)
+                self.storage_file_status(status, files.failure)
+            },
             err(status) => status,
         }
     }
 
     fn storage_file_replace(mut self, ctx: CtxToken, store: u64, name: String, data: List<u8>) -> i32 {
         return match self.storage_files(ctx, store) {
-            ok(files) => files.replace(name, data),
+            ok(grant) => {
+                var files = grant
+                let status = files.replace(name, data)
+                self.storage_file_status(status, files.failure)
+            },
             err(status) => status,
         }
     }
 
     fn storage_file_rename(mut self, ctx: CtxToken, store: u64, from: String, to: String) -> i32 {
         return match self.storage_files(ctx, store) {
-            ok(files) => files.rename(from, to),
+            ok(grant) => {
+                var files = grant
+                let status = files.rename(from, to)
+                self.storage_file_status(status, files.failure)
+            },
             err(status) => status,
         }
     }
 
     fn storage_file_remove(mut self, ctx: CtxToken, store: u64, name: String) -> i32 {
         return match self.storage_files(ctx, store) {
-            ok(files) => files.remove(name),
+            ok(grant) => {
+                var files = grant
+                let status = files.remove(name)
+                self.storage_file_status(status, files.failure)
+            },
             err(status) => status,
         }
     }
 
     fn storage_file_sync(mut self, ctx: CtxToken, store: u64, name: String) -> i32 {
         return match self.storage_files(ctx, store) {
-            ok(files) => files.sync(name),
+            ok(grant) => {
+                var files = grant
+                let status = files.sync(name)
+                self.storage_file_status(status, files.failure)
+            },
+            err(status) => status,
+        }
+    }
+
+    fn storage_file_read_at(mut self, ctx: CtxToken, store: u64, name: String, offset: u64, len: u32, out: mut List<u8>) -> i32 {
+        return match self.storage_files(ctx, store) {
+            ok(grant) => {
+                var files = grant
+                let status = files.read_at(name, offset, usize(len), mut out)
+                self.storage_file_status(status, files.failure)
+            },
+            err(status) => status,
+        }
+    }
+
+    fn storage_file_write_at(mut self, ctx: CtxToken, store: u64, name: String, offset: u64, data: List<u8>) -> i32 {
+        return match self.storage_files(ctx, store) {
+            ok(grant) => {
+                var files = grant
+                let status = files.write_at(name, offset, data)
+                self.storage_file_status(status, files.failure)
+            },
+            err(status) => status,
+        }
+    }
+
+    fn storage_file_size(mut self, ctx: CtxToken, store: u64, name: String, out: mut u64) -> i32 {
+        return match self.storage_files(ctx, store) {
+            ok(grant) => {
+                var files = grant
+                let status = files.size(name, mut out)
+                self.storage_file_status(status, files.failure)
+            },
             err(status) => status,
         }
     }
@@ -6901,6 +7136,10 @@ impl HostBox {
     /// The last call's output.
     pub fn output(self) -> List<u8> {
         return self.state.value.output()
+    }
+
+    pub fn storage_failure(self) -> String? {
+        return self.state.value.storage_failure.copy()
     }
 
     /// The lines logged since this was last asked.
