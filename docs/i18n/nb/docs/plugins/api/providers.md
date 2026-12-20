@@ -161,7 +161,7 @@ Tilbud fra landsbyboere og omreisende handelsmenn.
 
 ## auth
 
-Egendefinert identitet bare ved direkte innlogging i offline-modus. Krever rettighetene providers og auth. Én plugin kan reservere hele leverandøren i erstatningsmodus. En ny registrering gir konflikt. Mojang-autentisering og videresending via Velocity kaller den aldri. Profilen går gjennom serverens vanlige adgangskontroller.
+Én plugin med `providers` og `auth` kan registrere seg for denne leverandøren i erstatningsmodus. Et tomt mål eller `*` håndterer bare direkte innlogginger i offline-modus. For lokale identiteter registrerer du `local:identity`. Serveren må kjøre i online-modus uten Velocity-videresending, stole på pluginen og oppgi den i `local-identity-provider`. Vanlige Java-innlogginger bruker fortsatt Mojang-autentisering i online-modus. Vanlige adgangskontroller gjelder.
 
 | ID | Siden | Kontekst | Funksjon | Eksklusiv |
 | --- | --- | --- | --- | --- |
@@ -169,7 +169,7 @@ Egendefinert identitet bare ved direkte innlogging i offline-modus. Krever retti
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | En klient logger inn direkte i offline-modus. | Operasjons-ID-en som en u32 i little-endian-format, deretter en navnløs NBT-compound med `connection` og `token` (long) samt `name` og `address` (strenger). | Avgjør innloggingen med `auth_complete` i dette kallet, eller returner 1 og fullfør senere fra en global callback med tokenet. Ellers avvises innloggingen når kallet returnerer. |
+| `login` | 0 | En direkte innlogging i offline-modus eller en forespørsel om lokal identitet. Det siste krever et navn som starter med punktum, og en tilkobling fra `127.0.0.1` eller den IPv4-tilordnede formen av adressen. | Operasjons-ID-en som en u32 i little-endian-format, deretter en navnløs NBT-compound med `connection` og `token` (long) samt `name` og `address` (strenger). En lokal forespørsel legger til `bridge` (byte 1), `bridge_id` (hello-UUID som streng) og `peer_port` (TCP-kildeport, int). | Avgjør innloggingen med `auth_complete` i dette kallet, eller returner 1 og fullfør senere fra en global callback med tokenet. Ellers avvises innloggingen når kallet returnerer. For en lokal identitet kontrollerer du navn, forespørsels-ID og port én gang mot en aktiv økt. Returner samme navn og en stabil UUID der de øvre 64 bitene er null og de nedre 64 bitene inneholder en konto-ID som ikke er null. |
 
 ## permissions
 
