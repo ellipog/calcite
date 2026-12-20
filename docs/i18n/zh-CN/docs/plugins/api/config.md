@@ -15,7 +15,7 @@ description: calcite_v1 的配置函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 88 | 1.0 | region, global | 无 | `core` | 不绑定协议版本 |
+| 88 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_config_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

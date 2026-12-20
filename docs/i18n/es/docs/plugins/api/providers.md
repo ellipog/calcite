@@ -161,7 +161,7 @@ Ofertas de aldeanos y comerciantes ambulantes.
 
 ## auth
 
-Identidad personalizada solo para inicios de sesión directos en modo sin conexión, con las capacidades `providers` y `auth`. Un solo complemento puede reclamar todo el proveedor en modo de sustitución. La autenticación de Mojang y el reenvío de Velocity no lo invocan. El perfil pasa por las comprobaciones de admisión habituales.
+Un solo complemento con `providers` y `auth` puede reclamar este proveedor en modo de sustitución. Un destino vacío o `*` solo cubre inicios directos sin conexión. Para las identidades locales, reclama `local:identity`. El servidor debe funcionar en modo en línea sin reenvío de Velocity, confiar en el complemento e indicar su ID en `local-identity-provider`. Los inicios normales de Java en línea siguen usando la autenticación de Mojang. Se aplican las comprobaciones de admisión habituales.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -169,7 +169,7 @@ Identidad personalizada solo para inicios de sesión directos en modo sin conexi
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` y `token` (long), `name` y `address` (cadenas). | Decide con `auth_complete` en esta llamada o devuelve 1 y completa el inicio de sesión más tarde desde un callback global con el token. Volver sin hacer ninguna de las dos cosas rechaza el inicio de sesión. |
+| `login` | 0 | Inicio de sesión directo sin conexión o solicitud de identidad local. Esta última requiere un nombre que empiece por un punto y una conexión desde `127.0.0.1` o su forma IPv4 mapeada en IPv6. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` y `token` (long), `name` y `address` (cadenas). Una solicitud local añade `bridge` (byte 1), `bridge_id` (UUID del saludo como cadena) y `peer_port` (puerto TCP de origen, int). | Decide con `auth_complete` en esta llamada o devuelve 1 y completa el inicio de sesión más tarde desde un callback global con el token. Volver sin hacer ninguna de las dos cosas rechaza el inicio de sesión. Para una identidad local, comprueba el nombre, el ID de solicitud y el puerto una sola vez con una sesión activa. Devuelve el mismo nombre y un UUID estable con los 64 bits superiores a cero y un ID de cuenta distinto de cero en los 64 bits inferiores. |
 
 ## permissions
 

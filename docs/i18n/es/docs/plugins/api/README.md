@@ -7,7 +7,7 @@ description: La ABI de plugins calcite_v1, generada a partir de su única defini
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.1, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.4, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -167,6 +167,10 @@ El plugin solicita capacidades en `plugin.toml`. Las que se conceden al solicita
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
 | `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Requiere un permiso explícito, incluso para plugins de confianza. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
+| `moderation` | 20 | no | Lee, crea y elimina condicionalmente vetos de jugadores. |
+| `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. |
+| `protect_mining` | 22 | no | Veta la extracción antes de retirar el bloque. Requiere permiso explícito del operador, incluso para los plugins de confianza. |
+| `action_audit` | 23 | no | Consultar datos de entidades de bloque e inventarios en los registros de acciones y vetar la minería antes de simularla. Incluso los plugins de confianza requieren una concesión explícita. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -180,20 +184,22 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
+| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
+| `mine_as_player` | `try_break_as_player` |
 
 ## Exportaciones {#exports}
 

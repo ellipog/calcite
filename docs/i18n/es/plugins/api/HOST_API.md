@@ -81,7 +81,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-De las 19 capacidades, 9 se conceden al solicitarlas, como `files`. Las otras 10, como `providers`, `console` o `net_http`, además requieren que el operador las conceda en `plugins/capabilities.toml`:
+De las 21 capacidades, 9 se conceden al solicitarlas, como `files`. Las otras 12, como `providers`, `console` o `net_http`, además requieren que el operador las conceda en `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]

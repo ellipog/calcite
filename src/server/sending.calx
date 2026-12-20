@@ -48,6 +48,49 @@ import world.pos.{BlockPos, ChunkPos}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
+/// Appends `src` bytes onto `dst` using a single `memcpy`.
+pub fn append_raw_bytes(dst: mut List<u8>, src: List<u8>) {
+    let n = src.len()
+    if n == 0usize {
+        return
+    }
+    let cur = dst.len()
+    dst.reserve(cur + n)
+    unsafe {
+        _ = memcpy(dst.as_mut_ptr().add(cur), src.as_ptr(), n)
+        dst.set_len(cur + n)
+    }
+}
+
+pub fn append_fast_raw(dst: mut List<u8>, gated: bool, src: List<u8>) {
+    append_fast_raw_slice(mut dst, gated, src, 0usize, src.len())
+}
+
+pub fn append_fast_raw_slice(dst: mut List<u8>, gated: bool, src: List<u8>, off: usize, n: usize) {
+    if n == 0usize {
+        return
+    }
+    if gated and dst.is_empty() {
+        dst.reserve(5usize + n)
+        dst.push(0u8)
+        dst.push(0u8)
+        dst.push(0u8)
+        dst.push(0u8)
+        dst.push(DATA)
+        unsafe {
+            _ = memcpy(dst.as_mut_ptr().add(5usize), src.as_ptr().add(off), n)
+            dst.set_len(5usize + n)
+        }
+        return
+    }
+    let cur = dst.len()
+    dst.reserve(cur + n)
+    unsafe {
+        _ = memcpy(dst.as_mut_ptr().add(cur), src.as_ptr().add(off), n)
+        dst.set_len(cur + n)
+    }
+}
+
 /// What a chunk's packet hides of its blocks (D2490): the level's anti-xray, and the chunks west,
 /// east, north and south of it as they were when it was queued, none where one isn't held, which
 /// tell whether the blocks at its sides are covered. With the anti-xray's `near`: their light
@@ -637,6 +680,10 @@ impl Outbox {
         self.push_step(Step.Compress(threshold))
     }
 
+    pub fn compression(self) -> i32 {
+        return self.effective_threshold
+    }
+
     /// Encrypts what's queued after this, with per-direction keys and IVs.
     pub fn start_encryption(mut self, out_key: List<u8>, out_iv: List<u8>, in_key: List<u8>, in_iv: List<u8>) {
         var cipher = out_key.copy()
@@ -707,6 +754,19 @@ impl Outbox {
         return self.encoder != none and not self.has_steps() and not self.has_raw()
     }
 
+    /// Whether what's queued is purely pre-framed inline wire bytes with no deferred steps,
+    /// close, or immediate flush request, so it can stay buffered until the tick-end flush.
+    pub fn deferrable_raw(self) -> bool {
+        return not self.has_steps() and not self.ending and not self.now
+    }
+
+    /// Returns `(can_fast_append, is_idle_only, effective_threshold, is_gated)` for `Network.fast_send`.
+    pub fn is_fast_plain(self) -> (bool, bool, i32, bool) {
+        let can_append = not self.ending and not self.ended and not self.effective_encrypted
+        let idle_only = can_append and self.encoder != none and not self.has_steps() and not self.has_raw() and not self.now
+        return (can_append, idle_only, self.effective_threshold, self.gated)
+    }
+
     fn raw_payload_len(self) -> usize {
         if self.raw_gated {
             return if self.raw_buf.len() > 5usize { self.raw_buf.len() - 5usize } else { 0usize }
@@ -727,6 +787,27 @@ impl Outbox {
             self.raw_buf.push(DATA)
             self.raw_gated = true
         }
+    }
+
+    pub fn push_preframed_wire_slice(mut self, framed: List<u8>, start: usize, threshold: i32) -> bool {
+        let norm = if threshold < 0 { -1 } else { threshold }
+        if self.ending or self.ended or self.effective_encrypted or self.effective_threshold != norm {
+            return false
+        }
+        if start >= framed.len() {
+            return true
+        }
+        self.ensure_raw_header()
+        let n = framed.len() - start
+        if n > 0usize {
+            let cur = self.raw_buf.len()
+            self.raw_buf.reserve(cur + n)
+            unsafe {
+                _ = memcpy(self.raw_buf.as_mut_ptr().add(cur), framed.as_ptr().add(start), n)
+                self.raw_buf.set_len(cur + n)
+            }
+        }
+        return true
     }
 
     /// Appends already-framed wire bytes (plain or pre-compressed) directly when this outbox is
@@ -1603,6 +1684,26 @@ impl Sending {
                 }
             }
             self.write_data_record(conn, payload[start..pos], link)
+        }
+    }
+
+    pub fn write_fast_raw(mut self, conn: Conn, raw_buf: mut List<u8>, gated: bool, link: Link) {
+        if raw_buf.is_empty() {
+            return
+        }
+        if not gated {
+            link.write(conn, raw_buf)
+            return
+        }
+        if raw_buf.len() <= 5usize {
+            return
+        }
+        if raw_buf.len() < DATA_SPLIT {
+            let n = u32.wrap(raw_buf.len() - 4usize)
+            set_u32_be(mut raw_buf, 0, n)
+            link.write(conn, raw_buf)
+        } else {
+            self.write_preframed_records(conn, raw_buf[5..], link)
         }
     }
 

@@ -5,11 +5,14 @@ import java.uuid.{Uuid}
 import plugin.abi_v1.{
     AbiHandle, CAPS_GRANTED, CAP_MESSAGING, CtxToken, FEATURES_ALL, FEATURE_PLUGIN_EVENTS, FEATURE_SERVICES, FN_SERVICE_EXPORT,
     FN_SERVICE_LOOKUP, HANDLE_SERVICE, HostV1, Memory, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT,
-    STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK,
+    STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK,
     STATUS_STALE_CONTEXT, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, dispatch,
 }
-import plugin.service_host.{ServiceHost, World}
+import plugin.async_io.{IoTape, MemoryTape}
+import plugin.service_host.{LiveInputs, ServiceHost, World}
+import server.link.{Link}
 import std.bytes
+import std.net.{Net}
 
 struct EmptyWorld {}
 
@@ -89,7 +92,7 @@ fn invoke(h: ServiceHost, ctx: CtxToken, id: u32, fields: List<String>, want: i3
 
 fn publish(h: mut ServiceHost, ctx: CtxToken, name: str, version: str, want: i32) -> u64 {
     let raw = invoke(h, ctx, FN_SERVICE_EXPORT, [String(name), String(version)], want)
-    if want == STATUS_OK or want == STATUS_CONFLICT {
+    if want == STATUS_OK or want == STATUS_CONFLICT or want == STATUS_DENIED {
         var handle = AbiHandle { raw: 0 }
         if h.service_export(ctx, String(name), String(version), mut handle) != want or handle.raw != raw {
             panic("live export differs from dispatch")
@@ -102,7 +105,56 @@ fn lookup(h: ServiceHost, ctx: CtxToken, provider: str, req: str, want: i32) -> 
     return invoke(h, ctx, FN_SERVICE_LOOKUP, [String(provider), String("homes.count"), String(req)], want)
 }
 
+fn check_exports<T: IoTape>(tape: T, replay: bool, permitted: bool) {
+    var h = ServiceHost.new(String("service-test"), String("service-test/plugins"), 1, replay or tape.tape_replays(), EmptyWorld {}, live_services: tape.allows_live_services())
+    for id in ["alpha", "reader"] {
+        _ = h.add_plugin(String(id), "service-test/plugins/{id}", CAPS_GRANTED)
+    }
+    let reader = h.begin(String("reader"), SCOPE_GLOBAL, none, false, [])
+    let load = h.begin(String("alpha"), SCOPE_GLOBAL, none, true, [])
+    for bad in ["live:", "live:live:homes.count", "live:homes..count", "other:homes.count"] {
+        _ = publish(mut h, load, bad, "1", STATUS_BAD_ARGUMENT)
+    }
+    _ = publish(mut h, load, "live:homes.count", "bad", STATUS_BAD_ARGUMENT)
+    let ticket = publish(mut h, load, "live:homes.count", "1.3.2", if permitted { STATUS_OK } else { STATUS_DENIED })
+    _ = lookup(h, reader, "alpha", "*", STATUS_NOT_FOUND)
+    let stable = publish(mut h, load, "stable", "1.0.0", STATUS_OK)
+    if permitted {
+        _ = publish(mut h, load, "homes.count", "1", STATUS_CONFLICT)
+        _ = publish(mut h, load, "live:homes.count", "1", STATUS_CONFLICT)
+        _ = publish(mut h, load, "live:stable", "1", STATUS_CONFLICT)
+    }
+    _ = h.end(load)
+    assert(lookup(h, reader, "alpha", "^1.0", if permitted { STATUS_OK } else { STATUS_NOT_FOUND }) == ticket)
+    _ = invoke(h, reader, FN_SERVICE_LOOKUP, [String("alpha"), String("live:homes.count"), String("*")], STATUS_BAD_ARGUMENT)
+    assert(invoke(h, reader, FN_SERVICE_LOOKUP, [String("alpha"), String("stable"), String("*")], STATUS_OK) == stable)
+    if not permitted {
+        // A refused optional export leaves the ordinary name and load usable.
+        let next = h.begin(String("alpha"), SCOPE_GLOBAL, none, true, [])
+        let normal = publish(mut h, next, "homes.count", "1.0.0", STATUS_OK)
+        _ = h.end(next)
+        assert(lookup(h, reader, "alpha", "*", STATUS_OK) == normal)
+    }
+    _ = h.end(reader)
+    h.stop()
+}
+
+fn live_exports() {
+    let net = Net.new()!
+    let live = Link.live(net)
+    check_exports(live, false, true)
+    check_exports(live, true, false)
+    var recording = Link.record(net)
+    check_exports(recording, false, false)
+    let replay = Link.replay(recording.take_log())!
+    check_exports(replay, false, false)
+    check_exports(MemoryTape.recording(), false, false)
+    check_exports(MemoryTape.replaying([]), false, false)
+    check_exports(LiveInputs {}, false, false)
+}
+
 pub fn main() {
+    live_exports()
     var h = ServiceHost.new(String("service-test"), String("service-test/plugins"), 1, false, EmptyWorld {})
     for id in ["alpha", "beta", "reader"] {
         _ = h.add_plugin(String(id), "service-test/plugins/{id}", CAPS_GRANTED)
@@ -110,6 +162,7 @@ pub fn main() {
     let reader = h.begin(String("reader"), SCOPE_REGION, some(1), false, [])
     let load = h.begin(String("alpha"), SCOPE_GLOBAL, none, true, [])
     let other = h.begin(String("beta"), SCOPE_GLOBAL, none, true, [])
+    _ = publish(mut h, load, "live:homes.count", "1", STATUS_DENIED)
     // A host offers services and `plugin_events` by default.
     if h.has_feature(reader, FEATURE_SERVICES) != 1 or h.has_feature(reader, FEATURE_PLUGIN_EVENTS) != 1 {
         panic("default features: services {h.has_feature(reader, FEATURE_SERVICES)}, plugin_events {h.has_feature(reader, FEATURE_PLUGIN_EVENTS)}")

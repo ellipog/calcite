@@ -36,7 +36,7 @@ import server.config.{CalciteConfig}
 import server.configuration.{Configuration}
 import server.console.{ConsoleInput, is_stop}
 import server.crash.{system_details}
-import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
+import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, cold_upgrade_line, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
 import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_made_executable, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, restart_stores, restart_why_flush_failed, restart_why_flush_late, updater_handoff_forwarding}
 import server.proxy.{Offer, split_offers}
 import server.start_pulse.{StartPulse}
@@ -195,6 +195,7 @@ pub const CONSOLE_CHANNEL: str = "-Dcalcite.consoleChannel="
 /// How a supervisor names the channel its hang guard asks a hung server what its chunk generators
 /// are working on (CAL-1958), its number after it: a `-D` setting too, for the same reason.
 pub const HANG_DIAG_CHANNEL: str = "-Dcalcite.hangDiag="
+pub const SUPERVISOR_COLD_UPGRADE: str = "-Dcalcite.supervisorColdUpgrade=true"
 
 /// What a server needs to restart: the program it was started as, at the path it was started
 /// from, its arguments without a handoff's, the port it listens on, its world's folder, whose
@@ -241,6 +242,9 @@ pub struct Restarter {
     // when it stops. `report_before` and `report_after` are the report's details that don't
     // change as it runs, `Player Count` between them.
     gated: bool = false
+    supervisor_cold_upgrade: bool = false
+    gate_socket_arg: String? = none
+    gate_port_arg: String? = none
     /// The console channel a supervisor started this server with, `-Dcalcite.consoleChannel=FD`,
     /// -1 for none: the console tells it of a stop typed (CAL-1756), and each restart hands it on.
     /// Only with `--gated`, as a supervisor starts a server and a restart starts its next one, so a
@@ -582,6 +586,22 @@ impl Restarter {
             if a == "--gated" {
                 supervised = true
             }
+            if a == SUPERVISOR_COLD_UPGRADE {
+                r.supervisor_cold_upgrade = true
+                i += 1
+                continue
+            }
+            if a == "--gate-socket" or a == "--gate-port" {
+                if i + 1 < arguments.len() {
+                    if a == "--gate-socket" {
+                        r.gate_socket_arg = some(arguments[i + 1].copy())
+                    } else {
+                        r.gate_port_arg = some(arguments[i + 1].copy())
+                    }
+                }
+                i += 2
+                continue
+            }
             if a == "--handoff" or a == "--holder" or a == "--program" or a == "--gated" or a == "--after-crash" {
                 i += 2
                 continue
@@ -683,6 +703,20 @@ impl Restarter {
     /// Clean user command-line arguments without internal hot-restart / supervisor flags.
     pub fn clean_args(self) -> List<String> {
         return self.arguments.copy()
+    }
+
+    pub fn hot_args(self) -> List<String> {
+        var args = self.arguments.copy()
+        if let socket = self.gate_socket_arg {
+            args.extend([String("--gate-socket"), socket.copy()])
+        }
+        if let port = self.gate_port_arg {
+            args.extend([String("--gate-port"), port.copy()])
+        }
+        if self.supervisor_cold_upgrade {
+            args.push(String(SUPERVISOR_COLD_UPGRADE))
+        }
+        return args
     }
 
     /// Whether a restart may begin: not while this program, which a restart started, still has the
@@ -858,16 +892,10 @@ impl Restarter {
         return self.holder_conn
     }
 
-    // Keeps `--gate-port` in `self.arguments` aligned with the gate's actual port so future hot
-    // restarts inherit it accurately (CAL-964).
+    // Future hot restarts inherit the gate's actual port (CAL-964).
     fn set_gate_port_arg(mut self, port: u16) {
-        var i: usize = 0
-        while i + 1 < self.arguments.len() {
-            if self.arguments[i] == "--gate-port" {
-                self.arguments[i + 1] = "{port}"
-                return
-            }
-            i += 1
+        if self.gate_port_arg != none {
+            self.gate_port_arg = some("{port}")
         }
     }
 
@@ -883,6 +911,16 @@ impl Restarter {
         let c = self.holder_conn else return
         net.write(c, exit_line(code))
         _ = net.drain(2000)
+    }
+
+    pub fn ask_supervised_cold_upgrade(self, net: Net, program: String) -> bool {
+        if not self.supervisor_cold_upgrade {
+            return false
+        }
+        let c = self.supervisor() else return false
+        net.write(c, cold_upgrade_line(program))
+        _ = net.drain(2000)
+        return true
     }
 
     /// This server was started by a supervisor (`--gated`, CAL-1038), whose channel is the
@@ -1082,7 +1120,7 @@ impl Restarter {
         let players = network.in_world_sockets(net)
         // Read before the new process can read them, so a change it might have missed is seen.
         let files = snapshot_files(network.kept_files())
-        var command = Command.new(program.copy()).args(self.arguments.copy()).args([String("--program"), self.program.copy(), String("--handoff"), "{theirs}", String("--prewarm")]).pass(theirs)
+        var command = Command.new(program.copy()).args(self.hot_args()).args([String("--program"), self.program.copy(), String("--handoff"), "{theirs}", String("--prewarm")]).pass(theirs)
         for d in theirs_once {
             command = command.args([String("--hot-test-once"), d.copy()])
         }
@@ -1160,8 +1198,29 @@ impl Restarter {
             let loc = out.locale()
             say(mut out, Level.Info, log_restart_preflushed(loc, preflushed_chunks))
         }
+        if let why = network.hot_restart_refused() {
+            let_go(control, child)
+            network.preflush_clear()
+            let loc = out.locale()
+            say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
+            network.restart_by_transfer(why.copy())
+            network.set_restarting(false)
+            return
+        }
         let fz = self.freeze(program, config, save_ms, net, mut network, start, mut out) else {
             let_go(control, child)
+            network.set_restarting(false)
+            return
+        }
+        if let why = network.hot_restart_refused() {
+            let_go(control, child)
+            _ = self.relock(mut out)
+            network.unseal_world()
+            network.requeue_unsent(net)
+            _ = net.resume_listening(self.port)
+            let loc = out.locale()
+            say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
+            network.restart_by_transfer(why.copy())
             network.set_restarting(false)
             return
         }
@@ -1273,7 +1332,27 @@ impl Restarter {
     // The restart, once it's begun: the server frozen and saved, then handed to `program`, started
     // now.
     fn restart_with(mut self, program: String, transfer: bool, config: CalciteConfig, bad_format: bool, save_ms: i64, theirs_once: List<String>, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
+        if not transfer {
+            if let why = network.hot_restart_refused() {
+                let loc = out.locale()
+                say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
+                network.restart_by_transfer(why.copy())
+                return
+            }
+        }
         let frozen = self.freeze(program, config, save_ms, net, mut network, start, mut out) else return
+        if not transfer {
+            if let why = network.hot_restart_refused() {
+                _ = self.relock(mut out)
+                network.unseal_world()
+                network.requeue_unsent(net)
+                _ = net.resume_listening(self.port)
+                let loc = out.locale()
+                say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
+                network.restart_by_transfer(why.copy())
+                return
+            }
+        }
         self.hand_over(program, transfer, config, bad_format, theirs_once, frozen, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
     }
 
@@ -1390,7 +1469,7 @@ impl Restarter {
         }
         // The new program restarts, in its turn, into this one's program, not the one `restart
         // into` named.
-        var command = Command.new(program.copy()).args(self.arguments.copy()).args([String("--program"), self.program.copy(), String("--handoff"), "{theirs}"]).pass(theirs)
+        var command = Command.new(program.copy()).args(self.hot_args()).args([String("--program"), self.program.copy(), String("--handoff"), "{theirs}"]).pass(theirs)
         for d in theirs_once {
             command = command.args([String("--hot-test-once"), d.copy()])
         }
@@ -1606,6 +1685,7 @@ impl Restarter {
             while let ev = up.next_event() {
                 match ev {
                     UpdateEvent.Log(level, msg) => say(mut out, level, msg),
+                    UpdateEvent.PluginLog(level, msg, _) => say(mut out, level, msg),
                     UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
                         self.pending_update = some(StagedUpdate {
                             tag: tag,

@@ -7,7 +7,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { still } from '@/lib/dither/motion';
-import { Hero } from '@/lib/brand/hero';
 import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
 
@@ -51,9 +50,13 @@ export function Flyover({ className, cps = 2000 }: { className?: string; cps?: n
 			return c;
 		};
 		let canvas = make(), send: (m: Message) => void = () => {}, end = () => {}, size: Message | null = null, show: Message | null = null;
+		let frozen = false, disposed = false;
 
 		// on the page, where a worker can't draw
-		const local = () => {
+		const local = async () => {
+			send = () => {};
+			const { Hero } = await import('@/lib/brand/hero');
+			if (disposed) return;
 			const hero = new Hero(canvas, { ...o, raf: (f) => requestAnimationFrame(f), caf: (id) => cancelAnimationFrame(id), count: shown });
 			send = (m) => {
 				if (m.type === 'size') hero.resize(m.w, m.h, m.dpr);
@@ -63,6 +66,9 @@ export function Flyover({ className, cps = 2000 }: { className?: string; cps?: n
 				else hero.show(m.on);
 			};
 			end = () => hero.stop();
+			if (size) send(size);
+			if (show) send(show);
+			send({ type: 'pause', on: frozen });
 		};
 		let worker: Worker | null = null;
 		if (typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined' && 'transferControlToOffscreen' in canvas) {
@@ -83,15 +89,11 @@ export function Flyover({ className, cps = 2000 }: { className?: string; cps?: n
 				w.terminate();
 				canvas.remove();
 				canvas = make();
-				local();
-				if (size) send(size);
-				if (show) send(show);
-				send({ type: 'pause', on: frozen });
+				void local();
 			};
 			send = (m) => w.postMessage(m);
 			end = () => w.terminate();
-		} else local();
-		let frozen = false;
+		} else void local();
 		pause.current = (on) => {
 			frozen = on;
 			send({ type: 'pause', on });
@@ -137,6 +139,7 @@ export function Flyover({ className, cps = 2000 }: { className?: string; cps?: n
 		box.addEventListener('pointerleave', leave);
 		box.addEventListener('pointerdown', down, { passive: true });
 		return () => {
+			disposed = true;
 			ro.disconnect();
 			io.disconnect();
 			clearTimeout(id);

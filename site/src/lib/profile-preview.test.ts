@@ -128,3 +128,15 @@ async function peekWithoutClaiming(dir: string) {
 	assert.deepEqual(await store.peekProfile(shared.id), { status: 'expired' });
 	assert.ok(existsSync(metaFile));
 }
+
+test('Bokmål profile previews localize measurements, phases and player counts', () => {
+	const p = slow();
+	p.server.tick_rate = 12.5;
+	const v = profilePreview(p, 'nb');
+	assert.equal(v.title, 'Profil · 6,8 TPS, 147,5 ms per tick');
+	assert.equal(v.rate, '12,5');
+	assert.equal(v.phases[0].label, 'Entiteter');
+	assert.match(v.facts, /2 spillere · 52 s, 359 tick/);
+	assert.match(v.description, /Tregeste tick tok 374,4 ms\.$/);
+	assert.ok(v.description.length <= 160);
+});

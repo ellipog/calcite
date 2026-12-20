@@ -1,0 +1,64 @@
+---
+title: Konsollen
+description: Konsollstiler, dashboard, kommandoer og loggfiler.
+---
+
+# Konsollen
+
+Konsollen i Calcite virker som i vanilla, så hostingpaneler og wrappere som leser linjene fra vanilla, leser også Calcites. I en terminal kan den i stedet se ut som Calcite.
+
+## To stiler {#two-styles}
+
+`console-style` i `calcite.properties` velger én av dem:
+
+- **`auto`**, standard: Calcites eget utseende i en terminal, og nøyaktig de samme linjene som vanilla i en fil, i en pipe eller under et hostingpanel (som Pterodactyl eller Pelican, som oppdages via `P_SERVER_UUID`). Hostingpaneler og wrappere som Pterodactyl, Pelican, AMP og Crafty leser linjer som `Done (...)! For help`.
+- **`calcite`** eller **`vanilla`**: alltid den stilen.
+
+`logs/latest.log` har alltid linjene fra vanilla.
+
+Calcites utseende starter med kortet når serveren er klar, i stedet for linjene fra vanilla fra `Starting minecraft server version` til `Done`. Etter det består hver linje av klokkeslettet, et tegn for hva som skjedde, og teksten: `→` når en spiller kommer inn, `←` når en går eller blir avvist, `▲` for en advarsel og `×` for en feil. Linjer som ikke forteller den som drifter serveren noe nytt, som `Loading properties`, vises ikke. `NO_COLOR` slår av fargene og beholder oppsettet.
+
+## Dashboardet {#the-dashboard}
+
+`console-dashboard=bottom` eller `top` fester en statuslinje til den kanten av terminalen. Den tegnes på nytt én gang i sekundet mens loggen ruller forbi:
+
+```text
+            ›  stop
+    calcite    20.0 TPS · 1.4 MSPT · 3.2% CPU · 214 MB / 16 GB RAM · 1/20 spillere · 441 chunker · oppe 12m 4s
+```
+
+- **TPS** er tick i sekundet over de siste 100 tickene, og **MSPT** er hvor mange millisekunder de tok i snitt. TPS blir gul under 19,5 og rød under 15. MSPT blir gul over 40 og rød over 50.
+- **CPU** er prosessens andel av alle prosessorene det siste sekundet, og **RAM** er hvor mye den bruker av det den har lov til: minnet i maskinen, eller grensen for en container.
+- Antall **spillere**, antall **chunker** innenfor synsvidden deres og hvor lenge serveren har vært **oppe**.
+
+Kommandoer skrives ved siden av statuslinjen, etter `›`, med de samme tastene som i et skall: piltaster, Home og End, Ctrl+venstre og Ctrl+høyre for å hoppe ett ord om gangen, og opp og ned for kommandoer du har skrevet før. Ctrl+C stopper serveren, og trykker du en gang til, avsluttes den med en gang.
+
+Statuslinjen tegnes bare i en terminal som oppgir størrelsen sin og tar imot rå inndata, aldri i en fil, en pipe eller et hostingpanel. Der får du den vanlige loggen.
+
+## Kommandoer {#commands}
+
+Konsollen tar imot det samme som en vanilla-konsoll, mellom tickene, så `stop` fra et hostingpanel virker. Alle kommandoer som en dedikert vanilla-server har, kjører. De leses fra vanillas eget kommandotre, med de samme argumentene, feilmeldingene, tilbakemeldingene og resultatene som i vanilla, både for konsollen og for spillere etter tillatelsesnivået deres. Det konsollen ikke kjenner, får samme svar som i vanilla.
+
+Her skiller Calcite seg fra vanilla:
+
+- **`locate`** finner nærmeste struktur, biom eller interessepunkt hvor som helst, og i dimensjonen der det finnes, mens vanillas versjon stopper ved det første den kommer til ([locate structure](../../../../../rig/differences/locate-nearest.md), [locate biome](../../../../../rig/differences/locate-biome-nearest.md), [locate poi](../../../../../rig/differences/locate-poi-anywhere.md)). Et langt søk svarer når det er ferdig, uten å holde igjen ticken.
+- **`jfr`** gir samme feil som på en JVM uten Flight Recorder, siden Calcite ikke er en JVM ([jfr](../../../../../rig/differences/no-flight-recorder.md)). `perf` og `debug` tar opp det Calcite kan.
+- **`test`** kjører funksjonstester. Blokkbaserte tester består ikke, og merkes som tester Calcite ikke kjører ennå (CAL-376).
+
+Calcites egne kommandoer kommer etter vanillas:
+
+| Kommando | Hva den gjør |
+| --- | --- |
+| `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Kortform for `gamemode creative`, `survival`, `adventure` og `spectator` |
+| `tps` | TPS akkurat nå (5 s, 10 s, 1 min, 5 min og 15 min), MSPT over 10 s, CPU og RAM |
+| `mspt` | Persentiler for tick-tid (snitt, p50, p95, p99 og maks) over 10 s, 1 min og 5 min, pluss tick-fasene som tar mest tid |
+| `health` (eller `calcite health`) | Øyeblikksbilde av helsen til serveren: TPS, MSPT, CPU, RAM, antall per dimensjon, arbeidskøer og lag spikes |
+| `profile ...` (eller `calcite profile ...`) | Innebygd profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profilering](profiling.md)) |
+| `pregen ...` | Genererer et område på forhånd ([Forhåndsgenerering av chunker](../pregen.md)) |
+| `calcite flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
+| `calcite dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |
+| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
+
+## Logger {#logs}
+
+Hver linje går til konsollen og til `logs/latest.log`, i Mojangs format, `[12:04:31] [Server thread/INFO]: ...`. Filen roteres slik som i vanilla: ved oppstart og ved første linje hver dag, til `logs/<day>-<N>.log.gz`, høyst sju per dag. Filen skrives, roteres og komprimeres utenfor servertråden, så en treg disk holder aldri igjen en tick.

@@ -28,6 +28,13 @@ export interface Project {
 	trend: number;
 }
 
+export function bundleUrl(release: ProjectRelease): string | null {
+	const digest = release.entry.approval.sha256;
+	return release.published && typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)
+		? `https://plugins.calcitemc.com/blobs/${digest}.calcite`
+		: null;
+}
+
 /** Unix seconds as the YYYY-MM-DD day the store shows, in UTC. */
 export const ymd = (seconds: number) => new Date(Math.floor(seconds) * 1000).toISOString().slice(0, 10);
 

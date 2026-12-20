@@ -1,0 +1,498 @@
+---
+title: Protokoll og tilkoblinger
+description: Funksjonene i gruppen net i calcite_v1.
+---
+
+# Protokoll og tilkoblinger
+
+Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
+
+Råpakker, håndtrykk, egendefinerte datakanaler, konfigurasjonsoppgaver, omtilordning av register-ID-er og avgjørelser ved innlogging. Råpakkefunksjoner er bundet til protokollversjonen.
+
+## packet_intercept
+
+Fanger opp en pakketype som klienten sender eller mottar. Pakkene kommer som `packet`-kall i en net-kontekst. Under innlogging får du `unsupported`. For pakker Calcite håndterer selv, får du `denied`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 122 | 1.0 | global, bare i innlastingsfasen | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_packet_intercept(uint64_t ctx, uint32_t state, uint32_t direction, uint32_t packet, uint32_t priority, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | [`enum:ProtocolState`](types.md#protocolstate) | Tilkoblingstilstanden. |
+| `direction` | [`enum:Direction`](types.md#direction) | Retningen pakken sendes i. |
+| `packet` | `u32` | Pakkens ID i denne protokollversjonen. |
+| `priority` | [`enum:Priority`](types.md#priority) | Når håndtereren kjører. |
+
+Resultat: [`handle:subscription`](README.md#handles). Abonnementet.
+
+## packet_read
+
+Innholdet i den oppfangede pakken uten lengde og ID.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 123 | 1.0 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_packet_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Innholdet.
+
+## packet_replace
+
+Erstatter innholdet i den oppfangede pakken. For pakker fra serveren får du `denied` hvis klienten svarer med posisjoner i pakkens lister, og `bad_argument` hvis innholdet er større enn 1 MiB.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 124 | 1.0 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_packet_replace(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `data` | `bytes` | Det nye innholdet. |
+
+Returnerer 0 når kallet lykkes.
+
+## packet_cancel
+
+Forkaster den oppfangede pakken. Gir `denied` for håndtrykket og for pakker fra serveren hvis Calcite lagrer innholdet for tilkoblingen eller venter på svar fra klienten.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 125 | 1.0 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_packet_cancel(uint64_t ctx);
+```
+
+Returnerer 0 når kallet lykkes.
+
+## packet_send
+
+Sender en pakke pluginen har laget, over en tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 126 | 1.0 | region, global, net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+| `state` | [`enum:ProtocolState`](types.md#protocolstate) | Tilstanden pakken gjelder for. Den må samsvare med tilstanden til tilkoblingen. |
+| `packet` | `u32` | Pakkens ID. |
+| `data` | `bytes` | Innholdet. |
+
+Returnerer 0 når kallet lykkes.
+
+## handshake_read
+
+Håndtrykket for den aktive tilkoblingen slik klienten sendte det.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 127 | 1.0 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_handshake_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Innholdet i håndtrykkspakken.
+
+## handshake_replace
+
+Erstatter håndtrykket for den aktive tilkoblingen før Calcite leser det, slik en proxy gjør ved videresending.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 128 | 1.0 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_handshake_replace(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `data` | `bytes` | Det nye innholdet. |
+
+Returnerer 0 når kallet lykkes.
+
+## channel_register
+
+Registrerer en egendefinert datakanal som kunngjøres i `minecraft:register`. Nyttelastene på kanalen blir inndata til kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 129 | 1.0 | global, bare i innlastingsfasen | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t states);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `channel` | `str` | Kanalens ID. |
+| `states` | `u32` | Tilstandene der kanalen er åpen, én bit per `ProtocolState`-verdi. |
+
+Returnerer 0 når kallet lykkes.
+
+## custom_payload_send
+
+Sender en egendefinert nyttelast på en registrert kanal. I regionale og globale kall betyr et vellykket svar at nyttelasten står i kø. Etter et vellykket kall forkaster nettverkslaget nyttelasten hvis tilkoblingen er utdatert, protokolltilstanden er endret til en kanalen ikke støtter, eller klienten ikke har kunngjort kanalen i spilltilstanden.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 130 | 1.0 | region, global, net | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+| `channel` | `str` | Kanalens ID. |
+| `payload` | `bytes` | Nyttelasten. |
+
+Returnerer 0 når kallet lykkes.
+
+## config_task_register
+
+Registrerer en konfigurasjonsoppgave som alle tilkoblinger kjører før konfigurasjonen avsluttes. Den kan oppdage mods, kontrollere versjoner eller synkronisere registre.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 131 | 1.0 | global, bare i innlastingsfasen | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_config_task_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Oppgavens navn i pluginens navnerom. |
+
+Resultat: [`handle:config_task`](README.md#handles). Oppgaven.
+
+## config_task_finish
+
+Fullfører en konfigurasjonsoppgave for en tilkobling og lar konfigurasjonen fortsette eller kobler fra klienten.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 132 | 1.0 | net | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_config_task_finish(uint64_t ctx, uint64_t connection, uint64_t task, uint32_t accept, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+| `task` | [`handle:config_task`](README.md#handles) | Oppgaven. |
+| `accept` | `bool` | La klienten fortsette. |
+| `reason` | `bytes` | Årsaken til avvisningen som en NBT-tekstkomponent, eller tomt. |
+
+Returnerer 0 når kallet lykkes.
+
+## registry_remap
+
+Omtilordner nettverks-ID-ene i et register for én tilkobling når klientens mods nummererer oppføringene annerledes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 133 | 1.0 | net | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+| `registry` | [`enum:Registry`](types.md#registry) | Registeret. |
+| `mapping` | `bytes` | Par av `u32`-verdier i little-endian-format med serverens ID først og deretter klientens. |
+
+Returnerer 0 når kallet lykkes.
+
+## auth_complete
+
+Avgjør en innlogging håndtert av en autentiseringsleverandør. Bruk tilkoblingens handle i leverandørkallet. I en senere global callback bruker du innloggingstokenet fra leverandørkallet. Avgjørelsen gjelder bare hvis callbacken lykkes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 134 | 1.0 | net, global | `auth` | `providers` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktive tilkoblingen i net-konteksten eller tokenet for utsatt innlogging i global kontekst. |
+| `accept` | `bool` | Slipp spilleren inn. |
+| `profile` | `bytes` | En navnløs NBT-compound med `uuid` (tabell med fire heltall), `name` (streng) og `properties` (liste over compounder med strengene `name`, `value` og eventuelt `signature`), eller avvisningens tekstkomponent under `reason`. |
+
+Returnerer 0 når kallet lykkes.
+
+## packet_intercept_for
+
+Slår av eller på én av pluginens avlyttinger av pakker til klienten. Endringen kan gjelde én tilkobling eller alle, også fremtidige. Velger du alle, nullstilles innstillingene per tilkobling. Avlytting er i utgangspunktet på for alle. Under innlasting kan du bare angi startinnstillingen for alle tilkoblinger samlet. I et net-kall gjelder endringen for pakker sendt etter at kallet returnerer, ellers fra starten av neste tick. Gir `bad_handle` hvis abonnementet ikke gjelder pluginens egen avlytting av pakker til klienten eller nøkkelen ikke er et tilkoblingshandle, og `stale_handle` hvis tilkoblingen er borte.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 160 | 1.0 | global, region, net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `subscription` | [`handle:subscription`](README.md#handles) | En avlytting av pakker til klienten fra `packet_intercept`. |
+| `connection` | `u64` | Tilkoblingens handle, eller 0 for alle tilkoblinger. |
+| `on` | `bool` | Om pakkene skal fanges opp. |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_translate
+
+Tar eksklusivt eierskap til rå rammeoversettelse for gjeldende tilkobling under handshake-pakkekallet. Deretter går hver innkommende ramme i status, login, configuration og play til denne pluginen som et `frame`-kall før Calcite dekoder den, og hver utgående ramme Calcite sender går til et `frame`-kall etter koding (inkludert kun-observerbare og tilstandsbyttende pakker). Gir `denied` i `PRIORITY_OBSERVE`, `wrong_phase` utenfor handshake, `bad_argument` for ikke-positiv protokoll eller ukjente flagg, `conflict` hvis en annen plugin allerede har tatt tilkoblingen, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 206 | 1.3 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_translate(uint64_t ctx, uint64_t connection, int32_t client_protocol, uint32_t flags);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling. |
+| `client_protocol` | `i32` | Protokollversjonen klienten snakker (positiv). |
+| `flags` | [`enum:TranslateFlag`](types.md#translateflag) | Bitmaske av `TranslateFlag` (0 for standard oversettelse). |
+
+Returnerer 0 når kallet lykkes.
+
+## frame_replace
+
+Erstatter både pakke-ID og kropp for pakken i gjeldende `frame`-kall. Innkommende erstatninger dekodes av Calcite med den nye ID-en; utgående sendes rett til klienten uten begrensningene for kun-observerbare pakker eller serverens ID-tabell. Gir `wrong_phase` utenfor innkommende eller utgående `frame`-kall, `bad_argument` hvis ID er over `0x7FFFFFFF` eller kroppen overstiger 2 MiB, og `budget_exceeded` over 8 MiB.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 207 | 1.3 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `packet` | `u32` | Ny pakke-ID på linjen. |
+| `data` | `bytes` | Ny pakkekropp uten lengde eller pakke-ID. |
+
+Returnerer 0 når kallet lykkes.
+
+## frame_emit
+
+Sender en rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`. `clientbound`-rammer går rett til klienten i kallrekkefølge med `connection_set_encryption` og `connection_set_compression`; `serverbound`-rammer mates rett inn i Calcites pakkehåndterer uten å kalle `frame` på nytt. Fra `global`-kontekst anvendes rammen på nettverkstråden. Gir `denied` hvis pluginen ikke eier tilkoblingen eller i `PRIORITY_OBSERVE`, `wrong_phase` ved `closed` eller autentiseringsleverandørkall, `bad_argument` ved ugyldig retning, ID over `0x7FFFFFFF` eller kropp over 2 MiB, `stale_handle` hvis tilkoblingen er borte, og `budget_exceeded` over 8 MiB.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 208 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen som er tatt over. |
+| `direction` | [`enum:Direction`](types.md#direction) | Om rammen skal injiseres mot serveren i Calcite eller sendes mot klienten. |
+| `packet` | `u32` | Pakke-ID på linjen. |
+| `data` | `bytes` | Pakkekroppen uten lengde eller pakke-ID. |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_state_read
+
+Leser denne pluginens private bytebuffer per tilkobling lagret på `connection`, eller tomme byte hvis ingenting er lagret. Tilstanden er isolert per plugin og frigjøres automatisk når tilkoblingen lukkes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 209 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+
+Resultat: `bytes`. De lagrede bytene, eller tom hvis ikke satt.
+
+## connection_state_write
+
+Lagrer denne pluginens private bytebuffer per tilkobling på `connection` (opptil 256 KiB; tom fjerner den). Synlig umiddelbart for senere lesinger i samme kall og beholdes mellom kall til tilkoblingen lukkes. Gir `wrong_phase` ved `closed` eller autentiseringsleverandørkall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 210 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+| `data` | `bytes` | Bytene som skal lagres (høyst 256 KiB; tom fjerner). |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_protocol_set
+
+Setter klientens protokollversjon registrert på gjeldende tilkobling, som `connection_info` rapporterer og X25519-nøkkelutledningen bruker i online-modus. Gir `denied` i `PRIORITY_OBSERVE` eller hvis en annen plugin tok tilkoblingen med `connection_translate`, `bad_argument` for ikke-positiv protokoll, `wrong_phase` ved `closed`, autentiseringsleverandørkall, etter at kryptering starter eller i configuration/play, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 211 | 1.3 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, int32_t protocol);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling. |
+| `protocol` | `i32` | Klientens protokollversjon (positiv). |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_info
+
+Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) og `peer_port` (Int).
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 212 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+
+Resultat: `bytes`. En navnløs binær NBT-compound med tilkoblings- og servermetadata.
+
+## connection_disconnect
+
+Kobler fra `connection` på en ryddig måte med `reason`, og sender riktig frakoblingspakke for tilstanden (`login_disconnect` ved handshake login/transfer eller login, `disconnect` i configuration eller play, eller lukker i status eller før handshake er mottatt). Gir `denied` i `PRIORITY_OBSERVE` og `wrong_phase` ved `closed`, autentiseringsleverandørkall eller mens en frakoblingspakke allerede oversettes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 213 | 1.3 | net, global | `raw_packets` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen som skal kobles fra. |
+| `reason` | `bytes` | Årsaken som en NBT-tekstkomponent, eller tom for standardmelding. |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_set_encryption
+
+Slår på AES-128-CFB8-transportkryptering på en tilkobling tatt over med `connection_translate`, i nøyaktig kallrekkefølge med `frame_emit`. Send 16 byte for symmetrisk pre-26.4-kryptering (`in_key = in_iv = out_key = out_iv = secret`) eller 64 byte (`in_key`, `in_iv`, `out_key`, `out_iv`) for delte 26.4+-nøkler. Gir `denied` hvis pluginen ikke eier tilkoblingen, `bad_argument` ved annen lengde, og `wrong_phase` utenfor login eller hvis kryptering allerede er på.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 214 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen som er tatt over. |
+| `keys` | `bytes` | 16 byte (symmetrisk nøkkel) eller 64 byte (`in_key`, `in_iv`, `out_key`, `out_iv`). |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_set_compression
+
+Setter zlib-komprimering på en tilkobling tatt over med `connection_translate`, i nøyaktig kallrekkefølge med `frame_emit`. Send en ikke-negativ terskel i byte for å slå den på, eller -1 for å slå den av. Gir `denied` hvis pluginen ikke eier tilkoblingen og `bad_argument` for terskel under -1.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 215 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen som er tatt over. |
+| `threshold` | `i32` | Komprimeringsterskel i byte, eller -1 for å slå av. |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_login_complete
+
+Fullfører innlogging for en tilkobling tatt over med `connection_translate` og `TRANSLATE_FLAG_OWN_LOGIN`. Kjører Calcites vanlige tilgangssjekker (`pre_auth`, utestengelser, hviteliste, spillerbegrensning, `player_login`-hendelse og duplikat-innlogging) uten å sende 26.4.1-innloggingspakker, og går direkte til configuration (standard) eller venter på `login_acknowledged` når `enter_configuration` er 0. Gir `denied` hvis pluginen ikke tok tilkoblingen med `own_login` eller i `PRIORITY_OBSERVE`, `wrong_phase` utenfor login, ved `closed` eller hvis fullføring allerede er startet, og `bad_argument` ved ugyldig profil.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 216 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen som er tatt over. |
+| `profile` | `bytes` | Navnløs binær NBT-compound med `name` (String, påkrevd), valgfri `uuid` (String med/uten bindestreker eller IntArray med 4 elementer), valgfri `properties` (liste med opptil 16 `{name, value, signature?}`) og valgfri `enter_configuration` (Byte eller Int, standard 1). |
+
+Returnerer 0 når kallet lykkes.
+
+## registry_remap_fallback
+
+Setter en utgående mange-til-én-reservetilordning for et register på gjeldende tilkobling, slik at flere server-ID-er kan peke til samme klient-ID (for eksempel nye blokker til stein). Erstatter enhver eksisterende bijektiv eller reservetilordning på det registeret. For `block` er parene `(server_block_state_id, client_block_state_id)`; for øvrige registre `(server_id, client_id)`. Tom tilordning fjerner en aktiv reservetilordning uten å røre en bijektiv `registry_remap`. Gir `denied` i `PRIORITY_OBSERVE`, `wrong_phase` i pakkehooker utenfor handshake, `closed` eller autentiseringsleverandørkall, `bad_argument` ved ugyldige argumenter og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 217 | 1.3 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling. |
+| `registry` | [`enum:Registry`](types.md#registry) | Registeret. |
+| `mapping` | `bytes` | Little-endian `u32`-par: server-ID (eller blokktilstands-ID for `block`), deretter klientens reserve-ID. |
+
+Returnerer 0 når kallet lykkes.

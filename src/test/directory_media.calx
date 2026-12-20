@@ -20,7 +20,7 @@ import plugin.directory_review.{Decision}
 import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, MediaRow, MediaStaged, StoreError}
 import server.i18n.{Locale}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http.{Header}
 import std.image.{Color, Image, Kind}
@@ -30,7 +30,7 @@ import std.sqlite.{Database, Value}
 import std.zlib.{crc32_range}
 import test.support.directory_catalog_v2.{SCHEMA as CATALOG_V2}
 import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, staged, upload}
-import test.support.fake_dav.{finish, start}
+import test.support.fake_dav.{finish, requests, start}
 import test.support.unchecked_media_origin.{UncheckedMediaOrigin}
 import test.support.webm_files.{trailer}
 
@@ -457,6 +457,37 @@ fn backends() {
     _ = finish(wrong)
     remove_dir_all(dir)!
     println("ok backends")
+}
+
+fn retry_remote_removal() {
+    let dir = temp_dir()!
+    var fake = start("fail-delete", String())
+    let image = png(200, 200, 9)
+    let d = digest(image.copy())
+    let key = "{d}.png"
+    let origin = "{fake.root}/media/{key}"
+    let path = "{dir}/cache/media/{key}"
+    make_dir_all("{fake.root}/media")!
+    write(origin.copy(), image.copy())!
+    let cache = CachedBlobs.open("{dir}/cache", 1 << 20, RemoteBlobs.new(fake.base.copy(), Credentials.Anonymous)!)!
+    check(match cache.media_copy(d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.File(filled)) => filled == path, _ => false }, "the image is cached before removal")
+    check(read(path.copy())! == image and cache.holds(key.copy())!, "the cache holds the verified image")
+    _ = requests(mut fake)
+
+    let failure = "{fake.root}/fail-delete"
+    write(failure.copy(), [1u8].to_list())!
+    check(match cache.remove_media(d.copy(), MediaType.Png) { err(BlobError.Status(503)) => true, _ => false }, "the remote removal failure is returned")
+    check(not exists(path.copy()) and not cache.holds(key.copy())!, "failed remote removal still evicts the local file and entry")
+    check(read(origin.copy())! == image, "the remote image survives a failed DELETE")
+
+    remove_file(failure)!
+    cache.remove_media(d.copy(), MediaType.Png)!
+    check(not exists(origin) and not exists(path) and not cache.holds(key)!, "retry removes the remote file even without a cache entry")
+    cache.remove_media(d.copy(), MediaType.Png)!
+    let delete = "DELETE /dav/media/{d}.png anonymous"
+    check(finish(fake) == [delete.copy(), delete.copy(), delete], "each removal attempt reaches the origin, including one after it is gone")
+    cache.close()!
+    remove_dir_all(dir)!
 }
 
 fn stage(store: DirectoryStore, what: MediaKind, image: Intake, text: str, who: Owner, max: usize, token: String) -> MediaStaged {
@@ -1142,6 +1173,7 @@ pub fn main() {
     hostile()
     alt()
     backends()
+    retry_remote_removal()
     catalog()
     from_format_2()
     staged_orphans()

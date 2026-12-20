@@ -10,12 +10,274 @@ import random.source.{RandomSource}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import worldgen.codec.{field, float_field, int_field, int_of, map_of, no_key, type_of}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts, direction_named}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts, direction_named, fluid_source_flag, replaceable_flag, solid_flag}
 import worldgen.interval.{Thrown}
 import worldgen.providers.{Anchor, anchor_field}
 import worldgen.access.{BlockAccess}
 import worldgen.region.{Region}
+import worldgen.features_fast.{env_scan_region as env_scan_region_fast, test_pred_region}
 import worldgen.survive.{Env, can_survive, sturdy_at}
+
+pub struct FlatPred {
+    pub ops: List<u8>
+    pub dxs: List<i32>
+    pub dys: List<i32>
+    pub dzs: List<i32>
+    pub as_v: List<i32>
+    pub bs_v: List<i32>
+    pub cs_v: List<i32>
+    pub ds_v: List<i32>
+    pub kids: List<u32>
+    pub sets: List<BlockSet>
+    pub set_ptrs: List<usize>
+    pub set_lens: List<usize>
+    pub root: u32
+}
+
+fn encode_anchor(a: Anchor) -> (i32, i32) {
+    return match a {
+        Anchor.Absolute(v) => (0, v),
+        Anchor.AboveBottom(v) => (1, v),
+        Anchor.BelowTop(v) => (2, v),
+        Anchor.Sea(v) => (3, v),
+    }
+}
+
+fn compile_pred_rec(p: Pred, fp: mut FlatPred) -> i32 {
+    match p {
+        Pred.True => {
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(0u8); fp.dxs.push(0); fp.dys.push(0); fp.dzs.push(0)
+            fp.as_v.push(0); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.Unobstructed => {
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(0u8); fp.dxs.push(0); fp.dys.push(0); fp.dzs.push(0)
+            fp.as_v.push(0); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.Blocks { dx, dy, dz, set } => {
+            let si = i32.wrap(fp.sets.len())
+            fp.sets.push(set.copy())
+            var nz = 0
+            var w_idx = 0
+            var w_val = 0u64
+            let wlen = set.words_len()
+            unsafe {
+                let wp = set.words_ptr()
+                for wi in 0usize..wlen {
+                    let w = wp.add(wi).read()
+                    if w != 0u64 {
+                        nz += 1
+                        w_idx = i32.wrap(wi)
+                        w_val = w
+                        if nz >= 2 { break }
+                    }
+                }
+            }
+            let enc_cs = if nz == 0 { -2 } else if nz == 1 { w_idx } else { -1 }
+            let enc_bs = if nz == 1 { i32.wrap(w_val & 0xFFFFFFFFu64) } else { 0 }
+            let enc_ds = if nz == 1 { i32.wrap(w_val >> 32) } else { 0 }
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(1u8); fp.dxs.push(dx); fp.dys.push(dy); fp.dzs.push(dz)
+            fp.as_v.push(si); fp.bs_v.push(enc_bs); fp.cs_v.push(enc_cs); fp.ds_v.push(enc_ds)
+            return idx
+        },
+        Pred.Replaceable { dx, dy, dz } => {
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(2u8); fp.dxs.push(dx); fp.dys.push(dy); fp.dzs.push(dz)
+            fp.as_v.push(0); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.Solid { dx, dy, dz } => {
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(3u8); fp.dxs.push(dx); fp.dys.push(dy); fp.dzs.push(dz)
+            fp.as_v.push(0); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.InsideWorld { dy, .. } => {
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(4u8); fp.dxs.push(0); fp.dys.push(dy); fp.dzs.push(0)
+            fp.as_v.push(0); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.HeightRange { min, max } => {
+            let (lk, lv) = encode_anchor(min)
+            let (hk, hv) = encode_anchor(max)
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(5u8); fp.dxs.push(lk); fp.dys.push(lv); fp.dzs.push(hk)
+            fp.as_v.push(hv); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.Not(q) => {
+            let ci = compile_pred_rec(q.value, mut fp)
+            if ci < 0 { return -1 }
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(6u8); fp.dxs.push(0); fp.dys.push(0); fp.dzs.push(0)
+            fp.as_v.push(ci); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.AllOf(preds) => {
+            var ch = List<u32>()
+            for q in preds {
+                let ci = compile_pred_rec(q, mut fp)
+                if ci < 0 { return -1 }
+                ch.push(u32.wrap(ci))
+            }
+            let off = i32.wrap(fp.kids.len())
+            for k in ch { fp.kids.push(k) }
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(7u8); fp.dxs.push(0); fp.dys.push(0); fp.dzs.push(0)
+            fp.as_v.push(off); fp.bs_v.push(i32.wrap(ch.len())); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.AnyOf(preds) => {
+            var ch = List<u32>()
+            for q in preds {
+                let ci = compile_pred_rec(q, mut fp)
+                if ci < 0 { return -1 }
+                ch.push(u32.wrap(ci))
+            }
+            let off = i32.wrap(fp.kids.len())
+            for k in ch { fp.kids.push(k) }
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(8u8); fp.dxs.push(0); fp.dys.push(0); fp.dzs.push(0)
+            fp.as_v.push(off); fp.bs_v.push(i32.wrap(ch.len())); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.Volume { min_x, min_y, min_z, max_x, max_y, max_z, of } => {
+            let ci = compile_pred_rec(of.value, mut fp)
+            if ci < 0 { return -1 }
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(9u8); fp.dxs.push(min_x); fp.dys.push(min_y); fp.dzs.push(min_z)
+            fp.as_v.push(max_x); fp.bs_v.push(max_y); fp.cs_v.push(max_z); fp.ds_v.push(ci)
+            return idx
+        },
+        Pred.BelowHeightmap(hm) => {
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(10u8); fp.dxs.push(0); fp.dys.push(0); fp.dzs.push(0)
+            fp.as_v.push(hm); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+            return idx
+        },
+        Pred.Fluids { dx, dy, dz, mask, has_state, bad_state, source, min_level, max_level } => {
+            var fl = 0
+            if bad_state { fl = fl | 1 }
+            if has_state { fl = fl | 2 }
+            if let src = source {
+                fl = fl | 4
+                if src { fl = fl | 8 }
+            }
+            var mn = 0
+            if let lo = min_level { fl = fl | 16; mn = lo }
+            var mx = 0
+            if let hi = max_level { fl = fl | 32; mx = hi }
+            let idx = i32.wrap(fp.ops.len())
+            fp.ops.push(11u8); fp.dxs.push(dx); fp.dys.push(dy); fp.dzs.push(dz)
+            fp.as_v.push(i32.wrap(mask)); fp.bs_v.push(fl); fp.cs_v.push(mn); fp.ds_v.push(mx)
+            return idx
+        },
+        _ => return -1,
+    }
+}
+
+pub fn empty_flat_pred() -> FlatPred {
+    return FlatPred {
+        ops: List<u8>(), dxs: List<i32>(), dys: List<i32>(), dzs: List<i32>(),
+        as_v: List<i32>(), bs_v: List<i32>(), cs_v: List<i32>(), ds_v: List<i32>(),
+        kids: List<u32>(), sets: List<BlockSet>(), set_ptrs: List<usize>(), set_lens: List<usize>(),
+        root: 0u32,
+    }
+}
+
+pub fn compile_pred_into(p: Pred, fp: mut FlatPred) -> i32 {
+    return compile_pred_rec(p, mut fp)
+}
+
+pub fn finalize_flat_pred(fp: mut FlatPred) {
+    if fp.ops.is_empty() {
+        fp.ops.push(0u8); fp.dxs.push(0); fp.dys.push(0); fp.dzs.push(0)
+        fp.as_v.push(0); fp.bs_v.push(0); fp.cs_v.push(0); fp.ds_v.push(0)
+    }
+    if fp.kids.is_empty() {
+        fp.kids.push(0u32)
+    }
+    fp.set_ptrs.clear()
+    fp.set_lens.clear()
+    if fp.sets.is_empty() {
+        fp.set_ptrs.push(0usize)
+        fp.set_lens.push(0usize)
+    } else {
+        for i in 0usize..fp.sets.len() {
+            let paddr = unsafe { (fp.sets[i].words_ptr()).addr() }
+            fp.set_ptrs.push(paddr)
+            fp.set_lens.push(fp.sets[i].words_len())
+        }
+    }
+}
+
+pub fn compile_pred(p: Pred) -> Shared<FlatPred>? {
+    var fp = empty_flat_pred()
+    let r = compile_pred_rec(p, mut fp)
+    if r < 0 {
+        return none
+    }
+    fp.root = u32.wrap(r)
+    finalize_flat_pred(mut fp)
+    return some(Shared(fp))
+}
+
+pub fn test_flat_region(e: Env, r: Region, fp: FlatPred, x: i32, y: i32, z: i32) -> i32 {
+    if not r.c_fast9 or r.chunk_reach != 1 {
+        return -1
+    }
+    let Env { facts: f, ctx: gc, .. } = e
+    return unsafe {
+        test_pred_region(
+            r.cx, r.cz, r.min_y, r.height,
+            gc.min_y, gc.depth, gc.sea,
+            f.ids.air_state, f.ids.void_air_state,
+            r.c_states_ptrs.as_ptr(), r.c_states_lens.as_ptr(),
+            r.c_non_air_masks.as_ptr(), r.c_imposters.as_ptr(),
+            r.c_hm_ptrs.as_ptr(),
+            f.blocks_of_ptr(), f.blocks_of_len(),
+            f.facts_ptr(), f.table.entries_ptr(), f.fluids_ptr(),
+            solid_flag(), replaceable_flag(), fluid_source_flag(),
+            fp.ops.as_ptr(), fp.dxs.as_ptr(), fp.dys.as_ptr(), fp.dzs.as_ptr(),
+            fp.as_v.as_ptr(), fp.bs_v.as_ptr(), fp.cs_v.as_ptr(), fp.ds_v.as_ptr(),
+            fp.kids.as_ptr(), fp.set_ptrs.as_ptr(), fp.set_lens.as_ptr(),
+            fp.root, x, y, z
+        )
+    }
+}
+
+pub fn env_scan_flat_region(e: Env, r: Region, allowed: FlatPred, target: FlatPred, x: i32, y: i32, z: i32, direction: i32, max_steps: i32, out_y: mut [i32; 1]) -> i32 {
+    if not r.c_fast9 or r.chunk_reach != 1 {
+        return -1
+    }
+    let Env { facts: f, ctx: gc, .. } = e
+    return unsafe {
+        env_scan_region_fast(
+            r.cx, r.cz, r.min_y, r.height,
+            gc.min_y, gc.depth, gc.sea,
+            f.ids.air_state, f.ids.void_air_state,
+            r.c_states_ptrs.as_ptr(), r.c_states_lens.as_ptr(),
+            r.c_non_air_masks.as_ptr(), r.c_imposters.as_ptr(),
+            r.c_hm_ptrs.as_ptr(),
+            f.blocks_of_ptr(), f.blocks_of_len(),
+            f.facts_ptr(), f.table.entries_ptr(), f.fluids_ptr(),
+            solid_flag(), replaceable_flag(), fluid_source_flag(),
+            allowed.ops.as_ptr(), allowed.dxs.as_ptr(), allowed.dys.as_ptr(), allowed.dzs.as_ptr(),
+            allowed.as_v.as_ptr(), allowed.bs_v.as_ptr(), allowed.cs_v.as_ptr(), allowed.ds_v.as_ptr(),
+            allowed.kids.as_ptr(), allowed.set_ptrs.as_ptr(), allowed.set_lens.as_ptr(), allowed.root,
+            target.ops.as_ptr(), target.dxs.as_ptr(), target.dys.as_ptr(), target.dzs.as_ptr(),
+            target.as_v.as_ptr(), target.bs_v.as_ptr(), target.cs_v.as_ptr(), target.ds_v.as_ptr(),
+            target.kids.as_ptr(), target.set_ptrs.as_ptr(), target.set_lens.as_ptr(), target.root,
+            x, y, z, direction, max_steps,
+            out_y.as_mut_ptr()
+        )
+    }
+}
 
 /// A worldgen `BlockPredicate`.
 pub enum Pred {
@@ -242,34 +504,146 @@ impl PredAccess for Region {
 
 pub fn test_region(e: Env, r: Region, p: Pred, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: facts, .. } = e
-    var has_block_op = 0u8
-    var bx = 0
-    var by = 0
-    var bz = 0
     match p {
-        Pred.Blocks { dx, dy, dz, .. } => {
-            has_block_op = 1u8
-            bx = x + dx
-            by = y + dy
-            bz = z + dz
-        },
-        Pred.Fluids { dx, dy, dz, .. } => {
-            has_block_op = 2u8
-            bx = x + dx
-            by = y + dy
-            bz = z + dz
+        Pred.Blocks { dx, dy, dz, set } => {
+            let bx = x + dx
+            let by = y + dy
+            let bz = z + dz
+            var st = facts.ids.air_state
+            if r.chunk_reach == 1 {
+                let cdx = u32.wrap((bx >> 4) - r.cx + 1)
+                let cdz = u32.wrap((bz >> 4) - r.cz + 1)
+                if cdx < 3u32 and cdz < 3u32 {
+                    let ry = by - r.min_y
+                    if u32.wrap(ry) >= u32.wrap(r.height) {
+                        st = facts.ids.void_air_state
+                    } else {
+                        let c = usize(cdz * 3u32 + cdx)
+                        let sec = usize.wrap(ry >> 4)
+                        let empty = if sec < 64usize {
+                            (r.chunks[c].non_air_mask & (1u64 << u64(sec))) == 0u64
+                        } else {
+                            r.chunks[c].non_air[sec] == 0
+                        }
+                        if not empty {
+                            let idx = usize.wrap((ry << 8) | ((bz & 15) << 4) | (bx & 15))
+                            st = if r.chunks[c].filled.wide_states.is_empty() {
+                                unsafe { u32(r.chunks[c].filled.states.as_ptr().add(idx).read()) }
+                            } else {
+                                unsafe { r.chunks[c].filled.wide_states.as_ptr().add(idx).read() }
+                            }
+                        }
+                    }
+                } else {
+                    st = try r.state(facts, bx, by, bz)
+                }
+            } else {
+                st = try r.state(facts, bx, by, bz)
+            }
+            return facts.in_set(st, set)
         },
         Pred.Replaceable { dx, dy, dz } => {
-            has_block_op = 3u8
-            bx = x + dx
-            by = y + dy
-            bz = z + dz
+            let bx = x + dx
+            let by = y + dy
+            let bz = z + dz
+            var st = facts.ids.air_state
+            if r.chunk_reach == 1 {
+                let cdx = u32.wrap((bx >> 4) - r.cx + 1)
+                let cdz = u32.wrap((bz >> 4) - r.cz + 1)
+                if cdx < 3u32 and cdz < 3u32 {
+                    let ry = by - r.min_y
+                    if u32.wrap(ry) >= u32.wrap(r.height) {
+                        st = facts.ids.void_air_state
+                    } else {
+                        let c = usize(cdz * 3u32 + cdx)
+                        let sec = usize.wrap(ry >> 4)
+                        let empty = if sec < 64usize {
+                            (r.chunks[c].non_air_mask & (1u64 << u64(sec))) == 0u64
+                        } else {
+                            r.chunks[c].non_air[sec] == 0
+                        }
+                        if not empty {
+                            let idx = usize.wrap((ry << 8) | ((bz & 15) << 4) | (bx & 15))
+                            st = if r.chunks[c].filled.wide_states.is_empty() {
+                                unsafe { u32(r.chunks[c].filled.states.as_ptr().add(idx).read()) }
+                            } else {
+                                unsafe { r.chunks[c].filled.wide_states.as_ptr().add(idx).read() }
+                            }
+                        }
+                    }
+                } else {
+                    st = try r.state(facts, bx, by, bz)
+                }
+            } else {
+                st = try r.state(facts, bx, by, bz)
+            }
+            return facts.replaceable(st)
         },
         Pred.Solid { dx, dy, dz } => {
-            has_block_op = 4u8
-            bx = x + dx
-            by = y + dy
-            bz = z + dz
+            let bx = x + dx
+            let by = y + dy
+            let bz = z + dz
+            var st = facts.ids.air_state
+            if r.chunk_reach == 1 {
+                let cdx = u32.wrap((bx >> 4) - r.cx + 1)
+                let cdz = u32.wrap((bz >> 4) - r.cz + 1)
+                if cdx < 3u32 and cdz < 3u32 {
+                    let ry = by - r.min_y
+                    if u32.wrap(ry) >= u32.wrap(r.height) {
+                        st = facts.ids.void_air_state
+                    } else {
+                        let c = usize(cdz * 3u32 + cdx)
+                        let sec = usize.wrap(ry >> 4)
+                        let empty = if sec < 64usize {
+                            (r.chunks[c].non_air_mask & (1u64 << u64(sec))) == 0u64
+                        } else {
+                            r.chunks[c].non_air[sec] == 0
+                        }
+                        if not empty {
+                            let idx = usize.wrap((ry << 8) | ((bz & 15) << 4) | (bx & 15))
+                            st = if r.chunks[c].filled.wide_states.is_empty() {
+                                unsafe { u32(r.chunks[c].filled.states.as_ptr().add(idx).read()) }
+                            } else {
+                                unsafe { r.chunks[c].filled.wide_states.as_ptr().add(idx).read() }
+                            }
+                        }
+                    }
+                } else {
+                    st = try r.state(facts, bx, by, bz)
+                }
+            } else {
+                st = try r.state(facts, bx, by, bz)
+            }
+            return facts.is_solid(st)
+        },
+        Pred.Fluids { dx, dy, dz, mask, has_state, bad_state, source, min_level, max_level } => {
+            let st = try r.state(facts, x + dx, y + dy, z + dz)
+            let fl = facts.fluid(st)
+            if mask & (1u32 << fl) == 0 {
+                return false
+            }
+            if bad_state {
+                return false
+            }
+            if has_state and fl == EMPTY_FLUID {
+                return false
+            }
+            if let want_src = source {
+                if facts.is_source(st) != want_src {
+                    return false
+                }
+            }
+            if let lo = min_level {
+                if facts.fluid_amount(st) < lo {
+                    return false
+                }
+            }
+            if let hi = max_level {
+                if facts.fluid_amount(st) > hi {
+                    return false
+                }
+            }
+            return true
         },
         Pred.Biomes(ids) => {
             let b = try r.pred_biome(x, y, z)
@@ -310,6 +684,119 @@ pub fn test_region(e: Env, r: Region, p: Pred, x: i32, y: i32, z: i32) -> bool !
             return y >= lo and y <= hi
         },
         Pred.Volume { min_x, min_y, min_z, max_x, max_y, max_z, of } => {
+            if r.chunk_reach == 1 {
+                match of.value {
+                    Pred.Blocks { dx, dy, dz, set } => {
+                        let bx0 = x + min_x + dx
+                        let bx1 = x + max_x + dx
+                        let bz0 = z + min_z + dz
+                        let bz1 = z + max_z + dz
+                        let by0 = y + min_y + dy
+                        let by1 = y + max_y + dy
+                        if u32.wrap((bx0 >> 4) - r.cx + 1) < 3u32 and u32.wrap((bx1 >> 4) - r.cx + 1) < 3u32 and u32.wrap((bz0 >> 4) - r.cz + 1) < 3u32 and u32.wrap((bz1 >> 4) - r.cz + 1) < 3u32 {
+                            let air = facts.ids.air_state
+                            let void_air = facts.ids.void_air_state
+                            let rmin_y = r.min_y
+                            let rheight = u32.wrap(r.height)
+                            let air_in = facts.in_set(air, set)
+                            let void_in = facts.in_set(void_air, set)
+                            var bx = bx0
+                            while bx <= bx1 {
+                                let cdx = u32.wrap((bx >> 4) - r.cx + 1)
+                                let xl = usize.wrap(bx & 15)
+                                var bz = bz0
+                                while bz <= bz1 {
+                                    let cdz = u32.wrap((bz >> 4) - r.cz + 1)
+                                    let c = usize(cdz * 3u32 + cdx)
+                                    let mask = r.chunks[c].non_air_mask
+                                    let xz_off = usize.wrap((bz & 15) << 4) | xl
+                                    unsafe {
+                                        let wide = not r.chunks[c].filled.wide_states.is_empty()
+                                        let nptr = r.chunks[c].filled.states.as_ptr()
+                                        let wptr = r.chunks[c].filled.wide_states.as_ptr()
+                                        var by = by0
+                                        while by <= by1 {
+                                            let ry = by - rmin_y
+                                            if u32.wrap(ry) >= rheight {
+                                                if not void_in { return false }
+                                            } else {
+                                                let sec = usize.wrap(ry >> 4)
+                                                let empty = if sec < 64usize { (mask & (1u64 << u64(sec))) == 0u64 } else { r.chunks[c].non_air[sec] == 0 }
+                                                if empty {
+                                                    if not air_in { return false }
+                                                } else {
+                                                    let idx = usize.wrap(ry << 8) | xz_off
+                                                    let st = if wide { wptr.add(idx).read() } else { u32(nptr.add(idx).read()) }
+                                                    if not facts.in_set(st, set) { return false }
+                                                }
+                                            }
+                                            by += 1
+                                        }
+                                    }
+                                    bz += 1
+                                }
+                                bx += 1
+                            }
+                            return true
+                        }
+                    },
+                    Pred.Replaceable { dx, dy, dz } => {
+                        let bx0 = x + min_x + dx
+                        let bx1 = x + max_x + dx
+                        let bz0 = z + min_z + dz
+                        let bz1 = z + max_z + dz
+                        let by0 = y + min_y + dy
+                        let by1 = y + max_y + dy
+                        if u32.wrap((bx0 >> 4) - r.cx + 1) < 3u32 and u32.wrap((bx1 >> 4) - r.cx + 1) < 3u32 and u32.wrap((bz0 >> 4) - r.cz + 1) < 3u32 and u32.wrap((bz1 >> 4) - r.cz + 1) < 3u32 {
+                            let air = facts.ids.air_state
+                            let void_air = facts.ids.void_air_state
+                            let rmin_y = r.min_y
+                            let rheight = u32.wrap(r.height)
+                            let air_ok = facts.replaceable(air)
+                            let void_ok = facts.replaceable(void_air)
+                            var bx = bx0
+                            while bx <= bx1 {
+                                let cdx = u32.wrap((bx >> 4) - r.cx + 1)
+                                let xl = usize.wrap(bx & 15)
+                                var bz = bz0
+                                while bz <= bz1 {
+                                    let cdz = u32.wrap((bz >> 4) - r.cz + 1)
+                                    let c = usize(cdz * 3u32 + cdx)
+                                    let mask = r.chunks[c].non_air_mask
+                                    let xz_off = usize.wrap((bz & 15) << 4) | xl
+                                    unsafe {
+                                        let wide = not r.chunks[c].filled.wide_states.is_empty()
+                                        let nptr = r.chunks[c].filled.states.as_ptr()
+                                        let wptr = r.chunks[c].filled.wide_states.as_ptr()
+                                        var by = by0
+                                        while by <= by1 {
+                                            let ry = by - rmin_y
+                                            if u32.wrap(ry) >= rheight {
+                                                if not void_ok { return false }
+                                            } else {
+                                                let sec = usize.wrap(ry >> 4)
+                                                let empty = if sec < 64usize { (mask & (1u64 << u64(sec))) == 0u64 } else { r.chunks[c].non_air[sec] == 0 }
+                                                if empty {
+                                                    if not air_ok { return false }
+                                                } else {
+                                                    let idx = usize.wrap(ry << 8) | xz_off
+                                                    let st = if wide { wptr.add(idx).read() } else { u32(nptr.add(idx).read()) }
+                                                    if not facts.replaceable(st) { return false }
+                                                }
+                                            }
+                                            by += 1
+                                        }
+                                    }
+                                    bz += 1
+                                }
+                                bx += 1
+                            }
+                            return true
+                        }
+                    },
+                    _ => {},
+                }
+            }
             var ox = min_x
             while ox <= max_x {
                 var oz = min_z
@@ -329,80 +816,6 @@ pub fn test_region(e: Env, r: Region, p: Pred, x: i32, y: i32, z: i32) -> bool !
         },
         Pred.BelowHeightmap(heightmap) => return y < try r.pred_height(facts, heightmap, x, z),
     }
-    var st = facts.ids.air_state
-    if r.chunk_reach == 1 {
-        let dx = u32.wrap((bx >> 4) - r.cx + 1)
-        let dz = u32.wrap((bz >> 4) - r.cz + 1)
-        if dx < 3u32 and dz < 3u32 {
-            let ry = by - r.min_y
-            if u32.wrap(ry) >= u32.wrap(r.height) {
-                st = facts.ids.void_air_state
-            } else {
-                let c = usize(dz * 3u32 + dx)
-                let sec = usize.wrap(ry >> 4)
-                let empty = if sec < 64usize {
-                    (r.chunks[c].non_air_mask & (1u64 << u64(sec))) == 0u64
-                } else {
-                    r.chunks[c].non_air[sec] == 0
-                }
-                if not empty {
-                    let idx = usize.wrap((ry << 8) | ((bz & 15) << 4) | (bx & 15))
-                    st = unsafe {
-                        if r.chunks[c].filled.wide_states.is_empty() {
-                            u32(r.chunks[c].filled.states.as_ptr().add(idx).read())
-                        } else {
-                            r.chunks[c].filled.wide_states.as_ptr().add(idx).read()
-                        }
-                    }
-                }
-            }
-        } else {
-            st = try r.state(facts, bx, by, bz)
-        }
-    } else {
-        st = try r.state(facts, bx, by, bz)
-    }
-    if has_block_op == 1u8 {
-        if let Pred.Blocks { set, .. } = p {
-            return facts.in_set(st, set)
-        }
-        return false
-    }
-    if has_block_op == 2u8 {
-        if let Pred.Fluids { mask, has_state, bad_state, source, min_level, max_level, .. } = p {
-            let fl = facts.fluid(st)
-            if mask & (1u32 << fl) == 0 {
-                return false
-            }
-            if bad_state {
-                return false
-            }
-            if has_state and fl == EMPTY_FLUID {
-                return false
-            }
-            if let want_src = source {
-                if facts.is_source(st) != want_src {
-                    return false
-                }
-            }
-            if let lo = min_level {
-                if facts.fluid_amount(st) < lo {
-                    return false
-                }
-            }
-            if let hi = max_level {
-                if facts.fluid_amount(st) > hi {
-                    return false
-                }
-            }
-            return true
-        }
-        return false
-    }
-    if has_block_op == 3u8 {
-        return facts.replaceable(st)
-    }
-    return facts.is_solid(st)
 }
 
 pub fn test<R: BlockAccess + PredAccess>(e: Env, r: R, p: Pred, x: i32, y: i32, z: i32) -> bool ! Thrown {

@@ -536,6 +536,7 @@ pub struct Menu {
     /// as it starts, so it goes where its stack goes, and takes the cursor's and the player's off
     /// as it ends, `mark_picks` (CAL-748).
     carried_pick: (i32, Tag)? = none
+    all_empty_clean: bool = false
 }
 
 impl Menu {
@@ -553,6 +554,7 @@ impl Menu {
     /// `sendAllDataToRemote`, as far as the client goes: it's sent every slot of `s` and what
     /// the cursor carries, which the server takes as the client's.
     pub fn sent_all(mut self, s: Slots) {
+        self.all_empty_clean = false
         self.remote = List<Remote>()
         for n in 0..self.size {
             self.remote.push(Remote.Sent(get(s, n)))
@@ -561,8 +563,22 @@ impl Menu {
         self.synced = true
     }
 
+    /// A stale virtual click can repeat a full refresh at the last revision
+    /// only if that revision already described these slots and this cursor.
+    pub fn same_display(self, s: Slots) -> bool {
+        if not self.synced or self.suppressed or self.remote.len() != self.size { return false }
+        let Remote.Sent(cursor) = self.remote_carried else return false
+        if not same_stack(cursor, self.carried) { return false }
+        for n in 0..self.size {
+            let Remote.Sent(stack) = self.remote[n] else return false
+            if not same_stack(stack, get(s, n)) { return false }
+        }
+        return true
+    }
+
     /// `setRemoteSlot`: the client has `stack` in slot `n`, as the server sent it or put it.
     pub fn set_remote(mut self, n: usize, stack: Tag?) {
+        self.all_empty_clean = false
         self.fill_remote()
         if n < self.size {
             self.remote[n] = Remote.Sent(stack.copy())
@@ -571,6 +587,7 @@ impl Menu {
 
     /// `setRemoteSlotUnsafe`: the client says slot `n` has the stack `h` hashes, where `n` is one.
     pub fn receive(mut self, n: i32, h: HashedStack) {
+        self.all_empty_clean = false
         self.fill_remote()
         if n >= 0 and usize.wrap(n) < self.size {
             self.remote[usize.wrap(n)] = Remote.Hashed(h.copy())
@@ -583,6 +600,7 @@ impl Menu {
     /// listeners last saw in each, `lastSlots`, so what changed while it was open isn't heard
     /// again (CAL-1354), and what the server knows of the client's, where it's been sent them.
     pub fn transfer_from(mut self, other: Menu, first: usize) {
+        self.all_empty_clean = false
         self.fill_remote()
         if other.size < first + 36 {
             return
@@ -635,6 +653,7 @@ impl Menu {
         if self.suppressed or not self.synced {
             return out
         }
+        self.all_empty_clean = false
         self.fill_remote()
         for n in 0..self.size {
             let current = get(s, n)
@@ -663,7 +682,22 @@ impl Menu {
     /// A new listener, as a new menu's, `lastSlots` nothing in each slot, as a player made again by
     /// a respawn gets with their new inventory menu (CAL-164).
     pub fn new_listener(mut self) {
+        self.all_empty_clean = false
         self.last = List<Tag?>()
+    }
+
+    pub fn all_unchanged_empty(self) -> bool {
+        if not self.all_empty_clean or self.suppressed or not self.synced or self.carried != none {
+            return false
+        }
+        return match self.remote_carried {
+            some(Remote.Sent(s)) => s == none,
+            _ => false,
+        }
+    }
+
+    pub fn mark_all_unchanged_empty(mut self) {
+        self.all_empty_clean = true
     }
 
     /// Fast zero-copy check whether slot `n` is known empty to both listeners and remote client,
@@ -693,6 +727,7 @@ impl Menu {
         if n >= self.size or same_stack(self.last[n].copy(), current.copy()) {
             return false
         }
+        self.all_empty_clean = false
         self.last[n] = current.copy()
         return true
     }
@@ -707,10 +742,12 @@ impl Menu {
         self.fill_remote()
         let state = knows(self.remote[n], current, items)
         if state == NO {
+            self.all_empty_clean = false
             self.remote[n] = Remote.Sent(current.copy())
             return true
         }
         if state == LEARNED {
+            self.all_empty_clean = false
             self.remote[n] = Remote.Sent(current.copy())
         }
         return false
@@ -749,8 +786,23 @@ impl Menu {
         return done
     }
 
+    /// One take from a crafting grid. Stop at the same place as the merchant
+    /// loop so the caller can approve or replace each output before committing
+    /// the click. Chain by the grid's item, not a plugin's replacement.
+    pub fn craft_step(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, button: i32, input: i32, replacement: Tag?, fx: mut List<Effect>) -> (bool, bool) {
+        assert(s.kind == INVENTORY_MENU or s.kind == CRAFTING_MENU)
+        let shown = get(s, 0)
+        if let stack = replacement { put(mut s, 0, some(stack.copy())) }
+        self.mark_picks(mut s)
+        let done = self.click_marked(mut s, items, who, 0, button, input, mut fx, true)
+        self.collect_picks(mut s, mut fx)
+        let moved = s.quick_clicked.take() != none
+        let thrown = s.throw_clicked.take() != none
+        return (done, (moved or thrown) and same_item(shown, get(s, 0)))
+    }
+
     // `click`'s, each bundle's selected item marked on its stack (CAL-748).
-    fn click_marked(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, slot: i32, button: i32, input: i32, fx: mut List<Effect>) -> bool {
+    fn click_marked(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, slot: i32, button: i32, input: i32, fx: mut List<Effect>, single_craft: bool = false) -> bool {
         if input == QUICK_CRAFT {
             let expected = self.quickcraft_status
             self.quickcraft_status = button & 3
@@ -838,7 +890,7 @@ impl Menu {
                     return true
                 }
                 var clicked = quick_move(mut s, n, items, who, mut fx)
-                if s.single_trade and s.kind == MERCHANT_MENU and n == 2 {
+                if single_craft or (s.single_trade and s.kind == MERCHANT_MENU and n == 2) {
                     s.quick_clicked = clicked
                     return true
                 }
@@ -986,13 +1038,13 @@ impl Menu {
                 return true
             }
             let n = usize.wrap(slot)
-            let amount = if button == 0 { 1 } else { count_of(get(s, n)) }
+            let amount = if button == 0 { 1 } else if single_craft and s.throw_amount > 0 { s.throw_amount } else { count_of(get(s, n)) }
             var thrown = safe_take(mut s, n, amount, items, who, mut fx)
             if let t = thrown.copy() {
                 fx.push(Effect.Thrown(t))
             }
             if button == 1 {
-                if s.single_trade and s.kind == MERCHANT_MENU and n == 2 {
+                if single_craft or (s.single_trade and s.kind == MERCHANT_MENU and n == 2) {
                     s.throw_clicked = thrown
                     s.throw_amount = amount
                     return true
@@ -2667,6 +2719,13 @@ fn safe_take(s: mut Slots, n: usize, amount: i32, items: ItemCodecs, who: Clicke
     let taken = try_remove(mut s, n, amount, i32.MAX, items, who, mut fx) else return none
     on_take(mut s, n, items, who, some(taken.copy()), mut fx)
     return some(taken)
+}
+
+/// Whether picking up this stack would take at least one item off the ground.
+/// Damaged items need a free slot. Infinite materials also take what does not fit.
+pub fn can_pick_up(inv: Inventory, stack: Tag, items: ItemCodecs, who: Clicker) -> bool {
+    if who.infinite or free_slot(inv) >= 0 { return true }
+    return not damaged(stack, items) and room_for(inv, stack, items, who) >= 0
 }
 
 /// `Inventory.add(stack)`, as a player picking an item up adds it: how many of it are left, and

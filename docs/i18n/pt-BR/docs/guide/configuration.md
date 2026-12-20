@@ -102,14 +102,14 @@ Com `seed-protection=true` no `calcite.properties`, o Calcite posiciona os miné
 
 ## Idioma {#language}
 
-Os comandos próprios do Calcite, as mensagens no jogo (avisos de reinício e crash na hotbar, motivos de desconexão e upgrade, andamento da pré-geração) e o visual de console e logs próprios do Calcite estão disponíveis em inglês (`en`), chinês simplificado (`zh`), japonês (`ja`), espanhol (`es`) e português do Brasil (`pt`).
+Os comandos próprios do Calcite, as mensagens no jogo (avisos de reinício e crash na hotbar, motivos de desconexão e upgrade, andamento da pré-geração) e o visual de console e logs próprios do Calcite estão disponíveis em inglês (`en`), chinês simplificado (`zh`), japonês (`ja`), espanhol (`es`), português do Brasil (`pt`) e norueguês bokmål (`nb`).
 
 Por padrão, `calcite.properties` vem com `language=auto`:
 
 - No jogo, cada jogador vê as mensagens do Calcite no idioma do cliente Minecraft dele, com fallback para inglês nos idiomas ainda não traduzidos.
 - Terminais interativos detectam o locale do sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, painéis de hospedagem e `logs/latest.log` mantêm a compatibilidade com o vanilla.
-- Definir `language=pt`, `zh`, `ja`, `es` ou `en` (ou tags como `pt-BR` e `zh-CN`) fixa o idioma do servidor.
-- Operadores e o console podem trocar o idioma na hora com `/calcite language [auto|en|zh|ja|es|pt]`.
+- Definir `language=pt`, `zh`, `ja`, `es`, `nb` ou `en` (ou tags como `pt-BR`, `zh-CN` e `nb-NO`) fixa o idioma do servidor.
+- Operadores e o console podem trocar o idioma na hora com `/calcite language [auto|en|zh|ja|es|pt|nb]`.
 - Qualquer mensagem de reinício ou crash personalizada em `calcite.properties` é mantida exatamente como escrita.
 
 ## Heartbeat {#heartbeat}
@@ -154,11 +154,13 @@ Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 
 Para instalar um plugin WASM, escolha **uma só opção**: coloque `plugins/hello.calcite` com apenas `plugin.toml` e `plugin.wasm` na raiz do zip ou coloque `plugins/hello.wasm` e `plugins/hello.toml` lado a lado.
 
-O Calcite dá preferência à biblioteca nativa que corresponde ao sistema operacional e à CPU do servidor (por exemplo, `native/linux-x64.so`). Nesse caso, se o ID do plugin não estiver em `trusted-plugins`, o Calcite recusa o pacote em vez de usar WASM, a menos que `wasm-plugins` o cite. Se não houver correspondência, usa `plugin.wasm` quando disponível.
+Por padrão, um plugin fora de `trusted-plugins` prefere o `plugin.wasm` do pacote; se ele não existir, usa o build nativo compatível. Um plugin listado prefere o build nativo compatível.
+
+Com `require-trusted-plugins=true`, bibliotecas nativas pré-compiladas fora da lista são recusadas, mesmo quando o pacote inclui `plugin.wasm`, a menos que `wasm-plugins` selecione WASM.
 
 Para usar o `plugin.wasm` de um plugin no lugar, adicione o ID dele a `wasm-plugins` (separados por vírgula). Ele passa a rodar em WASM mesmo que tenha um build nativo ou não esteja em `trusted-plugins`, e um plugin listado sem `plugin.wasm` não é carregado. `wasm-plugins=*` faz o mesmo com todos os plugins que têm `plugin.wasm`. Um que não tenha é carregado como seria sem a opção, e o console o cita uma vez ("roda de forma nativa: ele não tem build WASM para wasm-plugins=*"). É possível combinar `*` e IDs: um ID listado sem `plugin.wasm` continua sendo recusado.
 
-Um plugin forçado a WASM mantém suas capacidades: um confiável continua recebendo todas as que pede, exceto `session_op`, como no nativo, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos confiáveis carregam um. Ele também roda de outro jeito:
+Um plugin forçado a WASM mantém suas capacidades: um confiável continua recebendo todas as que pede, exceto `session_op`, `mine_as_player` e `protect_mining`, como no nativo, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos confiáveis carregam um. Ele também roda de outro jeito:
 
 - `usize` e `isize` têm 32 bits, não 64.
 - `plugin-heap-mb` limita a memória de cada uma das instâncias dele, e não o que uma única chamada ocupa, e essa memória dura entre chamadas e nunca diminui. As chamadas dele compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo.
@@ -187,7 +189,7 @@ heap-mb = 512
 
 Um plugin que exporta serviços roda nas chamadas de outros plugins, e qualquer plugin pode chamá-lo. Cada chamada a um serviço para no teto, o menor entre o orçamento por tick do serviço e o que sobra para quem chama menos 1 ms, e quem chama é cobrado no máximo por isso. Um serviço cujo tempo de CPU termina mais de 2 ms depois do teto tem culpa, não quem o chama (18 ms para um serviço WebAssembly no Windows), assim como um que leva em tempo real mais que o quádruplo do teto, e pelo menos 50 ms. Esse limite em tempo real conta também o tempo real dos serviços que o próprio serviço chama, e nunca é maior que o que sobra para quem chama do seu próprio quádruplo do orçamento, para o qual conta o tempo real dos serviços que ele chamou antes, nem menor que 2 ms depois do teto, e quem chama sem nada disso sobrando tem as chamadas a serviços recusadas. Ainda assim, o tick espera o serviço parar: um WebAssembly para no máximo cerca de 1 ms depois do teto, ou 16 ms no Windows, onde o temporizador do sistema anda em passos de 15,6 ms, e um nativo quando o combustível acaba, mais tarde quanto mais devagar o código dele roda para o combustível. Um serviço que tem uma falha grave por passar ainda mais do teto, como um nativo que dorme, segura o tick por mais tempo a cada vez, até que as falhas graves o desativem: com os padrões, depois de 5 em um minuto.
 
-Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam, exceto `session_op`, que você precisa conceder explicitamente em `plugins/capabilities.toml`.
+Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam, exceto `session_op`, `mine_as_player` e `protect_mining`, que você precisa conceder explicitamente em `plugins/capabilities.toml`. Um plugin nativo fora da lista também roda sem isolamento. O servidor avisa, mas não concede capacidades extras da API.
 
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
 

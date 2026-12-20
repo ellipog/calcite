@@ -1,0 +1,174 @@
+---
+title: Virtuelle objekter
+description: Vis hologrammer, bosslinjer, falske blokker og andre objekter som bare finnes i pakkene til spillerne pluginen velger.
+---
+
+# Virtuelle objekter
+
+Et virtuelt objekt finnes bare i pakkene som sendes til utvalgte spillere. Det kan være blokker som vises i stedet for de virkelige blokkene, entiteter, svevende tekst, bosslinjer og lignende. Serveren lagrer ingen blokk eller entitet for objektet, og bare de utvalgte spillerne ser det.
+
+Falske blokker, falske entiteter, hologrammer, bosslinjer, sidepaneler, lag, oppføringer i spillerlisten, dialoger, kameraer og individuelle verdensgrenser støttes. Se [typetabellen](#kinds). Sjekk `has_feature(FEATURE_VIRTUAL)` før du bruker funksjonene.
+
+## Kall {#calls}
+
+Et objekt opprettes skjult, vises til én spiller om gangen og fjernes for alle samtidig. Kallene krever rettigheten `virtual`, som innvilges på forespørsel.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `virtual_create(kind, spec)` | Oppretter et skjult objekt av typen `VIRTUAL_KIND_*` fra en sammensatt NBT-verdi. Region eller global instans. | `unsupported` hvis typen ikke er implementert, `bad_layout` hvis `spec` ikke kan dekodes, `bad_argument` ved brudd på reglene for typen og `denied` ved mer enn 4 096 objekter for pluginen eller mer enn 128 MiB til sammen for alle plugins. |
+| `virtual_update(object, spec)` | Endrer feltene angitt i `spec` og sender objektet på nytt til spillerne som ser det. Region eller global instans. | `bad_layout`, `bad_argument`, `denied` hvis grensen for en spiller eller fellesgrensen på 128 MiB overskrides. |
+| `virtual_show(object, player)` | Viser objektet til en spiller i regionen som gjør kallet. Gjentatte kall har ingen virkning. | `stale_handle` hvis spilleren har gått ut, `denied` hvis spillergrensen eller fellesgrensen på 128 MiB overskrides. |
+| `virtual_hide(object, player)` | Skjuler objektet for en spiller i regionen som gjør kallet. Gjentatte kall har ingen virkning. | `stale_handle` hvis spilleren har gått ut. |
+| `virtual_destroy(object)` | Fjerner objektet for alle som ser det. Region eller global instans. | |
+
+Alle kallene kan også gi `bad_handle` hvis handlet ikke viser til et objekt som tilhører pluginen, og `stale_handle` hvis objektet allerede er fjernet.
+
+Én kjøring av en håndterer, oppgave eller kommando kan gjøre opptil 16 384 endringer i objektene. Endringene kan til sammen berøre høyst 1 048 576 falske blokker. Blokkene i en spesifikasjon telles én gang, og så én gang til for hver spiller som mottar dem når objektet vises, skjules, endres eller fjernes. Endringer utover en av grensene gir `denied`. Den første endringen i en kjøring tillates uansett hvor mange blokker den berører, slik at et objekt som vises til mange spillere, alltid kan endres eller fjernes.
+
+Objektene til alle plugins deler 128 MiB, så én plugin kan bruke opp plassen til de andre. Et objekt teller like mye som dataene som overføres ved hot restart. Det er 16 byte per falsk blokk, feltene til en falsk entitet eller et hologram (samme byte som teller mot grensen på 256 KiB), 16 byte for hver spiller som ser objektet, og 32 byte pluss navnene på verdenen og pluginen. Hvis en opprettelse, visning eller oppdatering øker størrelsen utover grensen, feiler kallet med `denied`. Serveren logger en advarsel med navnet på pluginen høyst én gang i minuttet per plugin. Plassen frigjøres når du fjerner eller skjuler objektet eller gjør det mindre.
+
+Du kan åpne kistemenyer (`minecraft:generic_9x1` til `minecraft:generic_9x6`), `minecraft:anvil` og `minecraft:hopper`. Bruk handlet du får tilbake til å fylle plassene under tilbakekallet ved åpning. `inventory_click` gir et skrivebeskyttet øyeblikksbilde. Klikk flytter aldri items i menyen eller spillerens inventar. Når menyen lukkes, gjenopprettes markøren.
+
+I en virtuell meny krever `inventory_click` at både vinduet og menytilstanden er gjeldende. Hvis et nytt klikk kommer med tilstanden fra før det første klikket, sender Calcite innholdet og det markøren holder på nytt uten å kalle opp hendelsesbehandleren igjen.
+
+Endringene trer i kraft når kallet returnerer, og sendes til spillerne på slutten av ticken. Senere kall i samme kjøring kan allerede se dem. Du kan dermed opprette, vise og fjerne et objekt i én kommando. Hvis kjøringen feiler, forkastes alle endringene.
+
+## Typer {#kinds}
+
+| Type | Beskrivelse | Implementert |
+| --- | --- | --- |
+| `VIRTUAL_KIND_FAKE_BLOCK` | Blokker som vises i stedet for de virkelige blokkene. | Ja |
+| `VIRTUAL_KIND_FAKE_ENTITY` | En entitet, også visningsentiteter. | Ja |
+| `VIRTUAL_KIND_HOLOGRAM` | Tekstlinjer som svever på en posisjon. | Ja |
+| `VIRTUAL_KIND_BOSS_BAR` | En bosslinje. | Ja |
+| `VIRTUAL_KIND_SCOREBOARD` | Et sidepanel eller lag. | Ja |
+| `VIRTUAL_KIND_TAB_LIST` | Én oppføring i spillerlisten. | Ja |
+| `VIRTUAL_KIND_DIALOG` | Et dialogvindu. | Ja |
+| `VIRTUAL_KIND_CAMERA` | En kameraposisjon spilleren ser fra. | Ja |
+| `VIRTUAL_KIND_WORLD_BORDER` | En verdensgrense bare denne spilleren ser. | Ja |
+
+## Dialoger {#dialogs}
+
+Lag en dialog med `calcite.kit.Dialog.notice`, `Dialog.confirmation` eller en `Dialog` med opptil åtte knapper og åtte tekstfelt. Send `dialog.spec()` til `virtual_create(VIRTUAL_KIND_DIALOG, ...)` og kall `virtual_show` for én spiller. Bruk `virtual_hide` før du viser samme objekt til en annen spiller. En oppdatering erstatter hele dialogspesifikasjonen.
+
+Legg til en håndterer med `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` og ta med delen i `@plugin`. Svaret inneholder objektet, spilleren, en knappindeks som starter på null, og feltverdier du ikke kan stole på. En ny dialog erstatter den forrige. Hver visning godtar høyst ett svar. Ny innlasting gjør den gamle visningen ugyldig, og dialoger forsvinner ved hot restart.
+
+## Kamera og grense {#camera-and-border}
+
+Kameraet tar `world`, `pos` (tre double-verdier) og valgfritt `rotation` (horisontal og vertikal vinkel som to float-verdier). Det fungerer i spillerens verden innenfor rekkevidde og i en chunk som allerede er sendt til spilleren. Grensen har de valgfrie feltene `center` (to double-verdier), `size` (double), `warning_blocks` og `warning_time` (ikke-negative heltall, tid i sekunder). Utelatte felt får standardverdiene fra vanilla. Det høyeste handlet har forrang. Når objektet skjules, gjenopprettes neste visning eller spillets egen. Den faktiske grensen endres ikke.
+
+## Virtuell HUD {#virtual-hud}
+
+Bosslinjer, sidepaneler, lag og oppføringer i spillerlisten sendes bare til de valgte spillerne uansett dimensjon. Når en spiller går ut, slettes spillerens visning. Ny innlasting fjerner pluginens objekter. Hvis sidepaneler eller lagmedlemskap overlapper, har det høyeste objekthandlet forrang. Når objektet fjernes, gjenopprettes neste visning eller verdenens gjeldende poengtavle.
+
+Tekstfelt godtar strenger eller tekstkomponenter. Ved oppdateringer kan uendrede felt utelates, men modusen for poengtavlen kan ikke byttes.
+
+- `VIRTUAL_KIND_BOSS_BAR` krever `title`. `progress` er et flyttall fra 0 til 1 (standard 1). Heltallene `color`, `overlay` og `flags` har standardverdi 0 og godtar henholdsvis 0–6, 0–4 og 0–7.
+- `VIRTUAL_KIND_SCOREBOARD` bruker som standard `mode: sidebar` med `title` og opptil 15 tekstlinjer i `lines`. `mode: team` tar `title`, valgfrie `prefix` og `suffix`, heltallet `color` (−1 for ingen eller 0–15) og opptil 64 unike navn på poenginnehavere i `members` (40 byte hver). `mode: list` og `mode: below_name` tar `title` og en sammensatt verdi `scores` som knytter opptil 64 navn på poenginnehavere (høyst 40 byte hver) til NBT-heltall. Høyeste handle har forrang for hver enkelt visningsplass. Når objektet fjernes, gjenopprettes neste visning eller verdenens gjeldende mål.
+- `VIRTUAL_KIND_TAB_LIST` krever `label`. Heltallene `latency` (millisekunder) og `order` er ikke-negative med standardverdi 0. `mode: header_footer` tar `header` og `footer`. Høyeste handle har forrang. Når objektet fjernes, gjenopprettes neste visning eller begge feltene tømmes.
+
+`mode: sidebar` godtar også opptil 15 oppføringer i `entries` i stedet for `lines`. Hver sammensatte verdi har tekstfeltet `label`, NBT-heltallet `score` (kan være negativt) og valgfritt `number_format`. `{mode:"blank"}` skjuler tallet, `{mode:"styled",style:{bold:1b}}` formaterer det og `{mode:"fixed",text:"Points"}` erstatter det med tekst. Uten formatering vises tallet som et vanlig heltall. En oppdatering som angir `entries`, erstatter `lines` og omvendt.
+
+`mode: team` godtar også `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) og de boolske NBT-byteverdiene `friendly_fire` og `see_friendly_invisibles` (`0b` eller `1b`). Standardverdiene er `always`, `always` og `0b` for begge flaggene. Innstillingene sendes bare til spilleren som ser objektet, og endrer ikke kollisjoner eller kamp på serveren.
+
+`mode: hidden_players` tar `players`, en liste med opptil 64 unike spiller-UUID-er som strenger. Hver UUID holdes utenfor spillerlisten til mottakeren så lenge minst ett synlig objekt skjuler den, også når spilleren kommer tilbake. Å skjule en oppføring fjerner ikke profilen og påvirker verken entiteten eller utseendet. Når det siste slike objektet skjules eller fjernes, eller pluginen lastes inn på nytt, kommer oppføringen tilbake. Ved hot restart beholdes skjulingen for plugins som lastes inn. Oppføringer som bare var skjult av plugins som ikke ble lastet inn, gjenopprettes.
+
+## Falske blokker {#fake-blocks}
+
+Et objekt med falske blokker er et sett med blokktilstander i én verden.
+
+| Felt | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | Streng | Verdenen, for eksempel `"overworld"` eller `"minecraft:the_nether"`. Obligatorisk ved opprettelse. |
+| `blocks` | Liste over sammensatte verdier | Hver inneholder `pos`, en `IntArray` med x, y og z, og `state`, en `Int` med ID-en til blokktilstanden. |
+
+En oppdatering kan angi ett av feltene og beholder det andre. Ingen andre felt er tillatt. En posisjon kan forekomme én gang, og tilstanden må finnes på serveren. Ett objekt kan inneholde opptil 4 096 blokker, en spesifikasjon kan være opptil 256 KiB, og hver spiller kan se høyst 65 536 falske blokker til sammen fra alle plugins.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_BLOCK, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command a row of `state` blocks only they see.
+fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var blocks = List<Tag>()
+    for i in 0..5 {
+        var b = LinkedMap<String, Tag>()
+        b.insert(String("pos"), Tag.IntArray([x + i, y, z]))
+        b.insert(String("state"), Tag.Int(state))
+        blocks.push(Tag.Compound(b))
+    }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("blocks"), Tag.List(blocks))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+Når to objekter dekker samme posisjon for en spiller, har det sist opprettede forrang. Hvis du skjuler eller fjerner det, vises det andre igjen, eller den virkelige blokken hvis ingen objekter gjenstår.
+
+Bare klienten ser den falske blokken. Serveren bruker den virkelige blokken i alle beregninger.
+
+- Lyset kommer fra den virkelige blokken. Klienten belyser den falske på samme måte som andre blokker den mottar.
+- Klienten registrerer kollisjoner med den falske blokken. Serveren registrerer ingen kollisjon. En spiller som står på et falskt gulv over luft, svever fra serverens perspektiv. Etter 80 tick kicker serveren spilleren for å fly, som for en blokk som bare finnes på klienten. Når klienten oppgir at spilleren står på bakken uten noe under seg, sender serveren blokkene under spilleren på nytt. De viser fremdeles det falske gulvet.
+- En falsk blokk skjuler blokkentiteten til den virkelige blokken. Dataene sendes ikke mens den falske blokken vises, og sendes på nytt når den skjules. En falsk kiste eller et falskt skilt får ingen blokkentitet og vises derfor uten innhold eller tekst.
+
+## Falske entiteter og hologrammer {#fake-entities-and-holograms}
+
+En falsk entitet er én entitet av en type klienten kan motta, med unntak av spillere og enderdrager. Et hologram er en tekstvisning med flere linjer som vender mot den som ser på.
+
+| Felt | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | Streng | Verdenen. Obligatorisk ved opprettelse. |
+| `pos` | Liste med 3 double-verdier | Posisjonen angitt med x, y og z. Obligatorisk ved opprettelse. |
+| `rotation` | Liste med 2 float-verdier | Horisontal og vertikal vinkel i grader. Begge er 0 hvis utelatt. |
+| `range` | Heltall | Horisontal synsavstand i blokker, fra 1 til typens egen rekkevidde, som også er standardverdien. |
+| `type` | Streng | Bare falske entiteter. Entitetstypen, for eksempel `"zombie"` eller `"minecraft:block_display"`. Obligatorisk ved opprettelse. |
+| `data` | Heltall | Bare falske entiteter. Data fra spawnpakken, for eksempel tilstands-ID-en til en fallende blokk. Hver klient får ID-en etter sin egen nummerering, som for en virkelig fallende blokk. Standard er 0. |
+| `invisible` | Byte | Bare falske entiteter. 1 for usynlig, ellers 0. |
+| `pose` | Streng | Bare falske entiteter. Navnet på kroppsstillingen med små bokstaver, for eksempel `"crouching"` eller `"sleeping"`. |
+| `lines` | Liste | Bare hologrammer. Opptil 256 linjer med en streng eller tekstkomponent per linje. |
+| `nbt` | Sammensatt verdi | Verdier i samme format som lagringsdataene til entiteten, fra listen nedenfor. |
+
+`nbt` kan angi `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` og `TicksFrozen` for alle typer. En blokk-, item- eller tekstvisning kan også angi visningsfeltene (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) og egne felt. For blokker er det `block_state`, for items `item` og `item_display` og for tekst `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` og `alignment`. En interaksjon kan angi `width`, `height` og `response`. Verdiene leses som ved innlasting av entiteten. Uleselige verdier beholder standardverdien. Hologramteksten hentes fra `lines` og påvirkes ikke av `nbt`.
+
+En oppdatering kan angi alle disse feltene og beholder resten. Verdier i `nbt` legges til de tidligere verdiene. En ny `type` bruker typens rekkevidde med mindre `range` er angitt, og beholder bare `nbt`-verdiene som er felles for alle typer. Hver spiller kan se opptil 4 096 falske entiteter til sammen fra alle plugins. Feltene til et objekt, med linjene og alle `nbt`-verdiene fra oppdateringene, kan bruke opptil 256 KiB. Hver streng kan være opptil 65 535 byte i Modified UTF-8. Lister og sammensatte verdier kan ha opptil 512 nivåer slik de overføres ved hot restart, der en linje ligger fire nivåer inn og en `nbt`-verdi to. Mot grensen på 1 048 576 falske blokker per kjøring teller objektet som én blokk pluss én per 16 byte. En plugins falske entiteter og hologrammer kan bruke høyst 32 MiB til sammen. Opprettelse eller oppdatering utover dette gir `denied`.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command two lines of text only they see.
+fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("lines"), Tag.List([Tag.String(String("Welcome")), Tag.String(String("to the shop"))]))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_HOLOGRAM, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+En spiller får tilsendt en falsk entitet når klienten har chunken og den horisontale avstanden ikke overstiger den korteste av entitetens rekkevidde og spillerens synsavstand, som for en virkelig entitet. Den fjernes når den kommer utenfor rekkevidde og sendes igjen når den kommer tilbake. Flytting og verdiendringer sendes som endringer. Ved bytte av type eller verden fjernes entiteten og sendes på nytt.
+
+Bare klienten ser den falske entiteten. Den beveger seg ikke, faller ikke og lager ingen lyd av seg selv. Nettverks-ID-en er negativ, så den tar eller deler aldri ID-en til en virkelig entitet. Hvis en råpakke fra en plugin spawner en virkelig entitet med ID-en til en falsk entitet på en klient, får den falske entiteten en annen ID på den klienten.
+
+Abonner på `virtual_interact` for å motta angrep og bruk på falske entiteter du selv har spawnet. Hendelsen oppgir spilleren, handlet til det virtuelle objektet og handlingen. Ved bruk får du også hånden, treffposisjonen relativt til entiteten og om spilleren holdt inne sniketasten. Disse tre verdiene kommer fra klienten. Ingen vanilla-handling kjøres. Klikk på en falsk entitet som ble fjernet ved ny innlasting av pluginen, ignoreres.
+
+## Ny innlasting og omstart {#reloads-and-restarts}
+
+Når den nye versjonen er lastet inn, fjernes objektene til den gamle versjonen for alle spillere, og de gamle handlene blir ugyldige. Hvis innlastingen feiler, beholder den gamle versjonen objektene. Når en plugin lastes ut eller deaktiveres etter en feil, fjernes objektene.
+
+Ved hot restart overføres objektene med handlene og informasjon om hvem som ser dem. Spillere som blir i spillet, ser fortsatt det samme. Spillere som går gjennom konfigureringen på nytt, mottar chunkene med de falske blokkene. Falske entiteter fjernes og sendes på nytt når spilleren overføres. Hvis en plugin ikke lastes inn i den nye prosessen, fjernes objektene og de virkelige blokkene sendes på nytt. Hvis dataene overskrider en grense, for eksempel totalgrensen på 128 MiB, vurderes objektene i opprettelsesrekkefølge. De som ikke får plass, fjernes på samme måte.
+
+Spillere som går ut og kommer tilbake, ser ingen objekter. Vis dem objektene på nytt.
+
+Bruk `inventory_open_virtual` for en beholdermeny uten en tilhørende blokk. Se [Inventarer](inventories.md). `player_set_prefix` under [Spillere](players.md) bruker også rettigheten `virtual`.
+
+Se [virtuelle objekter](../../../../../docs/plugins/api/virtual.md).

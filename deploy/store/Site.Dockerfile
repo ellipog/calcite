@@ -8,6 +8,8 @@ COPY --chown=node:node . /repo
 RUN chown node:node /repo/site
 USER node
 ARG STORE_BUILD=internal
+ARG STORE_INDEXABLE=0
+ENV STORE_INDEXABLE=$STORE_INDEXABLE
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN case "$STORE_BUILD" in internal) bun run build:internal ;; public) bun run build ;; *) exit 1 ;; esac
 CMD ["bun", "run", "start", "--hostname", "0.0.0.0"]
