@@ -62,12 +62,12 @@ import server.config.{CRASH_LOOP_MESSAGE, CalciteConfig}
 import server.crash.{CrashReport, ReportKind, crash_file, file_time}
 import server.i18n.{Locale, crash_loop, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stop_typed, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_hung_stop_typed, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
 import server.suppressed.{Suppressed}
-import server.handoff.{Control, SwitchResult, gate_listen_line, listen_label, signal_line, switch_listener}
+import server.handoff.{Control, SwitchResult, cold_upgrade_program, gate_listen_line, listen_label, signal_line, switch_listener}
 import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
 import server.proxy.{Proxy, Said}
-import server.restart.{CONSOLE_CHANNEL, HANG_DIAG_CHANNEL}
+import server.restart.{CONSOLE_CHANNEL, HANG_DIAG_CHANNEL, SUPERVISOR_COLD_UPGRADE}
 import server.status.{ServerStatus}
 import std.c.{CLibrary}
 import std.env.{os}
@@ -401,6 +401,7 @@ struct Supervisor {
     busy_s: i64 = 0
     stopping: bool = false
     exit_code: u8? = none
+    cold_upgrade: String? = none
     details: List<(String, String)> = List<(String, String)>()
     reported: String? = none
     control_buf: List<u8> = List<u8>()
@@ -496,6 +497,24 @@ impl Supervisor {
                 exit(1)
             }
             self.watch()
+            if let program = self.cold_upgrade.take() {
+                let stopped = self.wait_cold_exit()
+                self.pass_signals()
+                self.gate_drain()
+                if not stopped {
+                    exit(1)
+                }
+                if self.stop_asked or self.stop_typed {
+                    exit(0)
+                }
+                if let p = mut self.proxy {
+                    p.server_cold()
+                }
+                self.program = program
+                after = none
+                self.after_crash = false
+                continue
+            }
             let status = self.end_status()
             if let code = self.exit_code {
                 // It stopped.
@@ -626,7 +645,7 @@ impl Supervisor {
             },
             err(_) => {},
         }
-        var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}"]).pass(theirs)
+        var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}", String(SUPERVISOR_COLD_UPGRADE)]).pass(theirs)
         if their_console >= 0 {
             command = command.arg("{CONSOLE_CHANNEL}{their_console}").pass(their_console)
         }
@@ -904,6 +923,8 @@ impl Supervisor {
             self.stopping = true
         } else if what == "exit" and words.len() >= 2 {
             self.exit_code = some(u8.parse(words[1]) ?? 1)
+        } else if what == "cold-upgrade" and words.len() == 2 and self.stopping {
+            self.cold_upgrade = cold_upgrade_program(words[1].copy())
         } else if what == "crashed" and words.len() >= 2 {
             self.reported = some(line[8..])
         }
@@ -1000,6 +1021,30 @@ impl Supervisor {
         self.statuses.push((pid, st))
         if self.statuses.len() > 32 {
             self.statuses = self.statuses[self.statuses.len() - 32..]
+        }
+    }
+
+    fn wait_cold_exit(mut self) -> bool {
+        let began = unsafe { Instant.now() }
+        loop {
+            self.reap_all()
+            for (pid, status) in self.statuses {
+                if pid == self.pid {
+                    return status.success()
+                }
+            }
+            // A hot restart's child isn't ours to reap on macOS.
+            if os() == "macos" {
+                if let l = self.libc {
+                    if not l.kill(self.pid, 0) {
+                        return true
+                    }
+                }
+            }
+            if ms_since(began) >= 3000 {
+                return false
+            }
+            unsafe { thread.sleep(20000000) }
         }
     }
 
