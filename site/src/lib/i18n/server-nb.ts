@@ -3,7 +3,7 @@ import type { ServerDict } from './server-en';
 export const SERVER_NB: ServerDict = {
 	site: {
 		title: 'calcite · en Minecraft-server skrevet i Calx',
-		description: 'Kjør en server for Minecraft: Java Edition på Linux, macOS eller Windows. Sett opp en nightly-versjon og sammenlign verdensgenereringen med vanilla, Paper og C2ME.',
+		description: 'Kjør en server for Minecraft: Java Edition på Linux, macOS eller Windows. Sett opp en nightly-versjon og sammenlign verdensgenereringen med Pumpkin, vanilla, Paper og C2ME.',
 		lead: 'En server for Minecraft: Java Edition, skrevet fra bunnen av i Calx.',
 		suffix: ' · Minecraft-serveren calcite',
 		notMojang: 'Ikke et offisielt Minecraft-produkt. Ikke godkjent av eller tilknyttet Mojang eller Microsoft.',
@@ -14,7 +14,7 @@ export const SERVER_NB: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Benchmarks av verdensgenerering, lysberegning og klientflyging mot vanilla, Paper og C2ME.',
+			description: 'Benchmarks av verdensgenerering, lysberegning og klientflyging mot Pumpkin, vanilla, Paper og C2ME.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -132,7 +132,8 @@ export const SERVER_NB: ServerDict = {
 				done: 'alle {total} på {s} s',
 				again: 'Generer på nytt',
 				clock: '{s} s',
-				caption: 'Hver prikk er én av {total} chunker. Kartene spiller av målte hastigheter på en {cpu} med Minecraft 26.3 (median av {passes} kjøringer).',
+				caption: 'Hver prikk er én av {total} chunker. Kartene spiller av målte hastigheter på en {cpu} (median av {passes} kjøringer): Calcite og Pumpkin med Minecraft 26.4.1, Java-serverne med 26.3.',
+				captionPacks: 'Hver prikk er én av {total} chunker. Kartene spiller av målte hastigheter med Terralith og Terratonic på en {cpu} med Minecraft 26.3 (median av {passes} kjøringer).',
 				aria: '{name}: {v} chunker i sekundet med {threads}',
 			},
 		},
@@ -188,8 +189,8 @@ export const SERVER_NB: ServerDict = {
 		worldgen: {
 			title: 'Verdensgenerering',
 			switchLabel: 'Datapacks',
-			leadVanillaBefore: 'Vanillas egen verdensgenerering gjennom hele serveren – generert, belyst, lagret og komprimert – side om side med C2ME, Paper og vanilla på samme maskin. Calcite kjører den med sin egen ',
-			leadVanillaAfter: ', og vanilla, Paper og C2ME kjører den med Chunky. Calcite klarte {r1} ganger så mange chunker i sekundet som C2ME på én tråd, og {r32} ganger så mange på 32.',
+			leadVanillaBefore: 'Vanillas egen verdensgenerering gjennom hele serveren (generert, belyst, lagret og komprimert) side om side med Pumpkin, C2ME, Paper og vanilla på samme maskin. Calcite kjører den med sin egen ',
+			leadVanillaAfter: ', Pumpkin med ChunkLoader, og vanilla, Paper og C2ME med Chunky. Calcite klarte {rp1} ganger så mange chunker i sekundet som Pumpkin på én tråd ({r1} ganger C2ME), og {rp32} ganger Pumpkin på 32 ({r32} ganger C2ME).',
 			leadPacksBefore: 'C2ME har publisert en benchmark som genererer en verden med Terralith og Terratonic, side om side med Paper og vanilla. Calcite kjører den med sin egen ',
 			leadPacksAfter: ', og vanilla, Paper og C2ME kjører den med Chunky, på samme maskin og satt opp slik C2ME gjør det. Calcite laget {r1} ganger så mange chunker i sekundet som C2ME på én tråd, og {r32} ganger så mange på 32.',
 			figCpsTitle: 'Chunker i sekundet',
@@ -205,9 +206,9 @@ export const SERVER_NB: ServerDict = {
 			cols: ['tråder', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'CPU for Calcite, s'],
 			memCol: 'Calcites minne, MiB',
 			pointsLeftVanilla: [
-				'Vanilla-terreng uten datapacks, på C2MEs seed, {seed}, i Minecraft 26.3 (Linux, median av {passes} roterende runder, én server om gangen).',
+				'Vanilla-terreng uten datapacks, på C2MEs seed, {seed} (Linux, median av {passes} roterende runder, én server om gangen). Calcite og Pumpkin kjørte på Minecraft 26.4.1, mens Java-tallene er fra 26.3 på samme maskin.',
 				'Hver kjøring starter i en ny verden med en oppvarming på {warmup} blokker rundt origo, og måler så en radius på {radius} blokker rundt koordinatene 1 000 000, 1 000 000: {chunks} chunker.',
-				'Java-serverne kjører på JDK 25 med C2MEs flagg og en heap på 16 GiB som tas i bruk fra start. Toppminnet deres er derfor bare den heapen, og det sammenlignes ikke.',
+				'Java-serverne kjører på JDK 25 med C2MEs flagg og en heap på 16 GiB som tas i bruk fra start, så toppminnet deres sammenlignes ikke. Calcite nådde 761 til 1 307 MiB RSS og Pumpkin 668 til 1 079 MiB.',
 				'På en lang kjøring fyller vanilla med Chunky opp heapen. Derfor får den vanillas egen save-all-flush hvert 120. sekund, noe som koster den rundt 8 %. C2MEs benchmark gir vanilla en patchet Chunky som ikke er publisert.',
 			],
 			pointsLeftPacks: [
@@ -217,10 +218,10 @@ export const SERVER_NB: ServerDict = {
 				'På en lang kjøring fyller vanilla med Chunky opp heapen. Derfor får den vanillas egen save-all-flush hvert 120. sekund, noe som koster den rundt 8 %. C2MEs benchmark gir vanilla en patchet Chunky som ikke er publisert.',
 			],
 			pointsRightVanilla: [
-				'Calcite ved {commit}. Vanilla på Fabric {fabric}, Paper {paper} og C2ME {c2me}, alle med Chunky {chunky}, ved {othersCommit}.',
-				'Paper nådde toppen på rundt 827 chunker i sekundet med 16 tråder og sank litt med 32. Vanilla flatet ut på rundt 230 til 253 i sekundet fra 8 tråder og oppover.',
-				'Riggen sjekker Calcites generering av Oververdenen, Nether og Enden mot vanilla, blokk for blokk, på seed-rutenettet sitt.',
-				'C2MEs egen benchmark bruker en radius på 3 072 blokker, og det tar vanilla flere timer på én tråd. Denne er mindre, slik at alle fire serverne kan kjøres med seks ulike trådantall over tre runder.',
+				'Calcite ved {commit}. Pumpkin {pumpkin} (Anvil, ZLib-nivå 6, standardlys) med ChunkLoader {chunkloader} (batch 256, auto-throttle av). Vanilla på Fabric {fabric}, Paper {paper} og C2ME {c2me}, alle med Chunky {chunky}, ved {othersCommit}.',
+				'Pumpkin har ingen innstilling for antall tråder til verdensgenerering, så under 32 tråder låses den med taskset (P-kjerner først) og kjører fritt på 32, der den når 1 346 chunker i sekundet. Paper nådde toppen rundt 827 med 16 tråder, og vanilla flatet ut på 230 til 253 fra 8 tråder og oppover.',
+				'Riggen sjekker Calcites generering av Oververdenen, Nether og Enden mot vanilla, blokk for blokk, på seed-rutenettet sitt. Pumpkins lagrede .mca-chunker når minecraft:full med himmel- og blokklys, men skriver ikke et structures-felt.',
+				'C2MEs egen benchmark bruker en radius på 3 072 blokker, og det tar vanilla flere timer på én tråd. Denne er mindre, slik at alle fem serverne kan kjøres med seks ulike trådantall over tre runder.',
 			],
 			pointsRightPacks: [
 				'Calcite ved {commit}. Vanilla på Fabric {fabric}, Paper {paper} og C2ME {c2me}, alle med Chunky {chunky}, ved {othersCommit}.',
@@ -228,6 +229,7 @@ export const SERVER_NB: ServerDict = {
 				'Riggen sjekker et utvalg på 264 av chunkene Calcite genererer med datapackene, og i hver eneste av dem stemmer det som må stemme med vanilla.',
 				'C2MEs egen benchmark bruker en radius på 3 072 blokker, og det tar vanilla flere timer på én tråd. Denne er mindre, slik at alle fire serverne kan kjøres med seks ulike trådantall over tre runder.',
 			],
+			listSep: ', ',
 			andOthers: ' og ',
 		},
 		light: {
@@ -248,8 +250,8 @@ export const SERVER_NB: ServerDict = {
 			lead: 'Fra repoet, med Calx. Hver av dem bygger release-serveren først. Klientbenchmarken trenger en maskin med skrivebordsmiljø og Minecraft: Java Edition installert.',
 			comments: [
 				'# en ekte klient som logger inn og flyr',
+				'# Calcite og Pumpkin på vanillas verdensgenerering (3 roterende runder)',
 				'# hele den roterende serien for verdensgenerering: Calcite, C2ME, Paper og vanilla, med og uten datapacks',
-				'# bare Calcite, på vanillas egen verdensgenerering',
 				'# lys, side om side med vanillas motor',
 			],
 			proseAfter: ' viser hvordan hver av dem er satt opp, og historikken bak hvert eneste tall. Nettsiden leser resultatfilene når den bygges, så en ny kjøring dukker opp her ved neste publisering.',

@@ -202,9 +202,9 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 									bm.run.comments[0],
 									'calx bench/client.calx --record',
 									bm.run.comments[1],
-									'calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --record',
+									'calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --servers calcite,pumpkin --workloads vanilla --record',
 									bm.run.comments[2],
-									'calx bench/terralith.calx --no-packs --record',
+									'calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --record',
 									bm.run.comments[3],
 									'calx rig/runner/light_timing.calx',
 								].join('\n')}

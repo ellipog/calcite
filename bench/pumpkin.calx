@@ -1,0 +1,661 @@
+module bench.pumpkin
+
+// Runs the vanilla worldgen benchmark on Pumpkin (CAL-2535) using its official release binary and
+// the ChunkLoader WASM plugin from Pumpkin Market, over the exact same seed and areas as
+// bench/terralith.calx and bench/others.calx.
+//
+//     calx bench/pumpkin.calx [--threads 1,2,4,8,16,32] [--radius 1024] [--record]
+//     calx bench/pumpkin.calx --threads 32 --radius 512     # a quick look, not recorded
+
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.fs.{append_text, copy, exists, is_file, make_dir_all, read, remove_dir_all, write, write_text}
+import std.hash.{sha256}
+import std.http.{Header, get}
+import std.io.{flush}
+import std.json.{Json}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.regex.{Regex}
+import std.time.{Instant, Timestamp}
+import bench.kit.{commit, json_num, machine, parse_thread_list}
+import bench.packs.{SEED}
+import bench.terralith.{MEASURED_RADIUS, MEASURED_X, MEASURED_Z, WARMUP_RADIUS, WARMUP_X, WARMUP_Z, area_json}
+import tools.pyjson.{indented_ascii}
+import tools.repo.{die, platform, root, under}
+
+const PORT: i64 = 25643
+pub const PUMPKIN_VERSION: str = "0.3.0+26.4-26.70"
+pub const CHUNKLOADER_VERSION: str = "0.3.0"
+pub const CHUNKLOADER_FILE: str = "chunkloader-0.3.0.wasm"
+const CHUNKLOADER_URL: str = "https://market.pumpkinmc.org/api/plugins/sK0cCy3B/download"
+pub const CHUNKLOADER_SHA256: str = "e9ba72ef34e39de017f2001a3660881f109f57741d2ef53f31a03dcf4e382776"
+const BATCH_SIZE: i64 = 256
+
+struct BinaryPin {
+    file: str
+    url: str
+    sha256: str
+}
+
+fn pumpkin_pin() -> BinaryPin {
+    let plat = platform()
+    if plat == "linux" {
+        return BinaryPin {
+            file: "pumpkin-X64-v3-Linux",
+            url: "https://github.com/Pumpkin-MC/Pumpkin/releases/download/0.3.0%2B26.4-26.70/pumpkin-X64-v3-Linux",
+            sha256: "3d8f7cd6d67dc5c1af58aaa109931c1f64e945c3893541c6c811178dcd4c36c5",
+        }
+    }
+    if plat == "windows" {
+        return BinaryPin {
+            file: "pumpkin-X64-v3-Windows.exe",
+            url: "https://github.com/Pumpkin-MC/Pumpkin/releases/download/0.3.0%2B26.4-26.70/pumpkin-X64-v3-Windows.exe",
+            sha256: "8bb72e821e3969b8512f4fb544a6a1ebea637ab54544b66e2a8b0db5195d899c",
+        }
+    }
+    if plat == "macos" {
+        return BinaryPin {
+            file: "pumpkin-ARM64-macOS",
+            url: "https://github.com/Pumpkin-MC/Pumpkin/releases/download/0.3.0%2B26.4-26.70/pumpkin-ARM64-macOS",
+            sha256: "ba76f70e864276bd841d472d328af48af127dfbf22448253d1733726a3d40844",
+        }
+    }
+    die("pumpkin: unsupported platform '{plat}'")
+}
+
+fn cache_dir() -> String {
+    return under("build/bench/pumpkin")
+}
+
+fn work_dir() -> String {
+    return under("build/bench/{platform()}/pumpkin")
+}
+
+fn fetch_verified(file: str, url: str, expected_sha256: str, make_exec: bool) -> String {
+    match make_dir_all(cache_dir()) {
+        ok => {},
+        err(e) => die("pumpkin: {cache_dir()}: {e}"),
+    }
+    let dest = path.join(cache_dir(), file)
+    var ok_cached = false
+    if is_file(dest.copy()) {
+        if let ok(data) = read(dest.copy()) {
+            ok_cached = hex(sha256(data)) == expected_sha256
+        }
+    }
+    if not ok_cached {
+        println("pumpkin: fetching {file}")
+        flush()
+        let agent = Header { name: "User-Agent", value: "calcite-bench (github.com/ellipog/calcite)" }
+        var r = get(String(url), [agent], 300000, 335544320)
+        let resp = match r.wait() {
+            ok(x) => x,
+            err(e) => die("pumpkin: fetching {file}: {e}"),
+        }
+        if resp.status != 200 {
+            die("pumpkin: fetching {file}: HTTP {resp.status}")
+        }
+        if hex(sha256(resp.body.copy())) != expected_sha256 {
+            die("pumpkin: {file} doesn't match its sha256")
+        }
+        match write(dest.copy(), resp.body) {
+            ok => {},
+            err(e) => die("pumpkin: writing {dest}: {e}"),
+        }
+    }
+    if make_exec and platform() != "windows" {
+        match Command.new("chmod").args([String("+x"), dest.copy()]).run() {
+            ok => {},
+            err(e) => die("pumpkin: chmod +x {dest}: {e}"),
+        }
+    }
+    return dest
+}
+
+/// Fetches and SHA-256 verifies the pinned Pumpkin binary and ChunkLoader plugin.
+pub fn prepare_pumpkin() -> (String, String) {
+    let pin = pumpkin_pin()
+    let bin = fetch_verified(pin.file, pin.url, pin.sha256, true)
+    let wasm = fetch_verified(CHUNKLOADER_FILE, CHUNKLOADER_URL, CHUNKLOADER_SHA256, false)
+    return (bin, wasm)
+}
+
+struct CpuSlot {
+    cpu: i64
+    core: i64
+    max_mhz: f64
+    sibling_rank: i64
+}
+
+fn has_taskset() -> bool {
+    return match Command.new("taskset").arg("--version").output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+}
+
+// Orders logical CPUs so Pumpkin gets distinct physical P-cores first, then P-core HT siblings,
+// then E-cores. Returns none when `threads` covers all logical CPUs or on non-Linux hosts.
+fn cpu_affinity_for_threads(threads: i64) -> (String?, i64) {
+    if platform() != "linux" {
+        return (none, 0)
+    }
+    let out = match Command.new("lscpu").arg("-p=CPU,CORE,MAXMHZ").env("LC_ALL", "C").output() {
+        ok(o) => if o.status.success() { o.text() } else { return (none, 0) },
+        err(_) => return (none, 0),
+    }
+    var slots: List<CpuSlot> = []
+    var seen_cores = LinkedMap<i64, i64>()
+    var top_mhz = 0.0
+    for raw in out.lines() {
+        let line = raw.trim()
+        if line.is_empty() or line.starts_with("#") {
+            continue
+        }
+        let parts = line.split(",")
+        if parts.len() < 2 {
+            continue
+        }
+        let cpu = i64.parse(parts[0].trim()) ?? -1
+        let core = i64.parse(parts[1].trim()) ?? -1
+        if cpu < 0 or core < 0 {
+            continue
+        }
+        let mhz = if parts.len() >= 3 { f64.parse(parts[2].trim()) ?? 0.0 } else { 0.0 }
+        if mhz > top_mhz {
+            top_mhz = mhz
+        }
+        let rank = seen_cores.get(core) ?? 0
+        seen_cores.insert(core, rank + 1)
+        slots.push(CpuSlot { cpu: cpu, core: core, max_mhz: mhz, sibling_rank: rank })
+    }
+    let total_cpus = i64.wrap(slots.len())
+    if slots.is_empty() or threads >= total_cpus {
+        return (none, total_cpus)
+    }
+    if not has_taskset() {
+        die("pumpkin: taskset is required on Linux to cap threads ({threads} < {total_cpus} logical CPUs)")
+    }
+
+    // Partition into P-core primary, P-core HT siblings, E-core primary, and remaining.
+    let p_cutoff = top_mhz * 0.90
+    var ordered: List<CpuSlot> = []
+    for tier in [0, 1, 2, 3] {
+        var bucket: List<CpuSlot> = []
+        for s in slots {
+            let is_p = top_mhz <= 0.0 or s.max_mhz >= p_cutoff
+            let s_tier = if is_p and s.sibling_rank == 0 {
+                0
+            } else if is_p {
+                1
+            } else if s.sibling_rank == 0 {
+                2
+            } else {
+                3
+            }
+            if s_tier == tier {
+                bucket.push(s)
+            }
+        }
+        // Selection sort by max_mhz desc, then cpu asc.
+        var i: usize = 0
+        while i < bucket.len() {
+            var best = i
+            var j = i + 1
+            while j < bucket.len() {
+                if bucket[j].max_mhz > bucket[best].max_mhz or (bucket[j].max_mhz == bucket[best].max_mhz and bucket[j].cpu < bucket[best].cpu) {
+                    best = j
+                }
+                j += 1
+            }
+            if best != i {
+                let tmp = bucket[i]
+                bucket[i] = bucket[best]
+                bucket[best] = tmp
+            }
+            ordered.push(bucket[i])
+            i += 1
+        }
+    }
+
+    var picked = String("")
+    var k: usize = 0
+    let want = usize.wrap(threads)
+    while k < want and k < ordered.len() {
+        if k > 0 {
+            picked.push_str(",")
+        }
+        picked.push_str("{ordered[k].cpu}")
+        k += 1
+    }
+    if picked.is_empty() {
+        return (none, total_cpus)
+    }
+    return (some(picked), total_cpus)
+}
+
+fn append_log(file: String, line: String) {
+    match append_text(file, "{line}\n") {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn reset_log(file: String) {
+    match write_text(file, String("")) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn tail_lines(lines: List<String>, count: usize) -> String {
+    let start = if lines.len() > count { lines.len() - count } else { 0 }
+    var out = String("")
+    var i = start
+    while i < lines.len() {
+        if i > start {
+            out.push_str("\n")
+        }
+        out.push_str(lines[i])
+        i += 1
+    }
+    return out
+}
+
+fn parse_chunk_count(text: String) -> i64 {
+    return i64.parse(text.replace(",", "")) ?? 0
+}
+
+fn prepare_run_dir(folder: String, chunkloader_wasm: String) {
+    if exists(folder.copy()) {
+        match remove_dir_all(folder.copy()) {
+            ok => {},
+            err(e) => die("pumpkin: removing {folder}: {e}"),
+        }
+    }
+    let plug_dir = path.join(folder.copy(), "plugins")
+    let data_dir = path.join(plug_dir.copy(), "data/chunkloader")
+    match make_dir_all(data_dir.copy()) {
+        ok => {},
+        err(e) => die("pumpkin: {data_dir}: {e}"),
+    }
+    match copy(chunkloader_wasm, path.join(plug_dir, "chunkloader.wasm")) {
+        ok => {},
+        err(e) => die("pumpkin: copying chunkloader.wasm: {e}"),
+    }
+
+    let toml = "seed = \"{SEED}\"\nallow_nether = false\nallow_end = false\n\n[world]\nlighting = \"default\"\nautosave_ticks = 6000\nchunk_io_threads = 0\n\n[world.chunk]\ntype = \"anvil\"\n\n[world.chunk.compression]\nalgorithm = \"ZLib\"\nlevel = 6\n\n[networking.java]\nenabled = true\naddress = \"127.0.0.1:{PORT}\"\nencryption = false\nonline_mode = false\nview_distance = 10\nsimulation_distance = 10\n\n[networking.java.authentication]\nenabled = false\n\n[networking.bedrock]\nenabled = false\n\n[networking.bedrock.nethernet]\nenabled = false\n\n[networking.lan_broadcast]\nenabled = false\n\n[update_checker]\nenabled = false\n\n[telemetry]\nenabled = false\n\n[plugins]\nenabled = true\nhot_reload = false\nask_permission_confirmation = false\nallow_unsigned = true\nallowed_permissions = [\"fs.read.data\", \"fs.write.data\"]\nblocked_permissions = []\ninherit_env = false\nloopback_only = false\nverify_signatures = false\n"
+    match write_text(path.join(folder.copy(), "pumpkin.toml"), toml) {
+        ok => {},
+        err(e) => die("pumpkin: writing pumpkin.toml: {e}"),
+    }
+
+    let cl_cfg = "\{\n  \"continue_on_restart\": false,\n  \"force_load_existing_chunks\": false,\n  \"batch_size\": {BATCH_SIZE},\n  \"rate_limit\": 0,\n  \"auto_throttle\": false,\n  \"max_mspt\": 1000,\n  \"players_online\": \"ignore\",\n  \"players_online_min\": 1,\n  \"players_online_rate_limit\": 10,\n  \"silent\": false,\n  \"chat_progress\": false,\n  \"update_interval\": 2,\n  \"log_interval\": 2,\n  \"language\": \"en\",\n  \"default_radius\": 500,\n  \"default_shape\": \"square\",\n  \"default_pattern\": \"concentric\",\n  \"max_border_diameter\": 100000,\n  \"update_check\": false\n\}\n"
+    match write_text(path.join(data_dir, "config.json"), cl_cfg) {
+        ok => {},
+        err(e) => die("pumpkin: writing chunkloader config.json: {e}"),
+    }
+}
+
+fn run_chunkloader_area(
+    p: mut Child,
+    lines: mut List<String>,
+    console_log: String,
+    x: i64,
+    z: i64,
+    radius: i64,
+    run_rx: mut Regex,
+    fin_rx: mut Regex,
+) -> Json {
+    let began = unsafe { Instant.now() }
+    var progress: List<(f64, i64, f64)> = []
+
+    let cmds = "chunkloader shape square\nchunkloader pattern concentric\nchunkloader limit 0\nchunkloader center {x} {z}\nchunkloader radius {radius}\nchunkloader start\n"
+    match p.write_text(cmds) {
+        ok => {},
+        err(e) => {
+            p.kill()
+            _ = p.wait()
+            die("pumpkin: writing chunkloader command: {e}")
+        }
+    }
+
+    var chunks: i64 = -1
+    var took = 0.0
+    loop {
+        if let line = p.read_line(50) {
+            let now = unsafe { Instant.now() }.secs_since(began)
+            lines.push(line.copy())
+            append_log(console_log.copy(), line.copy())
+            if let rm = run_rx.captures(line.copy()) {
+                let n = parse_chunk_count(rm.get(1) ?? String("0"))
+                let pct_s = (rm.get(2) ?? String("0")).replace(",", ".")
+                let pct = f64.parse(pct_s) ?? 0.0
+                progress.push((now, n, pct))
+            }
+            if let fm = fin_rx.captures(line) {
+                chunks = parse_chunk_count(fm.get(1) ?? String("0"))
+                took = now
+                break
+            }
+        }
+        if let st = p.try_wait() {
+            while let line = p.read_line(1) {
+                let now = unsafe { Instant.now() }.secs_since(began)
+                lines.push(line.copy())
+                append_log(console_log.copy(), line.copy())
+                if let fm = fin_rx.captures(line) {
+                    chunks = parse_chunk_count(fm.get(1) ?? String("0"))
+                    took = now
+                }
+            }
+            if chunks >= 0 {
+                break
+            }
+            die("pumpkin: server exited ({st}) before ChunkLoader finished:\n{tail_lines(lines, 25)}")
+        }
+        if unsafe { Instant.now() }.secs_since(began) > 14400.0 {
+            p.kill()
+            _ = p.wait()
+            die("pumpkin: ChunkLoader timed out:\n{tail_lines(lines, 25)}")
+        }
+    }
+
+    var middle: List<(f64, i64)> = []
+    for (t, n, pct) in progress {
+        if pct >= 10.0 and pct <= 90.0 {
+            middle.push((t, n))
+        }
+    }
+    var steady: f64? = none
+    if middle.len() >= 2 {
+        let (t0, n0) = middle[0]
+        let (t1, n1) = middle[middle.len() - 1]
+        if t1 > t0 {
+            steady = some(f64.nearest(n1 - n0) / (t1 - t0))
+        }
+    }
+
+    let cps = if took > 0.0 { f64.nearest(chunks) / took } else { 0.0 }
+    var out = LinkedMap<String, Json>()
+    out.insert(String("chunks"), Json.Int(chunks))
+    out.insert(String("seconds"), Json.Float(took))
+    out.insert(String("chunks_per_second"), Json.Float(cps))
+    out.insert(String("steady_chunks_per_second"), if let s = steady { Json.Float(s) } else { Json.Null })
+    return Json.Object(out)
+}
+
+fn save_and_stop(p: mut Child, lines: mut List<String>, console_log: String) -> (f64, f64) {
+    match p.write_text("save-all\n") {
+        ok => {},
+        err(_) => {},
+    }
+    let save_start = unsafe { Instant.now() }
+    var saved = false
+    loop {
+        if let line = p.read_line(50) {
+            lines.push(line.copy())
+            append_log(console_log.copy(), line.copy())
+            if line.contains("Saved the game") {
+                saved = true
+                break
+            }
+        }
+        if let _ = p.try_wait() {
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(save_start) > 120.0 {
+            break
+        }
+    }
+    if not saved {
+        println("  pumpkin: warning: save-all did not confirm within 120 s")
+        flush()
+    }
+
+    match p.write_text("stop\n") {
+        ok => {},
+        err(_) => {},
+    }
+    let stop_start = unsafe { Instant.now() }
+    var forced_kill = false
+    loop {
+        if let line = p.read_line(50) {
+            lines.push(line.copy())
+            append_log(console_log.copy(), line)
+        }
+        if let _ = p.try_wait() {
+            while let line = p.read_line(1) {
+                lines.push(line.copy())
+                append_log(console_log.copy(), line)
+            }
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(stop_start) > 300.0 {
+            p.kill()
+            forced_kill = true
+            break
+        }
+    }
+    let ended = p.wait()
+    if forced_kill {
+        die("pumpkin: server hung during stop and had to be killed:\n{tail_lines(lines, 25)}")
+    }
+    if not ended.status.success() {
+        die("pumpkin: server exited with {ended.status}:\n{tail_lines(lines, 25)}")
+    }
+    let usage = unsafe { ended.status.usage() }
+    return (f64.nearest(usage.cpu_ns) / 1000000000.0, f64.nearest(usage.peak_memory) / 1048576.0)
+}
+
+/// Runs one fresh Pumpkin launch (warm-up + measured) at `threads` logical CPUs.
+pub fn one_pumpkin_run(
+    pumpkin_bin: String,
+    chunkloader_wasm: String,
+    threads: i64,
+    warmup_radius: i64,
+    measured_radius: i64,
+) -> Json {
+    let folder = work_dir()
+    prepare_run_dir(folder.copy(), chunkloader_wasm)
+    let console_log = path.join(folder.copy(), "console.txt")
+    reset_log(console_log.copy())
+
+    var run_rx = match Regex.new(#"Processed:\s*([\d,]+)\s*chunks\s*\(([\d.,]+)%\)"#) {
+        ok(r) => r,
+        err(e) => die("pumpkin: regex: {e}"),
+    }
+    var fin_rx = match Regex.new(#"Task finished for \S+\.\s*Processed:\s*([\d,]+)\s*chunks"#) {
+        ok(r) => r,
+        err(e) => die("pumpkin: regex: {e}"),
+    }
+
+    let (affinity, total_cpus) = cpu_affinity_for_threads(threads)
+    if let _ = affinity {} else if total_cpus == 0 {
+        println("  pumpkin, {threads} threads: warning: CPU affinity pinning unavailable on this host; running unrestricted")
+        flush()
+    }
+    let cmd = if let mask = affinity.copy() {
+        Command.new("taskset").args([String("-c"), mask, pumpkin_bin.copy()])
+    } else {
+        Command.new(pumpkin_bin.copy())
+    }
+
+    var p = match cmd.dir(folder).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).measured().spawn() {
+        ok(c) => c,
+        err(e) => die("pumpkin: starting server: {e}"),
+    }
+
+    var lines: List<String> = []
+    let ready_start = unsafe { Instant.now() }
+    var ready = false
+    loop {
+        if let line = p.read_line(50) {
+            lines.push(line.copy())
+            append_log(console_log.copy(), line.copy())
+            if line.contains("Server is now running") {
+                ready = true
+                break
+            }
+        }
+        if let _ = p.try_wait() {
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(ready_start) > 120.0 {
+            break
+        }
+    }
+    if not ready {
+        p.kill()
+        _ = p.wait()
+        die("pumpkin: server didn't start:\n{tail_lines(lines, 25)}")
+    }
+
+    let warm = run_chunkloader_area(mut p, mut lines, console_log.copy(), WARMUP_X, WARMUP_Z, warmup_radius, mut run_rx, mut fin_rx)
+    let w_chunks = i64.saturate(json_num(warm.get(String("chunks")) ?? Json.Int(0)) ?? 0.0)
+    let w_cps = json_num(warm.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0
+    println("  pumpkin, {threads} threads: warm-up {w_chunks} chunks, {w_cps:.1} a second")
+    flush()
+
+    let measured = run_chunkloader_area(mut p, mut lines, console_log.copy(), MEASURED_X, MEASURED_Z, measured_radius, mut run_rx, mut fin_rx)
+    let (cpu_s, peak_mib) = save_and_stop(mut p, mut lines, console_log)
+
+    var problems: List<Json> = []
+    for line in lines {
+        if line.contains(" ERROR") or line.contains("[ERROR]") or line.contains("ERROR:") or line.contains("PANIC") or line.contains("panicked") {
+            if problems.len() < 50 {
+                problems.push(Json.Str(line.copy()))
+            }
+        }
+    }
+
+    let m_chunks = i64.saturate(json_num(measured.get(String("chunks")) ?? Json.Int(0)) ?? 0.0)
+    let m_secs = json_num(measured.get(String("seconds")) ?? Json.Null) ?? 0.0
+    let m_cps = json_num(measured.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0
+    let m_steady = json_num(measured.get(String("steady_chunks_per_second")) ?? Json.Null)
+    var steady_str = String("")
+    if let s = m_steady {
+        steady_str = ", {s:.1} steady"
+    }
+    println("  pumpkin, {threads} threads: {m_chunks} chunks in {m_secs:.1} s, {m_cps:.1} a second{steady_str}, peak {peak_mib:.0} MiB")
+    flush()
+
+    var out = LinkedMap<String, Json>()
+    out.insert(String("chunks"), Json.Int(m_chunks))
+    out.insert(String("seconds"), Json.Float(m_secs))
+    out.insert(String("chunks_per_second"), Json.Float(m_cps))
+    out.insert(String("steady_chunks_per_second"), if let s = m_steady { Json.Float(s) } else { Json.Null })
+    out.insert(String("threads"), Json.Int(threads))
+    out.insert(String("affinity"), Json.Str(affinity ?? String("all")))
+    out.insert(String("warmup"), warm)
+    out.insert(String("cpu_seconds"), Json.Float(cpu_s))
+    out.insert(String("peak_memory_mib"), Json.Float(peak_mib))
+    out.insert(String("problems"), Json.Array(problems))
+    return Json.Object(out)
+}
+
+pub fn build_pumpkin_record(passes: i64, warmup_radius: i64, measured_radius: i64, runs: List<Json>) -> Json {
+    let pin = pumpkin_pin()
+    var p_meta = LinkedMap<String, Json>()
+    p_meta.insert(String("version"), Json.Str(String(PUMPKIN_VERSION)))
+    p_meta.insert(String("file"), Json.Str(String(pin.file)))
+    p_meta.insert(String("sha256"), Json.Str(String(pin.sha256)))
+    p_meta.insert(String("format"), Json.Str(String("anvil")))
+    p_meta.insert(String("compression"), Json.Str(String("ZLib")))
+    p_meta.insert(String("compression_level"), Json.Int(6))
+    p_meta.insert(String("lighting"), Json.Str(String("default")))
+
+    var cl_meta = LinkedMap<String, Json>()
+    cl_meta.insert(String("version"), Json.Str(String(CHUNKLOADER_VERSION)))
+    cl_meta.insert(String("file"), Json.Str(String(CHUNKLOADER_FILE)))
+    cl_meta.insert(String("sha256"), Json.Str(String(CHUNKLOADER_SHA256)))
+    cl_meta.insert(String("batch_size"), Json.Int(BATCH_SIZE))
+    cl_meta.insert(String("pattern"), Json.Str(String("concentric")))
+    cl_meta.insert(String("auto_throttle"), Json.Bool(false))
+
+    var rec = LinkedMap<String, Json>()
+    rec.insert(String("recorded"), Json.Str(unsafe { Timestamp.now() }.format("%Y-%m-%dT%H:%M:%SZ", 0)))
+    rec.insert(String("commit"), commit(root()))
+    rec.insert(String("machine"), machine())
+    rec.insert(String("passes"), Json.Int(passes))
+    rec.insert(String("seed"), Json.Str(String(SEED)))
+    rec.insert(String("warmup"), area_json(WARMUP_X, WARMUP_Z, warmup_radius))
+    rec.insert(String("measured"), area_json(MEASURED_X, MEASURED_Z, measured_radius))
+    rec.insert(String("pumpkin"), Json.Object(p_meta))
+    rec.insert(String("chunkloader"), Json.Object(cl_meta))
+    var any_pinned = false
+    for r in runs {
+        if let Json.Str(aff) = r.get(String("affinity")) ?? Json.Null {
+            if aff != "all" {
+                any_pinned = true
+            }
+        }
+    }
+    let capping_desc = if any_pinned {
+        "taskset (P-cores first) on Linux when threads < logical CPUs; unrestricted at max threads"
+    } else {
+        "unrestricted (no CPU affinity pinning applied)"
+    }
+    rec.insert(String("thread_capping"), Json.Str(String(capping_desc)))
+    rec.insert(String("runs"), Json.Array(runs.copy()))
+    return Json.Object(rec)
+}
+
+@cli(name: "pumpkin")
+struct Args {
+    /// The thread counts, comma-separated.
+    threads: String = "1,2,4,8,16,32"
+    /// The measured run's radius in blocks.
+    radius: i64 = 1024
+    /// Write bench/results/pumpkin-worldgen-<platform>.json.
+    record: bool
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.radius <= 0 {
+        die("pumpkin: --radius must be positive")
+    }
+    if args.record and args.radius != MEASURED_RADIUS {
+        die("pumpkin: only the measured radius {MEASURED_RADIUS} is recorded")
+    }
+    let threads = parse_thread_list(args.threads, "pumpkin")
+    let (pumpkin_bin, chunkloader_wasm) = prepare_pumpkin()
+
+    let warmup_r = if args.radius == MEASURED_RADIUS { WARMUP_RADIUS } else { args.radius / 2 }
+    var runs: List<Json> = []
+    for t in threads {
+        runs.push(one_pumpkin_run(pumpkin_bin.copy(), chunkloader_wasm.copy(), t, warmup_r, args.radius))
+    }
+
+    println("\nPumpkin {PUMPKIN_VERSION} + ChunkLoader {CHUNKLOADER_VERSION} (anvil/ZLib, lighting=default), seed {SEED}, r={args.radius}:")
+    println("| Threads | Pumpkin | Steady | CPU | Peak MiB |")
+    println("| --- | --- | --- | --- | --- |")
+    for r in runs {
+        let t = i64.saturate(json_num(r.get(String("threads")) ?? Json.Int(0)) ?? 0.0)
+        let cps = json_num(r.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0
+        let steady_s = if let s = json_num(r.get(String("steady_chunks_per_second")) ?? Json.Null) {
+            "{s:.1}"
+        } else {
+            String("")
+        }
+        let cpu_s = json_num(r.get(String("cpu_seconds")) ?? Json.Null) ?? 0.0
+        let mem = json_num(r.get(String("peak_memory_mib")) ?? Json.Null) ?? 0.0
+        println("| {t} | {cps:.1} | {steady_s} | {cpu_s:.0} s | {mem:.0} |")
+    }
+
+    if args.record {
+        let rec = build_pumpkin_record(1, warmup_r, args.radius, runs)
+        let out = under("bench/results/pumpkin-worldgen-{platform()}.json")
+        match make_dir_all(under("bench/results")) {
+            ok => {},
+            err(e) => die("pumpkin: bench/results: {e}"),
+        }
+        match write_text(out.copy(), "{indented_ascii(rec)}\n") {
+            ok => {},
+            err(e) => die("pumpkin: {out}: {e}"),
+        }
+        println("\npumpkin: wrote {out}")
+    }
+}

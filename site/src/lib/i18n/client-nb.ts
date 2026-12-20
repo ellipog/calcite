@@ -197,7 +197,7 @@ export const CLIENT_NB: ClientDict = {
 		chunksPerSec: '{v} chunker i sekundet',
 		atCommit: 'ved {commit}',
 		asFast: '{x}× så rask',
-		threadsChartLabel: 'Linjediagram: chunker i sekundet med vanillas verdensgenerering etter antall tråder, Calcite ved siden av C2ME',
+		threadsChartLabel: 'Linjediagram: chunker i sekundet med vanillas verdensgenerering etter antall tråder, Calcite ved siden av Pumpkin og C2ME',
 		atMost: 'maks {v} MiB',
 		ofCpu: '{v} s CPU-tid',
 		secondsOfCpu: '{v} sekunder CPU-tid',

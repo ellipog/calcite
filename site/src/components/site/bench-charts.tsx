@@ -32,50 +32,66 @@ export function FlightChart({ speed }: { speed: '25' | '100' }) {
 	return <LineChart cfg={cfg} label={t(bc.flightLabel, { speed })} />;
 }
 
-/** Worldgen through the whole server, by threads: Calcite beside C2ME. */
+/** Worldgen through the whole server, by threads: Calcite beside Pumpkin and C2ME. */
 export function ThreadsChart({ which = 'worldgen' }: { which?: 'worldgen' | 'packs' }) {
 	const W = which === 'packs' ? DATA.packs.calcite : DATA.worldgen.runs;
+	const PK = which === 'packs' ? null : DATA.worldgen.pumpkin;
 	const C2 = which === 'packs' ? DATA.packs.c2me : DATA.worldgen.c2me;
 	const { dict, intl } = useLocale();
 	const bc = dict.benchCharts;
 	const cfg = useMemo<LineCfg>(
 		() => ({
 			x: [0, 32],
-			y: which === 'packs' ? [0, 2000] : [0, 4100],
+			y: which === 'packs' ? [0, 2000] : [0, 6000],
 			xTicks: [1, 4, 8, 16, 32],
-			yTicks: which === 'packs' ? [0, 500, 1000, 1500, 2000] : [0, 1000, 2000, 3000, 4000],
+			yTicks: which === 'packs' ? [0, 500, 1000, 1500, 2000] : [0, 1500, 3000, 4500, 6000],
 			xFmt: (v) => (v === 32 ? bc.threadsAxis : `${v}`),
 			yFmt: (v) => v.toLocaleString(intl),
-			series: [
-				{ pts: W.map((r) => [r.threads, r.cps] as const), area: 0.62, markers: true, end: `<b>Calcite</b> · ${fmt(W[W.length - 1].cps, intl, 0)}` },
-				{ pts: C2.map((r) => [r.threads, r.cps] as const), dotted: true, markers: true, end: `C2ME · ${fmt(C2[C2.length - 1].cps, intl, 0)}` },
-			],
-			endW: 128,
+			series: PK
+				? [
+						{ pts: W.map((r) => [r.threads, r.cps] as const), area: 0.62, markers: true, end: `<b>Calcite</b> · ${fmt(W[W.length - 1].cps, intl, 0)}` },
+						{ pts: PK.map((r) => [r.threads, r.cps] as const), dashed: true, markers: true, end: `Pumpkin · ${fmt(PK[PK.length - 1].cps, intl, 0)}` },
+						{ pts: C2.map((r) => [r.threads, r.cps] as const), dotted: true, markers: true, end: `C2ME · ${fmt(C2[C2.length - 1].cps, intl, 0)}` },
+					]
+				: [
+						{ pts: W.map((r) => [r.threads, r.cps] as const), area: 0.62, markers: true, end: `<b>Calcite</b> · ${fmt(W[W.length - 1].cps, intl, 0)}` },
+						{ pts: C2.map((r) => [r.threads, r.cps] as const), dotted: true, markers: true, end: `C2ME · ${fmt(C2[C2.length - 1].cps, intl, 0)}` },
+					],
+			endW: 138,
 			tip: (x, v) =>
-				`<b>${t(x === 1 ? bc.threadsOne : bc.threadsMany, { n: x })}</b><br>Calcite ${t(bc.chunksPerSec, { v: fmt(v[0][1], intl) })}<br>C2ME ${fmt(v[1][1], intl)}<br>${t(bc.asFast, { x: fmt(v[0][1] / v[1][1], intl, 2) })}`,
+				PK
+					? `<b>${t(x === 1 ? bc.threadsOne : bc.threadsMany, { n: x })}</b><br>Calcite ${t(bc.chunksPerSec, { v: fmt(v[0][1], intl) })}<br>Pumpkin ${fmt(v[1][1], intl)} (${t(bc.asFast, { x: fmt(v[0][1] / v[1][1], intl, 2) })})<br>C2ME ${fmt(v[2][1], intl)} (${t(bc.asFast, { x: fmt(v[0][1] / v[2][1], intl, 2) })})`
+					: `<b>${t(x === 1 ? bc.threadsOne : bc.threadsMany, { n: x })}</b><br>Calcite ${t(bc.chunksPerSec, { v: fmt(v[0][1], intl) })}<br>C2ME ${fmt(v[1][1], intl)}<br>${t(bc.asFast, { x: fmt(v[0][1] / v[1][1], intl, 2) })}`,
 		}),
-		[W, C2, which, intl, bc],
+		[W, PK, C2, which, intl, bc],
 	);
 	return <LineChart cfg={cfg} className="h-[260px]" label={bc.threadsChartLabel} />;
 }
 
 /** CPU time over a whole launch, warm-up included, at one thread count. */
 export function CpuBars({ t: threadCount, which = 'packs' }: { t: number; which?: 'packs' | 'worldgen' }) {
-	const src = which === 'worldgen' ? { calcite: DATA.worldgen.runs, c2me: DATA.worldgen.c2me, paper: DATA.worldgen.paper, vanilla: DATA.worldgen.vanilla } : DATA.packs;
 	const { dict } = useLocale();
 	const bc = dict.benchCharts;
 	const th = t(threadCount === 1 ? bc.threadsOne : bc.threadsMany, { n: threadCount });
-	const rows = (
-		[
-			['Calcite', src.calcite, true],
-			['C2ME', src.c2me, false],
-			['Paper', src.paper, false],
-			[bc.vanilla, src.vanilla, false],
-		] as const
-	).map(([name, runs, strong]) => ({ name, v: runs.find((r) => r.threads === threadCount)!.cpu, strong }));
+	const raw =
+		which === 'worldgen'
+			? ([
+					['Calcite', DATA.worldgen.runs, true],
+					['Pumpkin', DATA.worldgen.pumpkin, false],
+					['C2ME', DATA.worldgen.c2me, false],
+					['Paper', DATA.worldgen.paper, false],
+					[bc.vanilla, DATA.worldgen.vanilla, false],
+				] as const)
+			: ([
+					['Calcite', DATA.packs.calcite, true],
+					['C2ME', DATA.packs.c2me, false],
+					['Paper', DATA.packs.paper, false],
+					[bc.vanilla, DATA.packs.vanilla, false],
+				] as const);
+	const rows = raw.map(([name, runs, strong]) => ({ name, v: runs.find((r) => r.threads === threadCount)!.cpu, strong }));
 	return (
 		<BarChart
-			nameW={72}
+			nameW={76}
 			rows={rows.map((r) => ({
 				...r,
 				label: `${r.v} s`,

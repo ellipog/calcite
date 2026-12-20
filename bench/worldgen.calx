@@ -1,20 +1,19 @@
 module bench.worldgen
 
-// Runs the full worldgen benchmark suite across Calcite, C2ME, Paper and Vanilla, over multiple
-// rotating passes, strictly one server process at a time, taking the median of each
+// Runs the full worldgen benchmark suite across Calcite, Pumpkin, C2ME, Paper and Vanilla, over
+// multiple rotating passes, strictly one server process at a time, taking the median of each
 // (workload, server, threads) cell.
 //
 //     calx bench/worldgen.calx --prepare-only
 //     calx bench/worldgen.calx [--passes 3] [--threads 1,2,4,8,16,32]
-//                              [--servers calcite,c2me,paper,vanilla]
+//                              [--servers calcite,pumpkin,c2me,paper,vanilla]
 //                              [--workloads terralith,vanilla]
 //                              [--radius 1024] [--settle 3] [--resume] [--record]
 //                              [--server-bin PATH] [--java-home DIR]
 //
 // Each completed run is appended immediately to build/bench/<platform>/worldgen-suite.jsonl so
 // --resume continues from the next unfinished run. Passing --record writes the median runs into
-// bench/results/{terralith,worldgen,others,others-worldgen}-<platform>.json and the full
-// multi-pass summary into bench/results/worldgen-suite-<platform>.json.
+// bench/results/{terralith,worldgen,pumpkin-worldgen,others,others-worldgen}-<platform>.json.
 
 import std.cli.{cli}
 import std.fs.{append_text, current_dir, is_file, make_dir_all, read_text, remove_file, write_text}
@@ -27,6 +26,7 @@ import std.time.{Timestamp}
 import bench.kit.{calx_info, commit, json_num, machine, max_f64, median_f64, min_f64, parse_name_list, parse_thread_list}
 import bench.others.{build_others_record, is_java_server, one_java_run, prepare_java}
 import bench.packs.{SEED, fetch as fetch_packs}
+import bench.pumpkin.{build_pumpkin_record, one_pumpkin_run, prepare_pumpkin}
 import bench.terralith.{MEASURED_RADIUS, MEASURED_X, MEASURED_Z, WARMUP_RADIUS, WARMUP_X, WARMUP_Z, area_json, build_calcite, one_calcite_run, packs_meta_json}
 import oracle.jdk.{find_java_home}
 import tools.pyjson.{compact, indented_ascii}
@@ -154,10 +154,17 @@ fn print_workload_table(
     radius: i64,
 ) {
     let title = if workload == "terralith" { "Terralith + Terratonic" } else { "Vanilla terrain (no packs)" }
-    println("\n### {title} — median chunks/s over {passes} rotating pass(es), r={radius}, seed {SEED}")
+    var shown_servers: List<String> = []
+    for s in servers {
+        if workload == "terralith" and s == "pumpkin" {
+            continue
+        }
+        shown_servers.push(s.copy())
+    }
+    println("\n### {title} - median chunks/s over {passes} rotating pass(es), r={radius}, seed {SEED}")
     var hdr = String("| Threads |")
     var sep = String("| --- |")
-    for s in servers {
+    for s in shown_servers {
         hdr.push_str(" {s} |")
         sep.push_str(" --- |")
     }
@@ -165,7 +172,7 @@ fn print_workload_table(
     println(sep)
     for t in threads {
         var row = "| {t} |"
-        for s in servers {
+        for s in shown_servers {
             var cell_txt = String("-")
             if let list = cells.find(cell_key(workload.copy(), s.copy(), t)) {
                 if not list.is_empty() {
@@ -196,7 +203,7 @@ struct Args {
     passes: i64 = 3
     /// Thread counts, comma-separated.
     threads: String = "1,2,4,8,16,32"
-    /// Servers to benchmark, comma-separated (calcite,c2me,paper,vanilla).
+    /// Servers to benchmark, comma-separated (calcite,pumpkin,c2me,paper,vanilla).
     servers: String = "calcite,c2me,paper,vanilla"
     /// Workloads to run, comma-separated (terralith,vanilla).
     workloads: String = "terralith,vanilla"
@@ -204,7 +211,7 @@ struct Args {
     radius: i64 = 1024
     /// Cooldown seconds between individual server runs.
     settle: i64 = 3
-    /// Download jars/packs, build Calcite, and run Java first-boots, then exit without benchmarking.
+    /// Download jars/packs/binaries, build Calcite, and run Java first-boots, then exit without benchmarking.
     prepare_only: bool
     /// Resume from build/bench/<platform>/worldgen-suite.jsonl instead of starting fresh.
     resume: bool
@@ -221,6 +228,9 @@ pub fn main() {
     if args.passes <= 0 {
         die("worldgen: --passes must be positive")
     }
+    if args.radius <= 0 {
+        die("worldgen: --radius must be positive")
+    }
     if args.record and args.radius != MEASURED_RADIUS {
         die("worldgen: only the standard measured radius {MEASURED_RADIUS} is recorded")
     }
@@ -232,22 +242,31 @@ pub fn main() {
     }
     var need_calcite = false
     var need_java = false
+    var need_pumpkin = false
     for s in servers {
         if s == "calcite" {
             need_calcite = true
+        } else if s == "pumpkin" {
+            need_pumpkin = true
         } else if is_java_server(s.copy()) {
             need_java = true
         } else {
-            die("worldgen: unknown server '{s}'; expected calcite, c2me, paper, vanilla")
+            die("worldgen: unknown server '{s}'; expected calcite, pumpkin, c2me, paper, vanilla")
         }
     }
     var need_packs = false
+    var has_vanilla_workload = false
     for w in workloads {
         if w == "terralith" {
             need_packs = true
-        } else if w != "vanilla" {
+        } else if w == "vanilla" {
+            has_vanilla_workload = true
+        } else {
             die("worldgen: unknown workload '{w}'; expected terralith, vanilla")
         }
+    }
+    if need_pumpkin and not has_vanilla_workload {
+        die("worldgen: pumpkin only runs on the vanilla workload")
     }
 
     let calx = find_calx()
@@ -284,6 +303,11 @@ pub fn main() {
             _ = prepare_java(s.copy(), java_home.copy())
         }
     }
+    let (pumpkin_bin, chunkloader_wasm) = if need_pumpkin {
+        prepare_pumpkin()
+    } else {
+        (String(""), String(""))
+    }
     if args.prepare_only {
         println("worldgen: preparation complete (no benchmark runs executed)")
         return
@@ -305,7 +329,16 @@ pub fn main() {
 
     let measured_r = args.radius
     let warmup_r = if args.radius == MEASURED_RADIUS { WARMUP_RADIUS } else { args.radius / 2 }
-    let total_runs = args.passes * i64.wrap(workloads.len()) * i64.wrap(servers.len()) * i64.wrap(threads.len())
+    var runs_per_pass: i64 = 0
+    for w in workloads {
+        for s in servers {
+            if w == "terralith" and s == "pumpkin" {
+                continue
+            }
+            runs_per_pass += i64.wrap(threads.len())
+        }
+    }
+    let total_runs = args.passes * runs_per_pass
     var completed: i64 = 0
 
     var pass: i64 = 1
@@ -323,6 +356,9 @@ pub fn main() {
         for w in workloads {
             let w_packs: List<String> = if w == "terralith" { packs.copy() } else { [] }
             for s in order {
+                if w == "terralith" and s == "pumpkin" {
+                    continue
+                }
                 for t in threads {
                     completed += 1
                     let key = run_key(pass, w.copy(), s.copy(), t)
@@ -335,6 +371,8 @@ pub fn main() {
                     flush()
                     let run = if s == "calcite" {
                         one_calcite_run(calcite_bin.copy(), w_packs.copy(), t, warmup_r, measured_r)
+                    } else if s == "pumpkin" {
+                        one_pumpkin_run(pumpkin_bin.copy(), chunkloader_wasm.copy(), t, warmup_r, measured_r)
                     } else {
                         one_java_run(s.copy(), java_home.copy(), w_packs.copy(), t, warmup_r, measured_r, DEFAULT_FLUSH_SECONDS, false)
                     }
@@ -436,6 +474,24 @@ pub fn main() {
                 }
                 let out = under(out_rel)
                 match write_text(out.copy(), "{indented_ascii(j_rec)}\n") {
+                    ok => {},
+                    err(e) => die("worldgen: writing {out}: {e}"),
+                }
+                println("worldgen: wrote {out}")
+            }
+
+            if need_pumpkin and no_packs {
+                var p_runs: List<Json> = []
+                for t in threads {
+                    if let list = cells.find(cell_key(w.copy(), String("pumpkin"), t)) {
+                        if not list.is_empty() {
+                            p_runs.push(pick_median_run(list.copy()))
+                        }
+                    }
+                }
+                let p_rec = build_pumpkin_record(args.passes, warmup_r, measured_r, p_runs)
+                let out = under("bench/results/pumpkin-worldgen-{platform()}.json")
+                match write_text(out.copy(), "{indented_ascii(p_rec)}\n") {
                     ok => {},
                     err(e) => die("worldgen: writing {out}: {e}"),
                 }

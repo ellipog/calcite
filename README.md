@@ -20,14 +20,14 @@ A Minecraft Java Edition 26.4.1 server written from scratch in [Calx](https://ca
 
 ## Benchmarks
 
-These [measurements](bench/README.md) are from an i9-13900K. The world generation comparison used Minecraft 26.3.
+These [measurements](bench/README.md) are from an i9-13900K on Linux. Vanilla worldgen (Calcite and Pumpkin) and light ran on Minecraft 26.4.1; the Terralith + Terratonic comparison and Java baselines ran on 26.3.
 
 - **Worldgen matches vanilla.** The Overworld, the Nether and the End pass the worldgen suites on the rig's seed grid. With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's; the blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either.
 - **Worlds round-trip** between vanilla and Calcite, and worldgen, lighting and chunk I/O give identical results on one thread and on many from the same input log.
-- **Generation:** on the [worldgen benchmark](bench/README.md#worldgen-benchmark) (Minecraft 26.3 on Linux, median of 3 rotating passes), with Terralith and Terratonic, set up as C2ME's own benchmark is, Calcite pregenerates 239.5 chunks a second through the whole server on one thread, 1,398.0 on 8 and 1,771.6 on 32. On the same machine, C2ME makes 57.2, 442.8 and 848.7, Paper 60.9, 369.3 and 398.7, and vanilla 40.4, 86.5 and 90.2. Without the packs, Calcite makes 484.9 chunks a second on one thread and 3,824.4 on 32 (against C2ME's 82.8 and 1,265.4, Paper's 90.1 and 796.9, and vanilla's 63.1 and 253.0).
+- **Generation:** on the [worldgen benchmark](bench/README.md#worldgen-benchmark) (Linux, median of 3 rotating passes), without data packs on Minecraft 26.4.1, Calcite pregenerates 599.2 chunks a second through the whole server on one thread, 3,720.7 on 8 and 5,538.9 on 32 (against Pumpkin's 128.8, 518.9 and 1,346.2 on 26.4.1, and 26.3 Java baselines of C2ME's 82.8, 664.6 and 1,265.4, Paper's 90.1, 668.2 and 796.9, and vanilla's 63.1, 229.6 and 253.0). With Terralith and Terratonic on 26.3, set up as C2ME's own benchmark is, Calcite makes 239.5, 1,398.0 and 1,771.6 (against C2ME's 57.2, 442.8 and 848.7, Paper's 60.9, 369.3 and 398.7, and vanilla's 40.4, 86.5 and 90.2).
 - **A real client:** Mojang's client joining a new world at view distance 32 has all 3,725 chunks in 3.2 s. Flying at 25 times vanilla's speed, 269 blocks a second, it has 98.4% of its view on average and never less than 93.6%.
 - **Memory:** the server holds 176 MiB idle, 791 MiB with one still view-32 player, and at most 1,365 MiB while that player flies at 25×.
-- **Light** is 1.4 to 1.6 times as fast as vanilla's engine on the rig's terrain workloads, with the same light to the nibble.
+- **Light** is 2.4 to 3.7 times as fast as vanilla's engine on the rig's terrain workloads, with the same light to the nibble.
 
 Task numbers in the docs and commits, such as CAL-163 for Calcite and CLX-580 for Calx, are internal. Report bugs and requests in [GitHub issues](https://github.com/ellipog/calcite/issues). The phase gates are in the [build plan](docs/PLAN.md).
 
@@ -45,7 +45,7 @@ There's no release yet. Each night the newest commit whose tests passed is built
 - [Write your first Calx plugin](docs/plugins/first-plugin.md) · [Package a plugin](docs/plugins/packaging.md) · [API reference](docs/plugins/api/README.md)
 - [Source](src/README.md): Calcite's Calx modules and their tests
 - [Oracle rig](rig/README.md): how Calcite is checked against vanilla, bit for bit
-- [Benchmarks](bench/README.md): the server timed with 100 players, per commit; generating a world, with Terralith and Terratonic beside vanilla, Paper and C2ME, and without; Mojang's own client joining and flying, with the server's memory; and the light engine against vanilla's
+- [Benchmarks](bench/README.md): the server timed with 100 players, per commit; generating a world, with Terralith and Terratonic beside vanilla, Paper and C2ME, and without them beside Pumpkin, vanilla, Paper and C2ME; Mojang's own client joining and flying, with the server's memory; and the light engine against vanilla's
 - [Data generator and tables](oracle/datagen/README.md): the tables Calcite's codegen reads, generated from the jar
 - [Website](site/README.md): the public site and the brand guide, built from the files above
 

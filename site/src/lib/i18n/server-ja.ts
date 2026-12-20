@@ -3,7 +3,7 @@ import type { ServerDict } from './server-en';
 export const SERVER_JA: ServerDict = {
 	site: {
 		title: 'calcite · Calx で書かれた Minecraft サーバー',
-		description: 'Linux、macOS、Windows 用の Minecraft: Java Edition サーバーを設定し、ワールド生成速度をバニラ、Paper、C2ME と比較できます。',
+		description: 'Linux、macOS、Windows 用の Minecraft: Java Edition サーバーを設定し、ワールド生成速度を Pumpkin、バニラ、Paper、C2ME と比較できます。',
 		lead: 'Calx でゼロから書いた Minecraft: Java Edition サーバーです。',
 		suffix: ' · calcite Minecraft サーバー',
 		notMojang: 'Minecraft の公式製品ではありません。Mojang または Microsoft によって承認・関連付けられたものではありません。',
@@ -14,7 +14,7 @@ export const SERVER_JA: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'ベンチマーク',
-			description: 'Vanilla・Paper・C2ME とのワールド生成・ライティング・実クライアント飛行のベンチマーク。',
+			description: 'Pumpkin・Vanilla・Paper・C2ME とのワールド生成・ライティング・実クライアント飛行のベンチマーク。',
 		},
 		plugins: {
 			title: 'プラグイン',
@@ -132,7 +132,8 @@ export const SERVER_JA: ServerDict = {
 				done: '全 {total} を {s} 秒で完了',
 				again: 'もう一度生成',
 				clock: '{s} 秒',
-				caption: '各正方形は同じワールドを上空から見たベンチマーク対象の {total} チャンク（1 ドット＝1 チャンク）で、リージョンファイル単位で生成されます。同一マシン（{cpu}、Minecraft 26.3、{passes} 回の中央値）で記録した各サーバーの速度そのままにリアルタイムで埋まります。',
+				caption: '各正方形はベンチマーク対象の {total} チャンク（1 ドット＝1 チャンク）で、同一マシン（{cpu}、{passes} 回の中央値）の実測速度で埋まります。Calcite と Pumpkin は Minecraft 26.4.1、Java サーバーは 26.3 です。',
+				captionPacks: '各正方形は Terralith・Terratonic 導入時の {total} チャンク（1 ドット＝1 チャンク）で、同一マシン（{cpu}、Minecraft 26.3、{passes} 回の中央値）の実測速度で埋まります。',
 				aria: '{name}: {threads} で毎秒 {v} チャンク',
 			},
 		},
@@ -188,8 +189,8 @@ export const SERVER_JA: ServerDict = {
 		worldgen: {
 			title: 'ワールド生成',
 			switchLabel: 'データパック',
-			leadVanillaBefore: 'データパックなしのバニラワールド生成をサーバー全体（生成・ライティング・保存・圧縮）を通して同一マシン上で C2ME・Paper・バニラと並べて計測しています。Calcite は内蔵の ',
-			leadVanillaAfter: ' を、他サーバーは Chunky を使用しました。Calcite は C2ME と比べ 1 スレッドで {r1} 倍、32 スレッドで {r32} 倍のチャンク/秒を記録しています。',
+			leadVanillaBefore: 'データパックなしのバニラワールド生成をサーバー全体（生成・ライティング・保存・圧縮）を通して同一マシン上で Pumpkin・C2ME・Paper・バニラと並べて計測しています。Calcite は内蔵の ',
+			leadVanillaAfter: ' を、Pumpkin は ChunkLoader を、バニラ・Paper・C2ME は Chunky を使用しました。Calcite は 1 スレッドで Pumpkin の {rp1} 倍（C2ME の {r1} 倍）、32 スレッドで Pumpkin の {rp32} 倍（C2ME の {r32} 倍）を記録しています。',
 			leadPacksBefore: 'C2ME が公開している Terralith と Terratonic を使ったワールド生成ベンチマークを、Paper およびバニラと並べて計測しています。Calcite は内蔵の ',
 			leadPacksAfter: ' を、バニラ・Paper・C2ME は Chunky を使い、C2ME と同じ構成で同一マシン上にて実行しました。Calcite は C2ME と比べ 1 スレッドで {r1} 倍、32 スレッドで {r32} 倍のチャンク/秒を記録しています。',
 			figCpsTitle: '毎秒チャンク数',
@@ -205,9 +206,9 @@ export const SERVER_JA: ServerDict = {
 			cols: ['スレッド', 'Calcite', 'C2ME', 'Paper', 'バニラ', 'Calcite CPU (秒)'],
 			memCol: 'Calcite メモリ (MiB)',
 			pointsLeftVanilla: [
-				'データパックなしのバニラ地形、シードは C2ME と同じ {seed}（Minecraft 26.3、Linux、1 サーバーずつ実行した {passes} 周回ローテーションの中央値）。',
+				'データパックなしのバニラ地形、シードは C2ME と同じ {seed}（Linux、1 サーバーずつ実行した {passes} 周回ローテーションの中央値）。Calcite と Pumpkin は Minecraft 26.4.1、Java サーバー基準値は同一マシン上の 26.3 です。',
 				'各起動とも新規ワールドで原点周囲 {warmup} ブロックをウォームアップした後、(1,000,000, 1,000,000) 周囲の半径 {radius} ブロック（{chunks} チャンク）を計測。',
-				'Java サーバーは JDK 25 で C2ME のフラグと事前確保した 16 GiB ヒープを使用しているため、メモリ比較は行っていません。',
+				'Java サーバーは JDK 25 で C2ME のフラグと事前確保した 16 GiB ヒープを使用しているためメモリ比較から除外しています。ピーク RSS は Calcite が 761〜1,307 MiB、Pumpkin が 668〜1,079 MiB でした。',
 				'長時間実行するとバニラ＋Chunky はヒープを使い切るため、120 秒ごとにバニラの save-all flush を入れており、約 8% のコストがかかります。C2ME のベンチマークでは非公開の改変 Chunky が使われています。',
 			],
 			pointsLeftPacks: [
@@ -217,10 +218,10 @@ export const SERVER_JA: ServerDict = {
 				'長時間実行するとバニラ＋Chunky はヒープを使い切るため、120 秒ごとにバニラの save-all flush を入れており、約 8% のコストがかかります。C2ME のベンチマークでは非公開の改変 Chunky が使われています。',
 			],
 			pointsRightVanilla: [
-				'Calcite は {commit}。バニラは Fabric {fabric}、Paper {paper}、C2ME {c2me}、いずれも Chunky {chunky}（{othersCommit}）。',
-				'Paper は 16 スレッドで約 827 チャンク/秒に達し、32 スレッドではやや低下しました。バニラは 8 スレッド以上で毎秒 230〜253 チャンクに収束しています。',
-				'検証基盤はオーバーワールド・ネザー・エンドのワールド生成をシードグリッド上でブロック単位にてバニラと照合しています。',
-				'C2ME 本家の半径 3,072 ブロックはバニラ 1 スレッドで数時間かかるため、4 サーバー×6 スレッド設定を 3 周回計測できるよう半径を抑えています。',
+				'Calcite は {commit}。Pumpkin {pumpkin}（Anvil・ZLib レベル 6・既定ライティング）＋ChunkLoader {chunkloader}（バッチ 256・自動スロットル無効）。バニラは Fabric {fabric}、Paper {paper}、C2ME {c2me}、いずれも Chunky {chunky}（{othersCommit}）。',
+				'Pumpkin には生成ワーカースレッド設定がないため、32 スレッド未満は taskset（P コア優先）で制限し、32 スレッドでは無制限で 1,346 チャンク/秒を記録しました。Paper は 16 スレッドで約 827 チャンク/秒がピーク、バニラは 8 スレッド以上で 230〜253 チャンク/秒に収束しています。',
+				'検証基盤はオーバーワールド・ネザー・エンドのワールド生成をシードグリッド上でブロック単位にてバニラと照合しています。Pumpkin の保存 .mca は minecraft:full に達し空・ブロック光量も入りますが、structures コンパウンドは書き込まれません。',
+				'C2ME 本家の半径 3,072 ブロックはバニラ 1 スレッドで数時間かかるため、5 サーバー×6 スレッド設定を 3 周回計測できるよう半径を抑えています。',
 			],
 			pointsRightPacks: [
 				'Calcite は {commit}。バニラは Fabric {fabric}、Paper {paper}、C2ME {c2me}、いずれも Chunky {chunky}（{othersCommit}）。',
@@ -228,6 +229,7 @@ export const SERVER_JA: ServerDict = {
 				'検証基盤はパック付きで Calcite が生成した 264 チャンクをサンプリング検証し、すべてがバニラ準拠であることを確認しています。',
 				'C2ME 本家の半径 3,072 ブロックはバニラ 1 スレッドで数時間かかるため、4 サーバー×6 スレッド設定を 3 周回計測できるよう半径を抑えています。',
 			],
+			listSep: '・',
 			andOthers: '・',
 		},
 		light: {
@@ -248,8 +250,8 @@ export const SERVER_JA: ServerDict = {
 			lead: 'リポジトリ内で Calx から直接実行できます。各スクリプトは最初にリリース版サーバーをビルドします。クライアント計測には Minecraft: Java Edition を導入したデスクトップ環境が必要です。',
 			comments: [
 				'# 実クライアントでの参加と飛行',
+				'# Calcite と Pumpkin でのバニラワールド生成（3 周回ローテーション）',
 				'# ワールド生成ローテーションスイート（Calcite・C2ME・Paper・バニラ、パックあり/なし）',
-				'# Calcite 単体でのバニラワールド生成',
 				'# バニラのライティングエンジンとの比較',
 			],
 			proseAfter: ' に各テストの構成と過去の推移があります。サイトはビルド時に結果ファイルを読み込むため、新しい記録は次のデプロイで自動反映されます。',

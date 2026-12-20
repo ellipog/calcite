@@ -11,7 +11,7 @@ const r1 = (v: number) => Math.round(v * 10) / 10;
 const short = (c: string) => String(c).slice(0, 7);
 
 const clientFile = existsSync('../bench/results/client-linux.json') ? 'client-linux.json' : 'client-windows.json';
-const client = read(clientFile), gen = read('worldgen-linux.json'), genOthers = read('others-worldgen-linux.json');
+const client = read(clientFile), gen = read('worldgen-linux.json'), genOthers = read('others-worldgen-linux.json'), genPumpkin = read('pumpkin-worldgen-linux.json');
 const packs = read('terralith-linux.json'), others = read('others-linux.json');
 
 const readme = readFileSync('../bench/README.md', 'utf8');
@@ -51,6 +51,13 @@ const calciteRuns = (runs: Record<string, number>[]) =>
 		mem: Math.round(r.peak_memory_mib),
 	}));
 const javaRuns = (runs: Record<string, number>[]) => runs.map((r) => ({ threads: r.threads, cps: r1(r.chunks_per_second), cpu: Math.round(r.cpu_seconds) }));
+const pumpkinRuns = (runs: Record<string, number>[]) =>
+	runs.map((r) => ({
+		threads: r.threads,
+		cps: r1(r.chunks_per_second),
+		cpu: Math.round(r.cpu_seconds),
+		mem: Math.round(r.peak_memory_mib),
+	}));
 
 // The light table: | Workload | Vanilla | Calcite | Calcite is |
 const light = [...readme.slice(lightAt).matchAll(/^\| ([^|]+?) \| ([\d.]+) ms \| ([\d.]+) ms \| ([\d.]+)× as fast \|$/gm)].map((m) => ({
@@ -68,8 +75,14 @@ const data = {
 	worldgen: {
 		commit: short(gen.commit),
 		othersCommit: short(genOthers.commit),
+		pumpkinCommit: short(genPumpkin.commit),
 		passes: gen.passes ?? 1,
 		runs: calciteRuns(gen.runs),
+		pumpkin: pumpkinRuns(genPumpkin.runs),
+		pumpkinMeta: {
+			version: String(genPumpkin.pumpkin.version),
+			chunkloader: String(genPumpkin.chunkloader.version),
+		},
 		c2me: javaRuns(genOthers.servers.c2me.runs),
 		paper: javaRuns(genOthers.servers.paper.runs),
 		vanilla: javaRuns(genOthers.servers.vanilla.runs),

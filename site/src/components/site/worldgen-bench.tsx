@@ -69,6 +69,7 @@ export function WorldgenBench({
 	const W = DATA.worldgen;
 	const which = withPacks ? 'packs' : 'worldgen';
 	const calcite = withPacks ? P.calcite : W.runs;
+	const pumpkin = withPacks ? null : W.pumpkin;
 	const c2me = withPacks ? P.c2me : W.c2me;
 	const paper = withPacks ? P.paper : W.paper;
 	const vanilla = withPacks ? P.vanilla : W.vanilla;
@@ -76,13 +77,17 @@ export function WorldgenBench({
 	const othersCommit = withPacks ? P.othersCommit : W.othersCommit;
 	const passes = withPacks ? P.passes : W.passes;
 
-	const ratio = (th: number) => calcite.find((r) => r.threads === th)!.cps / c2me.find((r) => r.threads === th)!.cps;
+	const atCps = (runs: readonly { threads: number; cps: number }[], th: number) => runs.find((r) => r.threads === th)!.cps;
+	const ratioC2me = (th: number) => atCps(calcite, th) / atCps(c2me, th);
+	const ratioPumpkin = (th: number) => (pumpkin ? atCps(calcite, th) / atCps(pumpkin, th) : 0);
 	const leftPoints = (withPacks ? copy.pointsLeftPacks : copy.pointsLeftVanilla).map((pt) =>
 		tpl(pt, { packs: P.packs.join(' & '), seed: P.seed, warmup: P.warmup, radius: n0(P.radius), chunks: n0(P.chunks), passes }),
 	);
 	const rightPoints = (withPacks ? copy.pointsRightPacks : copy.pointsRightVanilla).map((pt) =>
 		tpl(pt, {
 			commit,
+			pumpkin: W.pumpkinMeta.version,
+			chunkloader: W.pumpkinMeta.chunkloader,
 			fabric: P.versions.fabric,
 			paper: P.versions.paper,
 			c2me: P.versions.c2me,
@@ -94,21 +99,23 @@ export function WorldgenBench({
 	const columns = [
 		{ label: copy.cols[0] },
 		{ label: copy.cols[1], num: true },
+		...(pumpkin ? [{ label: 'Pumpkin', num: true }] : []),
 		{ label: copy.cols[2], num: true },
 		{ label: copy.cols[3], num: true },
 		{ label: copy.cols[4], num: true },
 		{ label: copy.cols[5], num: true },
 		...(showMemory ? [{ label: copy.memCol, num: true }] : []),
 	];
-	const rows = calcite.map((r, i) => [
+	const rows = calcite.map((r) => [
 		<button key="threads" type="button" aria-label={threadLabel(r.threads)} aria-pressed={threads === r.threads}
 			className="min-w-9 rule py-1 hover:underline aria-pressed:bg-ink aria-pressed:text-paper" onClick={() => setThreads(r.threads)}>
 			{r.threads}
 		</button>,
 		<b key="c">{f1(r.cps)}</b>,
-		f1(c2me[i].cps),
-		f1(paper[i].cps),
-		f1(vanilla[i].cps),
+		...(pumpkin ? [f1(atCps(pumpkin, r.threads))] : []),
+		f1(atCps(c2me, r.threads)),
+		f1(atCps(paper, r.threads)),
+		f1(atCps(vanilla, r.threads)),
 		r.cpu,
 		...(showMemory ? [n0(r.mem)] : []),
 	]);
@@ -129,7 +136,12 @@ export function WorldgenBench({
 						<Link href={pregenHref} className="link">
 							<code className="font-mono text-[0.9em]">pregen</code>
 						</Link>
-						{tpl(withPacks ? copy.leadPacksAfter : copy.leadVanillaAfter, { r1: f2(ratio(1)), r32: f2(ratio(32)) })}
+						{tpl(
+							withPacks ? copy.leadPacksAfter : copy.leadVanillaAfter,
+							withPacks
+								? { r1: f2(ratioC2me(1)), r32: f2(ratioC2me(32)) }
+								: { r1: f2(ratioC2me(1)), r32: f2(ratioC2me(32)), rp1: f2(ratioPumpkin(1)), rp32: f2(ratioPumpkin(32)) },
+						)}
 					</p>
 				}
 			/>
@@ -163,6 +175,12 @@ export function WorldgenBench({
 							<i className="mr-[7px] inline-block h-0.5 w-4 bg-ink align-[3px]" />
 							{tpl(copy.legendCalcite, { commit })}
 						</span>
+						{!withPacks && (
+							<span>
+								<i className="mr-[7px] inline-block w-4 border-t-2 border-dashed border-ink align-[3px]" />
+								Pumpkin
+							</span>
+						)}
 						<span>
 							<i className="mr-[7px] inline-block h-0.5 w-4 bg-(image:--u50) bg-size-[8px_2px] align-[3px]" />
 							{copy.legendC2me}
@@ -182,6 +200,14 @@ export function WorldgenBench({
 				<a href={`${SITE.blob}bench/results/${calciteFile}`} className="link">
 					bench/results/{calciteFile}
 				</a>
+				{!withPacks && (
+					<>
+						{copy.listSep}
+						<a href={`${SITE.blob}bench/results/pumpkin-worldgen-linux.json`} className="link">
+							bench/results/pumpkin-worldgen-linux.json
+						</a>
+					</>
+				)}
 				{copy.andOthers}
 				<a href={`${SITE.blob}bench/results/${othersFile}`} className="link">
 					bench/results/{othersFile}

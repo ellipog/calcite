@@ -3,7 +3,7 @@ import type { ServerDict } from './server-en';
 export const SERVER_ZH: ServerDict = {
 	site: {
 		title: 'calcite · 使用 Calx 编写的 Minecraft 服务端',
-		description: '配置适用于 Linux、macOS 和 Windows 的 Minecraft Java 版服务端，对比原版、Paper 和 C2ME 的世界生成速度。',
+		description: '配置适用于 Linux、macOS 和 Windows 的 Minecraft Java 版服务端，对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
 		lead: '用 Calx 从零编写的 Minecraft Java 版服务端。',
 		suffix: ' · calcite Minecraft 服务端',
 		notMojang: '非官方 Minecraft 产品。未经 Mojang 或 Microsoft 批准或与其关联。',
@@ -14,7 +14,7 @@ export const SERVER_ZH: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: '基准测试',
-			description: '与 Vanilla、Paper 和 C2ME 的世界生成、光照和真实客户端飞行基准测试对比。',
+			description: '与 Pumpkin、Vanilla、Paper 和 C2ME 的世界生成、光照和真实客户端飞行基准测试对比。',
 		},
 		plugins: {
 			title: '插件',
@@ -132,7 +132,8 @@ export const SERVER_ZH: ServerDict = {
 				done: '全部 {total} 用时 {s} 秒',
 				again: '重新生成',
 				clock: '{s} 秒',
-				caption: '每个方格对应基准测试的 {total} 个俯视区块（每点一个区块），按区域文件逐块生成，并按各服务端在同一台机器（{cpu}、Minecraft 26.3、{passes} 轮中位数）上的实测速率实时填充。',
+				caption: '每个方格对应基准测试的 {total} 个俯视区块（每点一个区块），按各服务端在同一台机器（{cpu}、{passes} 轮中位数）上的实测速率实时填充：Calcite 与 Pumpkin 为 Minecraft 26.4.1，Java 服务端为 26.3。',
+				captionPacks: '每个方格对应启用 Terralith 与 Terratonic 时的 {total} 个俯视区块（每点一个区块），按各服务端在同一台机器（{cpu}、Minecraft 26.3、{passes} 轮中位数）上的实测速率实时填充。',
 				aria: '{name}：{threads} 下每秒 {v} 个区块',
 			},
 		},
@@ -188,8 +189,8 @@ export const SERVER_ZH: ServerDict = {
 		worldgen: {
 			title: '世界生成',
 			switchLabel: '数据包',
-			leadVanillaBefore: '不加载数据包时的原版世界生成，经由完整服务端流程（生成、光照、压缩并落盘），与 C2ME、Paper 和原版在同一台机器上对比。Calcite 使用内置的 ',
-			leadVanillaAfter: ' 命令，其余服务端使用 Chunky。Calcite 单线程每秒生成区块数是 C2ME 的 {r1} 倍，32 线程下为 {r32} 倍。',
+			leadVanillaBefore: '不加载数据包时的原版世界生成，经由完整服务端流程（生成、光照、压缩并落盘），与 Pumpkin、C2ME、Paper 和原版在同一台机器上对比。Calcite 使用内置的 ',
+			leadVanillaAfter: ' 命令，Pumpkin 使用 ChunkLoader，原版、Paper 和 C2ME 使用 Chunky。Calcite 单线程每秒生成区块数是 Pumpkin 的 {rp1} 倍（C2ME 的 {r1} 倍），32 线程下是 Pumpkin 的 {rp32} 倍（C2ME 的 {r32} 倍）。',
 			leadPacksBefore: 'C2ME 公布了一项加载 Terralith 与 Terratonic 的世界生成基准，与 Paper 和原版对比。Calcite 使用内置的 ',
 			leadPacksAfter: ' 命令运行，原版、Paper 和 C2ME 则按 C2ME 的配置使用 Chunky 在同一台机器上运行。Calcite 单线程每秒生成区块数是 C2ME 的 {r1} 倍，32 线程下为 {r32} 倍。',
 			figCpsTitle: '每秒生成区块数',
@@ -205,9 +206,9 @@ export const SERVER_ZH: ServerDict = {
 			cols: ['线程数', 'Calcite', 'C2ME', 'Paper', '原版', 'Calcite CPU（秒）'],
 			memCol: 'Calcite 内存（MiB）',
 			pointsLeftVanilla: [
-				'不加载数据包的原版地形，使用 C2ME 的种子 {seed}，基于 Minecraft 26.3（Linux 下严格单进程轮换 {passes} 轮取中位数）。',
+				'不加载数据包的原版地形，使用 C2ME 的种子 {seed}（Linux 下严格单进程轮换 {passes} 轮取中位数）。Calcite 与 Pumpkin 运行于 Minecraft 26.4.1；Java 服务端基线为同机 26.3 数据。',
 				'每次启动均从新世界开始，先在原点预热 {warmup} 格半径，再测量坐标 (1,000,000, 1,000,000) 周围 {radius} 格半径共 {chunks} 个区块。',
-				'Java 服务端均在 JDK 25 上使用 C2ME 参数及预触碰的 16 GiB 堆运行，因此其峰值内存即为堆大小，不纳入内存对比。',
+				'Java 服务端均在 JDK 25 上使用 C2ME 参数及预触碰的 16 GiB 堆运行，不纳入内存对比。Calcite 峰值 RSS 为 761 至 1,307 MiB，Pumpkin 为 668 至 1,079 MiB。',
 				'长时间运行中，原版配 Chunky 会填满堆内存，因此每 120 秒执行一次原版 save-all flush，约损失 8% 速度。C2ME 的基准使用了未公开的魔改 Chunky。',
 			],
 			pointsLeftPacks: [
@@ -217,10 +218,10 @@ export const SERVER_ZH: ServerDict = {
 				'长时间运行中，原版配 Chunky 会填满堆内存，因此每 120 秒执行一次原版 save-all flush，约损失 8% 速度。C2ME 的基准使用了未公开的魔改 Chunky。',
 			],
 			pointsRightVanilla: [
-				'Calcite 提交 {commit}；原版运行于 Fabric {fabric}，Paper {paper}，C2ME {c2me}，均配 Chunky {chunky}（提交 {othersCommit}）。',
-				'Paper 在 16 线程时达到约每秒 827 区块并在 32 线程略有回落；原版从 8 线程起稳定在约每秒 230 至 253 区块。',
-				'对照测试平台在种子网格上逐方块校验 Calcite 的主世界、下界与末地生成结果。',
-				'C2ME 原基准采用 3,072 格半径，原版单线程需数小时；此处缩小半径，以便四个服务端在六个线程档位下完成三轮轮换对比。',
+				'Calcite 提交 {commit}；Pumpkin {pumpkin}（Anvil、ZLib 级别 6、默认光照）配 ChunkLoader {chunkloader}（批次 256、关闭自动节流）；原版运行于 Fabric {fabric}，Paper {paper}，C2ME {c2me}，均配 Chunky {chunky}（提交 {othersCommit}）。',
+				'Pumpkin 未提供世界生成工作线程数配置，因此在 32 线程以下使用 taskset（P 核优先）限制可用逻辑核心，32 线程时不设限并达到每秒 1,346 个区块；Paper 在 16 线程达到约每秒 827 区块的峰值，原版从 8 线程起稳定在约每秒 230 至 253 区块。',
+				'对照测试平台在种子网格上逐方块校验 Calcite 的主世界、下界与末地生成结果。Pumpkin 写入的 .mca 区块均达到 minecraft:full 并包含天空与方块光照，但不包含 structures 复合标签。',
+				'C2ME 原基准采用 3,072 格半径，原版单线程需数小时；此处缩小半径，以便五个服务端在六个线程档位下完成三轮轮换对比。',
 			],
 			pointsRightPacks: [
 				'Calcite 提交 {commit}；原版运行于 Fabric {fabric}，Paper {paper}，C2ME {c2me}，均配 Chunky {chunky}（提交 {othersCommit}）。',
@@ -228,6 +229,7 @@ export const SERVER_ZH: ServerDict = {
 				'对照测试平台抽检了 Calcite 启用数据包生成的 264 个区块，全部与原版预期一致。',
 				'C2ME 原基准采用 3,072 格半径，原版单线程需数小时；此处缩小半径，以便四个服务端在六个线程档位下完成三轮轮换对比。',
 			],
+			listSep: '、',
 			andOthers: ' 与 ',
 		},
 		light: {
@@ -248,8 +250,8 @@ export const SERVER_ZH: ServerDict = {
 			lead: '在仓库根目录直接用 Calx 运行。每项测试都会先编译发布版服务端。真实客户端基准需要安装了 Minecraft: Java 版的桌面环境。',
 			comments: [
 				'# 真实客户端进服与飞行',
+				'# Calcite 与 Pumpkin 原版世界生成（3 轮轮换）',
 				'# 完整轮换世界生成套件：Calcite、C2ME、Paper 与原版，含数据包与纯原版',
-				'# 仅测 Calcite 原版世界生成',
 				'# 与原版光照引擎对比',
 			],
 			proseAfter: ' 说明了每项测试的配置及历史数据。网站在构建时直接读取结果文件，新记录的数据会在下次部署时自动更新。',
