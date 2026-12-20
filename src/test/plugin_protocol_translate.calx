@@ -651,6 +651,7 @@ struct Rig {
     net: Net
     server: Network
     clients: List<Client>
+    port: u16 = 0
     now: u64 = 0
 }
 
@@ -659,11 +660,33 @@ impl Rig {
         loopback.settle(self.net, mut self.server, self.now, mut self.clients)
     }
 
-    fn send(mut self, p: own List<u8>) {
-        let frame = self.clients[0].codec.encode(p)!
-        self.clients[0].sent += u64(frame.len())
-        self.net.write(self.clients[0].conn, frame)
+    fn send(mut self, p: own List<u8>, who: usize = 0) {
+        let frame = self.clients[who].codec.encode(p)!
+        self.clients[who].sent += u64(frame.len())
+        self.net.write(self.clients[who].conn, frame)
         self.settle()
+    }
+
+    // Another client, connected and accepted: its place in `clients`.
+    fn connect(mut self) -> usize {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(Client { conn: conn, codec: Codec.new() })
+        let who = self.clients.len() - 1
+        self.clients[who].server_conn = some(loopback.accept(self.net, mut self.server, self.now, mut self.clients))
+        self.settle()
+        return who
+    }
+
+    // Whether client `who` has been sent the packet `id`, taking every frame it has.
+    fn took(mut self, who: usize, id: i32) -> bool {
+        var found = false
+        while let frame = self.clients[who].frame() {
+            var rd = Reader.new(frame)
+            if rd.varint()! == id {
+                found = true
+            }
+        }
+        return found
     }
 
     fn tick(mut self, ms: u64) {
@@ -689,7 +712,7 @@ fn open_rig(settings: own LoginSettings, hooks: NetHooks?, host: own PluginHost?
     }
     let port = server.listen("127.0.0.1", 0)!
     let conn = net.connect("127.0.0.1", port)!
-    var rig = Rig { net: net, server: server, clients: [Client { conn: conn, codec: Codec.new() }] }
+    var rig = Rig { net: net, server: server, clients: [Client { conn: conn, codec: Codec.new() }], port: port }
     rig.clients[0].server_conn = some(loopback.accept(rig.net, mut rig.server, rig.now, mut rig.clients))
     rig.settle()
     return rig
@@ -1114,6 +1137,46 @@ fn tcp_own_login_ack_and_hot_restart_refused() {
 }
 
 // ---------------------------------------------------------------------------
+// 6c. Live TCP: TRANSLATE_FLAG_OWN_LOGIN with enter_configuration = 0 while the login waits for
+//     a player with the same UUID to leave the world
+// ---------------------------------------------------------------------------
+
+fn tcp_own_login_ack_waits_for_duplicate() {
+    var h = NetHooks()
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    h.plugins = OwnLoginAckTranslator()
+    h.freeze()
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
+
+    // The first AckPlayer joins the world.
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    rig.send(packet_bytes(0x55, []))
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig.tick(50)
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    yes(rig.took(0, ClientboundLogin.id(State.Play)), "the first player is in the world")
+
+    // The second logs in with the same name. Its translator answers the login at once, so its
+    // client's acknowledgement and first configuration packet come while Calcite still waits
+    // for the first player to go: they must be read once it has, not dropped as login frames.
+    let second = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), second)
+    rig.send(packet_bytes(0x55, []), second)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), second)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), second)
+    yes(rig.took(0, ClientboundDisconnect.id(State.Play)), "the first player is kicked for the duplicate login")
+    yes(not rig.took(second, ClientboundFinishConfiguration.id(State.Configuration)), "the second login waits while the first player is in the world")
+    rig.tick(50)
+    rig.tick(50)
+    yes(rig.took(second, ClientboundFinishConfiguration.id(State.Configuration)), "the acknowledgement sent during the wait enters Configuration once the first player is gone")
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), second)
+    rig.tick(50)
+    yes(rig.took(second, ClientboundLogin.id(State.Play)), "the second player joins the world")
+}
+
+// ---------------------------------------------------------------------------
 // 7. Full native Calx 1.3 SDK plugin end-to-end (runs whenever `calx` is available)
 // ---------------------------------------------------------------------------
 
@@ -1434,6 +1497,7 @@ pub fn main() {
     tcp_raw_frame_translation()
     tcp_own_login_encryption_and_compression()
     tcp_own_login_ack_and_hot_restart_refused()
+    tcp_own_login_ack_waits_for_duplicate()
     native_plugin_sdk_e2e()
     println("ok")
 }
