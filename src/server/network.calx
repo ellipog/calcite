@@ -86,7 +86,7 @@ import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityOrder, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
+import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityOrder, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
@@ -2029,6 +2029,7 @@ struct LentLevels {
     at: u64
     count: usize
     first: usize = 0
+    active: (usize, u64)? = none
 }
 
 impl LentLevels {
@@ -2039,6 +2040,9 @@ impl LentLevels {
 
     // World `dim`'s level, none for no such world.
     fn level(self, dim: usize) -> LentLevel? {
+        if let (d, at) = self.active {
+            if d == dim { return some(LentLevel { at: at }) }
+        }
         if dim < self.first or dim - self.first >= self.count { return none }
         let cell: [u64; 1] = [self.at]
         return some(LentLevel { at: unsafe { u64(cell.as_ptr().cast<*const Level>().read().add(dim - self.first).addr()) } })
@@ -2151,6 +2155,7 @@ impl LentWorlds for LentLevels {
 fn unbind_mob_ai(host: mut PluginHost) {
     host.bindings.blocks = none
     host.bindings.levels = none
+    host.bindings.terrain_levels = none
     host.bindings.mob = none
     host.bindings.region = 0
     host.bindings.region_world = 0
@@ -2393,8 +2398,18 @@ struct RuleCaller {
     loans: u64
     loan: u64
     d: usize
+    levels: LentLevels
     frame: RuleFrame
     seed: u64
+}
+
+impl RuleCaller {
+    // The updating level may be a local view, so only its receiver can lend it.
+    fn terrain_levels(self, here: u64) -> LentLevels {
+        var levels = self.levels
+        levels.active = some((self.d, here))
+        return levels
+    }
 }
 
 impl BlockRuleCalls for RuleCaller {
@@ -2462,6 +2477,7 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     dr.host.bindings.region_world = world
     dr.host.bindings.worlds = some(c.frame.worlds.copy())
     dr.host.bindings.levels = some(LentLevels { at: here, count: 1, first: c.d })
+    dr.host.bindings.terrain_levels = some(c.terrain_levels(here))
     dr.host.bindings.owners = c.frame.owners.copy()
     dr.host.bindings.online = some(c.frame.directory.copy())
     dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
@@ -2488,6 +2504,7 @@ fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: Block
     dr.host.bindings.region_world = world
     dr.host.bindings.worlds = some(c.frame.worlds.copy())
     dr.host.bindings.levels = some(LentLevels { at: here, count: 1, first: c.d })
+    dr.host.bindings.terrain_levels = some(c.terrain_levels(here))
     dr.host.bindings.owners = c.frame.owners.copy()
     dr.host.bindings.online = some(c.frame.directory.copy())
     dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
@@ -15938,6 +15955,10 @@ impl Network {
         // The frame callbacks read is made afresh in each tick (CAL-2160).
         self.tick_callbacks = none
         self.link.tick(now)
+        let has_terrain_requests = if let d = self.driver.value {
+            not d.host.terrain_requests.is_empty() or not d.host.terrain_tickets.is_empty()
+        } else { false }
+        if has_terrain_requests { self.settle_terrain_requests() }
         if self.handshakes_waiting { self.resume_handshakes(now) }
         self.cut_world_opens()
         self.settle_plugin_terrain()
@@ -31499,6 +31520,8 @@ impl Network {
         if let old = mut self.driver.value {
             next.world_changes.extend(old.host.world_changes)
             next.auth_revision = old.host.auth_revision + 1
+            next.terrain_requests = old.host.terrain_requests.copy()
+            next.terrain_tickets = old.host.terrain_tickets.copy()
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
                 self.link.keep_clocks(old.host.take_clocks())
@@ -32754,12 +32777,13 @@ impl Network {
         let seed = u64.wrap(self.world.seed)
         let loan = self.rule_loans.value
         let loans = unsafe { u64(addr_of(mut self.rule_loans.value).addr()) }
+        let levels = LentLevels.of(self.levels)
         for d in 0..self.levels.len() {
             if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue
-            self.levels[d].rule_calls = some(RuleCaller { at: at, turn: turn, loans: loans, loan: loan, d: d, frame: frame, seed: seed })
+            self.levels[d].rule_calls = some(RuleCaller { at: at, turn: turn, loans: loans, loan: loan, d: d, levels: levels, frame: frame, seed: seed })
         }
     }
 
@@ -35851,6 +35875,34 @@ impl Network {
         let es = cx_eb_29409.value else panic("empty es")
         if let jobs = es.jobs { return not es.closed or jobs.closing() > 0 }
         return false
+    }
+
+    fn settle_terrain_requests(mut self) {
+        var queued = List<TerrainRequest>()
+        var active = List<(TerrainRequest, u64)>()
+        if let d = mut self.driver.value {
+            queued = d.host.terrain_requests.copy()
+            active = d.host.terrain_tickets.copy()
+            d.host.terrain_requests.clear()
+        } else { return }
+        var kept = List<(TerrainRequest, u64)>()
+        let ticket = Ticket.with_radius(TicketType.PluginTerrain, 0)
+        for (held, left) in active {
+            let dim = self.plugin_world_slot(held.world) else continue
+            if left > 1 {
+                kept.push((held, left - 1))
+            } else {
+                let k = ChunkPos { x: held.cx, z: held.cz }.pack()
+                _ = self.levels[dim].dm.remove_ticket(k, ticket)
+            }
+        }
+        for destination in queued {
+            let dim = self.plugin_world_slot(destination.world) else continue
+            let k = ChunkPos { x: destination.cx, z: destination.cz }.pack()
+            _ = self.levels[dim].dm.add_ticket(k, ticket)
+            kept.push((destination, 100u64))
+        }
+        if let d = mut self.driver.value { d.host.terrain_tickets = kept }
     }
 
     // Queues the blocks plugins' region calls set, in the order the calls that set them returned,
@@ -158554,6 +158606,7 @@ impl Admin for Network {
         if let d = mut self.driver.value {
             plugin = d.host.plugins[owner].manifest.id.copy()
             d.host.bindings.worlds = some(Shared(view.worlds.copy()))
+            d.host.bindings.terrain_levels = some(LentLevels.of(self.levels))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory)
@@ -158573,6 +158626,7 @@ impl Admin for Network {
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
+            d.host.bindings.terrain_levels = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }

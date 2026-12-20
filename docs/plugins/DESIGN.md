@@ -238,6 +238,8 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
 - **Offline player records (D2474):** with `persistence`, global calls can read or write their own saved player records by UUID (ABI 172 and 173). The host settles that plugin's earlier accepted regional writes for the UUID first. A successful UUID write shares the ordinary record a later join or online callback reads. An unknown UUID reads as absent and can be used as a key for imports without creating a player profile or session. Replay uses the recorded file input, not the filesystem.
 - **Scheduling and messaging:** region-bound delayed/repeating tasks on players/entities/chunks (follow owner across regions); global `@every` timers; deterministic `std.mail` messages (`offline: keep`, `region_at(load: true|false)`).
 
+- **Destination terrain (D2503):** `terrain_block_get` and `terrain_top_y` inspect one position or column at a time in any published world's full chunks, on the server thread. They return `pending` until full and leave ordinary region reads and writes unchanged. With `world_write`, `terrain_request` stages a loading-only ticket for one chunk after a successful callback. Duplicate requests share a ticket; at most 16 are staged or active server-wide. Tickets are applied at the next tick and removed 100 ticks later, without moving players or keeping the dimension simulating. Replay uses the existing chunk input stream and commits requests in call order.
+
 ### Tier 4: `.calcite` bundle format, capabilities, dev source compilation, and safety budgets (`CAL-1563`)
 
 See [Packaging a native plugin](packaging.md) for commands to create and inspect a bundle.

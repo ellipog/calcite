@@ -252,3 +252,22 @@ int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t w
 | `origin` | `i64` | Den opprinnelige operasjonen fra en `player_mined`-hendelse utløst direkte av spilleren. |
 
 Resultat: `i64`. Et forespørselsnummer som gjelder for denne pluginen. Bare `player_break_result` bekrefter om blokken ble utvunnet.
+
+## terrain_block_get
+
+Leser en blokk i en ferdig chunk i en publisert verden, også utenfor regionen til kallet. Returnerer `pending` hvis chunken ikke er ferdig. Laster ikke terreng. X og Z må være innenfor verdensgrensene, og Y innenfor byggehøyden.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 224 | 1.5 | region, global | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Målverdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokkposisjonen. |
+
+Resultat: `u32`. Blokktilstandens ID ved kjøring.

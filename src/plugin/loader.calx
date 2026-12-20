@@ -47,7 +47,7 @@ import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
-import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, WorldgenCall, WorldgenContinuation}
+import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
@@ -96,7 +96,7 @@ import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
 import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE, PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.abi_v1.{PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
 import plugin.pathfinding.{path_handler}
-import plugin.stats.{SLOT_BLOCK_POWER, SLOT_PHYSICS_MOVE, SLOT_SPAWNING_RAID_WAVE, SLOT_TRADE_OFFERS}
+import plugin.stats.{SLOT_BLOCK_POWER, SLOT_PHYSICS_MOVE, SLOT_SPAWNING_RAID_WAVE, SLOT_SUGGEST, SLOT_TRADE_OFFERS}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_RAID_WAVE}
 import plugin.spawning.{RAID_CHAIN, SPAWNING_OPS, spawning_handler, spawning_routes}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
@@ -2957,6 +2957,8 @@ pub struct PluginHost {
     /// if its call succeeded, for the server to set at the end of the step that made them
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
+    pub terrain_requests: List<TerrainRequest> = []
+    pub terrain_tickets: List<(TerrainRequest, u64)> = []
     mines: List<(usize, u64, MineRequest)> = []
     pub ready_mines: List<(usize, u64, MineRequest)> = []
     pub settings: Settings
@@ -4675,6 +4677,12 @@ impl PluginHost {
             return Outcome { status: none, fault: none, micros: 0 }
         }
         self.bindings.plugin = u32.wrap(i)
+        self.bindings.terrain_requests_open = (self.bindings.levels != none or self.bindings.terrain_levels != none) and slot != SLOT_SUGGEST
+        if self.bindings.terrain_requests_open and (not self.terrain_requests.is_empty() or not self.terrain_tickets.is_empty()) {
+            var held = self.terrain_requests.copy()
+            for (request, _) in self.terrain_tickets { held.push(request) }
+            self.bindings.terrain_held = some(Shared(held))
+        }
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND)
         let claims = self.worldgen_claim_count()
@@ -4706,6 +4714,8 @@ impl PluginHost {
             }
         }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        self.bindings.terrain_requests_open = false
+        self.bindings.terrain_held = none
         self.bindings.menu_owner = none
         self.bindings.menu_serial = 0
         self.bindings.mining = none
@@ -4785,6 +4795,9 @@ impl PluginHost {
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
         if not out.effects.blocks.is_empty() { self.block_writes.extend(out.effects.blocks) }
+        if out.fault == none and out.status != none and out.code() >= 0 and not out.effects.terrain_requests.is_empty() {
+            self.terrain_requests.extend(out.effects.terrain_requests)
+        }
         if not out.effects.world_opens.is_empty() {
             if let active = self.bindings.world_opens.copy() {
                 var opens = active.value.copy()
