@@ -1,0 +1,530 @@
+module tools.build_plugin_fixtures
+
+// Builds prebuilt plugin test fixtures incrementally and in parallel from a built server suite
+// binary. Each fixture group gets a SHA-256 fingerprint over the shared SDK/source-compiler inputs
+// plus that group's producer test(s), transitive test.* imports, and sample directories, so
+// restored caches rebuild only stale or missing groups.
+//
+//     calx tools/build_plugin_fixtures.calx --suite-bin PATH --out-dir DIR [--jobs N] [--salt S] [GROUP ...]
+
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.env.{os, variable}
+import std.fs.{exists, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, walk, write_text}
+import std.hash.{sha256}
+import std.io.{flush}
+import std.path
+import std.process.{Command, processors, which}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+import tools.ci_suite_groups.{PluginFixtureSpec, parse_module_source, plugin_fixture_specs}
+import tools.repo.{die, root, under}
+
+const HASH_FILE: str = ".fixture-hash"
+
+@cli(name: "build_plugin_fixtures")
+struct Args {
+    /// Path to the built ci-server or unified suite binary.
+    suite_bin: String = ""
+    /// Output directory for prebuilt fixture groups (for example build/plugin-fixtures).
+    out_dir: String = "build/plugin-fixtures"
+    /// Number of fixture groups to build concurrently (default: cores, at most 4).
+    jobs: usize?
+    /// Extra cache salt included in every group fingerprint (for example Calx SHA and clang key).
+    salt: String = ""
+    /// Ignore existing .fixture-hash markers and rebuild every selected group.
+    force: bool = false
+    /// Print the combined SHA-256 fingerprint of all fixture inputs and exit.
+    print_hash: bool = false
+    /// Optional fixture dir names or producer test stems to build (default: all).
+    @positional
+    only: List<String>
+}
+
+fn sorted_files_under(repo_root: String, rel_dir: String) -> List<String> {
+    let full = path.join(repo_root.copy(), rel_dir.copy())
+    if not is_dir(full.copy()) {
+        return []
+    }
+    let entries = match walk(full.copy()) {
+        ok(e) => e,
+        err(e) => die("build_plugin_fixtures: walking {rel_dir}: {e}"),
+    }
+    var out: List<String> = []
+    let prefix = "{repo_root.replace("\\", "/")}/"
+    let prefix_low = prefix.to_lower_root()
+    let is_win = os() == "windows"
+    for e in entries {
+        if not is_file(e.path.copy()) {
+            continue
+        }
+        let norm = e.path.replace("\\", "/")
+        let matches = if is_win { norm.to_lower_root().starts_with(prefix_low) } else { norm.starts_with(prefix) }
+        let rel = if matches { norm[prefix.len()..].copy() } else { norm }
+        if rel.contains("/build/") or rel.contains("/.calx-cache/") {
+            continue
+        }
+        out.push(rel)
+    }
+    out.sort()
+    return out
+}
+
+fn collect_support_imports(repo_root: String, start_rel: String, seen: mut Set<String>) {
+    if seen.contains(start_rel) {
+        return
+    }
+    let full = path.join(repo_root.copy(), start_rel.copy())
+    if not is_file(full.copy()) {
+        return
+    }
+    seen.insert(start_rel.copy())
+    let text = match read_text(full) {
+        ok(some(t)) => t,
+        ok(none) => return,
+        err(e) => die("build_plugin_fixtures: reading {start_rel}: {e}"),
+    }
+    let (_, imports) = parse_module_source(text)
+    for imp in imports {
+        if imp.starts_with("test.") {
+            let sub = imp["test.".len()..].replace(".", "/")
+            let next_rel = "src/test/{sub}.calx"
+            collect_support_imports(repo_root.copy(), next_rel, mut seen)
+        }
+    }
+}
+
+fn common_inputs(repo_root: String) -> List<String> {
+    var set = Set<String>()
+    for rel in sorted_files_under(repo_root.copy(), String("plugins/sdk")) {
+        set.insert(rel.copy())
+    }
+    for fixed in [
+        "src/plugin/bundle.calx",
+        "src/plugin/cache.calx",
+        "src/plugin/manifest.calx",
+        "src/plugin/source_compiler.calx",
+        "src/test/support/plugin_fixture.calx",
+        "tools/ci_suite_groups.calx",
+        "tools/build_plugin_fixtures.calx",
+    ] {
+        if is_file(path.join(repo_root.copy(), String(fixed))) {
+            set.insert(String(fixed))
+        }
+    }
+    var out: List<String> = []
+    for rel in set {
+        out.push(rel.copy())
+    }
+    out.sort()
+    return out
+}
+
+fn group_inputs(repo_root: String, spec: PluginFixtureSpec) -> List<String> {
+    var set = Set<String>()
+    for stem in spec.producers {
+        collect_support_imports(repo_root.copy(), "src/test/{stem}.calx", mut set)
+    }
+    for sample_dir in spec.sample_dirs {
+        for rel in sorted_files_under(repo_root.copy(), sample_dir.copy()) {
+            set.insert(rel.copy())
+        }
+    }
+    var out: List<String> = []
+    for rel in set {
+        out.push(rel.copy())
+    }
+    out.sort()
+    return out
+}
+
+fn hash_file_list(repo_root: String, salt: String, files: List<String>) -> String {
+    var buf: List<u8> = []
+    for b in "v1\n{salt}\n".to_bytes() {
+        buf.push(b)
+    }
+    for rel in files {
+        let full = path.join(repo_root.copy(), rel.copy())
+        let data = match read(full) {
+            ok(d) => d,
+            err(e) => die("build_plugin_fixtures: reading {rel}: {e}"),
+        }
+        let header = "{rel}:{data.len()}\n"
+        for b in header.to_bytes() {
+            buf.push(b)
+        }
+        buf.extend(data)
+        buf.push(10u8)
+    }
+    return hex(sha256(buf))
+}
+
+fn wasm_gate_key() -> String {
+    let has_wasm_ld = which("wasm-ld") != none
+    let wasm_enabled = variable("CI") != none or variable("CALCITE_WASMTIME") != none
+    return "wasm_ld={if has_wasm_ld { "1" } else { "0" }}:wasm_env={if wasm_enabled { "1" } else { "0" }}"
+}
+
+fn group_fingerprint(repo_root: String, common_hash: String, spec: PluginFixtureSpec) -> String {
+    let inputs = group_inputs(repo_root.copy(), spec.copy())
+    let salt = "{common_hash}:{spec.dir}:{spec.build_env}:{spec.producers.join(",")}:{spec.sample_dirs.join(",")}"
+    return hash_file_list(repo_root, salt, inputs)
+}
+
+fn has_payload_files(dir: String) -> bool {
+    if not is_dir(dir.copy()) {
+        return false
+    }
+    let entries = match walk(dir) {
+        ok(e) => e,
+        err(_) => return false,
+    }
+    for e in entries {
+        if not is_file(e.path.copy()) {
+            continue
+        }
+        let name = path.file_name(e.path.copy()) ?? String()
+        if name != HASH_FILE {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_group_fresh(group_dir: String, expected_hash: String) -> bool {
+    let marker = path.join(group_dir.copy(), String(HASH_FILE))
+    let got = match read_text(marker) {
+        ok(some(t)) => t.trim().copy(),
+        _ => return false,
+    }
+    if got != expected_hash {
+        return false
+    }
+    return has_payload_files(group_dir)
+}
+
+fn select_specs(all: List<PluginFixtureSpec>, only: List<String>) -> List<PluginFixtureSpec> {
+    if only.is_empty() {
+        return all.copy()
+    }
+    var want = Set<String>()
+    for item in only {
+        let t = item.trim().copy()
+        if not t.is_empty() {
+            want.insert(t)
+        }
+    }
+    var selected: List<PluginFixtureSpec> = []
+    var matched = Set<String>()
+    for spec in all {
+        var keep = want.contains(spec.dir)
+        if keep {
+            matched.insert(spec.dir.copy())
+        }
+        for p in spec.producers {
+            if want.contains(p) {
+                keep = true
+                matched.insert(p.copy())
+            }
+        }
+        if keep {
+            selected.push(spec.copy())
+        }
+    }
+    var unknown: List<String> = []
+    for item in want {
+        if not matched.contains(item) {
+            unknown.push(item.copy())
+        }
+    }
+    unknown.sort()
+    if not unknown.is_empty() {
+        die("build_plugin_fixtures: unknown fixture group(s): {unknown.join(", ")}")
+    }
+    return selected
+}
+
+struct BuildJob {
+    spec: PluginFixtureSpec
+    fingerprint: String
+}
+
+struct BuildDone {
+    dir: String
+    secs: f64
+    err_msg: String?
+}
+
+fn rename_with_retry(from: String, to: String) -> String? {
+    var last_err = String()
+    for attempt in 0..6 {
+        match rename(from.copy(), to.copy()) {
+            ok => return none,
+            err(e) => {
+                last_err = "{e}"
+                if attempt + 1 < 6 {
+                    unsafe { sleep(100000000) }
+                }
+            },
+        }
+    }
+    return some(last_err)
+}
+
+struct FixtureWorker {
+    suite_bin: String
+    out_dir: String
+    repo_root: String
+    worker_cache: String
+    all_runtime_envs: List<String>
+    all_build_envs: List<String>
+    tasks: Receiver<BuildJob>
+    out: Sender<BuildDone>
+}
+
+impl Task for FixtureWorker {
+    fn run(own self) {
+        if let err(e) = make_dir_all(self.worker_cache.copy()) {
+            die("build_plugin_fixtures: making worker cache {self.worker_cache}: {e}")
+        }
+        while let job = self.tasks.wait() {
+            let began = unsafe { Instant.now() }
+            let target_dir = path.join(self.out_dir.copy(), job.spec.dir.copy())
+            let staging_dir = path.join(self.out_dir.copy(), ".tmp-{job.spec.dir}")
+            let backup_dir = path.join(self.out_dir.copy(), ".old-{job.spec.dir}")
+            if exists(staging_dir.copy()) {
+                if let err(e) = remove_dir_all(staging_dir.copy()) {
+                    self.out.send(BuildDone { dir: job.spec.dir.copy(), secs: 0.0, err_msg: some("removing stale staging dir {staging_dir}: {e}") })
+                    continue
+                }
+            }
+            if exists(backup_dir.copy()) {
+                if let err(e) = remove_dir_all(backup_dir.copy()) {
+                    self.out.send(BuildDone { dir: job.spec.dir.copy(), secs: 0.0, err_msg: some("removing stale backup dir {backup_dir}: {e}") })
+                    continue
+                }
+            }
+            if let err(e) = make_dir_all(staging_dir.copy()) {
+                self.out.send(BuildDone { dir: job.spec.dir.copy(), secs: 0.0, err_msg: some("making staging dir {staging_dir}: {e}") })
+                continue
+            }
+            var failure: String? = none
+            for producer in job.spec.producers {
+                var cmd = Command.new(self.suite_bin.copy()).arg(producer.copy()).dir(self.repo_root.copy()).env(String("CALX_CACHE"), self.worker_cache.copy()).env_remove(String("CALX_CC")).env_remove(String("CALCITE_PLUGIN_FIXTURES_DIR")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR"))
+                for runtime_env in self.all_runtime_envs {
+                    cmd = cmd.env_remove(runtime_env.copy())
+                }
+                for build_env in self.all_build_envs {
+                    cmd = cmd.env_remove(build_env.copy())
+                }
+                cmd = cmd.env(job.spec.build_env.copy(), staging_dir.copy())
+                match cmd.output() {
+                    ok(o) => {
+                        if not o.status.success() {
+                            failure = some("{job.spec.dir} ({producer}) failed:\n{o.text()}{o.error_text()}")
+                            break
+                        }
+                    },
+                    err(e) => {
+                        failure = some("{job.spec.dir} ({producer}) failed to start: {e}")
+                        break
+                    },
+                }
+            }
+            if failure == none and not has_payload_files(staging_dir.copy()) {
+                failure = some("{job.spec.dir}: producers produced no fixture files")
+            }
+            if failure == none {
+                if let err(e) = write_text(path.join(staging_dir.copy(), String(HASH_FILE)), "{job.fingerprint}\n") {
+                    failure = some("{job.spec.dir}: writing hash marker: {e}")
+                }
+            }
+            var moved_backup = false
+            if failure == none and exists(target_dir.copy()) {
+                if let e = rename_with_retry(target_dir.copy(), backup_dir.copy()) {
+                    failure = some("{job.spec.dir}: moving old dir aside: {e}")
+                } else {
+                    moved_backup = true
+                }
+            }
+            if failure == none {
+                if let e = rename_with_retry(staging_dir.copy(), target_dir.copy()) {
+                    var msg = "{job.spec.dir}: moving staging dir into place: {e}"
+                    if moved_backup and exists(backup_dir.copy()) and not exists(target_dir.copy()) {
+                        if let re = rename_with_retry(backup_dir.copy(), target_dir.copy()) {
+                            msg = "{msg} (rollback from {backup_dir} also failed: {re})"
+                        }
+                    }
+                    failure = some(msg)
+                } else if moved_backup and exists(backup_dir.copy()) {
+                    if let err(_) = remove_dir_all(backup_dir.copy()) {}
+                }
+            }
+            if failure != none and exists(staging_dir.copy()) {
+                if let err(_) = remove_dir_all(staging_dir) {}
+            }
+            let secs = unsafe { Instant.now() }.secs_since(began)
+            self.out.send(BuildDone { dir: job.spec.dir.copy(), secs: secs, err_msg: failure })
+        }
+    }
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let repo_root = root()
+    let common = common_inputs(repo_root.copy())
+    let common_salt = "{args.salt}:{wasm_gate_key()}"
+    let common_hash = hash_file_list(repo_root.copy(), common_salt, common)
+    let all_specs = plugin_fixture_specs()
+    let specs = select_specs(all_specs.copy(), args.only.copy())
+
+    if args.print_hash {
+        var combined: List<String> = [common_hash.copy()]
+        for spec in specs {
+            combined.push("{spec.dir}={group_fingerprint(repo_root.copy(), common_hash.copy(), spec)}")
+        }
+        let digest = hex(sha256(combined.join("\n").to_bytes()))
+        println(digest[..24])
+        return
+    }
+
+    if args.suite_bin.is_empty() {
+        die("build_plugin_fixtures: --suite-bin is required")
+    }
+    let suite_bin = if path.is_absolute(args.suite_bin.copy()) { args.suite_bin.copy() } else { under(args.suite_bin.copy()) }
+    if not is_file(suite_bin.copy()) {
+        die("build_plugin_fixtures: suite binary not found: {suite_bin}")
+    }
+    let out_dir = if path.is_absolute(args.out_dir.copy()) { args.out_dir.copy() } else { under(args.out_dir.copy()) }
+    if let err(e) = make_dir_all(out_dir.copy()) {
+        die("build_plugin_fixtures: making {out_dir}: {e}")
+    }
+
+    var todo: List<BuildJob> = []
+    var skipped: usize = 0
+    for spec in specs {
+        let fp = group_fingerprint(repo_root.copy(), common_hash.copy(), spec.copy())
+        let group_dir = path.join(out_dir.copy(), spec.dir.copy())
+        if not args.force and is_group_fresh(group_dir, fp.copy()) {
+            skipped += 1
+        } else {
+            todo.push(BuildJob { spec: spec.copy(), fingerprint: fp })
+        }
+    }
+
+    if todo.is_empty() {
+        println("plugin fixtures: all {skipped} groups up to date")
+        return
+    }
+
+    let started = unsafe { Instant.now() }
+    let jobs = (args.jobs ?? usize(unsafe { processors() }).min(4)).max(1).min(todo.len())
+    println("plugin fixtures: building {todo.len()} of {specs.len()} groups ({skipped} cached) with {jobs} workers")
+    flush()
+
+    var all_runtime_envs: List<String> = []
+    var all_build_envs: List<String> = []
+    for spec in all_specs {
+        all_runtime_envs.push(spec.runtime_env.copy())
+        all_build_envs.push(spec.build_env.copy())
+    }
+
+    let cache_root = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("build_plugin_fixtures: making temp cache dir: {e}"),
+    }
+    let queue = Receiver<BuildJob>()
+    var done = Receiver<BuildDone>()
+    var to_workers = queue.sender()
+    var threads: List<Thread> = []
+    for wid in 0..jobs {
+        let wcache = path.join(cache_root.copy(), "worker-{wid}")
+        threads.push(unsafe {
+            Thread.spawn(FixtureWorker {
+                suite_bin: suite_bin.copy(),
+                out_dir: out_dir.copy(),
+                repo_root: repo_root.copy(),
+                worker_cache: wcache,
+                all_runtime_envs: all_runtime_envs.copy(),
+                all_build_envs: all_build_envs.copy(),
+                tasks: queue.share(),
+                out: done.sender(),
+            })
+        })
+    }
+    queue.close()
+    for job in todo {
+        to_workers.send(job.copy())
+    }
+    to_workers.close()
+
+    var failures: List<String> = []
+    var left = todo.len()
+    while left > 0 {
+        let res = done.wait() ?? die("build_plugin_fixtures: workers stopped early")
+        left -= 1
+        if let e = res.err_msg {
+            eprintln("FAIL {res.dir} [{res.secs:.1}s]: {e}")
+            failures.push(e.copy())
+        } else {
+            println("ok   {res.dir} [{res.secs:.1}s]")
+        }
+        flush()
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    if let err(_) = remove_dir_all(cache_root) {}
+
+    let total_secs = unsafe { Instant.now() }.secs_since(started)
+    if not failures.is_empty() {
+        die("build_plugin_fixtures: {failures.len()} fixture group(s) failed in {total_secs:.1}s")
+    }
+    println("plugin fixtures: built {todo.len()} groups ({skipped} cached) in {total_secs:.1}s")
+}
+
+@test
+fn group_fingerprints_detect_transitive_support_and_sample_inputs() {
+    let r = root()
+    let all = plugin_fixture_specs()
+    var mob_spec: PluginFixtureSpec? = none
+    var supply_spec: PluginFixtureSpec? = none
+    for s in all {
+        if s.dir == "plugin-mob-ai" { mob_spec = some(s.copy()) }
+        if s.dir == "plugin-supplydrop" { supply_spec = some(s.copy()) }
+    }
+    let mob_inputs = group_inputs(r.copy(), mob_spec!)
+    assert(mob_inputs.contains(String("src/test/plugin_mob_ai.calx")), "{mob_inputs}")
+    assert(mob_inputs.contains(String("src/test/support/plugin_goal_fixtures.calx")), "missing transitive support import: {mob_inputs}")
+    assert(mob_inputs.contains(String("plugins/samples/mob_ai_showcase/mob_showcase_rules.calx")), "missing sample input: {mob_inputs}")
+
+    let supply_inputs = group_inputs(r.copy(), supply_spec!)
+    assert(supply_inputs.contains(String("src/test/plugin_supplydrop.calx")), "{supply_inputs}")
+    assert(supply_inputs.contains(String("plugins/samples/supplydrop/supplydrop.calx")), "{supply_inputs}")
+    assert(supply_inputs.contains(String("plugins/samples/supplydrop/data/supplydrop/loot_table/crate.json")), "{supply_inputs}")
+}
+
+@test
+fn freshness_check_requires_matching_hash_and_payload() {
+    let dir = temp_dir()!
+    let group_dir = path.join(dir.copy(), "plugin-tpa")
+    make_dir_all(group_dir.copy())!
+    assert(not is_group_fresh(group_dir.copy(), String("abc123")), "empty dir is not fresh")
+    write_text(path.join(group_dir.copy(), String(HASH_FILE)), String("abc123\n"))!
+    assert(not is_group_fresh(group_dir.copy(), String("abc123")), "hash without payload is not fresh")
+    make_dir_all(path.join(group_dir.copy(), "native"))!
+    write_text(path.join(group_dir.copy(), "native/tpa.toml"), String("id = \"tpa\"\n"))!
+    assert(is_group_fresh(group_dir.copy(), String("abc123")), "matching hash with payload is fresh")
+    assert(not is_group_fresh(group_dir.copy(), String("def456")), "changed hash is stale")
+    remove_dir_all(dir)!
+}
+
+@test
+fn select_specs_matches_dir_or_producer_stem() {
+    let all = plugin_fixture_specs()
+    let by_dir = select_specs(all.copy(), [String("plugin-terrain")])
+    assert(by_dir.len() == 1 and by_dir[0].dir == "plugin-terrain")
+    let by_stem = select_specs(all.copy(), [String("plugin_terrain_replay"), String("plugin_supplydrop")])
+    assert(by_stem.len() == 2)
+    assert(by_stem[0].dir == "plugin-supplydrop" and by_stem[1].dir == "plugin-terrain")
+}
