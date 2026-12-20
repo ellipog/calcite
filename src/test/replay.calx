@@ -47,9 +47,13 @@ fn login(threshold: i32, velocity: bool) -> LoginSettings {
 }
 
 fn server(link: own Link, settings: own LoginSettings) -> Network {
+    return server_with_language(link, settings, Language.empty())
+}
+
+fn server_with_language(link: own Link, settings: own LoginSettings, language: own Language) -> Network {
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
-    return Network.new(link, status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    return Network.new(link, status, settings, language, Services.offline(), configuration, World.defaults())
 }
 
 fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
@@ -214,7 +218,78 @@ fn replay_plugins(log: List<u8>) {
     remove_dir_all(dir)!
 }
 
+fn timing_diagnostics() {
+    var record = Link.record(Net.new()!)
+    record.logged(Entry.info(String("before")))
+    record.logged(Entry.info(String("Locating element village took 125 ms")).diagnostic())
+    record.logged(Entry.warn(String("real warning")))
+    let bytes = record.take_log()
+
+    var same = Link.replay(bytes.copy())!
+    same.logged(Entry.info(String("before")))
+    same.logged(Entry.info(String("Locating element village took 7 ms")).diagnostic())
+    same.logged(Entry.warn(String("real warning")))
+    same.finish()
+    check(same.report().to_string(), "0 ticks, 2 packets and lines compared, 0 different")
+
+    var different = Link.replay(bytes)!
+    different.logged(Entry.info(String("before")))
+    different.logged(Entry.warn(String("different warning")))
+    different.finish()
+    let report = different.report()
+    assert(report.compared == 2 and report.differences == 1 and not report.same())
+    assert((report.first ?? String()).contains("different warning"))
+
+    var old = Writer.new()
+    old.raw(header(9, game_version()))
+    for message in ["Locating element village took 125 ms", "Locating element village took no time"] {
+        var line = Writer.new()
+        line.u8(0)
+        line.bool(false)
+        line.byte_array(message.to_bytes())
+        old.u8(33)
+        old.byte_array(line.into_bytes())
+    }
+    var legacy = Link.replay(old.into_bytes())!
+    legacy.logged(Entry.info(String("Locating element village took no time")))
+    legacy.finish()
+    check(legacy.report().to_string(), "0 ticks, 1 packets and lines compared, 0 different")
+}
+
+fn timing_command_replies() {
+    var record = server(Link.record(Net.new()!), login(256, false))
+    record.set_clock(Timestamp { unix_ms: 1700000000000 })
+    record.tick(50000000)
+    record.tick_took(125000000)
+    record.command(String("tick query"))
+    record.command(String("tick freeze"))
+    record.tick(100000000)
+    let live = record.take_logs()
+    assert(live.any(|e| e.message == "System chat: commands.tick.status.lagging"))
+    assert(live.any(|e| e.message == "System chat: commands.tick.status.frozen"))
+    let bytes = record.take_log()
+
+    var replayed = server(Link.replay(bytes.copy())!, login(256, false))
+    var running = false
+    while replayed.replay_step() {
+        if replayed.take_logs().any(|e| e.message == "System chat: commands.tick.status.running") {
+            running = true
+        }
+    }
+    assert(running, "the replay must still emit the timing reply")
+    check(replayed.report().to_string(), "2 ticks, 1 packets and lines compared, 0 different")
+
+    var language = Language.empty()
+    language.add("commands.tick.status.frozen", "different freeze reply")
+    var changed = server_with_language(Link.replay(bytes)!, login(256, false), language)
+    let report = changed.replay_all()
+    assert(report.compared == 1 and report.differences == 1 and not report.same())
+    assert((report.first ?? String()).contains("different freeze reply"))
+}
+
 pub fn main() {
+    timing_diagnostics()
+    timing_command_replies()
     let log = session(256)
     replay_plugins(log)
 
