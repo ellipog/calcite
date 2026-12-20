@@ -346,6 +346,14 @@ fn normalize(v: Spot) -> Spot {
     return Spot { x: v.x / d, y: v.y / d, z: v.z / d }
 }
 
+fn path_claim<B: CollisionBlocks>(blocks: B, w: Walker, count: usize) -> (dyn PathCalls, PathSubject, u32)? {
+    let (id, kind) = w.path_mob else return none
+    let (calls, here) = blocks.path_calls() else return none
+    let ops = calls.ops(kind) & (if count == 1 { 3u32 } else { 1u32 })
+    if ops == 0 { return none }
+    return some((calls, PathSubject { here: here, id: id, kind: kind, x: w.x, z: w.z }, ops))
+}
+
 impl Navigation {
     /// A mob's, as its constructor makes it: as many nodes a search as 16 times the base of its
     /// follow range, `createPathFinder`.
@@ -392,6 +400,14 @@ impl Navigation {
     pub fn is_done(self) -> bool {
         let p = self.path else return true
         return self.next >= p.nodes.len()
+    }
+
+    pub fn tick_idle_ok(self) -> bool {
+        return not self.climber and not self.delayed and self.is_done()
+    }
+
+    pub fn tick_idle(mut self) {
+        self.ticks += 1
     }
 
     /// `hasDelayedRecomputation`: whether it waits to find its path again, as it was asked to
@@ -668,12 +684,9 @@ impl Navigation {
         blocks.open_region(bx - radius, bz - radius, bx + radius, bz + radius)
         // The search found ahead of its turn where it's this one, reading the same (CAL-2038).
         var found: Path? = none
-        let calls = if targets.len() == 1 and w.path_mob != none { blocks.path_calls() } else { none }
-        let ops = if let c = calls { c.ops(w.path_mob!.1) } else { 0u32 }
-        if ops != 0 {
-            let (id, kind) = w.path_mob!
-            let subject = PathSubject { id: id, kind: kind, x: w.x, z: w.z }
-            found = self.find_claimed(lf, f, nf, m, blocks, mut cache, mut random, w, targets[0], reach, length, calls!, subject, ops)
+        let claim = if blocks.has_path_calls() { path_claim(blocks, w, targets.len()) } else { none }
+        if let (calls, subject, ops) = claim {
+            found = self.find_claimed(lf, f, nf, m, blocks, mut cache, mut random, w, targets, reach, length, calls, subject, ops)
         } else if self.ahead.is_empty() {
             let seeker = self.seeker_of(nf, w)
             found = find_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, targets, length, reach, self.max_visited, self.multiplier)
@@ -703,20 +716,27 @@ impl Navigation {
         return some(q)
     }
 
-    fn find_claimed<B: CollisionBlocks, R: RandomSource>(self, lf: LivingFacts, f: Facts, nf: NavFacts, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, w: Walker, goal: (i32, i32, i32), reach: i32, length: f32, calls: dyn PathCalls, subject: PathSubject, ops: u32) -> Path? {
+    fn find_claimed<B: CollisionBlocks, R: RandomSource>(self, lf: LivingFacts, f: Facts, nf: NavFacts, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, w: Walker, goals: List<(i32, i32, i32)>, reach: i32, length: f32, calls: dyn PathCalls, subject: PathSubject, ops: u32) -> Path? {
         let seeker = self.seeker_of(nf, w)
         if ops & 1 == 0 {
-            return find_priced_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, [goal], length, reach, self.max_visited, self.multiplier, PricedNodes { calls: calls.copy(), subject: subject })
+            return find_priced_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, goals, length, reach, self.max_visited, self.multiplier, PricedNodes { calls: calls.copy(), subject: subject })
         }
-        let picked = calls.find(subject, goal)
+        let picked = calls.find(subject, goals)
         if picked == none or picked!.any(|n| n.1 < nf.min_y or n.1 >= nf.top_y) {
-            return find_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, [goal], length, reach, self.max_visited, self.multiplier)
+            return find_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, goals, length, reach, self.max_visited, self.multiplier)
         }
         let answer = picked!
         if answer.is_empty() { return none }
         let (x, y, z) = answer[answer.len() - 1]
-        let (gx, gy, gz) = goal
-        let dist = (i64(x) - i64(gx)).abs() + (i64(y) - i64(gy)).abs() + (i64(z) - i64(gz)).abs()
+        var goal = goals[0]
+        var dist = i64.MAX
+        for (gx, gy, gz) in goals {
+            let away = (i64(x) - i64(gx)).abs() + (i64(y) - i64(gy)).abs() + (i64(z) - i64(gz)).abs()
+            if away < dist {
+                goal = (gx, gy, gz)
+                dist = away
+            }
+        }
         var nodes = List<Node>()
         for (nx, ny, nz) in answer {
             nodes.push(Node { x: nx, y: ny, z: nz })
@@ -1288,6 +1308,36 @@ impl MoveControl {
     /// and otherwise stands still, and off the ground it keeps its speed; else it stands. Whether
     /// it jumps, and whether it plays its jump sound then, which one of `size` over 0 does. A magma
     /// cube waits 4 times as long, `MagmaCube.getJumpDelay` (CAL-200).
+    pub fn cube_tick_fast(mut self, living: mut Living, move_speed: f64, size: i32) -> (bool, bool) {
+        living.body.y_rot = rotlerp(living.body.y_rot, self.cube_y_rot, 90.0f32)
+        living.y_head_rot = living.body.y_rot
+        living.y_body_rot = living.body.y_rot
+        if self.operation != MOVE_TO {
+            living.zza = 0.0f32
+            return (false, false)
+        }
+        self.operation = MOVE_WAIT
+        let speed = f32.nearest(self.speed_modifier * move_speed)
+        living.speed = speed
+        living.zza = speed
+        if not living.body.on_ground {
+            return (false, false)
+        }
+        let due = self.jump_delay <= 0
+        self.jump_delay -= 1
+        if due {
+            self.jump_delay = living.body.random.next_int_below(20) + 10
+            if self.aggressive {
+                self.jump_delay = self.jump_delay / 3
+            }
+            return (true, size > 0)
+        }
+        living.xxa = 0.0f32
+        living.zza = 0.0f32
+        living.speed = 0.0f32
+        return (false, false)
+    }
+
     pub fn cube_tick(mut self, living: mut Living, w: Walker, size: i32, magma: bool) -> (bool, bool) {
         living.body.y_rot = rotlerp(living.body.y_rot, self.cube_y_rot, 90.0f32)
         living.y_head_rot = living.body.y_rot

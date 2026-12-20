@@ -646,3 +646,178 @@ int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t
 | `points` | `i32` | 要增加的经验值。负数会扣除经验值，最低到 0。 |
 
 成功时返回 0。
+
+## player_send_title
+
+调用成功后，依次向玩家发送显示时长、副标题和标题。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 185 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `title` | `bytes` | NBT 文本组件形式的标题；传入空字节序列则保持不变。 |
+| `subtitle` | `bytes` | NBT 文本组件形式的副标题；传入空字节序列则保持不变。 |
+| `fade_in` | `i32` | 非负的淡入时长，以刻为单位。 |
+| `stay` | `i32` | 非负的停留时长，以刻为单位。 |
+| `fade_out` | `i32` | 非负的淡出时长，以刻为单位。 |
+
+成功时返回 0。
+
+## player_clear_title
+
+调用成功后清除玩家的标题和副标题。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 186 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `reset` | `bool` | 同时将显示时长恢复为客户端默认值。 |
+
+成功时返回 0。
+
+## player_food
+
+读取玩家的饥饿值和饱和度，包括本次调用中已暂存的修改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 187 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： [`layout:FoodStatus`](types.md#foodstatus). 饥饿值和饱和度。
+
+## player_set_food
+
+调用成功后设置饥饿值和饱和度，并同步客户端。不修改消耗度。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 188 | 1.1 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `food` | `i32` | 饥饿值，范围为 0 到 20。 |
+| `saturation` | `f32` | 饱和度，范围为 0 到当前饥饿值。 |
+
+成功时返回 0。
+
+## player_open_book
+
+调用成功后为玩家打开成书，不改变其物品栏。客户端不会报告翻页或关闭操作。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 189 | 1.1 | region | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `book` | `bytes` | 包含 written_book_content 的无名 NBT 复合标签，表示成书物品。书页按传入内容发送。 |
+
+成功时返回 0。
+
+## player_selected_slot
+
+玩家当前选中的快捷栏槽位（0 到 8，与 `player_inventory` 的快捷栏槽位一致）。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 198 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于当前区域的玩家。 |
+
+结果： `u32`. 当前选中的快捷栏槽位索引，0 到 8。
+
+## player_ban_create
+
+全局命令或计划回调成功后创建玩家封禁。如果已有生效的封禁或该玩家还有待处理的更改，则返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家 UUID。 |
+| `name` | `str` | 玩家名称。 |
+| `expires` | `i64` | 到期时间，以 Unix 毫秒表示；零表示永久封禁。保存的到期时间向上取整到整秒。 |
+| `reason` | `str` | 封禁原因；空字符串表示使用默认原因。 |
+
+成功时返回 0。
+
+## player_ban_read
+
+在全局命令或计划回调中读取当前生效的玩家封禁，不包含待处理的更改。没有生效的封禁时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家 UUID。 |
+
+结果： `bytes`. 一个 NBT 复合标签，包含字符串 `entry`、`name`、`source`，以 Unix 毫秒表示的 `created`，以及可选的 `expires`（Unix 毫秒）和 `reason`。`entry` 字符串只在服务器重启前有效。
+
+## player_ban_pardon
+
+全局命令或计划回调成功且同一条封禁记录仍然生效时才解除封禁。没有生效的封禁时返回 `not_found`；记录不同或另有待处理的更改时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家 UUID。 |
+| `entry` | `str` | `player_ban_read` 返回的 `entry` 字符串。 |
+
+成功时返回 0。

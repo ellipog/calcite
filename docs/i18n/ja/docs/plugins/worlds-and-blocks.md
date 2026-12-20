@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-ホストはワールドを検索でき、リージョンの呼び出しの中でブロックとハイトマップを読み取り、[モブ AI プロバイダー](providers.md#mob-ai)、[戦闘プロバイダー](providers.md#combat)、[ブロックのルールのプロバイダー](providers.md#block-rules)以外のリージョンの呼び出しの中でブロックを設定できます。[パーミッションチェック](providers.md#permission-checks)ではどちらもできず、これらの呼び出しは `wrong_phase` を返します。それ以外のブロック、チャンク、サウンド、パーティクルの呼び出しはすべて `unsupported` を返します。
+ホストはワールドを検索でき、リージョンの呼び出しの中でブロックとハイトマップを読み取り、[モブ AI プロバイダー](providers.md#mob-ai)、[戦闘プロバイダー](providers.md#combat)、[ブロックのルールのプロバイダー](providers.md#block-rules)以外のリージョンの呼び出しの中でブロックを設定できます。[パーミッションチェック](providers.md#permission-checks)ではどちらもできず、これらの呼び出しは `wrong_phase` を返します。
 
 ## ワールド {#worlds}
 
@@ -45,11 +45,21 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_open_state(world)` | `pending`、`ready`、`failed` のいずれかを返します。ワールドはオープン成功後の最初のティック境界で公開され、それまでは名前で検索できません。準備中は、次のティックを過ぎてもハンドルが保留状態のままになることがあります。 | `stale_handle` |
 | `world_unload(world, save)` | プラグインが作成したワールドをアンロードします。ワールド内にプレイヤーがいる場合は拒否し、プレイヤーを移動させません。プレイヤーを別のワールドにテレポートしてから再試行してください。書き込みが永続化されてから成功を返します。`dynamic_worlds` が必要です。 `save` は `true` にし、`pending` の後は同じ呼び出しで結果を確認します。 | プレイヤーがいるか処理が残っている場合は `conflict`。 |
 
-信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。入力ログにはワールドのオープンとアンロードの結果が記録されます。リプレイではストレージを開いたり書き込んだりせず、記録された結果を使います。`rescue-journal=true`（既定値）の場合、動的ワールドのストレージは復旧の対象外なので、両方の呼び出しが `unsupported` を返します。理由は `last_error` で取得でき、サーバーもプラグインの呼び出しを最初に拒否したときにログに記録します。
+信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。入力ログにはワールドのオープンとアンロードの結果が記録されます。リプレイではストレージを開いたり書き込んだりせず、記録された結果を使います。 `rescue-journal=true`（既定値）の場合、サーバーは動的 Anvil ワールドを救済ジャーナルに記録し、プラグインが再び開く前にストレージを復旧します。
 
 `storage_claim(target, format)` はロード時に名前付きのストレージ候補を登録します。形式のバージョンは 0 以外で、`anvil` と `memory` は予約名です。ストレージプロバイダーの選択はまだ無効で、登録してもストレージは開きません。
 
 固定されたプロバイダーのコールバックでは、`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove`、`storage_file_sync` がオープン要求で渡された不透明なハンドルを使います。有効なインスタンスのハンドルを持つストレージワーカーでのみ呼び出せます。名前はストアのディレクトリからの相対名で、プラグインのファイルサンドボックスの規則に従います。
+
+テンプレートを複製するには、`calcite.properties` の `world-templates` に絶対パスかサーバーのユニバースからの相対パスを指定します。その下のサブフォルダーに未使用の Anvil ワールドを置き、フォルダー名を任意の NBT 文字列 `source` として `world_create` に渡します。名前に使えるのは ASCII の小文字、数字、`_`、`-` です。Calcite は `region`、`entities`、`poi`、`data` をティックスレッドの外でコピーし、ティックの境界でワールドを公開します。保存先が存在する場合は上書きせずに開きます。`level.dat` とプレイヤーファイルはコピーせず、ディメンションとジェネレーターには作成時の設定を使います。
+
+`world_snapshot(world)` は空のワールドを保存してアンロードし、唯一のスナップショットを置き換えます。`world_rollback(world)` はアンロードしてスナップショットを復元します。`world_delete(world)` はアンロードしてインスタンスとスナップショットを削除しますが、テンプレートは残ります。動的 Anvil ワールドと `rescue-journal=false` が必要です。対象は、サーバーが新規作成したかテンプレートから複製したワールドに限ります。`pending` の後は同じ呼び出しで結果を確認します。既存のフォルダーにサーバーの所有マーカーがなければ `conflict` が返ります。プレイヤーがいる場合や処理中の場合も `conflict` が返り、プレイヤーは移動しません。閉じたワールドは `world_create` で名前から開き直して新しいハンドルを取得します。リプレイではファイル操作を実行せず、記録された結果を使います。
+
+## 実際のワールド境界 {#real-world-borders}
+
+グローバルコンテキストから `world_border(world)` を呼び出すと、実際の境界の中心、現在と目標の直径、移行の残りティック数を取得できます。`world_write` 権限があれば `world_set_border_center(world, x, z)` と `world_set_border_size(world, diameter, ticks)` を使えます。30 秒で直径 40 ブロックに縮めるには `40.0, 600` を渡し、即時に変更するにはティック数を 0 にします。`console` 権限は不要です。変更は検証してキューに追加され、呼び出し成功後のティックバリアで適用されます。呼び出しが失敗した場合は破棄されます。変更されるのは指定したワールドだけです。仮想境界とは異なり、実際の境界はゲームプレイに影響します。
+
+`world_write` 権限があれば、グローバルプラグインは対象ワールドの PvP (`world_set_pvp`)、モブのスポーンルール (`world_set_spawning`)、難易度 (`world_set_difficulty`)、既定の時計 (`world_set_time`)、天候 (`world_set_weather`) も変更できます。これらの変更も呼び出し成功後のティックバリアで適用されます。
 
 ## ブロック {#blocks}
 
@@ -61,8 +71,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `block_set(world, pos, state, flags)` | 呼び出しが成功した後、バニラの `setBlock` が `flags` で行うのと同じように、位置のブロックステートを設定します。[ブロックが設定されるタイミング](#when-blocks-are-set)を参照してください。 | ワールドの上下の位置、存在しないステート、不明なフラグには `bad_argument`。別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。1 回の呼び出しで、そのサービスの分も含めて 32,768 ブロックを超えると `budget_exceeded`。読み込まれていないワールドには `stale_handle`。`mob_ai`、`combat`、`block_rules` の呼び出し、権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `blocks_read(world, box)` | `BlockBox` 内（両端の角を含む）のすべてのステート。Y、次に Z、次に X の順に並んだリトルエンディアンの `u32`。X が最も速く変わります。最大 4,096 ブロックで、たとえば 16×16×16 の立方体です。各ブロックを `block_get` と同じように読み取ります。 | 4,096 ブロックを超える場合や、辺の向きが逆の場合は `bad_argument`。別のワールドや、呼び出し元のリージョン外のチャンクにかかるボックスには `out_of_region`。ボックス内のチャンクが完全に読み込まれていなければ、何も読まずに `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 同じ順序で、ボックス内のすべてのステートを設定します。各ブロックは `block_set` と同じように設定されます。最大 4,096 ブロックです。 | 4,096 ブロックを超える場合、辺の向きが逆の場合、ステートが 1 ブロックあたり 4 バイトでない場合は `bad_argument`。いずれかのブロックに `block_set` が返すはずの拒否があれば、ボックス全体が拒否され、何も設定されません。 |
-| `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `unsupported`。 |
-| `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `unsupported`。 |
+| `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `out_of_region`、`not_found`。 |
+| `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`、`not_found`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
@@ -71,19 +81,21 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ブロックは、呼び出しを行ったステップの終わりに設定されます。ステップとは、コマンド、パケットとそれが引き起こすイベント、候補の返答、プレイヤーの退出、または 1 つのブロックやエンティティのティックのことです。プレイヤーの参加は、プレイを始めるときにそれだけで 1 つのステップです。ティックはプレイヤーのためのコールバックを次の順に 3 つのステップで実行します。まず完了した I/O、ティックの開始時に届くメッセージ、まだコールバックされていない参加、`tick_start`。次にグローバルティックとそのグローバルなメッセージとタスク。最後にそのティックに期限を迎えるその他のメッセージとタスクです。後のステップは前のステップが設定したブロックを見ますが、タスクは同じステップで期限を迎えた別のタスクが設定したブロックを見ません。ブロックは呼び出しが書き込んだ順に、ステップがそれより前にキューに入れたものの後で設定されます。設定によって引き起こされること（隣接ブロックの更新、ブロックのコールバック、それらが行う書き込み）は、その後にラウンドごとに続きます。512 ラウンドより深い連鎖はそこで止まり、サーバーはスキップしたブロックの数をログに記録します。ブロックの設定とそれが引き起こすコールバックはそれぞれ 1 ラウンドを使うため、自分を再び呼び出すブロックを設定するコールバックは約 256 回繰り返されます。
 
+ワールドと接続の処理後に、`tick_end` のハンドラは独立したステップとして実行されます。キューに入った書き込みはグローバルハンドラの終了後にまとめて反映されます。
+
 そのため、呼び出し自身も、同じステップでその後に動くハンドラーも、その書き込みを読み取れません。`block_set` の直後の `block_get` は古いステートを返します。`setBlock` が残す結果は要求したステートと異なる場合があるため、ホストは書き込みを設定前に見せることができません。空中に設定した砂は落ち、下に何もない松明は外れ、ブロックの `onPlace` がブロックを変えることもあります。また、呼び出しが成功した後にだけブロックを設定するので、途中で失敗した呼び出しはワールドを元のままにします。
 
 ## チャンク {#chunks}
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | `unsupported`。 |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | `unsupported`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。NBT の取得に使います。 | `unsupported`。 |
-| `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `unsupported`。 |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | `out_of_region`、`not_found`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | `out_of_region`、`not_found`。 |
+| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。NBT の取得に使います。 | `out_of_region`、`not_found`。 |
+| `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。 |
 
 `player_play_sound` と `player_particles` はサーバー側で距離を判定せず、指定したプレイヤーだけに送信します。どちらのパーティクル関数もオプションのない種類のみ受け付けます。
 
-まだホストにないもの：`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。これらは `unsupported` を返します。
+ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。チャンクハンドルは呼び出しをまたいで保持できます。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 
 リファレンス（英語）：[ワールド](../../../../../docs/plugins/api/world.md)、[ブロック](../../../../../docs/plugins/api/block.md)。

@@ -142,6 +142,10 @@ Tanto con `@export_fn` como con `@export_service`, llama a un manejador que decl
 
 Cualquier plugin cargado puede buscar un servicio y llamarlo. El host fija `caller`, así que un plugin no puede llamar haciéndose pasar por otro, y un servicio que actúa en nombre de quien lo llama, o que se fía de lo que le dicen, comprueba `caller` primero y rechaza a los plugins que no conoce.
 
+Si un servicio necesita entradas que no se graban, usa `@export_service("live:bank", version: "1.2.0")` o pasa `live:bank` a `service_export`. Solo la exportación lleva `live:`. Usa `bank` en `@service_fn` y `service_lookup`. Exportar `bank` y `live:bank` en el mismo plugin devuelve `conflict`. Buscar `live:bank` devuelve `bad_argument`. El servidor deniega estas exportaciones cuando `record-inputs` está activado o durante la reproducción.
+
+Un plugin puede exportar hasta 256 servicios. El nombre público ocupa de 1 a 128 bytes, sin contar `live:`. Usa minúsculas `a-z`, `0-9`, `_` y `-` en segmentos no vacíos separados por puntos. La versión exportada admite hasta 128 bytes y el requisito de versión de la búsqueda hasta 256 bytes.
+
 Este banco guarda un total de monedas y exporta un servicio de depósito, solo para la tienda, que suma al total y responde con el nuevo total como texto:
 
 ```calx
@@ -205,6 +209,8 @@ Un servicio se ejecuta dentro de la llamada de quien lo llama, en su ámbito, y 
 
 Deshacer una llamada alcanza lo que pidió al host, no al plugin del servicio en sí: su memoria, las líneas que registró, lo que sacó de su flujo aleatorio y sus métricas se quedan. Un servicio que guarda estado en memoria lo deriva de sus datos guardados en lugar de contar llamadas, así una llamada deshecha lo deja correcto.
 
+Enumera los nombres exportados en `service_undo = ["bank"]` en `plugin.toml` para recibir `CALL_KIND_SERVICE_UNDO` una vez por llamada deshecha. Al terminar la llamada más externa, el host envía la notificación en el mismo ámbito y con el handle y la entrada originales. La notificación no puede llamar a otros servicios.
+
 Un servicio que falla o da un fallo grave deshace su propio trabajo y lo que llamó, y quien lo llamó recibe el estado y sigue. Un fallo grave cuenta para el servicio que lo tuvo, nunca para quien lo llamó, y suficientes de ellos desactivan el plugin del servicio como desactivarían cualquier plugin. Un servicio WebAssembly que provoca un trap queda roto: cada llamada posterior recibe `service_failed` y cuenta otro fallo grave, hasta que suficientes de ellos desactivan su plugin y las llamadas reciben `stale_handle`.
 
 Un cambio que un servicio hace a un jugador, como un prefijo, es del plugin del servicio, no de quien lo llama: ese plugin puede deshacerlo, y desaparece cuando ese plugin se desactiva.
@@ -213,7 +219,9 @@ Un plugin no puede llamar a sus propios servicios, ni a un plugin que ya se est�
 
 Una [recarga en vivo](reloading.md#services) del plugin del servicio mantiene el handle cuando su nueva versión vuelve a exportar el servicio en una versión que cumple cada requisito con el que quienes lo llaman lo buscaron, así que quienes lo llaman siguen llamando a la nueva versión. Si no, el handle queda obsoleto.
 
-Las llamadas de un proveedor `"mob_ai"` no pueden llamar a servicios: `service_call` desde una devuelve `denied`. En la llamada de un servicio, las órdenes de mob `mob_navigate`, `mob_stop`, `mob_look_at` y `entity_set_velocity` devuelven `wrong_phase`.
+Si un plugin mantiene un recurso durante toda la vida del proceso, pon `reloadable = false` en el nivel superior de `plugin.toml`. El valor predeterminado es `true`. Si cualquiera de las dos versiones indica `false`, hay que reiniciar para sustituir el plugin. El [proveedor de identidad local](providers.md#authentication) activo siempre requiere un reinicio.
+
+En `plugin.toml`, enumera los nombres exportados en `query_services = ["lookup"]` para permitir llamadas desde `sense` y `act` de `mob_ai`. Los demás servicios devuelven `denied`. Las consultas pueden leer y responder; las mutaciones del host, los sorteos aleatorios, las llamadas anidadas y las órdenes al mob devuelven `wrong_phase`. WASM usa una instancia desechable con los registros de la carga, no la memoria activa. El código nativo de confianza no debe cambiar el estado persistente fuera de la ABI. La reproducción devuelve el estado y los bytes registrados, incluidos rechazos por presupuesto y retrasos, sin ejecutar el servicio.
 
 ## Tiempo {#time}
 
@@ -223,7 +231,7 @@ Una llamada también corre con el tiempo de quien llama. Su tope es el menor ent
 
 El servicio se detiene en su tope: uno nativo cuando se acaba el combustible, uno WebAssembly cuando se acaba el combustible o el tiempo, y entonces recibe una instancia nueva para su siguiente llamada. Una llamada que se detiene en su tope o termina después de él se deshace, y quien llama recibe `budget_exceeded` como estado. Cuando el tope era el presupuesto propio del servicio, porque a quien llama le quedaba más, un servicio que se detiene en él o termina más de 2 ms después recibe `service_failed`, como un servicio que agota su propio presupuesto: quien llama puede distinguir que se agotó el presupuesto del servicio y no el suyo. Quien llama desde WebAssembly no provoca un trap, y una vez que una llamada agota el presupuesto de enrutamiento, cada llamada a servicios posterior dentro de la misma llamada más externa devuelve `budget_exceeded` sin empezar, a cualquier profundidad.
 
-Quien llama paga el tiempo de la llamada hasta el tope y nunca más, así que tras una llamada detenida o tardía aún tiene su reserva. Quien llama y luego sigue más allá de su propio presupuesto da un fallo grave como siempre. Nadie tiene la culpa de una llamada que se detiene en su tope o termina como mucho 2 ms después (18 ms para un servicio WebAssembly en Windows). Un servicio que termina más tarde tiene la culpa, no quien lo llama, aunque esté dentro de su propio presupuesto: un servicio nativo que duerme, por ejemplo, no se detiene por combustible. Una llamada en la que el servicio da un fallo grave es tiempo del servicio, informe incluido, y no se cobra a quien llama.
+Quien llama paga el tiempo de la llamada hasta el tope y nunca más, así que tras una llamada detenida o tardía aún tiene su reserva. Quien llama y luego sigue más allá de su propio presupuesto da un fallo grave como siempre. Nadie tiene la culpa de una llamada que se detiene en su tope o termina como mucho 2 ms después (18 ms para un servicio WebAssembly en Windows). Un servicio que termina más tarde tiene la culpa, no quien lo llama, aunque esté dentro de su propio presupuesto: un servicio nativo que duerme, por ejemplo, no se detiene por combustible. Una llamada en la que el servicio da un fallo grave es tiempo del servicio, informe incluido, y no se cobra a quien llama. Esto se aplica tanto al tiempo transcurrido como al tiempo de CPU.
 
 Un servicio paga de la misma forma por los servicios a los que llama: su tiempo es el suyo, así que cada nivel de una cadena recibe menos y se queda con su propio 1 ms. Aun así, el tick espera a un servicio hasta que se detiene, lo que puede ser después de su tope. El combustible cuenta vueltas de bucle y llamadas, no tiempo, así que un servicio nativo se detiene más tarde cuanto más lento corre su código para su combustible, y uno que espera, como uno que duerme, no se detiene hasta que vuelve. Un servicio WebAssembly también se detiene por tiempo, como mucho alrededor de 1 ms después de su tope, o unos 16 ms en Windows, donde el temporizador del sistema avanza en pasos de 15,6 ms.
 
@@ -271,7 +279,7 @@ Un panic, una parada por presupuesto, una llamada omitida o un resultado que no 
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `service_export(name, version)` | Exporta un servicio y devuelve su handle. Instancia global, mientras se carga el plugin. | `bad_argument` para un nombre o una versión no válidos, `conflict` cuando el plugin ya exporta ese nombre. |
+| `service_export(name, version)` | Exporta un servicio y devuelve su handle. Instancia global, mientras se carga el plugin. | `bad_argument` para un nombre o una versión no válidos, `conflict` cuando el plugin ya exporta ese nombre. `denied` al exportar un servicio en vivo durante la grabación o reproducción. `budget_exceeded` al alcanzar el límite de servicios o handles. |
 | `service_lookup(plugin, name, version)` | Busca un servicio de otro plugin cuya versión cumpla un requisito, como `^1.2`, y devuelve su handle. En una región, en la instancia global y en el hilo de red. | `not_found` cuando el plugin no está cargado o no exporta ese servicio, `bad_argument` para un ID, un nombre o un requisito mal formados. |
 | `service_call(service, function, input)` | Llama a una función de un servicio, por su índice, en el ámbito de quien llama, y devuelve su resultado. El servicio define qué contienen `input` y el resultado. En una región, en la instancia global y en el hilo de red. | Los estados de abajo. |
 | `rpc_register(name, description)` | Registra un método RPC de gestión, `plugin:<id>/<name>`, y devuelve su handle. Instancia global, mientras se carga el plugin. | `bad_argument` para un nombre que no sea de 1 a 64 caracteres de `a-z`, `0-9`, `_`, `-`, `.` y `/`, o que empiece o termine con `/`, o para una descripción de más de 256 bytes; `conflict` cuando el plugin ya registró ese nombre; `missing_capability` sin `management_rpc`. |
@@ -281,7 +289,7 @@ Con qué falla `service_call`:
 | Estado | Cuándo |
 | --- | --- |
 | `stale_handle` | El plugin del servicio se desactivó o se descargó después de la búsqueda, o una recarga en vivo puso una versión suya que no exporta el servicio en una versión que acepten todas las búsquedas de él. |
-| `denied` | El servicio es de quien llama, su plugin ya se está ejecutando en esta cadena de llamadas o funciona en un runtime distinto de nativo o WebAssembly, la cadena tiene 4 llamadas de profundidad, o quien llama es un proveedor `"mob_ai"`. |
+| `denied` | El servicio es de quien llama, su plugin ya se está ejecutando en esta cadena de llamadas o funciona en un runtime distinto de nativo o WebAssembly, la cadena tiene 4 llamadas de profundidad, o una llamada de `"mob_ai"` no puede acceder a ese servicio. |
 | `service_failed` | El servicio entró en pánico, provocó un trap o respondió con más de 1 MiB, o se agotó su propio presupuesto: a quien llama le quedaba más, y el servicio se detuvo en su presupuesto o terminó más de 2 ms después de él (18 ms para un servicio WebAssembly en Windows). No se mantiene nada de lo que hizo. Cada uno de estos casos cuenta un fallo grave para el servicio, salvo una respuesta de más de 1 MiB, que no cuenta ninguno. |
 | `budget_exceeded` | A quien llama no le quedaba nada más allá de su reserva de 1 ms de tiempo o de combustible cuando empezó la llamada, una llamada anterior dentro de la misma llamada más externa agotó el presupuesto de enrutamiento, el servicio se detuvo en el tope que fijó el tiempo o el combustible de quien llama o terminó después de él, un servicio con su propio presupuesto terminó hasta 2 ms después de él, o lo que cambió el servicio llevaría los cambios en cola de quien llama más allá de su límite. No se mantiene nada de lo que hizo el servicio. El servicio solo tiene la culpa cuando terminó más de 2 ms después de su tope (18 ms para un servicio WebAssembly en Windows). |
 | `bad_argument` | `input` supera 1 MiB. |

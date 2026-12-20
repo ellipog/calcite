@@ -65,13 +65,11 @@ Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham 
 | `worldgen_heightmap_write(heightmap, heights)` | Nada. | 256 alturas `i32` little-endian do primeiro bloco livre, na ordem `z * 16 + x`, de `min_y` a `min_y + height`, inclusive. |
 | `worldgen_add_entity(kind, at, nbt)` | Nada. | A posição deve ficar dentro do chunk. O NBT adicional é vazio ou um composto sem nome e sem passageiros. O host define o tipo e a posição. |
 | `worldgen_add_block_entity(pos, nbt)` | Nada. | Um composto sem nome com um `id` conhecido de entidade de bloco. O host usa a posição indicada e só mantém o resultado se o terreno final contiver ali um bloco compatível. |
-| `worldgen_density(function, x, y, z)` | A densidade em um bloco. | `unsupported`. |
+| `worldgen_density(function, x, y, z)` | A densidade em um bloco. | Resolva a função em `REGISTRY_DENSITY_FUNCTION` com `id_resolve` durante a etapa. A amostragem usa a semente e os datapacks da dimensão em geração, sem consumir números aleatórios da etapa. |
 
 `worldgen_sections_read()` e `worldgen_sections_write(bytes)` transferem o estágio inteiro. O buffer contém exatamente `height / 16` registros `ChunkSection` consecutivos em ordem little-endian, de baixo para cima. Use `ChunkSection.decode_all` e `ChunkSection.encode_all` para convertê-lo. A leitura inclui as escritas pendentes; uma escrita em lote rejeitada não substitui nenhuma seção pendente.
 
 Seções, mapas de altura e entidades só são aplicados se a chamada tiver sucesso.
-
-Ainda não estão no host: `worldgen_density`. Retorna `unsupported`.
 
 `world_name` também funciona em uma chamada de worldgen, para o mundo em `StageInfo`.
 

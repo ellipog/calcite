@@ -162,6 +162,8 @@ struct Client {
     fresh: usize
     // Bytes of a request too big to take that are still to come, and dropped.
     skip: usize
+    // Whether 100 Continue was sent for the request whose body is being read.
+    continued: bool = false
     // Whether what comes is dropped: after a request that couldn't be read, as Netty's decoder
     // drops what follows, or once the connection's closing.
     dropping: bool
@@ -527,6 +529,23 @@ impl Serving {
                 self.close(i)
                 return true
             }
+            // `HttpObjectAggregator` with an `Expect` header: an expectation other than
+            // 100-continue gets 417 and its body is dropped; 100-continue gets 100 Continue, or
+            // 413 when the length is too big. HTTP/1.0 ignores it.
+            if let expect = head.get("expect") {
+                if head.http_11() {
+                    if expect.to_lower_root() != "100-continue" {
+                        self.consume(i, used)
+                        self.clients[i].skip = head.content_length ?? 0
+                        self.net.write(self.clients[i].conn, String("HTTP/1.1 417 Expectation Failed\r\ncontent-length: 0\r\n\r\n").to_bytes())
+                        return true
+                    }
+                    if not self.clients[i].continued and ((head.content_length ?? 0usize) <= MAX) {
+                        self.clients[i].continued = true
+                        self.net.write(self.clients[i].conn, String("HTTP/1.1 100 Continue\r\n\r\n").to_bytes())
+                    }
+                }
+            }
             if let length = head.content_length {
                 if length > MAX {
                     self.consume(i, used)
@@ -540,6 +559,7 @@ impl Serving {
                 used += length
             }
         }
+        self.clients[i].continued = false
         self.consume(i, used)
         if head.invalid {
             self.clients[i].dropping = true
@@ -999,6 +1019,7 @@ pub fn accept(key: String) -> String {
 pub struct Head {
     pub method: String
     pub uri: String
+    pub version: String
     pub headers: List<(String, String)>
     pub used: usize
     pub content_length: usize?
@@ -1014,6 +1035,17 @@ impl Head {
             }
         }
         return none
+    }
+
+    // Whether the request is HTTP/1.1 or later, as `HttpUtil.isExpectHeaderValid` asks.
+    fn http_11(self) -> bool {
+        let b = self.version.to_bytes()
+        if b.len() != 8 or b[5] < 48 or b[5] > 57 or b[7] < 48 or b[7] > 57 {
+            return false
+        }
+        let major = b[5] - 48
+        let minor = b[7] - 48
+        return major > 1 or (major == 1 and minor >= 1)
     }
 
     // Whether a header `name` has `token` among its comma-separated values, in any case,
@@ -1138,7 +1170,7 @@ pub fn read_head(bytes: List<u8>) -> Head? {
         }
         lines.push(line)
     }
-    var head = Head { method: String(), uri: String(), headers: [], used: at, content_length: none, invalid: invalid }
+    var head = Head { method: String(), uri: String(), version: String(), headers: [], used: at, content_length: none, invalid: invalid }
     if lines.is_empty() {
         head.invalid = true
         return some(head)
@@ -1172,6 +1204,7 @@ pub fn read_head(bytes: List<u8>) -> Head? {
     }
     head.method = parts[0].copy()
     head.uri = parts[1].copy()
+    head.version = parts[2].copy()
     var header_name: String? = none
     var header_value = String()
     for k in 1..lines.len() {

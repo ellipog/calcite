@@ -13,6 +13,7 @@ module plugin.service_host
 
 import java.uuid.{Uuid}
 import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
+import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
@@ -277,10 +278,18 @@ pub struct Call {
     broadcasts: List<Broadcast> = []
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
     root: u32? = none
+    undo_service: u64? = none
     // Its changes to packet-only objects, kept as it ends well.
     virtuals: Draft? = none
     // Set when the call stages any service effect that `finish` must commit or discard.
     dirty: bool = false
+}
+
+pub struct ServiceUndo {
+    pub plugin: String
+    pub scope: u32
+    pub target: u64
+    pub input: List<u8>
 }
 
 pub struct Broadcast {
@@ -493,6 +502,8 @@ pub struct ServiceHost {
     pub player_files: PlayerFileTape = PlayerFileTape {}
     files: DiskFiles
     world: dyn World
+    chunks: List<(String, i32, i32)> = []
+    chunk_handles: Map<(String, i32, i32), AbiHandle> = Map<(String, i32, i32), AbiHandle>()
     provider: dyn PermissionProvider?
     plugins: Map<String, Plugin>
     // Slot 0 is unused so live call slots start at 1; ended slots are recycled via `free_slots`.
@@ -503,6 +514,8 @@ pub struct ServiceHost {
     next_command: u32
     next_rpc: u32 = 1
     next_service: u64
+    live_services: bool = false
+    service_undos: Map<u32, List<ServiceUndo>> = Map<u32, List<ServiceUndo>>()
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
     service_owners: Map<u64, String> = Map<u64, String>()
@@ -716,7 +729,7 @@ impl ServiceHost {
 
     /// The services of a server whose world's folder is in `universe`, plugins in `plugins`, with
     /// the world's `seed`, asking `world` about handles; `replays` for a `--replay`.
-    pub fn new(universe: String, plugins: String, seed: i64, replays: bool, world: own dyn World) -> ServiceHost {
+    pub fn new(universe: String, plugins: String, seed: i64, replays: bool, world: own dyn World, live_services: bool = false) -> ServiceHost {
         return ServiceHost {
             store: Store.new(),
             permissions: Permissions.new(),
@@ -735,6 +748,7 @@ impl ServiceHost {
             serial: 0,
             next_command: 1,
             next_service: 1,
+            live_services: live_services and not replays,
             queues: SortedMap<u32, IoQueue>(),
             caches: Map<u32, RegionCache>(),
             features: FEATURES_ALL,
@@ -1194,6 +1208,14 @@ impl ServiceHost {
         return some(id.copy())
     }
 
+    pub fn service_name(self, owner: String, handle: AbiHandle) -> String? {
+        let p = self.plugins.find(owner) else return none
+        for s in p.services {
+            if s.handle.raw == handle.raw and s.pending == none { return some(s.name.copy()) }
+        }
+        return none
+    }
+
     /// Whether any plugin exports a service now.
     pub fn exports_services(self) -> bool {
         return self.exporting
@@ -1256,8 +1278,9 @@ impl ServiceHost {
 
     /// Ends a service's call begun with `begin_service` that was handed `mark` from its parent: kept
     /// until its outermost call ends if it succeeded, else dropped with the calls it made.
-    pub fn end_service(mut self, token: CtxToken, mark: usize, success: bool) {
+    pub fn end_service(mut self, token: CtxToken, mark: usize, success: bool, undo: u64? = none) {
         let root = self.root_of(token)
+        if let c = mut self.calls[usize(token.slot())] { c.undo_service = undo }
         if success {
             if not self.nested.contains(root) { self.nested.insert(root, []) }
             self.nested[root].push(token)
@@ -1265,6 +1288,10 @@ impl ServiceHost {
         }
         self.abort(token)
         self.rewind_root(root, mark)
+    }
+
+    pub fn take_service_undos(mut self, outer: CtxToken) -> List<ServiceUndo> {
+        return self.service_undos.remove(outer.slot()) ?? []
     }
 
     /// Drops the services' calls kept within the outermost call of the live call `token` since
@@ -1319,6 +1346,13 @@ impl ServiceHost {
         }
         var call = self.calls[idx].take()!
         self.free_slots.push(token.slot())
+        if not success {
+            if let target = call.undo_service {
+                let root = call.root!
+                if not self.service_undos.contains(root) { self.service_undos.insert(root, []) }
+                self.service_undos[root].push(ServiceUndo { plugin: call.plugin.copy(), scope: token.scope(), target: target, input: call.input.copy() })
+            }
+        }
         if not call.dirty and self.nested.is_empty() and self.held.is_empty() and not token.in_load() {
             return some(call)
         }
@@ -1641,6 +1675,31 @@ impl ServiceHost {
         return some((raw, id))
     }
 
+    pub fn carried_chunks(self) -> List<(String, i32, i32)> {
+        return self.chunks.copy()
+    }
+
+    pub fn restore_chunks(mut self, chunks: List<(String, i32, i32)>) {
+        for (world, x, z) in chunks { _ = self.remember_chunk(world, x, z) }
+    }
+
+    pub fn remember_chunk(mut self, world: String, x: i32, z: i32) -> AbiHandle? {
+        let key = (world.copy(), x, z)
+        if let handle = self.chunk_handles.find(key) { return some(handle) }
+        if self.chunks.len() >= MAX_CHUNK_HANDLES { return none }
+        let handle = AbiHandle.make(HANDLE_CHUNK, u32.wrap(self.chunks.len()), 1)
+        self.chunks.push(key.copy())
+        self.chunk_handles.insert(key, handle)
+        return some(handle)
+    }
+
+    pub fn chunk_location(self, handle: AbiHandle) -> (String, i32, i32)? {
+        if not handle.is(HANDLE_CHUNK) or handle.generation() != 1 { return none }
+        let index = usize(handle.index())
+        if index >= self.chunks.len() { return none }
+        return some(self.chunks[index].copy())
+    }
+
     // The owner a data call's `owner` and `key` name, or the status of why not.
     fn owner_of(self, owner: u32, key: u64) -> Owner ! i32 {
         let h = AbiHandle { raw: key }
@@ -1668,7 +1727,7 @@ impl ServiceHost {
             if not h.is(HANDLE_CHUNK) {
                 fail STATUS_BAD_HANDLE
             }
-            let (w, x, z) = self.world.chunk_at(key) else fail STATUS_STALE_HANDLE
+            let (w, x, z) = self.chunk_location(h) ?? self.world.chunk_at(key) else fail STATUS_STALE_HANDLE
             return Owner.Chunk(w, x, z)
         }
         if owner == DATA_OWNER_WORLD {
@@ -2079,21 +2138,24 @@ impl HostV1 for ServiceHost {
     }
 
     fn service_export(mut self, ctx: CtxToken, name: String, version: String, out: mut AbiHandle) -> i32 {
-        // Service names use the same bounded dotted identifiers as permission nodes.
-        if not valid_node(name) or version.len() > 128 {
-            return STATUS_BAD_ARGUMENT
-        }
+        // The export-only prefix asks for a service whose inputs aren't on the tape.
+        // A colon is invalid in a service name, so older hosts refuse the request.
+        if name.len() > 133 or version.len() > 128 { return STATUS_BAD_ARGUMENT }
+        let live = name.starts_with("live:")
+        let exposed = if live { name[5..].copy() } else { name.copy() }
+        if not valid_node(exposed) { return STATUS_BAD_ARGUMENT }
         let parsed = match Version.parse(version) {
             ok(v) => v,
             err(_) => return STATUS_BAD_ARGUMENT,
         }
+        if live and not self.live_services { return STATUS_DENIED }
         let id = self.plugin_of(ctx)
         // A live reload's new version gets the handle the version it replaces exported the
         // service under, and its callers, where each of them takes the new version (CAL-2045).
         var kept: (AbiHandle, List<Caller>)? = none
         if let old = self.swapping.find(id.copy()) {
             for s in old {
-                if s.name != name { continue }
+                if s.name != exposed { continue }
                 var takes = true
                 for c in s.callers {
                     if not c.takes(s.version, parsed) { takes = false }
@@ -2103,7 +2165,7 @@ impl HostV1 for ServiceHost {
         }
         let p = mut self.plugins.find(id) else return STATUS_NOT_FOUND
         for service in p.services {
-            if service.name == name {
+            if service.name == exposed {
                 return STATUS_CONFLICT
             }
         }
@@ -2119,7 +2181,7 @@ impl HostV1 for ServiceHost {
             out = handle_of(HANDLE_SERVICE, self.next_service)
             self.next_service += 1
         }
-        p.services.push(Service { name: name.copy(), version: parsed, handle: out, pending: some(ctx.raw), callers: callers })
+        p.services.push(Service { name: exposed, version: parsed, handle: out, pending: some(ctx.raw), callers: callers })
         return STATUS_OK
     }
 

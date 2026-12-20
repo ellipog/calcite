@@ -5,7 +5,7 @@
 // takes most of the tick is solid, the next two are 50% and 25% dots, and the rest share 12%.
 
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { PHASE_META, TICK_PHASE_IDS, type CalciteProfile, type PhaseId } from '@/lib/profile-types';
+import { TICK_PHASE_IDS, type CalciteProfile, type PhaseId } from '@/lib/profile-types';
 import { cn } from '@/lib/cn';
 
 /* ---- phase fills ------------------------------------------------------------------------------ */
@@ -53,17 +53,6 @@ export function PhaseBar({ p, fills, className }: { p: number[]; fills: Fills; c
 	);
 }
 
-export const phaseLabel = (id: string) => (id in PHASE_META ? PHASE_META[id as PhaseId].label : id);
-
-/* ---- numbers ---------------------------------------------------------------------------------- */
-
-export const ms = (ns: number, d = 2) => (ns / 1e6).toFixed(d);
-export const pct = (v: number, d = 1) => `${v.toFixed(d)}%`;
-/** A minus sign, not a hyphen, for numbers set in a column. */
-export const signed = (v: number, d = 2) => {
-	const s = Math.abs(v).toFixed(d);
-	return (Number(s) === 0 ? '±' : v > 0 ? '+' : '−') + s;
-};
 export const coord = (v: number) => (v < 0 ? `−${-v}` : `${v}`);
 
 /* ---- layout ----------------------------------------------------------------------------------- */

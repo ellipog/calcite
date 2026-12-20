@@ -66,16 +66,50 @@ Players are told what vanilla tells them: that they're banned, why and until whe
 
 Vanilla lets an address try to log in as often as it likes. On a public server, `login-throttle=4000` in `calcite.properties` refuses a try from an address that tried less than 4 seconds before, and tells the player to wait a moment.
 
+## Anti-xray
+
+An x-ray client draws the world without its stone, so it shows every ore and buried chest the server sends it. Calcite's anti-xray stops sending what no player can see. It's off by default and comes in layers, each turned on in `calcite.properties`; the others need `hide-ores=true`.
+
+- `hide-ores=true` sends each block worth finding, an ore, a chest or other container, a spawner and the like, that's walled in on all six sides by full opaque blocks as the stone around it: an ore in granite as granite, one in deepslate as deepslate. What isn't walled in is sent as it is. When a block beside a hidden one is broken, burnt, blown up or pushed away, the hidden one is sent as it is in the same tick, so players never see anything wrong. A hidden chest's block entity isn't sent either, and a section's palette never names a hidden kind.
+- `hide-ores-decoys=veins` adds small veins of fake ore here and there deep in the rock, of the kinds that generate at that height; `full` sends every block of rock deep enough as an ore, the real ones among them, so an x-ray client sees a wall of ore. Nothing within 5 blocks of air, a fluid or a block a player can see through is ever a fake, and the fakes a dig comes near are sent as what they are before the player reaches them, so mining never shows one.
+- `hide-ores-raycast=true` hides the same kinds of block on cave walls too, where no daylight reaches them. Each player is sent those within 3 sections (48 blocks) of theirs only while a line from their eyes reaches them, and past that, out to their view distance, those in the caves joined to theirs. It runs for every player every tick, on two background threads, so it's the costly layer.
+- `hide-ores-extra-blocks` names more blocks to hide, by ID, separated by commas.
+
+What a chunk hides depends only on its blocks, never on who's looking, so its packet is worked out once, on the threads that encode packets, and shared by every player it's sent to. With anti-xray off, every packet is byte for byte what it was before.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `hide-ores` | `false` | Sends walled-in ores, chests, spawners and the like as the stone around them |
+| `hide-ores-decoys` | `false` | `false`, `veins` or `full`: fake ores deep in the rock. `true` is read as `veins` |
+| `hide-ores-raycast` | `false` | Hides them on dark cave walls too, till a player can see them |
+| `hide-ores-extra-blocks` | empty | More blocks to hide, by ID, separated by commas, as `vault,trial_spawner` |
+
+A change takes effect at the next start, and the server says what's on as it starts. While anti-xray is on, `/mspt` has a line with its time.
+
+## Seed cracking
+
+A world's seed decides where its ores, structures and loot are. Anyone who knows the seed, or works it out from what their game client sees, can map the whole world offline and go straight to the diamonds, strongholds and ancient cities. Calcite is open source, so how it turns a seed into a world is no secret either.
+
+With `seed-protection=true` in `calcite.properties`, Calcite places ores (the large iron and copper veins too), other features, structures, the rooms and treasure inside them, and loot rolled without a seed of its own, such as vault rewards, fishing and drops, from a secret key instead of from the seed. Terrain, biomes and caves still follow the seed, so the world looks and plays the same and players notice nothing. A known or cracked seed then tells where the hills are, but not where anything valuable is. It doesn't stop x-ray.
+
+- The key is made the first time the server starts with the setting on and saved at once in the world folder, as `data/calcite/worldgen_secret.dat`. It's never sent to players, logged or shown. Back it up with the world, and leave it out of copies of the world you share: with it, anyone can work out the placement again.
+- Only chunks generated while it's on are placed this way. Turned on in a world that's been played, what's already generated stays as it is. New chunks beside old ones may cut an ore vein or a tree at the border, as any change of seed would. `/locate` and eyes of ender find only structures placed with the key, so a village generated before, in land already explored, isn't found by them any more.
+- Turned off again, new chunks follow the seed again. Turned on again, the same key carries on.
+- If the key file is lost, the next start with the setting on makes a new key, and new chunks are placed apart from the old ones. If the file is there but can't be read, the server doesn't start, and says to put a copy back or remove it.
+- The world stays an ordinary world: vanilla opens it, ignores the key file and generates any new chunks from the seed.
+- `/seed` still shows the seed to operators.
+- It costs a few microseconds a chunk, and only as chunks are generated.
+
 ## Language
 
-Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), and Brazilian Portuguese (`pt`).
+Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), and Norwegian Bokmål (`nb`).
 
 By default `language=auto` in `calcite.properties`:
 
 - Each player in game sees Calcite messages in their Minecraft client's language, falling back to English if Calcite doesn't have it yet.
 - Interactive terminals detect the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hosting panels, and `logs/latest.log` stay vanilla-compatible.
-- Setting `language=zh`, `ja`, `es`, `pt`, or `en` (or tags like `zh-CN` and `pt-BR`) sets the server language explicitly.
-- Operators and the console can switch language live with `/calcite language [auto|en|zh|ja|es|pt]`.
+- Setting `language=zh`, `ja`, `es`, `pt`, `nb`, or `en` (or tags like `zh-CN`, `pt-BR` and `nb-NO`) sets the server language explicitly.
+- Operators and the console can switch language live with `/calcite language [auto|en|zh|ja|es|pt|nb]`.
 - Any custom restart or crash message edited in `calcite.properties` is kept verbatim instead of being localized.
 
 ## Heartbeat
@@ -120,11 +154,13 @@ Plugins go in `plugins/`, beside `server.properties`:
 
 Install a WASM plugin **one way only**: put `plugins/hello.calcite` with just `plugin.toml` and `plugin.wasm` at the root of the zip, or place `plugins/hello.wasm` and `plugins/hello.toml` side by side.
 
-Calcite prefers a native library matching the server's OS and CPU (for example, `native/linux-x64.so`). If the plugin ID isn't in `trusted-plugins`, Calcite refuses that bundle rather than falling back to WASM, unless `wasm-plugins` names it. With no native match, it uses `plugin.wasm` if present.
+By default, a plugin not listed in `trusted-plugins` runs its `plugin.wasm` if present, or its matching native build otherwise. A listed plugin prefers the native build matching the server's OS and CPU (for example, `native/linux-x64.so`). With no native match, it uses `plugin.wasm` if present.
 
-To run a plugin's `plugin.wasm` instead, add its ID to `wasm-plugins` (comma-separated). It then runs on WASM even where it has a native build or isn't in `trusted-plugins`, and a listed plugin with no `plugin.wasm` isn't loaded. `wasm-plugins=*` does the same for every plugin with a `plugin.wasm`. A plugin without one loads as it would without the setting, and the console names it once ("runs native: it has no WASM build for wasm-plugins=*"). `*` and IDs can be combined: a listed ID with no `plugin.wasm` is still refused.
+Set `require-trusted-plugins=true` to refuse unlisted prebuilt native libraries. In this mode an unlisted bundle with a matching native build is refused, even if it contains `plugin.wasm`, unless `wasm-plugins` selects WASM.
 
-A plugin forced to WASM keeps its capabilities: a trusted one still gets every capability it asks for except `session_op`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only trusted native plugins load one. It also runs differently:
+To run a plugin's `plugin.wasm` instead, add its ID to `wasm-plugins` (comma-separated). It then runs on WASM even where it has a native build or isn't in `trusted-plugins`, and a listed plugin with no `plugin.wasm` isn't loaded. `wasm-plugins=*` does the same for every plugin with a `plugin.wasm`. A plugin without one loads as it would without the setting, and the console warns once if it runs native. `*` and IDs can be combined: a listed ID with no `plugin.wasm` is still refused.
+
+A plugin forced to WASM keeps its capabilities: a trusted one still gets every capability it asks for except `session_op`, `mine_as_player`, and `protect_mining`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only trusted native plugins load one. It also runs differently:
 
 - `usize` and `isize` are 32 bits, not 64.
 - `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
@@ -153,7 +189,7 @@ heap-mb = 512
 
 A plugin that exports services runs in other plugins' calls, and any plugin can call it. Each call to a service is stopped at its cap, the smaller of the service's tick budget and what its caller has left less 1 ms, and the caller is charged at most that. A service whose CPU time ends more than 2 ms past its cap is at fault, not its caller (18 ms for a WebAssembly service on Windows), and so is one that takes more than four times its cap in real time, and at least 50 ms. That real-time limit counts the service's own services' real time too, and is never more than what its caller has left of its own four times its budget, which the real time of the caller's earlier services counts toward, nor less than 2 ms past its cap, and a caller with none of it left has its service calls refused. The tick waits for the service to stop, though: a WebAssembly one is stopped within about 1 ms past its cap, or 16 ms on Windows, where the system's timer runs in 15.6 ms steps, and a native one when its fuel runs out, later the slower its code runs for its fuel. A service that faults by running further past its cap, such as a native one that sleeps, holds the tick longer each time, until its faults disable it: with the defaults, after 5 in a minute.
 
-Opening a prebuilt native library can run code before Calcite can inspect it. Only add a plugin ID to `trusted-plugins` if you trust its binary, whether loose or in a `.calcite` bundle. Use the manifest ID or, for a loose library without a manifest, the ID in the refusal message. Trusted plugins get every requested capability except `session_op`, which requires an explicit grant in `plugins/capabilities.toml`.
+Opening a prebuilt native library can run code before Calcite can inspect it. Native code runs in the server process without a sandbox, even if the plugin is not listed. Calcite warns when it loads an unlisted native library. Unlisted plugins get only the host capabilities granted on request or in `plugins/capabilities.toml`. Add an ID to `trusted-plugins` only if you trust its binary. Listed plugins get every requested capability except `session_op`, `mine_as_player`, and `protect_mining`, which require explicit grants in `plugins/capabilities.toml`.
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 

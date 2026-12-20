@@ -1,5 +1,5 @@
 // A publisher's public page (CAL-1930): what the directory's /api/v1/publishers/<provider>/<account>
-// sends, the publisher's projects from the catalogue, and the pixel avatar drawn from the account.
+// sends, the publisher's projects from the catalogue, and their avatar from GitHub.
 // The profile is publisher text: the pages render it as text and link https only.
 
 import type { StoreDict } from '@/lib/i18n/store-en';
@@ -39,6 +39,10 @@ export interface Creator {
 export const isAccount = (provider: string, account: string) => provider === 'github' && ACCOUNT.test(account);
 export const creatorPath = (a: Account) => `${CREATORS}/${a.provider}/${a.account_id}`;
 export const sameAccount = (a: Account, b: Account) => a.provider === b.provider && a.account_id === b.account_id;
+
+export function githubAvatar(a: Account): string | null {
+	return isAccount(a.provider, a.account_id) ? `https://avatars.githubusercontent.com/u/${a.account_id}?s=192&v=4` : null;
+}
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
@@ -89,7 +93,11 @@ export function creatorsOf(projects: Project[]): Creator[] {
 /** The prototype's avatar for an account: a hue, and the cells of the left half of a 5 by 5
  *  pattern, mirrored, inside a 7 by 7 square. */
 export function avatarOf(a: Account): { hue: number; cells: [number, number][] } {
-	let seed = [...`${a.provider}:${a.account_id}`].reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0);
+	return avatarPattern(`${a.provider}:${a.account_id}`);
+}
+
+export function avatarPattern(from: string): { hue: number; cells: [number, number][] } {
+	let seed = [...from].reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0);
 	const hue = seed % 360;
 	const cells: [number, number][] = [];
 	for (let y = 1; y < 6; y++) {

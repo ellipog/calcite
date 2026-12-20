@@ -70,6 +70,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | `Abilities`：`flags`（1 無敵、2 飛行中、4 飛行可能、8 クリエイティブ：ブロックを即座に壊し、アイテムを消費しない）、`fly_speed`、`walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | プレイヤーの `Entity`。`entity_snapshot` に使います。リスポーン、ワールドの移動、退出で失効します。 | プレイヤーのエンティティが存在する前は `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | この呼び出しで使うプレイヤーのインベントリ。[インベントリ](inventories.md)を参照してください。 | `out_of_region`、`stale_handle`。 |
+| `player_selected_slot(player)` | プレイヤーが現在選択しているホットバーのスロット番号（`0`〜`8`、`player_inventory` のホットバーと同じ番号）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | プレイヤーが開いている取引メニューの `Merchant`：商人の `entity`、村人の取引経験値 `xp` とレベル `level`、`flags`（1 は行商人ではなく村人、2 は職業ブロックがある）。行商人の `xp` と `level` は 0 です。 | 取引メニューが開いていなければ `not_found`。`out_of_region`、`stale_handle`。 |
 
 ## プレイヤーの変更 {#changing-a-player}
@@ -89,6 +90,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 まだホストにないもの：`player_kick`。これは `unsupported` を返します。
 
+## プレイヤーの BAN {#player-bans}
+
+グローバルコマンドやスケジュール済みコールバックでは、`moderation` 権限で `player_ban_create` を使って UUID でプレイヤーを BAN できます。一時 BAN の期限が切れた後は、最初のログインから残りのアクセスチェックへ進みます。`player_ban_read` で有効な BAN を読み取り、そのエントリートークンを `player_ban_pardon` に渡すと、同じ BAN がまだ有効な場合に限り解除できます。
+
 ## チーム、プレフィックス、OP レベル {#teams-prefixes-and-operator-levels}
 
 これらはリージョンまたはグローバルインスタンスで、オンラインのどのプレイヤーに対しても使えます。
@@ -106,5 +111,13 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_clear_op_level(player)` | プラグインが与えた OP レベルを取り除き、プレイヤーの保存されたレベルに戻します。`session_op` が必要です。 | `stale_handle`。 |
 
 `session_op` は、信頼されたプラグインであっても、要求しただけでは付与されません。サーバー管理者が `plugins/capabilities.toml` で付与します。
+
+## タイトル、満腹度、本
+
+ABI 1.1 の `player_send_title` は表示時間（ティック）、サブタイトル、タイトルの順に送信します。テキストには NBT コンポーネントを使い、空のバイト列を渡した行は変更しません。`player_clear_title` は両方を消し、表示時間を初期値に戻すこともできます。
+
+`player_food` は満腹度（0～20）と隠し満腹度（0～満腹度）を返します。同じ呼び出し内での変更も反映します。`player_set_food` には `world_write` が必要です。クライアントと同期しますが、疲労度は変更しません。
+
+`virtual` 権限があれば、`player_open_book` は NBT の署名済みの本をインベントリを変えずに開きます。ページ移動や閉じる操作はサーバーに通知されません。操作を確認するには[ダイアログ](virtual-objects.md)を使います。
 
 リファレンス（英語）：[プレイヤー](../../../../../docs/plugins/api/player.md)。

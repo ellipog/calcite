@@ -25,6 +25,7 @@ import server.saving.{Save, Saving}
 import std.crypto.{RsaKey}
 import std.fs.{copy, is_dir, is_file, list, make_dir_all, read, remove_dir_all, remove_file, write}
 import std.net.{Event, Net}
+import std.time.{Instant}
 import storage.entities.{write_entities}
 import storage.players.{PlayerFiles}
 import storage.progress.{Kind, ProgressFiles}
@@ -144,7 +145,10 @@ fn journal_spreads_and_restores(v: Vanilla, rsa: RsaKey) {
     }
     // The journal as a crash would leave it, before anything else is saved.
     for name in list(rescue.copy())! {
-        copy("{rescue}/{name}", "{crashed}/{name}")!
+        match copy("{rescue}/{name}", "{crashed}/{name}") {
+            ok => {},
+            err(e) => panic("copying rescue journal file {name}: {e}"),
+        }
     }
     // Each chunk of the square in the journal once, within the 40 batches after it opened, and
     // spread over them: no batch holds more than a quarter of the square.
@@ -2157,25 +2161,66 @@ fn journal_restart_by_transfer_flushes_gated_entities_before_close(v: Vanilla, r
     wait_saves(mut rig)
     // Spawn a dropped emerald entity in (64,0) and hold Saver so the snapshot queued inside
     // `restart_by_transfer` stays pending until a real `wait_saves()` barrier releases it.
-    rig.console(String("summon minecraft:item 1028.5 -59.5 4.5 \{Item:\{id:\"minecraft:emerald\",count:1\}\}"))
+    let summoned = answer(mut rig, String("summon minecraft:item 1028.5 -59.5 4.5 \{Tags:[\"transfer_emerald\"],Item:\{id:\"minecraft:emerald\",count:1\}\}"))
     rig.tick_n(2)
+    let live = answer(mut rig, String("data get entity @e[type=minecraft:item,tag=transfer_emerald,x=1024,z=0,dx=15,dz=15,y=-64,dy=383,limit=1] Item.id"))
+    assert(live.contains("minecraft:emerald"), "emerald was not live in chunk (64,0) before transfer: summon={summoned}, lookup={live}")
     rig.server.hold_saving()
     rig.server.restart_by_transfer(String("r5-b3"))
-    var waits = 0
+    let began = unsafe { Instant.now() }
     var events = List<Event>()
-    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and unsafe { Instant.now() }.secs_since(began) < 30.0 {
         rig.net.poll(5, mut events)
         for e in events {
             _ = rig.server.handle(e, rig.now)
         }
         rig.server.tick(rig.now)
         rig.now += 50
-        waits += 1
+        rig.server.settle_journal()
+        if rig.server.saves_away() == 0 {
+            rig.server.see_off_now()
+        }
     }
     _ = elsewhere.stop_listening(target_port)
+    let saves = rig.server.saves_away()
+    let closing = rig.server.closing()
+    if saves != 0 or closing != 0 {
+        panic("transfer shutdown did not finish: {saves} saves, {closing} closing; {transfer_entity_diagnostics(mut rig, rescue, ent_pos)}")
+    }
     let saved = saved_snbt("{folder}/dim0/entities", ent_pos)
-    assert(saved.contains("minecraft:emerald"), "restart_by_transfer closed entity IO before Saver durability and lost gated emerald entity: {saved}")
+    if not saved.contains("minecraft:emerald") {
+        panic("transfer shutdown did not save the live emerald in chunk (64,0): {saved}; {transfer_entity_diagnostics(mut rig, rescue, ent_pos)}")
+    }
     println("ok journal_restart_by_transfer_flushes_gated_entities_before_close")
+}
+
+fn transfer_entity_diagnostics(rig: mut Rig, rescue: String, pos: ChunkPos) -> String {
+    let key = spatial_key(String(ENTITIES), pos)
+    var details = List<String>()
+    for prefix in [String("journal"), String("entities-minecraft_overworld")] {
+        let files = journal_files(rescue.copy(), prefix.copy())
+        details.push("{prefix} files: {files.len()}")
+        for (_, file) in files {
+            match read(file.copy()) {
+                ok(bytes) => {
+                    let journal = read_journal(bytes)
+                    details.push("{file}: {journal.batches.len()} batches, read problem {journal.problem}")
+                    for batch in journal.batches {
+                        for record in batch.records {
+                            if record.key == key {
+                                details.push("entity journal record: {record.key}, batch {batch.seq}, tick {batch.tick}, {record.payload.len()} bytes")
+                            }
+                        }
+                    }
+                },
+                err(e) => details.push("{file}: {e}"),
+            }
+        }
+    }
+    for entry in rig.server.take_logs() {
+        details.push(entry.message.copy())
+    }
+    return details.join("\n")
 }
 
 // Round 5 B5: Crash-keeper `ChunkFlush.ask()` must respect `ChunkGate` (Ask.FlushReady) during

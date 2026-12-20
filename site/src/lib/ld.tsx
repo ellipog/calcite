@@ -2,10 +2,10 @@ import { DEFAULT_LOCALE, HTML_LANG, localePath, type Locale } from '@/lib/i18n/c
 import { getServerDict } from '@/lib/i18n/server';
 import { SITE } from '@/lib/site';
 
-type Thing = Record<string, unknown>;
+export type Thing = Record<string, unknown>;
 
 const id = (name: string) => `${SITE.url}/#${name}`;
-const abs = (path: string) => SITE.url + (path === '/' ? '' : path);
+export const abs = (path: string) => SITE.url + (path === '/' ? '' : path);
 
 export const STUDIO: Thing = { '@type': 'Organization', '@id': id('studio'), name: 'Aaen Studios', url: SITE.studio };
 

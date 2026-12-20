@@ -89,14 +89,14 @@ The same bundle can also hold native builds under `native/`, as [Packaging a nat
 | --- | --- |
 | A loose `.wasm`, or a bundle whose only build is `plugin.wasm` | On WASM |
 | `plugin.wasm` and native builds for other systems only | On WASM |
-| `plugin.wasm` and a native build for the server's OS and CPU | Native when its ID is in `trusted-plugins`. Otherwise it's refused, unless `wasm-plugins` names it or is `*` |
+| `plugin.wasm` and a native build for the server's OS and CPU | Native for an ID in `trusted-plugins`, otherwise WASM by default. With `require-trusted-plugins=true`, an unlisted bundle is refused unless `wasm-plugins` selects WASM |
 | `plugin.wasm`, with its ID in `wasm-plugins`, or `wasm-plugins=*` | On WASM, trusted or not |
 
 The [configuration guide](../guide/configuration.md#plugins) explains `trusted-plugins` and `wasm-plugins`.
 
 ## Capabilities
 
-A WASM plugin requests capabilities in `plugin.toml` and is granted them by the same rules as a native one: those granted on request, plus what `plugins/capabilities.toml` grants (see [Features and capabilities](../../plugins/api/HOST_API.md#features-and-capabilities)). An ID in `trusted-plugins` gets every capability it requests except `session_op`, on WASM as natively.
+A WASM plugin requests capabilities in `plugin.toml` and is granted them by the same rules as a native one: those granted on request, plus what `plugins/capabilities.toml` grants (see [Features and capabilities](../../plugins/api/HOST_API.md#features-and-capabilities)). An ID in `trusted-plugins` gets every capability it requests except `session_op`, `mine_as_player`, and `protect_mining`, on WASM as natively.
 
 ## Wasmtime
 

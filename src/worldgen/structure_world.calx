@@ -5,6 +5,8 @@ module worldgen.structure_world
 
 import json.tree.{Json}
 import pack.data.{Data}
+import random.legacy.{LegacyRandom}
+import random.worldgen.{WorldgenRandom}
 import server.log.{Entry}
 import world.chunk.{AIR_STATE, WORLD_SURFACE_WG}
 import worldgen.biome_manager.{SourceBiomes}
@@ -13,9 +15,10 @@ import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.providers.{GenContext}
 import worldgen.sampler.{Context, sample}
+import worldgen.secret.{Keyed}
 import worldgen.temperature.{Temperatures}
 import worldgen.template.{Templates}
-import worldgen.terrain.{Column, Shape, base_column_program, base_height}
+import worldgen.terrain.{Column, Shape, SurfaceLevels, base_column_program, base_height_program}
 
 /// A world's generator, as structures see it.
 pub struct StructureWorld {
@@ -30,6 +33,9 @@ pub struct StructureWorld {
     pub level_min: i32
     pub level_height: i32
     pub seed: i64
+    /// With `seed-protection`, the dimension's keyed draws, which a start's random is seeded
+    /// from in place of the seed (D2491).
+    pub keyed: Keyed? = none
     /// Whether a structure's start is made only to see whether it starts, as a search makes it
     /// (D600): a jigsaw structure's then has its first piece alone, as the rest can't change that.
     pub probing: bool = false
@@ -47,6 +53,9 @@ pub struct StructureWorld {
     /// The lines vanilla logs as structures' pieces are made, in order, which the worker hands
     /// back with what it made, for the server to log.
     pub logged: List<Entry> = List<Entry>()
+    pub col_ctx: Context? = none
+    pub constraint_ctx: Context? = none
+    pub col_surfaces: SurfaceLevels? = none
 }
 
 /// `FlatLevelSource.getMinY`, `getGenDepth` and `getSeaLevel`.
@@ -60,6 +69,17 @@ pub const DEBUG_GEN_DEPTH: i32 = 384
 pub const DEBUG_GEN_SEA_LEVEL: i32 = 63
 
 impl StructureWorld {
+    /// Seeds `random` for a structure's start in the chunk, the `tries`th a stronghold makes:
+    /// `setLargeFeatureSeed` of the seed plus `tries`, or with `seed-protection` the keyed draw
+    /// (D2491).
+    pub fn seed_start(self, random: mut WorldgenRandom<LegacyRandom>, chunk_x: i32, chunk_z: i32, tries: i64) {
+        if let k = self.keyed {
+            random.set_seed(k.start(chunk_x, chunk_z, tries))
+            return
+        }
+        random.set_large_feature_seed(self.seed + tries, chunk_x, chunk_z)
+    }
+
     /// `getBaseColumn`.
     pub fn column(self, x: i32, z: i32) -> Column? ! Thrown {
         if self.debug {
@@ -86,22 +106,39 @@ impl StructureWorld {
         let total = i32.wrap(corners.len())
         var checked = 0
         var accepted = 0
-        var ctx = Context.new(false)
+        var ctx = self.constraint_ctx.take() ?? Context.new(false)
+        ctx.reset()
         if let s = self.functions.value.compiled_ref(id.copy()) {
+            var thrown_c: Thrown? = none
+            var passed_c = true
             for (cx, cy, cz) in corners {
-                let density = f64(try sample(self.functions.value.program, mut ctx, s, cx, cy, cz))
-                checked += 1
-                if density >= min_density and density <= max_density {
-                    accepted += 1
-                    if accepted > max_corners {
-                        return false
-                    }
-                }
-                if accepted + (total - checked) < min_corners {
-                    return false
+                match sample(self.functions.value.program, mut ctx, s, cx, cy, cz) {
+                    ok(v) => {
+                        let density = f64(v)
+                        checked += 1
+                        if density >= min_density and density <= max_density {
+                            accepted += 1
+                            if accepted > max_corners {
+                                passed_c = false
+                                break
+                            }
+                        }
+                        if accepted + (total - checked) < min_corners {
+                            passed_c = false
+                            break
+                        }
+                    },
+                    err(e) => {
+                        thrown_c = some(e)
+                        break
+                    },
                 }
             }
-            return true
+            self.constraint_ctx = some(ctx)
+            if let e = thrown_c {
+                fail e
+            }
+            return passed_c
         }
         var f = match self.extra_functions.take() {
             some(existing) => existing,
@@ -111,6 +148,7 @@ impl StructureWorld {
             ok(i) => i,
             err(e) => {
                 self.extra_functions = some(f)
+                self.constraint_ctx = some(ctx)
                 fail Thrown { exception: "IllegalStateException", message: e }
             },
         }
@@ -147,6 +185,7 @@ impl StructureWorld {
             }
         }
         self.extra_functions = some(f)
+        self.constraint_ctx = some(ctx)
         if let e = thrown {
             fail e
         }
@@ -154,7 +193,7 @@ impl StructureWorld {
     }
 
     /// `getBaseHeight` for heightmap `kind`.
-    pub fn base_height(self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
+    pub fn base_height(mut self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
         if self.debug {
             return 0
         }
@@ -169,12 +208,21 @@ impl StructureWorld {
             }
             return self.level_min
         }
-        let c = try self.column(x, z)
-        return base_height(c, self.facts.table, kind, self.level_min)
+        var ctx = self.col_ctx.take() ?? Context.new(true)
+        match base_height_program(self.functions.value.program, mut ctx, mut self.col_surfaces, self.shape, self.facts.table, kind, x, z, self.level_min, self.level_height) {
+            ok(y) => {
+                self.col_ctx = some(ctx)
+                return y
+            },
+            err(e) => {
+                self.col_ctx = some(ctx)
+                fail e
+            },
+        }
     }
 
     /// `getFirstOccupiedHeight`: one below the base height.
-    pub fn first_occupied(self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
+    pub fn first_occupied(mut self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
         return try self.base_height(x, z, kind) - 1
     }
 
@@ -240,12 +288,7 @@ impl StructureWorld {
         }
         let low = min_y >> 2
         let high = max_y >> 2
-        for qy in low..high + 1 {
-            if allowed.contains(try self.noise_biome(x >> 2, qy, z >> 2)) {
-                return true
-            }
-        }
-        return false
+        return try self.biomes.valid_in_range(self.functions.value.program, x >> 2, low, high, z >> 2, allowed)
     }
 
     /// `couldValidBiomeExistOnTopOfChunkCenter`.
@@ -275,7 +318,7 @@ impl StructureWorld {
     }
 
     // `Structure.getCornerHeights`, its arguments in vanilla's order.
-    fn corner_heights(self, min_x: i32, size_x: i32, min_z: i32, size_z: i32) -> (i32, i32, i32, i32) ! Thrown {
+    fn corner_heights(mut self, min_x: i32, size_x: i32, min_z: i32, size_z: i32) -> (i32, i32, i32, i32) ! Thrown {
         let a = try self.first_occupied(min_x, min_z, WORLD_SURFACE_WG)
         let b = try self.first_occupied(min_x, min_z + size_z, WORLD_SURFACE_WG)
         let c = try self.first_occupied(min_x + size_x, min_z, WORLD_SURFACE_WG)
@@ -284,13 +327,13 @@ impl StructureWorld {
     }
 
     /// `Structure.getMeanFirstOccupiedHeight`.
-    pub fn mean_height(self, min_x: i32, size_x: i32, min_z: i32, size_z: i32) -> i32 ! Thrown {
+    pub fn mean_height(mut self, min_x: i32, size_x: i32, min_z: i32, size_z: i32) -> i32 ! Thrown {
         let (a, b, c, d) = try self.corner_heights(min_x, size_x, min_z, size_z)
         return (a + b + c + d) / 4
     }
 
     /// `Structure.getLowestY(context, minX, minZ, sizeX, sizeZ)`.
-    pub fn lowest_y(self, min_x: i32, min_z: i32, size_x: i32, size_z: i32) -> i32 ! Thrown {
+    pub fn lowest_y(mut self, min_x: i32, min_z: i32, size_x: i32, size_z: i32) -> i32 ! Thrown {
         let (a, b, c, d) = try self.corner_heights(min_x, size_x, min_z, size_z)
         return a.min(b).min(c.min(d))
     }

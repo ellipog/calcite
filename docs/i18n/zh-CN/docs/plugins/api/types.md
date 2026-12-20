@@ -241,6 +241,16 @@ description: calcite_v1 的枚举及批量记录布局。
 | `serverbound` | 0 | 从客户端发往服务器。 |
 | `clientbound` | 1 | 从服务器发往客户端。 |
 
+### FrameDirection
+
+`CallKind.frame` 调用中打包在 `(target >> 8) & 0xFF` 的方向值。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `serverbound` | 0 | 从客户端发往服务端。 |
+| `clientbound` | 1 | 从服务端发往客户端。 |
+| `closed` | 2 | 连接已关闭。该调用只读，修改类 net 调用返回 `wrong_phase`。 |
+
 ### CallKind
 
 宿主调用插件的 `calcite_v1_on_call` 的原因。如果有输入，用 `invocation_input` 读取。
@@ -260,6 +270,16 @@ description: calcite_v1 的枚举及批量记录布局。
 | `rpc` | 10 | 管理服务器客户端调用了通过 `rpc_register` 注册的方法。目标是方法句柄，输入是请求的 `params` JSON 文本，没有参数时为空。用 `invocation_output` 设置的结果是 JSON 文本，未设置时回复 `null`。负状态码返回错误 -32603，将最多 1 KiB 的输出文本作为 `data`，与服务失败一样不算故障。发生 panic 或因预算耗尽而停止时，返回同一错误但不带 `data`。 |
 | `callback` | 11 | 由 `callbacks` 指定的自定义方块或实体类型回调，在注册该类型的插件中调用。目标是该类型的注册表条目句柄。输入先是以小端 u32 编码的 `BlockCallback` 或 `EntityCallback` 位，然后是该回调指定的布局。它在刻线程上、方块或实体所在的区域内运行，计入刻预算。玩家行动时运行 `use`、`break` 和 `interact`；实体回合结束时运行其 `tick`；触发步骤结束时，按触发顺序运行方块的 `neighbor`、`place`、`tick` 和 `random_tick`。可用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域内的方块。返回值可以为空；对于 `use` 和 `interact`，可以返回一个字节，值为 1 时表示插件已处理，不再运行模板自身的逻辑；对于 `neighbor`、`tick`、`random_tick` 和 `place`，可以返回小端 u32，表示延迟 1 到 72000 刻，在该位置仍为同一方块状态时安排一次刻更新。其他返回值均视为失败，失败后不再执行任何操作。 |
 | `dialog` | 12 | 玩家对虚拟对话框的首次有效回答仅发送给拥有该对话框的插件，并在客户端预算内处理。目标是虚拟对象句柄。输入是一个 NBT 复合标签，包含 `player`（Long 类型的玩家句柄）、`button`（从 0 开始编号的 Int）和 `fields`（由不可信 String 组成的复合标签）。返回值是状态，而不是数据包。 |
+| `service_undo` | 13 | 已启用通知的服务调用被撤销。最外层调用结束后，通知会在原调用的作用域内发出，并携带原服务句柄和输入。 |
+| `frame` | 14 | 此插件通过 `connection_translate` 接管的连接上的原始协议帧或其关闭通知。`target` 打包了协议状态（`target & 0xFF`）、`FrameDirection`（`(target >> 8) & 0xFF`：0 为发往服务端，1 为发往客户端，2 为关闭）以及线上包 ID（`target >> 16`，关闭时为 0）。输入（`packet_read` 或 `invocation_input`）为不含长度与包 ID 的包体（关闭时为空）。可用 `packet_cancel` 丢弃、`packet_replace` 保留原 ID 替换包体、`frame_replace` 同时替换 ID 与包体、`frame_emit` 向任意方向额外发送帧。`closed` 调用只读。若 `frame` 调用失败，Calcite 按失败即关闭断开客户端。 |
+
+### TranslateFlag
+
+使用 `connection_translate` 接管连接原始帧转换时的选项标志。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `own_login` | 1 | 由插件接管登录阶段的线协议交互，替代 Calcite 的 26.4.1 X25519 登录流程。Calcite 将所有登录入站帧转发到 `frame` 调用，并等待 `connection_login_complete` 或 `connection_disconnect`。 |
 
 ### BlockCallback
 
@@ -281,10 +301,10 @@ description: calcite_v1 的枚举及批量记录布局。
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
 | `tick` | 1 | 实体的刻更新，在模板自身的刻更新后运行。输入为 `EntityTickCall`。 |
-| `physics` | 2 | 实体的移动和物理计算。输入为 `EntityPhysicsCall`。尚未调用。 |
-| `collide` | 4 | 与其他实体碰撞。输入为 `EntityCollideCall`。尚未调用。 |
+| `physics` | 2 | 实体的移动和物理计算。输入为 `EntityPhysicsCall`。在 `tick` 后运行；返回 `Vec3` 以进行带碰撞检测的移动，无返回值则保持原位。 |
+| `collide` | 4 | 与其他实体碰撞。输入为 `EntityCollideCall`。仅报告重叠，不推挤。 |
 | `interact` | 8 | 玩家与它交互，在模板自身的处理之前。输入为 `EntityInteractCall`。 |
-| `hurt` | 16 | 实体受伤。输入为 `EntityHurtCall`。尚未调用。 |
+| `hurt` | 16 | 实体受伤。输入为 `EntityHurtCall`。在战斗链之后运行；1 表示接受，0 或无返回值表示忽略。 |
 
 ### GoalSelector
 
@@ -348,6 +368,21 @@ description: calcite_v1 的枚举及批量记录布局。
 | --- | --- | --- |
 | `main` | 0 | 主手。 |
 | `off` | 1 | 副手。 |
+
+### ResourcePackAction
+
+客户端报告的资源包状态。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | 资源包已加载。 |
+| `declined` | 1 | 客户端拒绝了资源包。 |
+| `failed_download` | 2 | 下载失败。 |
+| `accepted` | 3 | 客户端接受了资源包。 |
+| `downloaded` | 4 | 下载已完成。 |
+| `invalid_url` | 5 | URL 无效。 |
+| `failed_reload` | 6 | 加载已下载的资源包失败。 |
+| `discarded` | 7 | 客户端丢弃了资源包。 |
 
 ### VirtualInteractAction
 
@@ -481,6 +516,17 @@ description: calcite_v1 的枚举及批量记录布局。
 | `vanilla` | 0 | 运行系统自身的代码，就像没有提供方接管一样。 |
 | `keep` | 1 | 不运行任何逻辑，方块保持原样。 |
 | `set` | 2 | 方块变为答案指定的状态，不运行其他逻辑。 |
+
+### VirtualMenuPhase
+
+正在跟踪的虚拟菜单上发生的事件。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `opened` | 0 | 菜单已打开。 |
+| `click` | 1 | 当前菜单收到了一次未被取消的点击。 |
+| `closed` | 2 | 视图已关闭且不再有效。 |
+| `rejected` | 3 | 请求的菜单未能打开。 |
 
 ## 布局 {#layouts}
 
@@ -722,7 +768,7 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 
 ### EntityPhysicsCall
 
-自定义实体的 `physics` 回调，位于表示回调位的 4 字节之后。尚未调用。 72 字节，按 8 字节对齐。
+自定义实体的 `physics` 回调，位于表示回调位的 4 字节之后。在 `tick` 后运行；返回 `Vec3` 以进行带碰撞检测的移动，无返回值则保持原位。 72 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
@@ -739,7 +785,7 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 
 ### EntityCollideCall
 
-自定义实体的 `collide` 回调，位于表示回调位的 4 字节之后。尚未调用。 32 字节，按 8 字节对齐。
+自定义实体的 `collide` 回调，位于表示回调位的 4 字节之后。仅报告重叠，不推挤。 32 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
@@ -750,7 +796,7 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 
 ### EntityHurtCall
 
-自定义实体的 `hurt` 回调，位于表示回调位的 4 字节之后。尚未调用。 40 字节，按 8 字节对齐。
+自定义实体的 `hurt` 回调，位于表示回调位的 4 字节之后。在战斗链之后运行；1 表示接受，0 或无返回值表示忽略。 40 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
@@ -760,6 +806,18 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 | `attacker` | `u64` | 24 | 攻击者的句柄，无攻击者时为 0。 |
 | `amount` | `f32` | 32 | 伤害量。 |
 | `reserved` | `u32` | 36 | 零。 |
+
+### WorldBorderState
+
+已加载世界的真实边界。 40 字节，按 8 字节对齐。
+
+| 字段 | 类型 | 偏移量 | 含义 |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | 中心 X 坐标，单位为方块。 |
+| `center_z` | `f64` | 8 | 中心 Z 坐标，单位为方块。 |
+| `diameter` | `f64` | 16 | 当前直径，单位为方块。 |
+| `target` | `f64` | 24 | 目标直径，单位为方块。 |
+| `remaining_ticks` | `i64` | 32 | 过渡剩余刻数，未过渡时为零。 |
 
 ### DamageSource
 
@@ -905,3 +963,12 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 | `level` | `i32` | 12 | 村民的等级，1 到 5，流浪商人为 0。 |
 | `flags` | `u32` | 16 | 位：1 表示是村民而不是流浪商人；2 表示有工作站点。 |
 | `reserved` | `u32` | 20 | 零。 |
+
+### FoodStatus
+
+玩家的饥饿值和饱和度。 8 字节，按 4 字节对齐。
+
+| 字段 | 类型 | 偏移量 | 含义 |
+| --- | --- | --- | --- |
+| `food` | `i32` | 0 | 饥饿值，范围为 0 到 20。 |
+| `saturation` | `f32` | 4 | 饱和度，范围为 0 到当前饥饿值。 |

@@ -23,7 +23,17 @@ cd site
 bun run chart -- "../$out/chart.json" --both --out "../$out/split-realistic.png"
 ```
 
-WHOLE uses the default tick path. The four split modes enable live region actors. WHOLE and split pools 1, 2 and 4 pin the server to CPUs 0–3 and the bots to 4–7. Pool 8 pins both processes to 0–7, so it is not an isolated comparison with the others.
+WHOLE uses the default tick path. The split modes enable live region actors. The default rotation is WHOLE and split pools 1, 2, 4 and 8. The first four modes pin the server to CPUs 0–3 and the bots to 4–7. Split 8 pins both processes to 0–7, so it is not an isolated comparison with the others.
+
+Set `CALCITE_REALISTIC_SERVER_CPUS`, `CALCITE_REALISTIC_BOT_CPUS` and `CALCITE_REALISTIC_SHARED_CPUS` to override those CPU lists using `taskset -c` syntax. For a 32-CPU run, set the server and bot lists to `0-15` and `16-31`, respectively. Set the shared list to `0-31` for the shared comparison, and set `CALCITE_REALISTIC_SPLIT_16=1` to add split 16 to the rotation. Split 16 uses the separate server and bot lists.
+
+```sh
+CALCITE_REALISTIC_SERVER_CPUS=0-15 CALCITE_REALISTIC_BOT_CPUS=16-31 \
+  CALCITE_REALISTIC_SHARED_CPUS=0-31 CALCITE_REALISTIC_SPLIT_16=1 \
+  calx run --release bench/split_realistic.calx -- run "$out/timing-32cpu" "$out/fixture" "$out/bench-server" "$out/swarm"
+```
+
+Use `smoke OUT FIXTURE BENCH_SERVER SWARM MODE` for one leg without a timing CSV. For example, set `CALCITE_REALISTIC_BOTS=8` and use `split-16` to check that the harness launches the 16-worker mode before starting the full benchmark.
 
 The benchmark executable sets the Calx worker count before calling the server entry point. Timing runs do not record inputs or dump packets. The separate profile runs enable Calcite's local profiler after warmup. Parity records WHOLE with the benchmark executable and replays it on the unwrapped server, then records split at pool 4 and replays at pool 1. Each comparison checks the replay result and raw packet bytes. See D21 and D52 in [the decisions](../docs/decisions.md).
 

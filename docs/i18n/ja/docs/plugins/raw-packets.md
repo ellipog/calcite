@@ -83,13 +83,13 @@ net の呼び出しは、クライアントが送るパケットごとに実行�
 
 ## パケット ID とプロトコルバージョン {#packet-ids-and-protocol-versions}
 
-パケット ID は、プロトコル状態のパケット一覧におけるそのパケットの番号で、番号は Minecraft のバージョン間で変わります：同じ ID が別のバージョンでは別のパケットを指します。Calcite はプロトコル 778（Minecraft 26.4）を使います。パケットを読み取る、置き換える、または組み立てるプラグインは、扱うプロトコルを列挙します：
+パケット ID は、プロトコル状態のパケット一覧におけるそのパケットの番号で、番号は Minecraft のバージョン間で変わります：同じ ID が別のバージョンでは別のパケットを指します。Calcite はプロトコル 779（Minecraft 26.4.1）を使います。パケットを読み取る、置き換える、または組み立てるプラグインは、扱うプロトコルを列挙します：
 
 ```toml
-protocol = [778]
+protocol = [779]
 ```
 
-ホストは読み込み時にこの一覧を確認します：一覧に 778 が含まれていないプラグインは拒否され、読み込まれません。一覧のないプラグインは読み込まれますが、`raw_packets` 機能は提供されません。チャンネル、コンフィグレーションタスク、レジストリのリマップは名前空間付き ID で指定するため、`protocol` の一覧は不要で、バージョンをまたいで動作し続けます。
+ホストは読み込み時にこの一覧を確認します：一覧に 779 が含まれていないプラグインは拒否され、読み込まれません。一覧のないプラグインは読み込まれますが、`raw_packets` 機能は提供されません。チャンネル、コンフィグレーションタスク、レジストリのリマップは名前空間付き ID で指定するため、`protocol` の一覧は不要で、バージョンをまたいで動作し続けます。
 
 ## パケットの傍受 {#intercepting-packets}
 
@@ -214,5 +214,17 @@ Mod がレジストリエントリを追加するクライアントは、サー�
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 1 つの接続について、レジストリのネットワーク ID をリマップします。パケットの呼び出し以外のどの net の呼び出しでも使えます。 | 不明なレジストリ、8 の倍数でない長さ、2 回含まれたサーバー ID、1 つのクライアント ID に対応付けられた 2 つのサーバー ID、範囲外のクライアント ID、または組が自分たちの間で ID を入れ替えるだけになっていないデータ駆動のレジストリは `bad_argument`。ブロックでは、ブロックでない ID、空気以外のブロックを空気（0）に対応付けた場合、または状態の数が異なるブロックに対応付けた場合も、ブロックが循環して ID を入れ替える場合を除き `bad_argument`。パケットの呼び出しでは `wrong_phase`。ほかの接続は `stale_handle`。 |
+| `registry_remap_fallback(connection, registry, mapping)` | 1 つの接続に対して多対一の送信フォールバックリマップ（例: 新しいブロック状態を石へ対応付け）を設定します。`raw_packets` が必要です。`block` では `(server_block_state_id, client_block_state_id)` の組、ほかのレジストリでは `(server_id, client_id)` の組です。空にすると解除します。 | 不明なレジストリ、8 の倍数でない長さ、重複したサーバー ID、範囲外のクライアント ID は `bad_argument`。ほかの接続は `stale_handle`。 |
+
+## プロトコル変換と接続状態 {#protocol-translation-and-connection-state}
+
+プロトコル変換プラグインは、ハンドシェイクのパケット呼び出し中に `connection_translate(connection, client_protocol, flags)` で接続を引き受けられます（`raw_packets` が必要です）。引き受けると:
+
+- status、login、configuration、play のすべての受信フレームが Calcite のデコード前に `CALL_KIND_FRAME` として届き、Calcite が送るすべての送信フレームもエンコード後に `CALL_KIND_FRAME` として届きます（観察専用パケットや状態遷移パケットも含みます）。
+- `target` には `state = target & 0xFF`、`direction = (target >> 8) & 0xFF`（`FrameDirection`: 0 サーバー向け、1 クライアント向け、2 切断。`closed` 呼び出しは読み取り専用）、`packet_id = target >> 16` がパックされます。`CALL_KIND_FRAME` 呼び出しが失敗すると、Calcite はフェイルクローズでクライアントを切断します。
+- `packet_read()` で本体を読み取り、`packet_cancel()` で破棄し、`packet_replace(data)` で同じ ID のまま本体を置き換え、`frame_replace(packet, data)` で ID と本体の両方を置き換え、`frame_emit(connection, direction, packet, data)` で任意の方向にフレームを追加送信できます（グローバルスコープからも可能）。
+- オンラインモードの X25519 セッション鍵導出は、クライアントの元のハンドシェイクプロトコル（または `connection_translate` / `connection_protocol_set` で設定された値）を使うため、ハンドシェイク書き換え後も 26.4 (778) クライアントがオンラインモードで参加できます。
+- ログイン中の `CALL_KIND_FRAME` 呼び出し（`closed` を除く）では、変換プラグインが `async_http` と `async_sql` を開始できます。`TRANSLATE_FLAG_OWN_LOGIN` を渡すとログインのワイヤ処理全体をプラグインに委ね、Calcite はログインフレームを `CALL_KIND_FRAME` に渡して `connection_set_encryption`、`connection_set_compression`（`frame_emit` と呼び出し順通りに適用）、`connection_login_complete` をプラグインから制御できるようにします。
+- `connection_state_read` と `connection_state_write` は接続ごとに最大 256 KiB のプラグイン専用状態を保持し（切断時に解放）、`connection_info` は接続とサーバーのプロトコルメタデータ（接続のライブハンドルを含む）を返し、`connection_disconnect` は状態に応じた切断パケット（ハンドシェイク時の独自拒否を含む）を送り、`config_read` は net スコープで動作し、`status_ping` は `protocol` フィールドを書き換えられます。
 
 リファレンス（英語）：[ネットワーク](../../../../../docs/plugins/api/net.md)。

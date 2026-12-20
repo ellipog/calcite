@@ -194,7 +194,7 @@ Resultado: [`handle:chunk`](README.md#handles). O chunk.
 
 ## chunk_nbt_read
 
-O NBT do chunk como salvo pelo Anvil, em um buffer temporário.
+O NBT do chunk em formato de arquivo Anvil sem compressão, em um buffer temporário.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -230,3 +230,25 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 | `seed` | `i64` | A semente, ou zero para usar a fonte aleatória normal. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## try_break_as_player
+
+Coloca um bloco na fila para um tick posterior. Primeiro, inscreva-se em `player_mined` e `player_break_result`. A última quebra direta bem-sucedida no modo sobrevivência autoriza solicitações por até 200 ticks. Antes de minerar, o servidor verifica novamente o jogador conectado, o mundo, a região, o alcance, o bloco e a ferramenta. Uma solicitação rejeitada nunca minera o bloco.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 205 | 1.2 | region | `mine_as_player` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador que minerou o bloco original. |
+| `world` | [`handle:world`](README.md#handles) | O mundo desse jogador. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | O alvo nesta região. |
+| `expected` | `u32` | O estado exato do bloco esperado no destino em tempo de execução. |
+| `origin` | `i64` | A operação original de um evento `player_mined` direto. |
+
+Resultado: `i64`. Um número de solicitação local ao plugin. Só `player_break_result` confirma se o bloco foi minerado.

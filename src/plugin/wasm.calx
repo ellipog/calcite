@@ -98,6 +98,7 @@ pub struct WasmLimits {
     /// The address of the service clock of the call running, which holds the time of its service
     /// calls that faulted, not the call's own, or 0.
     pub clock: u64 = 0
+    pub fault_cpu_clock: u64 = 0
     /// A service's call: the time its caller lets it run, 0 for its own budget alone, measured
     /// less what the clock at `cap_clock` gains as it runs (CAL-1760).
     pub cap_ns: u64 = 0
@@ -247,6 +248,8 @@ struct StoreState {
     // The service clock and what it held as the call started.
     clock: u64
     clock_before: u64
+    fault_cpu_clock: u64 = 0
+    fault_cpu_before: u64 = 0
     // A service's cap and the clock it's measured on, with what that held as the call started.
     cap_ns: u64
     cap_clock: u64
@@ -384,6 +387,15 @@ fn run_import(input: own ImportCall) -> ImportCall {
     var call = input
     if let info = fn_info(call.id) {
         if info.capability >= 0 and ((call.granted >> u64.wrap(info.capability)) & 1) == 0 {
+            if let now = call.host.invocation(call.ctx) {
+                if now.query {
+                    let status = check_call(call.id, call.ctx, now)
+                    if status != STATUS_OK {
+                        call.status = status
+                        return call
+                    }
+                }
+            }
             call.status = STATUS_MISSING_CAPABILITY
             return call
         }
@@ -656,7 +668,8 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     // Its time is the thread's CPU time, never more than its own wall time, which the backstop
     // holds to (CAL-1967).
     let cpu = unsafe { cx_clock_thread_cpu_ns() }
-    let used = if cpu < state.value.cpu_start { u64.MAX } else { cpu - state.value.cpu_start }
+    let excluded_cpu = clock_ns(state.value.fault_cpu_clock).saturating_sub(state.value.fault_cpu_before)
+    let used = if cpu < state.value.cpu_start { u64.MAX } else { (cpu - state.value.cpu_start).saturating_sub(excluded_cpu) }
     let mine = own_ns(wall, state.value.clock, state.value.clock_before)
     let elapsed = if used < mine { used } else { mine }
     // A service's cap counts its own service calls' time too, as its caller is charged it.
@@ -1146,6 +1159,12 @@ impl WasmPlugin {
         return try WasmInstance.make(self.source())
     }
 
+    pub fn replace_global(mut self, instance: own WasmInstance?) -> WasmInstance? {
+        let old = self.global.take()
+        self.global = instance
+        return old
+    }
+
     fn source(self) -> StoreSource {
         // A reading of the CPU clock is its own call's and thread's, not a store's made in that
         // call, which reads the clock as it starts; the wall clock's floor is every call's
@@ -1248,6 +1267,7 @@ impl WasmPlugin {
     fn global_call(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
         g.limits.clock = self.limits.clock
+        g.limits.fault_cpu_clock = self.limits.fault_cpu_clock
         g.limits.cap_ns = self.limits.cap_ns
         g.limits.cap_clock = self.limits.cap_clock
         g.limits.cap_fuel = self.limits.cap_fuel
@@ -1271,6 +1291,7 @@ impl WasmPlugin {
         g.limits.replay_import = -1
         g.limits.trace_timing = false
         g.limits.clock = 0
+        g.limits.fault_cpu_clock = 0
         g.limits.cap_ns = 0
         g.limits.cap_clock = 0
         g.limits.cap_fuel = 0
@@ -1566,6 +1587,8 @@ impl WasmInstance {
         s.value.fuel_per_ms = self.limits.fuel_per_ms
         s.value.clock = self.limits.clock
         s.value.clock_before = clock_ns(self.limits.clock)
+        s.value.fault_cpu_clock = self.limits.fault_cpu_clock
+        s.value.fault_cpu_before = clock_ns(s.value.fault_cpu_clock)
         s.value.cap_ns = cap
         s.value.cap_clock = if self.limits.untimed { 0 } else { self.limits.cap_clock }
         s.value.cap_before = clock_ns(s.value.cap_clock)

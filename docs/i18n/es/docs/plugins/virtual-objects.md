@@ -7,7 +7,7 @@ description: Objetos que solo existen en paquetes, como hologramas, barras de je
 
 Un objeto virtual solo existe en los paquetes que se envían a algunos jugadores: bloques que se muestran en lugar de los reales, entidades, texto flotante, barras de jefe, etc. El servidor no guarda ningún bloque ni entidad para él, y solo lo ven los jugadores a los que se muestra.
 
-Funcionan los bloques y entidades falsos, hologramas, barras de jefe, barras laterales, equipos, entradas de lista, diálogos, cámaras y bordes por jugador. Los demás tipos aún no están hechos, y `virtual_create` devuelve `unsupported` para ellos. La tabla de [tipos](#kinds) dice cuál es cuál. Comprueba `has_feature(FEATURE_VIRTUAL)` antes de depender de cualquiera.
+Funcionan los bloques y entidades falsos, hologramas, barras de jefe, barras laterales, equipos, entradas de lista, diálogos, cámaras y bordes por jugador. Consulta la tabla de [tipos](#kinds). Comprueba `has_feature(FEATURE_VIRTUAL)` antes de depender de cualquiera.
 
 ## Llamadas {#calls}
 
@@ -28,6 +28,8 @@ Una llamada al plugin (un manejador, una tarea o un comando) puede hacer como mu
 Los objetos de todos los plugins comparten un total de 128 MiB, así que los objetos de un plugin pueden dejar sin sitio a los de otro. Un objeto cuenta lo que de él lleva un reinicio en caliente: 16 bytes por cada bloque falso, los campos de una entidad falsa o un holograma (los mismos bytes que cuenta su límite de 256 KiB), 16 bytes por cada jugador al que se muestra, y 32 bytes más los nombres de su mundo y su plugin. Una creación, una muestra o una actualización que haga ocupar más a un objeto falla con `denied` si pasa el total, y el servidor registra un aviso que nombra al plugin, como mucho una vez por minuto para cada plugin. Destruir u ocultar un objeto, o una actualización que lo haga ocupar menos, devuelve el sitio.
 
 Abre menús de cofre (`minecraft:generic_9x1` a `minecraft:generic_9x6`), `minecraft:anvil` y `minecraft:hopper`. Usa el identificador devuelto para llenar las ranuras durante la llamada de apertura. `inventory_click` proporciona una instantánea de solo lectura. Los clics no mueven objetos del menú ni del jugador; al cerrar se restaura el cursor.
+
+En un menú virtual, `inventory_click` requiere la ventana y el estado actuales. Si llega un segundo clic con el estado anterior al primer clic, Calcite vuelve a enviar el contenido y el objeto del cursor sin volver a llamar al controlador.
 
 Los cambios de una llamada surten efecto cuando vuelve, y se envían a los jugadores al final del tick. Las llamadas posteriores de la misma invocación ya los ven, así que un objeto se puede crear, mostrar y destruir en un solo comando. Si la invocación falla, no queda ninguno de sus cambios.
 

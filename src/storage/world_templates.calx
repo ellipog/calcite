@@ -1,0 +1,235 @@
+module storage.world_templates
+
+import std.bytes.{hex}
+import std.fs.{Kind, copy, kind, list, make_dir, open, remove_dir_all, rename_synced, walk, write}
+import std.hash.{sha256}
+import std.path.{join}
+import storage.pin.{pin_read}
+
+pub fn template_name(name: String) -> bool {
+    if name.is_empty() or name.len() > 64 { return false }
+    for c in name.to_bytes() {
+        if not ((c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 or c == 95) {
+            return false
+        }
+    }
+    if name == "con" or name == "prn" or name == "aux" or name == "nul" { return false }
+    if name.len() == 4 and (name.starts_with("com") or name.starts_with("lpt")) {
+        if let n = i32.parse(name[3..]) { return n == 0 }
+    }
+    return true
+}
+
+pub fn directory(path: String) ! String {
+    match kind(path.copy()) {
+        ok(some(Kind.Dir)) => return,
+        ok(none) => if let err(e) = make_dir(path.copy()) { fail "{path}: {e}" },
+        _ => fail "{path} is not a directory",
+    }
+}
+
+fn files_from(from: String, to: String, gate: mut Receiver<bool>?) ! String {
+    let names = match list(from.copy()) { ok(v) => v, err(e) => fail "{from}: {e}" }
+    try directory(to.copy())
+    for name in names {
+        if name == "calcite-world.dat" { fail "nested world in {from}" }
+        let a = join(from.copy(), name.copy())
+        let b = join(to.copy(), name)
+        match kind(a.copy()) {
+            ok(some(Kind.Dir)) => try files_from(a, b, mut gate),
+            ok(some(Kind.File)) => try copy_file(a, b, mut gate),
+            _ => fail "{a} is not a regular file or directory",
+        }
+    }
+}
+
+fn copy_file(from: String, to: String, gate: mut Receiver<bool>?) ! String {
+    if let err(e) = copy(from, to.copy()) { fail "{to}: {e}" }
+    let file = match open(to.copy()) { ok(f) => f, err(e) => fail "{to}: {e}" }
+    if let err(e) = file.sync() { fail "{to}: {e}" }
+    if let err(e) = file.close() { fail "{to}: {e}" }
+    if let paused = gate.take() {
+        var release = paused
+        _ = release.wait()
+    }
+}
+
+fn clear_stage(path: String) ! String {
+    match kind(path.copy()) {
+        ok(none) => {},
+        ok(some(Kind.Dir)) => if let err(e) = remove_dir_all(path.copy()) { fail "{path}: {e}" },
+        _ => fail "{path} is not a directory",
+    }
+}
+
+pub fn stage_template(root: String, templates: String, name: String, pause: own Receiver<bool>?) -> String ! String {
+    var gate = pause
+    if not template_name(name) { fail String("invalid Anvil template name") }
+    let source = join(templates, name)
+    let ok(some(Kind.Dir)) = kind(source.copy()) else fail "{source} is not an Anvil template directory"
+    let ok(some(Kind.Dir)) = kind(join(source.copy(), "region")) else fail "{source} has no region folder"
+    match pin_read(source.copy()) {
+        ok(none) => {},
+        _ => fail "{source} is not an unpinned Anvil template",
+    }
+    let work = join(root, ".calcite-world-ops")
+    try directory(work.copy())
+    let stage = join(work, "copy")
+    try clear_stage(stage.copy())
+    try directory(stage.copy())
+    for part in ["region", "entities", "poi", "data"] {
+        let from = join(source.copy(), String(part))
+        let to = join(stage.copy(), String(part))
+        match kind(from.copy()) {
+            ok(none) => try directory(to),
+            ok(some(Kind.Dir)) => try files_from(from, to, mut gate),
+            _ => fail "{from} is not a directory",
+        }
+    }
+    return stage
+}
+
+pub fn publish(stage: String, target: String) ! String {
+    let ok(none) = kind(target.copy()) else fail "{target} already exists"
+    if let err(e) = rename_synced(stage, target.copy()) { fail "{target}: {e}" }
+}
+
+pub const SNAPSHOT: u8 = 0
+pub const ROLLBACK: u8 = 1
+pub const DELETE: u8 = 2
+const MANAGED_MARKER: str = "calcite-world-managed"
+
+fn backup_for(root: String, name: String, slot: str) -> String {
+    let key = hex(sha256(name.to_bytes()))
+    return join(root, ".calcite-world-ops/{key}-{slot}")
+}
+
+fn recover(target: String, backup: String) ! String {
+    match kind(backup.copy()) {
+        ok(none) => return,
+        ok(some(Kind.Dir)) => {},
+        _ => fail "{backup} is not a directory",
+    }
+    match kind(target.copy()) {
+        ok(none) => try publish(backup, target),
+        ok(some(Kind.Dir)) => try clear_stage(backup),
+        _ => fail "{target} is not a directory",
+    }
+}
+
+pub fn recover_world(root: String, name: String, target: String) ! String {
+    let work = join(root.copy(), ".calcite-world-ops")
+    match kind(work.copy()) {
+        ok(none) => return,
+        ok(some(Kind.Dir)) => {},
+        _ => fail "{work} is not a directory",
+    }
+    try clear_stage(join(work, "copy"))
+    let deleted = backup_for(root.copy(), name.copy(), "deleted")
+    if let ok(some(Kind.Dir)) = kind(deleted.copy()) {
+        try clear_stage(backup_for(root.copy(), name.copy(), "snapshot-previous"))
+        try clear_stage(backup_for(root.copy(), name.copy(), "snapshot"))
+        try clear_stage(deleted)
+    }
+    try recover(target, backup_for(root, name, "previous"))
+}
+
+fn check_managed(folder: String) ! String {
+    let ok(some(Kind.Dir)) = kind(folder.copy()) else fail "{folder} is not a directory"
+    let meta = join(folder.copy(), "calcite-world.dat")
+    let ok(some(Kind.File)) = kind(meta.copy()) else fail "{meta} is not a regular file"
+    if not is_managed(folder.copy()) { fail String("world is not host-managed") }
+    let ok(none) = pin_read(folder.copy()) else fail "{folder} is not an unpinned Anvil world"
+    let ok(names) = list(folder.copy()) else fail "could not list {folder}"
+    for name in names {
+        if name == "calcite-world.dat" or name == MANAGED_MARKER { continue }
+        if name != "region" and name != "entities" and name != "poi" and name != "data" {
+            fail "unexpected file or a nested world in {folder}: {name}"
+        }
+        let sub = join(folder.copy(), name)
+        let ok(some(Kind.Dir)) = kind(sub.copy()) else fail "{sub} is not a directory"
+        let ok(entries) = walk(sub.copy()) else fail "could not list {sub}"
+        for entry in entries {
+            if entry.path.ends_with("/calcite-world.dat") or entry.path.ends_with("\\calcite-world.dat") {
+                fail "nested world in {folder}"
+            }
+        }
+    }
+}
+
+pub fn mark_managed(folder: String) ! String {
+    let marker = join(folder, MANAGED_MARKER)
+    if let err(e) = write(marker, []) { fail "{marker}: {e}" }
+}
+
+pub fn is_managed(folder: String) -> bool {
+    let ok(some(Kind.Dir)) = kind(folder.copy()) else return false
+    match kind(join(folder, MANAGED_MARKER)) {
+        ok(some(Kind.File)) => return true,
+        _ => return false,
+    }
+}
+
+fn copy_world(from: String, to: String, pause: own Receiver<bool>?) ! String {
+    var gate = pause
+    try directory(to.copy())
+    let ok(names) = list(from.copy()) else fail "could not list {from}"
+    for name in names {
+        let a = join(from.copy(), name.copy())
+        let b = join(to.copy(), name.copy())
+        if name == MANAGED_MARKER { continue }
+        if name == "calcite-world.dat" {
+            try copy_file(a, b, mut gate)
+        } else {
+            try files_from(a, b, mut gate)
+        }
+    }
+    try copy_file(join(from, MANAGED_MARKER), join(to, MANAGED_MARKER), mut gate)
+}
+
+fn replace_world(stage: String, target: String, backup: String) ! String {
+    let ok(existing) = kind(target.copy()) else fail "could not inspect {target}"
+    if existing != none { try publish(target.copy(), backup.copy()) }
+    if let err(why) = publish(stage, target.copy()) {
+        try recover(target, backup)
+        fail why
+    }
+    try clear_stage(backup)
+}
+
+pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: own Receiver<bool>?) ! String {
+    var target = root.copy()
+    let parts = "dimensions/{namespace}/{path}".split("/")
+    for i in 0..parts.len() {
+        target = join(target.copy(), parts[i].copy())
+        if i + 1 < parts.len() {
+            let ok(some(Kind.Dir)) = kind(target.copy()) else fail "{target} is not a directory"
+            let ok(none) = kind(join(target.copy(), "calcite-world.dat")) else fail "nested dynamic world at {target}"
+        }
+    }
+    let name = "{namespace}:{path}"
+    try recover_world(root.copy(), name.copy(), target.copy())
+    try check_managed(target.copy())
+    let work = join(root.copy(), ".calcite-world-ops")
+    try directory(work.copy())
+    let snapshot = backup_for(root.copy(), name.copy(), "snapshot")
+    let snapshot_backup = backup_for(root.copy(), name.copy(), "snapshot-previous")
+    try recover(snapshot.copy(), snapshot_backup.copy())
+    let stage = join(work.copy(), "copy")
+    if op == DELETE {
+        let deleted = backup_for(root, name, "deleted")
+        try publish(target, deleted.copy())
+        try clear_stage(snapshot)
+        try clear_stage(deleted)
+        return
+    }
+    if op == SNAPSHOT {
+        try copy_world(target, stage.copy(), gate)
+        try replace_world(stage, snapshot, snapshot_backup)
+    } else {
+        assert(op == ROLLBACK)
+        try check_managed(snapshot.copy())
+        try copy_world(snapshot, stage.copy(), gate)
+        try replace_world(stage, target, backup_for(root, name, "previous"))
+    }
+}

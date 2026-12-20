@@ -7,7 +7,7 @@ description: Objects that exist only in packets, such as holograms, boss bars an
 
 A virtual object exists only in the packets some players are sent: blocks shown in place of the real ones, entities, floating text, boss bars and so on. The server keeps no block or entity for it, and only the players it's shown to see it.
 
-Fake blocks, fake entities, holograms, boss bars, sidebars, teams, tab entries, dialogs, cameras and per-player borders work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
+Fake blocks, fake entities, holograms, boss bars, sidebars, teams, tab entries, dialogs, cameras and per-player borders work. See the [kinds](#kinds) table. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
 
 ## Calls
 
@@ -28,6 +28,8 @@ One invocation (a handler, task or command) may make at most 16384 changes to it
 Every plugin's objects share one total of 128 MiB, so one plugin's objects can leave no room for another's. An object counts what a hot restart carries of it: 16 bytes for each fake block, a fake entity's or hologram's fields (the same bytes its 256 KiB limit counts), 16 bytes for each player it's shown to, and 32 bytes with its world's and plugin's names. A create, a show, or an update that makes an object take more fails with `denied` past the total, and the server logs a warning naming the plugin, at most once a minute for each plugin. A destroy, a hide, or an update that makes an object take less gives the room back.
 
 Opens chest menus (`minecraft:generic_9x1` through `minecraft:generic_9x6`), `minecraft:anvil`, and `minecraft:hopper`. Use the returned handle to fill slots during the opening callback. `inventory_click` provides a read-only snapshot. Clicks never move menu or player items; closing restores the cursor.
+
+In a virtual menu, `inventory_click` requires the current window and menu state. If a second click arrives with the state from before the first click, Calcite resends the contents and cursor without calling the handler again.
 
 A call's changes take effect when it returns, and the players are sent them at the end of the tick. Later calls in the same invocation already see them, so an object can be created, shown and destroyed in one command. If the invocation faults, none of its changes stand.
 

@@ -12,8 +12,8 @@ Calcite ships with a built-in profiler, an always-on lag spike recorder, live pe
 | Command | Level | What it shows |
 | --- | --- | --- |
 | `/tps` | 2 (gamemaster) | Rolling TPS (5s, 10s, 1m, 5m, 15m), 10s MSPT median/p95/max, process CPU, and RAM, plus plugins' time per tick when any are loaded |
-| `/mspt` | 2 (gamemaster) | Tick duration percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases, plugins' share of the tick, and the three slowest plugins |
-| `/health` | 2 (gamemaster) | Full health snapshot: TPS, MSPT, CPU, RAM, loaded and ticking chunks, entities, block entities, worker queues, recent spikes, and plugins loaded, disabled, their time per tick, faults, and heap |
+| `/mspt` | 2 (gamemaster) | Tick duration percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases, plugins' share of the tick, the three slowest plugins, and anti-xray's share of the tick when it's on |
+| `/health` | 2 (gamemaster) | Full health snapshot: TPS, MSPT, CPU, RAM, loaded and ticking chunks, entities, block entities, worker queues, recent spikes, plugins loaded, disabled, their time per tick, faults, and heap, and, when anti-xray is on, its layers, its time per tick on and off the tick thread, and its memory |
 | `/profile ...` | 3 (admin) | Built-in deep profiler and spike inspector (also under `/calcite profile ...`) |
 
 ## Built-in profiler
@@ -27,7 +27,7 @@ Start a recording in chat or the console:
 /profile stop --local
 ```
 
-While running, Calcite measures every tick phase per dimension (between ticks, scheduled tasks, datapack functions, block and fluid ticks, chunk ticking subphases, block events, entities, block entities, network, and persistence), every ticked entity type, every ticking block entity type, per-chunk spatial hotspots, datapack functions, and each plugin's time per handler.
+While running, Calcite measures every tick phase per dimension (between ticks, scheduled tasks, datapack functions, block and fluid ticks, chunk ticking subphases, block events, entities, block entities, network, and persistence), every ticked entity type, every ticking block entity type, per-chunk spatial hotspots, datapack functions, each plugin's time per handler, and anti-xray's time by part.
 
 When stopped:
 
@@ -46,6 +46,7 @@ Other `/profile` subcommands:
 | `/profile entities` | Live entity and active block entity counts by type and dimension |
 | `/profile chunks` | Densest loaded chunks with clickable `/tp` coordinates |
 | `/profile plugins` | Each plugin's time per tick, calls, mean and longest call, budget hits, faults, heap, and the handlers that took most of its time; while a profile runs, what each did since it started |
+| `/profile xray` | Anti-xray's time by part and where each part runs, what it counted, and its memory; while a profile runs, since it started, else since the server started |
 | `/profile monitor [ms\|stop]` | Streams slow ticks above `ms` (default 50) to chat or console (at most once per second) |
 
 Vanilla `/perf start|stop` uses the same scoped profiler, writing full hierarchical breakdowns into `server/profiling.txt` and `server/profile.json` inside `debug/profiling/*.zip` (which can be dropped directly onto `calcitemc.com/profile`).
@@ -64,6 +65,25 @@ A plugin's heap, which `/health`, `/profile plugins`, a profile's report and `ca
 - The console bar shows how many plugins are enabled and their time per tick.
 - With `enable-query`, the full query lists the plugins enabled and their versions, as Bukkit's does. `query-plugins=false` in `calcite.properties` lists none, as vanilla's does.
 - The management server answers `calcite:plugins` with each plugin's rows, worker stages included, and the management RPC methods it registered, as JSON. `rpc.discover` doesn't list it, so its document stays vanilla's.
+
+## Anti-xray
+
+When anti-xray is on, its time is measured always, whether or not a profile is running, in ten parts. Each part runs in one of three places, and only one of them can lag the server:
+
+| Where | Parts | Can it slow ticks? |
+| --- | --- | --- |
+| Tick thread | `rays` (line of sight's results taken back and told what changed), `sight` (hidden blocks shown as players come to see them), `far` (far sections shown), `keep` (reveal packets kept), `block_changes` (line of sight told of block changes), `repair` (hidden blocks a change uncovered sent, and fake ores it ended) | Yes. This time is inside the tick, mostly in the network and chunk phases |
+| Ray threads | `watch` (line of sight's rays), `reach` (its far sections) | No, they run beside the tick |
+| Chunk writers | `writer` (blocks hidden as chunk packets are written), `decoys` (the fake ores in them) | No, they run beside the tick, on the same threads that write every chunk packet |
+
+- `/mspt` shows anti-xray's share of the tick thread's work over 10s, 1m, and 5m, and its time per tick on the ray threads and chunk writers.
+- `/health` shows its layers, its time per tick over the last minute on each, and the memory it holds now, with a button for `/profile xray`.
+- A lag spike or a `/profile monitor` line names anti-xray and its slowest part when it took a tenth of that tick or more.
+- A profile's report has an `hide_ores` section: its mode and layers, its time on the tick thread in all, per tick, as a share of the ticks' work and in its slowest tick, its time on the ray threads and chunk writers, each part's time, ticks and longest, what it counted during the recording, and its memory now and at most since the server started. Its summary has `xray_ns`, `xray_share`, and `xray_off_tick_ns`, each tick its `xray_ns`, and each spike its `xray_ns`, `xray_part`, and `xray_part_ns`. The tree puts the parts that run in the network phase under it, as `hide_ores`.
+- What it counts: the chunks sent hiding blocks, the blocks they sent as another, and the fake ores they were sent with; line of sight's steps, the lines it tried, the steps cut short by its time budget, and its far sections' walks; the blocks it showed and hid again, the sections it showed at once, the block entities it sent, and their bytes; the changes it showed a tick late; and how often it answered a client asking after a block hidden from it, and how often that was capped.
+- Its memory: line of sight's watches and far sections, the terrain its rays read, the levels' reveal caches, and the chunk packets they keep, with the most each held, and how many blocks players were shown that their chunk hid.
+- With anti-xray off, none of this is measured or shown, and a profile has no `hide_ores` section.
+- No row names a player. The counts and times are totals.
 
 ## Replay profiling and A/B diffs
 

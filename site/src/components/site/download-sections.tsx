@@ -4,7 +4,7 @@
 // builds/changelogs, and the interactive setup builder so switching versions keeps all of them in
 // sync.
 
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { Downloads } from '@/components/site/downloads';
 import { Setup } from '@/components/site/setup/setup';
@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button';
 import { Disclosure } from '@/components/ui/feedback';
 import {
 	DEFAULT_RELEASE_LINE,
+	downloadVersionOptions,
 	mb,
 	targetAvailability,
 	releaseArchives,
@@ -170,11 +171,8 @@ export function DownloadSections({
 }) {
 	const { dict } = useLocale();
 	const d = dict.downloads;
-	const releaseLines: ReleaseLine[] = useMemo(
-		() => lines.map((l) => ({ version: l.version, tag: l.tag, latest: l.latest, kind: l.kind })),
-		[lines],
-	);
-	const defaultLine = lines[0];
+	const versions = downloadVersionOptions(lines);
+	const defaultLine = lines.find((line) => line.tag === versions[0]?.tag);
 	const [releaseTag, setReleaseTag] = useState<string>(defaultLine?.tag ?? DEFAULT_RELEASE_LINE.tag);
 	const [selectedTarget, setSelectedTarget] = useState<TargetId>('windows-x64');
 	const activeLine = lines.find((l) => l.tag === releaseTag) ?? defaultLine;
@@ -184,17 +182,14 @@ export function DownloadSections({
 	const latestBuild = activeLine?.builds[0] ?? null;
 	const n = latestBuild?.nightly ?? null;
 
-	const archives = useMemo(() => lines.length === 0 ? new Set<string>() : releaseArchives(latestBuild), [latestBuild, lines.length]);
-	const { sizes, available } = useMemo(() => {
-		const nextSizes: Partial<Record<TargetId, number>> = {};
-		const nextAvailable: TargetId[] = [];
-		for (const target of TARGET_LIST) {
-			const a = n?.assets.find((x) => x.name === target.file);
-			if (a) nextSizes[target.id] = a.size;
-			if (targetAvailability(target, archives) === 'available') nextAvailable.push(target.id);
-		}
-		return { sizes: nextSizes, available: nextAvailable };
-	}, [n, archives]);
+	const archives = lines.length === 0 ? new Set<string>() : releaseArchives(latestBuild);
+	const sizes: Partial<Record<TargetId, number>> = {};
+	const available: TargetId[] = [];
+	for (const target of TARGET_LIST) {
+		const a = n?.assets.find((x) => x.name === target.file);
+		if (a) sizes[target.id] = a.size;
+		if (targetAvailability(target, archives) === 'available') available.push(target.id);
+	}
 
 	const builds = activeLine?.builds ?? [];
 
@@ -208,7 +203,7 @@ export function DownloadSections({
 					archives={archives}
 					releaseKnown={latestBuild !== null}
 					release={release}
-					releaseLines={releaseLines}
+					versions={versions}
 					onReleaseChange={setReleaseTag}
 					onTargetChange={setSelectedTarget}
 				/>

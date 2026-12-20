@@ -121,12 +121,14 @@ export class ApiError extends Error {
 
 const API = '/api/v1';
 export const SIGN_IN = `${API}/sign-in`;
+export const signInTo = (returnTo: string) => `${SIGN_IN}?return_to=${encodeURIComponent(returnTo)}`;
 
 /** Call the API. Writes carry the session's form token, and a Blob body goes as the file's bytes
  *  rather than JSON. A non-2xx answer throws ApiError; a network failure throws the fetch's
  *  TypeError. */
 export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, token?: string, body?: unknown): Promise<T> {
 	const headers: Record<string, string> = {};
+	if (typeof document !== 'undefined' && document.documentElement.lang) headers['Accept-Language'] = document.documentElement.lang;
 	const file = body instanceof Blob;
 	if (method !== 'GET') {
 		headers['Content-Type'] = file ? 'application/octet-stream' : 'application/json';
@@ -146,14 +148,20 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: st
 	return value as T;
 }
 
-/** The signed-in session, or null when signed out (any answer but 200). */
-export async function session(): Promise<Session | null> {
+async function readSession(): Promise<Session | null> {
 	try {
 		return await api<Session>('GET', '/session');
 	} catch (e) {
 		if (e instanceof ApiError) return null;
 		throw e;
 	}
+}
+
+let sessionRequest: Promise<Session | null> | undefined;
+
+/** The signed-in session, or null when signed out (any answer but 200). */
+export function session(): Promise<Session | null> {
+	return (sessionRequest ??= readSession().finally(() => { sessionRequest = undefined; }));
 }
 
 /** Every pending release, following the pages to the end. */
@@ -170,6 +178,29 @@ export async function pending(): Promise<ReleaseDetails[]> {
 }
 
 export const decisions = () => api<{ decided: ReleaseDetails[] }>('GET', '/admin/decisions').then((r) => r.decided);
+
+export interface PendingMedia {
+	id: string;
+	sha256: string;
+	kind: 'icon' | 'gallery' | 'trailer';
+	alt: string;
+	url: string | null;
+}
+
+export async function pendingMedia(): Promise<PendingMedia[]> {
+	const out: PendingMedia[] = [];
+	let after: string | null = '';
+	for (let page = 0; after !== null && page < 100; page++) {
+		const q = after ? `?after=${encodeURIComponent(after)}&limit=100` : '?limit=100';
+		const r: { pending: PendingMedia[]; next: string | null } = await api('GET', `/admin/media${q}`);
+		out.push(...r.pending);
+		after = r.next;
+	}
+	return out;
+}
+
+export const decideMedia = (token: string, media: PendingMedia, decision: 'approve' | 'reject', reason?: string) =>
+	api<{ changed: true }>('POST', `/admin/media/${encodeURIComponent(media.sha256)}`, token, { id: media.id, decision, reason });
 
 export const decide = (token: string, sha256: string, body: { decision: 'approve' | 'reject'; official?: boolean; feedback?: string }) =>
 	api<{ changed: true }>('POST', `/admin/reviews/${encodeURIComponent(sha256)}`, token, body);
@@ -204,7 +235,9 @@ export function deliveryStatus(status: number | null, text: { failed: string; qu
 /** A Unix time in UTC, as "14 Dec 2026, 09:05 UTC" in the reader's language. */
 export function utc(intl: string, seconds: number): string {
 	const f = new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' });
-	return `${f.format(seconds * 1000)} UTC`;
+	// ICU versions disagree on the en-US separator (" at " or ", "). Keep the compact timestamp stable.
+	const stamp = f.format(seconds * 1000);
+	return `${intl === 'en-US' ? stamp.replace(' at ', ', ') : stamp} UTC`;
 }
 
 export const SHELVES_MAX = 12;
@@ -231,6 +264,7 @@ export function shelfProblems(shelves: Shelf[]): ShelfProblem[] {
 		else if (ids.has(s.id)) out.push({ kind: 'duplicateId', shelf, id: s.id });
 		ids.add(s.id);
 		for (const locale of LOCALES) {
+			if (locale === 'nb' && s.title.nb === undefined) continue;
 			const n = [...(s.title[locale] ?? '')].length;
 			if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', shelf, locale });
 		}
@@ -255,6 +289,7 @@ export type EventProblem =
 export function eventProblems(e: StoreEvent): EventProblem[] {
 	const out: EventProblem[] = [];
 	for (const locale of LOCALES) {
+		if (locale === 'nb' && e.title.nb === undefined) continue;
 		const n = [...(e.title[locale] ?? '')].length;
 		if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', locale });
 	}

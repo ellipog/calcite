@@ -50,7 +50,7 @@ export function WorldgenRace({
 			<div className="flex flex-wrap items-end justify-between gap-4">
 				<Segmented label={bc.threadsLabel} name="race-threads" options={THREADS.map(String)} value={String(n)} onChange={(v) => setN(+v)} />
 				<p className="font-mono text-xs leading-normal" aria-live="polite">
-					{th} · {tpl(bc.nextFastest, { x: lead.toFixed(2) })}
+					{th} · {tpl(bc.nextFastest, { x: lead.toLocaleString(intl, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) })}
 				</p>
 			</div>
 			<BarChart

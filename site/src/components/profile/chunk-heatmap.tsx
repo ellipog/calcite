@@ -5,6 +5,9 @@
 // and the chunk under it can be copied as a /tp.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLocale } from '@/components/locale-provider';
+import { t as tpl } from '@/lib/i18n/client-en';
+import { profileCharts } from '@/lib/i18n/profile-charts';
 import { shortId, type ProfileChunkRow } from '@/lib/profile-types';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/overlay';
@@ -23,6 +26,8 @@ const levelOf = (r: number) => (r >= 0.75 ? 4 : r >= 0.5 ? 3 : r >= 0.25 ? 2 : r
 const tpCommand = (c: { dim: string; x: number; z: number }) => `/execute in ${c.dim} run tp @s ${c.x * 16 + 8} 100 ${c.z * 16 + 8}`;
 
 export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; ticks: number }) {
+	const { locale } = useLocale();
+	const { label, number } = profileCharts(locale);
 	const toast = useToast();
 	const tickDiv = Math.max(1, ticks);
 	const dims = useMemo(() => [...new Set(chunks.map((c) => c.dim))], [chunks]);
@@ -73,10 +78,10 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 
 	const copyTp = (c: { dim: string; x: number; z: number }) => {
 		const cmd = tpCommand(c);
-		void navigator.clipboard.writeText(cmd).then(() => toast(`Copied ${cmd}`));
+		void navigator.clipboard.writeText(cmd).then(() => toast(`${label.copied} ${cmd}`));
 	};
 
-	if (chunks.length === 0) return <Empty>No chunk data in this profile.</Empty>;
+	if (chunks.length === 0) return <Empty>{label.emptyMap}</Empty>;
 
 	const cols = bounds.maxX - bounds.minX + 1;
 	const rows = bounds.maxZ - bounds.minZ + 1;
@@ -84,22 +89,22 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 	const pitch = cell + 1;
 	const every = Math.max(1, Math.ceil(30 / pitch));
 
-	const fmtVal = (v: number) => (metric === 'time' ? (v / 1e6 / tickDiv).toFixed(v / 1e6 / tickDiv >= 10 ? 1 : 2) : String(Math.round(v)));
-	const unit = metric === 'time' ? 'ms / tick' : metric === 'entities' ? 'entities' : 'block entities';
+	const fmtVal = (v: number) => (metric === 'time' ? number(v / 1e6 / tickDiv, v / 1e6 / tickDiv >= 10 ? 1 : 2) : number(v));
+	const unit = metric === 'time' ? 'ms / tick' : metric === 'entities' ? label.entities.toLowerCase() : label.blockEntities.toLowerCase();
 
 	const move = (dx: number, dz: number) => {
 		if (!at) return;
 		setCursor({ dim: activeDim, x: Math.min(bounds.maxX, Math.max(bounds.minX, at.x + dx)), z: Math.min(bounds.maxZ, Math.max(bounds.minZ, at.z + dz)) });
 	};
 
-	const msTick = (ns: number) => (ns / 1e6 / tickDiv).toFixed(2);
+	const msTick = (ns: number) => number(ns / 1e6 / tickDiv, 2);
 
 	return (
 		<div className="grid min-w-0 grid-cols-1 gap-6">
 			<div className="flex flex-wrap items-center justify-between gap-3">
 				{dims.length > 1 ? (
 					<Seg
-						label="Dimension"
+						label={label.dimension}
 						value={activeDim}
 						onChange={(d) => {
 							setDim(d);
@@ -111,16 +116,16 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 					<span className="font-mono text-[12px]">{shortId(activeDim)}</span>
 				)}
 				<Seg
-					label="Measure"
+					label={label.measure}
 					value={metric}
 					onChange={(m) => {
 						setMetric(m);
 						setCursor(null);
 					}}
 					options={[
-						{ value: 'time', label: 'Tick time' },
-						{ value: 'entities', label: 'Entities' },
-						{ value: 'be', label: 'Block entities' },
+						{ value: 'time', label: label.tickTime },
+						{ value: 'entities', label: label.entities },
+						{ value: 'be', label: label.blockEntities },
 					]}
 				/>
 			</div>
@@ -132,7 +137,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 							<div
 								role="group"
 								tabIndex={0}
-								aria-label={`Chunk map of ${shortId(activeDim)}, X ${bounds.minX} to ${bounds.maxX}, Z ${bounds.minZ} to ${bounds.maxZ}. Arrow keys move the cursor.`}
+								aria-label={tpl(label.map, { dim: shortId(activeDim), minX: coord(bounds.minX), maxX: coord(bounds.maxX), minZ: coord(bounds.minZ), maxZ: coord(bounds.maxZ) })}
 								onKeyDown={(e) => {
 									const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
 									if (d) {
@@ -188,7 +193,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 												key={k}
 												type="button"
 												tabIndex={-1}
-												aria-label={`Chunk ${cx}, ${cz}: ${fmtVal(v)} ${unit}`}
+												aria-label={`Chunk ${coord(cx)}, ${coord(cz)}, ${fmtVal(v)} ${unit}`}
 												onClick={() => setCursor({ dim: activeDim, x: cx, z: cz })}
 												onPointerMove={(e) => {
 													const b = e.currentTarget.getBoundingClientRect();
@@ -214,18 +219,18 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 									<span className="pl-1.5 tabular-nums">{fmtVal(bounds.maxVal)}</span>
 								</span>
 								<span className="inline-flex items-center gap-1.5 pb-[3px]">
-									<i className="block size-0.5 bg-ink" /> none
+									<i className="block size-0.5 bg-ink" /> {label.none}
 								</span>
 							</div>
 							<span className="leading-[1.5]">
-								1 cell = 1 chunk, north up
-								{bounds.outside > 0 && <>, {bounds.outside} more out of frame (listed)</>}
+								{label.scale}
+								{bounds.outside > 0 && <>, {tpl(label.outside, { n: number(bounds.outside) })}</>}
 							</span>
 						</figcaption>
 					</figure>
 
 					{at && (
-						<section aria-label="Chunk under the cursor" className="grid min-w-0 grid-cols-1 gap-4 border border-ink p-4 sm:p-5">
+						<section aria-label={label.selected} className="grid min-w-0 grid-cols-1 gap-4 border border-ink p-4 sm:p-5">
 							<div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
 								<div className="flex items-baseline gap-3">
 									<span className="label">Chunk</span>
@@ -234,16 +239,16 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 									</b>
 								</div>
 								<span className="font-mono text-[12px] tabular-nums">
-									{shortId(at.dim)} · blocks {coord(at.x * 16)}..{coord(at.x * 16 + 15)}, {coord(at.z * 16)}..{coord(at.z * 16 + 15)}
+									{shortId(at.dim)} · {label.blocks} {coord(at.x * 16)}..{coord(at.x * 16 + 15)}, {coord(at.z * 16)}..{coord(at.z * 16 + 15)}
 								</span>
 							</div>
 							{active ? (
 								<div className="grid gap-1.5 font-mono text-[13px]">
-									<TipRow strong k="Total" v={`${msTick(active.total_ns)} ms / tick`} />
+									<TipRow strong k={label.total} v={`${msTick(active.total_ns)} ms / tick`} />
 									{(
 										[
-											['Entities', active.entities_ns, `${active.entities}`],
-											['Block entities', active.be_ns, `${active.block_entities}`],
+											[label.entities, active.entities_ns, number(active.entities)],
+											[label.blockEntities, active.be_ns, number(active.block_entities)],
 											['Chunk', active.chunk_ns, ''],
 										] as const
 									).map(([k, ns, n]) => (
@@ -258,12 +263,12 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 									))}
 								</div>
 							) : (
-								<p className="font-mono text-[13px]">Nothing ticked here.</p>
+								<p className="font-mono text-[13px]">{label.inactive}</p>
 							)}
 							<div className="flex flex-wrap items-stretch gap-2">
 								<code className="min-w-0 flex-1 truncate rule px-3 py-2 font-mono text-[12px] leading-[1.5]">{tpCommand(at)}</code>
 								<Button size="sm" variant="primary" onClick={() => copyTp(at)}>
-									Copy /tp
+									{label.copyTp}
 								</Button>
 							</div>
 						</section>
@@ -271,7 +276,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 				</div>
 
 				<DataTable
-					cols={[{ label: 'Chunk' }, { label: 'ms / tick', num: true }, { label: 'Entities', num: true }, { label: 'Block ent.', num: true }, { label: '', num: true }]}
+					cols={[{ label: 'Chunk' }, { label: 'ms / tick', num: true }, { label: label.entities, num: true }, { label: label.shortBlockEntities, num: true }, { label: '', num: true }]}
 					picked={active ? `${active.x},${active.z}` : null}
 					onRow={(key) => {
 						const [x, z] = key.split(',').map(Number);
@@ -284,8 +289,8 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 								{coord(c.x)}, {coord(c.z)}
 							</span>,
 							<Meter key="m" value={c.total_ns} max={dimChunks.reduce((a, b) => Math.max(a, b.total_ns), 1)} label={msTick(c.total_ns)} />,
-							c.entities,
-							c.block_entities,
+							number(c.entities),
+							number(c.block_entities),
 							<button
 								key="tp"
 								type="button"
@@ -308,9 +313,9 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 						Chunk {coord(hover.c.x)}, {coord(hover.c.z)}
 					</b>
 					<div className="grid gap-1">
-						<TipRow strong k="Total" v={`${msTick(hover.c.total_ns)} ms`} />
-						<TipRow k="Entities" v={`${hover.c.entities} · ${msTick(hover.c.entities_ns)} ms`} />
-						<TipRow k="Block entities" v={`${hover.c.block_entities} · ${msTick(hover.c.be_ns)} ms`} />
+						<TipRow strong k={label.total} v={`${msTick(hover.c.total_ns)} ms`} />
+						<TipRow k={label.entities} v={`${number(hover.c.entities)} · ${msTick(hover.c.entities_ns)} ms`} />
+						<TipRow k={label.blockEntities} v={`${number(hover.c.block_entities)} · ${msTick(hover.c.be_ns)} ms`} />
 					</div>
 				</FloatTip>
 			)}

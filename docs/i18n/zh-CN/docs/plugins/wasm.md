@@ -89,14 +89,14 @@ plugin.wasm
 | --- | --- |
 | 单独的 `.wasm`，或唯一构建为 `plugin.wasm` 的包 | 以 WASM 运行 |
 | `plugin.wasm`，以及只针对其他系统的原生构建 | 以 WASM 运行 |
-| `plugin.wasm`，以及针对服务器操作系统和 CPU 的原生构建 | ID 在 `trusted-plugins` 中时以原生方式运行。否则会被拒绝，除非 `wasm-plugins` 列出了它或为 `*` |
+| `plugin.wasm`，以及针对服务器操作系统和 CPU 的原生构建 | 已列入 `trusted-plugins` 时优先运行原生构建，否则默认运行 WASM。开启 `require-trusted-plugins=true` 后会拒绝未列入的包，除非由 `wasm-plugins` 选择 WASM |
 | `plugin.wasm`，且 ID 在 `wasm-plugins` 中，或 `wasm-plugins=*` | 无论是否受信任，都以 WASM 运行 |
 
 `trusted-plugins` 和 `wasm-plugins` 的说明见 [配置指南](../guide/configuration.md#plugins)。
 
 ## 能力
 
-WASM 插件在 `plugin.toml` 中申请能力，并按与原生插件相同的规则获得：申请即授予的能力，加上 `plugins/capabilities.toml` 授予的能力（见 [功能与能力](../../plugins/api/HOST_API.md#features-and-capabilities)）。`trusted-plugins` 中的 ID 会获得它申请的所有能力，`session_op` 除外，在 WASM 上与原生相同。
+WASM 插件在 `plugin.toml` 中申请能力，并按与原生插件相同的规则获得：申请即授予的能力，加上 `plugins/capabilities.toml` 授予的能力（见 [功能与能力](../../plugins/api/HOST_API.md#features-and-capabilities)）。`trusted-plugins` 中的 ID 会获得它申请的所有能力，`session_op`、`mine_as_player` 和 `protect_mining` 除外，在 WASM 上与原生相同。
 
 ## Wasmtime
 

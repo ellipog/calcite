@@ -27,8 +27,9 @@ import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, remove_dir_all, 
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import test.play.{permission_adoption, permission_commands}
+import test.play.{permission_adoption, permission_commands, typed_border_commands}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.pos.{BlockPos}
 
 fn sdk_provider() -> String {
@@ -45,6 +46,7 @@ pub struct Policy {
     refresh: Refresh
     announce: Announce
     console: Console
+    shrink_border: ShrinkBorder
     reject: Reject
     preprocess: Preprocess
     teleporting: Teleporting
@@ -64,7 +66,7 @@ pub fn preprocess(token: u64, event: Event) ! AbiError {
         let ctx = RegionCtx { token: token }
         if line == "say hook-player-original" {
             try ctx.event_set_field("command", to_bytes(Tag.String("say hook-player-rewritten")))
-        } else if line == "say hook-player-cancel" {
+        } else if line == "say hook-player-cancel" or line == "whitelist add Steve" {
             try Event.cancel(ctx, true)
         }
     }
@@ -105,6 +107,13 @@ pub fn reject(ctx: GlobalCtx) ! Text {
     }
 }
 
+@command("shrink_border")
+pub fn shrink_border(ctx: GlobalCtx) ! Text {
+    if let err(e) = ctx.command_run_console("execute in minecraft:the_nether run worldborder set 40 2s") {
+        fail Text.plain("border: {e.code}")
+    }
+}
+
 @on("player_join")
 pub fn refresh(ctx: RegionCtx, _e: Event) ! AbiError {
     // The pinned fixture grants the claim to ranks instead.
@@ -130,6 +139,94 @@ pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
     return if input[8..] == String("minecraft.command.give").to_bytes() { [1u8] } else { [0u8] }
 }
 "#)
+}
+
+const ARENA_BORDER: str = #"
+import calcite.{GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_MISSING_CAPABILITY, STATUS_UNSUPPORTED}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "arena_border")
+pub struct ArenaBorder {
+    shrink: Shrink
+    probe: Probe
+    discard: Discard
+}
+
+@command("shrink")
+pub fn shrink(ctx: GlobalCtx) -> Text {
+    let world = ctx.world_by_name("minecraft:the_nether")!
+    let overworld = ctx.world_by_name("minecraft:overworld")!
+    let err(no_console) = ctx.command_run_console("say forbidden") else panic("console granted")
+    assert(no_console.code == STATUS_MISSING_CAPABILITY)
+    let err(invalid) = ctx.world_set_border_size(world, 0.0, 40) else panic("invalid diameter accepted")
+    assert(invalid.code == STATUS_BAD_ARGUMENT)
+    let err(no_weather) = ctx.world_set_weather(world, 1, 1200) else panic("weather accepted in the Nether")
+    assert(no_weather.code == STATUS_UNSUPPORTED)
+    let err(bad_difficulty) = ctx.world_set_difficulty(world, 4) else panic("invalid difficulty accepted")
+    assert(bad_difficulty.code == STATUS_BAD_ARGUMENT)
+    ctx.world_set_pvp(world, false)!
+    ctx.world_set_spawning(world, false)!
+    ctx.world_set_difficulty(world, 3)!
+    ctx.world_set_time(overworld, 6000)!
+    ctx.world_set_weather(overworld, 2, 1200)!
+    ctx.world_set_border_center(world, 8.0, -4.0)!
+    ctx.world_set_border_size(world, 40.0, 40)!
+    let queued = ctx.world_border(world)!
+    assert(queued.diameter == 100.0 and queued.target == 40.0 and queued.remaining_ticks == 40)
+    assert(queued.center_x == 8.0 and queued.center_z == -4.0)
+    return Text.plain("queued")
+}
+
+@command("probe")
+pub fn probe(ctx: GlobalCtx) -> Text {
+    let b = ctx.world_border(ctx.world_by_name("minecraft:the_nether")!)!
+    return Text.plain("{i32.saturate(b.center_x)} {i32.saturate(b.center_z)} {i32.saturate(b.diameter)} {i32.saturate(b.target)} {b.remaining_ticks}")
+}
+
+@command("discard")
+pub fn discard(ctx: GlobalCtx) -> Text {
+    let world = ctx.world_by_name("minecraft:the_nether")!
+    ctx.world_set_border_size(world, 10.0, 0)!
+    ctx.world_set_difficulty(world, 0)!
+    panic("discard border")
+}
+"#
+
+fn typed_border(dir: String, wasm: bool) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), trusted: ["arena_border"] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    let host = PluginHost.start(settings, [])
+    let runtime = if wasm { "wasm" } else { "native" }
+    assert(host.load_order == [String("arena_border")] and host.plugins[0].runtime == runtime)
+    typed_border_commands(host, join(dir, "world"))
+    println("ok typed border ({runtime})")
+}
+
+fn typed_border_fixtures(prebuilt: String?, publish: String?) {
+    let folder = if let root = prebuilt { some(join(root, "typed-border")) } else { none }
+    for runtime in fixture_runtimes(folder.copy(), "CALCITE_BUILD_PERMISSION_FIXTURES", ["arena_border"]) {
+        let wasm = runtime == "wasm"
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = folder {
+            copy_dir_all(join(root.copy(), String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "arena_border", String(ARENA_BORDER), #""commands", "world_write""#, wasm))
+        }
+        if let root = publish {
+            copy_dir_all(plugins, join(root.copy(), "typed-border/{runtime}"))!
+        } else {
+            // Native libraries stay mapped until process exit on Windows.
+            var child = Command.new(current_exe()).arg("plugin_command_permissions").env("CALCITE_TYPED_BORDER_DIR", dir.copy())
+            if wasm { child = child.env("CALCITE_TYPED_BORDER_WASM", "1") }
+            let result = child.output()!
+            assert(result.status.success(), "{result.text()}{result.error_text()}")
+            print(result.text())
+        }
+        remove_dir_all(dir)!
+    }
 }
 
 fn events_only() -> String {
@@ -199,6 +296,11 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     var key = List<u8>()
     for i in 12..input.len() { key.push(input[i]) }
     let name = String.from_utf8(key) else return -2
+    if name == "minecraft.command.whitelist.add" {
+        var mode: u32 = 0
+        if abi.player_game_mode(ctx, player, mut mode) < 0 { return -4 }
+        return abi.invocation_output(ctx, [if mode == 0 { 1u8 } else { 0u8 }])
+    }
     if name == "minecraft.command.gamemode.creative" {
         var uuid = List<u8>()
         var location = List<u8>()
@@ -302,6 +404,36 @@ fn parsing(host: mut PluginHost) {
     access.begin(host, subject)
     assert(access.scan(mut host, index, false)!.ready, "unfinished tree retried")
     assert(host.plugins[owner].guard.calls > calls, "new tick rechecks unchanged subject")
+    // Background whitelist notices must leave the rest of the tick to player commands.
+    host.new_tick()
+    _ = host.plugins[owner].guard.settle("work", Budget.Tick, false, i64(budget), some(0), none, u64.wrap(budget) * 500000)
+    let prior = host.plugins[owner].guard.calls
+    var notice = Decisions { level: 3 }
+    notice.resolve(mut host, subject, index, ["whitelist"], polling: true)
+    assert(not notice.ready and host.plugins[owner].guard.calls == prior, "notice spent the player's command budget")
+    notice.resolve(mut host, subject, index, ["whitelist"])
+    assert(notice.ready and host.plugins[owner].guard.calls > prior, "the same player command should still resolve")
+    // Project only the requested child, and re-evaluate it for the new subject.
+    let approval = String("whitelist add .Guest#0123456789abcdef")
+    for mode in [0, 1] {
+        host.new_tick()
+        var viewer = subject.copy()
+        viewer.mode = u32.wrap(mode)
+        let level: i32 = if mode == 0 { 0 } else { 4 }
+        var vote = Decisions { level: level }
+        vote.resolve(mut host, viewer, index, ["whitelist"], polling: true)
+        assert(vote.ready, "incomplete notice permissions")
+        var projected = full_tree()
+        vote.apply(mut projected)
+        if mode == 0 {
+            if let err(_) = parse_in(projected, approval.copy(), 0, types) { panic("missing child grant") }
+            if let ok(_) = parse_in(projected, "whitelist remove .Guest", 0, types) { panic("grant leaked to remove") }
+        } else {
+            if let ok(_) = parse_in(projected, approval.copy(), 4, types) { panic("operator ignored child denial") }
+            if let err(_) = parse_in(projected, "whitelist remove .Guest", 4, types) { panic("denial leaked to remove") }
+        }
+    }
+    host.new_tick()
     var permissions = Decisions()
     permissions.resolve(mut host, subject, index)
     permissions.apply(mut t)
@@ -457,12 +589,17 @@ fn dynamic_defaults() {
 
 pub fn main() {
     dynamic_defaults()
+    if let dir = variable("CALCITE_TYPED_BORDER_DIR") {
+        typed_border(dir, variable("CALCITE_TYPED_BORDER_WASM") != none)
+        return
+    }
     if let dir = variable("CALCITE_PERMISSION_NATIVE_DIR") {
         exercise(dir, false, variable("CALCITE_PERMISSION_PINNED") != none)
         return
     }
     let prebuilt = variable("CALCITE_PERMISSION_FIXTURES")
     let publish = variable("CALCITE_BUILD_PERMISSION_FIXTURES")
+    typed_border_fixtures(prebuilt.copy(), publish.copy())
     for wasm in [false, true] {
         let kind = if wasm { String("wasm") } else { String("native") }
         if let root = prebuilt {

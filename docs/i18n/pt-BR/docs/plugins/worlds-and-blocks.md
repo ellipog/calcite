@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define blocos nas chamadas de região que não são de um provedor de [IA de mobs](providers.md#mob-ai), de [combate](providers.md#combat) ou de [regras de blocos](providers.md#block-rules). Uma [verificação de permissão](providers.md#permission-checks) não faz nenhuma das duas coisas, e ali essas chamadas retornam `wrong_phase`. Todas as outras chamadas de bloco, chunk, som e partícula retornam `unsupported`.
+O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define blocos nas chamadas de região que não são de um provedor de [IA de mobs](providers.md#mob-ai), de [combate](providers.md#combat) ou de [regras de blocos](providers.md#block-rules). Uma [verificação de permissão](providers.md#permission-checks) não faz nenhuma das duas coisas, e ali essas chamadas retornam `wrong_phase`.
 
 ## Mundos {#worlds}
 
@@ -45,11 +45,21 @@ O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define b
 | `world_open_state(world)` | Retorna `pending`, `ready` ou `failed`. O mundo é publicado no primeiro limite de tick após a abertura bem-sucedida; antes disso, não pode ser encontrado pelo nome. O identificador pode continuar pendente após o próximo tick enquanto a abertura é preparada. | `stale_handle` |
 | `world_unload(world, save)` | Descarrega um mundo que o plugin criou. Recusa a operação se houver algum jogador no mundo, sem movê-lo. Teletransporte os jogadores para fora e tente novamente. Só informa sucesso após persistir as gravações de forma durável. Exige `dynamic_worlds`. Passe `true` em `save` e repita a chamada para consultar o resultado após `pending`. | `conflict` se houver jogadores ou trabalho pendente. |
 
-Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador a conceder em `plugins/capabilities.toml`. Um plugin confiável a recebe ao pedir. O registro de entradas guarda os resultados de abertura e descarregamento. A reprodução usa esses resultados sem abrir o armazenamento nem gravar alterações. Com `rescue-journal=true` (o padrão), ambas as chamadas retornam `unsupported` porque a recuperação não cobre o armazenamento dos mundos dinâmicos. Consulte o motivo com `last_error`; o servidor também o registra na primeira chamada recusada do plugin.
+Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador a conceder em `plugins/capabilities.toml`. Um plugin confiável a recebe ao pedir. O registro de entradas guarda os resultados de abertura e descarregamento. A reprodução usa esses resultados sem abrir o armazenamento nem gravar alterações. Com `rescue-journal=true` (o padrão), o servidor registra os mundos Anvil dinâmicos no diário de recuperação e recupera o armazenamento antes que os plugins possam reabri-los.
 
 `storage_claim(target, format)` registra, no carregamento, uma oferta de armazenamento com nome e versão de formato diferente de zero. `anvil` e `memory` são nomes reservados. A seleção negociada de provedores continua desativada; registrar uma oferta não abre o armazenamento.
 
 No callback de um provedor fixado, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove` e `storage_file_sync` usam o identificador opaco da solicitação de abertura. Só funcionam no worker de armazenamento com o identificador ativo da instância. Os nomes são relativos ao diretório do armazenamento e seguem as regras da sandbox de arquivos do plugin.
+
+Para clonar um modelo, configure `world-templates` em `calcite.properties` com um diretório absoluto ou relativo ao universo do servidor. Coloque um mundo Anvil fechado em uma subpasta e passe o nome dela como a string NBT opcional `source` para `world_create`. Use letras ASCII minúsculas, dígitos, `_` e `-`. O Calcite copia `region`, `entities`, `poi` e `data` fora do tick e publica o mundo na barreira. Se o destino já existir, ele é reaberto sem ser sobrescrito. `level.dat` e os arquivos de jogadores não são copiados; as configurações de criação definem a dimensão e o gerador.
+
+`world_snapshot(world)` salva e descarrega um mundo vazio e substitui seu único snapshot. `world_rollback(world)` descarrega o mundo e restaura o snapshot. `world_delete(world)` descarrega e exclui a instância e o snapshot, sem alterar o modelo. Essas operações exigem um mundo Anvil dinâmico e `rescue-journal=false`. Só podem ser realizadas em mundos que o servidor criou do zero ou clonou de um modelo. Repita a chamada após `pending`. Uma pasta preexistente sem a marca de propriedade do servidor retorna `conflict`. Também ocorre `conflict` se houver jogadores ou trabalho pendente; ninguém é movido. Após fechar o mundo, reabra-o pelo nome com `world_create` para obter um novo identificador. A reprodução usa os resultados registrados sem realizar operações de arquivo.
+
+## Bordas reais do mundo {#real-world-borders}
+
+Em um contexto global, use `world_border(world)` para ler o centro, os diâmetros atual e alvo e os ticks restantes da borda real. Com `world_write`, use `world_set_border_center(world, x, z)` e `world_set_border_size(world, diameter, ticks)`. Para reduzir a borda para 40 blocos em 30 segundos, passe `40.0, 600`; use zero ticks para mudar o tamanho imediatamente. Nenhuma chamada precisa de `console`. As funções validam e enfileiram a mudança, aplicada na barreira do tick após uma chamada bem-sucedida e descartada se a chamada falhar. Apenas esse mundo muda. Ao contrário da borda virtual, a real afeta o jogo.
+
+Com `world_write`, um plugin global também pode alterar o PvP (`world_set_pvp`), a regra de geração de criaturas (`world_set_spawning`), a dificuldade (`world_set_difficulty`), o relógio padrão (`world_set_time`) e o clima (`world_set_weather`) do mundo selecionado. As mudanças também são aplicadas na barreira do tick após uma chamada bem-sucedida.
 
 ## Blocos {#blocks}
 
@@ -61,8 +71,8 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_set(world, pos, state, flags)` | Define o estado de bloco em uma posição, como o `setBlock` do vanilla faz com `flags`, depois que a chamada dá certo. Veja [Quando os blocos são definidos](#when-blocks-are-set). | `bad_argument` para uma posição acima ou abaixo do mundo, um estado que não existe ou uma flag desconhecida. `out_of_region` para outro mundo ou uma posição fora da região que chama. `not_found` onde o chunk dela não está totalmente carregado. `budget_exceeded` ao passar de 32.768 blocos em uma chamada, contando os dos serviços dela. `stale_handle` para um mundo que não está carregado. `wrong_phase` em uma chamada `mob_ai`, `combat` ou `block_rules` ou na chamada de um provedor de permissões. |
 | `blocks_read(world, box)` | Todos os estados em um `BlockBox`, incluindo os dois cantos, como `u32`s little-endian na ordem Y, depois Z, depois X, então X muda mais rápido. No máximo 4.096 blocos, como um cubo de 16 por 16 por 16. Cada bloco como `block_get` o lê. | `bad_argument` para mais de 4.096 blocos ou um lado invertido. `out_of_region` para outro mundo ou uma caixa que alcança um chunk fora da região que chama. `not_found`, sem ler nada, onde um chunk da caixa não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
 | `blocks_write(world, box, states, flags)` | Define todos os estados em uma caixa, na mesma ordem, cada um como `block_set` o define. No máximo 4.096 blocos. | `bad_argument` para mais de 4.096 blocos, um lado invertido ou estados que não têm 4 bytes por bloco. Qualquer recusa que `block_set` daria a um dos blocos recusa a caixa inteira, e nada é definido. |
-| `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `unsupported`. |
-| `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `unsupported`. |
+| `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `out_of_region`, `not_found`. |
+| `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`, `not_found`. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
 
 ## Quando os blocos são definidos {#when-blocks-are-set}
@@ -71,19 +81,21 @@ As escritas de uma chamada não são definidas enquanto ela roda. O host confere
 
 Os blocos são definidos quando termina o passo que fez a chamada. Um passo é um comando, um pacote e os eventos que ele dispara, a resposta a uma sugestão, a saída de um jogador, ou o tick de um bloco ou de uma entidade. A entrada de um jogador é um passo próprio quando entra no jogo. Um tick roda os callbacks dos jogadores em três passos, nesta ordem: a E/S concluída, as mensagens entregues quando o tick começa, as entradas cujos callbacks ainda não rodaram e o `tick_start`; o tick global com suas mensagens e tarefas globais; e depois as demais mensagens e tarefas que vencem nesse tick. Um passo posterior vê os blocos definidos por um anterior, mas uma tarefa não vê os blocos definidos por outra tarefa que vence no mesmo passo. Os blocos são definidos na ordem em que as chamadas os fizeram, depois do que o passo enfileirou antes deles. O que definir os blocos dispara vem em seguida, rodada a rodada: atualizações de vizinhos, callbacks de blocos e as escritas que eles fazem. Uma cadeia com mais de 512 rodadas para aí, e o servidor registra quantos blocos pulou. Definir um bloco e o callback que ele dispara ocupam uma rodada cada, então um callback que define um bloco que o chama de novo se repete umas 256 vezes.
 
+Os handlers de `tick_end` formam um passo separado após o processamento dos mundos e das conexões. As escritas na fila são aplicadas juntas quando o handler global termina.
+
 Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas dela: `block_get` logo depois de `block_set` dá o estado antigo. O host não consegue mostrar uma escrita antes de defini-la, porque o que o `setBlock` deixa pode ser diferente do estado pedido. Areia definida no ar cai, uma tocha sem nada embaixo se solta, e o `onPlace` de um bloco pode mudá-lo. Definir os blocos só depois que a chamada dá certo também faz uma chamada que falha no meio deixar o mundo como estava.
 
 ## Chunks {#chunks}
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Os estados e biomas de uma seção inteira, como uma `ChunkSection`. | `unsupported`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `unsupported`. |
-| `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para ler o NBT dele. | `unsupported`. |
-| `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `unsupported`. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Os estados e biomas de uma seção inteira, como uma `ChunkSection`. | `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para ler o NBT dele. | `out_of_region`, `not_found`. |
+| `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `out_of_region`, `not_found`. |
 
 `player_play_sound` e `player_particles` enviam só ao jogador escolhido, sem verificar a distância no servidor. As duas funções de partículas só aceitam tipos sem opções.
 
-Ainda não estão no host: `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
+As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador do chunk pode ser guardado entre chamadas. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.
 
 Referência (em inglês): [world](../../../../../docs/plugins/api/world.md), [block](../../../../../docs/plugins/api/block.md).

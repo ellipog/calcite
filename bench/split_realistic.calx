@@ -15,7 +15,13 @@ const PORT: usize = 25687
 const SEED: i64 = 84756
 const WARMUP: f64 = 20.0
 const SAMPLE_TICKS: i64 = 200
-const MODES: [(str, usize); 5] = [("whole", 4), ("split-1", 1), ("split-2", 2), ("split-4", 4), ("split-8-shared", 8)]
+const MODES: [(str, usize); 6] = [("whole", 4), ("split-1", 1), ("split-2", 2), ("split-4", 4), ("split-8-shared", 8), ("split-16", 16)]
+
+fn cpu_list(pool: usize, server: bool) -> String {
+    if pool == 8 { return variable("CALCITE_REALISTIC_SHARED_CPUS") ?? String("0-7") }
+    return if server { variable("CALCITE_REALISTIC_SERVER_CPUS") ?? String("0-3") }
+    else { variable("CALCITE_REALISTIC_BOT_CPUS") ?? String("4-7") }
+}
 
 fn bot_count() -> usize {
     let count = if let value = variable("CALCITE_REALISTIC_BOTS") { usize.parse(value)! } else { BOTS }
@@ -85,8 +91,7 @@ fn properties(dir: String, recording: bool, fixture: bool = false) {
 }
 
 fn start(binary: String, dir: String, pool: usize, split: bool, recording: bool) -> Child {
-    let cpus = if pool == 8 { "0-7" } else { "0-3" }
-    var cmd = Command.new("/usr/bin/taskset").args(["-c", String(cpus), binary.copy(), "--nogui"]).env("CALCITE_BENCH_POOL", "{pool}")
+    var cmd = Command.new("/usr/bin/taskset").args(["-c", cpu_list(pool, true), binary.copy(), "--nogui"]).env("CALCITE_BENCH_POOL", "{pool}")
     if split { cmd = cmd.args(["--live-region-actors"]) }
     if recording { cmd = cmd.env("CALCITE_LOCKSTEP_PACKETS", "recorded.packets").env("CALCITE_LOCKSTEP_POOL", "{pool}") }
     return cmd.dir(dir).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this().spawn()!
@@ -173,10 +178,9 @@ fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize,
     let file = "{dir}/console.txt"
     let server = start(binary, dir.copy(), pool, split, record)
     _ = log_until(server, file.copy(), "Done (")
-    let cpu = if pool == 8 { "0-7" } else { "4-7" }
     let swarm_log = "{dir}/swarm.txt"
     let count = bot_count()
-    var bots = Command.new("/usr/bin/taskset").args(["-c", String(cpu), swarm.copy(), "{PORT}", "{count}", "40", "600", "{VIEW}", "--walk-at-once", "--roam=16", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
+    var bots = Command.new("/usr/bin/taskset").args(["-c", cpu_list(pool, false), swarm.copy(), "{PORT}", "{count}", "40", "600", "{VIEW}", "--walk-at-once", "--roam=16", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
     _ = log_until(server, file.copy(), "logged in with entity id", count)
     for i in 0..count {
         send(server, "tp bot{i} {center(i % 8)}.5 128 128.5")
@@ -206,9 +210,10 @@ fn timing(out: String, fixture: String, binary: String, swarm: String, rounds: u
     make_dir_all(out.copy())!
     let csv = "{out}/timings.csv"
     write_text(csv.copy(), "round,mode,mean,p50,p95,p99\n")!
+    let mode_count = if variable("CALCITE_REALISTIC_SPLIT_16") == some(String("1")) { MODES.len() } else { MODES.len() - 1 }
     for round in 0..rounds {
-        for i in 0..MODES.len() {
-            let (mode, pool) = MODES[(round + i) % MODES.len()]
+        for i in 0..mode_count {
+            let (mode, pool) = MODES[(round + i) % mode_count]
             let dir = "{out}/round-{round + 1}-{mode}"
             println("round={round + 1} mode={mode}")
             flush()
@@ -253,7 +258,7 @@ fn replay(dir: String, binary: String, pool: usize, split: bool) {
 
 pub fn main() {
     let argv = args()
-    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] | profile OUT FIXTURE BENCH_SERVER SWARM | parity OUT FIXTURE BENCH_SERVER SWARM SERVER")
+    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] | smoke OUT FIXTURE BENCH_SERVER SWARM MODE | profile OUT FIXTURE BENCH_SERVER SWARM | parity OUT FIXTURE BENCH_SERVER SWARM SERVER")
     let out = absolute(argv[1])!
     assert(not exists(out.copy()), "{out} already exists")
     if argv[0] == "prepare" {
@@ -269,6 +274,15 @@ pub fn main() {
     let swarm = absolute(argv[4])!
     if argv[0] == "run" {
         timing(out, fixture, binary, swarm, if argv.len() == 6 { usize.parse(argv[5])! } else { 5 })
+    } else if argv[0] == "smoke" {
+        assert(argv.len() == 6, "smoke requires one timing mode as its last argument")
+        for (mode, pool) in MODES {
+            if argv[5] == mode {
+                println(leg(out, fixture, binary, swarm, pool, mode != "whole", false, false))
+                return
+            }
+        }
+        panic("unknown timing mode: {argv[5]}")
     } else if argv[0] == "profile" {
         for (mode, split) in [("whole", false), ("split-4", true)] {
             _ = leg("{out}/{mode}", fixture, binary, swarm, 4, split, true, false)
