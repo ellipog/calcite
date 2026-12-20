@@ -70,6 +70,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_CONTAINER_CL
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
+import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
 import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
@@ -336,7 +337,7 @@ import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, tabl
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
 import world.tickets.{Ticket, TicketStorage, TicketType, saved_id as tickets_id}
-import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, saved_id as weather_id}
+import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, Weather, WeatherEvent, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, saved_id as weather_id}
 import world.flat.{SURFACE_Y}
 import world.brewing.{brewing_data, potions_match}
 import world.furnace.{furnace_data, furnace_slots, input_set}
@@ -18328,17 +18329,8 @@ impl Network {
             self.world.dims[d].border.tick()
         }
         if runs and self.world.dims[d].weathered {
-            var random = self.levels[d].lend_random()
             let local = self.world.dims[d].weather_override != none
-            let events = if let weather = self.world.dims[d].weather_override.take() {
-                var state = weather
-                let events = advance_weather(mut state, mut self.world.dims[d].weather, mut random, self.world.advance_weather)
-                self.world.dims[d].weather_override = some(state)
-                if self.world.advance_weather { self.world.dims[d].border.dirty = true }
-                events
-            } else { advance_weather(mut self.world.weather, mut self.world.dims[d].weather, mut random, self.world.advance_weather) }
-            self.levels[d].give_back_random(random)
-            for e in events {
+            for e in self.advance_dimension_weather(d, local) {
                 let packet = encode_play(ClientboundGameEvent { event: e.event, param: e.param })
                 if e.everyone and not local and not self.has_local_weather() {
                     self.broadcast(packet)
@@ -35235,6 +35227,65 @@ impl Network {
         return self.world.dims.any(|d| not d.inactive and d.weather_override != none)
     }
 
+    fn choose_weather(mut self, d: usize, old: Weather, proposed: Weather, timed_clear: bool = false) -> Weather? {
+        if (old.raining == proposed.raining and old.thundering == proposed.thundering) or not self.plugins_listen(EVENT_WEATHER_CHANGE) { return some(proposed) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("raining"), Tag.Byte(if proposed.raining { 1 } else { 0 }))
+        fields.insert(String("thundering"), Tag.Byte(if proposed.thundering { 1 } else { 0 }))
+        let ok(input) = frame_event(fields) else return some(proposed)
+        let worlds = Shared(self.plugin_worlds())
+        let driver = mut self.driver.value else return some(proposed)
+        let previous = driver.host.bindings.worlds.take()
+        driver.host.bindings.worlds = some(worlds)
+        let client = driver.host.client
+        driver.host.client = 0
+        let outcome = driver.host.dispatch_fields(EVENT_WEATHER_CHANGE, SCOPE_GLOBAL, input)
+        driver.host.client = client
+        driver.host.bindings.worlds = previous
+        if outcome.cancelled { return none }
+        var weather = proposed
+        if let field = outcome.field("raining") { weather.raining = field.number_bool() ?? weather.raining }
+        if let field = outcome.field("thundering") { weather.thundering = field.number_bool() ?? weather.thundering }
+        if timed_clear and (weather.raining or weather.thundering) {
+            let (raining, thundering) = (weather.raining, weather.thundering)
+            weather.set_parameters(0, proposed.clear_weather_time, raining, thundering)
+        }
+        return some(weather)
+    }
+
+    fn advance_dimension_weather(mut self, d: usize, local: bool) -> List<WeatherEvent> {
+        let on = self.world.advance_weather
+        var random = self.levels[d].lend_random()
+        if on and self.plugins_listen(EVENT_WEATHER_CHANGE) {
+            let old = self.world.dims[d].weather_override ?? self.world.weather
+            var proposed = old
+            proposed.advance_cycle(mut random)
+            self.levels[d].give_back_random(random)
+            let weather = if let accepted = self.choose_weather(d, old, proposed) { accepted } else {
+                proposed.raining = old.raining
+                proposed.thundering = old.thundering
+                proposed
+            }
+            if local {
+                self.world.dims[d].weather_override = some(weather)
+                self.world.dims[d].border.dirty = true
+            } else {
+                self.world.weather = weather
+            }
+            return self.world.dims[d].weather.advance_toward(weather)
+        }
+        let events = if let state = self.world.dims[d].weather_override.take() {
+            var weather = state
+            let events = advance_weather(mut weather, mut self.world.dims[d].weather, mut random, on)
+            self.world.dims[d].weather_override = some(weather)
+            if on { self.world.dims[d].border.dirty = true }
+            events
+        } else { advance_weather(mut self.world.weather, mut self.world.dims[d].weather, mut random, on) }
+        self.levels[d].give_back_random(random)
+        return events
+    }
+
     fn apply_plugin_world_changes(mut self) {
         let changes = if let d = mut self.driver.value {
             if d.host.world_changes.is_empty() { return }
@@ -35258,9 +35309,12 @@ impl Network {
                 },
                 WorldChange.Time(ticks) => self.set_plugin_world_time(d, ticks),
                 WorldChange.Weather(kind, ticks) => {
-                    var weather = self.world.dims[d].weather_override ?? self.world.weather
+                    let old = self.world.dims[d].weather_override ?? self.world.weather
+                    var weather = old
                     weather.set_parameters(if kind == 0 { ticks } else { 0 }, if kind != 0 { ticks } else { 0 }, kind != 0, kind == 2)
-                    self.world.dims[d].weather_override = some(weather)
+                    if let accepted = self.choose_weather(d, old, weather, timed_clear: kind == 0) {
+                        self.world.dims[d].weather_override = some(accepted)
+                    }
                 },
             }
         }
@@ -94337,12 +94391,17 @@ impl Network {
             self.put_conn(slot, c)
         }
         if self.world.advance_weather and self.world.dims[d].weather.raining() {
-            if let local = mut self.world.dims[d].weather_override {
-                local.reset()
-            } else {
-                self.world.weather.reset()
+            let old = self.world.dims[d].weather_override ?? self.world.weather
+            var weather = old
+            weather.reset()
+            if let accepted = self.choose_weather(d, old, weather) {
+                if self.world.dims[d].weather_override != none {
+                    self.world.dims[d].weather_override = some(accepted)
+                    self.world.dims[d].border.dirty = true
+                } else {
+                    self.world.weather = accepted
+                }
             }
-            if self.world.dims[d].weather_override != none { self.world.dims[d].border.dirty = true }
         }
     }
 
@@ -113788,7 +113847,7 @@ impl Network {
                     err(f) => done = some(f),
                 }
             },
-            Parsed.Weather(kind, duration) => result = self.weather_command(source, kind, duration),
+            Parsed.Weather(kind, duration) => result = try self.weather_command(source, kind, duration),
             Parsed.GameRule(name, value) => result = try self.gamerule_command(source, name, value),
             Parsed.Ride(target, vehicle) => {
                 match self.ride_command(source, target, vehicle) {
@@ -126488,7 +126547,7 @@ impl Network {
     // ticks given, or as long as the source's level's random draws, as `RAIN_DELAY`,
     // `RAIN_DURATION` or `THUNDER_DURATION` draws it; then the source told, and the operators. It
     // gives the ticks given, or -1, not what was drawn, as vanilla's does (CAL-165).
-    fn weather_command(mut self, source: Source, kind: WeatherKind, duration: i32?) -> i32 {
+    fn weather_command(mut self, source: Source, kind: WeatherKind, duration: i32?) -> i32 ! Failure {
         let (_, _, _, d) = (source.x, source.y, source.z, source.dim)
         let (least, most) = match kind {
             WeatherKind.Clear => (RAIN_DELAY_MIN, RAIN_DELAY_MAX),
@@ -126503,20 +126562,17 @@ impl Network {
             ticks = weather_between(mut random, least, most)
             self.levels[d].give_back_random(random)
         }
-        let name = match kind {
-            WeatherKind.Clear => {
-                self.world.weather.set_parameters(ticks, 0, false, false)
-                "clear"
-            },
-            WeatherKind.Rain => {
-                self.world.weather.set_parameters(0, ticks, true, false)
-                "rain"
-            },
-            WeatherKind.Thunder => {
-                self.world.weather.set_parameters(0, ticks, true, true)
-                "thunder"
-            },
+        let old = self.world.weather
+        var weather = old
+        match kind {
+            WeatherKind.Clear => weather.set_parameters(ticks, 0, false, false),
+            WeatherKind.Rain => weather.set_parameters(0, ticks, true, false),
+            WeatherKind.Thunder => weather.set_parameters(0, ticks, true, true),
         }
+        let overworld_at = self.world.dimension_of(overworld()) ?? 0
+        let accepted = self.choose_weather(overworld_at, old, weather, timed_clear: kind == WeatherKind.Clear) else fail Failure.alone(Component.translatable("command.failed", []))
+        self.world.weather = accepted
+        let name = if accepted.thundering { "thunder" } else if accepted.raining { "rain" } else { "clear" }
         self.success(source, Component.translatable("commands.weather.set.{name}", []), true)
         return duration ?? -1
     }
@@ -130589,9 +130645,13 @@ impl Network {
     }
 
     pub fn world_settings_for_test(self, d: usize) -> (bool, bool, i32, i64, bool, bool) {
-        let weather = self.world.dims[d].weather_override ?? self.world.weather
+        let weather = self.weather_for_test(d)
         let ticks = self.clocks_in(d).total_ticks(self.world.dims[d].default_clock)
         return (self.pvp_in(d), self.spawn_mobs_in(d), self.difficulty_in(d).id(), ticks, weather.raining, weather.thundering)
+    }
+
+    pub fn weather_for_test(self, d: usize) -> Weather {
+        return self.world.dims[d].weather_override ?? self.world.weather
     }
 
     pub fn schedule_tied_tick_for_test(mut self, fluid: bool, pos: BlockPos, delay: i64) {
