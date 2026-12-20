@@ -276,7 +276,7 @@ struct StoreState {
 // a resettable Calx heap. Stage load writes locally, then freeze them in one Slots.start.
 // Each worker owns its scratch heap and keeps the generation alive until it drains.
 struct Registrations {
-    heap: Heap? = none
+    heap: Shared<Heap>? = none
     pending: List<i64?> = []
     frozen: Shared<Slots>? = none
 }
@@ -295,7 +295,7 @@ impl Registrations {
         }
         let slots = self.frozen else return 0
         let heap = self.heap else return 0
-        return match slots.value.run(heap, || registration(op, index, value)) {
+        return match slots.value.run(heap.value, || registration(op, index, value)) {
             ok(v) => v,
             err(_) => 0,
         }
@@ -304,7 +304,7 @@ impl Registrations {
     fn freeze(self) -> Slots? {
         let heap = self.heap else return none
         let writes = self.pending.copy()
-        if let ok(some(slots)) = Slots.start(heap, || {
+        if let ok(some(slots)) = Slots.start(heap.value, || {
             var accepted = true
             for (i, v) in writes.enumerate() {
                 if let handle = v {
@@ -989,6 +989,10 @@ pub struct WasmStores {
 }
 
 impl WasmStores {
+    pub fn fresh(self, reserved: WasmInstance?) -> WasmInstance? ! WasmError {
+        let heap = if let inst = reserved { inst.registration_heap() } else { none }
+        return try WasmInstance.build(self.source, heap)
+    }
     fn lock(self) -> StorePool {
         var rx = self.pool.value.share()
         let hold = rx.sender()
@@ -1009,7 +1013,7 @@ impl WasmStores {
         let kept = pool.free.pop()
         self.unlock(pool)
         if let inst = kept { return some(inst) }
-        return try WasmInstance.build(self.source)
+        return try WasmInstance.build(self.source, none)
     }
 
     /// Gives back a store a call took, for the next call, unless a fault poisoned it or the pool
@@ -1471,14 +1475,14 @@ pub struct WasmInstance {
 impl WasmInstance {
     fn make(source: StoreSource) -> WasmInstance ! WasmError {
         let id = source.id.copy()
-        let made = try WasmInstance.build(source)
+        let made = try WasmInstance.build(source, none)
         let inst = made else fail WasmError.Fault(PluginFault { plugin: id, kind: FaultKind.Memory(1048576) })
         return inst
     }
 
     // A new store for `source`, or none when its registrations need a native heap slot and none
     // is free.
-    fn build(source: StoreSource) -> WasmInstance? ! WasmError {
+    fn build(source: StoreSource, reserved: Shared<Heap>?) -> WasmInstance? ! WasmError {
         let api = source.code.value.api
         var seed: u64 = 0xcbf29ce484222325
         for b in source.id.to_bytes() {
@@ -1486,8 +1490,12 @@ impl WasmInstance {
         }
         var registrations = Registrations {}
         if source.uses_slots {
-            let heap = native_heap(1048576) else return none
-            registrations.heap = some(heap)
+            if let heap = reserved {
+                registrations.heap = some(heap.copy())
+            } else {
+                let heap = native_heap(1048576) else return none
+                registrations.heap = some(Shared(heap))
+            }
             registrations.frozen = source.slots.copy()
         }
         let state = Box(StoreState {
@@ -1623,6 +1631,13 @@ impl WasmInstance {
         return unsafe { self.api.get_data(self.ctx).p.cast<StoreState>().to_box() }
     }
 
+    fn registration_heap(self) -> Shared<Heap>? {
+        let state = self.take_state()
+        let heap = state.value.registrations.heap.copy()
+        self.put_state(state)
+        return heap
+    }
+
     fn put_state(self, state: own Box<StoreState>) {
         unsafe { self.api.set_data(self.ctx, Raw { p: state.into_ptr().cast<u8>() }) }
     }
@@ -1694,6 +1709,11 @@ impl WasmInstance {
     pub fn time_by_fuel(mut self, untimed: bool, fuel: i64) {
         self.limits.untimed = untimed
         self.limits.fuel = fuel
+    }
+
+    pub fn excluded_time(mut self, wall: u64, cpu: u64) {
+        self.limits.clock = wall
+        self.limits.fault_cpu_clock = cpu
     }
 
     /// Calls export `export` (its place in `wasm_exports`) with `args`, one `u64` per parameter,
