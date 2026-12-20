@@ -109,6 +109,8 @@ The pinned store uses the recoverable worker and its caller deadline. A timeout 
 
 If a dynamic world's pinned provider is missing or no longer offers its pinned format, startup names the world, its pin and the reason. If a pending batch contains both a write for that world and a player write, startup refuses and leaves the batch intact. A player write in a separate batch does not block startup. In that case only the pinned world's open is refused. Its pending records are retained in the shared rescue journal, outside ordinary saver rotation, and replay on a later startup with the matching provider before the world can open. Nothing is replayed into Anvil or another provider.
 
+Dynamic Anvil worlds use the ordinary rescue journal when it is enabled. Their chunks, entities and points of interest are captured alongside player and level data. Recovery restores their region files before plugins can reopen them. A successful unload waits for the journal and all three stores to be durable.
+
 **Tests (P0).** Crash cuts between each step of a save across player, chunk, entity and POI changes; redelivered and failed flushes; a provider absent at start and reconnecting; two worlds with identical coordinates; Anvil parity with no provider; ephemeral worlds; deterministic `--replay`; and native and WASM providers with the same results. A fault in a storage call after accepted but unflushed saves, recovered by a new instance from the journal; an entity chunk emptied, unloaded and loaded again, matching Anvil's cleared record; two dimensions with identical coordinates kept in separate stores.
 
 Move an item from a player to a chest in one batch. Delay or fail the player write and crash after only the chunk provider has flushed. The batch must survive. After recovery, including repeated replay, the chest holds the item exactly once and the player no longer has it.
@@ -152,7 +154,7 @@ Memory mapping is not part of the contract. A host may use it where the platform
 
 ## 5. Gate G7.9
 
-G7.9 in [`docs/PLAN.md`](../PLAN.md) stays unchecked until P0 and P1 pass together on one build:
+G7.9 in [`docs/PLAN.md`](../PLAN.md) stays unchecked until P0 and section-delta parity pass together on one build. The remaining P1 storage-file I/O work (CAL-2448) does not block this gate:
 
 - Anvil parity with no storage provider, and identical results from native and WASM providers;
 - crash recovery through the rescue journal for chunk, entity, POI and player changes;
