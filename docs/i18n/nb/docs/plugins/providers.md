@@ -67,9 +67,19 @@ Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en
 | `path_malus_set(target, path_type, malus)` | Ingenting. Angir hvor stor tilleggskostnad en mobtype får for en stitype. Se [Stikostnader](#path-costs). | `missing_capability` uten `providers`. `unsupported` hvis typen ikke er en mob. `bad_argument` for `*`, et mål uten ID med navnerom, en ugyldig stitype eller en tilleggskostnad som ikke er et endelig tall eller er under -1. `conflict` hvis en tidligere endring allerede satte tilleggskostnaden. `wrong_phase` etter innlasting. |
 | `path_block_type_set(state, path_type)` | Ingenting. Gir en blokktilstand en stitype. | `missing_capability` uten `providers`. `bad_argument` hvis ingen blokk har tilstanden, eller hvis blokken ikke kan ha denne stitypen i seg selv. `conflict` hvis en tidligere endring allerede satte stitypen for tilstanden. `wrong_phase` etter innlasting. |
 
-Én plugin med `providers` og `auth` kan registrere seg som erstatning for `auth` med tomt mål. Operasjonen `login` kjører bare ved direkte innlogging i frakoblet modus. Den brukes verken ved autentisering gjennom Mojang eller ved videresending gjennom Velocity. Kall `auth_complete` før du returnerer, eller returner 1 og send innloggingens `token` til `auth_complete` fra en senere global callback, for eksempel når en HTTP- eller SQLite-operasjon er ferdig. Ved avslag får spilleren begrunnelsen du oppga. Manglende avgjørelse, feil eller tidsavbrudd gir avslag. Selv om profilen godtas, sjekker serveren fortsatt utestengelser, hviteliste, kapasitet og duplikater.
+## Autentisering {#authentication}
+
+Én plugin med `providers` og `auth` kan registrere seg for `auth` i erstatningsmodus. Et tomt mål eller `*` håndterer bare direkte innlogginger i offline-modus. Bruk `local:identity` for en bro som autentiserer spillere på samme maskin.
+
+For å aktivere dette legger du plugin-ID-en i `trusted-plugins` og setter `local-identity-provider` til den samme ID-en i `calcite.properties`. En tom verdi slår av broen. Behold `velocity-forwarding=false` i `calcite.properties`, og sett `online-mode=true` i `server.properties`. La `server-ip` stå tom, eller sett den til `127.0.0.1` eller `0.0.0.0`. Calcite må åpne lytteren direkte, uten proxy, gateway eller overlevering. Når leverandøren er aktiv og porten er kjent, inneholder `server_started` Java-TCP-porten i `game_port`.
+
+Calcite ruter en innlogging til broen bare hvis navnet starter med punktum (`.`), klientadressen er `127.0.0.1` eller den IPv4-tilordnede formen av adressen, og kildeporten ikke er null. Vanlige Java-innlogginger bruker fortsatt Mojang-autentisering. For en lokal innlogging legger `login` til `bridge=1`, `bridge_id` og `peer_port`. Kontroller engangsverdien `bridge_id`, navnet og kildeporten mot en økt broen har autentisert. En loopback-adresse alene beviser ingen identitet.
+
+Kall [`auth_complete`](api/net.md#auth_complete) med `connection` før du returnerer, eller returner 1 og bruk `token` i en senere global callback. For å godkjenne sender du en navnløs NBT-compound med `name`, `uuid` (fire heltall) og en `properties`-liste. En lokal profil må beholde det nøyaktige innloggingsnavnet og ha en UUID der de øvre 64 bitene er null og de nedre 64 bitene ikke er null. Ved avslag får spilleren begrunnelsen i `reason`. Manglende avgjørelse, feil eller tidsavbrudd avviser begge typer innlogging. Lokale innlogginger avvises også hvis leverandøren ikke er tilgjengelig. Utestengelser, hviteliste, kapasitet og duplikatsjekker gjelder fortsatt.
 
 Standardverdien for `plugin-auth-timeout-ticks` i `calcite.properties` er 100 tick (fem sekunder ved 20 TPS). Utsettelse forlenger aldri den vanlige tidsfristen for innlogging.
+
+Bare en autentisert lokal bro uten Java-chatøkt kan sende ikke-blank ren UTF-8-tekst på `calcite:local_chat_v1` (1–256 UTF-16-kodeenheter). Den kan ikke sende kommando, avsender eller signatur. Vanlige chatavslag, filtrering, `player_chat` og spamsjekker gjelder. Oversatt chat får `[Bro]`-merket som standard (sett `local-identity-chat-tag=false` i `calcite.properties` for å skjule det) og har ingen signatur fra en Java-spiller.
 
 ## Tilgangssjekker {#permission-checks}
 
@@ -409,7 +419,7 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 | `"loot"` | `providers` | 0 `roll` | Trekninger fra loot tables. |
 | `"recipes"` | `providers` | 0 `match` | Søk etter passende oppskrifter og resultatene de gir. |
 | `"trades"` | `providers` | 0 `offers` | Handelstilbud fra villagers og vandrende handelsmenn. |
-| `"auth"` | `providers`, `auth` | 0 `login` | Egendefinert identitet ved direkte innlogging i frakoblet modus. |
+| `"auth"` | `providers`, `auth` | 0 `login` | [Direkte innlogginger i offline-modus og klarerte lokale identiteter](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Tilgangssjekker. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | Hva som sendes til hver spiller, for spillertilpassede blokker og forkledninger. |
 

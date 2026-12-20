@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `provider` | `provider` | Leverandørens ID. |
-| `target` | `str` | Hva som omfattes, for eksempel `minecraft:overworld` eller `minecraft:zombie`, eller tomt for alt. |
+| `target` | `str` | Hva som omfattes, for eksempel `minecraft:overworld` eller `minecraft:zombie`, eller tomt for alt. Et tomt `auth`-mål dekker bare direkte innlogginger i offline-modus. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Pakke inn eller erstatte. |
 | `priority` | `i32` | Høyere prioritet kjører først ved innpakking og vinner ved erstatning. |
 

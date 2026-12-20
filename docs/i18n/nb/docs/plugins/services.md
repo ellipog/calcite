@@ -142,6 +142,10 @@ Du kan også sette `@export_service(name:, version:)` på en funksjon som tar im
 
 Alle innlastede plugins kan slå opp og kalle en tjeneste. Hosten angir `caller`, så en plugin kan ikke utgi seg for å være en annen. En tjeneste som handler på vegne av en annen plugin eller stoler på dataene den mottar, bør først sjekke `caller` og avvise ukjente plugins.
 
+For en tjeneste som trenger inndata som ikke tas opp, bruker du `@export_service("live:bank", version: "1.2.0")` eller sender `live:bank` til `service_export`. Bare eksporten bruker `live:`. Bruk `bank` i `@service_fn` og `service_lookup`. Å eksportere både `bank` og `live:bank` fra samme plugin gir `conflict`. Å slå opp `live:bank` gir `bad_argument`. Hosten avviser live-eksporter når `record-inputs` er på eller under avspilling.
+
+En plugin kan eksportere opptil 256 tjenester. Det offentlige navnet er 1–128 byte, uten `live:`. Bruk små bokstaver `a-z`, `0-9`, `_` og `-` i ikke-tomme deler skilt med punktum. Den eksporterte versjonen kan være på høyst 128 byte og oppslagskravet på høyst 256 byte.
+
 Denne banken holder oversikt over antallet mynter og eksporterer en innskuddstjeneste bare for butikken. Den legger til mynter og svarer med den nye saldoen som tekst.
 
 ```calx
@@ -215,6 +219,8 @@ En plugin kan ikke kalle egne tjenester eller en plugin som allerede kjører i k
 
 Ved [ny innlasting under drift](reloading.md#services) beholder tjenesten handlet hvis pluginen eksporterer tjenesten på nytt med en versjon som oppfyller alle kravene som ble brukt ved oppslag. Da fortsetter kallene til den nye versjonen. Ellers blir handlet ugyldig.
 
+Hvis en plugin eier en ressurs så lenge prosessen kjører, setter du `reloadable = false` på øverste nivå i `plugin.toml`. Standardverdien er `true`. Hvis én av versjonene setter den til `false`, krever utskifting av pluginen en omstart. Den aktive [leverandøren for lokale identiteter](providers.md#authentication) krever alltid omstart.
+
 I `plugin.toml` fører du opp eksporterte navn i `query_services = ["lookup"]` for å tillate kall fra `mob_ai` i `sense` og `act`. Andre tjenester returnerer `denied`. Spørringer kan lese og returnere byte. Endringer i hosten, trekking av tilfeldige tall, nestede kall og ordrer til mobs gir `wrong_phase`. WASM bruker en engangsinstans med registreringene fra innlastingen og uten det aktive gjesteminnet. Klarert native kode må ikke endre varig tilstand utenfor hostens ABI. Ved avspilling returneres den registrerte statusen og bytene uten å kjøre tjenesten, også ved avvisninger på grunn av budsjettet og forsinkede resultater.
 
 ## Tidsbruk {#time}
@@ -273,7 +279,7 @@ Panikk, budsjettstopp, overhoppede kall og resultater som ikke er JSON, gir −3
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
-| `service_export(name, version)` | Eksporterer en tjeneste og returnerer handlet. Global instans mens pluginen lastes inn. | `bad_argument` ved ugyldig navn eller versjon, `conflict` hvis pluginen allerede eksporterer navnet. |
+| `service_export(name, version)` | Eksporterer en tjeneste og returnerer handlet. Global instans mens pluginen lastes inn. | `bad_argument` ved ugyldig navn eller versjon, `conflict` hvis pluginen allerede eksporterer navnet. `denied` ved en live-eksport under opptak eller avspilling. `budget_exceeded` når tjeneste- eller handlegrensen er nådd. |
 | `service_lookup(plugin, name, version)` | Finner en annen plugins tjeneste med en versjon som oppfyller et krav som `^1.2`, og returnerer handlet. Region, global instans og nettverkstråd. | `not_found` hvis pluginen ikke er lastet inn eller ikke eksporterer en slik tjeneste, `bad_argument` ved ugyldig ID, navn eller krav. |
 | `service_call(service, function, input)` | Kaller en funksjon etter indeks i tjenesten i samme virkeområde som den som kaller, og returnerer resultatet. Tjenesten definerer innholdet i `input` og resultatet. Region, global instans og nettverkstråd. | Statusene nedenfor. |
 | `rpc_register(name, description)` | Registrerer en RPC-metode for administrasjon, `plugin:<id>/<name>`, og returnerer handlet. Global instans mens pluginen lastes inn. | `bad_argument` hvis navnet ikke består av 1–64 tegn blant `a-z`, `0-9`, `_`, `-`, `.` og `/`, begynner eller slutter med `/` eller beskrivelsen er over 256 byte. `conflict` hvis pluginen allerede har registrert navnet. `missing_capability` uten `management_rpc`. |

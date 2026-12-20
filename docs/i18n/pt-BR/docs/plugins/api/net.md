@@ -229,7 +229,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## auth_complete
 
-Decide um login offline. Na chamada ao provedor, use o identificador da conexão. Em um callback global posterior, use o token de login da chamada ao provedor. A decisão só vale se o callback tiver sucesso.
+Decide um login tratado por um provedor de autenticação. Na chamada ao provedor, use o identificador da conexão. Em um callback global posterior, use o token de login da chamada ao provedor. A decisão só vale se o callback tiver sucesso.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

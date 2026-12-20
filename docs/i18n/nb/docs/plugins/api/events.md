@@ -613,6 +613,10 @@ Serveren er ferdig med oppstarten og tar imot spillere.
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | nei | `core` |
 
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | nei | Java-TCP-porten ved oppstart. Bare til stede når porten er kjent og den konfigurerte leverandøren for lokale identiteter er aktiv. Valgfritt. |
+
 ## server_stopping
 
 Serveren er i ferd med å stoppe, før den lagrer.

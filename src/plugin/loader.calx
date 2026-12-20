@@ -135,6 +135,8 @@ pub struct Settings {
     /// `trusted-plugins`.
     pub trusted: List<String> = List<String>()
     pub require_trusted: bool = false
+    /// Only set by a server accepting online logins directly.
+    pub local_identity_provider: String = String()
     /// `wasm-plugins` (CAL-2091): the plugins that run their `plugin.wasm` even where they have a
     /// native build or aren't trusted, refused where they have none; and with `*`, `wasm_all`,
     /// every other plugin that has one, the rest loading as they would without it.
@@ -312,6 +314,8 @@ pub enum Problem {
     ReloadConfig(String)
     /// A live reload's: a hot restart is under way.
     ReloadBusy
+    /// This plugin can only be replaced by restarting Calcite.
+    ReloadRestart
 }
 
 /// What the loader has to say: what the server logs, and tells the operators.
@@ -3203,7 +3207,9 @@ impl PluginHost {
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
+        self.bindings.local_identity_allowed = p.trusted and not self.settings.local_identity_provider.is_empty() and p.manifest.id == self.settings.local_identity_provider
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        self.bindings.local_identity_allowed = false
         self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
@@ -4496,7 +4502,7 @@ impl PluginHost {
         return w.into_bytes()
     }
 
-    pub fn replay_auth_effects(mut self, effects: own List<u8>) -> bool {
+    pub fn replay_auth_effects(mut self, effects: own List<u8>, disabled: bool) -> bool {
         var r = Reader.new(effects)
         let ok(clock_count) = r.varint() else return false
         let ok(route_count) = r.varint() else return false
@@ -4512,7 +4518,18 @@ impl PluginHost {
         if let s = mut self.services {
             if let err(_) = s.value.io.read_auth_ops(mut r) { return false }
         }
-        return r.left() == 0
+        if r.left() != 0 { return false }
+        if disabled {
+            // The replay skips auth.login, including its usual fault cleanup.
+            let owner = self.bindings.auth_owner else return false
+            let i = usize(owner)
+            if not self.settings.replays or i >= self.plugins.len() or not self.plugins[i].enabled { return false }
+            let claims = self.worldgen_claim_count()
+            self.plugins[i].guard.disable()
+            self.disable_plugin(i)
+            self.resolve_after_disables(claims)
+        }
+        return true
     }
 
     fn remove_auth_token(mut self, token: u64) {
@@ -5170,7 +5187,10 @@ impl PluginHost {
     // `settings.universe`.
     fn open_services<T: IoTape>(mut self, tape: mut T) {
         let replay = self.settings.replays or tape.tape_replays()
-        var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {})
+        // The input-log setting also covers a requested recording whose writer
+        // failed to open. In that case the link alone reports a live server.
+        let live = tape.allows_live_services() and not self.settings.terrain_inputs
+        var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
         services.use_recovered_data(self.settings.recovered_data.copy())
         services.player_files = tape.player_file_tape()
         var clock = List<u8>()
@@ -7296,7 +7316,12 @@ impl PluginHost {
     // Why the new version `r` can't take plugin `i`'s place live whatever versions the other
     // plugins run, or none: all of `reload_problem` but the dependencies.
     fn own_problem(self, i: usize, r: Readied) -> Problem? {
+        // Never swap the owner of the live identity channel. Other plugins
+        // with process-scoped resources can opt out in either manifest.
+        let pinned = self.bindings.local_identity_claimed and self.bindings.auth_owner == some(u32.wrap(i))
+        if pinned or not self.plugins[i].manifest.reloadable { return some(Problem.ReloadRestart) }
         let m = r.manifest.copy() else return some(Problem.Gone)
+        if not m.reloadable { return some(Problem.ReloadRestart) }
         let a = r.artifact.copy() else return some(Problem.Gone)
         let id = self.plugins[i].manifest.id.copy()
         if self.settings.quarantined.contains(id.copy()) {

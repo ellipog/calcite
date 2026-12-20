@@ -229,7 +229,7 @@ Returnerer 0 når kallet lykkes.
 
 ## auth_complete
 
-Avgjør en innlogging i offline-modus. Bruk tilkoblingens handle i leverandørkallet. I en senere global callback bruker du innloggingstokenet fra leverandørkallet. Avgjørelsen gjelder bare hvis callbacken lykkes.
+Avgjør en innlogging håndtert av en autentiseringsleverandør. Bruk tilkoblingens handle i leverandørkallet. I en senere global callback bruker du innloggingstokenet fra leverandørkallet. Avgjørelsen gjelder bare hvis callbacken lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
