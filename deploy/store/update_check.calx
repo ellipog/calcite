@@ -1,0 +1,289 @@
+module deploy.store.update_check
+
+// Runs store.calx's update command through its cases, as root in a user namespace, against a
+// throwaway origin, operator checkout and state directory, with update_fake.calx standing in for
+// docker, curl and the other tools it calls. Needs Linux with unprivileged user namespaces, git
+// and calx. TOOL_BIN runs an operator tool built elsewhere, such as with calx-release.env's Calx.
+//
+//     calx deploy/store/update_check.calx
+
+import std.env.{script, variable}
+import std.fs.{copy, is_file, make_dir_all, make_link, read_text, remove_dir_all, remove_file, temp_dir, try_lock, write_text}
+import std.process.{Command, exit}
+import std.time.{Timestamp}
+
+struct Lab {
+    root: String
+}
+
+struct Tally {
+    failures: i64
+    passes: i64
+}
+
+struct Run {
+    code: i32
+    text: String
+    log: String
+}
+
+fn line_of(c: Command, what: str) -> String {
+    return match c.read() { ok(s) => s.trim().copy(), err(e) => panic("{what}: {e}") }
+}
+
+fn git(dir: String, argv: List<String>) -> Command {
+    return Command.new(String("git")).args([String("-C"), dir.copy()]).args(argv)
+}
+
+fn put(file: String, text: String) {
+    if let err(e) = write_text(file.copy(), text) { panic("write {file}: {e}") }
+}
+
+fn text_of(file: String) -> String {
+    return match read_text(file.copy()) { ok(t) => (t ?? String()).trim().copy(), err(_) => String() }
+}
+
+fn drop(file: String) {
+    if is_file(file.copy()) {
+        if let err(e) = remove_file(file.copy()) { panic("remove {file}: {e}") }
+    }
+}
+
+fn now() -> i64 { return unsafe { Timestamp.now() }.unix_ms / 1000 }
+
+fn origin(l: Lab) -> String { return "{l.root}/origin.git" }
+
+fn state(l: Lab) -> String { return "{l.root}/state" }
+
+// A commit on parent with one file's contents replaced.
+fn commit(l: Lab, parent: String, file: str, contents: String, message: str) -> String {
+    let index = "{l.root}/index.tmp"
+    drop(index.copy())
+    _ = line_of(git(origin(l), ["read-tree", parent.copy()]).env(String("GIT_INDEX_FILE"), index.copy()), "read-tree")
+    let blob = line_of(git(origin(l), ["hash-object", "-w", "--stdin"]).input_text(contents), "hash-object")
+    _ = line_of(git(origin(l), ["update-index", "--add", "--cacheinfo", "100644,{blob},{file}"]).env(String("GIT_INDEX_FILE"), index.copy()), "update-index")
+    let tree = line_of(git(origin(l), ["write-tree"]).env(String("GIT_INDEX_FILE"), index.copy()), "write-tree")
+    drop(index)
+    return line_of(git(origin(l), ["commit-tree", tree, "-p", parent.copy(), "-m", String(message)]), "commit-tree")
+}
+
+fn show(l: Lab, rev: String, file: str) -> String {
+    return match git(origin(l), ["show", "{rev}:{file}"]).read() { ok(s) => s, err(e) => panic("show {file}: {e}") }
+}
+
+// A commit on parent with a comment added to the end of a file.
+fn touch(l: Lab, parent: String, file: str, message: str) -> String {
+    return commit(l.copy(), parent.copy(), file, "{show(l.copy(), parent, file)}\n// x\n", message)
+}
+
+fn set_main(l: Lab, rev: String) {
+    _ = line_of(git(origin(l), ["update-ref", "refs/heads/main", rev.copy()]), "update-ref")
+}
+
+fn head(l: Lab) -> String { return line_of(git("{l.root}/src", ["rev-parse", "HEAD"]), "head") }
+
+fn env_file(branch: str) -> String {
+    return "STORE_MODE=shared\nSTORE_SITE_HOST=calcite.example.invalid\nSTORE_DOWNLOAD_HOST=plugins.example.invalid\nSTORE_MEDIA_HOST=media.example.net\nSTORE_TLS=public\nSTORE_BUILD=public\nSTORE_PRIVATE=0\nSTORE_BACKUP_RECIPIENT=age1test\nSTORE_BACKUP_TARGET=backup:calcite-store/test\nSTORE_MIN_DISK_MIB=1\nSTORE_DEPLOY_BRANCH={branch}\n"
+}
+
+fn op(l: Lab, name: str, status: str, tags: String, docker_root: String) -> Run {
+    let log = "{l.root}/calls.log"
+    put(log.copy(), String())
+    var c = Command.new(String("unshare")).args([String("-r"), "{l.root}/calcite-store", "{l.root}/src", state(l.copy()), String(name)])
+    c = c.env(String("PATH"), "{l.root}/fakebin:/usr/bin:/bin").env(String("FAKE_LOG"), log.copy()).env(String("FAKE_STATUS"), String(status))
+    c = c.env(String("FAKE_TAGS"), tags).env(String("FAKE_DOCKER_ROOT"), docker_root)
+    let out = match c.output() { ok(o) => o, err(e) => panic("run {name}: {e}") }
+    return Run { code: out.status.code ?? -1, text: "{out.text()}{out.error_text()}".trim().copy(), log: text_of(log) }
+}
+
+fn update(l: Lab, status: str, tags: String) -> Run {
+    return op(l, "update", status, tags, String("/"))
+}
+
+fn check(t: mut Tally, passed: bool, label: str, r: Run) {
+    if passed {
+        t.passes += 1
+        println("ok   {label}")
+    } else {
+        t.failures += 1
+        println("FAIL {label}\n  exit {r.code}\n  output: {r.text}\n  calls: {r.log}")
+    }
+}
+
+fn pause() {
+    // Backups are named by the second.
+    _ = line_of(Command.new(String("sleep")).args([String("1.1")]), "sleep")
+}
+
+fn quiet(r: Run) -> bool { return r.code == 0 and r.text.is_empty() and r.log.is_empty() }
+
+fn held(r: Run, says: String) -> bool { return r.code == 1 and r.text.contains(says) and r.log.is_empty() }
+
+pub fn main() {
+    let me = script() else { panic("run it with calx deploy/store/update_check.calx") }
+    let suffix = "/deploy/store/update_check.calx"
+    if not me.ends_with(suffix) { panic("expected the script at {suffix}") }
+    let repo = me[..me.len() - suffix.len()].copy()
+    if line_of(Command.new(String("unshare")).args([String("-r"), String("id"), String("-u")]), "unshare -r: needs unprivileged user namespaces") != "0" { panic("unshare -r isn't root") }
+    let root = match temp_dir() { ok(d) => d, err(e) => panic("temp dir: {e}") }
+    let l = Lab { root: root.copy() }
+    if let err(e) = make_dir_all("{root}/fakebin") { panic("{e}") }
+    if let built = variable(String("TOOL_BIN")) {
+        if let err(e) = copy(built, "{root}/calcite-store") { panic("copy TOOL_BIN: {e}") }
+    } else {
+        _ = line_of(Command.new(String("calx")).args([String("build"), "{repo}/deploy/store/store.calx", String("-o"), "{root}/calcite-store"]), "build store.calx")
+    }
+    _ = line_of(Command.new(String("calx")).args([String("build"), "{repo}/deploy/store/update_fake.calx", String("-o"), "{root}/fakebin/fake"]), "build update_fake.calx")
+    for name in ["docker", "chown", "tar", "age", "rclone", "curl", "openssl", "calx"] {
+        if let err(e) = make_link(String("fake"), "{root}/fakebin/{name}") { panic("{e}") }
+    }
+    let live = line_of(git(repo.copy(), ["rev-parse", "HEAD"]), "live commit")
+    let parent = line_of(git(repo.copy(), ["rev-parse", "HEAD~1"]), "parent commit")
+    _ = line_of(Command.new(String("git")).args([String("clone"), String("--quiet"), String("--bare"), String("--shared"), repo.copy(), origin(l.copy())]), "clone origin")
+
+    let decided = commit(l.copy(), live.copy(), "docs/decisions.md", "{show(l.copy(), live.copy(), "docs/decisions.md")}\nrow\n", "decisions only")
+    let rig_only = touch(l.copy(), live.copy(), "src/rig/session.calx", "rig only")
+    let smoke_only = touch(l.copy(), live.copy(), "deploy/store/smoke.calx", "smoke test only")
+    let site = touch(l.copy(), live.copy(), "site/README.md", "site 1")
+    let site2 = touch(l.copy(), site.copy(), "site/README.md", "site 2")
+    let site3 = touch(l.copy(), site2.copy(), "site/README.md", "site 3")
+    let directory = touch(l.copy(), site3.copy(), "src/directory/service.calx", "directory")
+    let store_change = touch(l.copy(), site.copy(), "deploy/store/compose.yaml", "store")
+    let catalog_source = show(l.copy(), live.copy(), "src/plugin/directory_store.calx")
+    var format_line = String()
+    for raw in catalog_source.split("\n") {
+        if raw.starts_with("pub const CATALOG_FORMAT") { format_line = raw.copy() }
+    }
+    if format_line.is_empty() { panic("no CATALOG_FORMAT line") }
+    let catalog_change = commit(l.copy(), site.copy(), "src/plugin/directory_store.calx", catalog_source.replace(format_line, "pub const CATALOG_FORMAT: i64 = 0"), "catalog")
+    let side = touch(l.copy(), parent.copy(), "site/README.md", "side")
+
+    let src = "{root}/src"
+    _ = line_of(Command.new(String("git")).args([String("clone"), String("--quiet"), String("--shared"), String("--no-checkout"), origin(l.copy()), src.copy()]), "clone checkout")
+    _ = line_of(git(src.copy(), ["sparse-checkout", "set", "--no-cone", "/deploy/store/"]), "sparse checkout")
+    _ = line_of(git(src.copy(), ["checkout", "--quiet", "--detach", live.copy()]), "check out live")
+
+    let s = state(l.copy())
+    if let err(e) = make_dir_all("{s}/directory/config/secrets") { panic("{e}") }
+    put("{s}/.env", env_file(""))
+    put("{s}/active-revision", "{live}-public\n")
+    put("{s}/tool-revision", "{live}\n")
+    put("{s}/trusted-root", "dev-root {"00".repeat(32)}\n")
+    put("{s}/directory/config/keys.json", String("\{\}"))
+    for name in ["online.pem", "oauth-client-id", "oauth-client-secret"] { put("{s}/directory/config/secrets/{name}", String("x")) }
+    put("{s}/last-backup", String("1\n"))
+    let start = now()
+    let checked = "{s}/update-checked"
+    let failed = "{s}/update-failed"
+
+    var t = Tally { failures: 0, passes: 0 }
+    var r = op(l.copy(), "deploy", "200", String(), String("/"))
+    let recorded = r.code == 0 and is_file("{s}/deployed-env") and r.log.contains("age -r age1test") and (i64.parse(text_of(checked.copy())) ?? 0) >= start
+    check(mut t, recorded, "a deploy by hand backs up first and records .env and update-checked", r)
+
+    set_main(l.copy(), site.copy())
+    put(checked.copy(), String("5\n"))
+    r = update(l.copy(), "200", String())
+    check(mut t, quiet(r) and text_of(checked.copy()) == "5", "off without STORE_DEPLOY_BRANCH", r)
+
+    put("{s}/.env", env_file("main"))
+    set_main(l.copy(), live.copy())
+    r = update(l.copy(), "200", String())
+    check(mut t, quiet(r) and (i64.parse(text_of(checked.copy())) ?? 0) >= start, "nothing when main is live; stamps update-checked", r)
+
+    for (rev, label) in [(decided.copy(), "docs/decisions.md alone deploys nothing"), (rig_only.copy(), "src/rig alone deploys nothing"), (smoke_only.copy(), "deploy/store/smoke.calx alone neither deploys nor waits")] {
+        set_main(l.copy(), rev)
+        r = update(l.copy(), "200", String())
+        check(mut t, quiet(r) and head(l.copy()) == live, label, r)
+    }
+
+    put(checked.copy(), String("5\n"))
+    set_main(l.copy(), store_change.copy())
+    r = update(l.copy(), "200", String())
+    check(mut t, held(r, String("changes deploy/store/compose.yaml")) and head(l.copy()) == live and text_of(checked.copy()) == "5", "deploy/store/ change waits, update-checked untouched", r)
+
+    set_main(l.copy(), catalog_change.copy())
+    r = update(l.copy(), "200", String())
+    check(mut t, held(r, String("catalog format")) and head(l.copy()) == live, "catalog format change waits", r)
+
+    set_main(l.copy(), side.copy())
+    r = update(l.copy(), "200", String())
+    check(mut t, held(r, String("isn't on main")), "live commit off main waits", r)
+
+    set_main(l.copy(), site.copy())
+    put("{s}/tool-revision", "{store_change}\n")
+    r = update(l.copy(), "200", String())
+    check(mut t, held(r, String("deploy/store/compose.yaml changed since the operator tool was built")) and head(l.copy()) == live, "operator tool older than deploy/store/ waits", r)
+    drop("{s}/tool-revision")
+    r = update(l.copy(), "200", String())
+    check(mut t, held(r, String("no tool-revision recorded")), "no tool-revision waits", r)
+    put("{s}/tool-revision", "{live}\n")
+
+    put("{s}/.env", "{env_file("main")}STORE_BACKUP_KEEP_DAYS=15\n")
+    r = update(l.copy(), "200", String())
+    check(mut t, held(r, String(".env changed")) and head(l.copy()) == live, "edited .env waits", r)
+    put("{s}/.env", env_file("main"))
+
+    put("{s}/update-at", "{now()}\n")
+    r = update(l.copy(), "200", String())
+    check(mut t, quiet(r) and head(l.copy()) == live, "a deploy within the hour waits", r)
+    drop("{s}/update-at")
+
+    _ = line_of(git(src.copy(), ["checkout", "--quiet", "--detach", decided.copy()]), "move checkout")
+    r = update(l.copy(), "200", String())
+    check(mut t, held(r, String("checkout isn't at the live commit")), "moved checkout waits", r)
+    _ = line_of(git(src.copy(), ["checkout", "--quiet", "--detach", live.copy()]), "restore checkout")
+
+    let lock = match try_lock("{s}/operations.lock", []) { ok(some(found)) => found, ok(none) => panic("lock busy"), err(e) => panic("lock: {e}") }
+    r = update(l.copy(), "200", String())
+    check(mut t, quiet(r) and head(l.copy()) == live, "busy lock: quiet, tries later", r)
+    if let err(e) = lock.release() { panic("{e}") }
+
+    r = op(l.copy(), "update", "200", String(), "{root}/no-docker-root")
+    check(mut t, r.code == 1 and r.text.contains("Docker's data directory") and not r.log.contains("compose") and head(l.copy()) == live, "checks Docker's disk before deploying", r)
+
+    r = update(l.copy(), "500", String())
+    let rolled = r.code == 1 and r.text.contains("isn't serving") and r.text.contains("rolled back to {live}") and head(l.copy()) == live and text_of("{s}/active-revision") == "{live}-public" and text_of(failed.copy()) == site and text_of(checked.copy()) == "0" and r.log.contains("compose") and not r.log.contains("age -r")
+    check(mut t, rolled, "failed probe rolls back, records the commit, takes no backup for a site change", r)
+
+    drop("{s}/update-at")
+    set_main(l.copy(), site2.copy())
+    r = update(l.copy(), "200", String())
+    check(mut t, held(r, "update to {site} failed and was rolled back") and head(l.copy()) == live, "after a failure, newer commits wait for a deploy by hand", r)
+
+    r = op(l.copy(), "health", "200", String(), String("/"))
+    check(mut t, r.code == 1 and r.text.contains("automatic updates are held or failing"), "health reports the failed update", r)
+
+    pause()
+    r = op(l.copy(), "deploy", "200", String(), String("/"))
+    check(mut t, r.code == 0 and not is_file(failed.copy()), "a deploy by hand clears the failure", r)
+
+    r = update(l.copy(), "200", "{live}-public,{site2}-public,{parent}-public,{parent}-internal")
+    let deployed = r.code == 0 and r.text.contains("Deploying main at {site2}") and r.text.contains("Store deployed: {site2}-public") and head(l.copy()) == site2 and text_of("{s}/active-revision") == "{site2}-public" and not r.log.contains("age -r") and r.log.contains("docker image rm calcite-store-site:{parent}-public") and r.log.contains("docker image rm calcite-store-directory:{parent}-public") and not r.log.contains("rm calcite-store-site:{live}-public") and not r.log.contains("rm calcite-store-site:{site2}-public") and not r.log.contains("rm calcite-store-site:{parent}-internal") and r.log.contains("docker builder prune --force --filter until=24h")
+    check(mut t, deployed, "newer commit deploys without a backup, keeps live and previous images", r)
+
+    r = op(l.copy(), "health", "200", String(), String("/"))
+    check(mut t, r.code == 0 and r.text.contains("Store healthy"), "health passes after a clean update", r)
+
+    r = update(l.copy(), "200", String())
+    check(mut t, quiet(r), "nothing once it's live", r)
+
+    set_main(l.copy(), site3.copy())
+    r = update(l.copy(), "200", String())
+    check(mut t, quiet(r) and head(l.copy()) == site2, "next change waits for the hour", r)
+
+    pause()
+    set_main(l.copy(), directory.copy())
+    put("{s}/update-at", "{now() + 100000}\n")
+    r = update(l.copy(), "200", String())
+    let backed = r.code == 0 and head(l.copy()) == directory and text_of("{s}/active-revision") == "{directory}-public" and r.log.contains("stop directory") and r.log.contains("age -r age1test")
+    check(mut t, backed, "a directory change backs up first; a stamp from the future doesn't block", r)
+
+    if t.failures != 0 {
+        println("{t.failures} failed, {t.passes} passed; kept {root}")
+        exit(1)
+    }
+    if not root.starts_with("/") or root.len() < 6 { panic("odd temp dir {root}") }
+    if let err(e) = remove_dir_all(root.copy()) { panic("remove {root}: {e}") }
+    println("{t.passes} passed")
+}
