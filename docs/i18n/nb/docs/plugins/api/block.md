@@ -230,3 +230,25 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 | `seed` | `i64` | Seed, eller null for å bruke den vanlige tilfeldighetskilden. |
 
 Returnerer 0 når kallet lykkes.
+
+## try_break_as_player
+
+Legger én blokk i kø til et senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i overlevelsesmodus, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 205 | 1.2 | region | `mine_as_player` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som utvant den opprinnelige blokken. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen spilleren er i. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Målposisjonen i denne regionen. |
+| `expected` | `u32` | Den nøyaktige blokktilstanden som forventes på målposisjonen ved kjøring. |
+| `origin` | `i64` | Den opprinnelige operasjonen fra en `player_mined`-hendelse utløst direkte av spilleren. |
+
+Resultat: `i64`. Et forespørselsnummer som gjelder for denne pluginen. Bare `player_break_result` bekrefter om blokken ble utvunnet.

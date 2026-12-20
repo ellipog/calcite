@@ -108,7 +108,7 @@ Stopp serveren og kopier bare `package.calcite` til `plugins/hello.calcite` i se
 
 Start serveren. En pakke som ikke står på listen, kjører som standard `plugin.wasm` hvis den finnes, ellers native-biblioteket. Med `require-trusted-plugins=true` må du legge manifest-ID-en i `trusted-plugins` for å tillate native-biblioteket eller velge WASM-utgaven med `wasm-plugins`. `trusted-source-plugins` gir bare tillatelse til å bygge lokalt fra kildekode med `--safe-only`. Se [calcite.properties](../guide/configuration.md#plugins).
 
-Native-kode kjører uten sandbox og kan begynne å kjøre straks biblioteket åpnes. `trusted-plugins` gir alle rettigheter pluginen ber om unntatt `session_op`. Klareringen gjelder ID-en, ikke en bestemt fil. Kontroller alle native-programfiler før installasjon, også når du erstatter en tidligere versjon.
+Native-kode kjører uten sandbox og kan begynne å kjøre straks biblioteket åpnes. `trusted-plugins` gir alle rettigheter pluginen ber om unntatt `session_op`, `mine_as_player` og `protect_mining`. Klareringen gjelder ID-en, ikke en bestemt fil. Kontroller alle native-programfiler før installasjon, også når du erstatter en tidligere versjon.
 
 ## Ranger for spillere
 

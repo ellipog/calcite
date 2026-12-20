@@ -824,3 +824,55 @@ O cliente informou o estado do pacote. Na configuração o escopo é de rede; no
 | `player` | [`handle:player`](README.md#handles) | não | O jogador em jogo. Opcional. |
 | `pack` | `str` | não | O UUID do pacote com hífens. |
 | `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | não | O estado informado. |
+
+## player_break_check
+
+Um jogador está prestes a minerar um bloco. Cancelar impede a quebra antes de qualquer mudança no bloco, na ferramenta, nos itens soltos ou nas recompensas dos avanços.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | O ID do estado do bloco em tempo de execução antes da mineração. |
+| `op` | `i64` | não | O número da operação nesta sessão do servidor. |
+| `origin` | `i64` | não | O número da operação da quebra direta. É igual a `op` nas quebras diretas. |
+| `secondary` | `bool` | não | Indica se um plugin solicitou esta quebra. |
+
+## player_mined
+
+Um jogador no modo sobrevivência conseguiu minerar um bloco. Só uma quebra direta pode iniciar outra série de solicitações. Requer `mine_as_player`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | O ID do estado do bloco em tempo de execução antes da mineração. |
+| `op` | `i64` | não | O número da operação nesta sessão do servidor. |
+| `origin` | `i64` | não | O número da operação da quebra direta. É igual a `op` nas quebras diretas. |
+| `secondary` | `bool` | não | Indica se um plugin solicitou esta quebra. |
+
+## player_break_result
+
+O resultado de `try_break_as_player`. Apenas o plugin que fez a solicitação o recebe, desde que continue ativo. Requer `mine_as_player`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número da solicitação. |
+| `origin` | `i64` | não | O número da operação da quebra direta original. |
+| `op` | `i64` | não | O número da operação da tentativa ou zero se ela foi rejeitada antes da verificação da quebra. |
+| `pos` | `block_pos` | não | O bloco solicitado. |
+| `reason` | `str` | não | `mined` em caso de sucesso. Caso contrário, `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` ou `not_harvestable`. |

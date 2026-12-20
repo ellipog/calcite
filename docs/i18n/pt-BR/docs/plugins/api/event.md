@@ -30,7 +30,7 @@ Resultado: [`handle:subscription`](README.md#handles). A assinatura.
 
 ## event_cancel
 
-Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado.
+Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado. O veto em `player_break_check` é definitivo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

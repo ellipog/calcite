@@ -824,3 +824,55 @@ En klient rapporterte status for en resource pack. Svar under konfigurasjon bruk
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren under spill. Valgfritt. |
 | `pack` | `str` | nei | Pakkens UUID i standardformat med bindestreker. |
 | `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | nei | Statusen klienten rapporterte. |
+
+## player_break_check
+
+En spiller er i ferd med å ødelegge en blokk. Hvis du avbryter, stoppes handlingen før blokken fjernes, verktøyet slites, gjenstander slippes eller belønninger for fremskritt deles ut.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `state` | `u32` | nei | Blokktilstandens kjøretids-ID før utvinning. |
+| `op` | `i64` | nei | Operasjonsnummeret i denne serverøkten. |
+| `origin` | `i64` | nei | Operasjonsnummeret fra blokkbruddet spilleren utførte selv. Det er lik `op` når spilleren selv ødelegger blokken. |
+| `secondary` | `bool` | nei | Om en plugin ba om å få ødelagt blokken. |
+
+## player_mined
+
+En spiller i overlevelsesmodus har utvunnet en blokk. Bare en blokk spilleren ødelegger selv, kan starte en ny serie med forespørsler. Krever `mine_as_player`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `state` | `u32` | nei | Blokktilstandens kjøretids-ID før utvinning. |
+| `op` | `i64` | nei | Operasjonsnummeret i denne serverøkten. |
+| `origin` | `i64` | nei | Operasjonsnummeret fra blokkbruddet spilleren utførte selv. Det er lik `op` når spilleren selv ødelegger blokken. |
+| `secondary` | `bool` | nei | Om en plugin ba om å få ødelagt blokken. |
+
+## player_break_result
+
+Resultatet av `try_break_as_player`. Bare pluginen som sendte forespørselen, får resultatet, og bare hvis den fortsatt er aktiv. Krever `mine_as_player`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Forespørselsnummeret. |
+| `origin` | `i64` | nei | Operasjonsnummeret fra blokken spilleren opprinnelig ødela selv. |
+| `op` | `i64` | nei | Operasjonsnummeret for forsøket, eller null hvis forsøket ble avvist før kontrollen. |
+| `pos` | `block_pos` | nei | Blokken forespørselen gjelder. |
+| `reason` | `str` | nei | `mined` ved suksess. Ellers `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` eller `not_harvestable`. |

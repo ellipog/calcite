@@ -824,3 +824,55 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイ中のプレイヤー。 省略できます。 |
 | `pack` | `str` | いいえ | ハイフン付き形式のパック UUID。 |
 | `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | いいえ | クライアントが報告した状態。 |
+
+## player_break_check
+
+プレイヤーがブロックを壊そうとしています。キャンセルすると、ブロックの除去、道具の消耗、アイテムのドロップ、進捗報酬の付与より前に破壊を阻止できます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `state` | `u32` | いいえ | 採掘前のブロック状態のランタイム ID。 |
+| `op` | `i64` | いいえ | このサーバーセッション内の操作番号。 |
+| `origin` | `i64` | いいえ | プレイヤーが直接壊したときの操作番号。直接の破壊では `op` と一致します。 |
+| `secondary` | `bool` | いいえ | プラグインが要求した破壊かどうか。 |
+
+## player_mined
+
+サバイバルモードのプレイヤーがブロックの採掘に成功しました。新たな一連の要求を開始できるのは、プレイヤーが直接壊した場合だけです。`mine_as_player` が必要です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `state` | `u32` | いいえ | 採掘前のブロック状態のランタイム ID。 |
+| `op` | `i64` | いいえ | このサーバーセッション内の操作番号。 |
+| `origin` | `i64` | いいえ | プレイヤーが直接壊したときの操作番号。直接の破壊では `op` と一致します。 |
+| `secondary` | `bool` | いいえ | プラグインが要求した破壊かどうか。 |
+
+## player_break_result
+
+`try_break_as_player` の結果。要求元のプラグインが有効な場合に限り、そのプラグインだけに届きます。`mine_as_player` が必要です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | いいえ | 要求番号。 |
+| `origin` | `i64` | いいえ | 最初にプレイヤーが直接壊したときの操作番号。 |
+| `op` | `i64` | いいえ | 破壊を試みた操作の番号。破壊のチェック前に拒否された場合はゼロです。 |
+| `pos` | `block_pos` | いいえ | 要求の対象ブロック。 |
+| `reason` | `str` | いいえ | 成功時は `mined`。それ以外は `denied`、`offline`、`interrupted`、`wrong_world`、`wrong_region`、`out_of_reach`、`unloaded`、`stale`、`tool_changed`、`not_harvestable` のいずれかです。 |

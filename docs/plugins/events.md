@@ -48,7 +48,7 @@ The plugin requests the `events` capability in `plugin.toml`, which is granted o
 
 ## Order and cancelling
 
-`@on` takes a priority: `Priority.Early`, `Priority.Normal` (the default), `Priority.Late` or `Priority.Observe`. Handlers run in that order; within a priority, plugins run in dependency order, then by ID. A cancelled event goes on to the later handlers, which can uncancel it. `Observe` handlers see the outcome and can't change it.
+`@on` takes a priority: `Priority.Early`, `Priority.Normal` (the default), `Priority.Late` or `Priority.Observe`. Handlers run in that order; within a priority, plugins run in dependency order, then by ID. A cancelled event goes on to the later handlers, which can uncancel it. `Observe` handlers see the outcome and can't change it. A veto in `player_break_check` cannot be revoked.
 
 What a handler does, such as a teleport or an inventory change, is committed when it returns, even if a later handler cancels the event. A plugin that must act only on what really happened does it in an `Observe` handler, which sees the outcome.
 
@@ -229,7 +229,9 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 
 | Event | Cancellable | Fields |
 | --- | --- | --- |
+| `"player_break_check"` | yes | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
 | `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`* |
+| `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
 | `"block_place"` | yes | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | yes | `player`, `item`* |
 | `"item_pickup"` | yes | `player`, `entity`, `item` |
@@ -238,6 +240,20 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 | `"container_open"` | yes | `player`, `pos`, `inventory` |
 | `"container_close"` | no | `player`, `inventory` |
 | `"craft_item"` | yes | `player`, `recipe`, `result`* |
+
+Use `"player_break_check"` to protect a block before removal, including a break requested by a plugin. The initial hit may already have triggered a block effect. A handler can query, log or cancel. Once a handler vetoes removal, a later handler cannot undo that veto.
+
+An observer only needs `events`. A handler that can veto a break also needs an explicit `protect_mining` grant, including for trusted plugins. If that handler fails, the server denies the break. If the plugin is disabled after repeated faults, mining stays blocked until you fix or remove the plugin and restart.
+
+Use the player’s UUID and a local rule in the check. You can read plugin data or configuration, but you cannot call `permission_check`, inventory functions or other services here.
+
+To request another block, declare `events` and `mine_as_player` in an API 1.2 manifest. The operator must explicitly grant `mine_as_player` in `plugins/capabilities.toml` even for a trusted plugin. Subscribe to `"player_mined"` in the region and `"player_break_result"` globally.
+
+Wait for a successful survival harvest with `secondary = false`. Call `try_break_as_player(player, world, pos, expected, origin)` in the region with the target’s exact block state and the original operation number. Only the latest direct harvest can authorize requests, for up to 200 ticks. Choose the targets and pace in your plugin. The server rechecks the player, world, region, reach, block and tool on a later tick.
+
+Send the request from the direct event, a region command or a scheduled task for that player. A broken tool, an expired origin or a changed target can return `STATUS_CONFLICT` immediately. A target that changes after queuing gives `stale`. The server queues up to 256 requests and processes up to 16 per tick.
+
+Keep the returned request number. Only the requesting plugin receives the result. Count a harvest only when `reason` is `mined`. A requested break carries its own `op` and the same `origin`. Ignore events with `secondary = true` when starting a series. Discard outstanding IDs on reload or disable. If you run out of callback budget, you can miss a result. Never assume a missing result means the block is still there.
 
 These interactions run on the client’s budget. Cancelling a block or entity interaction skips its normal action. For `"player_interact_entity"`, the entity handle is supplied for mobs and other non-player targets, but `entity_snapshot` does not read them from this callback. Cancelling `"inventory_click"` resends the menu and cursor without applying the click. Its inventory is a read-only snapshot in menu slot order, valid only in that handler.
 
@@ -285,6 +301,7 @@ The `"piston_move"` event runs in the piston's region before an extension or ret
 | --- | --- | --- |
 | `"tick_start"` | no | `tick` |
 | `"tick_end"` | no | `tick` |
+| `"player_break_result"` | no | `request`, `origin`, `op`, `pos`, `reason` |
 | `"datapack_reload"` | no | |
 | `"server_started"` | no | |
 | `"server_stopping"` | no | |
@@ -296,6 +313,6 @@ The `"piston_move"` event runs in the piston's region before an extension or ret
 
 `"server_started"` fires once after startup completes. `"server_stopping"` fires before plugins unload and before the final save on stop or transfer shutdown. A hot handoff does not fire `"server_stopping"` during its reversible freeze. Both events use the global instance and a fresh tick budget.
 
-Fired today: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` is a read-only snapshot valid only during that handler. Use `inventory_size` and `inventory_get` to read it. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.

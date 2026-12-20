@@ -1671,4 +1671,12 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
     return t->player_ban_pardon(t->host, ctx, uuid_ptr, uuid_len, entry_ptr, entry_len);
 }
 
+int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 205u || (size_t)t->struct_size < offsetof(CalciteHostV1, try_break_as_player) + sizeof(t->try_break_as_player) || t->try_break_as_player == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->try_break_as_player(t->host, ctx, player, world, pos_ptr, pos_len, expected, origin, out);
+}
+
 #endif
