@@ -25,6 +25,8 @@ on:
       - '.github/workflows/rig-deep.yml'
       - '.github/actions/retry-test-shard.sh'
       - '.github/actions/setup-calx/action.yml'
+      - '.github/actions/restore-ci-tools/action.yml'
+      - '.github/actions/windows-calx-toolchain/**'
       - 'src/test/run.calx'
       - 'tools/clx585.calx'
       - 'tools/clx585_retry.calx'
@@ -60,9 +62,9 @@ concurrency:
     ${{
       github.event_name == 'pull_request' && format('rig-deep-pr-{0}', github.ref) ||
       github.event_name == 'workflow_run' && format('rig-deep-{0}', github.event.workflow_run.head_branch) ||
-      format('rig-deep-manual-{0}', github.ref)
+      format('rig-deep-manual-{0}', github.run_id)
     }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CXX: clang++
@@ -149,9 +151,20 @@ jobs:
             [[ "$plan_job" =~ ^[0-9]+$ ]]
             plan_log=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$plan_job/logs" | tr -d '\r\0')
             if grep -aEq '(^|Z[[:space:]]+)mode=skip$' <<< "$plan_log"; then
-              echo "Rig run $rig_run_id skipped the game checks."
-              echo "skip_all=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              if prior_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs?event=workflow_run&per_page=100" 2>/dev/null); then
+                prior_conclusion=$(jq -r --argjson cur "$GITHUB_RUN_ID" --arg br "$target_branch" '
+                  [.workflow_runs[]
+                    | select(.id < $cur and (.display_title | test("^rig-deep [0-9a-f]{40} \\(" + ($br | gsub("\\."; "\\.")) + "\\) rig:[0-9]+$")))
+                  ] | sort_by(.id) | reverse | .[0].conclusion // ""' <<< "$prior_json" 2>/dev/null || echo "error")
+              else
+                prior_conclusion="error"
+              fi
+              if [ "$prior_conclusion" != "cancelled" ] && [ "$prior_conclusion" != "error" ]; then
+                echo "Rig run $rig_run_id skipped the game checks."
+                echo "skip_all=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "Rig run $rig_run_id skipped game checks, but prior $target_branch Rig-deep run status was '$prior_conclusion'; running deep checks on $target_sha."
             fi
             calx_sha=$(sed -nE 's/^([0-9T:.\-]+Z[[:space:]]+)?calx-commit=([0-9a-f]{40})$/\2/p' <<< "$plan_log" | sort -u)
             if ! [[ "$calx_sha" =~ ^[0-9a-f]{40}$ ]]; then
@@ -387,7 +400,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -428,7 +440,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: calcite/build/plugin-fixtures
-          key: plugin-fixtures-v2-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ hashFiles('calcite/plugins/sdk/**', 'calcite/plugins/samples/**', 'calcite/src/plugin/source_compiler.calx', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
+          key: plugin-fixtures-v2-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ hashFiles('calcite/plugins/sdk/**', 'calcite/plugins/samples/**', 'calcite/src/plugin/bundle.calx', 'calcite/src/plugin/cache.calx', 'calcite/src/plugin/manifest.calx', 'calcite/src/plugin/source_compiler.calx', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/**', 'calcite/src/test/login.calx', 'calcite/src/test/play.calx', 'calcite/src/test/refs_saved_staged.calx', 'calcite/src/test/cal_1580.calx', 'calcite/src/test/cal_1448.calx', 'calcite/src/test/disconnect_journal_save.calx', 'calcite/src/test/restart_transfer.calx', 'calcite/tools/ci_suite_groups.calx', 'calcite/tools/build_plugin_fixtures.calx') }}
           restore-keys: |
             plugin-fixtures-v2-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-
 
@@ -443,6 +455,7 @@ jobs:
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
+          CALX_LEAKS: ${{ matrix.platform == 'windows' && '0' || '1' }}
           RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
           RUN_BOT_BUILD: ${{ needs.plan.outputs.run_bot_build }}
           NEED_FIXTURES: ${{ needs.plan.outputs.need_plugin_fixtures }}
@@ -464,13 +477,15 @@ jobs:
           CALX_CACHE="$RUNNER_TEMP/clx585-runner-cache" calx build --release src/test/run.calx -o "$out/ci-run${ext}"
           if [ "$RUN_TESTS" = "true" ]; then
             "$out/ci-run${ext}" --suite --mode debug --no-tests --no-docs --no-builds --no-packets
-            cp "build/test-suite/${PLATFORM}/suite${ext}" "$out/suite${ext}"
+            if [ -f "build/test-suite/${PLATFORM}/suite${ext}" ]; then
+              cp "build/test-suite/${PLATFORM}/suite${ext}" "$out/suite${ext}"
+            fi
           fi
           if [ "$RUN_BOT_BUILD" = "true" ]; then
             CALX_CACHE="$RUNNER_TEMP/clx585-retry-cache" calx build tools/clx585_retry.calx -o "$RUNNER_TEMP/clx585_retry${ext}"
             "$RUNNER_TEMP/clx585_retry${ext}" calx build src/rig/session.calx -o "$RUNNER_TEMP/session-debug${ext}"
           fi
-          if [ "$NEED_FIXTURES" = "true" ] && [ "$RUN_TESTS" = "true" ] && [ "$FIXTURES_HIT" != "true" ]; then
+          if [ "$NEED_FIXTURES" = "true" ] && [ "$RUN_TESTS" = "true" ] && [ "$FIXTURES_HIT" != "true" ] && [ -f "$out/suite${ext}" ]; then
             if [ -f tools/build_plugin_fixtures.calx ]; then
               CALX_CACHE="$RUNNER_TEMP/clx585-runner-cache" calx tools/build_plugin_fixtures.calx \
                 --suite-bin "$out/suite${ext}" \
@@ -490,38 +505,24 @@ jobs:
 
       - name: Prune unused objects before caching
         shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          PLAN_MODE: ${{ needs.plan.outputs.mode }}
+          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
         run: |
+          ext=""
+          if [ "$PLATFORM" = "windows" ]; then ext=".exe"; fi
           obj="$GITHUB_WORKSPACE/calx-cache/obj"
-          if [ -d "$obj" ]; then
+          if [ -d "$obj" ] && [ "$RUN_TESTS" = "true" ] && [ "$PLAN_MODE" = "full" ] && [ -f "calcite/build/debug-bin/suite${ext}" ]; then
             find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
             du -sh "$obj" || true
           fi
 
       - uses: actions/cache/save@v4
-        if: github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (needs.plan.outputs.target_ref == 'refs/heads/main' || startsWith(needs.plan.outputs.target_ref, 'refs/heads/26.'))
+        if: github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main'
         with:
           path: calx-cache/obj
           key: calx-objects-${{ matrix.platform }}-debug-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ needs.plan.outputs.calx_sha }}-${{ needs.plan.outputs.target_sha || github.sha }}
-
-      - name: Prune superseded object caches
-        if: needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && github.run_attempt == '1'
-        continue-on-error: true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: calx-objects-${{ matrix.platform }}-debug-
-        run: |
-          set -euo pipefail
-          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
-            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
-            | jq -rs --arg prefix "$CACHE_PREFIX" \
-              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.key)"' \
-            | tr -d '\r')
-          while IFS=$'\t' read -r id key; do
-            [ -n "$id" ] || continue
-            echo "Deleting superseded cache $id ($key)"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
-          done <<< "$candidates"
 
   debug:
     name: Debug (${{ matrix.label }})
@@ -596,7 +597,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: calcite/build/plugin-fixtures
-          key: plugin-fixtures-v2-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ hashFiles('calcite/plugins/sdk/**', 'calcite/plugins/samples/**', 'calcite/src/plugin/source_compiler.calx', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
+          key: plugin-fixtures-v2-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ hashFiles('calcite/plugins/sdk/**', 'calcite/plugins/samples/**', 'calcite/src/plugin/bundle.calx', 'calcite/src/plugin/cache.calx', 'calcite/src/plugin/manifest.calx', 'calcite/src/plugin/source_compiler.calx', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/**', 'calcite/src/test/login.calx', 'calcite/src/test/play.calx', 'calcite/src/test/refs_saved_staged.calx', 'calcite/src/test/cal_1580.calx', 'calcite/src/test/cal_1448.calx', 'calcite/src/test/disconnect_journal_save.calx', 'calcite/src/test/restart_transfer.calx', 'calcite/tools/ci_suite_groups.calx', 'calcite/tools/build_plugin_fixtures.calx') }}
           restore-keys: |
             plugin-fixtures-v2-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-
 
@@ -646,7 +647,13 @@ jobs:
           if [ "$RUN_TESTS" != "true" ]; then
             args+=(--no-tests)
           else
-            args+=(--prebuilt-suite "$GITHUB_WORKSPACE/calcite/build/debug-bin/suite${ext}")
+            if [ -f "build/debug-bin/suite${ext}" ]; then
+              if [ "$PLATFORM" = "windows" ]; then
+                args+=(--prebuilt-suite "$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/debug-bin/suite.exe")")
+              else
+                args+=(--prebuilt-suite "$GITHUB_WORKSPACE/calcite/build/debug-bin/suite")
+              fi
+            fi
             if [ "$TEST_SCOPE" = "subset" ]; then
               printf '%s\n' $TESTS > "$RUNNER_TEMP/tests.txt"
               args+=(--only-file "$RUNNER_TEMP/tests.txt")
@@ -697,7 +704,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: write
+    outputs:
+      fixtures_bundled: ${{ steps.build.outputs.fixtures_bundled }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -741,7 +749,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: calcite/build/plugin-fixtures
-          key: plugin-fixtures-v2-linux-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ hashFiles('calcite/plugins/sdk/**', 'calcite/plugins/samples/**', 'calcite/src/plugin/source_compiler.calx', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
+          key: plugin-fixtures-v2-linux-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ hashFiles('calcite/plugins/sdk/**', 'calcite/plugins/samples/**', 'calcite/src/plugin/bundle.calx', 'calcite/src/plugin/cache.calx', 'calcite/src/plugin/manifest.calx', 'calcite/src/plugin/source_compiler.calx', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/**', 'calcite/src/test/login.calx', 'calcite/src/test/play.calx', 'calcite/src/test/refs_saved_staged.calx', 'calcite/src/test/cal_1580.calx', 'calcite/src/test/cal_1448.calx', 'calcite/src/test/disconnect_journal_save.calx', 'calcite/src/test/restart_transfer.calx', 'calcite/tools/ci_suite_groups.calx', 'calcite/tools/build_plugin_fixtures.calx') }}
           restore-keys: |
             plugin-fixtures-v2-linux-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-
 
@@ -751,6 +759,7 @@ jobs:
           sleep 1
 
       - name: Test stack_depth tool and build instrumented suite once
+        id: build
         working-directory: calcite
         env:
           NEED_FIXTURES: ${{ needs.plan.outputs.need_plugin_fixtures }}
@@ -766,6 +775,7 @@ jobs:
           set -euo pipefail
           out="build/stack-bin"
           mkdir -p "$out"
+          fixtures_bundled="false"
           CALX_CACHE="$RUNNER_TEMP/clx585-runner-cache" calx test tools/stack_depth.calx
           CALX_CACHE="$RUNNER_TEMP/clx585-runner-cache" calx build --release tools/stack_depth.calx -o "$out/ci-stack-depth"
           if grep -q 'build_only' tools/stack_depth.calx; then
@@ -780,8 +790,10 @@ jobs:
                 --jobs 4 \
                 --salt "${CALX_SHA}:${CLANG_KEY}:"
               cp -r build/plugin-fixtures "$out/plugin-fixtures"
+              fixtures_bundled="true"
             fi
           fi
+          echo "fixtures_bundled=$fixtures_bundled" >> "$GITHUB_OUTPUT"
           ls -lh "$out"
 
       - uses: actions/upload-artifact@v4
@@ -799,32 +811,13 @@ jobs:
           fi
 
       - uses: actions/cache/save@v4
-        if: github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (needs.plan.outputs.target_ref == 'refs/heads/main' || startsWith(needs.plan.outputs.target_ref, 'refs/heads/26.'))
+        if: github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main'
         with:
           path: |
             calx-cache/obj
             calcite/build/stack-depth/linux/stack-cc-*
             calcite/build/stack-depth/linux/stack_hook-*.o
           key: calx-objects-linux-stack-${{ steps.calx.outputs.clang_key }}-${{ needs.plan.outputs.calx_sha }}-${{ needs.plan.outputs.target_sha || github.sha }}
-
-      - name: Prune superseded object caches
-        if: needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && github.run_attempt == '1'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: calx-objects-linux-stack-
-        run: |
-          set -euo pipefail
-          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
-            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
-            | jq -rs --arg prefix "$CACHE_PREFIX" \
-              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.key)"' \
-            | tr -d '\r')
-          while IFS=$'\t' read -r id key; do
-            [ -n "$id" ] || continue
-            echo "Deleting superseded cache $id ($key)"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
-          done <<< "$candidates"
 
   stack:
     name: Stack depth (${{ matrix.shard }})
@@ -843,7 +836,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -874,11 +866,11 @@ jobs:
           path: calcite/build/stack-bin
 
       - name: Restore cached plugin fixtures
-        if: needs.plan.outputs.need_plugin_fixtures == 'true'
+        if: needs.plan.outputs.need_plugin_fixtures == 'true' && needs.build-stack.outputs.fixtures_bundled != 'true'
         uses: actions/cache/restore@v4
         with:
           path: calcite/build/plugin-fixtures
-          key: plugin-fixtures-v2-linux-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ hashFiles('calcite/plugins/sdk/**', 'calcite/plugins/samples/**', 'calcite/src/plugin/source_compiler.calx', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
+          key: plugin-fixtures-v2-linux-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-${{ hashFiles('calcite/plugins/sdk/**', 'calcite/plugins/samples/**', 'calcite/src/plugin/bundle.calx', 'calcite/src/plugin/cache.calx', 'calcite/src/plugin/manifest.calx', 'calcite/src/plugin/source_compiler.calx', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/**', 'calcite/src/test/login.calx', 'calcite/src/test/play.calx', 'calcite/src/test/refs_saved_staged.calx', 'calcite/src/test/cal_1580.calx', 'calcite/src/test/cal_1448.calx', 'calcite/src/test/disconnect_journal_save.calx', 'calcite/src/test/restart_transfer.calx', 'calcite/tools/ci_suite_groups.calx', 'calcite/tools/build_plugin_fixtures.calx') }}
           restore-keys: |
             plugin-fixtures-v2-linux-${{ needs.plan.outputs.calx_sha }}-${{ steps.calx.outputs.clang_key }}-${{ steps.calx.outputs.msvc }}-
 
@@ -952,29 +944,40 @@ jobs:
           bash ../rig-tools/.github/actions/retry-test-shard.sh ./build/stack-bin/ci-stack-depth "${args[@]}"
 
       - uses: actions/cache/save@v4
-        if: matrix.shard == '1/2' && github.run_attempt == '1' && steps.su-cache.outputs.cache-hit != 'true' && (needs.plan.outputs.target_ref == 'refs/heads/main' || startsWith(needs.plan.outputs.target_ref, 'refs/heads/26.'))
+        if: matrix.shard == '1/2' && github.run_attempt == '1' && steps.su-cache.outputs.cache-hit != 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main'
         with:
           path: calcite/build/stack-depth/linux/windows-su
           key: calx-stack-su-linux-${{ steps.calx.outputs.clang_key }}-${{ needs.plan.outputs.calx_sha }}-${{ needs.plan.outputs.target_sha || github.sha }}
 
-      - name: Prune superseded stack-usage caches
-        if: matrix.shard == '1/2' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && github.run_attempt == '1'
+  prune-caches:
+    name: Prune superseded deep caches
+    needs: [plan, build-debug, build-stack, stack]
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Prune superseded deep caches
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: calx-stack-su-linux-
+          TARGET_REF: ${{ github.ref }}
+          CACHE_PREFIXES: calx-objects-linux-debug- calx-objects-windows-debug- calx-objects-linux-stack- calx-stack-su-linux-
         run: |
           set -euo pipefail
-          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
-            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
-            | jq -rs --arg prefix "$CACHE_PREFIX" \
-              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.key)"' \
-            | tr -d '\r')
-          while IFS=$'\t' read -r id key; do
-            [ -n "$id" ] || continue
-            echo "Deleting superseded cache $id ($key)"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
-          done <<< "$candidates"
+          for CACHE_PREFIX in $CACHE_PREFIXES; do
+            candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
+              -f ref="$TARGET_REF" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
+              | jq -rs --arg ref "$TARGET_REF" --arg prefix "$CACHE_PREFIX" \
+                '[.[].actions_caches[]? | select(.ref == $ref and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.key)"' \
+              | tr -d '\r')
+            while IFS=$'\t' read -r id key; do
+              [ -n "$id" ] || continue
+              echo "Deleting superseded cache $id ($key) on $TARGET_REF"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
+            done <<< "$candidates"
+          done
 
   finalize:
     name: Report deep status and trigger nightly
@@ -989,14 +992,15 @@ jobs:
       pull-requests: read
     steps:
       - uses: actions/checkout@v4
-        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && ((needs.plan.outputs.run_debug == 'true' && ((needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')) || (needs.build-debug.result == 'failure' && github.run_attempt != '1'))) || (needs.plan.outputs.run_stack == 'true' && ((needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')) || (needs.build-stack.result == 'failure' && github.run_attempt != '1'))))
+        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && ((needs.plan.outputs.run_debug == 'true' && ((needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')) || (needs.build-debug.result != 'success' && needs.build-debug.result != 'skipped' && github.run_attempt != '1'))) || (needs.plan.outputs.run_stack == 'true' && ((needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')) || (needs.build-stack.result != 'success' && needs.build-stack.result != 'skipped' && github.run_attempt != '1'))))
         with:
           path: calcite
           ref: ${{ needs.plan.outputs.target_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Check out workflow actions
-        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && ((needs.plan.outputs.run_debug == 'true' && ((needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')) || (needs.build-debug.result == 'failure' && github.run_attempt != '1'))) || (needs.plan.outputs.run_stack == 'true' && ((needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')) || (needs.build-stack.result == 'failure' && github.run_attempt != '1'))))
+        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && ((needs.plan.outputs.run_debug == 'true' && ((needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')) || (needs.build-debug.result != 'success' && needs.build-debug.result != 'skipped' && github.run_attempt != '1'))) || (needs.plan.outputs.run_stack == 'true' && ((needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')) || (needs.build-stack.result != 'success' && needs.build-stack.result != 'skipped' && github.run_attempt != '1'))))
         uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -1006,7 +1010,7 @@ jobs:
 
       - name: Restore prebuilt CI tools
         id: tools
-        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && ((needs.plan.outputs.run_debug == 'true' && ((needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')) || (needs.build-debug.result == 'failure' && github.run_attempt != '1'))) || (needs.plan.outputs.run_stack == 'true' && ((needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')) || (needs.build-stack.result == 'failure' && github.run_attempt != '1'))))
+        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && ((needs.plan.outputs.run_debug == 'true' && ((needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')) || (needs.build-debug.result != 'success' && needs.build-debug.result != 'skipped' && github.run_attempt != '1'))) || (needs.plan.outputs.run_stack == 'true' && ((needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')) || (needs.build-stack.result != 'success' && needs.build-stack.result != 'skipped' && github.run_attempt != '1'))))
         uses: ./rig-tools/.github/actions/restore-ci-tools
         with:
           calcite_dir: calcite
@@ -1016,7 +1020,7 @@ jobs:
         uses: ./rig-tools/.github/actions/setup-calx
 
       - name: Report main Debug status
-        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && needs.plan.outputs.run_debug == 'true' && ((needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')) || (needs.build-debug.result == 'failure' && github.run_attempt != '1'))
+        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && needs.plan.outputs.run_debug == 'true' && ((needs.debug.result != 'skipped' && (needs.debug.result == 'success' || github.run_attempt != '1')) || (needs.build-debug.result != 'success' && needs.build-debug.result != 'skipped' && github.run_attempt != '1'))
         continue-on-error: true
         working-directory: calcite
         env:
@@ -1035,7 +1039,7 @@ jobs:
           fi
 
       - name: Report main Stack depth status
-        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && needs.plan.outputs.run_stack == 'true' && ((needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')) || (needs.build-stack.result == 'failure' && github.run_attempt != '1'))
+        if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && needs.plan.outputs.run_stack == 'true' && ((needs.stack.result != 'skipped' && (needs.stack.result == 'success' || github.run_attempt != '1')) || (needs.build-stack.result != 'success' && needs.build-stack.result != 'skipped' && github.run_attempt != '1'))
         continue-on-error: true
         working-directory: calcite
         env:
@@ -1070,17 +1074,31 @@ jobs:
           set -euo pipefail
           if [ "$TARGET_BRANCH" = "main" ]; then
             # Avoid firing no-op nightly.yml dispatches when today's 03:00 UTC nightly is already
-            # published for the current Minecraft version.
+            # published for the current Minecraft version. Fail open on API errors.
             start=$(date -u -d "$(date -u +%F) 03:00" +%s)
             if [ "$(date -u +%s)" -lt "$start" ]; then start=$((start - 86400)); fi
-            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
-              --jq '[.[] | select((.draft | not) and (.tag_name == "nightly" or (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$"))))] | sort_by(.published_at) | reverse | .[0] // empty')
-            latest_tag=$(jq -r '.tag_name // ""' <<< "$latest")
-            latest_pub=$(jq -r '.published_at // ""' <<< "$latest")
-            if [ -n "$latest_tag" ] && [ -n "$latest_pub" ] && [ "$(date -u -d "$latest_pub" +%s)" -ge "$start" ]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '[.[] | select((.draft | not) and (.tag_name == "nightly" or (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$"))))] | sort_by(.published_at) | reverse | .[0] // empty' 2>/dev/null || true)
+            latest_tag=$(jq -r '.tag_name // ""' <<< "$latest" 2>/dev/null || true)
+            latest_pub=$(jq -r '.published_at // ""' <<< "$latest" 2>/dev/null || true)
+            pub_ts=$(date -u -d "$latest_pub" +%s 2>/dev/null || echo 0)
+            if [ -n "$latest_tag" ] && [ -n "$latest_pub" ] && [ "$pub_ts" -ge "$start" ]; then
               mc_of() {
-                gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/oracle/versions.json?ref=$1" 2>/dev/null \
-                  | jq -r 'keys[0] // ""' || true
+                local ref="$1" ids_src mc=""
+                ids_src=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/src/protocol/ids.calx?ref=$ref" 2>/dev/null || true)
+                if [ -n "$ids_src" ]; then
+                  mc=$(awk '
+                    /^[[:space:]]*pub fn game_version[[:space:]]*\(/ { in_fn=1 }
+                    in_fn && /return/ {
+                      if (match($0, /"[^"]+"/)) {
+                        print substr($0, RSTART+1, RLENGTH-2)
+                        exit
+                      }
+                    }
+                    in_fn && /\}/ { in_fn=0 }
+                  ' <<< "$ids_src")
+                fi
+                echo "$mc"
               }
               cur_mc=$(mc_of "$latest_tag")
               new_mc=$(mc_of "$TARGET_SHA")

@@ -11,25 +11,47 @@ if "$@" 2>&1 | tee "$log_dir/first"; then
     exit 0
 fi
 
-# Extract failed test paths from attempt 1. Only use targeted retry if every FAIL line is a
-# specific test file and the command is one of our runners that supports --only-file.
-other_fails=$(awk '
-    $1 == "FAIL" {
+# Extract failed test paths from attempt 1. Only use targeted retry if the runner finished with a
+# matching failure tally and every top-level FAIL line is a specific test file (never a suite or
+# binary build failure).
+can_target=$(awk '
+    { sub(/\r$/, "") }
+    /^FAIL / {
         name = $2
         sub(/:$/, "", name)
-        if (name ~ /^src\/[^[:space:]]+\.calx$/) {
+        if ($3 != "builds" && name ~ /^src\/[^[:space:]]+\.calx$/ && name !~ /^src\/test\/(_suite|_ci_|doc_|run\.calx)/) {
+            file_fails++
             if (!seen[name]++) print name > failed_file
         } else {
             other++
         }
+        next
     }
-    END { print other + 0 }
+    /^[0-9]+ passed, [0-9]+ failed, in [0-9.]+s$/ {
+        tally_seen++
+        tally_fails = $3 + 0
+        next
+    }
+    /^[0-9]+ inline test run\(s\) failed in [0-9.]+s$/ {
+        tally_seen++
+        tally_fails = $1 + 0
+        next
+    }
+    END {
+        if (other == 0 && tally_seen == 1 && tally_fails == file_fails && file_fails > 0) {
+            print "ok"
+        } else {
+            print "full"
+        }
+    }
 ' failed_file="$log_dir/failed.txt" "$log_dir/first")
 
 retry_cmd=("$@")
 targeted="false"
-if [ "$other_fails" = "0" ] && [ -s "$log_dir/failed.txt" ]; then
-    prog_base=$(basename "$1")
+if [ "$can_target" = "ok" ] && [ -s "$log_dir/failed.txt" ]; then
+    prog_base=$(basename "${1//\\//}")
+    arg2="${2:-}"
+    arg2="${arg2//\\//}"
     is_suite_runner="false"
     is_inline_runner="false"
     case "$prog_base" in
@@ -40,19 +62,20 @@ if [ "$other_fails" = "0" ] && [ -s "$log_dir/failed.txt" ]; then
             is_inline_runner="true"
             ;;
         calx|calx.exe)
-            if [ "${2:-}" = "tools/run_inline_tests.calx" ]; then
+            if [ "$arg2" = "tools/run_inline_tests.calx" ]; then
                 is_inline_runner="true"
-            elif [ "${2:-}" = "src/test/run.calx" ]; then
+            elif [ "$arg2" = "src/test/run.calx" ]; then
                 is_suite_runner="true"
             fi
             ;;
     esac
 
     if [ "$is_suite_runner" = "true" ] && ! grep -qv '^src/test/' "$log_dir/failed.txt"; then
-        # Rebuild args without --shard/--only-file and without non-test checks already passed.
+        # Rebuild args without --shard/--only-file and without duplicating --no-* flags.
         rebuilt=()
         skip_next="false"
         has_positional="false"
+        had_no_packets="false"
         idx=0
         start_idx=1
         if [ "$prog_base" = "calx" ] || [ "$prog_base" = "calx.exe" ]; then
@@ -67,21 +90,28 @@ if [ "$other_fails" = "0" ] && [ -s "$log_dir/failed.txt" ]; then
                 continue
             fi
             case "$arg" in
+                --)
+                    has_positional="true"
+                    rebuilt+=("$arg")
+                    ;;
                 --shard|--only-file)
                     skip_next="true"
                     ;;
                 --shard=*|--only-file=*)
+                    ;;
+                --no-docs|--no-builds)
+                    ;;
+                --no-packets)
+                    had_no_packets="true"
                     ;;
                 --jobs|--mode|--prebuilt-suite|--ci-group|--prebuilt-server|--prebuilt-unit|--plugin-fixtures-dir)
                     rebuilt+=("$arg")
                     idx=1
                     ;;
                 -*)
+                    rebuilt+=("$arg")
                     if [ "$idx" = "1" ]; then
-                        rebuilt+=("$arg")
                         idx=0
-                    else
-                        rebuilt+=("$arg")
                     fi
                     ;;
                 *)
@@ -96,13 +126,18 @@ if [ "$other_fails" = "0" ] && [ -s "$log_dir/failed.txt" ]; then
             esac
         done
         if [ "$has_positional" = "false" ]; then
-            retry_cmd=("${rebuilt[@]}" --shard 1/1 --no-docs --no-builds --no-packets --only-file "$log_dir/failed.txt")
+            retry_cmd=("${rebuilt[@]}" --shard 1/1 --no-docs --no-builds)
+            if [ "$had_no_packets" = "true" ]; then
+                retry_cmd+=(--no-packets)
+            fi
+            retry_cmd+=(--only-file "$log_dir/failed.txt")
             targeted="true"
         fi
     elif [ "$is_inline_runner" = "true" ] && ! grep -q '^src/test/' "$log_dir/failed.txt"; then
         rebuilt=()
         skip_next="false"
         take_val="false"
+        after_ddash="false"
         start_idx=1
         if [ "$prog_base" = "calx" ] || [ "$prog_base" = "calx.exe" ]; then
             rebuilt+=("$1" "$2")
@@ -120,7 +155,13 @@ if [ "$other_fails" = "0" ] && [ -s "$log_dir/failed.txt" ]; then
                 take_val="false"
                 continue
             fi
+            if [ "$after_ddash" = "true" ]; then
+                continue
+            fi
             case "$arg" in
+                --)
+                    after_ddash="true"
+                    ;;
                 --only-file)
                     skip_next="true"
                     ;;
@@ -156,14 +197,15 @@ status=0
 # Report only tests that were explicitly observed failing and then passing.
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
 awk -v url="$run_url" '
+    { sub(/\r$/, "") }
     FILENAME == ARGV[1] {
-        if ($1 == "FAIL" && $2 ~ /^src\/[^[:space:]]+\.calx:?$/) {
+        if (/^FAIL / && $3 != "builds" && $2 ~ /^src\/[^[:space:]]+\.calx:?$/) {
             sub(/:$/, "", $2)
             if (!failed[$2]++) order[++n] = $2
         }
         next
     }
-    $1 == "ok" {
+    /^ok[[:space:]]+/ {
         sub(/:$/, "", $2)
         passed[$2] = 1
     }

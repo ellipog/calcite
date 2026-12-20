@@ -14,8 +14,8 @@ outputs:
     description: Directory holding prebuilt CI tool binaries.
     value: ${{ steps.key.outputs.dir }}
   hit:
-    description: Whether the prebuilt CI tools cache hit.
-    value: ${{ steps.restore.outputs.cache-hit }}
+    description: Whether all prebuilt CI tools were restored from cache.
+    value: ${{ steps.verify.outputs.hit }}
 runs:
   using: composite
   steps:
@@ -28,6 +28,8 @@ runs:
         set -euo pipefail
         cd "$CALCITE_DIR"
         files=(
+          .github/calx-min-commit
+          .github/actions/restore-ci-tools/action.yml
           calx.toml
           tools/repo.calx
           tools/media_layout.calx
@@ -60,10 +62,32 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: ${{ steps.key.outputs.dir }}
-        key: ci-tools-v1-linux-${{ steps.key.outputs.hash }}
+        key: ci-tools-v2-linux-${{ steps.key.outputs.hash }}
+
+    - name: Verify restored CI tools
+      id: verify
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        OUT_DIR: ${{ steps.key.outputs.dir }}
+      run: |
+        set -euo pipefail
+        if [ "$CACHE_HIT" != "true" ]; then
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        for bin in check_pr check_loopback check_i18n check_plugin_guides ci_plan clx585_retry ci_red_main run_inline_tests build_plugin_fixtures; do
+          if [ ! -x "$OUT_DIR/$bin" ]; then
+            echo "::warning::Restored CI tools cache is missing executable $bin; clearing partial dir and treating as cache miss."
+            rm -rf -- "$OUT_DIR"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+        echo "hit=true" >> "$GITHUB_OUTPUT"
 
     - name: Build prebuilt CI tools (main cache warm)
-      if: inputs.save == 'true' && steps.restore.outputs.cache-hit != 'true'
+      if: inputs.save == 'true' && steps.verify.outputs.hit != 'true'
       shell: bash
       env:
         CALCITE_DIR: ${{ inputs.calcite_dir }}
@@ -84,28 +108,32 @@ runs:
           "build_plugin_fixtures:tools/build_plugin_fixtures.calx"
         )
         pids=()
+        failed=0
         for spec in "${tools[@]}"; do
           name="${spec%%:*}"
           src="${spec#*:}"
           (
             tmp_cache="$RUNNER_TEMP/ci-tools-build-$name"
+            trap 'rm -rf -- "$tmp_cache"' EXIT
             CALX_CACHE="$tmp_cache" CALX_LTO=0 calx build --release "$src" -o "$OUT_DIR/$name"
             strip --strip-all "$OUT_DIR/$name"
-            rm -rf -- "$tmp_cache"
           ) &
           pids+=("$!")
           if [ "${#pids[@]}" -ge 4 ]; then
-            wait "${pids[0]}"
+            wait "${pids[0]}" || failed=1
             pids=("${pids[@]:1}")
           fi
         done
         for pid in "${pids[@]}"; do
-          wait "$pid"
+          wait "$pid" || failed=1
         done
+        if [ "$failed" -ne 0 ]; then
+          exit 1
+        fi
 
     - name: Save prebuilt CI tools cache
-      if: inputs.save == 'true' && steps.restore.outputs.cache-hit != 'true'
+      if: inputs.save == 'true' && steps.verify.outputs.hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: ${{ steps.key.outputs.dir }}
-        key: ci-tools-v1-linux-${{ steps.key.outputs.hash }}
+        key: ci-tools-v2-linux-${{ steps.key.outputs.hash }}

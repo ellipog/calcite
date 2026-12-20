@@ -37,6 +37,9 @@ outputs:
   release:
     description: Installed Calx release tag (empty when built from source).
     value: ${{ steps.install-calx.outputs.release }}
+  sha:
+    description: Resolved 40-hex Calx commit SHA.
+    value: ${{ steps.install-calx.outputs.sha || inputs.calx_sha || inputs.sha }}
   version:
     description: Installed Calx version without leading v (empty when built from source).
     value: ${{ steps.install-calx.outputs.version }}
@@ -98,11 +101,11 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         INPUT_RELEASE: ${{ inputs.release }}
+        INPUT_CALX_SHA: ${{ inputs.calx_sha || inputs.sha }}
         RELEASES_JSON: ${{ inputs.releases_json }}
         RUNNER_OS_NAME: ${{ runner.os }}
       run: |
         set -euo pipefail
-        rm -rf -- "$RUNNER_TEMP/calx-current"
         if [ "$RUNNER_OS_NAME" = "Windows" ]; then
           suffix="windows-x64.zip"
         else
@@ -132,6 +135,10 @@ runs:
           echo "::error::Could not find a published Calx release for $RUNNER_OS_NAME."
           exit 1
         fi
+        if [[ ! "$release" =~ ^v[0-9A-Za-z._-]+$ || "$release" == *..* ]]; then
+          echo "::error::Invalid Calx release tag: '$release'."
+          exit 1
+        fi
         version="${release#v}"
         dir="$RUNNER_TEMP/calx-current"
         bin="$dir/calx/bin/calx"
@@ -155,18 +162,32 @@ runs:
             else
               tar -xzf "$archive"
             fi
+            rm -f -- "$archive" "$archive.sha256"
           )
           printf '%s' "$release" > "$dir/.release"
         fi
         if [ "$RUNNER_OS_NAME" = "Windows" ]; then
           cygpath -w "$dir/calx/bin" >> "$GITHUB_PATH"
+          cache_root="$(cygpath -w "$dir/calx")"
         else
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
+          cache_root="$dir/calx"
+        fi
+        resolved_sha=""
+        if [[ "$INPUT_CALX_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          resolved_sha="$INPUT_CALX_SHA"
+        else
+          resolved_sha="$(gh api "repos/ellipog/calx/commits/$release" --jq .sha 2>/dev/null | tr -d '\r' || true)"
+          if ! [[ "$resolved_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            resolved_sha=""
+          fi
         fi
         {
           echo "release=$release"
+          echo "sha=$resolved_sha"
           echo "version=$version"
           echo "root=$dir/calx"
+          echo "cache_root=$cache_root"
         } >> "$GITHUB_OUTPUT"
 
     - name: Checkout Calx source
@@ -247,17 +268,27 @@ runs:
       if: runner.os == 'Linux' && inputs.toolchain == 'true' && steps.install-calx.outputs.release != ''
       shell: bash
       env:
+        CALX_RELEASE: ${{ steps.install-calx.outputs.release }}
         TC_ROOT: ${{ steps.install-calx.outputs.root }}
       run: |
         set -euo pipefail
-        if [ -f "$TC_ROOT/toolchain/bin/clang" ] || [ ! -f "$TC_ROOT/toolchain.txt" ]; then
+        if [ -x "$TC_ROOT/toolchain/bin/clang" ] || [ ! -f "$TC_ROOT/toolchain.txt" ]; then
           exit 0
+        fi
+        manifest="$TC_ROOT/toolchain.txt"
+        file="$(sed -n '1{s/\r$//;p;}' "$manifest")"
+        sum="$(sed -n '2{s/\r$//;p;}' "$manifest")"
+        name="$(sed -n '3{s/\r$//;p;}' "$manifest")"
+        if [[ ! "$file" =~ ^calx-toolchain-[a-zA-Z0-9._-]+-linux-x64\.tar\.xz$ ||
+              ! "$sum" =~ ^[a-f0-9]{64}$ || -z "$name" ]]; then
+          echo "::error::Invalid toolchain manifest for Linux Calx $CALX_RELEASE."
+          exit 1
         fi
         {
           echo "root=$TC_ROOT"
-          echo "file=$(sed -n 1p "$TC_ROOT/toolchain.txt")"
-          echo "sum=$(sed -n 2p "$TC_ROOT/toolchain.txt")"
-          echo "name=$(sed -n 3p "$TC_ROOT/toolchain.txt")"
+          echo "file=$file"
+          echo "sum=$sum"
+          echo "name=$name"
         } >> "$GITHUB_OUTPUT"
 
     - name: Cache Linux Calx toolchain
@@ -285,6 +316,7 @@ runs:
           exit 1
         fi
         work="${RUNNER_TEMP:?}/calx-toolchain-download"
+        trap 'rm -rf -- "$work"' EXIT
         mkdir -p "$work"
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
           if gh release download "$RELEASE" -R ellipog/calx -p "$TC_FILE" -D "$work" --clobber; then
@@ -302,10 +334,26 @@ runs:
           sleep 30
         done
         tar -xJf "$work/$TC_FILE" -C "$TC_ROOT"
-        if [ "$(cat "$TC_ROOT/toolchain/VERSION")" != "$TC_NAME" ]; then
+        if [ "$(tr -d '\r' < "$TC_ROOT/toolchain/VERSION")" != "$TC_NAME" ]; then
           echo "::error::$TC_FILE unpacked a toolchain that isn't $TC_NAME."
           exit 1
         fi
+        echo "$TC_ROOT/toolchain/bin" >> "$GITHUB_PATH"
+
+    - name: Activate cached Linux Calx toolchain
+      if: runner.os == 'Linux' && steps.linux-tc-manifest.outputs.sum != '' && steps.linux-tc-cache.outputs.cache-hit == 'true'
+      shell: bash
+      env:
+        TC_ROOT: ${{ steps.linux-tc-manifest.outputs.root }}
+        TC_NAME: ${{ steps.linux-tc-manifest.outputs.name }}
+      run: |
+        set -euo pipefail
+        toolchain="$TC_ROOT/toolchain"
+        if [ ! -x "$toolchain/bin/clang" ] || [ "$(tr -d '\r' < "$toolchain/VERSION")" != "$TC_NAME" ]; then
+          echo "::error::Cached Linux toolchain VERSION or binary mismatch (expected $TC_NAME)."
+          exit 1
+        fi
+        echo "$toolchain/bin" >> "$GITHUB_PATH"
 
     - name: Read Windows toolchain manifest
       id: win-tc-manifest
@@ -314,6 +362,7 @@ runs:
       env:
         CALX_RELEASE: ${{ steps.install-calx.outputs.release }}
         TC_ROOT: ${{ steps.install-calx.outputs.root }}
+        TC_CACHE_ROOT: ${{ steps.install-calx.outputs.cache_root }}
       run: |
         set -euo pipefail
         if [ -f "$TC_ROOT/toolchain/bin/clang.exe" ]; then
@@ -334,6 +383,7 @@ runs:
         fi
         {
           echo "root=$TC_ROOT"
+          echo "cache_root=$TC_CACHE_ROOT"
           echo "sum=$sum"
           echo "name=$name"
         } >> "$GITHUB_OUTPUT"
@@ -343,7 +393,7 @@ runs:
       if: runner.os == 'Windows' && steps.win-tc-manifest.outputs.sum != ''
       uses: actions/cache@v4
       with:
-        path: ${{ steps.win-tc-manifest.outputs.root }}/toolchain
+        path: ${{ steps.win-tc-manifest.outputs.cache_root }}\toolchain
         key: calx-toolchain-v2-windows-x64-${{ steps.win-tc-manifest.outputs.sum }}
 
     - name: Download Windows Calx toolchain
@@ -388,7 +438,7 @@ runs:
         else
           bundled="$calx_bin/../toolchain/bin/clang"
         fi
-        if [ -f "$bundled" ]; then
+        if [ -x "$bundled" ]; then
           real_clang="$(realpath "$bundled")"
           bundled_flag="true"
         else
@@ -430,7 +480,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ inputs.calcite_dir }}/build/ci-cc
-        key: ci-cc-v4-${{ runner.os == 'Windows' && 'windows' || 'linux' }}-${{ inputs.calx_sha || inputs.sha || steps.install-calx.outputs.release }}-${{ steps.clang.outputs.key }}-${{ steps.clang.outputs.msvc }}-${{ steps.clang.outputs.ci_cc_hash }}
+        key: ci-cc-v4-${{ runner.os == 'Windows' && 'windows' || 'linux' }}-${{ inputs.calx_sha || inputs.sha || steps.install-calx.outputs.sha || steps.install-calx.outputs.release }}-${{ steps.clang.outputs.key }}-${{ steps.clang.outputs.msvc }}-${{ steps.clang.outputs.ci_cc_hash }}
 
     - name: Build and install -O1 compiler wrapper
       if: inputs.toolchain == 'true' && inputs.ci_cc == 'true'
@@ -443,13 +493,14 @@ runs:
       run: |
         set -euo pipefail
         cd "$CALCITE_DIR"
-        if [ "$BUNDLED" = "true" ]; then
-          wrap_dir="$(dirname "$REAL_CLANG")"
-        else
-          wrap_dir="${RUNNER_TEMP:?}/ci-cc/bin"
-          mkdir -p "$wrap_dir"
-          printf '%s\n%s\n' "$REAL_CLANG" "$("$REAL_CLANG" --version | sed -n 1p | tr -d '\r')" > "$RUNNER_TEMP/ci-cc/VERSION"
+        # Keep the wrapper outside the cached toolchain directory so calx-toolchain-v2 stays pure.
+        wrap_dir="${RUNNER_TEMP:?}/ci-cc/bin"
+        mkdir -p "$wrap_dir"
+        tc_ver=""
+        if [ "$BUNDLED" = "true" ] && [ -f "$(dirname "$REAL_CLANG")/../VERSION" ]; then
+          tc_ver="$(tr -d '\r' < "$(dirname "$REAL_CLANG")/../VERSION")"
         fi
+        printf '%s\n%s\n%s\n' "$REAL_CLANG" "$("$REAL_CLANG" --version | sed -n 1p | tr -d '\r')" "$tc_ver" > "$RUNNER_TEMP/ci-cc/VERSION"
         if [ "$RUNNER_OS_NAME" = "Windows" ]; then
           cached="build/ci-cc/ci-clang.exe"
           wrap="$wrap_dir/ci-clang.exe"
