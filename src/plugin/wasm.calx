@@ -123,6 +123,7 @@ pub struct WasmLimits {
     pub backstop_ns: u64 = 0
     pub tick_cutoff_ns: u64 = 0
     pub replay_import: i64 = -1
+    pub replay_cutoff: bool = false
     pub trace_timing: bool = false
 }
 
@@ -522,7 +523,7 @@ fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
     state.value.import_index += 1
     if forced == entry or (cutoff != 0 and start >= cutoff) {
         state.value.timed_out = true
-        state.value.tick_timed_out = true
+        state.value.tick_timed_out = forced == entry or budget_room_ns(state.value) != 0
         state.value.import_stop = entry
         unsafe { _ = state.into_ptr() }
         unsafe { return api.new_trap(String("wasm epoch deadline reached before host import")).p }
@@ -541,7 +542,7 @@ fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
     }
     if trapped.is_null() and (forced == exit or (cutoff != 0 and end >= cutoff)) {
         after.value.timed_out = true
-        after.value.tick_timed_out = true
+        after.value.tick_timed_out = forced == exit or budget_room_ns(after.value) != 0
         after.value.import_stop = exit
         unsafe { _ = after.into_ptr() }
         unsafe { return api.new_trap(String("wasm epoch deadline reached after host import")).p }
@@ -659,30 +660,33 @@ fn backstop_wall(state: StoreState, wall: u64, mine: u64) -> u64 {
     return wall.saturating_sub(excluded.saturating_sub(stalls))
 }
 
+fn budget_room_ns(state: StoreState) -> u64 {
+    let wall = unsafe { Instant.now() }.nanos_since(state.call_start)
+    // Its time is the thread's CPU time, never more than its own wall time, which the backstop
+    // holds to (CAL-1967).
+    let cpu = unsafe { cx_clock_thread_cpu_ns() }
+    let excluded_cpu = clock_ns(state.fault_cpu_clock).saturating_sub(state.fault_cpu_before)
+    let used = if cpu < state.cpu_start { u64.MAX } else { (cpu - state.cpu_start).saturating_sub(excluded_cpu) }
+    let mine = own_ns(wall, state.clock, state.clock_before)
+    let elapsed = if used < mine { used } else { mine }
+    // A service's cap counts its own service calls' time too, as its caller is charged it.
+    let capped = state.cap_ns > 0
+    let cap_wall = if capped { own_ns(wall, state.cap_clock, state.cap_before) } else { 0 }
+    let charged = if used < cap_wall { used } else { cap_wall }
+    let held = backstop_wall(state, wall, mine)
+    let room = state.call_budget_ns.saturating_sub(elapsed).min(state.backstop_ns.saturating_sub(held))
+    return if capped { room.min(state.cap_ns.saturating_sub(charged)) } else { room }
+}
+
 @export_c("calcite_wasm_epoch_deadline")
 fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: *u8) -> *u8 {
     let api = unsafe { data.cast<Api>().read() }
     let at_ctx = unsafe { Raw { p: ctx } }
     var state = unsafe { api.get_data(at_ctx).p.cast<StoreState>().to_box() }
-    let wall = unsafe { Instant.now() }.nanos_since(state.value.call_start)
-    // Its time is the thread's CPU time, never more than its own wall time, which the backstop
-    // holds to (CAL-1967).
-    let cpu = unsafe { cx_clock_thread_cpu_ns() }
-    let excluded_cpu = clock_ns(state.value.fault_cpu_clock).saturating_sub(state.value.fault_cpu_before)
-    let used = if cpu < state.value.cpu_start { u64.MAX } else { (cpu - state.value.cpu_start).saturating_sub(excluded_cpu) }
-    let mine = own_ns(wall, state.value.clock, state.value.clock_before)
-    let elapsed = if used < mine { used } else { mine }
-    // A service's cap counts its own service calls' time too, as its caller is charged it.
-    let capped = state.value.cap_ns > 0
-    let cap_wall = if capped { own_ns(wall, state.value.cap_clock, state.value.cap_before) } else { 0 }
-    let charged = if used < cap_wall { used } else { cap_wall }
-    let held = backstop_wall(state.value, wall, mine)
+    var rem_ns = budget_room_ns(state.value)
     let cutoff = state.value.tick_cutoff_ns
     let now = if cutoff != 0 { unsafe { cx_clock_ns() } } else { 0u64 }
-    if elapsed < state.value.call_budget_ns and (not capped or charged < state.value.cap_ns) and held < state.value.backstop_ns and (cutoff == 0 or now < cutoff) {
-        var rem_ns = state.value.call_budget_ns - elapsed
-        if capped and state.value.cap_ns - charged < rem_ns { rem_ns = state.value.cap_ns - charged }
-        if state.value.backstop_ns - held < rem_ns { rem_ns = state.value.backstop_ns - held }
+    if rem_ns != 0 and (cutoff == 0 or now < cutoff) {
         if cutoff != 0 and cutoff - now < rem_ns { rem_ns = cutoff - now }
         let rem_ms = rem_ns / 1000000
         let delta = if rem_ms == 0 { 1u64 } else { rem_ms }
@@ -694,7 +698,7 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
         }
     }
     state.value.timed_out = true
-    state.value.tick_timed_out = cutoff != 0 and now >= cutoff
+    state.value.tick_timed_out = cutoff != 0 and now >= cutoff and rem_ns != 0
     unsafe {
         api.set_data(at_ctx, Raw { p: state.into_ptr().cast<u8>() })
         return api.new_error(String("wasm epoch deadline reached")).p
@@ -1284,6 +1288,7 @@ impl WasmPlugin {
         g.limits.backstop_ns = self.limits.backstop_ns
         g.limits.tick_cutoff_ns = self.limits.tick_cutoff_ns
         g.limits.replay_import = self.limits.replay_import
+        g.limits.replay_cutoff = self.limits.replay_cutoff
         g.limits.trace_timing = self.limits.trace_timing
         let got = match g.invoke(mut host, export, args, budget_ms) {
             ok(v) => Outcome.Done(v),
@@ -1293,6 +1298,7 @@ impl WasmPlugin {
         g.limits.backstop_ns = 0
         g.limits.tick_cutoff_ns = 0
         g.limits.replay_import = -1
+        g.limits.replay_cutoff = false
         g.limits.trace_timing = false
         g.limits.clock = 0
         g.limits.fault_cpu_clock = 0
@@ -1760,16 +1766,13 @@ impl WasmInstance {
         var back = self.take_state()
         if let t = trapped {
             if t.code == some(TRAP_OUT_OF_FUEL) and not self.limits.untimed {
-                let cutoff = back.value.tick_cutoff_ns
-                let tick_expired = cutoff != 0 and unsafe { cx_clock_ns() } >= cutoff
                 let wall = unsafe { Instant.now() }.nanos_since(back.value.call_start)
                 let mine = own_ns(wall, back.value.clock, back.value.clock_before)
                 let capped = back.value.cap_ns > 0
                 let held = backstop_wall(back.value, wall, mine)
                 let cap_wall = if capped { own_ns(wall, back.value.cap_clock, back.value.cap_before) } else { 0 }
                 let wall_budget = back.value.cpu_start == u64.MAX and (mine >= back.value.call_budget_ns or (capped and cap_wall >= back.value.cap_ns))
-                back.value.timed_out = tick_expired or wall_budget or held >= back.value.backstop_ns
-                back.value.tick_timed_out = tick_expired
+                back.value.timed_out = wall_budget or held >= back.value.backstop_ns
             }
         }
         self.last_import_stop = back.value.import_stop
@@ -1785,9 +1788,14 @@ impl WasmInstance {
             fail PluginFault { plugin: self.plugin.copy(), kind: FaultKind.Poisoned }
         }
         if let t = trapped {
-            self.poisoned = true
             let (plugin_side, host_side, timed_out) = self.take_state_faults()
-            fail self.fault_from(t, budget_ms, plugin_side, host_side, timed_out)
+            let fault = self.fault_from(t, budget_ms, plugin_side, host_side, timed_out)
+            self.poisoned = match fault.kind {
+                FaultKind.Time(_) => not (self.limits.replay_cutoff or (self.last_tick_timed_out and not self.limits.untimed)),
+                FaultKind.Fuel(_) => not self.limits.replay_cutoff,
+                _ => true,
+            }
+            fail fault
         }
         return status
     }

@@ -613,6 +613,7 @@ impl NativeTiming {
             2 => "wall backstop",
             3 => "wall budget",
             4 => "CPU budget",
+            5 => "host tick cutoff",
             _ => "no watchdog trip",
         }
         let waited = if self.watch[6] == 0 { "no interrupting poll" } else if self.watch[4] == 1 { "high-resolution timer" } else { "condition variable" }
@@ -709,6 +710,11 @@ pub const CLOCK_OVER: u8 = 1
 pub const CLOCK_FUEL: u8 = 2
 /// The clock stopped a WASM call at an epoch deadline or host import boundary.
 pub const CLOCK_EPOCH: u8 = 3
+pub const CLOCK_CUTOFF: u8 = 4
+
+pub fn valid_clock_stop(verdict: u8, point: i64) -> bool {
+    return point == -1 or (verdict == CLOCK_OVER and point != 0) or (verdict == CLOCK_FUEL and point >= 0) or verdict == CLOCK_EPOCH or verdict == CLOCK_CUTOFF
+}
 
 /// What the clock decided of a call: the milliseconds it was given, 0 if it wasn't run because
 /// the budget was spent, and its verdict, a `CLOCK_*`. Recorded so a replay decides the same
@@ -1446,11 +1452,11 @@ impl Guard {
 
     /// Notes that the last call, which its clock stopped, had burned `fuel` by then (CAL-1737).
     pub fn stopped_at(mut self, fuel: u64) {
-        if self.last_clock.fault == CLOCK_FUEL or self.last_clock.fault == CLOCK_EPOCH { self.last_clock.fuel = if fuel > u64.wrap(i64.MAX) { i64.MAX } else { i64.wrap(fuel) } }
+        if self.last_clock.fault == CLOCK_FUEL or self.last_clock.fault == CLOCK_EPOCH or self.last_clock.fault == CLOCK_CUTOFF { self.last_clock.fuel = if fuel > u64.wrap(i64.MAX) { i64.MAX } else { i64.wrap(fuel) } }
     }
 
     pub fn stopped_at_import(mut self, position: i64) {
-        if self.last_clock.fault == CLOCK_EPOCH { self.last_clock.fuel = position }
+        if self.last_clock.fault == CLOCK_EPOCH or self.last_clock.fault == CLOCK_CUTOFF { self.last_clock.fuel = position }
     }
 
     /// What the clock decided of the last call, or forced, as `take_clock` gives it, left for it.
@@ -1567,10 +1573,6 @@ impl Guard {
             let backstop = start.wall + room
             if service_clock != 0 and budget != Budget.Worldgen { hard_limit = if room < NATIVE_ROUTED_WALL_MIN_NS { NATIVE_ROUTED_WALL_MIN_NS } else { room } }
             let cutoff = self.call_cutoff_ns(budget)
-            if cutoff != 0 {
-                let left = if cutoff > start.wall { cutoff - start.wall } else { 1u64 }
-                if hard_limit == 0 or left < hard_limit { hard_limit = left }
-            }
             let wall = if self.call_clock.walled() { 1 } else { 0 }
             let timing = if trace { unsafe { u64(trace_watch.as_mut_ptr().addr()) } } else { 0u64 }
             if let t = self.native_timing {
@@ -1579,12 +1581,12 @@ impl Guard {
                 }
             }
             let detail = if watch_events.is_empty() { 0u64 } else { unsafe { u64(watch_events.as_mut_ptr().addr()) } }
-            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, hard_limit, clock, nested, service_clock, wall, timing, detail) }
+            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, hard_limit, cutoff, clock, nested, service_clock, wall, timing, detail) }
             arm_native_deadline(state, NativeDeadline { interrupt: interrupt })
         } else if state != 0 {
             var entry = self.native_entry_stop_for_test
             if let recorded = self.forced {
-                if recorded.fault == CLOCK_OVER and recorded.fuel > 0 {
+                if (recorded.fault == CLOCK_OVER or recorded.fault == CLOCK_CUTOFF) and recorded.fuel > 0 {
                     entry = recorded.fuel
                 }
             }
@@ -1592,7 +1594,7 @@ impl Guard {
         }
         var position: [u64; 2] = [self.native_poll_stop_for_test, 0]
         if let recorded = self.forced {
-            if recorded.fault == CLOCK_OVER and recorded.fuel < -1 {
+            if (recorded.fault == CLOCK_OVER or recorded.fault == CLOCK_CUTOFF) and recorded.fuel < -1 {
                 position[0] = u64.wrap(~recorded.fuel)
             }
         }
@@ -1654,6 +1656,7 @@ impl Guard {
         }
         let entry = disarm_native_deadline(state)
         let stopped_at = if position[1] != 0 { ~i64.wrap(position[1]) } else { entry }
+        let cutoff = stopped_at != -1 and interrupt != 0 and unsafe { calcite_deadline_tick_cutoff(interrupt) } != 0
         // If fuel won before the watchdog could set the flag, replay hits the same fuel
         // boundary. Keep the wall verdict, but don't invent a poll or ABI entry.
         let late_fuel = interrupt != 0 and fuel_stop and stopped_at == -1 and unsafe { calcite_deadline_wall_expired(interrupt, guest_end) } != 0
@@ -1684,7 +1687,7 @@ impl Guard {
         }
         let settle_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         let excluded_cpu = clock_ns(cpu_clock).saturating_sub(cpu_before)
-        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), stopped_at, late_fuel: late_fuel, excluded_cpu: excluded_cpu)
+        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), stopped_at, late_fuel: late_fuel, excluded_cpu: excluded_cpu, cutoff: cutoff)
         if out.fault == none and out.code() >= 0 {
             out.effects = effects
             if loading { self.slots = fresh }
@@ -1754,7 +1757,7 @@ impl Guard {
     /// thread's CPU time, and on `ns` against the backstop; with no `start`, on `ns` alone. `run`
     /// settles each call it makes; a `Runtime` that runs a call itself, as Wasmtime does, has its
     /// call settled with this.
-    pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64, start: Stamp? = none, stopped_at: i64 = -1, epoch: bool = false, late_fuel: bool = false, excluded_cpu: u64 = 0) -> Outcome {
+    pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64, start: Stamp? = none, stopped_at: i64 = -1, epoch: bool = false, late_fuel: bool = false, excluded_cpu: u64 = 0, cutoff: bool = false) -> Outcome {
         self.calls += 1
         self.busy_ns += ns
         let micros = ns / 1000
@@ -1779,7 +1782,7 @@ impl Guard {
         let backstop = backstop_ns(limit_ns)
         let held = wall > backstop
         let over = spent > limit_ns or held
-        let natural = if epoch { CLOCK_EPOCH } else if stopped_at != -1 or late_fuel { CLOCK_OVER } else { match stop {
+        let natural = if cutoff { CLOCK_CUTOFF } else if epoch { CLOCK_EPOCH } else if stopped_at != -1 or late_fuel { CLOCK_OVER } else { match stop {
             some(Stop.OutOfFuel(_)) => CLOCK_FUEL,
             none => if over { CLOCK_OVER } else { CLOCK_NONE },
             _ => CLOCK_NONE,
@@ -1802,7 +1805,9 @@ impl Guard {
             self.outbound_spent_ns = limit_ns
         }
         let status = returned ?? 0
-        var out = if verdict == CLOCK_OVER {
+        var out = if verdict == CLOCK_CUTOFF {
+            Outcome { status: none, fault: none, micros: micros }
+        } else if verdict == CLOCK_OVER {
             let message = if stopped_at != -1 or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false }) { "ran past its {limit} ms budget" } else if held and spent <= limit_ns { "{f64.nearest(wall) / 1000000.0:.6} ms on the wall clock / {backstop / 1000000} ms" } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, none)
             Outcome { status: some(status), fault: some(fault), micros: micros }
@@ -2022,9 +2027,10 @@ extern "C" fn calcite_deadline_watch_wait(watch: u64) -> i32
 extern "C" fn calcite_deadline_watch_due(watch: u64, interval: u64) -> u64
 extern "C" fn calcite_deadline_watch_poll(watch: u64, due: u64)
 extern "C" fn calcite_deadline_watch_free(watch: u64)
-extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, hard_limit: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
+extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
 extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
 extern "C" fn calcite_deadline_wall_expired(deadline: u64, wall: u64) -> i32
+extern "C" fn calcite_deadline_tick_cutoff(deadline: u64) -> i32
 extern "C" fn calcite_deadline_flag(deadline: u64) -> *const u32
 extern "C" fn calcite_next_report() -> u64
 extern "C" fn calcite_report_inbox_new() -> u64

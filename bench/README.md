@@ -241,6 +241,8 @@ Both engines' light came out the same in every workload. A flat world's light is
 
 ## Regions
 
+See also [the live split-layout benchmark](split-realistic.md) for WHOLE and split on the real server.
+
 ```sh
 calx run --release src/rig/regions_bench.calx                     # 1 to 32 threads, 3 runs each
 calx run --release src/rig/regions_bench.calx -- --threads 1,4 --players 16 --csv regions.csv

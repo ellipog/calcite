@@ -27,7 +27,7 @@ typedef struct Deadline {
     struct Deadline *outer;
     Watch *watch;
     uint32_t interrupted;
-    uint64_t began_wall, began_cpu, limit, backstop, hard_limit, nested, nested_faulted;
+    uint64_t began_wall, began_cpu, limit, backstop, hard_limit, tick_cutoff, nested, nested_faulted;
     const uint64_t *clock;
     const uint64_t *service_clock;
     uint64_t *timing, last_poll;
@@ -269,7 +269,7 @@ static int hard_expired(const Deadline *d, uint64_t wall) {
     return d->hard_limit && wall - d->began_wall >= d->hard_limit;
 }
 
-enum Expiry { NOT_EXPIRED, HARD_LIMIT, WALL_BACKSTOP, WALL_LIMIT, CPU_LIMIT };
+enum Expiry { NOT_EXPIRED, HARD_LIMIT, WALL_BACKSTOP, WALL_LIMIT, CPU_LIMIT, TICK_CUTOFF };
 
 static enum Expiry wall_expiry(const Deadline *d, uint64_t wall) {
     if (hard_expired(d, wall)) return HARD_LIMIT;
@@ -279,7 +279,7 @@ static enum Expiry wall_expiry(const Deadline *d, uint64_t wall) {
     return NOT_EXPIRED;
 }
 
-static enum Expiry expired(const Deadline *d, uint64_t wall) {
+static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
     enum Expiry why = wall_expiry(d, wall);
     if (why) return why;
     uint64_t elapsed = wall - d->began_wall;
@@ -292,6 +292,18 @@ static enum Expiry expired(const Deadline *d, uint64_t wall) {
     return cpu >= d->began_cpu && cpu - d->began_cpu >= d->limit + credit ? CPU_LIMIT : NOT_EXPIRED;
 }
 
+static enum Expiry expired(const Deadline *d, uint64_t wall) {
+    enum Expiry budget = budget_expiry(d, wall);
+    if (budget) return budget;
+    return d->tick_cutoff && wall >= d->tick_cutoff ? TICK_CUTOFF : NOT_EXPIRED;
+}
+
+static void set_expiry(Deadline *d, enum Expiry why) {
+    uint32_t prior = __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED);
+    if (prior != TICK_CUTOFF)
+        __atomic_store_n(&d->interrupted, why, __ATOMIC_RELAXED);
+}
+
 void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
     uint64_t *clock = (uint64_t *)(uintptr_t)at;
     __atomic_store_n(clock, ns, __ATOMIC_RELAXED);
@@ -302,10 +314,9 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
             continue;
         lock(d->watch);
         uint64_t wall = cx_clock_ns();
-        if (hard_expired(d, wall))
-            __atomic_store_n(&d->interrupted, 1, __ATOMIC_RELAXED);
-        else if (__atomic_load_n(&d->interrupted, __ATOMIC_RELAXED) && !expired(d, wall))
-            __atomic_store_n(&d->interrupted, 0, __ATOMIC_RELAXED);
+        if (hard_expired(d, wall) || (d->tick_cutoff && wall >= d->tick_cutoff) ||
+            __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED))
+            set_expiry(d, expired(d, wall));
         unlock(d->watch);
     }
 }
@@ -313,11 +324,11 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
 int calcite_deadline_routes_expired(void) {
     uint64_t wall = 0;
     for (Deadline *d = active; d; d = d->outer) {
-        if (!d->hard_limit) continue;
+        if (!d->hard_limit && !d->tick_cutoff) continue;
         if (!wall) wall = cx_clock_ns();
-        if (!hard_expired(d, wall)) continue;
+        if (!hard_expired(d, wall) && !(d->tick_cutoff && wall >= d->tick_cutoff)) continue;
         lock(d->watch);
-        __atomic_store_n(&d->interrupted, 1, __ATOMIC_RELAXED);
+        set_expiry(d, expired(d, wall));
         unlock(d->watch);
         return 1;
     }
@@ -415,7 +426,7 @@ void calcite_deadline_watch_poll(uint64_t watch, uint64_t due) {
                     }
                 }
             }
-            __atomic_store_n(&d->interrupted, why != NOT_EXPIRED, __ATOMIC_RELAXED);
+            set_expiry(d, why);
         }
     }
     unlock(w);
@@ -433,7 +444,7 @@ void calcite_deadline_watch_free(uint64_t watch) {
 }
 
 uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
-                              uint64_t backstop, uint64_t hard_limit, uint64_t clock, uint64_t nested,
+                              uint64_t backstop, uint64_t hard_limit, uint64_t tick_cutoff, uint64_t clock, uint64_t nested,
                               uint64_t service_clock, int wall, uint64_t timing_addr, uint64_t trace_addr) {
     Watch *w = (Watch *)(uintptr_t)watch;
     uint64_t *timing = (uint64_t *)(uintptr_t)timing_addr;
@@ -446,6 +457,7 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
     d->limit = limit;
     d->backstop = backstop;
     d->hard_limit = hard_limit;
+    d->tick_cutoff = tick_cutoff;
     d->clock = (const uint64_t *)(uintptr_t)clock;
     d->nested = nested;
     d->service_clock = (const uint64_t *)(uintptr_t)service_clock;
@@ -482,6 +494,10 @@ int calcite_deadline_interrupted(uint64_t deadline) {
 
 int calcite_deadline_wall_expired(uint64_t deadline, uint64_t wall) {
     return wall_expiry((Deadline *)(uintptr_t)deadline, wall) != NOT_EXPIRED;
+}
+
+int calcite_deadline_tick_cutoff(uint64_t deadline) {
+    return calcite_deadline_interrupted(deadline) == TICK_CUTOFF;
 }
 
 const uint32_t *calcite_deadline_flag(uint64_t deadline) {
