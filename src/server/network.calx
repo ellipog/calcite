@@ -7483,6 +7483,7 @@ pub struct Network {
     entity_slot: Map<i32, usize> = Map<i32, usize>()
     // Direct O(1) lookup for small player entity IDs (`0 <= id < 8192`), storing `slot + 1` (0 = absent).
     entity_slot_fast: List<usize> = List<usize>()
+    slot_entity_id: List<i32> = List<i32>()
     cond_reqs_epoch: i64 = -1
     cond_reqs_cache: Map<String, Shared<CachedCondition>> = Map<String, Shared<CachedCondition>>()
     simple_trigger_plans: Map<String, Shared<SimpleTriggerPlan>> = Map<String, Shared<SimpleTriggerPlan>>()
@@ -20407,6 +20408,21 @@ impl Network {
                 self.track_item(d, id, false)
             }
         }
+        if d < self.entities.len() {
+            var has_cf_sec = false
+            if let cx_eb_sc = self.entities[d] {
+                if let es_sc = cx_eb_sc.value {
+                    has_cf_sec = es_sc.list.compact_any_sec_changed
+                }
+            }
+            if has_cf_sec {
+                if not self.can_compact_falling_online(d) {
+                    self.ensure_falling_materialized(d, true)
+                } else {
+                    self.update_compact_falling_sec_changed(d)
+                }
+            }
+        }
         if moved.is_empty() {
             return
         }
@@ -20732,17 +20748,26 @@ impl Network {
             }
         }
         if not has_players {
+            var has_tracked = false
+            var has_cf_silent = false
             if let cx_eb_hp0 = self.entities[d] {
                 let es_ref = cx_eb_hp0.value else panic("empty es")
-                if es_ref.tracked.is_empty() {
-                    return
-                }
+                has_tracked = not es_ref.tracked.is_empty()
+                has_cf_silent = es_ref.list.has_compact_falling()
+            }
+            if not has_tracked and not has_cf_silent {
+                return
             }
             var es_bx = self.take_entities_box(d)
             var lf_opt = self.living_facts.take()
             var fallback = List<i32>()
             if let es = mut es_bx.value {
-                fallback = es.list.track_non_players_silent(mut es.trackers, es.tracked, lf_opt, |cx: i32, cz: i32| self.levels[d].entity_ticking(ChunkPos { x: cx, z: cz }))
+                if has_tracked {
+                    fallback = es.list.track_non_players_silent(mut es.trackers, es.tracked, lf_opt, |cx: i32, cz: i32| self.levels[d].entity_ticking(ChunkPos { x: cx, z: cz }))
+                }
+                if has_cf_silent {
+                    es.list.tick_compact_falling_trackers_silent(|cx: i32, cz: i32| self.levels[d].entity_ticking(ChunkPos { x: cx, z: cz }))
+                }
             }
             if let lf = lf_opt.take() {
                 self.living_facts = some(lf)
@@ -43372,12 +43397,12 @@ impl Network {
         var md_fast_threshold = -1
         var md_fast_valid0 = 0u64
         var md_falling_type = -1
-        var md_dirty_slots = 0u64
         var md_f_buf = List<u8>()
         var md_raw = List<u8>()
         var md_batch = List<u8>()
         var md_batch_mask = 0u64
         var md_bundle_framed = List<u8>()
+        var md_fast_stale = false
         let md_bundle_pid = ClientboundBundleDelimiter.id(State.Play)
         let md_add_pid = ClientboundAddEntity.id(State.Play)
         let md_data_pid = ClientboundSetEntityData.id(State.Play)
@@ -43415,7 +43440,7 @@ impl Network {
         while let (dropped, before) = drops.pop() {
             if sent < before and sent < heard.len() {
                 if not md_batch.is_empty() {
-                    self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch, mut md_dirty_slots)
+                    self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch)
                     md_batch.clear()
                     md_batch_mask = 0u64
                 }
@@ -43426,9 +43451,16 @@ impl Network {
                     self.send_heard(d, [heard[sent].copy()])
                     sent += 1
                 }
+                md_fast_stale = true
             }
             match dropped {
                 Dropped.Tnt(p) => {
+                    if not md_batch.is_empty() {
+                        self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch)
+                        md_batch.clear()
+                        md_batch_mask = 0u64
+                    }
+                    md_fast_stale = true
                     if p.fuse != none {
                         let got = match self.cached_tnt_block {
                             some((s, t)) => some((s, t.copy())),
@@ -43465,11 +43497,6 @@ impl Network {
                         }
                         continue
                     }
-                    if not md_batch.is_empty() {
-                        self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch, mut md_dirty_slots)
-                        md_batch.clear()
-                        md_batch_mask = 0u64
-                    }
                     if let bx = held_es.take() {
                         self.put_entities_box(d, bx)
                     }
@@ -43503,7 +43530,7 @@ impl Network {
                             held_es = some(self.take_entities_box(d))
                         }
                         var used_compact = false
-                        if (not has_dim_players or compact_online) and not is_brush and hurts == none and self.given_seeds.is_empty() and not self.link.recording() and not self.link.replaying() and not self.world.settings.rig_gate {
+                        if self.compact_falling_online_enabled and (not has_dim_players or compact_online) and not is_brush and hurts == none and self.given_seeds.is_empty() and not self.link.recording() and not self.link.replaying() and not self.world.settings.rig_gate {
                             if let bx = mut held_es {
                                 if let es = mut bx.value {
                                     if es.regions == none and es.list.can_use_compact_falling() {
@@ -43549,12 +43576,26 @@ impl Network {
                                         self.entries += 1
                                         es.list.add_compact_falling(id, seed, x, y, z, state, self.entries, vmask)
                                         if vmask != 0u64 {
+                                            if md_fast_stale {
+                                                let (f_ok2, f_thr2, f_v02) = self.compact_fast_valid0(d)
+                                                md_fast_ok = f_ok2
+                                                md_fast_threshold = f_thr2
+                                                md_fast_valid0 = f_v02
+                                                md_bundle_framed.clear()
+                                                if md_fast_ok and (md_fast_threshold < 0 or md_fast_threshold >= 96) {
+                                                    var bw2 = Writer.new()
+                                                    bw2.varint(md_bundle_pid)
+                                                    let bp2 = bw2.into_bytes()
+                                                    _ = preframe_plain_into(bp2, md_fast_threshold, mut md_bundle_framed)
+                                                }
+                                                md_fast_stale = false
+                                            }
                                             self.seen_gen += 1
                                             let cf_spawn = es.list.compact_falling[es.list.compact_falling.len() - 1usize]
                                             if not md_bundle_framed.is_empty() and (vmask & ~md_fast_valid0) == 0u64 {
                                                 if vmask != md_batch_mask or md_batch.len() >= 3800usize {
                                                     if not md_batch.is_empty() {
-                                                        self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch, mut md_dirty_slots)
+                                                        self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch)
                                                         md_batch.clear()
                                                     }
                                                     md_batch_mask = vmask
@@ -43598,11 +43639,12 @@ impl Network {
                                                 }
                                             } else {
                                                 if not md_batch.is_empty() {
-                                                    self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch, mut md_dirty_slots)
+                                                    self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch)
                                                     md_batch.clear()
                                                     md_batch_mask = 0u64
                                                 }
-                                                self.emit_compact_spawn_bundle(vmask, cf_spawn, md_falling_type, md_fast_ok, md_fast_valid0, md_fast_threshold, mut md_f_buf, mut md_dirty_slots)
+                                                self.emit_compact_spawn_bundle(vmask, cf_spawn, md_falling_type, md_fast_ok, md_fast_valid0, md_fast_threshold, mut md_f_buf)
+                                                md_fast_stale = true
                                             }
                                         }
                                         used_compact = true
@@ -43612,10 +43654,11 @@ impl Network {
                         }
                         if not used_compact {
                             if not md_batch.is_empty() {
-                                self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch, mut md_dirty_slots)
+                                self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch)
                                 md_batch.clear()
                                 md_batch_mask = 0u64
                             }
+                            md_fast_stale = true
                             if let block = self.falling_block_tag(state) {
                                 var p = FallingBlock.fall_shared(id, seed, x, y, z, state, block)
                                 if is_brush {
@@ -43641,6 +43684,12 @@ impl Network {
                     }
                 },
                 Dropped.Item(x, y, z, stack) => {
+                    if not md_batch.is_empty() {
+                        self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch)
+                        md_batch.clear()
+                        md_batch_mask = 0u64
+                    }
+                    md_fast_stale = true
                     var is_broken = false
                     if let items = self.items {
                         if broken(stack.copy(), items) {
@@ -43669,10 +43718,11 @@ impl Network {
                 },
                 other => {
                     if not md_batch.is_empty() {
-                        self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch, mut md_dirty_slots)
+                        self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch)
                         md_batch.clear()
                         md_batch_mask = 0u64
                     }
+                    md_fast_stale = true
                     if let bx = held_es.take() {
                         self.put_entities_box(d, bx)
                     }
@@ -43693,15 +43743,12 @@ impl Network {
             }
         }
         if not md_batch.is_empty() {
-            self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch, mut md_dirty_slots)
+            self.flush_compact_batch(md_batch_mask, md_bundle_pid, md_batch)
             md_batch.clear()
             md_batch_mask = 0u64
         }
         if let bx = held_es.take() {
             self.put_entities_box(d, bx)
-        }
-        if md_dirty_slots != 0u64 {
-            self.flush_compact_fast_slots(md_dirty_slots)
         }
         var rest = List<Heard>()
         while sent < heard.len() {
@@ -48521,6 +48568,7 @@ impl Network {
         var pending_sounds = List<EntitySound>()
         var pending_ticking: i32? = none
         var pending_ghast_sync: GhastSync? = none
+        var dirty_cf_land: (i32, i32, i32, i32, u32, u64)? = none
         if let fast_es = mut fast_es_bx.value {
             fast_es.list.tracing = false
             fast_es.list.trace_controls = false
@@ -48577,7 +48625,11 @@ impl Network {
                     let cf_limit = fast_es.list.peek_next_reg_entered(before)
                     if fast_es.list.has_compact_before(cf_limit) {
                         let p_cf_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
+                        if let r = fast_es.list.level_random.take() { self.levels[d].give_back_random(r) }
+                        if let p = fast_es.list.pois.take() { self.levels[d].give_back_pois(p) }
                         let (cf_ran, cf_ekind, cf_cx, cf_cz, cf_dirty, cf_promoted, cf_expired) = fast_es.list.tick_compact_falling_streak(cf_limit, f, m, mut self.levels[d], min_y, can_fast_land)
+                        fast_es.list.level_random = some(self.levels[d].lend_random())
+                        fast_es.list.pois = some(self.levels[d].lend_pois())
                         if not fast_es.list.compact_removed.is_empty() {
                             self.flush_compact_removed(d, fast_es.list.compact_removed)
                             fast_es.list.compact_removed.clear()
@@ -48622,6 +48674,7 @@ impl Network {
                         }
                         if cf_ran > 0usize {
                             if cf_dirty or not fast_es.list.is_quiet_after_tick(none) {
+                                dirty_cf_land = fast_es.list.compact_dirty_removed.take()
                                 pending_ticking = none
                                 pending_ghast_sync = none
                                 break
@@ -48632,7 +48685,11 @@ impl Network {
                     }
                     if fast_es.list.next_is_falling(before) {
                         let p_fs_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
+                        if let r = fast_es.list.level_random.take() { self.levels[d].give_back_random(r) }
+                        if let p = fast_es.list.pois.take() { self.levels[d].give_back_pois(p) }
                         let (fs_ran, fs_ekind, fs_cx, fs_cz, fs_dirty) = fast_es.list.tick_quiet_falling_streak(before, f, m, mut self.levels[d], min_y, can_fast_land, fast_es.has_tracked_falling, mut fast_es.trackers, mut fast_es.tracked)
+                        fast_es.list.level_random = some(self.levels[d].lend_random())
+                        fast_es.list.pois = some(self.levels[d].lend_pois())
                         if fs_ran > 0usize {
                             if self.profiler.active and fs_ekind >= 0 {
                                 let dt = self.profiler.clock_ns() - p_fs_0
@@ -48820,6 +48877,14 @@ impl Network {
             ghast_syncs.push(s)
         }
         self.put_entities_box(d, fast_es_bx)
+        if let (did, dbx, dby, dbz, dst, dmask) = dirty_cf_land {
+            if self.levels[d].has_drops() or self.levels[d].has_events() {
+                self.make_drops(d)
+                self.send_level_events(d)
+            }
+            let now = self.block_at(d, f, dbx, dby, dbz) ?? dst
+            self.flush_compact_removed(d, [(did, dbx, dby, dbz, now, dmask)])
+        }
         return (false, false, pending_ticking, pending_sounds, ghast_syncs)
     }
 
@@ -53306,6 +53371,8 @@ impl Network {
             self.put_entities(d, all)
             self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast, riding_with)
             all = self.take_entities(d)
+        } else if all.list.has_compact_falling() {
+            self.materialize_compact_falling(d, mut all)
         }
         var sounds = List<EntitySound>()
         all.list.tnt_explodes = self.world.explosions.tnt_explodes
@@ -76553,6 +76620,10 @@ impl Network {
 
     fn set_entity_slot(mut self, id: i32, slot: usize) {
         self.entity_slot.insert(id, slot)
+        while self.slot_entity_id.len() <= slot {
+            self.slot_entity_id.push(-1)
+        }
+        self.slot_entity_id[slot] = id
         if id >= 0 {
             let idx = usize.wrap(id)
             if idx < 8192usize {
@@ -76565,7 +76636,11 @@ impl Network {
     }
 
     fn clear_entity_slot(mut self, id: i32) {
-        _ = self.entity_slot.remove(id)
+        if let old_slot = self.entity_slot.remove(id) {
+            if old_slot < self.slot_entity_id.len() and self.slot_entity_id[old_slot] == id {
+                self.slot_entity_id[old_slot] = -1
+            }
+        }
         if id >= 0 {
             let idx = usize.wrap(id)
             if idx < self.entity_slot_fast.len() {
@@ -76834,11 +76909,16 @@ impl Network {
         return (fast_ok, threshold, valid0)
     }
 
-    fn flush_compact_fast_slots(mut self, dirty_slots: u64) {
-        var bits = dirty_slots
+    fn flush_compact_batch(mut self, mask: u64, last_pid: i32, batch: List<u8>) {
+        if mask == 0u64 or batch.is_empty() {
+            return
+        }
+        var bits = mask
         var si: usize = 0usize
-        while bits != 0u64 and si < self.fast_send.len() {
+        while bits != 0u64 {
             if (bits & 1u64) != 0u64 {
+                self.fast_send[si].last_pid = last_pid
+                append_fast_raw(mut self.fast_send[si].raw_buf, self.fast_send[si].gated, batch)
                 if not self.fast_send[si].listed {
                     self.fast_send[si].listed = true
                     if let fc = self.fast_send[si].conn {
@@ -76851,24 +76931,7 @@ impl Network {
         }
     }
 
-    fn flush_compact_batch(mut self, mask: u64, last_pid: i32, batch: List<u8>, dirty_slots: mut u64) {
-        if mask == 0u64 or batch.is_empty() {
-            return
-        }
-        var bits = mask
-        var si: usize = 0usize
-        while bits != 0u64 {
-            if (bits & 1u64) != 0u64 {
-                self.fast_send[si].last_pid = last_pid
-                append_fast_raw(mut self.fast_send[si].raw_buf, self.fast_send[si].gated, batch)
-            }
-            bits = bits >> 1u64
-            si += 1usize
-        }
-        dirty_slots |= mask
-    }
-
-    fn emit_compact_pkt(mut self, mask: u64, pid: i32, raw_pkt: List<u8>, fast_ok: bool, fast_valid0: u64, fast_threshold: i32, f_buf: mut List<u8>, dirty_slots: mut u64) {
+    fn emit_compact_pkt(mut self, mask: u64, pid: i32, raw_pkt: List<u8>, fast_ok: bool, fast_valid0: u64, fast_threshold: i32, f_buf: mut List<u8>) {
         if mask == 0u64 {
             return
         }
@@ -76881,11 +76944,16 @@ impl Network {
                     if (bits & 1u64) != 0u64 {
                         self.fast_send[si].last_pid = pid
                         append_fast_raw(mut self.fast_send[si].raw_buf, self.fast_send[si].gated, f_buf)
+                        if not self.fast_send[si].listed {
+                            self.fast_send[si].listed = true
+                            if let fc = self.fast_send[si].conn {
+                                self.to_flush.push(fc)
+                            }
+                        }
                     }
                     bits = bits >> 1u64
                     si += 1usize
                 }
-                dirty_slots |= mask
                 return
             }
         }
@@ -76904,14 +76972,14 @@ impl Network {
         }
     }
 
-    fn emit_compact_spawn_bundle(mut self, mask: u64, cf: CompactFalling, falling_type: i32, fast_ok: bool, fast_valid0: u64, fast_threshold: i32, f_buf: mut List<u8>, dirty_slots: mut u64) {
+    fn emit_compact_spawn_bundle(mut self, mask: u64, cf: CompactFalling, falling_type: i32, fast_ok: bool, fast_valid0: u64, fast_threshold: i32, f_buf: mut List<u8>) {
         let bundle_pid = ClientboundBundleDelimiter.id(State.Play)
         let add_pid = ClientboundAddEntity.id(State.Play)
         let data_pid = ClientboundSetEntityData.id(State.Play)
         var bw = Writer.new()
         bw.varint(bundle_pid)
         let bundle_pkt = bw.into_bytes()
-        self.emit_compact_pkt(mask, bundle_pid, bundle_pkt, fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+        self.emit_compact_pkt(mask, bundle_pid, bundle_pkt, fast_ok, fast_valid0, fast_threshold, mut f_buf)
 
         var rng = LegacyRandom.new(cf.seed)
         let (most, least) = insecure_uuid(mut rng)
@@ -76930,7 +76998,7 @@ impl Network {
         aw.i8(0i8)
         aw.varint(i32.wrap(cf.state))
         let add_pkt = aw.into_bytes()
-        self.emit_compact_pkt(mask, add_pid, add_pkt, fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+        self.emit_compact_pkt(mask, add_pid, add_pkt, fast_ok, fast_valid0, fast_threshold, mut f_buf)
 
         if cf.start_x != 0 or cf.start_y != 0 or cf.start_z != 0 {
             var dw = Writer.new()
@@ -76941,10 +77009,10 @@ impl Network {
             dw.i64(((i64(cf.start_x) & 67108863i64) << 38) | ((i64(cf.start_z) & 67108863i64) << 12) | (i64(cf.start_y) & 4095i64))
             dw.u8(255u8)
             let data_pkt = dw.into_bytes()
-            self.emit_compact_pkt(mask, data_pid, data_pkt, fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+            self.emit_compact_pkt(mask, data_pid, data_pkt, fast_ok, fast_valid0, fast_threshold, mut f_buf)
         }
 
-        self.emit_compact_pkt(mask, bundle_pid, bundle_pkt, fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+        self.emit_compact_pkt(mask, bundle_pid, bundle_pkt, fast_ok, fast_valid0, fast_threshold, mut f_buf)
     }
 
     fn emit_compact_spawn_to_con(mut self, con: mut Connection, cf: CompactFalling, falling_type: i32) {
@@ -77004,7 +77072,6 @@ impl Network {
         var f_buf = List<u8>()
         f_buf.reserve(32usize)
         var batch_mask = 0u64
-        var dirty_slots = 0u64
         for (id, bx, by, bz, st, mask) in removed {
             if mask == 0u64 {
                 continue
@@ -77013,7 +77080,7 @@ impl Network {
             if fast_batch_ok and (mask & ~fast_valid0) == 0u64 {
                 if mask != batch_mask or batch.len() >= 3900usize {
                     if not batch.is_empty() {
-                        self.flush_compact_batch(batch_mask, rem_pid, batch, mut dirty_slots)
+                        self.flush_compact_batch(batch_mask, rem_pid, batch)
                         batch.clear()
                     }
                     batch_mask = mask
@@ -77043,7 +77110,7 @@ impl Network {
                 _ = preframe_plain_into(raw, fast_threshold, mut batch)
             } else {
                 if not batch.is_empty() {
-                    self.flush_compact_batch(batch_mask, rem_pid, batch, mut dirty_slots)
+                    self.flush_compact_batch(batch_mask, rem_pid, batch)
                     batch.clear()
                     batch_mask = 0u64
                 }
@@ -77051,26 +77118,23 @@ impl Network {
                 uw.varint(upd_pid)
                 uw.i64(packed_pos)
                 uw.varint(i32.wrap(st))
-                self.emit_compact_pkt(mask, upd_pid, uw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+                self.emit_compact_pkt(mask, upd_pid, uw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf)
 
                 var tw = Writer.new()
                 tw.varint(trn_pid)
                 tw.i64(packed_pos)
                 tw.varint(i32.wrap(st))
-                self.emit_compact_pkt(mask, trn_pid, tw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+                self.emit_compact_pkt(mask, trn_pid, tw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf)
 
                 var rw = Writer.new()
                 rw.varint(rem_pid)
                 rw.varint(1)
                 rw.varint(id)
-                self.emit_compact_pkt(mask, rem_pid, rw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+                self.emit_compact_pkt(mask, rem_pid, rw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf)
             }
         }
         if not batch.is_empty() {
-            self.flush_compact_batch(batch_mask, rem_pid, batch, mut dirty_slots)
-        }
-        if dirty_slots != 0u64 {
-            self.flush_compact_fast_slots(dirty_slots)
+            self.flush_compact_batch(batch_mask, rem_pid, batch)
         }
     }
 
@@ -77094,7 +77158,6 @@ impl Network {
         var last_cz: i32 = 0
         var last_ticking = false
         var has_last_chunk = false
-        var dirty_slots = 0u64
         for idx in 0..n {
             if not es.list.compact_falling[idx].alive {
                 continue
@@ -77180,7 +77243,7 @@ impl Network {
                 if fast_batch_ok and (vmask & ~fast_valid0) == 0u64 {
                     if vmask != batch_mask or batch.len() >= 3850usize {
                         if not batch.is_empty() {
-                            self.flush_compact_batch(batch_mask, batch_last_pid, batch, mut dirty_slots)
+                            self.flush_compact_batch(batch_mask, batch_last_pid, batch)
                             batch.clear()
                         }
                         batch_mask = vmask
@@ -77239,7 +77302,7 @@ impl Network {
                     }
                 } else {
                     if not batch.is_empty() {
-                        self.flush_compact_batch(batch_mask, batch_last_pid, batch, mut dirty_slots)
+                        self.flush_compact_batch(batch_mask, batch_last_pid, batch)
                         batch.clear()
                         batch_mask = 0u64
                     }
@@ -77248,7 +77311,7 @@ impl Network {
                         mw.varint(mot_pid)
                         mw.varint(id)
                         lp_vec3(mut mw, 0.0, vy, 0.0)
-                        self.emit_compact_pkt(vmask, mot_pid, mw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+                        self.emit_compact_pkt(vmask, mot_pid, mw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf)
                     }
                     if move_kind == 1u8 {
                         var pw = Writer.new()
@@ -77258,7 +77321,7 @@ impl Network {
                         pw.i16(0i16)
                         pw.i16(ya_i16)
                         pw.i16(0i16)
-                        self.emit_compact_pkt(vmask, pos_pid, pw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+                        self.emit_compact_pkt(vmask, pos_pid, pw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf)
                     } else if move_kind == 2u8 {
                         var sw = Writer.new()
                         sw.varint(sync_pid)
@@ -77271,7 +77334,7 @@ impl Network {
                         sw.f32(0.0f32)
                         sw.f32(0.0f32)
                         sw.bool(false)
-                        self.emit_compact_pkt(vmask, sync_pid, sw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+                        self.emit_compact_pkt(vmask, sync_pid, sw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf)
                     }
                     if send_data {
                         var dw = Writer.new()
@@ -77281,17 +77344,14 @@ impl Network {
                         dw.varint(BLOCK_POS)
                         dw.i64(((i64(sx) & 67108863i64) << 38) | ((i64(sz) & 67108863i64) << 12) | (i64(sy) & 4095i64))
                         dw.u8(255u8)
-                        self.emit_compact_pkt(vmask, data_pid, dw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf, mut dirty_slots)
+                        self.emit_compact_pkt(vmask, data_pid, dw.into_bytes(), fast_ok, fast_valid0, fast_threshold, mut f_buf)
                     }
                 }
             }
             es.list.compact_falling[idx].tr_tick = tr_tick + 1
         }
         if not batch.is_empty() {
-            self.flush_compact_batch(batch_mask, batch_last_pid, batch, mut dirty_slots)
-        }
-        if dirty_slots != 0u64 {
-            self.flush_compact_fast_slots(dirty_slots)
+            self.flush_compact_batch(batch_mask, batch_last_pid, batch)
         }
     }
 
@@ -77361,16 +77421,114 @@ impl Network {
         }
     }
 
+    fn update_compact_falling_sec_changed(mut self, d: usize) {
+        if d >= self.entities.len() {
+            return
+        }
+        let pct = self.world.settings.entity_broadcast_range_percentage
+        var players = List<(usize, f64, f64, f64)>()
+        for slot in 0..self.connections.len().min(64usize) {
+            if let cb = self.connections[slot] {
+                if let c = cb.value {
+                    if in_world(c) and c.player.dim == d {
+                        let r = f64(min(pct * (TNT_TRACKING_RANGE * 16) / 100, c.player.view * 16))
+                        players.push((slot, c.player.x, c.player.z, r * r))
+                    }
+                }
+            }
+        }
+        var es_bx = self.take_entities_box(d)
+        var to_spawn = List<(usize, CompactFalling)>()
+        var to_remove = List<(usize, i32)>()
+        if let es = mut es_bx.value {
+            es.list.compact_any_sec_changed = false
+            if not players.is_empty() {
+                var last_ck = i64.MIN
+                var last_ck_open = false
+                for idx in 0..es.list.compact_falling.len() {
+                    if not es.list.compact_falling[idx].alive or not es.list.compact_falling[idx].tr_sec_changed {
+                        continue
+                    }
+                    let bx = es.list.compact_falling[idx].bx
+                    let bz = es.list.compact_falling[idx].bz
+                    let fx = f64(bx) + 0.5
+                    let fz = f64(bz) + 0.5
+                    let cpos = ChunkPos { x: bx >> 4, z: bz >> 4 }
+                    let ck = cpos.pack()
+                    let ck_open = if ck == last_ck {
+                        last_ck_open
+                    } else {
+                        let is_open = self.levels[d].accessible(cpos) and (self.opening.is_empty() or self.coming_full == some((d, ck)) or not self.chunk_opening(d, ck))
+                        last_ck = ck
+                        last_ck_open = is_open
+                        is_open
+                    }
+                    for (slot, px, pz, rsq) in players {
+                        let bit = 1u64 << u64(slot)
+                        let dx = px - fx
+                        let dz = pz - fz
+                        var visible = false
+                        if ck_open and dx * dx + dz * dz <= rsq {
+                            if let cb = self.connections[slot] {
+                                if let c = cb.value {
+                                    visible = self.chunk_tracked(c, cpos)
+                                }
+                            }
+                        }
+                        let has = (es.list.compact_falling[idx].viewers & bit) != 0u64
+                        if visible and not has {
+                            es.list.compact_falling[idx].viewers |= bit
+                            self.seen_gen += 1
+                            to_spawn.push((slot, es.list.compact_falling[idx]))
+                        } else if not visible and has {
+                            es.list.compact_falling[idx].viewers &= ~bit
+                            self.seen_gen += 1
+                            to_remove.push((slot, es.list.compact_falling[idx].id))
+                        }
+                    }
+                }
+            }
+        }
+        self.put_entities_box_inner(d, es_bx, false)
+        if not to_spawn.is_empty() {
+            let falling_type = self.entity_type("minecraft:falling_block")
+            for (slot, cf) in to_spawn {
+                if let taken = self.take_conn(slot) {
+                    var con = taken
+                    self.emit_compact_spawn_to_con(mut con, cf, falling_type)
+                    self.put_conn(slot, con)
+                }
+            }
+        }
+        for (slot, rid) in to_remove {
+            if let taken = self.take_conn(slot) {
+                var con = taken
+                self.send(mut con, ClientboundRemoveEntities { entity_ids: [rid] }, State.Play)
+                self.put_conn(slot, con)
+            }
+        }
+    }
+
     fn tracker_from_compact(self, cf: CompactFalling, values: own List<u8>?) -> Tracker {
         var tr = Tracker.of_falling_compact(cf.id, cf.bx, cf.bz, cf.base_y, cf.sent_vy, cf.tr_tick, cf.tr_tp_delay, cf.tr_sy, cf.tr_sec_changed, values)
         var bits = cf.viewers
         var si: usize = 0usize
-        while bits != 0u64 and si < self.connections.len() {
+        let limit = self.connections.len().max(self.slot_entity_id.len())
+        while bits != 0u64 and si < limit {
             if (bits & 1u64) != 0u64 {
-                if let cb = self.connections[si] {
-                    if let c = cb.value {
-                        tr.add_viewer(c.player.entity_id, si)
+                var pid = -1
+                if si < self.connections.len() {
+                    if let cb = self.connections[si] {
+                        if let c = cb.value {
+                            pid = c.player.entity_id
+                        }
                     }
+                }
+                if pid < 0 and si < self.slot_entity_id.len() {
+                    pid = self.slot_entity_id[si]
+                }
+                if pid >= 0 {
+                    tr.add_viewer(pid, si)
                 }
             }
             bits = bits >> 1u64
@@ -77410,6 +77568,9 @@ impl Network {
         if not es.list.compact_removed.is_empty() {
             self.flush_compact_removed(d, es.list.compact_removed)
             es.list.compact_removed.clear()
+        }
+        if let dirty = es.list.compact_dirty_removed.take() {
+            self.flush_compact_removed(d, [dirty])
         }
         if not es.list.has_compact_falling() {
             return
@@ -77454,6 +77615,9 @@ impl Network {
         if not es.list.compact_removed.is_empty() {
             self.flush_compact_removed(es.list.combat_level, es.list.compact_removed)
             es.list.compact_removed.clear()
+        }
+        if let dirty = es.list.compact_dirty_removed.take() {
+            self.flush_compact_removed(es.list.combat_level, [dirty])
         }
         if not es.list.has_compact_falling() {
             return
