@@ -22,7 +22,7 @@ import server.config.{CalciteConfig}
 import server.configuration.{Configuration}
 import server.i18n.{Locale}
 import server.link.{AdoptionStep, InPass, Input, Link}
-import server.log.{Entry, Log}
+import server.log.{Entry, Log, Look}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.quarantine.{QUARANTINE_FILE, Quarantine}
@@ -47,9 +47,13 @@ fn login(threshold: i32, velocity: bool) -> LoginSettings {
 }
 
 fn server(link: own Link, settings: own LoginSettings) -> Network {
+    return server_with_language(link, settings, Language.empty())
+}
+
+fn server_with_language(link: own Link, settings: own LoginSettings, language: own Language) -> Network {
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
-    return Network.new(link, status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    return Network.new(link, status, settings, language, Services.offline(), configuration, World.defaults())
 }
 
 fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
@@ -214,7 +218,145 @@ fn replay_plugins(log: List<u8>) {
     remove_dir_all(dir)!
 }
 
+fn timing_diagnostics() {
+    var record = Link.record(Net.new()!)
+    record.logged(Entry.info(String("before")))
+    record.logged(Entry.info(String("Locating element village took 125 ms")).diagnostic())
+    record.logged(Entry.warn(String("real warning")))
+    let bytes = record.take_log()
+
+    var same = Link.replay(bytes.copy())!
+    same.logged(Entry.info(String("before")))
+    same.logged(Entry.info(String("Locating element village took 7 ms")).diagnostic())
+    same.logged(Entry.warn(String("real warning")))
+    same.finish()
+    check(same.report().to_string(), "0 ticks, 2 packets and lines compared, 0 different")
+
+    var different = Link.replay(bytes)!
+    different.logged(Entry.info(String("before")))
+    different.logged(Entry.warn(String("different warning")))
+    different.finish()
+    let report = different.report()
+    assert(report.compared == 2 and report.differences == 1 and not report.same())
+    assert((report.first ?? String()).contains("different warning"))
+
+    var old = Writer.new()
+    old.raw(header(9, game_version()))
+    for message in ["Locating element village took 125 ms", "ordinary message"] {
+        var line = Writer.new()
+        line.u8(0)
+        line.bool(false)
+        line.byte_array(message.to_bytes())
+        old.u8(33)
+        old.byte_array(line.into_bytes())
+    }
+    let legacy_bytes = old.into_bytes()
+    var legacy = Link.replay(legacy_bytes.copy())!
+    legacy.logged(Entry.info(String("Locating element village took 125 ms")))
+    legacy.logged(Entry.info(String("ordinary message")))
+    legacy.finish()
+    check(legacy.report().to_string(), "0 ticks, 2 packets and lines compared, 0 different")
+
+    var changed_legacy = Link.replay(legacy_bytes.copy())!
+    changed_legacy.logged(Entry.info(String("Locating element village took 126 ms")))
+    changed_legacy.logged(Entry.info(String("ordinary message")))
+    changed_legacy.finish()
+    assert(changed_legacy.report().differences == 1)
+
+    var located = Link.replay(legacy_bytes)!
+    located.logged(Entry.info(String("Locating element village took 7 ms")).diagnostic())
+    located.logged(Entry.info(String("ordinary message")))
+    located.finish()
+    let legacy_report = located.report()
+    assert(legacy_report.compared == 2 and legacy_report.differences == 2)
+    assert((legacy_report.first ?? String()).contains("where the recording logged \"Locating element village took 125 ms\""))
+}
+
+fn locate_shaped_chat() {
+    let line = Entry.info(String("Locating element village took 125 ms")).calcite(Look.Chat { name: "Steve", words: "village", signed: true })
+    var record = Link.record(Net.new()!)
+    record.logged(line)
+    var replayed = Link.replay(record.take_log())!
+    replayed.logged(line)
+    replayed.finish()
+    check(replayed.report().to_string(), "0 ticks, 1 packets and lines compared, 0 different")
+
+    var with_locate = Link.record(Net.new()!)
+    with_locate.logged(Entry.info(String("Locating element village took 125 ms")).diagnostic())
+    with_locate.logged(line)
+    var replayed_locate = Link.replay(with_locate.take_log())!
+    replayed_locate.logged(Entry.info(String("Locating element village took 7 ms")).diagnostic())
+    replayed_locate.logged(line)
+    replayed_locate.finish()
+    check(replayed_locate.report().to_string(), "0 ticks, 1 packets and lines compared, 0 different")
+}
+
+fn deferred_locate_timing() {
+    let ordinary = Entry.info(String("ordinary message"))
+    var record = Link.record(Net.new()!)
+    record.tick(50000000)
+    record.logged(ordinary)
+    record.tick(100000000)
+    record.logged(Entry.info(String("Locating element village took 125 ms")).diagnostic())
+
+    let bytes = record.take_log()
+    var replayed = Link.replay(bytes.copy())!
+    let Input.Tick(first) = replayed.next_input()! else panic("expected first tick")
+    assert(first == 50000000)
+    replayed.logged(Entry.info(String("Locating element village took 7 ms")).diagnostic())
+    replayed.logged(ordinary)
+    let Input.Tick(second) = replayed.next_input()! else panic("expected second tick")
+    assert(second == 100000000)
+    replayed.finish()
+    check(replayed.report().to_string(), "2 ticks, 1 packets and lines compared, 0 different")
+
+    var changed = Link.replay(bytes)!
+    _ = changed.next_input()
+    changed.logged(Entry.info(String("Locating element village took 7 ms")).diagnostic())
+    changed.logged(Entry.info(String("changed message")))
+    _ = changed.next_input()
+    changed.finish()
+    let report = changed.report()
+    assert(report.compared == 1 and report.differences == 1)
+    assert((report.first ?? String()).contains("where the recording logged \"ordinary message\""))
+}
+
+fn timing_command_replies() {
+    var record = server(Link.record(Net.new()!), login(256, false))
+    record.set_clock(Timestamp { unix_ms: 1700000000000 })
+    record.tick(50000000)
+    record.tick_took(125000000)
+    record.command(String("tick query"))
+    record.command(String("tick freeze"))
+    record.tick(100000000)
+    let live = record.take_logs()
+    assert(live.any(|e| e.message == "System chat: commands.tick.status.lagging"))
+    assert(live.any(|e| e.message == "System chat: commands.tick.status.frozen"))
+    let bytes = record.take_log()
+
+    var replayed = server(Link.replay(bytes.copy())!, login(256, false))
+    var running = false
+    while replayed.replay_step() {
+        if replayed.take_logs().any(|e| e.message == "System chat: commands.tick.status.running") {
+            running = true
+        }
+    }
+    assert(running, "the replay must still emit the timing reply")
+    check(replayed.report().to_string(), "2 ticks, 1 packets and lines compared, 0 different")
+
+    var language = Language.empty()
+    language.add("commands.tick.status.frozen", "different freeze reply")
+    var changed = server_with_language(Link.replay(bytes)!, login(256, false), language)
+    let report = changed.replay_all()
+    assert(report.compared == 1 and report.differences == 1 and not report.same())
+    assert((report.first ?? String()).contains("different freeze reply"))
+}
+
 pub fn main() {
+    timing_diagnostics()
+    locate_shaped_chat()
+    deferred_locate_timing()
+    timing_command_replies()
     let log = session(256)
     replay_plugins(log)
 

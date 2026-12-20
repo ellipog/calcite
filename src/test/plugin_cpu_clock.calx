@@ -9,6 +9,7 @@
 module test.plugin_cpu_clock
 
 import plugin.capabilities.{Budgets}
+import plugin.clocks.{ClockTape, call_begin, call_end}
 import plugin.isolation.{Budget, CPU_READ_NS, CallClock, FaultKind, Guard, Outcome, backstop_ns, clock_ns, set_clock}
 import std.fs.{remove_dir_all, temp_dir, write_text}
 import std.panic.{Panic}
@@ -349,6 +350,40 @@ fn outbound(g: mut Guard) {
     assert(sent.ran and sent.fault == none, "a call for a sent packet after the tick's budget was spent")
 }
 
+fn outbound_clock_tape(g: mut Guard) {
+    var tape = ClockTape.new()
+    tape.record(cpu: false)
+    unsafe {
+        let ptr = Box(tape).into_ptr()
+        let at = u64(ptr.addr())
+        outbound_tape_calls(mut g, at, false)
+        var owned = ptr.to_box()
+        assert(owned.value.recorded() == 4, "a decision is missing from the outbound tape")
+        let bytes = owned.value.take()
+        owned.value.replay(bytes)
+        let replay_ptr = owned.into_ptr()
+        outbound_tape_calls(mut g, u64(replay_ptr.addr()), true)
+        let replay = replay_ptr.to_box()
+        assert(replay.value.summary() == (true, 0u64, 0usize), "the outbound replay did not consume its whole tape")
+    }
+}
+
+fn outbound_tape_calls(g: mut Guard, tape: u64, replaying: bool) {
+    new_tick(mut g, 1)
+    let calls = g.metrics().calls
+    for i in 0..4 {
+        if i == 3 { new_tick(mut g, 1) }
+        let slot = call_begin(tape, mut g)
+        let charge = if replaying { 1000u64 } else { 600000u64 }
+        let out = call(mut g, Budget.Outbound, charge, 0)
+        call_end(tape, slot, g)
+        assert(out.ran == (i != 2), "outbound call {i}: wrong skip, replaying={replaying}")
+        assert((out.fault != none) == (i == 1), "outbound call {i}: wrong fault, replaying={replaying}")
+        if i == 2 { assert(g.clock().ms == 0, "the outbound fast path must tape a zero-time call") }
+    }
+    assert(g.metrics().calls - calls == 3)
+}
+
 // Random ticks on budgets of 1, 2 and 5 ms, from fixed seeds, with host work and without.
 fn random(g: mut Guard, cells: Cells) {
     let budgets: List<i32> = [1, 2, 5]
@@ -406,6 +441,7 @@ pub fn main() {
     random(mut g, cells)
     on_wall(mut g, cells)
     outbound(mut g)
+    outbound_clock_tape(mut g)
     remove_dir_all(scratch)!
     println("ok")
 }
