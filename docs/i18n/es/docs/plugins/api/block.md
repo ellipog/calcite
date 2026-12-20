@@ -231,13 +231,35 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 Devuelve 0 si la operación se completa correctamente.
 
+## try_break_as_player
+
+Pone un bloque en cola para un tick posterior. Suscríbete primero a `player_mined` y `player_break_result`. La última rotura directa con éxito en supervivencia autoriza solicitudes durante un máximo de 200 ticks. Antes de minar, el servidor vuelve a comprobar el jugador conectado, el mundo, la región, el alcance, el bloque y la herramienta. Si rechaza la solicitud, el bloque queda intacto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 205 | 1.2 | region | `mine_as_player` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador que extrajo el bloque original. |
+| `world` | [`handle:world`](README.md#handles) | El mundo de ese jugador. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | El destino en esta región. |
+| `expected` | `u32` | El estado exacto del bloque que se espera en el destino en tiempo de ejecución. |
+| `origin` | `i64` | La operación original de un evento `player_mined` directo. |
+
+Resultado: `i64`. Un número de solicitud local al plugin. Solo `player_break_result` confirma si se extrajo el bloque.
+
 ## terrain_block_get
 
 Lee un bloque en un chunk completo de un mundo publicado, incluso fuera de la región de la llamada. Devuelve `pending` si el chunk no está completo. No carga terreno. X y Z deben estar dentro de los límites del mundo, e Y dentro de la altura de construcción.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.1 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 221 | 1.4 | region, global | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

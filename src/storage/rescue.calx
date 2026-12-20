@@ -124,6 +124,7 @@ import std.path
 import std.thread.{sleep}
 import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
+import storage.pin.{pin_read}
 import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
 import storage.regions.{ChunkRead, unpack_root}
 import storage.section_delta.{SectionEntry, decode_section_entry, wire_section_revision}
@@ -1332,23 +1333,14 @@ pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
 fn journal_record_problem(key: String, payload: List<u8>, version: i32, poi: bool) -> String? {
     let target = target_of(key) else return some("{key}: isn't a file the journal writes")
     if poi {
-        let pos = match target {
-            Target.Poi(_, p) => p,
-            _ => return some("{key}: isn't a POI record"),
-        }
-        if payload.is_empty() { return none }
-        let root = match chunk_root(pos, payload) {
-            ok(r) => r,
-            err(e) => return some("{key}: {e}"),
-        }
-        if not root.contains("Sections") { return some("{key}: has no Sections") }
-        match root["Sections"] {
-            Tag.Compound(_) => return version_problem(key, root, version),
-            _ => return some("{key}: its Sections isn't a compound"),
-        }
+        if let Target.Poi(_, pos) = target { return poi_problem(key, pos, payload, version) }
+        return some("{key}: isn't a POI record")
     }
     match target {
-        Target.Poi(_, _) => return some("{key}: isn't a file the journal writes"),
+        Target.Poi(folder, pos) => {
+            if not folder.starts_with("dimensions/") { return some("{key}: isn't a file the journal writes") }
+            return poi_problem(key, pos, payload, version)
+        },
         Target.Progress => {
             let text = String.from_utf8(payload.copy()) else return some("{key}: isn't UTF-8")
             let members = parse_object(text) else return some("{key}: isn't a JSON object")
@@ -1458,6 +1450,19 @@ fn journal_record_problem(key: String, payload: List<u8>, version: i32, poi: boo
 
 // Where the file a record of `key` replays into is: a plugin's data beside the world's folder,
 // in the folder that holds it, and everything else in the world's folder.
+fn poi_problem(key: String, pos: ChunkPos, payload: List<u8>, version: i32) -> String? {
+    if payload.is_empty() { return none }
+    let root = match chunk_root(pos, payload) {
+        ok(r) => r,
+        err(e) => return some("{key}: {e}"),
+    }
+    if not root.contains("Sections") { return some("{key}: has no Sections") }
+    match root["Sections"] {
+        Tag.Compound(_) => return version_problem(key, root, version),
+        _ => return some("{key}: its Sections isn't a compound"),
+    }
+}
+
 fn file_in(world: String, key: String) -> String {
     if key.starts_with("{PLUGIN_FOLDER}/") {
         return join(path.parent_dir(world.copy()) ?? String("."), key.copy())
@@ -2693,6 +2698,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     var through = List<(String, bool)>()
     var unopened: String? = none
     var apply_order = List<String>()
+    var unpinned = Set<String>()
     for key in order {
         let defer = latest[key].pinned_world != none and unavailable.contains(shared_dimension(key))
         if not defer { apply_order.push(key.copy()) }
@@ -2715,6 +2721,26 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                 kind = RecordKind.Poi
             },
             _ => continue,
+        }
+        if folder.starts_with("dimensions/") and latest[key].pinned_world == none and not provider_journal {
+            let dim = path.parent_dir(folder.copy())!
+            if not unpinned.contains(dim) {
+                if dynamic_worlds.contains(dimension_of(folder.copy())) {
+                    unopened = some("the journal mixes Anvil and pinned provider records in {dim}")
+                    break
+                }
+                match pin_read(join(world.copy(), dim.copy())) {
+                    ok(none) => unpinned.insert(dim),
+                    ok(some(_)) => {
+                        unopened = some("the journal has Anvil records for pinned world {dim}")
+                        break
+                    },
+                    err(why) => {
+                        unopened = some(why.words(loc))
+                        break
+                    },
+                }
+            }
         }
         if asked.contains(folder) {
             continue
@@ -2864,6 +2890,11 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                 done.entities += 1
                 continue
             },
+            Target.Poi(folder, pos) => {
+                add_chunk(mut folders, mut chunks, folder, pos, if payload.is_empty() { none } else { some(payload) })
+                done.pois += 1
+                continue
+            },
             _ => {},
         }
         let file = file_in(world, key)
@@ -2933,6 +2964,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     if failed == none {
         for folder in folders {
             let list_of = chunks[folder].copy()
+            let kind = if folder.ends_with("/entities") or folder == "entities" { RecordKind.Entities } else if folder.ends_with("/poi") { RecordKind.Poi } else { RecordKind.Chunk }
             var seen = Set<String>()
             for (pos, _) in list_of {
                 let rel = "{folder}/{region_file(pos)}"
@@ -2958,13 +2990,17 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                     }
                 }
                 before.push((rel.copy(), old))
-                regions_written.push((rel.copy(), if folder.ends_with("/entities") or folder == "entities" { RegionKind.Entities } else { RegionKind.Blocks }))
+                let region = match kind {
+                    RecordKind.Entities => RegionKind.Entities,
+                    RecordKind.Poi => RegionKind.Poi,
+                    RecordKind.Chunk => RegionKind.Blocks,
+                }
+                regions_written.push((rel.copy(), region))
             }
             if failed != none {
                 break
             }
-            let entity_folder = folder.ends_with("/entities") or folder == "entities"
-            var storage = RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, if entity_folder { RecordKind.Entities } else { RecordKind.Chunk }, join(world.copy(), folder.copy()), true)
+            var storage = RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, kind, join(world.copy(), folder.copy()), true)
             var logged = List<Entry>()
             let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
             let result = storage.write(list_of, now, mut logged)

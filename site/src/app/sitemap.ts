@@ -15,7 +15,7 @@ const store = async (): Promise<[string, string?][]> =>
 	STORE_INDEXED ? catalogue().then(({ projects }) => storePages(projects), () => storePages({ plugins: [], ports: [] })) : [];
 
 // Every public page, in every supported locale, with hreflang alternates. The Store's pages are
-// listed only once STORE_INDEXED in lib/store/seo.ts is on.
+// listed only once the deployment sets STORE_INDEXABLE=1 (lib/store/seo.ts).
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 	const site = [['/'], ['/docs', GUIDE], ['/benchmarks'], [PLUGIN_DOCS], ['/profile'], ['/download'], ...docs().map((d) => [`/docs/${d.slug}`, d.path])].map(([p, file]): [string, string?] => [p, file ? changed(file) : undefined]);
 	const out: MetadataRoute.Sitemap = [];

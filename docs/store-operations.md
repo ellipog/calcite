@@ -12,7 +12,7 @@ Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep tim
 
    The first run installs the dependencies and creates /var/lib/calcite-store/.env from the example. Edit it as root. Set distinct website, download and media hostnames. For public TLS, point their DNS records at Caddy, use ports 80/443 and set STORE_TLS=public and STORE_BIND=0.0.0.0. If using Cloudflare, arrange strict origin TLS and route the Store API, MCP and callback to this stack. Keep any CDN from caching directory API, OAuth and preview responses. The site still trusts the Cloudflare client IP for /api/profiles; if that endpoint is exposed to the internet, restrict origin access to Cloudflare and strip untrusted client IP headers.
    Put the media host on a separate registrable domain from the directory so the browser treats it as a different site. A sibling subdomain is still the same site for SameSite cookies.
-2. For staging, keep STORE_BUILD=internal and STORE_PRIVATE=1. Create a throwaway root and online key:
+2. For staging, keep `STORE_BUILD=internal`, `STORE_PRIVATE=1` and `STORE_INDEXABLE=0`. Create a throwaway root and online key:
 
    ~~~sh
    sudo /opt/calcite-store-calx/bin/calx /opt/calcite-store/deploy/store/store.calx /opt/calcite-store /var/lib/calcite-store dev-keys
@@ -21,13 +21,13 @@ Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep tim
    Never use staging keys or data for the official directory. For production, use the offline key steps below instead. Install the files in the [secret layout](../deploy/store/secret-files.md). Register the GitHub OAuth callback at https://SITE/auth/callback/directory and set STORE_ADMINS to comma-separated github:numeric-id values. No email service is used.
 3. For the basic-auth gate, put the username, one space and its bcrypt hash in directory/config/secrets/staging-auth (0600). Generate the hash with Caddy's interactive hash-password command. For the local health check put machine SITE login USER password PASSWORD in monitor.netrc (0600). Do not use the staging password for anything else. MCP on the site hostname and CI upload on the download hostname use their own bearer tokens; downloads and approved media are not protected by the site gate. Keep staging on loopback or a private network.
 4. Generate an age key off the VPS. Put only its public recipient in STORE_BACKUP_RECIPIENT. Set STORE_BACKUP_TARGET to a dedicated rclone remote subdirectory for this one stack, for example backup:calcite-store/vps-1. Put the rclone configuration in rclone.conf (0600) and use credentials limited to that subdirectory. The deploy will create and ship the first backup before reporting success.
-5. Run the bootstrap command again to deploy and enable the service and backup timer. Then run:
+5. Run the bootstrap command again to deploy and enable the service, the backup timer and the [update timer](#automatic-updates). Then run:
 
    ~~~sh
    sudo /usr/local/sbin/calcite-store /opt/calcite-store /var/lib/calcite-store health
    ~~~
 
-   A nonzero exit means unhealthy. It probes Next and the signed index through Caddy and checks the three TLS certificates, backup age and free space. Schedule it from your monitor and alert on failure. Logs: journalctl -u calcite-store -u calcite-store-backup and docker logs for the individual containers. For internal TLS, the deploy exports caddy-root.crt for your staging browser. Do not trust that CA on production clients.
+   A nonzero exit means unhealthy. It probes Next and the signed index through Caddy and checks the three TLS certificates, backup age and free space. Schedule it from your monitor and alert on failure. Logs: journalctl -u calcite-store -u calcite-store-backup -u calcite-store-update and docker logs for the individual containers. For internal TLS, the deploy exports caddy-root.crt for your staging browser. Do not trust that CA on production clients.
 
 ## Shared host with an existing Caddy
 
@@ -39,7 +39,7 @@ The operator's `render` command writes `caddy/calcite-store.caddy` and `caddy/al
 
 ### Main site and Store on one hostname
 
-For the shared public layout, set `STORE_SITE_HOST=calcitemc.com`, `STORE_LEGACY_SITE_HOST=store.calcitemc.com` and `STORE_BUILD=public`. Leave `STORE_PRIVATE=1` until launch approval. The legacy hostname setting scopes the gate to localized Store pages, the directory browser API and auth paths. The main site, release routes and the separately authenticated MCP endpoint remain outside the gate. The old hostname redirects GET and HEAD requests at its root and Store pages; it rejects callbacks and other requests rather than forwarding them to the new origin.
+For the shared public layout, set `STORE_SITE_HOST=calcitemc.com`, `STORE_LEGACY_SITE_HOST=store.calcitemc.com` and `STORE_BUILD=public`. Set `STORE_PRIVATE=0` to allow public access without the staging password. Leave `STORE_INDEXABLE` unset or set it to `0` to keep Store pages out of search and the sitemap. With `STORE_PRIVATE=1`, the legacy hostname setting scopes the gate to localized Store pages, the directory browser API and auth paths. The main site, release routes and the separately authenticated MCP endpoint remain outside the gate. The old hostname redirects GET and HEAD requests at its root and Store pages; it rejects callbacks and other requests rather than forwarding them to the new origin.
 
 Use a **DNS-only** apex A record pointed at the shared VPS and no apex AAAA unless the VPS serves IPv6. On this layout Caddy overwrites the client IP header used for profile upload rate limiting with the direct peer's IP and still caps those uploads at 4 MiB. Do not enable a proxy without changing the trusted client IP configuration. Leave the download, media and unrelated DNS records unchanged.
 
@@ -50,6 +50,22 @@ Render into a separate checkout/state pair first: rendering also writes the dire
 Check out the reviewed revision in the operator checkout and run the bootstrap again with the same mode. It builds revision-tagged images, takes and ships an encrypted backup of the current directory, then starts the new revision. The directory creates or migrates SQLite on startup. There is no separate migration command. Never run two directory writers against the same data. Check health and a known signed download. Watch free space under Docker as well as the data directory.
 
 For a site-only rollback, use the previous revision without changing directory data. Catalog migrations are one-way. For example, a binary that reads format 2 refuses a catalog after the listing media migration to format 3. There is no downgrade command; do not edit SQLite's `user_version` to bypass the check. To roll back across a catalog format change, restore the pre-upgrade backup to fresh state with the matching revision, not on top of the live directory. Clients that saw a higher signed index sequence will refuse a stale one: before reopening a recovered official directory, reconcile the high-water mark with the offline signing operator. Never erase client rollback state.
+
+### Automatic updates
+
+Set `STORE_DEPLOY_BRANCH=main` in `.env` and run the bootstrap again to have `calcite-store-update.timer` deploy that branch. Every 10 minutes it fetches the branch into the operator checkout. When a file the Store is built from has changed since the live commit, it checks the new commit out and deploys it as the bootstrap does. Those files are `site/`, what the site reads of the rest of the repo (`docs/` except `decisions.md`, `plugins/`, `bench/`, `cases/`, `rig/differences/`, the top-level `README.md` and `src/server/config.calx`), and what the directory is built from (`src/directory/`, `src/plugin/`, `src/java/`, `src/server/i18n.calx` and `calx.toml`). A change to the rest of `src/` goes out with the next change that counts. Deploys are at least an hour apart. Only a change to the directory's files takes a backup before the deploy; the daily backup covers the rest.
+
+After a deploy it probes Next and the signed index, the latter with the probe the bootstrap builds, so an update never runs the branch's code on the host. If the deploy or the probe fails, it checks the live commit out again and starts it. After a deploy that succeeds, it removes the Store's images other than the live and previous revisions', and Docker build cache that hasn't been used for a day. That cache is the host's, not only the Store's.
+
+It deploys nothing, and the service fails until someone runs the bootstrap again, when:
+
+- an update failed;
+- the change touches `deploy/store/` (other than `update_check.calx`, `update_fake.calx`, `smoke.calx` and `secret-files.md`), or `deploy/store/` has changed since the operator tool was built, since the tool, units and templates come from there and only the bootstrap installs them;
+- `CATALOG_FORMAT` in `src/plugin/directory_store.calx` changes, since that migration is one-way;
+- `.env` has changed since the last deploy, other than `STORE_DEPLOY_BRANCH`;
+- the live commit isn't on the branch, or the checkout isn't at the live commit or has local changes.
+
+`health` fails straight after a failed update, and once updates have been held for 3 hours. The backup and health commands wait for an update that's deploying, for up to 2 hours and 10 minutes. Stop `calcite-store-update.timer` during maintenance, and leave `STORE_DEPLOY_BRANCH` empty to turn updates off for longer. Logs: `journalctl -u calcite-store-update`. After changing the update command, run `calx deploy/store/update_check.calx`, which goes through these cases with stand-ins for Docker and the network. It needs Linux with unprivileged user namespaces.
 
 ## Backup and restore
 
@@ -73,4 +89,4 @@ Rotate the online key before its expiry. Sign a new key list using --previous wi
 
 - After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Caddy allows up to 50 MiB for trailer uploads and 8 MiB for image uploads; the directory also enforces each media kind's limit. Verify trailer range playback through the media hostname.
 - Verify the real production OAuth callback, TLS, publisher workflow audience and reviewed ref/SHA, off-host restore and signed downloads. Follow the [official root key procedure](store-official-root.md) and pin the real official root in the Calcite client before advertising its default download origin.
-- Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Keep `STORE_PRIVATE=1` until launch is approved, then set `STORE_PRIVATE=0`, set `STORE_INDEXED` in `site/src/lib/store/seo.ts` to `true` so search engines index the Store, and run health and the publish/download check again.
+- Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Set `STORE_PRIVATE=0` when public access is approved. Set `STORE_INDEXABLE=1` only when indexing is approved, then redeploy to rebuild the site. Run health and the publish/download check again.

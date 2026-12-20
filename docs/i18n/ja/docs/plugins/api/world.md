@@ -381,7 +381,7 @@ int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 206 | 1.1 | region, global | なし | `core` | プロトコルバージョンに非依存 |
+| 222 | 1.4 | region, global | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 207 | 1.1 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 223 | 1.4 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);

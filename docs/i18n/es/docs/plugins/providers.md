@@ -67,9 +67,19 @@ La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fij
 | `path_malus_set(target, path_type, malus)` | Nada. Fija el malus de un tipo de mob para un tipo de ruta, como dice [Costes de rutas](#path-costs). | `missing_capability` sin `providers`. `unsupported` para un tipo que no sea un mob. `bad_argument` para `*` o un objetivo que no sea un ID con espacio de nombres, un tipo de ruta que no exista, o un malus que no sea finito o sea menor que -1. `conflict` para un malus que fijó un cambio anterior. `wrong_phase` después de la carga. |
 | `path_block_type_set(state, path_type)` | Nada. Da un tipo de ruta a un estado de bloque. | `missing_capability` sin `providers`. `bad_argument` para un estado que ningún bloque tenga, o un tipo de ruta que un bloque no pueda tener por sí mismo. `conflict` para un estado al que un cambio anterior dio tipo. `wrong_phase` después de la carga. |
 
-Un plugin con `providers` y `auth` puede reclamar `auth` en modo de reemplazo con el objetivo vacío. La operación `login` solo se ejecuta en conexiones directas en modo sin conexión, no con la autenticación de Mojang ni con el reenvío de Velocity. Llama a `auth_complete` antes de retornar, o devuelve 1 y pasa el `token` de inicio de sesión a `auth_complete` desde una llamada global posterior, por ejemplo al completar HTTP o SQLite. Un rechazo envía el motivo indicado. Si falta una decisión, el plugin falla o se agota el plazo, se deniega el acceso. Un perfil aceptado pasa por las comprobaciones de bloqueos, lista blanca, aforo y duplicados.
+## Autenticación {#authentication}
+
+Un solo plugin con `providers` y `auth` puede reclamar `auth` en modo de reemplazo. Un objetivo vacío o `*` solo cubre los inicios de sesión directos en modo sin conexión. Usa `local:identity` para un puente que autentica a los jugadores en la misma máquina.
+
+Para activarlo, añade el ID del plugin a `trusted-plugins` y asigna ese ID a `local-identity-provider` en `calcite.properties`. Si dejas el valor vacío, el puente queda desactivado. Mantén `velocity-forwarding=false` en `calcite.properties`. Configura `online-mode=true` en `server.properties`. Deja `server-ip` vacío o usa `127.0.0.1` o `0.0.0.0`. Calcite debe abrir el puerto directamente, sin proxy, pasarela ni traspaso de la conexión de escucha. Cuando el proveedor está activo y se conoce el puerto TCP de Java, `server_started` lo incluye en `game_port`.
+
+Esta vía solo admite nombres que empiezan por un punto (`.`) desde `127.0.0.1` o su dirección IPv4 mapeada en IPv6, con un puerto de origen distinto de cero. Los jugadores habituales de Java siguen autenticándose con Mojang. Para un inicio de sesión local, `login` añade `bridge=1`, `bridge_id` y `peer_port`. Comprueba el `bridge_id` de un solo uso, el nombre y el puerto de origen con una sesión autenticada por el puente. La dirección local por sí sola no acredita la identidad.
+
+Llama a [`auth_complete`](api/net.md#auth_complete) con `connection` antes de retornar, o devuelve 1 y usa `token` en una llamada global posterior. Para aceptar, entrega un compuesto NBT sin nombre con `name`, `uuid` (cuatro enteros) y la lista `properties`. El perfil local debe conservar el nombre de inicio de sesión exacto. Los 64 bits superiores del UUID deben valer cero y los 64 inferiores deben tener un valor distinto de cero. Un rechazo envía el `reason` indicado. Si falta la decisión, hay un fallo o se agota el plazo, se deniega el acceso en ambos casos. El acceso local también falla si el proveedor no está disponible. Siguen aplicándose las comprobaciones de bloqueos, lista blanca, aforo y duplicados.
 
 `plugin-auth-timeout-ticks` en `calcite.properties` vale 100 ticks por defecto (cinco segundos a 20 TPS). Aplazar la decisión no amplía el plazo normal de inicio de sesión.
+
+Solo un puente local autenticado sin sesión de chat de Java puede enviar texto literal en UTF-8 que no esté en blanco por `calcite:local_chat_v1` (1–256 unidades de código UTF-16). No puede indicar un comando, remitente ni firma. Se aplican las comprobaciones habituales de rechazo de mensajes, filtrado, `player_chat` y prevención de spam. El chat traducido lleva la etiqueta `[Puente]` por defecto (pon `local-identity-chat-tag=false` en `calcite.properties` para ocultarla) y carece de firma de jugador de Java.
 
 ## Comprobaciones de permisos {#permission-checks}
 
@@ -400,7 +410,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | Proveedor | Característica | Ops | Qué cubre |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | La generación de chunks de una dimensión, entera o por etapas. Consulta [Generación de mundos](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Dónde se guardan los chunks de un mundo. Consulta [almacenamiento de chunks](../../../../../docs/plugins/STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Dónde se guardan los chunks de un mundo. Los archivos del almacén admiten `storage_file_read_at`, `storage_file_write_at` y `storage_file_size`. Consulta [almacenamiento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | La IA de un tipo de mob, en una fase de solo lectura y otra que modifica, y las metas que añaden los plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Búsquedas de rutas y costes de nodos para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Los spawners naturales y especiales. |
@@ -411,7 +421,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"loot"` | `providers` | 0 `roll` | Tiradas de tablas de botín. |
 | `"recipes"` | `providers` | 0 `match` | Coincidencia de recetas y sus resultados. |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de los aldeanos y del comerciante errante. |
-| `"auth"` | `providers`, `auth` | 0 `login` | Identidad personalizada para conexiones directas en modo sin conexión. |
+| `"auth"` | `providers`, `auth` | 0 `login` | [Inicios de sesión directos en modo sin conexión e identidades locales de confianza](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Comprobaciones de permisos. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | Lo que se envía a cada jugador, para bloques por jugador y disfraces. |
 

@@ -1,0 +1,191 @@
+---
+title: Kjernefunksjoner
+description: Funksjonene i gruppen core i calcite_v1.
+---
+
+# Kjernefunksjoner
+
+Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
+
+ABI-versjon, funksjoner, rettigheter, feil, logging og inn- og utdata for det aktive kallet.
+
+## abi_version
+
+Hostens ABI-versjon. En plugin bygget mot en nyere underversjon sjekker støtte før den bruker funksjoner som er lagt til siden.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: `u32`. Versjonen som `major << 16 | minor`.
+
+## has_feature
+
+Om hosten støtter en funksjon (`host.has(feature)`).
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `feature` | `u32` | Biten for funksjonen. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## has_capability
+
+Om pluginen har fått en rettighet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `capability` | `u32` | Biten for rettigheten. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## last_error
+
+Grunnen til at det siste funksjonskallet i denne kjøringen mislyktes, i klartekst til logger og meldinger.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Meldingen, eller tom tekst hvis ingen kall har mislyktes.
+
+## log
+
+Skriver en linje i serverloggen under pluginens navn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `level` | [`enum:LogLevel`](types.md#loglevel) | Alvorlighetsgraden til logglinjen. |
+| `message` | `str` | Linjen. |
+
+Returnerer 0 når kallet lykkes.
+
+## plugin_id
+
+Pluginens ID fra `plugin.toml`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 5 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. ID-en.
+
+## invocation_input
+
+Inndataene til det aktive kallet fra hosten, slik `CallKind` beskriver dem. Pluginen henter selv inndataene, så hosten skriver bare til pluginminnet når den blir bedt om det.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 6 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Inndataene.
+
+## invocation_output
+
+Setter utdataene fra det aktive kallet fra hosten. Det kan være resultatet av en leverandøroperasjon eller et tjenestekall, eller forslag til en kommando.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 7 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `data` | `bytes` | Utdataene som erstatter eventuelle tidligere utdata. |
+
+Returnerer 0 når kallet lykkes.
+
+## scratch_read
+
+Leser opptil `len` byte fra `offset` i en midlertidig buffer, slik at du kan lese store resultater i deler.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | Bufferen. |
+| `offset` | `u64` | Første byte som skal leses. |
+| `len` | `u32` | Maksimalt antall byte som skal leses. |
+
+Resultat: `bytes`. Opptil `len` byte fra `offset`, eller tomt hvis `offset` er ved eller etter slutten.
+
+## scratch_free
+
+Frigjør en midlertidig buffer før kallet avsluttes. Ellers frigjøres den automatisk når kallet avsluttes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 9 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | Bufferen. |
+
+Returnerer 0 når kallet lykkes.
+
+## take_result
+
+Hele resultatet fra siste funksjonskall i denne kjøringen der `str`, `bytes` eller en post var for stor for bufferen. Hosten tar vare på bytene så du kan lese dem uten å gjenta kallet. Hvis ingen byte er lagret, får du `not_found`. Bytene tilhører den aktive kjøringen. De beholdes hvis bufferen fortsatt er for liten, og slettes når de får plass eller kjøringen avsluttes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 135 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. De lagrede resultatbytene.

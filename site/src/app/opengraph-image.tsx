@@ -5,6 +5,8 @@ import { ordered } from '@/lib/dither/bayer';
 import { markBits } from '@/lib/dither/mark';
 import { INK, PAPER } from '@/lib/dither/math';
 import { CAMS, fade, view } from '@/lib/brand/terrain';
+import { openGraphLocale } from '@/lib/i18n/config';
+import { getServerDict } from '@/lib/i18n/server';
 import { bitsToPNG } from '@/lib/png';
 
 // The card link previews show: the mark and the name over the world, seen from the ground, in one
@@ -16,7 +18,10 @@ export const contentType = 'image/png';
 
 const url = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
 
-export default async function Image() {
+export default async function Image(props?: { params?: Promise<{ locale?: string }> }) {
+	const locale = openGraphLocale((await props?.params)?.locale ?? 'en');
+	// The wordmark above the tagline already gives the site name.
+	const tagline = getServerDict(locale).site.title.replace(/^calcite · /, '');
 	const fonts = join(process.cwd(), 'src/app/fonts');
 	const [display, mono] = await Promise.all([readFile(join(fonts, 'BricolageGrotesque-ExtraBold.ttf')), readFile(join(fonts, 'DMMono-Regular.ttf'))]);
 
@@ -33,7 +38,7 @@ export default async function Image() {
 					<img src={mark} width={128} height={128} alt="" />
 					<div style={{ fontFamily: 'Bricolage', fontSize: 168, lineHeight: 0.86, letterSpacing: '-0.05em' }}>calcite</div>
 				</div>
-				<div style={{ display: 'flex', padding: '40px 76px 0', fontFamily: 'DM Mono', fontSize: 30, lineHeight: 1.4 }}>a Minecraft server written in Calx</div>
+				<div style={{ display: 'flex', padding: '40px 76px 0', fontFamily: 'DM Mono', fontSize: 30, lineHeight: 1.4 }}>{tagline}</div>
 				<img src={world} width={1200} height={340} alt="" style={{ position: 'absolute', left: 0, bottom: 0 }} />
 			</div>
 		),

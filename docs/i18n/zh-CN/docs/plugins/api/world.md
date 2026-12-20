@@ -381,7 +381,7 @@ int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 206 | 1.1 | region, global | 无 | `core` | 不绑定协议版本 |
+| 222 | 1.4 | region, global | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 207 | 1.1 | region, global | `world_write` | `core` | 不绑定协议版本 |
+| 223 | 1.4 | region, global | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);

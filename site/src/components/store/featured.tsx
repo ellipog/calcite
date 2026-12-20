@@ -123,7 +123,7 @@ export function Featured({ tab, shelves, projects, onTag }: { tab: Tab; shelves:
 			<div className="chart-switch">
 				{shelves.map((s, i) => (
 					<button key={s.id} type="button" aria-pressed={i === shelf} onClick={() => setShelf(i)}>
-						{s.title[locale]}
+						{s.title[locale] ?? s.title.en}
 					</button>
 				))}
 			</div>

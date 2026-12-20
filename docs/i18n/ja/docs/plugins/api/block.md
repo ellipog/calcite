@@ -231,13 +231,35 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 成功時は 0 を返します。
 
+## try_break_as_player
+
+ブロック 1 個を後続のティックで処理するキューに入れます。先に `player_mined` と `player_break_result` を購読してください。サバイバルでプレイヤーが最後に直接採掘に成功してから最大 200 ティックの間、要求を送れます。採掘前にサーバーがプレイヤーの現在の状態、ワールド、リージョン、リーチ、ブロック、道具を再確認します。拒否された要求でブロックを採掘することはありません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 205 | 1.2 | region | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 元のブロックを採掘したプレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | そのプレイヤーのワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の対象位置。 |
+| `expected` | `u32` | 対象位置で期待する正確な実行時のブロック状態。 |
+| `origin` | `i64` | 直接の採掘による `player_mined` イベントの元の操作番号。 |
+
+結果: `i64`. プラグイン内の要求番号。ブロックが実際に採掘されたかどうかは `player_break_result` でのみ確認できます。
+
 ## terrain_block_get
 
 公開済みのワールドで、完全に読み込まれたチャンクのブロックを1つ読み取ります。呼び出し元リージョン外も対象です。未準備なら `pending` を返し、地形は読み込みません。X と Z はワールドの範囲内、Y は建築可能な高さの範囲内でなければなりません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.1 | region, global | なし | `core` | プロトコルバージョンに非依存 |
+| 221 | 1.4 | region, global | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

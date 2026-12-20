@@ -381,7 +381,7 @@ Lee una columna de un mapa de alturas de un chunk completo de un mundo publicado
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 206 | 1.1 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 222 | 1.4 | region, global | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ Encola un ticket temporal de carga para un chunk de destino tras una llamada cor
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 207 | 1.1 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+| 223 | 1.4 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);

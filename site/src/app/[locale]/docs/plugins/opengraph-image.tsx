@@ -1,4 +1,4 @@
-import { isLocale, LOCALES } from '@/lib/i18n/config';
+import { openGraphLocale, LOCALES } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { card, CARD } from '@/lib/og-card';
 import { PAGES } from '@/lib/pages';
@@ -14,7 +14,7 @@ export function generateStaticParams() {
 
 export default async function Image({ params }: { params: Promise<{ locale: string }> }) {
 	const { locale } = await params;
-	const cardLocale = isLocale(locale) && (locale === 'en' || locale === 'es' || locale === 'pt') ? locale : 'en';
+	const cardLocale = openGraphLocale(locale);
 	const p = getServerDict(cardLocale).pages.plugins;
 	return card({ kicker: p.title, title: p.title, line: p.description, cam: 'poster' });
 }

@@ -28,16 +28,16 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
 import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
-import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
+import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.storage.{Owner, SessionRecord}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
@@ -48,6 +48,7 @@ import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInve
 import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
+import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
@@ -56,7 +57,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, WorldChange}
+import plugin.host.{BanChange, MineRequest, WorldChange}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
@@ -76,7 +77,7 @@ import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainReg
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
-import plugin.net_hooks.{NetActions, NetPlugins, OutCall}
+import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall}
 import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
@@ -101,7 +102,7 @@ import protocol.ids.{PROTOCOL_VERSION}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
-import server.i18n.{Locale, dynamic_worlds_need_journal_support}
+import server.i18n.{Locale}
 import server.link.{Link}
 import server.world_opens.{OpenRequest}
 import std.env.{os}
@@ -135,6 +136,8 @@ pub struct Settings {
     /// `trusted-plugins`.
     pub trusted: List<String> = List<String>()
     pub require_trusted: bool = false
+    /// Only set by a server accepting online logins directly.
+    pub local_identity_provider: String = String()
     /// `wasm-plugins` (CAL-2091): the plugins that run their `plugin.wasm` even where they have a
     /// native build or aren't trusted, refused where they have none; and with `*`, `wasm_all`,
     /// every other plugin that has one, the rest loading as they would without it.
@@ -149,7 +152,6 @@ pub struct Settings {
     pub calx: String = "calx"
     /// The features this host provides, one bit each.
     pub features: u64 = 1
-    dynamic_worlds_blocked_by_journal: bool = false
     pub live_terrain: bool = false
     /// Whether the server records or replays an input log: terrain providers' calls then settle
     /// at ticks and managed waits, where the log keeps the result (CAL-1689).
@@ -174,8 +176,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn configure_dynamic_worlds(mut self, rescue_journal: bool) {
-        self.dynamic_worlds_blocked_by_journal = rescue_journal
+    pub fn configure_dynamic_worlds(mut self) {
         self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
     }
 }
@@ -312,6 +313,8 @@ pub enum Problem {
     ReloadConfig(String)
     /// A live reload's: a hot restart is under way.
     ReloadBusy
+    /// This plugin can only be replaced by restarting Calcite.
+    ReloadRestart
 }
 
 /// What the loader has to say: what the server logs, and tells the operators.
@@ -363,6 +366,8 @@ pub enum Notice {
     Log(String, u32, String)
     /// A fault in a plugin's call.
     Faulted(Fault)
+    /// A protection handler was disabled. Its checks now refuse every break.
+    MiningBlocked(String)
     /// Deferred work ran after the server started listening: its name and microseconds.
     Deferred(String, u64)
     /// A plugin replaced a packet a client sent with bytes that don't read as one, and the
@@ -2528,6 +2533,8 @@ pub struct EventOutcome {
     /// Whether an enabled plugin's handler didn't run, the budget it was to run on spent. Where it
     /// was for what a client did and could have cancelled it, the event ends cancelled.
     pub skipped: bool = false
+    pub suggestion_plugin: String? = none
+    pub container_slots: List<(usize, Tag?)> = []
 }
 
 impl EventOutcome {
@@ -2662,6 +2669,8 @@ pub struct PluginHost {
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<(TerrainRequest, u64)> = []
+    mines: List<(usize, u64, MineRequest)> = []
+    pub ready_mines: List<(usize, u64, MineRequest)> = []
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
@@ -2718,6 +2727,11 @@ pub struct PluginHost {
     reports_out: Shared<ReportQueue>? = none
     report_writer: Thread? = none
     deadline_watch: Shared<DeadlineWatch>? = none
+}
+
+// Observe-only handlers cannot stop a break, including when they fail.
+fn mining_guard(mask: u32) -> bool {
+    return mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
 }
 
 impl PluginHost {
@@ -2853,9 +2867,6 @@ impl PluginHost {
             host.bindings.before_packs = true
         }
         host.setup_load_clocks(tape.records_load_clocks(), tape.take_load_clocks())
-        if host.settings.dynamic_worlds_blocked_by_journal {
-            host.bindings.dynamic_worlds_refusal = some(dynamic_worlds_need_journal_support(host.settings.locale))
-        }
         unsafe {
             let p = Box([0u64]).into_ptr()
             host.bindings.nest = u64(p.addr())
@@ -3205,7 +3216,9 @@ impl PluginHost {
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
+        self.bindings.local_identity_allowed = p.trusted and not self.settings.local_identity_provider.is_empty() and p.manifest.id == self.settings.local_identity_provider
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        self.bindings.local_identity_allowed = false
         self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
@@ -4373,9 +4386,16 @@ impl PluginHost {
         if for_client { self.plugins[i].guard.client = self.client }
         let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         let saved_cutoff = if tick_limited { 0u64 } else { self.plugins[i].guard.swap_tick_cutoff(0) }
+        if scope == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
+            (kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND) or
+                (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_PLAYER_MINED and not self.bindings.secondary_break)) and
+            self.subscribed_to(i, EVENT_PLAYER_MINED) and self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) {
+                self.bindings.mining = some((id.copy(), 256usize - self.mines.len()))
+            }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
+        self.bindings.mining = none
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -4404,6 +4424,9 @@ impl PluginHost {
         }
         self.end_service_call(token, mut out)
         if out.fault == none and out.status != none and out.code() >= 0 {
+            for request in out.effects.mines {
+                self.mines.push((i, self.plugins[i].reload_epoch, request))
+            }
             if let answer = out.effects.auth_completion {
                 self.remove_auth_token(answer.token)
                 self.auth_answers.insert(answer.token, answer.copy())
@@ -4509,7 +4532,7 @@ impl PluginHost {
         return w.into_bytes()
     }
 
-    pub fn replay_auth_effects(mut self, effects: own List<u8>) -> bool {
+    pub fn replay_auth_effects(mut self, effects: own List<u8>, disabled: bool) -> bool {
         var r = Reader.new(effects)
         let ok(clock_count) = r.varint() else return false
         let ok(route_count) = r.varint() else return false
@@ -4525,7 +4548,18 @@ impl PluginHost {
         if let s = mut self.services {
             if let err(_) = s.value.io.read_auth_ops(mut r) { return false }
         }
-        return r.left() == 0
+        if r.left() != 0 { return false }
+        if disabled {
+            // The replay skips auth.login, including its usual fault cleanup.
+            let owner = self.bindings.auth_owner else return false
+            let i = usize(owner)
+            if not self.settings.replays or i >= self.plugins.len() or not self.plugins[i].enabled { return false }
+            let claims = self.worldgen_claim_count()
+            self.plugins[i].guard.disable()
+            self.disable_plugin(i)
+            self.resolve_after_disables(claims)
+        }
+        return true
     }
 
     fn remove_auth_token(mut self, token: u64) {
@@ -4549,6 +4583,15 @@ impl PluginHost {
 
     // Disable only after callbacks have released the slot.
     fn disable_plugin(mut self, i: usize) {
+        let pre = usize(EVENT_PLAYER_BREAK_CHECK)
+        if self.plugins[i].enabled and pre < self.events.len() {
+            for (plugin, mask) in self.events[pre] {
+                if plugin == i and mining_guard(mask) {
+                    self.notices.push(Notice.MiningBlocked(self.plugins[i].manifest.id.copy()))
+                    break
+                }
+            }
+        }
         if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
         let id = self.plugins[i].manifest.id.copy()
         self.drop_services(id)
@@ -4583,14 +4626,14 @@ impl PluginHost {
     }
 
     // The events an enabled plugin subscribes to, again, after a plugin is disabled or the
-    // plugins change: an event whose only subscribers are disabled goes as if no plugin were
-    // loaded (D2315). One pass over the subscriber lists, stopping at each event's first enabled
-    // subscriber, with no allocation.
+    // plugins change (D2315). Events other than protection checks keep only enabled subscribers.
     pub fn rebuild_hooks(mut self) {
         var hooks = ActiveHooks()
         for e in 0..self.events.len() {
-            for (plugin, _) in self.events[e] {
-                if self.plugins[plugin].enabled {
+            for (plugin, mask) in self.events[e] {
+                // Losing the last protection handler must not turn a refused break into a grant.
+                let protects = u32.wrap(e) == EVENT_PLAYER_BREAK_CHECK and mining_guard(mask)
+                if self.plugins[plugin].enabled or protects {
                     _ = hooks.add(u32.wrap(e))
                     break
                 }
@@ -4654,6 +4697,15 @@ impl PluginHost {
         return out
     }
 
+    fn subscribed_to(self, plugin: usize, event: u32) -> bool {
+        let at = usize(event)
+        if at >= self.events.len() { return false }
+        for (subscriber, _) in self.events[at] {
+            if subscriber == plugin { return true }
+        }
+        return false
+    }
+
     /// Whether an enabled plugin subscribes to the built-in event `event`.
     pub fn listens(self, event: u32) -> bool {
         return self.hooks.has(event)
@@ -4671,8 +4723,8 @@ impl PluginHost {
         return self.dispatch(event, scope, input, none, true, none, entity: entity)
     }
 
-    pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>) -> EventOutcome {
-        return self.dispatch(event, SCOPE_REGION, input, none, true, some(slots))
+    pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>, live: bool) -> EventOutcome {
+        return self.dispatch(event, SCOPE_REGION, input, none, true, some(slots), live_inventory: live)
     }
 
     pub fn dispatch_owned_event(mut self, event: u32, scope: u32, input: List<u8>, owner: String) -> EventOutcome {
@@ -4702,7 +4754,7 @@ impl PluginHost {
         return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none) -> EventOutcome {
+    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, live_inventory: bool = false) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -4710,6 +4762,7 @@ impl PluginHost {
         let at = usize(event)
         var current = input.copy()
         var frame = original
+        var contents = inventory.copy()
         // An event fired for what a client sent runs on the budget for clients, and what the
         // client did is refused where a handler that could cancel it didn't run, so a flood
         // can't get past a check (CAL-2019).
@@ -4727,7 +4780,7 @@ impl PluginHost {
                 let observe = priority == PRIORITY_OBSERVE
                 var call_input = current.copy()
                 var snapshot: (AbiHandle, Shared<List<Tag?>>)? = none
-                if let slots = inventory {
+                if let slots = contents {
                     self.next_snapshot = (self.next_snapshot + 1) & INVENTORY_SERIAL_MASK
                     let h = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_snapshot), u32.wrap(self.next_snapshot >> 32) | 0x800000)
                     var fields = compound_of(current)
@@ -4738,9 +4791,12 @@ impl PluginHost {
                     }
                     snapshot = some((h, slots.copy()))
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, entity: entity })
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
                 self.bindings.event = none
+                if event == EVENT_PLAYER_BREAK_CHECK and not observe and (out.fault != none or out.status == none or out.code() < 0) {
+                    unjudged = true
+                }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skipped = true
                     if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
@@ -4748,15 +4804,28 @@ impl PluginHost {
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
+                if unjudged and event == EVENT_PLAYER_BREAK_CHECK { outcome.cancelled = true }
+                if not out.effects.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
+                    var shown = contents!.value.copy()
+                    for (slot, stack) in out.effects.container_slots {
+                        shown[slot] = stack.copy()
+                        outcome.container_slots.push((slot, stack.copy()))
+                    }
+                    contents = some(Shared(shown))
+                }
                 if out.effects.event_input.is_empty() { continue }
                 current = out.effects.event_input.copy()
                 frame = out.effects.break_frame.copy()
                 for name in out.effects.touched {
                     if not outcome.touched.contains(name) { outcome.touched.push(name.copy()) }
+                    if name == "suggestions" and event == EVENT_TAB_COMPLETE {
+                        outcome.suggestion_plugin = some(self.plugins[plugin].manifest.id.copy())
+                    }
                 }
             }
         }
         if unjudged { outcome.cancelled = true }
+        if outcome.cancelled { outcome.container_slots.clear() }
         if not outcome.touched.is_empty() {
             if let kept = frame {
                 if let Tag.Compound(fields) = kept.value { outcome.fields = some(fields.copy()) }
@@ -4888,6 +4957,12 @@ impl PluginHost {
         self.collect_terrain()
         // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
         self.call_clock.forget()
+        // Keep the set fixed for the whole tick, including work queued by callbacks in it.
+        if self.ready_mines.is_empty() and not self.mines.is_empty() {
+            // Limit work independently of queue space. A break may set off more callbacks.
+            let count = self.mines.len().min(16)
+            for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
+        }
         self.permission_tick += 1
         self.waiting_clients.clear()
         for p in mut self.plugins {
@@ -5183,7 +5258,10 @@ impl PluginHost {
     // `settings.universe`.
     fn open_services<T: IoTape>(mut self, tape: mut T) {
         let replay = self.settings.replays or tape.tape_replays()
-        var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {})
+        // The input-log setting also covers a requested recording whose writer
+        // failed to open. In that case the link alone reports a live server.
+        let live = tape.allows_live_services() and not self.settings.terrain_inputs
+        var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
         services.use_recovered_data(self.settings.recovered_data.copy())
         services.player_files = tape.player_file_tape()
         var clock = List<u8>()
@@ -7309,7 +7387,12 @@ impl PluginHost {
     // Why the new version `r` can't take plugin `i`'s place live whatever versions the other
     // plugins run, or none: all of `reload_problem` but the dependencies.
     fn own_problem(self, i: usize, r: Readied) -> Problem? {
+        // Never swap the owner of the live identity channel or any plugin actively translating
+        // live connections. Other plugins with process-scoped resources can opt out in either manifest.
+        let pinned = (self.bindings.local_identity_claimed and self.bindings.auth_owner == some(u32.wrap(i))) or self.bindings.active_translators.contains(u32.wrap(i))
+        if pinned or not self.plugins[i].manifest.reloadable { return some(Problem.ReloadRestart) }
         let m = r.manifest.copy() else return some(Problem.Gone)
+        if not m.reloadable { return some(Problem.ReloadRestart) }
         let a = r.artifact.copy() else return some(Problem.Gone)
         let id = self.plugins[i].manifest.id.copy()
         if self.settings.quarantined.contains(id.copy()) {
@@ -7440,6 +7523,7 @@ pub struct Driver {
     // The packet the server sends that the calls are for, or none for what a client sends
     // (CAL-2072).
     out: OutCall? = none
+    observe: bool = false
     /// How many `block_rules` calls were made at the game time `rule_time`, which seeds each
     /// (CAL-2203). Kept with the driver, which a mob's turn borrows, so a call counts the same
     /// wherever the driver is.
@@ -7482,15 +7566,37 @@ impl NetPlugins for Driver {
         }
     }
 
+    fn sync_conn(mut self, con: ConnHooks) {
+        if let info = mut self.host.bindings.net_info {
+            info.handle = con.handle
+            info.protocol = con.client_protocol
+            info.translator = con.translator
+            info.translate_flags = con.translate_flags
+            info.disconnecting = con.disconnecting
+            info.plugin_state = if con.plugin_state.is_empty() { Map<u32, List<u8>>() } else { con.plugin_state.copy() }
+        }
+    }
+
+    fn set_observe(mut self, observe: bool) {
+        self.observe = observe
+    }
+
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
         let outbound = self.out != none
         let (no_cancel, no_replace) = if let o = self.out { (o.no_cancel, o.no_replace) } else { (false, false) }
-        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace }
+        if let info = mut self.host.bindings.net_info {
+            info.handle = connection
+            info.state = self.state
+        }
+        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace, observe: self.observe }
         // A net call is for the connection the network set as the host's client, and always
         // starts: a skipped one would refuse the client or lose what it sent (CAL-2019). One for a
         // packet the server sends is on the plugin's budget for those, which a skip leaves the
-        // packet as it is on (CAL-2072).
-        let budget = if outbound { Budget.Outbound } else if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
+        // packet as it is on (CAL-2072). Server-initiated translator `CALL_KIND_FRAME` calls
+        // (clientbound and close notices) run on `Budget.Frame` so outbound bursts never skip and
+        // never stall the client's inbound packets in `waiting_clients`.
+        let server_frame = kind == CALL_KIND_FRAME and ((target >> 8) & 0xFF) != u64(DIRECTION_SERVERBOUND)
+        let budget = if server_frame { Budget.Frame } else if outbound { Budget.Outbound } else if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
         let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
         if let fault = out.fault {

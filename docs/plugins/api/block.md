@@ -231,13 +231,35 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 Returns 0 on success.
 
+## try_break_as_player
+
+Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 205 | 1.2 | region | `mine_as_player` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player who mined the original block. |
+| `world` | [`handle:world`](README.md#handles) | That player's world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The target in this region. |
+| `expected` | `u32` | The exact runtime block state expected at the target. |
+| `origin` | `i64` | The original operation from a direct `player_mined` event. |
+
+Result: `i64`. A plugin-local request number. Only `player_break_result` confirms whether the block was mined.
+
 ## terrain_block_get
 
 Reads one block in a published world's full chunk, including outside the calling region. Returns pending if the chunk is not full. Never loads terrain. X and Z must be within world bounds; Y must be within build height.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.1 | region, global | none | `core` | version-resilient |
+| 221 | 1.4 | region, global | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `provider` | `provider` | 提供程序的 ID。 |
-| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。 |
+| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。`auth` 的目标留空时仅处理直接离线登录。 |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | 包装或替换。 |
 | `priority` | `i32` | 值越大，包装时越先运行，替换时优先获选。 |
 
@@ -320,3 +320,64 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | 相对文件名，留空则同步存储目录。 |
 
 成功时返回 0。
+
+## storage_file_read_at
+
+从存储中普通文件的 `offset` 处读取最多 `len` 个字节。文件不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+| `offset` | `u64` | 开始读取的字节位置。 |
+| `len` | `u32` | 最多读取的字节数，上限为 16 MiB。 |
+
+结果： `bytes`. 读取到的字节。到达或超过文件末尾时返回空结果。
+
+## storage_file_write_at
+
+从 `offset` 处写入，不截断文件。文件不存在时会创建文件，空隙用零填充。写入不是原子的，也不会同步。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+| `offset` | `u64` | 开始写入的字节位置。 |
+| `data` | `bytes` | 要写入的字节，上限为 16 MiB。 |
+
+成功时返回 0。
+
+## storage_file_size
+
+返回存储中普通文件的大小。文件不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+
+结果： `u64`. 以字节为单位的文件大小。

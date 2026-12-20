@@ -231,13 +231,35 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 成功时返回 0。
 
+## try_break_as_player
+
+将一个方块加入队列，留待之后的游戏刻处理。请先订阅 `player_mined` 和 `player_break_result`。玩家在生存模式下最近一次成功的直接挖掘可授权最多 200 个游戏刻内的请求。服务器会在挖掘前重新检查在线玩家、世界、区域、触及距离、方块和工具。被拒绝的请求不会挖掘方块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 205 | 1.2 | region | `mine_as_player` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 挖掘原方块的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 该玩家所在的世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域中的目标位置。 |
+| `expected` | `u32` | 预期目标位置上的确切运行时方块状态。 |
+| `origin` | `i64` | 来自直接挖掘的 `player_mined` 事件的原始操作编号。 |
+
+结果： `i64`. 插件内的请求编号。只有 `player_break_result` 能确认方块是否已被挖掘。
+
 ## terrain_block_get
 
 读取已发布世界中完整区块的一个方块，即使目标不在调用者的区域内。区块尚不完整时返回 `pending`。不会加载地形。X 和 Z 必须在世界边界内，Y 必须在建造高度范围内。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.1 | region, global | 无 | `core` | 不绑定协议版本 |
+| 221 | 1.4 | region, global | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

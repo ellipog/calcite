@@ -1,0 +1,65 @@
+---
+title: Kommandoer
+description: Funksjonene i gruppen command i calcite_v1.
+---
+
+# Kommandoer
+
+Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
+
+Brigadier-kommandotrær registrert ved innlasting, svar til avsendere og konsollkommandoer.
+
+## command_register
+
+Registrerer et kommandotre. Hosten sender det til klientene som en del av vanillas tre, filtrert etter tillatelser. Det gir samme fullføring og argumentkontroll som i vanilla.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 80 | 1.0 | global, bare i innlastingsfasen | `commands` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `spec` | `bytes` | En NBT-compound med den bokstavelige stien, argumentene med tilhørende Brigadier-parsere, tillatelsesnoden og om konsollen kan kjøre kommandoen. |
+
+Resultat: [`handle:command`](README.md#handles). Kommandoen.
+
+## command_reply
+
+Svarer den som sendte den aktive kommandoen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 81 | 1.0 | region, global | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `text` | `bytes` | Svaret som en NBT-tekstkomponent. |
+| `failure` | `bool` | Vis svaret som en feil i rødt, slik vanilla viser feil. |
+
+Returnerer 0 når kallet lykkes.
+
+## command_run_console
+
+Kjører en kommando som konsollen ved barrieren.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 82 | 1.0 | global | `console` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `line` | `str` | Kommandoen uten `/`. |
+
+Returnerer 0 når kallet lykkes.

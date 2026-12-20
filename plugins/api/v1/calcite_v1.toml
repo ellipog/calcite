@@ -12,7 +12,7 @@
 [abi]
 name = "calcite_v1"
 major = 1
-minor = 1
+minor = 4
 import_module = "calcite_v1"
 c_prefix = "calcite_v1_"
 plugin_event_base = 65536
@@ -382,6 +382,18 @@ bit = 20
 granted = false
 doc = "Read, create and conditionally remove player bans."
 
+[[capability]]
+name = "mine_as_player"
+bit = 21
+granted = false
+doc = "Request additional survival mining actions after a player mines a block."
+
+[[capability]]
+name = "protect_mining"
+bit = 22
+granted = false
+doc = "Veto player mining before a block is removed. Requires an explicit operator grant, even for trusted plugins."
+
 # Handle kinds. `storable` handles can be kept across ticks, saved in session data and sent in
 # messages (D24, D43); the others are only valid in the invocation that produced them.
 
@@ -703,6 +715,15 @@ values = [
 ]
 
 [[enum]]
+name = "FrameDirection"
+doc = "Direction values packed into `(target >> 8) & 0xFF` for `CallKind.frame` invocations."
+values = [
+    { name = "serverbound", value = 0, since = "1.3", doc = "From the client to the server." },
+    { name = "clientbound", value = 1, since = "1.3", doc = "From the server to the client." },
+    { name = "closed", value = 2, since = "1.3", doc = "The connection closed. The invocation is read-only; mutating net calls return `wrong_phase`." },
+]
+
+[[enum]]
 name = "CallKind"
 doc = "Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read with `invocation_input`."
 values = [
@@ -720,6 +741,15 @@ values = [
     { name = "callback", value = 11, doc = "A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` as its turn ends, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read the blocks of its region with `block_get`, `blocks_read` and `world_top_y`. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more." },
     { name = "dialog", value = 12, doc = "The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of untrusted Strings). Its return value is a status, not a packet." },
     { name = "service_undo", value = 13, doc = "An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input." },
+    { name = "frame", value = 14, since = "1.3", doc = "A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed) and wire packet ID (`target >> 16`, or 0 on close). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, or empty on close. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction. On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client." },
+]
+
+[[enum]]
+name = "TranslateFlag"
+flags = true
+doc = "Options passed to `connection_translate` when claiming a connection for raw-frame translation."
+values = [
+    { name = "own_login", value = 1, since = "1.3", doc = "The plugin owns the login wire exchange instead of Calcite's 26.4.1 X25519 flow. Calcite forwards all inbound login frames to `frame` calls and waits for `connection_login_complete` or `connection_disconnect`." },
 ]
 
 [[enum]]
@@ -2466,7 +2496,7 @@ id = 75
 name = "event_cancel"
 group = "event"
 scopes = ["region", "global", "net"]
-doc = "Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled."
+doc = "Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled. A veto in `player_break_check` cannot be revoked."
 params = [
     { name = "cancelled", type = "bool", doc = "Whether it's cancelled." },
 ]
@@ -2626,7 +2656,7 @@ params = [
 id = 88
 name = "config_read"
 group = "config"
-scopes = ["region", "global"]
+scopes = ["region", "global", "net"]
 doc = "The plugin's config as of this tick. A reload takes effect at the barrier."
 result = { type = "str", doc = "The TOML text of `plugins/<id>/config.toml`." }
 
@@ -2781,7 +2811,7 @@ capability = "providers"
 doc = "Claims a game system for a target, to wrap or replace it."
 params = [
     { name = "provider", type = "provider", doc = "The provider's ID." },
-    { name = "target", type = "str", doc = "What it covers, such as `minecraft:overworld` or `minecraft:zombie`, or empty for everything." },
+    { name = "target", type = "str", doc = "What it covers, such as `minecraft:overworld` or `minecraft:zombie`, or empty for everything. An empty `auth` target covers direct offline logins only." },
     { name = "mode", type = "enum:ProviderMode", doc = "Wrap or replace." },
     { name = "priority", type = "i32", doc = "Higher runs first among wraps, and wins among replacements." },
 ]
@@ -2979,7 +3009,7 @@ group = "async"
 scopes = ["region", "global", "net"]
 feature = "async_io"
 capability = "net_http"
-doc = "Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's login callback may start one."
+doc = "Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed`) may start one."
 params = [
     { name = "request", type = "bytes", doc = "An NBT compound: `method`, `url`, `headers` and `body`." },
     { name = "callback", type = "u32", doc = "The callback number the plugin's `on_call` gets on completion." },
@@ -3009,7 +3039,7 @@ group = "async"
 scopes = ["region", "global", "net"]
 feature = "async_io"
 capability = "sqlite"
-doc = "Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the offline auth provider's login callback may start one."
+doc = "Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed`) may start one."
 params = [
     { name = "sql", type = "str", doc = "The statement, with `?` parameters." },
     { name = "params", type = "bytes", doc = "An NBT list of the parameters." },
@@ -3237,7 +3267,7 @@ group = "net"
 scopes = ["net", "global"]
 feature = "providers"
 capability = "auth"
-doc = "Decides an offline login. In the provider call, use the connection handle. In a later global callback, use the login token from the provider call. A decision only applies if the callback succeeds."
+doc = "Decides a login handled by an auth provider. In the provider call, use the connection handle. In a later global callback, use the login token from the provider call. A decision only applies if the callback succeeds."
 params = [
     { name = "connection", type = "handle:connection", doc = "The current connection in net scope, or the deferred login token in global scope." },
     { name = "accept", type = "bool", doc = "Let them in." },
@@ -4169,10 +4199,248 @@ params = [
 
 [[function]]
 id = 205
+name = "try_break_as_player"
+group = "block"
+scopes = ["region"]
+capability = "mine_as_player"
+since = "1.2"
+doc = "Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block."
+params = [
+    { name = "player", type = "handle:player", doc = "The player who mined the original block." },
+    { name = "world", type = "handle:world", doc = "That player's world." },
+    { name = "pos", type = "layout:BlockPos", doc = "The target in this region." },
+    { name = "expected", type = "u32", doc = "The exact runtime block state expected at the target." },
+    { name = "origin", type = "i64", doc = "The original operation from a direct `player_mined` event." },
+]
+result = { type = "i64", doc = "A plugin-local request number. Only `player_break_result` confirms whether the block was mined." }
+
+[[function]]
+id = 206
+name = "connection_translate"
+group = "net"
+scopes = ["net"]
+api = "protocol"
+feature = "raw_packets"
+capability = "raw_packets"
+since = "1.3"
+doc = "Claims exclusive raw-frame translation for the current connection during its handshake packet call. Once claimed, every inbound frame in status, login, configuration and play goes to this plugin as a `frame` call before Calcite decodes it, and every outbound frame Calcite sends goes to this plugin as a `frame` call after encoding (including observe-only and state-transition packets). Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` outside a handshake packet call, `bad_argument` for a non-positive protocol or unknown flag bit, `conflict` if another plugin already claimed the connection, and `stale_handle` for another connection."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The current connection." },
+    { name = "client_protocol", type = "i32", doc = "The protocol version the client speaks (positive)." },
+    { name = "flags", type = "enum:TranslateFlag", doc = "Bitmask of `TranslateFlag` options (0 for standard translation)." },
+]
+
+[[function]]
+id = 207
+name = "frame_replace"
+group = "net"
+scopes = ["net"]
+api = "protocol"
+feature = "raw_packets"
+capability = "raw_packets"
+since = "1.3"
+doc = "Replaces both the packet ID and body of the current `frame` call's packet. Inbound replacements are decoded by Calcite as a serverbound packet of the new ID; outbound replacements are written directly to the client wire without observe-only or server packet-ID restrictions. Returns `wrong_phase` outside a serverbound or clientbound `frame` call, `bad_argument` for a packet ID over `0x7FFFFFFF` or a body over 2 MiB, and `budget_exceeded` past the call's 8 MiB change limit."
+params = [
+    { name = "packet", type = "u32", doc = "The replacement wire packet ID." },
+    { name = "data", type = "bytes", doc = "The replacement packet body, without length or packet ID." },
+]
+
+[[function]]
+id = 208
+name = "frame_emit"
+group = "net"
+scopes = ["net", "global"]
+api = "protocol"
+feature = "raw_packets"
+capability = "raw_packets"
+since = "1.3"
+doc = "Emits a raw protocol frame on a connection this plugin claimed with `connection_translate`. `clientbound` frames go directly to the client wire in call order with `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope, the frame is applied on the network thread. Returns `denied` if this plugin did not claim the connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider calls, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change limit."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The claimed connection." },
+    { name = "direction", type = "enum:Direction", doc = "Whether to inject serverbound into Calcite or send clientbound to the client." },
+    { name = "packet", type = "u32", doc = "The wire packet ID." },
+    { name = "data", type = "bytes", doc = "The packet body, without length or packet ID." },
+]
+
+[[function]]
+id = 209
+name = "connection_state_read"
+group = "net"
+scopes = ["net", "region", "global"]
+since = "1.3"
+doc = "Reads this plugin's private per-connection byte buffer stored on `connection`, or returns empty bytes if none has been written. State is isolated per plugin and freed automatically when the connection closes."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The connection." },
+]
+result = { type = "bytes", doc = "The stored bytes, or empty if unset." }
+
+[[function]]
+id = 210
+name = "connection_state_write"
+group = "net"
+scopes = ["net", "region", "global"]
+since = "1.3"
+doc = "Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB; empty clears it). Visible immediately to later reads in the same call and persists across calls on that connection until disconnected. Returns `wrong_phase` on `closed` or auth-provider calls."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The connection." },
+    { name = "data", type = "bytes", doc = "The bytes to store (at most 256 KiB; empty clears)." },
+]
+
+[[function]]
+id = 211
+name = "connection_protocol_set"
+group = "net"
+scopes = ["net"]
+api = "protocol"
+feature = "raw_packets"
+capability = "raw_packets"
+since = "1.3"
+doc = "Sets the client protocol version recorded on the current connection, which `connection_info` reports and online-mode X25519 session key derivation uses in login. Returns `denied` in `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`, `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, auth-provider calls, after login encryption starts, or in configuration/play, and `stale_handle` for another connection."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The current connection." },
+    { name = "protocol", type = "i32", doc = "The client protocol version (positive)." },
+]
+
+[[function]]
+id = 212
+name = "connection_info"
+group = "net"
+scopes = ["net", "region", "global"]
+since = "1.3"
+doc = "Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int)."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The connection." },
+]
+result = { type = "bytes", doc = "An unnamed binary NBT compound of connection and server protocol metadata." }
+
+[[function]]
+id = 213
+name = "connection_disconnect"
+group = "net"
+scopes = ["net", "global"]
+capability = "raw_packets"
+since = "1.3"
+doc = "Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet (`login_disconnect` in handshake login/transfer or login, `disconnect` in configuration or play, or closing cleanly in status or before a handshake arrives). Allows plugins to replace Calcite's default incompatible-version refusal. Returns `denied` in `PRIORITY_OBSERVE` and `wrong_phase` on `closed`, auth-provider calls, or while already translating a disconnect packet."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The connection to disconnect." },
+    { name = "reason", type = "bytes", doc = "The disconnect reason as an NBT text component, or empty for the default disconnect message." },
+]
+
+[[function]]
+id = 214
+name = "connection_set_encryption"
+group = "net"
+scopes = ["net", "global"]
+api = "protocol"
+feature = "raw_packets"
+capability = "raw_packets"
+since = "1.3"
+doc = "Activates AES-128-CFB8 transport encryption on a connection this plugin claimed with `connection_translate`, in exact call order with `frame_emit`. Pass 16 bytes for symmetric pre-26.4 encryption (`in_key = in_iv = out_key = out_iv = secret`), or 64 bytes (`in_key[16] || in_iv[16] || out_key[16] || out_iv[16]`) for split-key 26.4+ encryption. Returns `denied` if this plugin did not claim the connection, `bad_argument` for any other length, and `wrong_phase` outside login or if encryption is already active."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The claimed connection." },
+    { name = "keys", type = "bytes", doc = "16 bytes (symmetric secret) or 64 bytes (`in_key`, `in_iv`, `out_key`, `out_iv`)." },
+]
+
+[[function]]
+id = 215
+name = "connection_set_compression"
+group = "net"
+scopes = ["net", "global"]
+api = "protocol"
+feature = "raw_packets"
+capability = "raw_packets"
+since = "1.3"
+doc = "Sets zlib wire compression on a connection this plugin claimed with `connection_translate`, in exact call order with `frame_emit`. Pass a nonnegative byte threshold to enable compression, or -1 to disable it. Returns `denied` if this plugin did not claim the connection and `bad_argument` for a threshold below -1."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The claimed connection." },
+    { name = "threshold", type = "i32", doc = "The compression threshold in bytes, or -1 to disable." },
+]
+
+[[function]]
+id = 216
+name = "connection_login_complete"
+group = "net"
+scopes = ["net", "global"]
+api = "protocol"
+feature = "raw_packets"
+capability = "raw_packets"
+since = "1.3"
+doc = "Completes login for a connection this plugin claimed with `connection_translate` and `TRANSLATE_FLAG_OWN_LOGIN`. Runs Calcite's normal access checks (`pre_auth`, bans, whitelist, max players, `player_login` event and duplicate-login handling) without sending 26.4.1 login packets, then enters configuration immediately (default) or waits in `ProtocolSwitching` for `login_acknowledged` when `enter_configuration` is 0. Returns `denied` if this plugin did not claim the connection with `own_login` or in `PRIORITY_OBSERVE`, `wrong_phase` outside login, on `closed`, or if login completion was already started, and `bad_argument` for an invalid profile compound (over 1 MiB, invalid username, over 16 properties, or property `name`/`value`/`signature` over 64/32767/1024 UTF-16 units)."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The claimed connection." },
+    { name = "profile", type = "bytes", doc = "Unnamed binary NBT compound with `name` (String, required), optional `uuid` (dashed or 32-char hex String, or 4-element IntArray), optional `properties` (List of up to 16 `{name, value, signature?}` compounds) and optional `enter_configuration` (Byte or Int, default 1)." },
+]
+
+[[function]]
+id = 217
+name = "registry_remap_fallback"
+group = "net"
+scopes = ["net"]
+api = "protocol"
+feature = "raw_packets"
+capability = "raw_packets"
+since = "1.3"
+doc = "Sets a many-to-one outbound fallback mapping for one registry on the current connection, allowing multiple server IDs to map onto the same client ID (for example mapping newer blocks to stone). Replaces any existing bijective or fallback mapping on that registry. For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are `(server_id, client_id)`. An empty mapping clears an active fallback without disturbing a bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` in non-handshake packet hooks, `closed`, or auth-provider calls, `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and `stale_handle` for another connection."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The current connection." },
+    { name = "registry", type = "enum:Registry", doc = "The registry." },
+    { name = "mapping", type = "bytes", doc = "Little-endian `u32` pairs: the server's ID (or block state ID for `block`), then the client's fallback ID." },
+]
+
+[[function]]
+id = 218
+name = "storage_file_read_at"
+group = "provider"
+scopes = ["storage"]
+capability = "dynamic_worlds"
+feature = "dynamic_worlds"
+since = "1.3"
+doc = "Reads up to `len` bytes from a regular store file at `offset`. A missing file returns not_found."
+params = [
+    { name = "store", type = "u64", doc = "The live store handle from open." },
+    { name = "name", type = "str", doc = "A relative file name." },
+    { name = "offset", type = "u64", doc = "The first byte to read." },
+    { name = "len", type = "u32", doc = "The maximum number of bytes to read, up to 16 MiB." },
+]
+result = { type = "bytes", doc = "The bytes read, empty at or past the end of the file." }
+
+[[function]]
+id = 219
+name = "storage_file_write_at"
+group = "provider"
+scopes = ["storage"]
+capability = "dynamic_worlds"
+feature = "dynamic_worlds"
+since = "1.3"
+doc = "Writes at `offset` without truncating the file. Creates a missing file and fills gaps with zeros. The write is not atomic or synced."
+params = [
+    { name = "store", type = "u64", doc = "The live store handle from open." },
+    { name = "name", type = "str", doc = "A relative file name." },
+    { name = "offset", type = "u64", doc = "The first byte to write." },
+    { name = "data", type = "bytes", doc = "The bytes to write, up to 16 MiB." },
+]
+
+[[function]]
+id = 220
+name = "storage_file_size"
+group = "provider"
+scopes = ["storage"]
+capability = "dynamic_worlds"
+feature = "dynamic_worlds"
+since = "1.3"
+doc = "Returns the size of a regular store file. A missing file returns not_found."
+params = [
+    { name = "store", type = "u64", doc = "The live store handle from open." },
+    { name = "name", type = "str", doc = "A relative file name." },
+]
+result = { type = "u64", doc = "The size in bytes." }
+
+[[function]]
+id = 221
 name = "terrain_block_get"
 group = "block"
 scopes = ["region", "global"]
-since = "1.1"
+since = "1.4"
 doc = "Reads one block in a published world's full chunk, including outside the calling region. Returns pending if the chunk is not full. Never loads terrain. X and Z must be within world bounds; Y must be within build height."
 params = [
     { name = "world", type = "handle:world", doc = "The destination world." },
@@ -4181,11 +4449,11 @@ params = [
 result = { type = "u32", doc = "The runtime block-state ID." }
 
 [[function]]
-id = 206
+id = 222
 name = "terrain_top_y"
 group = "world"
 scopes = ["region", "global"]
-since = "1.1"
+since = "1.4"
 doc = "Reads one live heightmap column in a published world's full chunk, including outside the calling region. Returns pending if the chunk is not full. Never loads terrain. Worldgen heightmaps are not accepted."
 params = [
     { name = "world", type = "handle:world", doc = "The destination world." },
@@ -4196,12 +4464,12 @@ params = [
 result = { type = "i32", doc = "The Y above the highest matching block." }
 
 [[function]]
-id = 207
+id = 223
 name = "terrain_request"
 group = "world"
 scopes = ["region", "global"]
 capability = "world_write"
-since = "1.1"
+since = "1.4"
 doc = "Queues a temporary loading ticket for one destination chunk after a successful call. Applies on a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or terrain_block_get. At most 16 tickets may be pending or active across the server; returns budget_exceeded when full."
 params = [
     { name = "world", type = "handle:world", doc = "The destination world." },
@@ -4223,7 +4491,7 @@ scopes = ["net"]
 doc = "A client pinged the server list. Changing the fields changes the reply."
 fields = [
     { name = "connection", type = "handle:connection", doc = "The pinging connection." },
-    { name = "protocol", type = "u32", doc = "The protocol version the client said it speaks." },
+    { name = "protocol", type = "u32", mutable = true, doc = "The protocol version the client said it speaks; changing it sets the protocol number in the status reply." },
     { name = "motd", type = "text", mutable = true, doc = "The message of the day." },
     { name = "online", type = "i32", mutable = true, doc = "The player count shown." },
     { name = "max_players", type = "i32", mutable = true, doc = "The maximum shown." },
@@ -4715,6 +4983,9 @@ id = 42
 name = "server_started"
 scopes = ["global"]
 doc = "The server finished starting and listens for players."
+fields = [
+    { name = "game_port", type = "i32", optional = true, doc = "The Java TCP port at startup. Present only when the port is known and the configured local identity provider is active." },
+]
 
 [[event]]
 id = 43
@@ -4888,6 +5159,54 @@ fields = [
     { name = "pack", type = "str", doc = "The pack UUID in its standard hyphenated form." },
     { name = "action", type = "enum:ResourcePackAction", doc = "The status reported by the client." },
 ]
+
+[[event]]
+id = 58
+name = "player_break_check"
+since = "1.2"
+scopes = ["region"]
+cancellable = true
+doc = "A player is about to mine a block. Cancelling prevents the break before the block, tool, drops or advancement rewards change."
+fields = [
+    { name = "player", type = "handle:player", doc = "The player." },
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "pos", type = "block_pos", doc = "The block." },
+    { name = "state", type = "u32", doc = "Its runtime block-state ID before mining." },
+    { name = "op", type = "i64", doc = "The operation number in this server session." },
+    { name = "origin", type = "i64", doc = "The direct break's operation number, equal to `op` for direct breaks." },
+    { name = "secondary", type = "bool", doc = "Whether a plugin requested this break." },
+]
+
+[[event]]
+id = 59
+name = "player_mined"
+since = "1.2"
+scopes = ["region"]
+doc = "A survival player successfully harvested a block. Only a direct break can start a new series of requests. Requires `mine_as_player`."
+fields = [
+    { name = "player", type = "handle:player", doc = "The player." },
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "pos", type = "block_pos", doc = "The block." },
+    { name = "state", type = "u32", doc = "Its runtime block-state ID before mining." },
+    { name = "op", type = "i64", doc = "The operation number in this server session." },
+    { name = "origin", type = "i64", doc = "The direct break's operation number, equal to `op` for direct breaks." },
+    { name = "secondary", type = "bool", doc = "Whether a plugin requested this break." },
+]
+
+[[event]]
+id = 60
+name = "player_break_result"
+since = "1.2"
+scopes = ["global"]
+doc = "The result of `try_break_as_player`, delivered only to the requesting plugin while it remains enabled. Requires `mine_as_player`."
+fields = [
+    { name = "request", type = "i64", doc = "The request number." },
+    { name = "origin", type = "i64", doc = "The original direct break's operation number." },
+    { name = "op", type = "i64", doc = "The attempted break's operation number, or zero if rejected before the break check." },
+    { name = "pos", type = "block_pos", doc = "The requested block." },
+    { name = "reason", type = "str", doc = "`mined` on success. Otherwise `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` or `not_harvestable`." },
+]
+
 # Providers. A plugin claims one with `provider_claim`; the host calls its ops through `on_call`
 # with `CallKind.provider`, the op's ID first in the input, and the rest as the op says.
 
@@ -5036,9 +5355,9 @@ name = "auth"
 scope = "net"
 feature = "providers"
 exclusive = true
-doc = "Custom identity for direct offline-mode logins only, with both the providers and auth capabilities. One plugin may claim the whole provider in replace mode; a second claim conflicts. Mojang authentication and Velocity forwarding never call it. The resulting profile goes through the normal server admission checks."
+doc = "One plugin with `providers` and `auth` can claim this provider in replace mode. An empty target or `*` handles only direct offline logins. For local identities, claim `local:identity`. The server must run in online mode without Velocity forwarding, trust the plugin and name it in `local-identity-provider`. Ordinary Java logins still use Mojang authentication in online mode. Normal admission checks apply."
 ops = [
-    { id = 0, name = "login", input = "The op ID as a little-endian u32, then an unnamed NBT compound: `connection` and `token` (longs), `name` and `address` (strings).", output = "Decide with `auth_complete` in this call, or return 1 and complete later from a global callback using the token. Returning without either refuses the login.", doc = "A direct offline-mode client is logging in." },
+    { id = 0, name = "login", input = "The op ID as a little-endian u32, then an unnamed NBT compound: `connection` and `token` (longs), `name` and `address` (strings). A local request adds `bridge` (byte 1), `bridge_id` (hello UUID string) and `peer_port` (TCP source port, int).", output = "Decide with `auth_complete` in this call, or return 1 and complete later from a global callback using the token. Returning without either refuses the login. For a local identity, verify the name, request ID and port against a live session once. Return the same name and a stable UUID with the high 64 bits set to zero and a nonzero 64-bit account ID in the low half.", doc = "A direct offline login or a local identity request. The latter requires a name starting with a period and a connection from `127.0.0.1` or its IPv4-mapped form." },
 ]
 
 [[provider]]

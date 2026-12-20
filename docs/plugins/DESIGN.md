@@ -5,7 +5,7 @@ description: Settled greenfield design for Calcite's native Calx and WASM plugin
 
 # Phase 7: Plugin Host Design
 
-Status: Settled greenfield design (`D2274`, CAL-30). Supersedes the Phase 0 imagined syntax in `plugins/samples/`; `plugins/api/HOST_API.md` and its four locale translations will be updated alongside `P7.11` (CAL-1573).
+Status: Settled greenfield design (`D2274`, CAL-30). Supersedes the Phase 0 imagined syntax in `plugins/samples/`; `plugins/api/HOST_API.md` and its five locale translations will be updated alongside `P7.11` (CAL-1573).
 
 ## 1. Goals and invariants
 
@@ -358,7 +358,7 @@ The local building blocks and catalog calls are in place. `/update --plugins` in
 | **Rescue journal** (`storage/rescue.calx`) | Plugin `@save` deltas flush into the rescue journal every `rescue-interval-ticks` alongside vanilla chunks and players so hard crashes never desynchronize plugin data from world state. |
 | **Boot cache & data packs** (`boot.calx`, `pack/`) | Plugin `data/` packs load via `pack.repository` in deterministic dependency/ID order and enter `boot.calx`'s cache fingerprint so warm boots remain fast. |
 | **Input recording & `--replay`** (`link.calx`) | Records plugin manifest digest, tick wall-clock, async I/O responses, and what the clock decided of plugin calls on the tick (over budget, skipped for a spent budget, a provider gated, a WASM call stopped at the fuel it had burned); `--replay` replays recorded I/O deterministically without external calls and forces those verdicts instead of its own clock's (D2311). Verdicts on loading calls are not recorded yet. |
-| **Multi-language i18n** (`i18n.calx`, `check_i18n.calx`) | All plugin commands, notices, conflict/fault alerts, logs, and new `calcite.properties` keys localized across all 5 languages (`en`, `zh`, `ja`, `es`, `pt`) plus `site/src/lib/i18n/settings-docs.ts` and `docs/i18n/`. Exposes `player.locale()` to plugins. |
+| **Multi-language i18n** (`i18n.calx`, `check_i18n.calx`) | All plugin commands, notices, conflict/fault alerts, logs, and new `calcite.properties` keys localized across all 6 languages (`en`, `zh`, `ja`, `es`, `pt`, `nb`) plus `site/src/lib/i18n/settings-docs.ts` and `docs/i18n/`. Exposes `player.locale()` to plugins. |
 | **Management RPC, RCON, Query, Dashboard, Pregen, Velocity** | Plugin list/status/reload endpoints in `management.calx`/`rpc.calx`; plugins granted `management_rpc` add their own `plugin:<id>/<name>` methods with `@rpc_method`, listed in `calcite:plugins` and removed when the plugin is disabled or unloaded ([services](services.md#management-rpc-methods)); console/RCON `Sender` commands; configurable GS4 `query.calx` plugin list; plugin count and MSPT in `dashboard.calx`; custom worldgen works with `/pregen`; Auth provider integrates with Velocity forwarding. |
 
 ABI function 13, `server_broadcast`, queues a checked system message from a region or global callback. Successful callbacks commit their messages for delivery at the tick barrier. The console sees every message; online players receive it in join order, filtered by the requested permission if set.
