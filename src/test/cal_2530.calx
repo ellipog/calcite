@@ -3,12 +3,13 @@ module test.cal_2530
 
 import protocol.play.{LightLayer}
 import registry.builtin.{builtin_entries}
+import server.level.{decode_compact_layers, decode_light_layers}
 import server.light_service.{LightAsk, LightBody, LightDone, LightRouter, LightService, LightSetup, SavedLight, bulk_light_shards, copy_light_body, light_halo_shards, light_shard_of}
 import std.fs.{remove_dir, remove_file}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{BlockStates, Chunk}
 import world.flat.{FlatChunk}
-import world.light.{LightStates, SkySources}
+import world.light.{CompactLayer, LightStates, SkySources}
 import world.pos.{ChunkPos}
 
 fn block_state(name: str) -> u32 {
@@ -817,6 +818,158 @@ fn test_went_clears_full_and_shard_reset_reseed() {
     println("ok test_went_clears_full_and_shard_reset_reseed")
 }
 
+fn test_release_owner_unlit_clears_pending_ghost_lit() {
+    let (table, states, setup) = make_setup()
+    let stone = block_state("stone")
+    let pg = ChunkPos { x: -1, z: 4 }
+    let pnk = ChunkPos { x: -1, z: 5 }
+    // pa is in 3x3(pg) on s0, keeping pg deferred, but outside 3x3(pnk) so unloading pa cannot
+    // clear pending_ghost_lit[pnk] directly via release_pending_ghost_for_unloaded(pa).
+    let pa = ChunkPos { x: 0, z: 3 }
+    let kg = pg.pack()
+    let knk = pnk.pack()
+    let ka = pa.pack()
+    let s0 = light_shard_of(pa.x, pa.z, 4)
+    let s1 = light_shard_of(pg.x, pg.z, 4)
+    assert(s0 != s1 and light_shard_of(pnk.x, pnk.z, 4) == s1 and light_shard_of(0, 4, 4) == s0, "unexpected shard layout")
+
+    var r = LightRouter.new(setup, 4, none)
+    let body = roofed_chunk_body(table, states, stone, none)
+    let coords = [
+        pg,
+        pa,
+        pnk,
+        ChunkPos { x: -1, z: 3 },
+        ChunkPos { x: -2, z: 4 },
+        ChunkPos { x: -2, z: 5 },
+        ChunkPos { x: -2, z: 6 },
+        ChunkPos { x: -1, z: 6 },
+        ChunkPos { x: 0, z: 4 },
+        ChunkPos { x: 0, z: 5 },
+        ChunkPos { x: 0, z: 6 },
+        ChunkPos { x: 1, z: 3 },
+        ChunkPos { x: 1, z: 4 },
+        ChunkPos { x: 1, z: 5 },
+        ChunkPos { x: 1, z: 6 },
+    ]
+    for p in coords {
+        r.send(LightAsk.Came { k: p.pack(), body: copy_light_body(body), sky: [], block: [], lighted: false })
+    }
+    // Light (0, 4) and (0, 5) on s0 first so only pa = (0, 3) keeps pg deferred on s0.
+    r.send(LightAsk.Full { k: ChunkPos { x: 0, z: 4 }.pack(), full: true })
+    r.send(LightAsk.Full { k: ChunkPos { x: 0, z: 5 }.pack(), full: true })
+    _ = drain_router(mut r)
+
+    // Drop pg on s0 directly so s0 cannot emit ghost_lit for pnk while the router still tracks pg.
+    r.send_to_shard(s0, LightAsk.Went { k: kg, save: false })
+    _ = drain_router(mut r)
+
+    // Marking pnk full lights pnk on s1, but the router holds lit waiting on s0's ghost_lit.
+    r.send(LightAsk.Full { k: knk, full: true })
+    var saw_early = false
+    for (sh, d) in drain_router(mut r) {
+        if sh == s1 {
+            for lk in d.lit {
+                if lk == knk {
+                    saw_early = true
+                }
+            }
+        }
+    }
+    assert(not saw_early, "expected pnk lit to be held while waiting on s0 ghost")
+
+    // Unloading pg defers pg on s0 (pa remains unlit), keeping s0's bit in pending_ghost_lit[pnk].
+    r.send(LightAsk.Went { k: kg, save: false })
+    assert(r.is_deferred_ghost(s0, kg), "expected kg deferred on s0")
+    var saw_held = false
+    for (sh, d) in drain_router(mut r) {
+        if sh == s1 {
+            for lk in d.lit {
+                if lk == knk {
+                    saw_held = true
+                }
+            }
+        }
+    }
+    assert(not saw_held, "expected pnk lit to stay held while kg is deferred on s0")
+
+    // Unloading pa (outside 3x3(pnk)) releases pg from deferred_went[s0] via release_owner_unlit,
+    // which must clear pending_ghost_lit[pnk] and unblock pnk's held lit.
+    r.send(LightAsk.Went { k: ka, save: false })
+    assert(not r.is_deferred_ghost(s0, kg), "expected kg released from deferred_went[s0]")
+    var saw_released = false
+    for (sh, d) in drain_router(mut r) {
+        if sh == s1 {
+            for lk in d.lit {
+                if lk == knk {
+                    saw_released = true
+                }
+            }
+        }
+    }
+    assert(saw_released, "pnk deadlocked in held_lit after release_owner_unlit released kg")
+    println("ok test_release_owner_unlit_clears_pending_ghost_lit")
+}
+
+fn test_same_batch_ghost_full_and_went() {
+    let (table, states, setup) = make_setup()
+    let stone = block_state("stone")
+    let glowstone = block_state("glowstone")
+    let pa = ChunkPos { x: -1, z: 4 }
+    let pb = ChunkPos { x: 0, z: 4 }
+    let ka = pa.pack()
+    let kb = pb.pack()
+    let s0 = light_shard_of(pb.x, pb.z, 4)
+    let s1 = light_shard_of(pa.x, pa.z, 4)
+    assert(s0 != s1, "expected cross-shard pair")
+
+    var r = LightRouter.new(setup, 4, none)
+    let empty_body = roofed_chunk_body(table, states, stone, none)
+    let glow_body = roofed_chunk_body(table, states, stone, some(glowstone))
+    // Queue GhostCame(pa), GhostFull(pa, true), all neighbors, and Went(pa) in a single batch on s0.
+    for dx in 0..2 {
+        for dz in -1..2 {
+            let np = ChunkPos { x: pb.x + dx, z: pb.z + dz }
+            r.send_to_shard(s0, LightAsk.Came { k: np.pack(), body: copy_light_body(empty_body), sky: [], block: [], lighted: false })
+        }
+    }
+    r.send_to_shard(s0, LightAsk.GhostCame { k: ka, body: glow_body, sky: [], block: [], lighted: false })
+    r.send_to_shard(s0, LightAsk.GhostFull { k: ka, full: true })
+    r.send_to_shard(s0, LightAsk.GhostCame { k: ChunkPos { x: -1, z: 3 }.pack(), body: copy_light_body(empty_body), sky: [], block: [], lighted: false })
+    r.send_to_shard(s0, LightAsk.GhostCame { k: ChunkPos { x: -1, z: 5 }.pack(), body: copy_light_body(empty_body), sky: [], block: [], lighted: false })
+    r.send_to_shard(s0, LightAsk.Went { k: ka, save: false })
+    r.send_to_shard(s0, LightAsk.Save(kb))
+    var saved: SavedLight? = none
+    for (_, d) in drain_router(mut r) {
+        var saves = d.saves.copy()
+        if not saves.is_empty() {
+            saved = some(SavedLight { light: saves[0].light.take(), on: saves[0].on })
+        }
+    }
+    let lb = saved!.light.copy()!
+    let blocks = decode_layers(lb.block_mask, lb.empty_block_mask, lb.block, 26)
+    let nib = blocks[9].copy()![usize.wrap(((0 << 8) | (8 << 4) | 0) >> 1)] & 15u8
+    assert(nib == 14u8, "expected same-batch ghost glowstone to light (0,64,8) to 14 before unload, got {nib}")
+    println("ok test_same_batch_ghost_full_and_went")
+}
+
+fn test_decode_layers_preserves_empty_mask() {
+    let dark: List<u8> = [0u8; 2048]
+    let full_bytes: List<u8> = [0xFFu8; 2048]
+    let compact = decode_compact_layers([0x01u8], [0x02u8], [CompactLayer.Uniform(0xFFu8)], 4)
+    assert(compact.len() == 4, "compact len")
+    assert(compact[0] == some(full_bytes.copy()), "compact filled slot")
+    assert(compact[1] == some(dark.copy()), "compact empty_mask slot must be dark, not none")
+    assert(compact[2] == none and compact[3] == none, "compact unset slots")
+
+    let full = decode_light_layers([0x01u8], [0x02u8], [LightLayer { data: full_bytes.copy() }], 4)
+    assert(full.len() == 4, "light len")
+    assert(full[0] == some(full_bytes), "light filled slot")
+    assert(full[1] == some(dark), "light empty_mask slot must be dark, not none")
+    assert(full[2] == none and full[3] == none, "light unset slots")
+    println("ok test_decode_layers_preserves_empty_mask")
+}
+
 pub fn main() {
     test_shard_geometry()
     test_grid_parity_k4_vs_k1()
@@ -824,5 +977,8 @@ pub fn main() {
     test_prelit_border_chunks_parity()
     test_staggered_seam_arrival_and_export()
     test_went_clears_full_and_shard_reset_reseed()
+    test_release_owner_unlit_clears_pending_ghost_lit()
+    test_same_batch_ghost_full_and_went()
+    test_decode_layers_preserves_empty_mask()
     println("ok")
 }

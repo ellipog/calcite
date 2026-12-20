@@ -2117,17 +2117,14 @@ pub fn set_bg_worker_priority(level: i32 = 5) {
         }
         let sym = libc.symbol(String("setpriority"))
         if sym.is_null() {
+            libc.close()
             return
         }
         let setpriority = sym.to_fn<extern "C" fn(i32, u32, i32) -> i32>()
         _ = setpriority(0, 0u32, level)
+        libc.close()
     }
 }
-
-/// Hook called at startup before coordinator threads pin themselves. Because Calx has no mutable
-/// module globals, `pin_coordinator_pcore()` never narrows the main thread (`gettid() == getpid()`)
-/// and `restore_full_affinity()` reads the main thread's unpinned affinity mask via `getpid()`.
-pub fn init_affinity_masks() {}
 
 /// Restores the calling worker thread's CPU affinity mask to the main thread's unpinned process
 /// mask on Linux so workers spawned by a P-core-pinned coordinator can run across all allowed CPUs.
@@ -2145,6 +2142,7 @@ pub fn restore_full_affinity() {
         let get_sym = libc.symbol(String("sched_getaffinity"))
         let set_sym = libc.symbol(String("sched_setaffinity"))
         if pid_sym.is_null() or get_sym.is_null() or set_sym.is_null() {
+            libc.close()
             return
         }
         let getpid = pid_sym.to_fn<extern "C" fn() -> i32>()
@@ -2152,10 +2150,12 @@ pub fn restore_full_affinity() {
         let sched_setaffinity = set_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
         var full: List<u64> = [0u64; 16]
         if sched_getaffinity(getpid(), 128usize, full.as_mut_ptr().cast<u8>()) != 0 {
+            libc.close()
             return
         }
         var cur: List<u64> = [0u64; 16]
         if sched_getaffinity(0, 128usize, cur.as_mut_ptr().cast<u8>()) != 0 {
+            libc.close()
             return
         }
         var any_full = false
@@ -2171,6 +2171,7 @@ pub fn restore_full_affinity() {
         if any_full and changed {
             _ = sched_setaffinity(0, 128usize, full.as_mut_ptr().cast<u8>())
         }
+        libc.close()
     }
 }
 
@@ -2203,22 +2204,26 @@ pub fn pin_coordinator_pcore() {
         let pid_sym = libc.symbol(String("getpid"))
         let tid_sym = libc.symbol(String("gettid"))
         if pid_sym.is_null() or tid_sym.is_null() {
+            libc.close()
             return
         }
         let getpid = pid_sym.to_fn<extern "C" fn() -> i32>()
         let gettid = tid_sym.to_fn<extern "C" fn() -> i32>()
         if gettid() == getpid() {
+            libc.close()
             return
         }
         let get_sym = libc.symbol(String("sched_getaffinity"))
         let set_sym = libc.symbol(String("sched_setaffinity"))
         if get_sym.is_null() or set_sym.is_null() {
+            libc.close()
             return
         }
         let sched_getaffinity = get_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
         let sched_setaffinity = set_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
         var cur: List<u64> = [0u64; 16]
         if sched_getaffinity(0, 128usize, cur.as_mut_ptr().cast<u8>()) != 0 {
+            libc.close()
             return
         }
         var target: List<u64> = [0u64; 16]
@@ -2237,6 +2242,7 @@ pub fn pin_coordinator_pcore() {
         if any_target and changed {
             _ = sched_setaffinity(0, 128usize, target.as_mut_ptr().cast<u8>())
         }
+        libc.close()
     }
 }
 
@@ -2739,6 +2745,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             } else if n > hi {
                 if gen == 0 {
                     s.recent_full_keys.remove(key)
+                    _ = s.recent_proto.remove(key)
                 }
                 if let (ig, _) = save {
                     s.record_failed(key, ig)
@@ -3071,10 +3078,21 @@ fn cache_recent_proto(s: mut IoState, key: i64, st_tag: own Tag?) {
     s.recent_proto.insert(key, st_tag)
     if not p_existed {
         s.recent_proto_order.push_last(key)
-        while s.recent_proto.len() > cap {
-            let pk = s.recent_proto_order.pop_first() else break
-            _ = s.recent_proto.remove(pk)
+    }
+    if s.recent_proto_order.len() > cap * 2usize {
+        var seen = OpenHashSet<i64>()
+        var compacted = Deque<i64>()
+        while let pk = s.recent_proto_order.pop_last() {
+            if s.recent_proto.contains(pk) and not seen.contains(pk) {
+                seen.insert(pk)
+                compacted.push_first(pk)
+            }
         }
+        s.recent_proto_order = compacted
+    }
+    while s.recent_proto.len() > cap {
+        let pk = s.recent_proto_order.pop_first() else break
+        _ = s.recent_proto.remove(pk)
     }
 }
 
@@ -3368,6 +3386,8 @@ impl IoState {
         _ = self.write_gens.remove(key)
         self.parking.remove(key)
         self.recent_full_keys.remove(key)
+        _ = self.recent_proto.remove(key)
+        _ = self.recent.remove(key)
         _ = self.latest_park.remove(key)
         self.writes.remove(key, self.now_ns())
         self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
@@ -3617,8 +3637,13 @@ impl IoState {
             }
         }
         var late = List<Entry>()
-        let ok_keys = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut late, self.deterministic_saves)
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut late, self.deterministic_saves)
         self.tell_late(mut late)
+        for fk in failed_keys {
+            self.recent_full_keys.remove(fk)
+            _ = self.recent_proto.remove(fk)
+            _ = self.recent.remove(fk)
+        }
         for (key, g) in ok_keys {
             if g > 0 {
                 if let (_, pgen) = self.latest_park.get(key) {
@@ -4088,8 +4113,18 @@ pub struct IoGenReader {
 }
 
 impl IoGenReader {
+    fn pop_relevant(mut self) -> GenIn? {
+        while let ev = self.rx.next() {
+            match ev {
+                GenIn.TouchRegion(_) | GenIn.SaverCount(_) => continue,
+                other => return some(other),
+            }
+        }
+        return none
+    }
+
     pub fn next_event(mut self) -> String? {
-        let ev = self.rx.next() else return none
+        let ev = self.pop_relevant() else return none
         return match ev {
             GenIn.Peeked(x, z, saved, _, _, _, _, _) => match saved {
                 Saved.Full => some("peek_full:{x},{z}"),
@@ -4107,7 +4142,7 @@ impl IoGenReader {
     }
 
     pub fn next_written(mut self) -> (List<i64>, List<i64>)? {
-        let ev = self.rx.next() else return none
+        let ev = self.pop_relevant() else return none
         return match ev {
             GenIn.Written(keys, failed, _) => {
                 var ks = List<i64>()
@@ -4125,7 +4160,7 @@ impl IoGenReader {
     }
 
     pub fn next_written_gens(mut self) -> (List<(i64, u64)>, List<(i64, u64)>)? {
-        let ev = self.rx.next() else return none
+        let ev = self.pop_relevant() else return none
         return match ev {
             GenIn.Written(keys, failed, _) => some((keys, failed.map(|f| (f.0, f.1)))),
             _ => none,
@@ -4186,9 +4221,10 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
 
 // As `write_out`, the late calls' lines its store logged put in `late`, for the IO thread to hand
 // on at once (CAL-1886).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, late: mut List<Entry>, deterministic_saves: bool = false) -> List<(i64, u64)> {
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, late: mut List<Entry>, deterministic_saves: bool = false) -> (List<(i64, u64)>, List<i64>) {
     var logged = List<Entry>()
     var keys = List<(i64, u64)>()
+    var failed_keys = List<i64>()
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     var write_keys = List<i64>()
     write_keys.reserve(writes.len())
@@ -4223,6 +4259,7 @@ fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u
         var failed_reasons = Map<i64, String>()
         for (pos, e) in result.failed {
             let key = chunk_key(pos.x, pos.z)
+            failed_keys.push(key)
             failed_reasons.insert(key, "{e}")
             let fg = key_io_gen.get(key) ?? 0
             let g = if fg == 0 { 1u64 } else { fg }
@@ -4253,7 +4290,7 @@ fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u
     var lines = List<Entry>()
     on(logged, io_thread(), mut lines)
     gen.send(GenIn.Written(keys.copy(), failed, lines))
-    return keys
+    return (keys, failed_keys)
 }
 
 // A chunk worker: it makes each chunk the IO thread read, sends it back, and wakes the poll; one
@@ -6161,6 +6198,7 @@ struct GenState {
     // Looks or rejected stale peeks waiting for a failed partial save's backoff deadline (CAL-1879).
     waiting_peeks: Map<i64, (i32, i32)> = Map<i64, (i32, i32)>()
     full_unwritten: Map<i64, bool> = Map<i64, bool>()
+    failed_full_saves: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks the server wants decorated and no further, as its level-34 holders hold them
     // (CAL-901), as their reads come; those it holds so, each handed back again as a decoration
     // beside it changes it, and carried on in memory by a scheduler started again; and those it
@@ -6262,35 +6300,28 @@ impl GenState {
 }
 
 fn active_gen_cap(s: GenState) -> usize {
-    if s.cpus == 0 or s.workers <= 1usize {
+    if not s.bulk or s.live_terrain or s.cpus == 0 or s.workers <= 1usize {
         return s.workers
     }
-    if s.bulk {
-        let avail = s.cpus.saturating_sub(1usize).max(1usize)
-        let reserve = if s.cpus >= 24 {
-            7usize
-        } else if s.cpus >= 12 {
-            4usize
-        } else if s.cpus >= 6 {
-            2usize
-        } else {
-            1usize
-        }
-        let extra_save = if s.save_pressured and s.cpus >= 24 { 1usize } else { 0usize }
-        let floor = if s.cpus >= 24 {
-            avail.saturating_sub(8usize).max(11usize)
-        } else if s.cpus >= 16 {
-            11usize
-        } else {
-            (s.cpus / 2).max(1usize)
-        }
-        return avail.saturating_sub(reserve + extra_save).max(floor).min(s.workers)
+    let avail = s.cpus.saturating_sub(1usize).max(1usize)
+    let reserve = if s.cpus >= 24 {
+        7usize
+    } else if s.cpus >= 12 {
+        4usize
+    } else if s.cpus >= 6 {
+        2usize
+    } else {
+        1usize
     }
-    let coord = if s.cpus >= 8 { 2usize } else { 1usize }
-    let light_reserve = 1usize
-    let extra_save = if s.save_pressured { 2usize } else { 0usize }
-    let saver_reserve = (s.active_savers.min(4usize) + extra_save).min(s.cpus / 4)
-    return s.cpus.saturating_sub(coord + light_reserve + saver_reserve).max((s.cpus / 2).max(1)).min(s.workers)
+    let extra_save = if s.save_pressured and s.cpus >= 24 { 1usize } else { 0usize }
+    let floor = if s.cpus >= 24 {
+        avail.saturating_sub(8usize).max(11usize)
+    } else if s.cpus >= 16 {
+        11usize
+    } else {
+        (s.cpus / 2).max(1usize)
+    }
+    return avail.saturating_sub(reserve + extra_save).max(floor).min(s.workers)
 }
 
 fn gen_in_needs_init(m: GenIn) -> bool {
@@ -6625,7 +6656,7 @@ impl GenOut {
                     var sched = g
                     sched.cache_disk = false
                     if was_bulk and not active {
-                        _ = sched.prune_done_bulk(s.init_held, s.init_saved, s.sched_active, s.full_unwritten, 4096usize)
+                        _ = sched.prune_done_bulk(s.init_held, s.init_saved, s.sched_active, s.full_unwritten, s.failed_full_saves, 4096usize)
                     }
                     s.sched = some(sched)
                 }
@@ -6794,6 +6825,7 @@ impl GenOut {
                     } else {
                         // A level save (gen == 0) failed: clear stale unwritten/init_saved state so
                         // unloaded chunks don't leak `parking` or `full_unwritten` (CAL-1879).
+                        s.failed_full_saves.insert(k)
                         _ = s.init_saved.remove(k)
                         if not s.parked_pending.contains(k) {
                             _ = s.parking.remove(k)
@@ -6808,6 +6840,7 @@ impl GenOut {
                 for (k, gen) in keys {
                     if gen == HELD_GEN {
                         // Quarantined by `Ask.Hold`: drop all pending state without marking presence.
+                        s.failed_full_saves.insert(k)
                         _ = s.parking.remove(k)
                         _ = s.parked_pending.remove(k)
                         s.parked_failed.remove(k)
@@ -6850,6 +6883,7 @@ impl GenOut {
                             }
                         }
                     } else {
+                        s.failed_full_saves.remove(k)
                         _ = s.full_unwritten.remove(k)
                         if not s.parked_pending.contains(k) {
                             _ = s.parking.remove(k)
@@ -7781,7 +7815,7 @@ impl GenOut {
                     s.finished_since_prune += 1
                     if s.finished_since_prune >= 128usize {
                         s.finished_since_prune = 0
-                        _ = sched.prune_done_bulk(s.init_held, s.init_saved, s.sched_active, s.full_unwritten, 128usize)
+                        _ = sched.prune_done_bulk(s.init_held, s.init_saved, s.sched_active, s.full_unwritten, s.failed_full_saves, 128usize)
                     }
                 }
                 s.sched = some(sched)
@@ -8358,6 +8392,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
         }
     }
     s.init_saved = Map<i64, bool>()
+    s.failed_full_saves = OpenHashSet<i64>()
     s.evict_active = false
     s.evict_stalls = 0
     s.evict_backoff = 0

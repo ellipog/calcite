@@ -2253,7 +2253,6 @@ struct Storage {
     modified_seen: OpenHashSet<i64> = OpenHashSet<i64>(64, 0.5)
     around: List<u32> = List<u32>()
     marks: List<u32> = List<u32>()
-    affected_cols: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>(64, 0.5)
     affected: Set<i64> = Set<i64>()
     // Whether a run is going on: nothing reads light until its end, which lets go of what
     // `touch` keeps, so `touch` keeps no copy then (D245).
@@ -2489,83 +2488,18 @@ impl Storage {
     }
 
     // Puts the sections a light set in the section at `slot` reached, as its marks have them, in
-    // `affected_cols` (or `affected` outside `rows_low..rows_low+32`), and clears them.
+    // `affected`, and clears them.
     fn flush_marks(mut self, section: i64, slot: usize) {
         let m = self.marks[slot]
         if m == 0 {
             return
         }
         self.marks[slot] = 0
-        if self.rows_height <= 32 {
-            let sx = x_of(section)
-            let sy = y_of(section)
-            let sz = z_of(section)
-            var rem = m
-            var dx = -1
-            while rem != 0u32 and dx <= 1 {
-                let slice = rem & 0x1FFu32
-                rem >>= 9
-                if slice != 0u32 {
-                    let cx = sx + dx
-                    var dz = -1
-                    while dz <= 1 {
-                        var dy_bits = 0u32
-                        if (slice & (1u32 << u32.wrap(dz + 1))) != 0u32 { dy_bits |= 1u32 }
-                        if (slice & (1u32 << u32.wrap(3 + dz + 1))) != 0u32 { dy_bits |= 2u32 }
-                        if (slice & (1u32 << u32.wrap(6 + dz + 1))) != 0u32 { dy_bits |= 4u32 }
-                        if dy_bits != 0u32 {
-                            let cz = sz + dz
-                            let col = column_node(cx, cz)
-                            var col_mask = 0u32
-                            var d = 0
-                            while d < 3 {
-                                if (dy_bits & (1u32 << u32.wrap(d))) != 0u32 {
-                                    let at = sy + d - 1 - self.rows_low
-                                    if at >= 0 and at < self.rows_height {
-                                        col_mask |= 1u32 << u32.wrap(at)
-                                    } else {
-                                        self.affected.insert(section_node(cx, sy + d - 1, cz))
-                                    }
-                                }
-                                d += 1
-                            }
-                            if col_mask != 0u32 {
-                                let prev = self.affected_cols.get(col) ?? 0u32
-                                self.affected_cols.insert(col, prev | col_mask)
-                            }
-                        }
-                        dz += 1
-                    }
-                }
-                dx += 1
-            }
-            return
-        }
         for b in 0..27 {
             if m & (1u32 << u32.wrap(b)) != 0 {
                 self.affected.insert(section_offset(section, b / 9 - 1, (b / 3) % 3 - 1, b % 3 - 1))
             }
         }
-    }
-
-    fn drain_affected(mut self, sky: bool, out: mut List<(i32, i32, i32, bool)>) {
-        if not self.affected_cols.is_empty() {
-            for (col, mask) in self.affected_cols {
-                let cx = x_of(col)
-                let cz = z_of(col)
-                var bits = mask
-                while bits != 0u32 {
-                    let at = bits.trailing_zeros()
-                    bits &= bits - 1u32
-                    out.push((cx, self.rows_low + at, cz, sky))
-                }
-            }
-            self.affected_cols.clear()
-        }
-        for section in self.affected {
-            out.push((x_of(section), y_of(section), z_of(section), sky))
-        }
-        self.affected.clear()
     }
 
     // Keeps `layer` for the section, in its slot or a free one, returning its slot.
@@ -2661,7 +2595,9 @@ impl Storage {
             }
             for col in cols {
                 self.note_column(col)
-                self.note_modified(col)
+                if not self.noting {
+                    self.note_modified(col)
+                }
             }
             if self.noting {
                 for (section, slot) in kept {
@@ -3727,11 +3663,11 @@ impl Engine {
             self.storage.near_rows = List<u32>()
             self.storage.cache_key = List<i64>()
             self.storage.cache_slot = List<u32>()
-            if self.storage.affected_cols.is_empty() {
-                self.storage.affected_cols = OpenHashMap<i64, u32>(64, 0.5)
-            }
             if self.storage.noted_seen.is_empty() {
                 self.storage.noted_seen = OpenHashSet<i64>(64, 0.5)
+            }
+            if self.storage.modified_seen.is_empty() {
+                self.storage.modified_seen = OpenHashSet<i64>(64, 0.5)
             }
             self.read_at = List<u32>()
             self.read_index = List<u32>()
@@ -3854,12 +3790,15 @@ impl Engine {
     }
 
     // Returns whether a level-15 sky source at `(x, y, z)` can reach any stored neighbor below 14.
+    // A missing neighbor slot is treated as potentially useful in case it is added before `run`.
     fn sky_source_useful(mut self, s: usize, section: i64, x: i32, y: i32, z: i32, min_y: i32, down: bool, north: bool, south: bool, west: bool, east: bool) -> bool {
         if down {
             if y > min_y {
                 if self.storage.layers[s].get(index_in(x, y - 1, z)) < 14 { return true }
             } else if let found = self.storage.find_slot(section_offset(section, 0, -1, 0)) {
                 if self.storage.layers[usize(found)].get(index_in(x, 15, z)) < 14 { return true }
+            } else {
+                return true
             }
         }
         if north {
@@ -3867,6 +3806,8 @@ impl Engine {
                 if self.storage.layers[s].get(index_in(x, y, z - 1)) < 14 { return true }
             } else if let found = self.storage.find_slot(section_offset(section, 0, 0, -1)) {
                 if self.storage.layers[usize(found)].get(index_in(x, y, 15)) < 14 { return true }
+            } else {
+                return true
             }
         }
         if south {
@@ -3874,6 +3815,8 @@ impl Engine {
                 if self.storage.layers[s].get(index_in(x, y, z + 1)) < 14 { return true }
             } else if let found = self.storage.find_slot(section_offset(section, 0, 0, 1)) {
                 if self.storage.layers[usize(found)].get(index_in(x, y, 0)) < 14 { return true }
+            } else {
+                return true
             }
         }
         if west {
@@ -3881,6 +3824,8 @@ impl Engine {
                 if self.storage.layers[s].get(index_in(x - 1, y, z)) < 14 { return true }
             } else if let found = self.storage.find_slot(section_offset(section, -1, 0, 0)) {
                 if self.storage.layers[usize(found)].get(index_in(15, y, z)) < 14 { return true }
+            } else {
+                return true
             }
         }
         if east {
@@ -3888,6 +3833,8 @@ impl Engine {
                 if self.storage.layers[s].get(index_in(x + 1, y, z)) < 14 { return true }
             } else if let found = self.storage.find_slot(section_offset(section, 1, 0, 0)) {
                 if self.storage.layers[usize(found)].get(index_in(0, y, z)) < 14 { return true }
+            } else {
+                return true
             }
         }
         return false
@@ -4408,6 +4355,7 @@ impl Engine {
                     let lp = self.storage.layers[slot].raw_mut_ptr()
                     if not lp.is_null() and self.storage.layer_ptrs.as_ptr().add(slot).read() == 0usize {
                         self.storage.layer_ptrs.as_mut_ptr().add(slot).write((lp).addr())
+                        self.storage.defer_compact(slot)
                     }
                     var inside = 0
                     if lp.is_null() {
@@ -5343,13 +5291,16 @@ impl Light {
     /// `onLightUpdate` is told of them at the end of a run, `swapSectionMap` (D342).
     pub fn take_affected(mut self) -> List<(i32, i32, i32, bool)> {
         var out = List<(i32, i32, i32, bool)>()
-        self.block.storage.drain_affected(false, mut out)
-        if self.has_sky {
-            self.sky.storage.drain_affected(true, mut out)
-        } else {
-            self.sky.storage.affected_cols.clear()
-            self.sky.storage.affected.clear()
+        for section in self.block.storage.affected {
+            out.push((x_of(section), y_of(section), z_of(section), false))
         }
+        self.block.storage.affected.clear()
+        if self.has_sky {
+            for section in self.sky.storage.affected {
+                out.push((x_of(section), y_of(section), z_of(section), true))
+            }
+        }
+        self.sky.storage.affected.clear()
         return out
     }
 
@@ -5373,7 +5324,8 @@ impl Light {
         return out
     }
 
-    /// Columns whose light values were actually modified by a run (excluding pure queued-layer loads).
+    /// Columns with a section in `Storage.changed` since this was last asked (excluding queued-layer
+    /// loads), recorded only when `not is_noting()`.
     pub fn take_modified(mut self) -> List<ChunkPos> {
         var out = List<ChunkPos>()
         for column in self.block.storage.modified {

@@ -704,8 +704,8 @@ fn materialize_deferred_ghost(chunk: DeferredGhostChunk, light: Shared<CompactLi
         DeferredGhostChunk.Flat => LightBody.Flat,
     }
     if let cl = light {
-        let sky = decode_compact_layers(cl.value.sky_mask, cl.value.sky, total)
-        let block = decode_compact_layers(cl.value.block_mask, cl.value.block, total)
+        let sky = decode_compact_layers(cl.value.sky_mask, cl.value.empty_sky_mask, cl.value.sky, total)
+        let block = decode_compact_layers(cl.value.block_mask, cl.value.empty_block_mask, cl.value.block, total)
         return (lb, sky, block, true)
     }
     return (lb, [], [], false)
@@ -793,7 +793,7 @@ fn mask_bit_set(bits: List<u8>, i: i32) -> bool {
     return (bits[byte] & u8.wrap(1 << (i & 7))) != 0u8
 }
 
-fn decode_compact_layers(mask: List<u8>, layers: List<CompactLayer>, total: i32) -> List<List<u8>?> {
+pub fn decode_compact_layers(mask: List<u8>, empty_mask: List<u8>, layers: List<CompactLayer>, total: i32) -> List<List<u8>?> {
     var out = List<List<u8>?>()
     out.reserve(usize.wrap(total))
     var idx: usize = 0
@@ -801,6 +801,8 @@ fn decode_compact_layers(mask: List<u8>, layers: List<CompactLayer>, total: i32)
         if mask_bit_set(mask, i) and idx < layers.len() {
             out.push(some(expand_compact_layer(layers[idx]).data))
             idx += 1
+        } else if mask_bit_set(empty_mask, i) {
+            out.push(some([0u8; 2048]))
         } else {
             out.push(none)
         }
@@ -808,7 +810,7 @@ fn decode_compact_layers(mask: List<u8>, layers: List<CompactLayer>, total: i32)
     return out
 }
 
-fn decode_light_layers(mask: List<u8>, layers: List<LightLayer>, total: i32) -> List<List<u8>?> {
+pub fn decode_light_layers(mask: List<u8>, empty_mask: List<u8>, layers: List<LightLayer>, total: i32) -> List<List<u8>?> {
     var out = List<List<u8>?>()
     out.reserve(usize.wrap(total))
     var idx: usize = 0
@@ -816,6 +818,8 @@ fn decode_light_layers(mask: List<u8>, layers: List<LightLayer>, total: i32) -> 
         if mask_bit_set(mask, i) and idx < layers.len() {
             out.push(some(layers[idx].data.copy()))
             idx += 1
+        } else if mask_bit_set(empty_mask, i) {
+            out.push(some([0u8; 2048]))
         } else {
             out.push(none)
         }
@@ -8408,7 +8412,7 @@ impl Level {
             if self.loaded_chunks.contains(k) {
                 self.full_chunks.insert(k)
                 cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
-                if self.gen_bulk and not self.pregen_held.is_empty() and self.pregen_held.contains(k) {
+                if not self.pregen_held.is_empty() and self.pregen_held.contains(k) {
                     self.pregen_ready.push(k)
                 }
             }
@@ -20218,8 +20222,8 @@ impl Level {
         }
         let cl = self.light_data.find(k) else return ([], [], false)
         let total = self.sections + 2
-        let sky = decode_compact_layers(cl.value.sky_mask, cl.value.sky, total)
-        let block = decode_compact_layers(cl.value.block_mask, cl.value.block, total)
+        let sky = decode_compact_layers(cl.value.sky_mask, cl.value.empty_sky_mask, cl.value.sky, total)
+        let block = decode_compact_layers(cl.value.block_mask, cl.value.empty_block_mask, cl.value.block, total)
         return (sky, block, true)
     }
 
@@ -20308,14 +20312,14 @@ impl Level {
             let shape = self.light_body_now(k) else continue
             let (sky, block, lighted) = if let sl = exported.remove(k) {
                 if let ld = sl.light {
-                    (decode_light_layers(ld.sky_mask, ld.sky, total), decode_light_layers(ld.block_mask, ld.block, total), sl.on)
+                    (decode_light_layers(ld.sky_mask, ld.empty_sky_mask, ld.sky, total), decode_light_layers(ld.block_mask, ld.empty_block_mask, ld.block, total), sl.on)
                 } else {
                     self.light_seed_for(k)
                 }
             } else {
                 self.light_seed_for(k)
             }
-            if self.lit.contains(k) and self.told_full.contains(k) and not self.relighting.contains(k) {
+            if lighted and self.lit.contains(k) and self.told_full.contains(k) and not self.relighting.contains(k) {
                 self.light_seeding.insert(k)
             }
             pool.send(LightAsk.Came { k: k, body: shape, sky: sky, block: block, lighted: lighted })
@@ -20432,14 +20436,14 @@ impl Level {
             let shape = self.light_body_now(k) else continue
             let (sky, block, lighted) = if let sl = exported.remove(k) {
                 if let ld = sl.light {
-                    (decode_light_layers(ld.sky_mask, ld.sky, total), decode_light_layers(ld.block_mask, ld.block, total), sl.on)
+                    (decode_light_layers(ld.sky_mask, ld.empty_sky_mask, ld.sky, total), decode_light_layers(ld.block_mask, ld.empty_block_mask, ld.block, total), sl.on)
                 } else {
                     self.light_seed_for(k)
                 }
             } else {
                 self.light_seed_for(k)
             }
-            if self.lit.contains(k) and self.told_full.contains(k) and not self.relighting.contains(k) {
+            if lighted and self.lit.contains(k) and self.told_full.contains(k) and not self.relighting.contains(k) {
                 self.light_seeding.insert(k)
             }
             self.came(k, shape, sky, block, lighted)
@@ -25544,7 +25548,11 @@ impl Level {
                 var pool = self.light_pool.take() else break
                 pool.flush()
                 let got = pool.wait_for(WAIT_FOR_LIGHT_NANOS)
+                let released = pool.take_released_deferred()
                 self.light_pool = some(pool)
+                for rk in released {
+                    _ = self.deferred_ghost_seeds.remove(rk)
+                }
                 let sd = got else break
                 _ = self.take_shard_light_in(sd)
             }
@@ -26147,11 +26155,19 @@ impl Level {
                 pool.flush()
                 let active = pool.any_in_flight(all) or pool.has_pending()
                 if not active {
+                    let released = pool.take_released_deferred()
                     self.light_pool = some(pool)
+                    for rk in released {
+                        _ = self.deferred_ghost_seeds.remove(rk)
+                    }
                     break
                 }
                 let got = pool.wait()
+                let released = pool.take_released_deferred()
                 self.light_pool = some(pool)
+                for rk in released {
+                    _ = self.deferred_ghost_seeds.remove(rk)
+                }
                 let sd = got else break
                 self.apply_light_done(sd.shard, true, sd.done)
             }
@@ -26434,7 +26450,7 @@ impl Level {
             if self.full_level.contains(k) {
                 self.full_chunks.insert(k)
                 cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
-                if self.gen_bulk and not self.pregen_held.is_empty() and self.pregen_held.contains(k) {
+                if not self.pregen_held.is_empty() and self.pregen_held.contains(k) {
                     self.pregen_ready.push(k)
                 }
             }
@@ -34905,7 +34921,7 @@ impl Holds for Level {
             }
         }
         self.pregen_held.insert(k)
-        if self.gen_bulk and self.full_k(k) {
+        if self.full_k(k) {
             self.pregen_ready.push(k)
         }
         _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.Pregen, 0))
