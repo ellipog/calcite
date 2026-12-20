@@ -1,0 +1,131 @@
+---
+title: Server, tid og tilfeldighet
+description: Funksjonene i gruppen server i calcite_v1.
+---
+
+# Server, tid og tilfeldighet
+
+Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
+
+Spilltid, klokkeslett for ticken, spilleroversikt, fellesmeldinger og pluginens egne deterministiske strømmer av tilfeldige tall (D44).
+
+## server_tick
+
+Antall tick siden verdenen ble opprettet, altså vanillas spilltid.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 10 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
+```
+
+Resultat: `i64`. Spilltiden.
+
+## server_now_millis
+
+Klokkeslettet leses én gang ved starten av ticken og registreres i inndataloggen. Alle som spør i samme tick, får samme tid, og `--replay` gjenskaper den (D44).
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 11 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
+```
+
+Resultat: `i64`. Millisekunder siden Unix-epoken.
+
+## server_players
+
+Spilleroversikten ved starten av denne ticken, i fast rekkefølge.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 12 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: [`layouts:PlayerInfo`](types.md#playerinfo). Én post per pålogget spiller.
+
+## server_broadcast
+
+Sender en systemmelding til alle påloggede spillere eller alle med en bestemt tillatelse. Den distribueres ved barrieren i samme tick.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 13 | 1.0 | region, global | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `text` | `bytes` | Meldingen som en NBT-tekstkomponent. |
+| `permission` | `str` | Tillatelsesnoden spilleren må ha, eller tomt for alle. |
+
+Returnerer 0 når kallet lykkes.
+
+## server_protocol
+
+Protokollversjonen serveren bruker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 14 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: `u32`. Protokollens versjonsnummer.
+
+## server_game_version
+
+Minecraft-versjonen serveren kjører, for eksempel `26.4`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 15 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Versjonsnavnet.
+
+## random_u64
+
+Neste verdi fra pluginens egen strøm av tilfeldige tall i denne regionen, den globale instansen eller dette trinnet i chunkgenereringen. Strømmen har deterministisk seed (D44).
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 1.0 | region, global, worldgen | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
+```
+
+Resultat: `u64`. 64 tilfeldige bit.
+
+## random_bytes
+
+Byte fra samme strøm som `random_u64`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 17 | 1.0 | region, global, worldgen | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `len` | `u32` | Antall byte. |
+
+Resultat: `bytes`. `len` tilfeldige byte.

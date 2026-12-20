@@ -161,7 +161,8 @@ function Blocks({ blocks, ctx, tight }: { blocks: Block[]; ctx: Ctx; tight?: boo
 					<div key={k} className="mb-6 overflow-x-auto">
 						<Table
 							stack
-								className="text-[15px] leading-[1.45] sm:min-w-[520px] [&_tbody>tr>*]:align-top"
+								// break-word rather than the docs' anywhere, so a column is never narrower than its longest word
+								className="text-[15px] leading-[1.45] sm:min-w-[520px] [&_tbody>tr>*]:align-top [&_td]:[overflow-wrap:break-word] [&_th]:[overflow-wrap:break-word]"
 							columns={b.head.map((h, j) => ({ label: plain(h), num: b.align[j] === 'r' }))}
 							rows={b.rows.map((r) => r.map((c, j) => <Runs key={j} c={c} ctx={ctx} />))}
 						/>

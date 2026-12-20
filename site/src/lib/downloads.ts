@@ -159,6 +159,19 @@ export interface VersionLine {
 	builds: ReleaseBuild[];
 }
 
+const DOWNLOAD_VERSION_SUPPORT: Readonly<Record<string, 'maintenance' | 'unsupported' | undefined>> = {
+	'26.4': 'maintenance',
+	'26.3': 'unsupported',
+};
+
+export function downloadVersionOptions(lines: VersionLine[]) {
+	return [...lines].sort((a, b) => compareVersionsDesc(a.version, b.version)).map((line, i) => {
+		const build = line.builds[0];
+		const support = i === 0 ? 'current' : DOWNLOAD_VERSION_SUPPORT[line.version] ?? 'unsupported';
+		return { tag: line.tag, version: line.version, updatedAt: build?.nightly?.built || build?.publishedAt || '', support } as const;
+	});
+}
+
 export interface BuildTarget {
 	id: TargetId;
 	os: Os;

@@ -8,20 +8,19 @@ import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { Button, buttonClass } from '@/components/ui/button';
 import { Disclosure, Table } from '@/components/ui/feedback';
-import { Segmented, Select } from '@/components/ui/form';
+import { Select } from '@/components/ui/form';
 import { CodeBlock, useToast } from '@/components/ui/overlay';
 import {
-	DEFAULT_RELEASE_LINE,
 	detectTarget,
 	mb,
 	targetAvailability,
-	RELEASE_LINES,
 	releaseDownloadBase,
 	startCommand,
 	TARGET_LIST,
 	releasePageUrl,
 	TARGETS,
 	type BuildTarget,
+	type downloadVersionOptions,
 	type Nightly,
 	type ReleaseLine,
 	type TargetId,
@@ -48,8 +47,8 @@ export function Downloads({
 	nightly,
 	archives,
 	releaseKnown,
-	release = DEFAULT_RELEASE_LINE,
-	releaseLines = RELEASE_LINES,
+	release,
+	versions,
 	onReleaseChange,
 	onTargetChange,
 }: {
@@ -58,17 +57,23 @@ export function Downloads({
 	nightly: Nightly | null;
 	archives: ReadonlySet<string> | null;
 	releaseKnown: boolean;
-	release?: ReleaseLine;
-	releaseLines?: readonly ReleaseLine[];
-	onReleaseChange?: (tag: string) => void;
+	release: ReleaseLine;
+	versions: ReturnType<typeof downloadVersionOptions>;
+	onReleaseChange: (tag: string) => void;
 	onTargetChange: (id: TargetId) => void;
 }) {
 	const [detected, setDetected] = useState<TargetId | null>(null);
 	const manual = useRef(false);
 	const toast = useToast();
-	const { dict, href } = useLocale();
+	const { dict, href, intl } = useLocale();
 	const d = dict.downloads;
-	const releaseOptions = releaseLines.map((r) => ({ value: r.tag, label: r.version }));
+	const selectedVersion = versions.find((version) => version.tag === release.tag);
+	const date = new Intl.DateTimeFormat(intl, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+	const versionLabel = (version: (typeof versions)[number]) => {
+		const updated = Date.parse(version.updatedAt);
+		const status = version.support === 'unsupported' ? d.noLongerSupported : version.support === 'maintenance' ? d.maintenanceOnly : '';
+		return [version.version, Number.isFinite(updated) ? tpl(d.lastUpdated, { date: date.format(updated) }) : d.updateDateUnknown, status].filter(Boolean).join(' · ');
+	};
 
 	useEffect(() => {
 		let live = true;
@@ -109,12 +114,17 @@ export function Downloads({
 		<>
 			<div className="grid grid-cols-1 gap-7 rule-t py-7 lg:grid-cols-[1.1fr_1fr] lg:gap-14 lg:py-10">
 				<div className="grid min-w-0 content-center gap-5">
-					<div className="grid gap-3 sm:grid-cols-2 [&_select]:h-11">
+					<div className="grid gap-3 [&_select]:h-11">
+						<Select label={d.minecraft} className="min-w-0 max-w-none!" value={release.tag} disabled={versions.length === 0} onChange={(e) => onReleaseChange(e.target.value)}>
+							{versions.length === 0
+								? <option value={release.tag}>{release.version} · {d.updateDateUnknown}</option>
+								: versions.map((version) => <option key={version.tag} value={version.tag}>{versionLabel(version)}</option>)}
+						</Select>
+						{selectedVersion?.support === 'unsupported' && <p className="text-sm" role="status">{d.unsupportedVersionNote}</p>}
+						{selectedVersion?.support === 'maintenance' && <p className="text-sm" role="status">{d.maintenanceVersionNote}</p>}
 						<Select label={d.system} className="min-w-0 max-w-none!" value={selected} onChange={(e) => choose(e.target.value as TargetId)}>
 							{TARGET_LIST.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
 						</Select>
-						<Segmented label={d.minecraft} name="dl-mc" options={releaseOptions} value={release.tag} onChange={onReleaseChange}
-							className="min-w-0 max-w-none! [&_[role=radiogroup]]:h-11 [&_[role=radiogroup]]:w-full [&_label]:flex-1 [&_label>span]:grid [&_label>span]:h-full [&_label>span]:place-items-center" />
 					</div>
 					<p className="text-sm">{missing ? missingNote : localizedRequirements(target, nightly, d)}</p>
 					{!missing && cpuNote(target, d) && <p className="text-sm">{cpuNote(target, d)}</p>}

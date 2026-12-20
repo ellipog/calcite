@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `provider` | `provider` | O ID do provedor. |
-| `target` | `str` | O alvo coberto, como `minecraft:overworld` ou `minecraft:zombie`, ou vazio para tudo. |
+| `target` | `str` | O alvo coberto, como `minecraft:overworld` ou `minecraft:zombie`, ou vazio para tudo. Um alvo vazio para `auth` cobre apenas logins diretos offline. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Envolver ou substituir. |
 | `priority` | `i32` | O valor mais alto executa primeiro entre wrappers e vence entre substituições. |
 
@@ -327,7 +327,7 @@ Lê até `len` bytes de um arquivo regular do armazenamento a partir de `offset`
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Escreve a partir de `offset` sem truncar o arquivo. Cria o arquivo se ele não e
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 206 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
@@ -369,7 +369,7 @@ Retorna o tamanho de um arquivo regular do armazenamento. Se o arquivo não exis
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 207 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);

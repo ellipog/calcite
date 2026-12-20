@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `provider` | `provider` | 提供程序的 ID。 |
-| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。 |
+| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。`auth` 的目标留空时仅处理直接离线登录。 |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | 包装或替换。 |
 | `priority` | `i32` | 值越大，包装时越先运行，替换时优先获选。 |
 
@@ -327,7 +327,7 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 206 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
@@ -369,7 +369,7 @@ int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 207 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);

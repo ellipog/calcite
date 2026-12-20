@@ -1,0 +1,134 @@
+---
+title: Kommandoer og tillatelser
+description: Registrer kommandoer med @command, les argumentene, svar og styr tilgangen med tillatelsesnoder.
+---
+
+# Kommandoer og tillatelser
+
+En plugin registrerer kommandoene sine ved innlasting. Hosten fletter dem inn i Brigadier-treet til vanilla. Dermed kan klientene fullføre og kontrollere argumenter som for kommandoer i vanilla. Hvis en kommando krever en tillatelsesnode, får ikke spillere uten noden tilsendt kommandoen og kan heller ikke kjøre den. Pluginen registrerer også nodene ved innlasting og angir hvem som har dem som standard.
+
+## Eksempel {#example}
+
+`/ping` viser forsinkelsen til en spiller. Alle kan sjekke sin egen. Operatører fra nivå 2 kan sjekke hvem som helst. Konsollen og RCON kan også kjøre kommandoen ved å oppgi en spiller.
+
+```calx
+import calcite.{GlobalCtx, Player}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "pinger", name: "Pinger", version: "0.1.0")
+pub struct Pinger {
+    use_ping: UsePing
+    others: PingOthers
+    ping: Ping
+}
+
+@permission("pinger.use")
+pub struct UsePing {}
+
+@permission("pinger.others", default: Access.Op, level: 2)
+pub struct PingOthers {}
+
+@command("ping", requires: "pinger.use")
+pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
+    var who = src.player()
+    if let t = target {
+        if let me = src.player() {
+            if t.raw != me.raw and not (try PingOthers.check(ctx, me)) {
+                fail Text.plain("You can only check your own ping.")
+            }
+        }
+        who = some(t)
+    }
+    let p = who else fail Text.plain("Name a player.")
+    let name = try ctx.player_name(p)
+    for info in try ctx.server_players() {
+        if info.player == p.raw {
+            return Text.plain("{name}: {info.ping_ms} ms")
+        }
+    }
+    fail Text.plain("{name} isn't online.")
+}
+```
+
+Pluginen ber om rettigheten `commands` i `plugin.toml`. Den gis på forespørsel.
+
+## Kommandoer med @command {#commands-with-command}
+
+Sett `@command("name")` på en funksjon for å registrere den som `/name` når pluginen lastes inn. Parameterne bestemmer hvordan den kjøres.
+
+- Først kommer konteksten. Med `ctx: RegionCtx` kan bare spillere kjøre kommandoen, i regionen de befinner seg i. Med `ctx: GlobalCtx` kjøres den i den globale instansen, og både spillere, konsollen og RCON kan kjøre den.
+- Deretter kan du ta med `src: Source` for å se hvem som kjørte kommandoen. Verdien er `Source.Player(p)`, `Source.Console` eller `Source.Rcon`. `src.player()` gir deg spilleren hvis det var en spiller.
+- Resten er kommandoens argumenter i rekkefølge. Argumenter med valgfri type (`Player?`) eller standardverdi kan utelates. Alle etterfølgende argumenter må også være valgfrie.
+- `requires: "node"` angir hvilken tillatelsesnode som kreves, og `aliases: "a, b"` registrerer samme kommando under flere navn.
+
+Funksjonen returnerer ingenting eller en `Text` som avsenderen får som svar. Ved feil gir den en `Text` som avsenderen ser i rødt. Sender du en feil fra et host-kall videre med `try`, vises «the server refused it» sammen med navnet på statusen.
+
+Du kan alltid bruke `/<plugin>:<name>`. Den korte formen `/<name>` virker også hvis navnet er ledig i vanilla og ingen plugin med en ID som kommer tidligere i sorteringsrekkefølgen, har tatt det.
+
+## Argumenter {#arguments}
+
+Parametertypen velger hvilken Brigadier-parser som skal brukes. Dermed kan klienten kontrollere argumentet før det sendes.
+
+| Type | Parser | Leser |
+| --- | --- | --- |
+| `bool` | `bool` | `true` eller `false` |
+| `i32`, `i64` | `integer`, `long` | Et heltall |
+| `f32`, `f64` | `float`, `double` | Et tall |
+| `String` | `word` | Ett ord |
+| `Phrase` | `quoted_string` | Ett ord eller en frase i anførselstegn |
+| `Greedy` | `greedy_string` | Resten av linjen |
+| `Player` | `entity`, én spiller | Spillernavn eller velger. Pluginen får spillerens handle. Ingen treff gir feil som i vanilla. |
+| `BlockPos`, `Vec3` | `block_pos`, `vec3` | Koordinater. Relative koordinater beregnes ut fra avsenderen. |
+| `Uuid` | `uuid` | En UUID |
+| En type med `Argument` | `word`, `quoted_string` eller `greedy_string` | Tekst som pluginen tolker og foreslår fullføringer for |
+
+En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"phrase"` eller `"greedy"`), `parse_arg(raw)` som gir verdien eller forklarer hvorfor teksten er ugyldig, og `suggest_arg(partial)` som foreslår fullføringer for det spilleren har skrevet. Klienten ber serveren om forslag mens spilleren skriver. Pluginens kommando får forespørselen i stedet for å bli kjørt som vanlig.
+
+`@command` genererer koden som leser argumentene. En plugin som registrerer kommandoer selv, som eksempelet Homes for å foreslå spillerens egne hjem, leser dem med disse hjelpefunksjonene fra SDK-et.
+
+| Hjelpefunksjon | Hva den gjør |
+| --- | --- |
+| `CommandInput.read(data)` | Leser inndataene til et kommandokall. `command` er navnet kommandoen ble registrert med, `sender` er avsenderen (en `Source`), `args` gir argumentene etter navn og `suggest` gir argumentet og den uferdige teksten i en forespørsel om fullføring. |
+| `arg_text(cmd, name)` | Et `String`-argument eller råteksten i et egendefinert argument. |
+| `arg_value<T>(cmd, name)` | Et argument lest som `T`, for eksempel `i32`, `BlockPos` eller `Greedy`. |
+| `arg_player(cmd, name)` | Et `Player`-argument. |
+| `arg_parsed<T>(cmd, name)` | Et egendefinert argument lest med `T.parse_arg`. |
+| `need(value, name)` | Verdien eller feilen «missing argument» hvis et obligatorisk argument mangler. |
+| `reply(ctx, text, failure)` | Sender `text` til avsenderen, i rødt når `failure` er true. |
+| `suggest(ctx, options)` | Svarer på en forespørsel om fullføring. De første 256 forslagene sendes. |
+| `command_spec(path, args, optional_from, permission, scope)` | Bygger spesifikasjonen som `command_register` tar imot. `arg_spec` bygger hvert argument. |
+
+Hjelpefunksjonene med prefikset `arg_` gir `none` for et utelatt argument og en feil av typen `Text` hvis argumentet ikke kan leses som den angitte typen.
+
+## Tillatelsesnoder {#permission-nodes}
+
+Sett `@permission("node")` på en tom struktur for å registrere noden ved innlasting. Strukturen får `node()` og `check(ctx, player)`, som kaller `permission_check`. En node er på 1 til 128 byte og består av små bokstaver, tall, `_` og `-` i deler skilt med punktum, for eksempel `homes.use` eller `homes.admin.reload`.
+
+En `PermissionDefault` avgjør hvem som har noden som standard.
+
+| `@permission` | `PermissionDefault` | Hvem har noden |
+| --- | --- | --- |
+| `default: Access.Everyone` (standard) | `everyone` | Alle spillere. |
+| `default: Access.Op, level: n` | `op_level_1` til `op_level_4` | Operatører fra og med nivå `n`. Utelater du `level`, brukes 1. |
+| `default: Access.Nobody` | `nobody` | Ingen før en tillatelsesleverandør gir tilgang. |
+
+En plugin som tar rollen som tillatelsesleverandør, kan gi eller nekte enhver spiller tilgang til enhver node. Tar den ikke stilling, gjelder standarden. Se [Leverandører](providers.md). Bare operatører på nivå 4 har noder som ingen plugin har registrert.
+
+En kommando med `requires` utelates fra treet som sendes til en spiller uten noden, og spilleren kan ikke kjøre den. Serveren sender et nytt tre når tilgangen endres. Det skjer når en node registreres, når en plugin lastes inn eller ut, når en tillatelsesleverandør melder fra med `permission_invalidate` eller når operatørnivået endres. Konsollen og RCON kan kjøre alle globale kommandoer uansett node, men ingen regionkommandoer.
+
+Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samme node for samme spiller igjen.
+
+## Kall {#calls}
+
+| Kall | Hva det gjør | Mulige feil |
+| --- | --- | --- |
+| `command_register(spec)` | Registrerer en kommando fra en NBT-spesifikasjon med fast kommandosti, argumenter og parsere, første valgfrie argument, tillatelsesnode og virkeområde. Returnerer kommandoens handle. Kalles av `@command`. Bare i den globale instansen ved innlasting. Krever `commands`. | `bad_layout` for en ugyldig spesifikasjon. Serverloggen viser årsaken. Stien kan ha opptil 8 ord på 1 til 64 tegn, med små bokstaver, tall, `_`, `-` eller `.`. Det kan være opptil 16 argumenter med ulike navn, og parserne må være tillatt for pluginkommandoer. `conflict` for en sti pluginen allerede har registrert, eller en fast tekst og et argument med samme navn på samme sted. `bad_argument` for plugin-ID-er med `.`, som ikke kan brukes som kommandoprefiks. `wrong_phase` etter innlasting. |
+| `command_reply(text, failure)` | Svarer den som kjørte kommandoen, i rødt når `failure` er true. `text` er en tekstkomponent i NBT. Svar sendes i rekkefølge når kallet returnerer, og forkastes ved feil. Regional eller global instans. | `bad_argument` hvis `text` ikke er en tekstkomponent eller er større enn 1 MiB. `budget_exceeded` når endringene kallet har lagt i kø, overstiger 8 MiB. |
+| `command_run_console(line)` | Legger en kommando uten `/` i kø. Den kjøres som konsollen ved barrieren. Kommandoer fra et tilbakekall som gir feil, forkastes. Global instans. Krever `console`, som bare operatøren kan gi. | `bad_argument` for tom linje eller linjeskift i kommandoen. `budget_exceeded` når kallet har brukt opp bytebudsjettet for effekter. |
+| `permission_register(node, granted_to)` | Registrerer en node med tilhørende `PermissionDefault`. Ny registrering endrer standarden. Kalles av `@permission`. Bare i den globale instansen ved innlasting. | `bad_argument` for ugyldig node eller standardverdi over 5. `conflict` for en node en annen plugin har registrert. `wrong_phase` etter innlasting. |
+| `permission_check(player, node)` | Sjekker om spilleren har noden. 1 betyr ja og 0 betyr nei. Spør en eventuell tillatelsesleverandør, ellers brukes standarden og spillerens operatørnivå. Regional instans, global instans og nettverk. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `denied` i tillatelsesleverandørens egen sjekk. |
+
+Kall `permission_register_namespace("homes.warp", granted_to)` ved innlasting for å angi en standard for warp-noder som opprettes senere, for eksempel `homes.warp.spawn`. Bruk plugin-ID-en eller en node med punktum under den. Dette gir ikke tilgang til selve prefikset. Et uttrykkelig svar fra leverandøren har forrang. Deretter kommer nøyaktig registrering, så det lengste navnerommet som passer.
+
+Se referansen for [kommandoer](../../../../../docs/plugins/api/command.md) og [tillatelser](../../../../../docs/plugins/api/permission.md).

@@ -283,10 +283,23 @@ pub fn blown_places<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level:
 pub fn trace_rays<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, rays: mut Rays, as_air: bool) -> ChunkPos? {
     let air = f.ids.air_state
     let rails = f.tag("minecraft:rails")
+    let plain = match e.calculator {
+        Calculator.Plain => true,
+        _ => false,
+    }
     let spares = match e.calculator {
         Calculator.Rails => true,
         _ => false,
     }
+    let use_seen_bits = plain and e.radius > 6.2f32
+    var seen_secs = OpenHashMap<i64, Box<[u64; 64]>>()
+    var last_sk: i64 = i64.MIN
+    var last_sbits: Box<[u64; 64]>? = none
+    var last_k: i64 = 0
+    var last_li: usize = 0
+    var has_last = false
+    var res_st: u32 = u32.MAX
+    var res_wear: f32? = none
     while rays.xx < 16 {
         if not rays.going {
             let (xx, yy, zz) = (rays.xx, rays.yy, rays.zz)
@@ -307,6 +320,15 @@ pub fn trace_rays<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: m
             rays.zp = e.z
             rays.going = true
         }
+        var has_prev = false
+        var prev_x: i32 = 0
+        var prev_y: i32 = 0
+        var prev_z: i32 = 0
+        var prev_wear: f32? = none
+        var prev_inserted = false
+        let dx_step = rays.xd * step()
+        let dy_step = rays.yd * step()
+        let dz_step = rays.zd * step()
         while rays.power > 0.0f32 {
             let x = floor(rays.xp)
             let y = floor(rays.yp)
@@ -314,27 +336,124 @@ pub fn trace_rays<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: m
             if not level.in_height(y) or x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
                 break
             }
-            let state = match level.state(f, x, y, z) {
-                ok(s) => s,
-                err(thrown) => {
-                    if not as_air {
-                        return some(ChunkPos { x: x >> 4, z: z >> 4 })
+            if plain and has_prev and x == prev_x and y == prev_y and z == prev_z {
+                if let w = prev_wear {
+                    rays.power -= w
+                }
+                if rays.power > 0.0f32 and not prev_inserted {
+                    var need_insert = true
+                    if use_seen_bits {
+                        let sk = (i64(x >> 4) & 0x3FFFFFi64) | ((i64(z >> 4) & 0x3FFFFFi64) << 22) | ((i64(y >> 4) & 0xFFFFFi64) << 44)
+                        let idx = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+                        let w_idx = idx >> 6
+                        let bit = 1u64 << u64(idx & 63)
+                        if sk != last_sk {
+                            if let prev_b = last_sbits.take() {
+                                seen_secs.insert(last_sk, prev_b)
+                            }
+                            last_sk = sk
+                            last_sbits = some(seen_secs.remove(sk) ?? Box([0u64; 64]))
+                        }
+                        if let sb = mut last_sbits {
+                            let cur = sb.value[w_idx]
+                            if (cur & bit) != 0u64 {
+                                need_insert = false
+                            } else {
+                                sb.value[w_idx] = cur | bit
+                            }
+                        }
                     }
-                    level.unimplemented(thrown.message)
-                    air
-                },
+                    if need_insert {
+                        rays.blown.insert(BlockPos { x: x, y: y, z: z })
+                    }
+                    prev_inserted = true
+                }
+                rays.xp += dx_step
+                rays.yp += dy_step
+                rays.zp += dz_step
+                rays.power -= 0.22500001f32
+                continue
             }
-            let spared = spares and (f.in_set(state, rails) or f.in_set(state_at(f, mut level, x, y + 1, z, air), rails))
-            if let r = resistance(f, e.calculator, x, y, z, state) {
-                let worn = if spared { 0.0f32 } else { r }
-                rays.power -= (worn + 0.3f32) * 0.3f32
+            let state = if let fast_st = level.ray_block_fast(x, y, z, mut last_k, mut last_li, mut has_last) {
+                fast_st
+            } else {
+                has_last = false
+                match level.state(f, x, y, z) {
+                    ok(s) => s,
+                    err(thrown) => {
+                        if not as_air {
+                            return some(ChunkPos { x: x >> 4, z: z >> 4 })
+                        }
+                        level.unimplemented(thrown.message)
+                        air
+                    },
+                }
             }
-            if rays.power > 0.0f32 and not spared and blows(f, e.calculator, state) {
-                rays.blown.insert(BlockPos { x: x, y: y, z: z })
+            if plain {
+                let wear: f32? = if state == air {
+                    none
+                } else if state == res_st {
+                    res_wear
+                } else {
+                    let w = match resistance(f, e.calculator, x, y, z, state) {
+                        some(r) => some((r + 0.3f32) * 0.3f32),
+                        none => none,
+                    }
+                    res_st = state
+                    res_wear = w
+                    w
+                }
+                if let w = wear {
+                    rays.power -= w
+                }
+                var inserted = false
+                if rays.power > 0.0f32 {
+                    var need_insert = true
+                    if use_seen_bits {
+                        let sk = (i64(x >> 4) & 0x3FFFFFi64) | ((i64(z >> 4) & 0x3FFFFFi64) << 22) | ((i64(y >> 4) & 0xFFFFFi64) << 44)
+                        let idx = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+                        let w_idx = idx >> 6
+                        let bit = 1u64 << u64(idx & 63)
+                        if sk != last_sk {
+                            if let prev_b = last_sbits.take() {
+                                seen_secs.insert(last_sk, prev_b)
+                            }
+                            last_sk = sk
+                            last_sbits = some(seen_secs.remove(sk) ?? Box([0u64; 64]))
+                        }
+                        if let sb = mut last_sbits {
+                            let cur = sb.value[w_idx]
+                            if (cur & bit) != 0u64 {
+                                need_insert = false
+                            } else {
+                                sb.value[w_idx] = cur | bit
+                            }
+                        }
+                    }
+                    if need_insert {
+                        rays.blown.insert(BlockPos { x: x, y: y, z: z })
+                    }
+                    inserted = true
+                }
+                prev_x = x
+                prev_y = y
+                prev_z = z
+                prev_wear = wear
+                prev_inserted = inserted
+                has_prev = true
+            } else {
+                let spared = spares and (f.in_set(state, rails) or f.in_set(state_at(f, mut level, x, y + 1, z, air), rails))
+                if let r = resistance(f, e.calculator, x, y, z, state) {
+                    let worn = if spared { 0.0f32 } else { r }
+                    rays.power -= (worn + 0.3f32) * 0.3f32
+                }
+                if rays.power > 0.0f32 and not spared and blows(f, e.calculator, state) {
+                    rays.blown.insert(BlockPos { x: x, y: y, z: z })
+                }
             }
-            rays.xp += rays.xd * step()
-            rays.yp += rays.yd * step()
-            rays.zp += rays.zd * step()
+            rays.xp += dx_step
+            rays.yp += dy_step
+            rays.zp += dz_step
             rays.power -= 0.22500001f32
         }
         rays.next()
@@ -525,7 +644,7 @@ fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
                 }
             },
         }
-        _ = level.set_block_limited(p.x, p.y, p.z, air, 3, UPDATE_LIMIT)
+        _ = level.set_block_explosion_air(f, p.x, p.y, p.z, state)
         return false
     }
     if e.triggers() and ef & EXP_TRIGGERED != 0 {

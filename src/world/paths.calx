@@ -142,6 +142,8 @@ pub struct PathTypeCache {
     noted: Noted? = none
     // Reusable A* search buffers, taken during `find_path` and returned on exit.
     scratch: PathSearchScratch? = none
+    // Bumped whenever a cached slot is written or invalidated.
+    pub gen: u64 = 0u64
 }
 
 impl Equal for PathTypeCache {
@@ -272,6 +274,7 @@ impl PathTypeCache {
             self.positions[i] = key
             self.types[i] = t
         }
+        self.gen += 1u64
     }
 
     /// Whether no path types have been cached yet.
@@ -288,6 +291,7 @@ impl PathTypeCache {
         let i = slot(key)
         if self.positions[i] == key {
             self.types[i] = NO_TYPE
+            self.gen += 1u64
         }
     }
 
@@ -348,6 +352,7 @@ impl PathTypeCache {
         let t = p.of(state_at(blocks, x, y, z))
         self.positions[i] = key
         self.types[i] = t
+        self.gen += 1u64
         return t
     }
 
@@ -562,11 +567,14 @@ impl PathStates {
     pub fn at<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> u8 {
         if cache.noted == none {
             cache.ensure_init()
-            let t = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y, z), x, y, z) }
+            var dirty = false
+            let t = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y, z), x, y, z, mut dirty) }
             if t != PATH_OPEN or y < min_y + 1 {
+                if dirty { cache.gen += 1u64 }
                 return t
             }
-            let below = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y - 1, z), x, y - 1, z) }
+            let below = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y - 1, z), x, y - 1, z, mut dirty) }
+            if dirty { cache.gen += 1u64 }
             if below == PATH_BLOCKED {
                 return self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
             }
@@ -609,7 +617,7 @@ impl PathStates {
         return self.around(blocks, mut cache, x, y, z, PATH_WALKABLE)
     }
 
-    unsafe fn probe_direct<B: CollisionBlocks>(self, blocks: B, pos_ptr: *i64, typ_ptr: *u8, key: i64, x: i32, y: i32, z: i32) -> u8 {
+    unsafe fn probe_direct<B: CollisionBlocks>(self, blocks: B, pos_ptr: *i64, typ_ptr: *u8, key: i64, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
         let i = slot(key)
         unsafe {
             if pos_ptr.add(i).read() == key {
@@ -624,10 +632,15 @@ impl PathStates {
             pos_ptr.add(i).write(key)
             typ_ptr.add(i).write(t)
         }
+        dirty = true
         return t
     }
 
     fn around_direct<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8) -> u8 {
+        cache.ensure_init()
+        var dirty = false
+        var out = otherwise
+        var done = false
         unsafe {
             let pos_ptr = cache.positions.as_mut_ptr()
             let typ_ptr = cache.types.as_mut_ptr()
@@ -635,42 +648,58 @@ impl PathStates {
             let z1 = (i64(z) & 0x3FFFFFF) << 12
             let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
             for dx in -1..2 {
+                if done {
+                    break
+                }
                 let bx = x + dx
                 let px = (i64(bx) & 0x3FFFFFF) << 38
                 if dx == 0 {
                     for dy in -1..2 {
                         let by = y + dy
                         let pxy = px | (i64(by) & 0xFFF)
-                        let t0 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z0, bx, by, z - 1)
+                        let t0 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z0, bx, by, z - 1, mut dirty)
                         if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 {
-                            return special_around(t0)
+                            out = special_around(t0)
+                            done = true
+                            break
                         }
-                        let t2 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z2, bx, by, z + 1)
+                        let t2 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z2, bx, by, z + 1, mut dirty)
                         if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 {
-                            return special_around(t2)
+                            out = special_around(t2)
+                            done = true
+                            break
                         }
                     }
                 } else {
                     for dy in -1..2 {
                         let by = y + dy
                         let pxy = px | (i64(by) & 0xFFF)
-                        let t0 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z0, bx, by, z - 1)
+                        let t0 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z0, bx, by, z - 1, mut dirty)
                         if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 {
-                            return special_around(t0)
+                            out = special_around(t0)
+                            done = true
+                            break
                         }
-                        let t1 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z1, bx, by, z)
+                        let t1 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z1, bx, by, z, mut dirty)
                         if AROUND_SPECIAL_MASK & (1u32 << u32(t1)) != 0 {
-                            return special_around(t1)
+                            out = special_around(t1)
+                            done = true
+                            break
                         }
-                        let t2 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z2, bx, by, z + 1)
+                        let t2 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z2, bx, by, z + 1, mut dirty)
                         if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 {
-                            return special_around(t2)
+                            out = special_around(t2)
+                            done = true
+                            break
                         }
                     }
                 }
             }
         }
-        return otherwise
+        if dirty {
+            cache.gen += 1u64
+        }
+        return out
     }
 
     /// `checkNeighbourBlocks`: the first of the blocks around `x`, `y`, `z`, those beside it, above

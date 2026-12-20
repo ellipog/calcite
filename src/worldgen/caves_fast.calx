@@ -1,0 +1,324 @@
+/// Pure-Calx SIMD geode voxel classification and active-list packing kernels.
+module worldgen.caves_fast
+
+pub unsafe fn geode_row(
+    bx0: i32, row_n: usize, px_s: *const i32, yz2_s: *const f64, n_pts: usize,
+    coarse_d2: f64, noise_margin: f64, outer_crust: f64, inner_air: f64,
+    row_mask: *u8, row_interior: *u8, row_inv: *f64
+) -> i32 {
+    unsafe {
+        var flags = 0
+        let vone = f64x4.splat(1.0)
+        let vinf = f64x4.splat(1.0e300)
+        let vcoarse = f64x4.splat(coarse_d2)
+        let vstep = f64x4.load_array([0.0, 1.0, 2.0, 3.0])
+        var xi = 0usize
+        while xi + 4usize <= row_n {
+            let vbx = f64x4.splat(f64(bx0 + i32.wrap(xi))) + vstep
+            var vmin = vinf
+            for i in 0..n_pts {
+                let ddx = vbx - f64x4.splat(f64(px_s.read_at(i)))
+                let d2 = ddx * ddx + f64x4.splat(yz2_s.read_at(i))
+                vmin = vmin.fast_min(d2)
+            }
+            let keep = vmin.le(vcoarse).movemask()
+            if keep == 0u32 {
+                row_mask.write_at(xi, 0u8); row_mask.write_at(xi + 1usize, 0u8)
+                row_mask.write_at(xi + 2usize, 0u8); row_mask.write_at(xi + 3usize, 0u8)
+                row_interior.write_at(xi, 0u8); row_interior.write_at(xi + 1usize, 0u8)
+                row_interior.write_at(xi + 2usize, 0u8); row_interior.write_at(xi + 3usize, 0u8)
+                xi += 4usize
+                continue
+            }
+            var vsum = f64x4.splat(0.0)
+            for i in 0..n_pts {
+                let ddx = vbx - f64x4.splat(f64(px_s.read_at(i)))
+                let d2 = ddx * ddx + f64x4.splat(yz2_s.read_at(i))
+                let inv = vone / d2.sqrt()
+                let inv4 = inv.to_array()
+                row_inv.write_at(xi * 16usize + i, inv4[0usize])
+                row_inv.write_at((xi + 1usize) * 16usize + i, inv4[1usize])
+                row_inv.write_at((xi + 2usize) * 16usize + i, inv4[2usize])
+                row_inv.write_at((xi + 3usize) * 16usize + i, inv4[3usize])
+                vsum = vsum + inv
+            }
+            let sums = vsum.to_array()
+            for j in 0..4usize {
+                row_interior.write_at(xi + j, 0u8)
+                if (keep & (1u32 << u32.wrap(j))) == 0u32 {
+                    row_mask.write_at(xi + j, 0u8)
+                    continue
+                }
+                let bs = sums[j]
+                if bs + noise_margin < outer_crust {
+                    row_mask.write_at(xi + j, 0u8)
+                } else if bs - noise_margin - 1.0e-7 * bs >= inner_air {
+                    row_mask.write_at(xi + j, 0u8)
+                    row_interior.write_at(xi + j, 1u8)
+                    flags |= 2
+                } else {
+                    row_mask.write_at(xi + j, 1u8)
+                    flags |= 1
+                }
+            }
+            xi += 4usize
+        }
+        while xi < row_n {
+            row_interior.write_at(xi, 0u8)
+            let bx = f64(bx0 + i32.wrap(xi))
+            var min_d2 = 1.0e300
+            for i in 0..n_pts {
+                let ddx = bx - f64(px_s.read_at(i))
+                let d2 = ddx * ddx + yz2_s.read_at(i)
+                if d2 < min_d2 { min_d2 = d2 }
+            }
+            if min_d2 > coarse_d2 {
+                row_mask.write_at(xi, 0u8)
+                xi += 1usize
+                continue
+            }
+            var bs = 0.0
+            let rbase = xi * 16usize
+            for i in 0..n_pts {
+                let ddx = bx - f64(px_s.read_at(i))
+                let inv = 1.0 / (ddx * ddx + yz2_s.read_at(i)).sqrt()
+                row_inv.write_at(rbase + i, inv)
+                bs += inv
+            }
+            if bs + noise_margin < outer_crust {
+                row_mask.write_at(xi, 0u8)
+            } else if bs - noise_margin - 1.0e-7 * bs >= inner_air {
+                row_mask.write_at(xi, 0u8)
+                row_interior.write_at(xi, 1u8)
+                flags |= 2
+            } else {
+                row_mask.write_at(xi, 1u8)
+                flags |= 1
+            }
+            xi += 1usize
+        }
+        return flags
+    }
+}
+
+pub unsafe fn geode_classify_box_direct(
+    bx0: i32, by0: i32, bz0: i32,
+    nx: i32, ny: i32, nz: i32,
+    px_s: *const i32, py_s: *const i32, pz_s: *const i32, off_s: *const f64, n_pts: usize,
+    noise_mul: f64, outer_crust: f64, inner_crust: f64, innermost: f64, inner_air: f64,
+    vol_noise: *const f32,
+    vol_kind: *u8,
+    counts_out: *i32, bounds_out: *i32
+) -> i32 {
+    unsafe {
+        let ny_u = usize.wrap(ny)
+        let nx_u = usize.wrap(nx)
+        let nxy_u = nx_u * ny_u
+        let total = usize.wrap(nz) * nxy_u
+        vol_kind.zero(total)
+
+        var vmax = f32x8.splat(0.0f32)
+        var k = 0usize
+        while k + 8usize <= total {
+            vmax = vmax.fast_max(f32x8.load(vol_noise.add(k)).abs())
+            k += 8usize
+        }
+        let tmp8 = vmax.to_array()
+        var max_nf = 0.0f32
+        for j in 0..8usize {
+            if tmp8[j] > max_nf { max_nf = tmp8[j] }
+        }
+        while k < total {
+            let a = vol_noise.read_at(k).abs()
+            if a > max_nf { max_nf = a }
+            k += 1usize
+        }
+        let abs_nmul = if noise_mul < 0.0 { -noise_mul } else { noise_mul }
+        let max_noff = f64(max_nf) * abs_nmul * 1.0001 + 1.0e-9
+        let n_pts_d = f64.nearest(n_pts)
+        let margin = n_pts_d * max_noff
+        let gap = outer_crust - margin
+        let coarse_d2 = if gap > 1.0e-9 { (n_pts_d / gap) * (n_pts_d / gap) } else { 1.0e300 }
+        let max_r = if gap > 1.0e-9 { i32.saturate(coarse_d2.sqrt()) + 2 } else { 100000 }
+
+        var min_px = px_s.read_at(0usize)
+        var max_px = min_px
+        var min_py = py_s.read_at(0usize)
+        var max_py = min_py
+        var min_pz = pz_s.read_at(0usize)
+        var max_pz = min_pz
+        for i in 1..n_pts {
+            let px = px_s.read_at(i)
+            let py = py_s.read_at(i)
+            let pz = pz_s.read_at(i)
+            if px < min_px { min_px = px }
+            if px > max_px { max_px = px }
+            if py < min_py { min_py = py }
+            if py > max_py { max_py = py }
+            if pz < min_pz { min_pz = pz }
+            if pz > max_pz { max_pz = pz }
+        }
+        let iz0 = if min_pz - max_r > bz0 { min_pz - max_r - bz0 } else { 0 }
+        let iz1 = if max_pz + max_r < bz0 + nz - 1 { max_pz + max_r - bz0 } else { nz - 1 }
+        let iy0 = if min_py - max_r > by0 { min_py - max_r - by0 } else { 0 }
+        let iy1 = if max_py + max_r < by0 + ny - 1 { max_py + max_r - by0 } else { ny - 1 }
+        let ix0 = if min_px - max_r > bx0 { min_px - max_r - bx0 } else { 0 }
+        let ix1 = if max_px + max_r < bx0 + nx - 1 { max_px + max_r - bx0 } else { nx - 1 }
+
+        var c_fill = 0
+        var c_in = 0
+        var c_mid = 0
+        var c_out = 0
+        let vstep = f64x4.load_array([0.0, 1.0, 2.0, 3.0])
+        let vone = f64x4.splat(1.0)
+        let vinf = f64x4.splat(1.0e300)
+        let vcoarse = f64x4.splat(coarse_d2)
+        let vnmul = f64x4.splat(noise_mul)
+        let vouter = f64x4.splat(outer_crust)
+        var dz2_s = [0.0; 16]
+        var xz2_s = [0.0; 16]
+
+        var iz = iz0
+        while iz <= iz1 {
+            let bz = bz0 + iz
+            var min_z2 = 1.0e300
+            for i in 0..n_pts {
+                let ddz = f64(bz - pz_s.read_at(i))
+                let v = ddz * ddz + off_s.read_at(i)
+                dz2_s[i] = v
+                if v < min_z2 { min_z2 = v }
+            }
+            if min_z2 > coarse_d2 { iz += 1; continue }
+            let z_base = usize.wrap(iz) * nxy_u
+            var ix = ix0
+            while ix <= ix1 {
+                let bx = bx0 + ix
+                var min_xz2 = 1.0e300
+                for i in 0..n_pts {
+                    let ddx = f64(bx - px_s.read_at(i))
+                    let v = ddx * ddx + dz2_s[i]
+                    xz2_s[i] = v
+                    if v < min_xz2 { min_xz2 = v }
+                }
+                if min_xz2 > coarse_d2 { ix += 1; continue }
+                let col_base = z_base + usize.wrap(ix) * ny_u
+                let np = vol_noise.add(col_base)
+                let kp = vol_kind.add(col_base)
+                var iy = iy0
+                while iy + 4 <= iy1 + 1 {
+                    let vby = f64x4.splat(f64(by0 + iy)) + vstep
+                    var vmin_d2 = vinf
+                    for i in 0..n_pts {
+                        let ddy = vby - f64x4.splat(f64(py_s.read_at(i)))
+                        let d2 = ddy * ddy + f64x4.splat(xz2_s[i])
+                        vmin_d2 = vmin_d2.fast_min(d2)
+                    }
+                    let active = vmin_d2.le(vcoarse).movemask()
+                    if active == 0u32 { iy += 4; continue }
+                    let vnoff = f32x4.load(np.add(usize.wrap(iy))).to_f64x4() * vnmul
+                    var vsh = f64x4.splat(0.0)
+                    for i in 0..n_pts {
+                        let ddy = vby - f64x4.splat(f64(py_s.read_at(i)))
+                        let d2 = ddy * ddy + f64x4.splat(xz2_s[i])
+                        let inv = vone / d2.sqrt()
+                        vsh = vsh + (inv + vnoff)
+                    }
+                    let hits = vsh.ge(vouter).movemask() & active
+                    if hits == 0u32 { iy += 4; continue }
+                    let sh4 = vsh.to_array()
+                    for j in 0..4usize {
+                        if (hits & (1u32 << u32.wrap(j))) == 0u32 { continue }
+                        let sh = sh4[j]
+                        if sh >= inner_air { kp.write_at(usize.wrap(iy) + j, 1u8); c_fill += 1 }
+                        else if sh >= innermost { kp.write_at(usize.wrap(iy) + j, 3u8); c_in += 1 }
+                        else if sh >= inner_crust { kp.write_at(usize.wrap(iy) + j, 4u8); c_mid += 1 }
+                        else { kp.write_at(usize.wrap(iy) + j, 5u8); c_out += 1 }
+                    }
+                    iy += 4
+                }
+                while iy <= iy1 {
+                    let by = by0 + iy
+                    var min_d2 = 1.0e300
+                    for i in 0..n_pts {
+                        let ddy = f64(by - py_s.read_at(i))
+                        let d2 = ddy * ddy + xz2_s[i]
+                        if d2 < min_d2 { min_d2 = d2 }
+                    }
+                    if min_d2 > coarse_d2 { iy += 1; continue }
+                    let iyu = usize.wrap(iy)
+                    let noff = f64(np.read_at(iyu)) * noise_mul
+                    var sh = 0.0
+                    for i in 0..n_pts {
+                        let ddy = f64(by - py_s.read_at(i))
+                        sh += 1.0 / (ddy * ddy + xz2_s[i]).sqrt() + noff
+                    }
+                    if sh < outer_crust { iy += 1; continue }
+                    if sh >= inner_air { kp.write_at(iyu, 1u8); c_fill += 1 }
+                    else if sh >= innermost { kp.write_at(iyu, 3u8); c_in += 1 }
+                    else if sh >= inner_crust { kp.write_at(iyu, 4u8); c_mid += 1 }
+                    else { kp.write_at(iyu, 5u8); c_out += 1 }
+                    iy += 1
+                }
+                ix += 1
+            }
+            iz += 1
+        }
+        counts_out.write_at(0usize, c_fill)
+        counts_out.write_at(1usize, c_in)
+        counts_out.write_at(2usize, c_mid)
+        counts_out.write_at(3usize, c_out)
+        bounds_out.write_at(0usize, iz0)
+        bounds_out.write_at(1usize, iz1)
+        bounds_out.write_at(2usize, iy0)
+        bounds_out.write_at(3usize, iy1)
+        bounds_out.write_at(4usize, ix0)
+        bounds_out.write_at(5usize, ix1)
+        return c_fill + c_in + c_mid + c_out
+    }
+}
+
+pub unsafe fn geode_pack_active(
+    bx0: i32, by0: i32, bz0: i32,
+    nx: i32, ny: i32,
+    bounds: *const i32,
+    vol_kind: *const u8, vol_noise: *const f32, noise_mul: f64,
+    act_x: *i32, act_y: *i32, act_z: *i32, act_kind: *u8, act_noff: *f64
+) {
+    unsafe {
+        let ny_u = usize.wrap(ny)
+        let nxy_u = usize.wrap(nx) * ny_u
+        let iz0 = bounds.read_at(0usize)
+        let iz1 = bounds.read_at(1usize)
+        let iy0 = bounds.read_at(2usize)
+        let iy1 = bounds.read_at(3usize)
+        let ix0 = bounds.read_at(4usize)
+        let ix1 = bounds.read_at(5usize)
+        var out_i = 0usize
+        var iz = iz0
+        while iz <= iz1 {
+            let bz = bz0 + iz
+            let z_base = usize.wrap(iz) * nxy_u
+            var iy = iy0
+            while iy <= iy1 {
+                let by = by0 + iy
+                let zy_base = z_base + usize.wrap(iy)
+                var ix = ix0
+                while ix <= ix1 {
+                    let vi = zy_base + usize.wrap(ix) * ny_u
+                    let k = vol_kind.read_at(vi)
+                    if k != 0u8 {
+                        act_x.write_at(out_i, bx0 + ix)
+                        act_y.write_at(out_i, by)
+                        act_z.write_at(out_i, bz)
+                        act_kind.write_at(out_i, k)
+                        act_noff.write_at(out_i, f64(vol_noise.read_at(vi)) * noise_mul)
+                        out_i += 1usize
+                    }
+                    ix += 1
+                }
+                iy += 1
+            }
+            iz += 1
+        }
+    }
+}

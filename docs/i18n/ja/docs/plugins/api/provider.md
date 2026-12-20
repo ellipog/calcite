@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `provider` | `provider` | プロバイダーの ID。 |
-| `target` | `str` | 対象範囲。例: `minecraft:overworld`、`minecraft:zombie`。空ならすべて。 |
+| `target` | `str` | 対象範囲。例: `minecraft:overworld`、`minecraft:zombie`。空ならすべて。`auth` で空欄にすると、オフラインモードでの直接ログインのみが対象です。 |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | ラップか置き換えか。 |
 | `priority` | `i32` | 値が大きいほど、ラッパー間では先に実行され、置き換え間では優先されます。 |
 
@@ -327,7 +327,7 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 206 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
@@ -369,7 +369,7 @@ int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uin
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 207 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);

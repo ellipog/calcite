@@ -96,7 +96,7 @@ plugin.wasm
 
 ## 権限
 
-WASM プラグインは `plugin.toml` で権限を要求し、ネイティブプラグインと同じ規則で付与されます。要求するだけで付与されるものに加え、`plugins/capabilities.toml` が付与するものです（[機能と権限](../../plugins/api/HOST_API.md#features-and-capabilities) を参照）。`trusted-plugins` にある ID は、ネイティブと同じく WASM でも、`session_op` を除く要求したすべての権限を得ます。
+WASM プラグインは `plugin.toml` で権限を要求し、ネイティブプラグインと同じ規則で付与されます。要求するだけで付与されるものに加え、`plugins/capabilities.toml` が付与するものです（[機能と権限](../../plugins/api/HOST_API.md#features-and-capabilities) を参照）。`trusted-plugins` にある ID は、ネイティブと同じく WASM でも、`session_op`、`mine_as_player` と `protect_mining` を除く要求したすべての権限を得ます。
 
 ## Wasmtime
 

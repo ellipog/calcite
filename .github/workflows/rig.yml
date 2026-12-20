@@ -3,8 +3,9 @@
 #   consume the original plan artifact.
 # - `Resolve Calx compiler` keys its baseline on the `Rig gate` job result (never whole-run
 #   conclusion), so a non-gating failure can never push PRs back to `mode=full`.
-# - Smart PR plans run the selected release checks in the build job. Inline source tests run in
-#   separate Linux release and debug jobs, and the final `Rig gate` requires both when selected.
+# - Smart PR plans run the selected release checks in the build job. Inline source tests share
+#   one Linux runner on main pushes and run separately elsewhere. The gate requires both modes
+#   when selected.
 # - The `windows-ci` label also requires the Windows peer, including matching Calx and plan.
 # - Full plans, including ordinary PRs affected by a Calx baseline change, use static shards
 #   (`Release tests (ubuntu-latest 1/2, 2/2)`, `Release tests (windows-latest 1/2, 2/2)`,
@@ -84,19 +85,34 @@ jobs:
       actions: read
     outputs:
       inline_sources: ${{ steps.route.outputs.inline_sources }}
+      main_push_skip: ${{ steps.route.outputs.main_push_skip }}
     steps:
       - name: Calx baseline refresh
         if: github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == ''
         run: echo "calx-baseline-refresh=true"
 
+      - name: Check for existing Rig plan
+        id: prior
+        if: github.run_attempt != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=rig-plan" --jq '[.artifacts[] | select(.expired | not)] | length')
+          if [ "$count" -gt 0 ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
-        if: github.run_attempt == '1'
+        if: steps.prior.outputs.exists != 'true'
         with:
           path: calcite
           fetch-depth: 2
 
       - name: Put LLVM on PATH
-        if: github.run_attempt == '1'
+        if: steps.prior.outputs.exists != 'true'
         run: |
           llvm=""
           for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
@@ -118,7 +134,7 @@ jobs:
           exit 1
 
       - name: Install bootstrap Calx
-        if: github.run_attempt == '1'
+        if: steps.prior.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -151,7 +167,7 @@ jobs:
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
       - name: Resolve Calx commit and baseline
-        if: github.run_attempt == '1'
+        if: steps.prior.outputs.exists != 'true'
         id: calx
         working-directory: calcite
         env:
@@ -240,7 +256,7 @@ jobs:
           } | tee "$RUNNER_TEMP/rig-plan/calx.env" >> "$GITHUB_OUTPUT"
 
       - name: Compute smart CI plan
-        if: github.run_attempt == '1'
+        if: steps.prior.outputs.exists != 'true'
         working-directory: calcite
         env:
           CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
@@ -285,7 +301,7 @@ jobs:
           calx "${args[@]}"
 
       - name: Restore original Rig plan
-        if: github.run_attempt != '1'
+        if: steps.prior.outputs.exists == 'true'
         uses: actions/download-artifact@v4
         with:
           name: rig-plan
@@ -293,8 +309,10 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
 
-      - name: Select inline source tests
+      - name: Route planned jobs
         id: route
+        env:
+          MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           set -euo pipefail
           plan="$RUNNER_TEMP/rig-plan/plan.env"
@@ -304,9 +322,12 @@ jobs:
             inline_sources=true
           fi
           echo "inline_sources=$inline_sources" >> "$GITHUB_OUTPUT"
+          if [ "$MAIN_PUSH" = "true" ] && grep -qx 'run_ci=false' "$plan"; then
+            echo "main_push_skip=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Save original Rig plan
-        if: github.run_attempt == '1'
+        if: steps.prior.outputs.exists != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: rig-plan
@@ -316,6 +337,7 @@ jobs:
   release-build-linux:
     name: Build release (ubuntu-latest)
     needs: plan
+    if: needs.plan.outputs.main_push_skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1001,6 +1023,7 @@ jobs:
           unset CALX_CC STACK_REAL_CLANG STACK_HOOK_OBJ STACK_REPORT_DIR
           calx="$(command -v calx)"
           CALX="$calx" ./build/ci-bin/lockstep --terrain
+          CALX_LEAKS=1 CALX="$calx" ./build/ci-bin/lockstep --portal-riders
 
       - name: Stop signals check (inline)
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.run_signals == 'true'
@@ -1053,11 +1076,11 @@ jobs:
     needs: plan
     if: needs.plan.outputs.inline_sources == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.mode == 'release and debug' && 60 || 30 }}
     strategy:
       fail-fast: false
       matrix:
-        mode: [release, debug]
+        mode: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["release and debug"]' || '["release","debug"]') }}
     permissions:
       contents: read
       actions: read
@@ -1083,31 +1106,39 @@ jobs:
       - *linux_ci_cc_cache
       - *linux_ci_cc
       - uses: actions/cache/restore@v4
-        if: matrix.mode == 'release' && github.run_attempt == '1' && steps.plan.outputs.need_release_bin == 'true' && (steps.plan.outputs.build_server_suite == 'true' || steps.plan.outputs.build_unit_suite == 'true')
+        if: matrix.mode != 'debug' && github.run_attempt == '1' && steps.plan.outputs.need_release_bin == 'true' && (steps.plan.outputs.build_server_suite == 'true' || steps.plan.outputs.build_unit_suite == 'true')
         with: *linux_release_cache
 
       # The @test functions under src/ outside src/test/ are not in the release or debug shards.
-      - name: Run inline source tests
+      - name: Run release inline source tests
+        id: release-inline
+        if: matrix.mode != 'debug'
         working-directory: calcite
         env:
-          CALX_CACHE: ${{ github.workspace }}/calx-cache/${{ matrix.mode }}
+          CALX_CACHE: ${{ github.workspace }}/calx-cache/release
           WRAP_CLANG: ${{ env.CI_WRAP_CLANG }}
-          MODE: ${{ matrix.mode }}
         run: |
           set -euo pipefail
           if [ -n "$WRAP_CLANG" ]; then export CALX_CC="$WRAP_CLANG"; fi
-          if [ "$MODE" = "release" ]; then
-            calx test tools/run_inline_tests.calx
-            calx test .github/actions/test-retry-test-shard.calx
-            bash .github/actions/retry-test-shard.sh calx tools/run_inline_tests.calx --release
-          else
-            bash .github/actions/retry-test-shard.sh calx tools/run_inline_tests.calx
-          fi
+          calx test tools/run_inline_tests.calx
+          calx test .github/actions/test-retry-test-shard.calx
+          bash .github/actions/retry-test-shard.sh calx tools/run_inline_tests.calx --release
+
+      - name: Run debug inline source tests
+        if: (success() || steps.release-inline.outcome == 'failure') && !cancelled() && matrix.mode != 'release'
+        working-directory: calcite
+        env:
+          CALX_CACHE: ${{ github.workspace }}/calx-cache/debug
+          WRAP_CLANG: ${{ env.CI_WRAP_CLANG }}
+        run: |
+          set -euo pipefail
+          if [ -n "$WRAP_CLANG" ]; then export CALX_CC="$WRAP_CLANG"; fi
+          bash .github/actions/retry-test-shard.sh calx tools/run_inline_tests.calx
 
   release-build-windows:
     name: Build release (windows-latest)
     needs: plan
-    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci')) && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') }}
+    if: ${{ needs.plan.outputs.main_push_skip != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci')) && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') }}
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -2213,6 +2244,7 @@ jobs:
           export CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" CALCITE_SAVE_REPLAY_BIN="$save_bin"
           ./build/ci-bin/lockstep
           ./build/ci-bin/lockstep --terrain
+          CALX_LEAKS=1 ./build/ci-bin/lockstep --portal-riders
 
       - name: Stop signals check
         if: needs.release-build-linux.outputs.run_signals == 'true'
@@ -2313,6 +2345,7 @@ jobs:
           export CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" CALCITE_SAVE_REPLAY_BIN="$save_bin"
           ./build/ci-bin/lockstep.exe
           ./build/ci-bin/lockstep.exe --terrain
+          CALX_LEAKS=1 ./build/ci-bin/lockstep.exe --portal-riders
 
       - name: Stop signals check
         if: needs.release-build-windows.outputs.inline_release != 'true' && needs.release-build-windows.outputs.run_signals == 'true'
@@ -2345,8 +2378,13 @@ jobs:
       actions: read
       pull-requests: read
     steps:
+      - name: Report no-op main push
+        if: needs.plan.outputs.main_push_skip == 'true'
+        run: echo "Rig plan requires no game checks for this push."
+
       - name: Verify rig workflow result
         id: verify
+        if: needs.plan.outputs.main_push_skip != 'true'
         env:
           LINUX_RESULT: ${{ needs.release-build-linux.result }}
           INLINE_REQUIRED: ${{ needs.plan.outputs.inline_sources }}
@@ -2400,20 +2438,20 @@ jobs:
           fi
 
       - uses: actions/checkout@v4
-        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        if: always() && !cancelled() && needs.plan.outputs.main_push_skip != 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         with:
           path: calcite
 
       - uses: actions/cache@v4
         id: ci-red-main-cache
-        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        if: always() && !cancelled() && needs.plan.outputs.main_push_skip != 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         continue-on-error: true
         with:
           path: calcite/build/ci-red-main
           key: ci-red-main-bin-v2-linux-${{ hashFiles('calcite/calx.toml', 'calcite/tools/ci_red_main.calx', 'calcite/tools/repo.calx', 'calcite/.github/workflows/rig.yml') }}
 
       - name: Build ci-red-main binary
-        if: always() && !cancelled() && steps.ci-red-main-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        if: always() && !cancelled() && needs.plan.outputs.main_push_skip != 'true' && steps.ci-red-main-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         continue-on-error: true
         working-directory: calcite
         env:
@@ -2460,7 +2498,7 @@ jobs:
           fi
 
       - name: Report main release status
-        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        if: always() && !cancelled() && needs.plan.outputs.main_push_skip != 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         continue-on-error: true
         working-directory: calcite
         env:
