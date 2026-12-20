@@ -20,6 +20,7 @@ import std.zlib.{Error as ZipError, Format, compress_into as zlib_compress, deco
 import world.pos.{ChunkPos}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+extern "C" fn memset(to: *u8, val: i32, n: usize) -> *u8
 
 @inline
 fn host_is_le() -> bool {
@@ -49,6 +50,8 @@ const EXTERNAL_FLAG: u8 = 128
 // The most a chunk's bytes may inflate to: 32 MiB, far beyond a real chunk and the same limit
 // its rests have, so a small compressed stream can't expand to fill memory.
 const INFLATE_LIMIT: usize = 33554432
+// Maximum capacity kept in `RegionFile.staging` after a batch write so huge batches don't pin RSS.
+const STAGING_KEEP_MAX: usize = 2097152
 
 /// How a chunk's bytes are compressed, vanilla's `RegionFileVersion`, which server.properties
 /// picks by `region-file-compression`.
@@ -177,7 +180,11 @@ pub fn empty_stream(bytes: List<u8>) -> bool {
                 let adler_empty = bytes[n - 4] == 0u8 and bytes[n - 3] == 0u8 and bytes[n - 2] == 0u8 and bytes[n - 1] == 1u8
                 let has_dict = (bytes[6] & 0x20u8) != 0u8
                 let btype = bytes[7] & 6u8
-                let maybe_empty_start = has_dict or btype == 4u8 or
+                // Dynamic Huffman (`btype == 4u8`) is emitted for ~100% of real chunks and cannot be
+                // distinguished from empty by the start byte alone; RFC 1950 guarantees an empty
+                // zlib stream has Adler-32 == 1, so skip decompression when non-1 without a dict.
+                // Keep stored/fixed-empty checks so valid empty streams with trailing bytes pass.
+                let maybe_empty_start = has_dict or
                     (btype == 2u8 and (bytes[8] & 3u8) == 0u8) or
                     (btype == 0u8 and bytes[8] == 0u8 and bytes[9] == 0u8 and bytes[10] == 0xFFu8 and bytes[11] == 0xFFu8)
                 if not adler_empty and not maybe_empty_start {
@@ -196,7 +203,9 @@ pub fn empty_stream(bytes: List<u8>) -> bool {
                 let isize_zero = bytes[n - 4] == 0u8 and bytes[n - 3] == 0u8 and bytes[n - 2] == 0u8 and bytes[n - 1] == 0u8
                 let has_extra = (bytes[8] & 0x1Eu8) != 0u8
                 let btype = bytes[15] & 6u8
-                let maybe_empty_start = has_extra or btype == 4u8 or
+                // Skip decompression for non-zero ISIZE dynamic-Huffman gzip streams while keeping
+                // header-extra and stored/fixed-empty checks for trailing-byte compatibility.
+                let maybe_empty_start = has_extra or
                     (btype == 2u8 and (bytes[16] & 3u8) == 0u8) or
                     (btype == 0u8 and bytes[16] == 0u8 and bytes[17] == 0u8 and bytes[18] == 0xFFu8 and bytes[19] == 0xFFu8)
                 if not isize_zero and not maybe_empty_start {
@@ -595,11 +604,24 @@ pub struct RegionFile {
     external_scanned: bool = false
     // Reusable 8 KiB header part so `write_header` allocates once per region file.
     header_parts: List<(u64, List<u8>)>? = none
+    // Reusable staging buffer for coalescing contiguous sector-padded chunk writes
+    // (loaned from `RegionStorage` during a batch so only one buffer is retained across open files).
+    staging: List<u8>? = none
     // Lowest word index in `used` that might contain a free sector bit.
     first_free_word: usize = 0
 }
 
 impl RegionFile {
+    /// Takes any cached staging buffer out of this file (used by `RegionStorage` to share one buffer).
+    pub fn take_staging(mut self) -> List<u8>? {
+        return self.staging.take()
+    }
+
+    /// Loans a reusable staging buffer to this file for a pending write batch.
+    pub fn set_staging(mut self, buf: own List<u8>?) {
+        self.staging = buf
+    }
+
     /// The region file at `path`, in `folder`, where its chunks that have files of their own
     /// are, as vanilla's constructor reads it: the header, with each chunk whose place can't be
     /// right dropped, as `lines` says. A file that isn't there is made, empty, as vanilla's
@@ -607,9 +629,15 @@ impl RegionFile {
     pub fn open(path: String, folder: String, lines: mut List<Entry>) -> RegionFile ! FsError {
         var region = RegionFile { path: path.copy(), folder: folder.copy(), offsets: [0; 1024], timestamps: [0; 1024], used: [], size: 0 }
         region.take(0, 2)
-        let existed = is_file(path)
         region.file = some(try open(path))
-        if not existed {
+        let fsize = match region.file_size() {
+            ok(n) => n,
+            err(e) => {
+                region.let_go()
+                fail e
+            },
+        }
+        if fsize == 0 {
             return region
         }
         // Nothing closes a file let go of, so one that fails here is closed first.
@@ -631,13 +659,7 @@ impl RegionFile {
         while header.len() < HEADER {
             header.push(0)
         }
-        region.size = match region.file_size() {
-            ok(n) => n,
-            err(e) => {
-                region.let_go()
-                fail e
-            },
-        }
+        region.size = fsize
         for i in 0..1024usize {
             region.offsets[i] = int_at(header, i * 4)
             region.timestamps[i] = int_at(header, 4096 + i * 4)
@@ -789,9 +811,18 @@ impl RegionFile {
 
     fn write_pending(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
         self.ensure_external_files()
-        var parts: List<(u64, List<u8>)> = []
+        var raw_off = List<u64>()
+        var raw_padded = List<usize>()
+        var raw_data = List<List<u8>?>()
+        var order = List<usize>()
+        let n_pending = pending.len()
+        raw_off.reserve(n_pending)
+        raw_padded.reserve(n_pending)
+        raw_data.reserve(n_pending)
+        order.reserve(n_pending)
         var freed: List<i32> = []
         var gone: List<(usize, String)> = []
+        let old_size = self.size
         var moved: List<(String, String)> = []
         while let item = pending.pop() {
             let (pos, data) = item
@@ -828,11 +859,21 @@ impl RegionFile {
                 self.set_external(i)
                 moved.push((temporary, external))
                 let stub: List<u8> = [0, 0, 0, 1, data[4] | EXTERNAL_FLAG]
-                parts.push((u64.wrap(i64(at) * SECTOR), stub))
+                let padded_len = usize.wrap(SECTOR)
+                let off = u64.wrap(i64(at) * SECTOR)
+                order.push(raw_off.len())
+                raw_off.push(off)
+                raw_padded.push(padded_len)
+                raw_data.push(some(stub))
                 self.grow(i64(at) * SECTOR + 5)
             } else {
                 at = self.allocate(i32.wrap(count))
-                parts.push((u64.wrap(i64(at) * SECTOR), data))
+                let padded_len = usize.wrap(count * SECTOR)
+                let off = u64.wrap(i64(at) * SECTOR)
+                order.push(raw_off.len())
+                raw_off.push(off)
+                raw_padded.push(padded_len)
+                raw_data.push(some(data))
                 self.grow(i64(at) * SECTOR + i64.wrap(dlen))
                 if self.has_external(i) {
                     gone.push((i, self.external_path(pos)))
@@ -844,8 +885,97 @@ impl RegionFile {
                 freed.push(old)
             }
         }
+        order.sort_by(|a, b| raw_off[a].cmp(raw_off[b]))
+        let old_end = u64.wrap(old_size)
+        var parts: List<(u64, List<u8>)> = []
+        var used_staging = false
+        var staging_part_idx: usize = 0
+        var ri: usize = 0
+        let total_items = order.len()
+        while ri < total_items {
+            let first_idx = order[ri]
+            let run_start = raw_off[first_idx]
+            if run_start < old_end {
+                // Reused interior sector: write exact payload bytes without zeroing trailing bytes
+                // inside the sector so disk bytes match vanilla and `written_into` verbatim.
+                parts.push((run_start, raw_data[first_idx].take()!))
+                ri += 1usize
+                continue
+            }
+            var run_end = run_start + u64(raw_padded[first_idx])
+            var run_bytes = raw_padded[first_idx]
+            var rj = ri + 1usize
+            while rj < total_items {
+                let nxt_idx = order[rj]
+                let nxt_off = raw_off[nxt_idx]
+                if nxt_off != run_end {
+                    break
+                }
+                let nxt_pad = raw_padded[nxt_idx]
+                run_end += u64(nxt_pad)
+                run_bytes += nxt_pad
+                rj += 1usize
+            }
+            if rj == ri + 1usize {
+                parts.push((run_start, raw_data[first_idx].take()!))
+                ri = rj
+                continue
+            }
+            var buf = if not used_staging {
+                used_staging = true
+                staging_part_idx = parts.len()
+                if let cached = self.staging.take() {
+                    var b = cached
+                    b.clear()
+                    b
+                } else {
+                    List<u8>()
+                }
+            } else {
+                List<u8>()
+            }
+            buf.reserve(run_bytes)
+            var cur: usize = 0
+            for rk in ri..rj {
+                let idx = order[rk]
+                let pad_len = raw_padded[idx]
+                let chunk = raw_data[idx].take()!
+                let dlen = chunk.len()
+                unsafe {
+                    let dst = buf.as_mut_ptr().add(cur)
+                    if dlen > 0 {
+                        _ = memcpy(dst, chunk.as_ptr(), dlen)
+                    }
+                    if pad_len > dlen {
+                        _ = memset(dst.add(dlen), 0, pad_len - dlen)
+                    }
+                }
+                cur += pad_len
+            }
+            unsafe {
+                buf.set_len(cur)
+            }
+            self.grow(i64.wrap(run_end))
+            parts.push((run_start, buf))
+            ri = rj
+        }
         self.pad(mut parts)
-        try self.write_at(parts, sync)
+        var write_err: FsError? = none
+        match self.write_at(parts, sync) {
+            ok => {},
+            err(e) => write_err = some(e),
+        }
+        if used_staging and staging_part_idx < parts.len() {
+            let kept = parts.swap_remove(staging_part_idx).1
+            if kept.len() <= STAGING_KEEP_MAX {
+                var reuse = kept
+                reuse.clear()
+                self.staging = some(reuse)
+            }
+        }
+        if let e = write_err {
+            fail e
+        }
         try self.write_header(sync)
         for (temporary, external) in moved {
             if sync {

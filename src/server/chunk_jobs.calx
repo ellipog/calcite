@@ -57,7 +57,7 @@ import std.fs.{make_dir_all, read_text, separator, write}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, StructureIndex, Upgrade, join_chunk_sections, this_version}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
 import storage.section_delta.{SectionState, read_section_state}
@@ -119,6 +119,9 @@ const WRITE_BATCH: usize = 128
 /// it writes them whatever is asked (CAL-1750).
 pub const WRITE_WAIT_NS: u64 = 1000000000
 pub const WRITE_HELD_BYTES: usize = 64 * 1024 * 1024
+pub const WRITE_HELD_BYTES_BULK: usize = 16 * 1024 * 1024
+pub const WRITE_BULK_WAIT_NS: u64 = 250000000
+pub const WRITE_BULK_REGION_MIN: usize = 256
 /// During a clean stop (`close_asked`), the IO thread overlaps writing full regions with saver
 /// encoding once this many ready writes or bytes accumulate (CAL-1791).
 pub const CLOSE_WRITE_BATCH: usize = WRITE_BATCH * 2
@@ -182,6 +185,8 @@ pub struct PendingWrites {
     // The chunks that may go with when each became ready, their bytes, and the oldest ready time.
     ready: Map<i64, u64> = Map<i64, u64>()
     ready_byte_count: usize = 0
+    region_ready: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    max_reg_ready: usize = 0
     since: u64? = none
     // With the rescue journal: whether writes wait for it, the game time its batches are on the
     // disk up to, and each chunk's game time its batches must reach before it's written.
@@ -233,6 +238,11 @@ impl PendingWrites {
 
     pub fn ready_bytes(self) -> usize {
         return self.ready_byte_count
+    }
+
+    /// Returns the maximum number of ready writes belonging to any single region in O(1).
+    pub fn max_region_ready(self) -> usize {
+        return self.max_reg_ready
     }
 
     /// Since when the oldest held that may go has waited, `none` where none may.
@@ -422,6 +432,8 @@ impl PendingWrites {
         self.total_bytes = 0
         self.ready.clear()
         self.ready_byte_count = 0
+        self.region_ready.clear()
+        self.max_reg_ready = 0
         self.since = none
         return (all, gens)
     }
@@ -518,6 +530,9 @@ impl PendingWrites {
                 wait.push(w)
             }
         }
+        let taken_rkey = chunk_key(region_x, region_z)
+        _ = self.region_ready.remove(taken_rkey)
+        self.refresh_max_reg_ready()
         go.reverse()
         gens.reverse()
         wait.reverse()
@@ -549,6 +564,7 @@ impl PendingWrites {
                 _ = self.need.remove(key)
                 if self.ready.remove(key) != none {
                     self.ready_byte_count -= byte_count(w.1)
+                    self.dec_region_ready(key)
                 }
                 gens.push(self.gens.remove(key) ?? 0)
                 go.push(w)
@@ -588,12 +604,41 @@ impl PendingWrites {
         }
         self.ready.insert(key, now)
         self.ready_byte_count += size
+        let rkey = chunk_key(i32.wrap(key) >> 5, i32.wrap(key >> 32) >> 5)
+        let rc = (self.region_ready.get(rkey) ?? 0usize) + 1usize
+        self.region_ready.insert(rkey, rc)
+        if rc > self.max_reg_ready {
+            self.max_reg_ready = rc
+        }
         match self.since {
             none => self.since = some(now),
             some(prev) => if now < prev {
                 self.since = some(now)
             },
         }
+    }
+
+    fn dec_region_ready(mut self, key: i64) {
+        let rkey = chunk_key(i32.wrap(key) >> 5, i32.wrap(key >> 32) >> 5)
+        let old = self.region_ready.get(rkey) ?? 0usize
+        if old <= 1usize {
+            _ = self.region_ready.remove(rkey)
+        } else {
+            self.region_ready.insert(rkey, old - 1usize)
+        }
+        if old == self.max_reg_ready {
+            self.refresh_max_reg_ready()
+        }
+    }
+
+    fn refresh_max_reg_ready(mut self) {
+        var best: usize = 0usize
+        for (_, c) in self.region_ready {
+            if c > best {
+                best = c
+            }
+        }
+        self.max_reg_ready = best
     }
 
     // `key`, its `size` bytes held, no longer counted among those that may go.
@@ -603,6 +648,7 @@ impl PendingWrites {
         }
         let removed = self.ready.remove(key)
         self.ready_byte_count -= size
+        self.dec_region_ready(key)
         if self.ready.is_empty() {
             self.since = none
         } else if removed == self.since {
@@ -630,6 +676,8 @@ impl PendingWrites {
         self.total_bytes = 0
         self.ready.clear()
         self.ready_byte_count = 0
+        self.region_ready.clear()
+        self.max_reg_ready = 0
         self.since = none
         for i in 0..self.list.len() {
             let key = chunk_key(self.list[i].0.x, self.list[i].0.z)
@@ -664,7 +712,7 @@ const TERRAIN_BATCH: usize = 4
 const CELL_SHIFT: i32 = 4
 const REACH: i32 = 10
 const RECENT: usize = 512
-const RECENT_BULK: usize = 2048
+const RECENT_BULK: usize = 1536
 const RECENT_NANOS: u64 = 3000000000
 // The most chunks kept as read again, a few at most.
 const MOST_REREAD: usize = 1024
@@ -673,7 +721,7 @@ const MOST_DROPPED: usize = 1024
 const CHECK_EVERY: usize = 256
 const CHECK_EVERY_BULK: usize = 512
 const MOST_FAR: usize = 512
-const MOST_FAR_BULK: usize = 2048
+const MOST_FAR_BULK: usize = 1536
 // Base active-wants window inside `Scheduler` for low-worker flight; scales with `s.workers`
 // during high-core pregen while bounding `Scheduler.protos` RAM during sustained flight.
 const MAX_SCHED_ACTIVE: usize = 64
@@ -1161,7 +1209,7 @@ fn decorated_saved_with_lut(context: ChunkContext, light: LightStates, p: own Pa
 /// lit. Its read is this version's, as the server saved it; any other's light isn't taken.
 pub fn with_read_light(pos: ChunkPos, saved: own SavedChunk, read: ChunkRead, context: ChunkContext) -> SavedChunk {
     var out = saved
-    if not out.init_only {
+    if out.lighted {
         return out
     }
     let ChunkRead.Stored(stored) = read else return out
@@ -2056,9 +2104,9 @@ fn parse_cpu_list(text: String) -> List<u64> {
     return mask
 }
 
-/// Lowers the calling background worker thread's scheduling priority on Linux (`nice +5`) so
-/// coordinator, IO, light, and saver threads are not preempted by worldgen workers. No-op elsewhere.
-pub fn set_bg_worker_priority() {
+/// Lowers the calling background worker thread's scheduling priority on Linux (`nice +level`) so
+/// coordinator, IO, light, and saver threads are not preempted by heavy background work. No-op elsewhere.
+pub fn set_bg_worker_priority(level: i32 = 5) {
     if os() != "linux" {
         return
     }
@@ -2072,12 +2120,63 @@ pub fn set_bg_worker_priority() {
             return
         }
         let setpriority = sym.to_fn<extern "C" fn(i32, u32, i32) -> i32>()
-        _ = setpriority(0, 0u32, 5)
+        _ = setpriority(0, 0u32, level)
+    }
+}
+
+/// Hook called at startup before coordinator threads pin themselves. Because Calx has no mutable
+/// module globals, `pin_coordinator_pcore()` never narrows the main thread (`gettid() == getpid()`)
+/// and `restore_full_affinity()` reads the main thread's unpinned affinity mask via `getpid()`.
+pub fn init_affinity_masks() {}
+
+/// Restores the calling worker thread's CPU affinity mask to the main thread's unpinned process
+/// mask on Linux so workers spawned by a P-core-pinned coordinator can run across all allowed CPUs.
+/// No-op elsewhere.
+pub fn restore_full_affinity() {
+    if os() != "linux" {
+        return
+    }
+    unsafe {
+        let libc = match CLibrary.open(String("libc.so.6")) {
+            ok(lib) => lib,
+            err(_) => return,
+        }
+        let pid_sym = libc.symbol(String("getpid"))
+        let get_sym = libc.symbol(String("sched_getaffinity"))
+        let set_sym = libc.symbol(String("sched_setaffinity"))
+        if pid_sym.is_null() or get_sym.is_null() or set_sym.is_null() {
+            return
+        }
+        let getpid = pid_sym.to_fn<extern "C" fn() -> i32>()
+        let sched_getaffinity = get_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
+        let sched_setaffinity = set_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
+        var full: List<u64> = [0u64; 16]
+        if sched_getaffinity(getpid(), 128usize, full.as_mut_ptr().cast<u8>()) != 0 {
+            return
+        }
+        var cur: List<u64> = [0u64; 16]
+        if sched_getaffinity(0, 128usize, cur.as_mut_ptr().cast<u8>()) != 0 {
+            return
+        }
+        var any_full = false
+        var changed = false
+        for i in 0usize..16usize {
+            if full[i] != 0u64 {
+                any_full = true
+            }
+            if full[i] != cur[i] {
+                changed = true
+            }
+        }
+        if any_full and changed {
+            _ = sched_setaffinity(0, 128usize, full.as_mut_ptr().cast<u8>())
+        }
     }
 }
 
 /// Pins the calling coordinator thread to the intersection of `/sys/devices/cpu_core/cpus` and
-/// its current affinity mask on Linux without ever widening a `taskset`/cgroup mask. No-op elsewhere.
+/// its current affinity mask on Linux without ever widening a `taskset`/cgroup mask or narrowing
+/// the main thread (`gettid() == getpid()`). No-op elsewhere.
 pub fn pin_coordinator_pcore() {
     if os() != "linux" {
         return
@@ -2100,6 +2199,16 @@ pub fn pin_coordinator_pcore() {
         let libc = match CLibrary.open(String("libc.so.6")) {
             ok(lib) => lib,
             err(_) => return,
+        }
+        let pid_sym = libc.symbol(String("getpid"))
+        let tid_sym = libc.symbol(String("gettid"))
+        if pid_sym.is_null() or tid_sym.is_null() {
+            return
+        }
+        let getpid = pid_sym.to_fn<extern "C" fn() -> i32>()
+        let gettid = tid_sym.to_fn<extern "C" fn() -> i32>()
+        if gettid() == getpid() {
+            return
         }
         let get_sym = libc.symbol(String("sched_getaffinity"))
         let set_sym = libc.symbol(String("sched_setaffinity"))
@@ -2152,6 +2261,7 @@ struct IoThread {
     empty_chunk: Shared<Chunk>? = none
     bulk: bool = false
     depth_tx: Sender<IoDepth>? = none
+    has_gen: bool = false
 }
 
 // What the IO thread keeps as it goes.
@@ -2176,6 +2286,7 @@ pub struct IoState {
     recent_order: Deque<i64> = Deque<i64>()
     recent_proto: Map<i64, Tag?> = Map<i64, Tag?>()
     recent_proto_order: Deque<i64> = Deque<i64>()
+    recent_full_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     light_states: LightStates? = none
     // What's held to write, so a read of one of them reads the bytes held and a read of another
     // doesn't wait for them (D258), with the rescue journal's gate (CAL-1040, CAL-1750).
@@ -2244,6 +2355,7 @@ pub struct IoState {
     pub inbox_reads: usize = 0
     depth_tx: Sender<IoDepth>? = none
     bulk: bool = false
+    has_gen: bool = false
     last_depth_bucket: usize = 0
     began: Instant
 }
@@ -2260,7 +2372,7 @@ impl Task for IoThread {
         thread_name("Chunk IO")
         pin_coordinator_pcore()
         var asks = self.asks
-        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, release_on_close: self.release_on_close, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed, depth_tx: self.depth_tx, bulk: self.bulk, began: unsafe { Instant.now() } }
+        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, release_on_close: self.release_on_close, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed, depth_tx: self.depth_tx, bulk: self.bulk, has_gen: self.has_gen, began: unsafe { Instant.now() } }
         while step_io(mut s, mut asks, true) {
             if s.release_on_close and s.closed { break }
         }
@@ -2333,19 +2445,35 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     if got == none {
         if not s.sealed and not s.close_asked and s.writes.ready_len() > 0 {
             if not s.deterministic_saves {
-                s.write_ready()
-                return true
-            }
-            let left = SAVE_POINT_WAIT_NS.saturating_sub(s.writes.waited(s.now_ns()) ?? 0)
-            if left == 0 {
-                s.write_save_point()
-                return true
-            }
-            if not wait_for_ask { return false }
-            got = unsafe { asks.wait_for(left) }
-            if got == none {
-                s.write_save_point()
-                return true
+                if s.bulk and not s.read_waiting() and s.flushes.is_empty() and not s.writes_first() {
+                    let left = WRITE_BULK_WAIT_NS.saturating_sub(s.writes.waited(s.now_ns()) ?? 0)
+                    if left > 0 {
+                        if not wait_for_ask { return false }
+                        got = unsafe { asks.wait_for(left) }
+                        if got == none {
+                            s.write_ready()
+                            return true
+                        }
+                    } else {
+                        s.write_ready()
+                        return true
+                    }
+                } else {
+                    s.write_ready()
+                    return true
+                }
+            } else {
+                let left = SAVE_POINT_WAIT_NS.saturating_sub(s.writes.waited(s.now_ns()) ?? 0)
+                if left == 0 {
+                    s.write_save_point()
+                    return true
+                }
+                if not wait_for_ask { return false }
+                got = unsafe { asks.wait_for(left) }
+                if got == none {
+                    s.write_save_point()
+                    return true
+                }
             }
         }
         if not wait_for_ask {
@@ -2370,6 +2498,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.recent_order.clear()
             s.recent_proto.clear()
             s.recent_proto_order.clear()
+            s.recent_full_keys.clear()
             s.seal(to)
         },
         Ask.Unseal => {},
@@ -2391,7 +2520,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.ReadDone => {
             s.readers_out -= 1
-            if s.readers_out == 7 or s.readers_out == 0 {
+            if s.readers_out == 0 or s.readers_out == 3 or s.readers_out == 7 or s.readers_out == 11 {
                 s.send_depth()
             }
         },
@@ -2406,6 +2535,8 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             let key = chunk_key(pos.x, pos.z)
             _ = s.recent.remove(key)
             _ = s.recent_proto.remove(key)
+            s.recent_full_keys.remove(key)
+            s.gen.send(GenIn.TouchRegion(chunk_key(pos.x >> 5, pos.z >> 5)))
             s.write_gen(pos, some(bytes), 0)
             if let (_, pgen) = s.latest_park.remove(key) {
                 s.gen.send(GenIn.Superseded(key, pgen, false))
@@ -2413,6 +2544,12 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Bulk(active) => {
             s.bulk = active
+            if not active {
+                s.recent_full_keys.clear()
+                if not s.closed and not s.sealed and s.writes.ready_len() > 0 {
+                    s.write_ready()
+                }
+            }
         },
         Ask.Save(pos, whole, light) => {
             if not s.closed {
@@ -2426,9 +2563,43 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 if whole.part_way != none or whole.init_only {
                     s.parking.insert(key)
                     _ = s.recent.remove(key)
+                    s.recent_full_keys.remove(key)
                 } else {
                     s.parking.remove(key)
-                    if s.cache_recent and not whole.spawn_due and whole.upgrade == none {
+                    if s.bulk and s.cache_recent and not whole.spawn_due and whole.upgrade == none and not s.kept.contains(key) {
+                        var any_p = false
+                        for held in whole.rest.structure_index().starts {
+                            if not held.pieces.is_empty() {
+                                any_p = true
+                                break
+                            }
+                        }
+                        if not any_p {
+                            if s.recent_full_keys.len() >= 16384usize {
+                                s.recent_full_keys.clear()
+                            }
+                            s.recent_full_keys.insert(key)
+                            if s.empty_chunk != none {
+                                var any_poi = false
+                                let sc = whole.chunk.value.section_count()
+                                for si in 0..sc {
+                                    if whole.chunk.value.section_may_have_pois(si) {
+                                        any_poi = true
+                                        break
+                                    }
+                                }
+                                if not any_poi {
+                                    let st_tag = starts_of(whole.rest.unpack().structures)
+                                    cache_recent_proto(mut s, key, st_tag)
+                                }
+                            }
+                        } else {
+                            s.recent_full_keys.remove(key)
+                        }
+                    } else {
+                        s.recent_full_keys.remove(key)
+                    }
+                    if s.cache_recent and not s.bulk and not whole.spawn_due and whole.upgrade == none {
                         let shared_light: Shared<LightData>? = match light {
                             some(l) => some(Shared(l)),
                             none => none,
@@ -2461,15 +2632,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                                             }
                                             if not any_p {
                                                 let st_tag = if evicted.starts_computed { evicted.starts } else { starts_of(evicted.rest.unpack().structures) }
-                                                let p_existed = s.recent_proto.contains(old_k)
-                                                s.recent_proto.insert(old_k, st_tag)
-                                                if not p_existed {
-                                                    s.recent_proto_order.push_last(old_k)
-                                                    while s.recent_proto.len() > RECENT_PROTO_MAX {
-                                                        let pk = s.recent_proto_order.pop_first() else break
-                                                        _ = s.recent_proto.remove(pk)
-                                                    }
-                                                }
+                                                cache_recent_proto(mut s, old_k, st_tag)
                                             }
                                         }
                                     }
@@ -2498,6 +2661,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if not s.closed {
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
+                s.recent_full_keys.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.update_save_pressure()
                 s.parking.insert(key)
@@ -2513,6 +2677,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if not s.closed {
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
+                s.recent_full_keys.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.update_save_pressure()
                 s.parking.insert(key)
@@ -2528,6 +2693,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if not s.closed {
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
+                s.recent_full_keys.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.update_save_pressure()
                 s.parking.insert(key)
@@ -2571,6 +2737,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                     s.gen.send(GenIn.Superseded(key, gen, not s.writes.has(key)))
                 }
             } else if n > hi {
+                if gen == 0 {
+                    s.recent_full_keys.remove(key)
+                }
                 if let (ig, _) = save {
                     s.record_failed(key, ig)
                 }
@@ -2624,6 +2793,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.recent_order = Deque<i64>()
             s.recent_proto = Map<i64, Tag?>()
             s.recent_proto_order = Deque<i64>()
+            s.recent_full_keys = OpenHashSet<i64>()
             if s.inbox.is_empty() {
                 s.inbox = Deque<Ask>()
             }
@@ -2643,6 +2813,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.recent_order.clear()
             s.recent_proto.clear()
             s.recent_proto_order.clear()
+            s.recent_full_keys.clear()
             if s.encoding.is_empty() {
                 s.close()
             } else {
@@ -2811,8 +2982,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             // What finding it logs isn't logged: the server's own ask of the region's
             // file logs it.
             var logged = List<Entry>()
-            let presence = s.storage.presence(region, mut logged)
+            var presence = s.storage.presence(region, mut logged)
             s.tell_late(mut logged)
+            s.overlay_presence(region, mut presence)
             s.gen.send(GenIn.Presence(chunk_key(region.x, region.z), presence))
         },
         Ask.Peek(pos) => s.peek(pos),
@@ -2893,6 +3065,19 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     return true
 }
 
+fn cache_recent_proto(s: mut IoState, key: i64, st_tag: own Tag?) {
+    let cap = if s.bulk { 2048usize } else { RECENT_PROTO_MAX }
+    let p_existed = s.recent_proto.contains(key)
+    s.recent_proto.insert(key, st_tag)
+    if not p_existed {
+        s.recent_proto_order.push_last(key)
+        while s.recent_proto.len() > cap {
+            let pk = s.recent_proto_order.pop_first() else break
+            _ = s.recent_proto.remove(pk)
+        }
+    }
+}
+
 impl IoState {
     fn send_depth(mut self) {
         let enc = self.encoding.len()
@@ -2913,7 +3098,7 @@ impl IoState {
 
     fn send_reader(mut self, work: own Work) {
         self.readers_out += 1
-        if self.readers_out == 8 or self.readers_out == 1 {
+        if self.readers_out == 1 or self.readers_out == 4 or self.readers_out == 8 or self.readers_out == 12 {
             self.send_depth()
         }
         self.work.send(work)
@@ -3095,6 +3280,18 @@ impl IoState {
         if self.close_asked {
             return ready >= CLOSE_WRITE_BATCH or self.writes.ready_bytes() >= CLOSE_WRITE_BYTES
         }
+        if self.bulk {
+            let bytes = self.writes.ready_bytes()
+            if bytes >= WRITE_HELD_BYTES_BULK {
+                return true
+            }
+            if not self.read_waiting() and self.flushes.is_empty() {
+                if (self.writes.waited(self.now_ns()) ?? 0) >= WRITE_BULK_WAIT_NS {
+                    return true
+                }
+                return self.writes.max_region_ready() >= WRITE_BULK_REGION_MIN
+            }
+        }
         let gated = self.writes.gated()
         let waiting = self.read_waiting()
         let waited: u64? = if gated or waiting { self.writes.waited(self.now_ns()) } else { none }
@@ -3131,18 +3328,31 @@ impl IoState {
     }
 
     fn overlay_presence(self, region: ChunkPos, presence: mut List<u64>) {
-        if self.writes.is_empty() {
-            return
+        if not self.writes.is_empty() {
+            for (pos, bytes) in self.writes.list {
+                if (pos.x >> 5) == region.x and (pos.z >> 5) == region.z {
+                    let idx = (pos.x & 31) + ((pos.z & 31) << 5)
+                    let word = usize.wrap(idx >> 6)
+                    let bit = 1u64 << u64.wrap(idx & 63)
+                    if bytes != none {
+                        presence[word] |= bit
+                    } else {
+                        presence[word] &= bit ^ 0xFFFFFFFFFFFFFFFFu64
+                    }
+                }
+            }
         }
-        for (pos, bytes) in self.writes.list {
-            if (pos.x >> 5) == region.x and (pos.z >> 5) == region.z {
-                let idx = (pos.x & 31) + ((pos.z & 31) << 5)
-                let word = usize.wrap(idx >> 6)
-                let bit = 1u64 << u64.wrap(idx & 63)
-                if bytes != none {
-                    presence[word] |= bit
-                } else {
-                    presence[word] &= bit ^ 0xFFFFFFFFFFFFFFFFu64
+        if not self.encoding.is_empty() {
+            for (key, cnt) in self.encoding {
+                if cnt > 0 {
+                    let cx = i32.wrap(key)
+                    let cz = i32.wrap(key >> 32)
+                    if (cx >> 5) == region.x and (cz >> 5) == region.z {
+                        let idx = (cx & 31) + ((cz & 31) << 5)
+                        let word = usize.wrap(idx >> 6)
+                        let bit = 1u64 << u64.wrap(idx & 63)
+                        presence[word] |= bit
+                    }
                 }
             }
         }
@@ -3157,6 +3367,7 @@ impl IoState {
         _ = self.failed_writes.remove(key)
         _ = self.write_gens.remove(key)
         self.parking.remove(key)
+        self.recent_full_keys.remove(key)
         _ = self.latest_park.remove(key)
         self.writes.remove(key, self.now_ns())
         self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
@@ -3333,7 +3544,7 @@ impl IoState {
             }
             return
         }
-        if not self.writes.gated() and not self.read_waiting() {
+        if not self.writes.gated() and not self.read_waiting() and not self.bulk {
             self.write_out()
             return
         }
@@ -3473,6 +3684,16 @@ impl IoState {
     // among it: a read of another doesn't wait for the writes (D258).
     fn read(mut self, pos: ChunkPos, seq: u64) {
         if let mem = self.pending_stored(pos) {
+            if seq > 0 {
+                match mem {
+                    ChunkRead.Absent => {
+                        self.gen.send(GenIn.Make(GenWork { pos: pos, io: List<Entry>(), read: ChunkRead.Absent, made: List<Entry>(), ask_seq: seq }))
+                        return
+                    },
+                    other => self.send_reader(Work.Read(pos, seq, List<Entry>(), other)),
+                }
+                return
+            }
             self.send_reader(Work.Read(pos, seq, List<Entry>(), mem))
             return
         }
@@ -3480,21 +3701,49 @@ impl IoState {
         let read = self.storage.read_chunk(pos, mut logged)
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
+        if seq > 0 {
+            match read {
+                ChunkRead.Absent => {
+                    self.gen.send(GenIn.Make(GenWork { pos: pos, io: lines, read: ChunkRead.Absent, made: List<Entry>(), ask_seq: seq }))
+                    return
+                },
+                other => self.send_reader(Work.Read(pos, seq, lines, other)),
+            }
+            return
+        }
         self.send_reader(Work.Read(pos, seq, lines, read))
+    }
+
+    fn send_proto_read(mut self, pos: ChunkPos, lines: own List<Entry>, read: own ChunkRead, starts: bool) {
+        match read {
+            ChunkRead.Absent => {
+                if not starts {
+                    self.done.send(Done.Proto(pos, lines, ChunkRead.Absent, List<Entry>(), Proto()))
+                    self.waker.wake()
+                    return
+                }
+                if self.has_gen {
+                    self.gen.send(GenIn.Proto(ProtoWork { pos: pos, io: lines, read: ChunkRead.Absent, made: List<Entry>(), proto: Proto() }))
+                    return
+                }
+                self.send_reader(Work.Proto(pos, lines, ChunkRead.Absent, starts))
+            },
+            other => self.send_reader(Work.Proto(pos, lines, other, starts)),
+        }
     }
 
     // Reads the chunk at `pos` for a status before `FULL`, as `read` reads it, for a worker to
     // make a `Proto` of, its starts made where `starts` and it hasn't them (CAL-526).
     fn read_proto(mut self, pos: ChunkPos, starts: bool) {
         if let mem = self.pending_stored(pos) {
-            self.send_reader(Work.Proto(pos, List<Entry>(), mem, starts))
+            self.send_proto_read(pos, List<Entry>(), mem, starts)
             return
         }
         var logged = List<Entry>()
         let read = self.storage.read_chunk(pos, mut logged)
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
-        self.send_reader(Work.Proto(pos, lines, read, starts))
+        self.send_proto_read(pos, lines, read, starts)
     }
 
     fn read_proto_now(mut self, pos: ChunkPos, to: own Sender<Proto>) {
@@ -3515,7 +3764,7 @@ impl IoState {
     // it logs isn't logged, as the read the chunk's asked for logs it.
     fn peek(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
-        if self.recent.contains(key) or self.recent_proto.contains(key) {
+        if self.recent.contains(key) or self.recent_proto.contains(key) or (self.bulk and self.cache_recent and not self.parking.contains(key) and self.recent_full_keys.contains(key)) {
             self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none, none, 0))
             return
         }
@@ -3732,7 +3981,7 @@ impl IoState {
             Ask.FenceWorkers(_, _, _, _) | Ask.WorkerFenced(_) | Ask.ProbeRegistry(_, _) => {},
             Ask.ReadDone => {
                 self.readers_out -= 1
-                if self.readers_out == 7 or self.readers_out == 0 {
+                if self.readers_out == 0 or self.readers_out == 3 or self.readers_out == 7 or self.readers_out == 11 {
                     self.send_depth()
                 }
             },
@@ -3943,43 +4192,62 @@ fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     var write_keys = List<i64>()
     write_keys.reserve(writes.len())
-    var key_io_gen = Map<i64, u64>()
     for i in 0..writes.len() {
-        let key = chunk_key(writes[i].0.x, writes[i].0.z)
-        write_keys.push(key)
-        let ig = if i < io_gens.len() { io_gens[i] } else { 0u64 }
-        key_io_gen.insert(key, ig)
+        write_keys.push(chunk_key(writes[i].0.x, writes[i].0.z))
     }
     let result = storage.write_owned(writes, now, mut logged)
     late = take_late(mut logged)
-    var failed_reasons = Map<i64, String>()
-    for (pos, e) in result.failed {
-        let key = chunk_key(pos.x, pos.z)
-        failed_reasons.insert(key, "{e}")
-        let fg = key_io_gen.get(key) ?? 0
-        let g = if fg == 0 { 1u64 } else { fg }
-        if (failed_writes.get(key) ?? 0) < g {
-            failed_writes.insert(key, g)
-        }
-        logged.push(Entry.error("Failed to store chunk {at(pos)}: {e}"))
-        // `reportChunkSaveFailure` (CAL-507).
-        logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
-        report_chunk_io(report, "Chunk save failure", "java.io.IOException: {e}", [], pos, mut logged)
-    }
     var failed = List<(i64, u64, ParkFailure)>()
-    for i in 0..write_keys.len() {
-        let key = write_keys[i]
-        let g = if i < gens.len() { gens[i] } else { 0u64 }
-        if let why = failed_reasons.find(key) {
-            failed.push((key, g, ParkFailure.Store(why.copy())))
-        } else {
-            let wg = if i < io_gens.len() { io_gens[i] } else { 0u64 }
-            if let fg = failed_writes.get(key) {
-                if wg >= fg {
-                    _ = failed_writes.remove(key)
+    if result.failed.is_empty() {
+        keys.reserve(write_keys.len())
+        let clear_failed = not failed_writes.is_empty()
+        for i in 0..write_keys.len() {
+            let key = write_keys[i]
+            let g = if i < gens.len() { gens[i] } else { 0u64 }
+            if clear_failed {
+                let wg = if i < io_gens.len() { io_gens[i] } else { 0u64 }
+                if let fg = failed_writes.get(key) {
+                    if wg >= fg {
+                        _ = failed_writes.remove(key)
+                    }
                 }
             }
             keys.push((key, g))
+        }
+    } else {
+        var key_io_gen = Map<i64, u64>()
+        for i in 0..write_keys.len() {
+            let ig = if i < io_gens.len() { io_gens[i] } else { 0u64 }
+            key_io_gen.insert(write_keys[i], ig)
+        }
+        var failed_reasons = Map<i64, String>()
+        for (pos, e) in result.failed {
+            let key = chunk_key(pos.x, pos.z)
+            failed_reasons.insert(key, "{e}")
+            let fg = key_io_gen.get(key) ?? 0
+            let g = if fg == 0 { 1u64 } else { fg }
+            if (failed_writes.get(key) ?? 0) < g {
+                failed_writes.insert(key, g)
+            }
+            logged.push(Entry.error("Failed to store chunk {at(pos)}: {e}"))
+            // `reportChunkSaveFailure` (CAL-507).
+            logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
+            report_chunk_io(report, "Chunk save failure", "java.io.IOException: {e}", [], pos, mut logged)
+        }
+        for i in 0..write_keys.len() {
+            let key = write_keys[i]
+            let g = if i < gens.len() { gens[i] } else { 0u64 }
+            if let why = failed_reasons.find(key) {
+                failed.push((key, g, ParkFailure.Store(why.copy())))
+            } else {
+                let wg = if i < io_gens.len() { io_gens[i] } else { 0u64 }
+                if let fg = failed_writes.get(key) {
+                    if wg >= fg {
+                        _ = failed_writes.remove(key)
+                    }
+                }
+                keys.push((key, g))
+            }
         }
     }
     var lines = List<Entry>()
@@ -4003,11 +4271,16 @@ struct ChunkWorker {
     // Whether it encodes saves, not reads, for its name.
     saver: bool
     section_saves: bool = false
+    save_tables: Shared<SaveTables>? = none
 }
 
 impl Task for ChunkWorker {
     fn run(own self) {
         thread_name(if self.saver { "Chunk saver" } else { "Chunk worker" })
+        restore_full_affinity()
+        if self.saver {
+            set_bg_worker_priority(5)
+        }
         var work = self.work
         var done = self.done
         var generate = self.generate
@@ -4018,7 +4291,8 @@ impl Task for ChunkWorker {
         var encodes = Budget.new(Site.ChunkEncode)
         // The context, shared with the jobs isolated with what they own.
         var shared = Shared(self.context)
-        var save_cache = SaveCache.new()
+        var save_tables = self.save_tables
+        var save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
         var load_cache = LoadCache.new()
         var dirty_mem = false
         loop {
@@ -4026,7 +4300,7 @@ impl Task for ChunkWorker {
             if dirty_mem {
                 next_w = unsafe { work.wait_for(KEEP_COPY_NANOS) }
                 if next_w == none {
-                    save_cache = SaveCache.new()
+                    save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
                     load_cache = LoadCache.new()
                     states = none
                     dirty_mem = false
@@ -4048,6 +4322,7 @@ impl Task for ChunkWorker {
                     if let (context, installed) = fence.fenced() {
                         shared = context
                         states = none
+                        save_tables = none
                         save_cache = SaveCache.new()
                         load_cache = LoadCache.new()
                         var ack = installed
@@ -4065,7 +4340,7 @@ impl Task for ChunkWorker {
                             b
                         },
                         err(p) => {
-                            save_cache = SaveCache.new()
+                            save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
                             not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
                         },
                     }
@@ -4078,7 +4353,7 @@ impl Task for ChunkWorker {
                             b
                         },
                         err(p) => {
-                            save_cache = SaveCache.new()
+                            save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
                             not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
                         },
                     }
@@ -4091,7 +4366,7 @@ impl Task for ChunkWorker {
                             b
                         },
                         err(p) => {
-                            save_cache = SaveCache.new()
+                            save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
                             not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
                         },
                     }
@@ -4104,7 +4379,7 @@ impl Task for ChunkWorker {
                             b
                         },
                         err(p) => {
-                            save_cache = SaveCache.new()
+                            save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
                             not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
                         },
                     }
@@ -4543,7 +4818,11 @@ fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
     let SaveJob { context: shared, pos: pos, whole: whole, light: light, cache: given, section_saves: sections, deflate_level: deflate_level } = job
     var cache = given
     encode_test(shared.value, pos)
-    let data = saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only)
+    let data = if whole.part_way == none and not sections {
+        saved_data_packed(shared.value, pos, whole.chunk.value, whole.rest, whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only)
+    } else {
+        saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only)
+    }
     let bytes = encode_save(shared.value, data, mut cache, sections, deflate_level)
     return (bytes, cache)
 }
@@ -4829,6 +5108,35 @@ fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: 
     return encoded_cached(context, data, mut cache)
 }
 
+fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_rest: own PackedRest, chunk_upgrade: own Upgrade?, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, init_only: bool) -> ChunkData {
+    let count = usize.wrap(context.sections) + 2
+    if init_only {
+        var data = ChunkData.generated_for_save_packed(context.format, pos, chunk, packed_rest, chunk_upgrade)
+        data.status = context.format.init_light_status()
+        data.preserve_biome_palette = true
+        if let sl = light {
+            data.add_light(per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count))
+        }
+        data.light_correct = false
+        data.last_update = last_update
+        data.inhabited_time = inhabited
+        return data
+    }
+    var data = match light {
+        some(sl) => ChunkData.lit_for_save_packed(context.format, pos, chunk, packed_rest, chunk_upgrade, per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count)),
+        none => ChunkData.generated_for_save_packed(context.format, pos, chunk, packed_rest, chunk_upgrade),
+    }
+    if not light_on {
+        data.light_correct = false
+    }
+    data.last_update = last_update
+    data.inhabited_time = inhabited
+    if spawn_due {
+        data.status = context.format.unspawned_status()
+    }
+    return data
+}
+
 fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool) -> ChunkData {
     let count = usize.wrap(context.sections) + 2
     if let p = part_way {
@@ -4960,6 +5268,7 @@ enum GenIn {
     Made(u32, Made, u64)
     MadeBatch(u32, List<(Made, u64)>)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
+    FinishedBatch(u32, List<(i32, i32, SavedChunk, u64, List<Entry>)>)
     // `(key, gen)` pairs confirmed written and failed, plus IO log lines (CAL-1879).
     Written(List<(i64, u64)>, List<(i64, u64, ParkFailure)>, List<Entry>)
     // A pending partial save `(key, gen)` was replaced or superseded by a newer level write
@@ -4983,6 +5292,8 @@ enum GenIn {
     Whole(i32, i32, WholeChunk?, Stored?)
     ProviderLookFailed(ChunkPos, bool, ReadError)
     Presence(i64, List<u64>)
+    // Marks a region key as touched before any save/write hits disk so `absent_regions` never skips PEEK.
+    TouchRegion(i64)
     // The server stops: once no chunk's out, what the scheduler keeps part-way is saved, and the
     // IO thread closes the region files after it (CAL-114).
     Close
@@ -5156,13 +5467,17 @@ struct GenWorker {
     // The IO thread, which a search asks what's saved of chunks' starts (CAL-1190).
     to_io: Sender<Ask>
     worker_cache: bool = false
+    bg_priority: bool = false
 }
 
 impl Task for GenWorker {
     fn run(own self) {
         thread_name("Worldgen")
-        set_bg_worker_priority()
-        let GenWorker { worker: worker, tasks: taken, out: sender, to_io: io, worker_cache: worker_cache } = self
+        restore_full_affinity()
+        let GenWorker { worker: worker, tasks: taken, out: sender, to_io: io, worker_cache: worker_cache, bg_priority: bg_priority } = self
+        if bg_priority {
+            set_bg_worker_priority(5)
+        }
         var tasks = taken
         var out = sender
         // The thread copies the worker for itself when it's first handed something, and lets go
@@ -5271,6 +5586,7 @@ impl Task for GenWorker {
                 GenTask.Jobs(epoch, given) => {
                     var jobs = given
                     var made_batch = List<(Made, u64)>()
+                    var finished_batch = List<(i32, i32, SavedChunk, u64, List<Entry>)>()
                     var ran_count: usize = 0
                     while not jobs.is_empty() {
                         let job = jobs.remove(0)
@@ -5300,35 +5616,34 @@ impl Task for GenWorker {
                             _ => false,
                         }
                         if finished {
+                            if not made_batch.is_empty() {
+                                out.send(GenIn.MadeBatch(epoch, made_batch))
+                                made_batch = List<(Made, u64)>()
+                            }
                             match result {
                                 Made.Finished(x, z, chunk, rest, lines) => {
                                     let due = held[0].mob_generation and not chunk.skip_vanilla_mobs
                                     var saved = generated(chunk, rest, light!, context!.value.sections)
                                     saved.spawn_due = due and not saved.upgrading
                                     saved.legacy = held[0].legacy
-                                    out.send(GenIn.Finished(epoch, x, z, saved, unsafe { Instant.now() }.nanos_since(began), lines))
+                                    finished_batch.push((x, z, saved, unsafe { Instant.now() }.nanos_since(began), lines))
                                 },
                                 _ => {},
                             }
                         } else {
+                            if not finished_batch.is_empty() {
+                                send_finished_batch(mut out, epoch, finished_batch)
+                                finished_batch = List<(i32, i32, SavedChunk, u64, List<Entry>)>()
+                            }
                             let elapsed = unsafe { Instant.now() }.nanos_since(began)
-                            let fast_batch = match result {
-                                Made.Starts(_, _, _, _, _) | Made.Biomes(_, _, _, _) | Made.Ring(_, _, _, _, _) => true,
-                                _ => false,
-                            }
-                            if fast_batch and not jobs.is_empty() {
-                                made_batch.push((result, elapsed))
-                            } else {
-                                if not made_batch.is_empty() {
-                                    out.send(GenIn.MadeBatch(epoch, made_batch))
-                                    made_batch = List<(Made, u64)>()
-                                }
-                                out.send(GenIn.Made(epoch, result, elapsed))
-                            }
+                            made_batch.push((result, elapsed))
                         }
                     }
                     if not made_batch.is_empty() {
                         out.send(GenIn.MadeBatch(epoch, made_batch))
+                    }
+                    if not finished_batch.is_empty() {
+                        send_finished_batch(mut out, epoch, finished_batch)
                     }
                     jobs_since_carve_clear += ran_count
                     out.send(GenIn.Free)
@@ -5342,6 +5657,16 @@ impl Task for GenWorker {
             out.send(GenIn.AuxiliaryDone)
         }
     }
+}
+
+fn send_finished_batch(out: mut Sender<GenIn>, epoch: u32, batch: own List<(i32, i32, SavedChunk, u64, List<Entry>)>) {
+    var items = batch
+    if items.len() == 1 {
+        let (x, z, saved, nanos, lines) = items.pop()!
+        out.send(GenIn.Finished(epoch, x, z, saved, nanos, lines))
+        return
+    }
+    out.send(GenIn.FinishedBatch(epoch, items))
 }
 
 // A generation job and the worker's copy it runs on, for `isolate_owned` (CAL-1046), with what
@@ -5711,6 +6036,7 @@ struct GenState {
     // Periodic trim counter and timestamp on GenThread so freed `Filled.states` large blocks don't
     // pile up in `calx_alloc`'s 256 MiB large-block cache without trimming on every burst.
     finished_since_trim: usize = 0
+    finished_since_prune: usize = 0
     last_trim_ns: u64 = 0
     evict_active: bool = false
     evict_stalls: usize = 0
@@ -5776,6 +6102,8 @@ struct GenState {
     absent_regions: OpenHashSet<i64> = OpenHashSet<i64>()
     no_old_regions: OpenHashSet<i64> = OpenHashSet<i64>()
     touched_regions: OpenHashSet<i64> = OpenHashSet<i64>()
+    last_prefetch_box: (i32, i32, i32, i32) = (0, 0, 0, 0)
+    has_last_prefetch_box: bool = false
     looks: Map<i64, List<(i32, i32)>> = Map<i64, List<(i32, i32)>>()
     // The chunks asked for after they were written and let go, by a read from before they were
     // written, which are read again.
@@ -5934,14 +6262,34 @@ impl GenState {
 }
 
 fn active_gen_cap(s: GenState) -> usize {
-    if s.cpus == 0 {
+    if s.cpus == 0 or s.workers <= 1usize {
         return s.workers
     }
+    if s.bulk {
+        let avail = s.cpus.saturating_sub(1usize).max(1usize)
+        let reserve = if s.cpus >= 24 {
+            7usize
+        } else if s.cpus >= 12 {
+            4usize
+        } else if s.cpus >= 6 {
+            2usize
+        } else {
+            1usize
+        }
+        let extra_save = if s.save_pressured and s.cpus >= 24 { 1usize } else { 0usize }
+        let floor = if s.cpus >= 24 {
+            avail.saturating_sub(8usize).max(11usize)
+        } else if s.cpus >= 16 {
+            11usize
+        } else {
+            (s.cpus / 2).max(1usize)
+        }
+        return avail.saturating_sub(reserve + extra_save).max(floor).min(s.workers)
+    }
     let coord = if s.cpus >= 8 { 2usize } else { 1usize }
-    let light_reserve = if s.bulk and s.workers >= 19 { 4usize } else if s.bulk and s.workers >= 11 { 3usize } else if s.bulk and s.workers >= 5 { 2usize } else { 1usize }
+    let light_reserve = 1usize
     let extra_save = if s.save_pressured { 2usize } else { 0usize }
-    let base_savers = if s.bulk and s.cpus >= 16 { s.active_savers.max(2usize) } else { s.active_savers }
-    let saver_reserve = (base_savers.min(4usize) + extra_save).min(s.cpus / 4)
+    let saver_reserve = (s.active_savers.min(4usize) + extra_save).min(s.cpus / 4)
     return s.cpus.saturating_sub(coord + light_reserve + saver_reserve).max((s.cpus / 2).max(1)).min(s.workers)
 }
 
@@ -5949,7 +6297,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
         GenIn.TicketLevel(_, _, _) => false,
         GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
         _ => true,
     }
 }
@@ -5957,6 +6305,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
 impl Task for GenThread {
     fn run(own self) {
         thread_name("Worldgen main")
+        pin_coordinator_pcore()
         let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
@@ -6148,7 +6497,7 @@ impl GenOut {
         }
         let work = match m {
             GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.AuxiliaryDone => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.AuxiliaryDone | GenIn.TouchRegion(_) => false,
             _ => true,
         }
         if work {
@@ -6158,7 +6507,7 @@ impl GenOut {
         let asked = match m {
             GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
             GenIn.AuxiliaryDone => false,
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) | GenIn.SaverCount(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.FinishedBatch(_, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) | GenIn.TouchRegion(_) | GenIn.SaverCount(_) => false,
             _ => true,
         }
         if asked {
@@ -6270,9 +6619,20 @@ impl GenOut {
                 }
             },
             GenIn.Bulk(active) => {
+                let was_bulk = s.bulk
                 s.bulk = active
-                if let sched = mut s.sched {
-                    sched.cache_disk = active
+                if let g = s.sched.take() {
+                    var sched = g
+                    sched.cache_disk = false
+                    if was_bulk and not active {
+                        _ = sched.prune_done_bulk(s.init_held, s.init_saved, s.sched_active, s.full_unwritten, 4096usize)
+                    }
+                    s.sched = some(sched)
+                }
+                if was_bulk and not active {
+                    s.finished_since_prune = 0
+                    s.finished_since_trim = 0
+                    release_thread_mem()
                 }
             },
             GenIn.Pregen(active) => {
@@ -6373,23 +6733,15 @@ impl GenOut {
                 self.take_made_batch(mut s, epoch, batch)
             },
             GenIn.Finished(epoch, x, z, saved, nanos, lines) => {
-                s.stage_nanos[5] += nanos
-                s.stages_changed = true
-                // What making it full logged, `LevelChunk.setBlockEntity`'s and the markers'
-                // promotions (CAL-851).
-                for e in lines {
-                    s.lines.push(e.copy())
+                self.take_one_finished(mut s, epoch, x, z, saved, nanos, lines)
+                self.maybe_finish_drain(mut s)
+            },
+            GenIn.FinishedBatch(epoch, batch) => {
+                var items = batch
+                items.reverse()
+                while let (x, z, saved, nanos, lines) = items.pop() {
+                    self.take_one_finished(mut s, epoch, x, z, saved, nanos, lines)
                 }
-                // Full, wherever it goes, till it's written (CAL-114).
-                let fkey = chunk_key(x, z)
-                s.full_unwritten.insert(fkey, true)
-                touch_region(mut s, x, z)
-                if not s.parking.is_empty() { _ = s.parking.remove(fkey) }
-                if not s.parked_pending.is_empty() { _ = s.parked_pending.remove(fkey) }
-                if not s.parked_failed.is_empty() { s.parked_failed.remove(fkey) }
-                if not s.retried_on_close.is_empty() { s.retried_on_close.remove(fkey) }
-                if not s.waiting_peeks.is_empty() { _ = s.waiting_peeks.remove(fkey) }
-                self.finished(mut s, epoch, x, z, saved)
                 self.maybe_finish_drain(mut s)
             },
             GenIn.Close => {
@@ -6736,6 +7088,9 @@ impl GenOut {
                     s.sched = some(sched)
                 }
             },
+            GenIn.TouchRegion(region) => {
+                touch_region_key(mut s, region)
+            },
             GenIn.Presence(region, bits) => {
                 let empty = all_zero_bits(bits)
                 s.presence.insert(region, bits)
@@ -6820,6 +7175,26 @@ impl GenOut {
                 }
             },
         }
+    }
+
+    fn take_one_finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, saved: own SavedChunk, nanos: u64, lines: own List<Entry>) {
+        s.stage_nanos[5] += nanos
+        s.stages_changed = true
+        // What making it full logged, `LevelChunk.setBlockEntity`'s and the markers'
+        // promotions (CAL-851).
+        for e in lines {
+            s.lines.push(e.copy())
+        }
+        // Full, wherever it goes, till it's written (CAL-114).
+        let fkey = chunk_key(x, z)
+        s.full_unwritten.insert(fkey, true)
+        touch_region(mut s, x, z)
+        if not s.parking.is_empty() { _ = s.parking.remove(fkey) }
+        if not s.parked_pending.is_empty() { _ = s.parked_pending.remove(fkey) }
+        if not s.parked_failed.is_empty() { s.parked_failed.remove(fkey) }
+        if not s.retried_on_close.is_empty() { s.retried_on_close.remove(fkey) }
+        if not s.waiting_peeks.is_empty() { _ = s.waiting_peeks.remove(fkey) }
+        self.finished(mut s, epoch, x, z, saved)
     }
 
     fn take_made_batch(mut self, s: mut GenState, epoch: u32, batch: own List<(Made, u64)>) {
@@ -6967,7 +7342,7 @@ impl GenOut {
             }
         }
         let bulk = s.bulk
-        sched.cache_disk = bulk
+        sched.cache_disk = false
         if let pregen = s.pregen {
             if sched.by_asking == pregen {
                 s.renew_due = true
@@ -6976,13 +7351,13 @@ impl GenOut {
         let check_every = if bulk { CHECK_EVERY_BULK } else { CHECK_EVERY }
         let most_far = if bulk { MOST_FAR_BULK } else { MOST_FAR }
         let active_cap = sched_active_cap(bulk, s.workers, s.save_pressured)
-        let proto_cap = if bulk { (s.workers * 192).max(384usize).min(2048usize) } else { (s.workers * 12).max(96usize).min(256usize) }
+        let proto_cap = if bulk { (s.workers * 96).max(320usize).min(1536usize) } else { (s.workers * 12).max(96usize).min(256usize) }
         if s.evict_backoff > 0 {
             s.evict_backoff -= 1
         }
         if s.wants >= check_every {
             s.wants = 0
-            if sched.kept_outside(s.hot, CELL_SHIFT) > most_far or (not bulk and (sched.biomes_count() > most_far * 4 or sched.starts_count() > most_far * 4)) {
+            if (sched.proto_count() > most_far and sched.kept_outside(s.hot, CELL_SHIFT) > most_far) or (not bulk and (sched.biomes_count() > most_far * 4 or sched.starts_count() > most_far * 4)) {
                 s.evict_active = true
             }
         } else if not bulk and not s.evict_active and s.evict_backoff == 0 and sched.proto_count() >= proto_cap {
@@ -7004,7 +7379,7 @@ impl GenOut {
             } else {
                 s.evict_stalls += 1
                 if sched.evict_queue_empty() or s.evict_stalls >= 64usize {
-                    if sched.kept_outside(s.hot, CELL_SHIFT) > most_far * 2 {
+                    if sched.proto_count() > most_far * 2 and sched.kept_outside(s.hot, CELL_SHIFT) > most_far * 2 {
                         s.renew_due = true
                     } else {
                         s.evict_active = false
@@ -7045,7 +7420,7 @@ impl GenOut {
             progressed = true
         }
         // Refill `Scheduler`'s active-wants window from `s.want_queue` as chunks complete or drop.
-        let active_floor = if bulk { (s.workers * 16).max(16usize).min(active_cap) } else { 16usize }
+        let active_floor = if bulk { (s.workers * 16).max(32usize).min(active_cap * 3 / 4) } else { 16usize }
         while s.sched_active.len() < active_cap and (sched.proto_count() < proto_cap or s.sched_active.len() < active_floor) and not s.closing and not s.renew_due {
             let next_w = pop_forward_want(mut s) ?? s.want_queue.pop_first() else break
             let (wx, wz, winit, seq) = next_w
@@ -7059,6 +7434,21 @@ impl GenOut {
                 continue
             }
             s.want_queued.remove(wk)
+            if bulk and not s.record_looks {
+                let r0x = (wx - 16) >> 5
+                let r1x = (wx + 16) >> 5
+                let r0z = (wz - 16) >> 5
+                let r1z = (wz + 16) >> 5
+                if not s.has_last_prefetch_box or s.last_prefetch_box != (r0x, r1x, r0z, r1z) {
+                    for prz in r0z..=r1z {
+                        for prx in r0x..=r1x {
+                            prefetch_presence(mut s, prx, prz)
+                        }
+                    }
+                    s.last_prefetch_box = (r0x, r1x, r0z, r1z)
+                    s.has_last_prefetch_box = true
+                }
+            }
             let full = not winit or s.want_full.contains(wk)
             s.want_full.remove(wk)
             if full {
@@ -7162,12 +7552,13 @@ impl GenOut {
             // workers.
             let urgent_gen = s.spawn_wanted or s.spawn != none or s.join_urgent or not s.locates.is_empty() or not s.protos.is_empty() or not s.protos_now.is_empty()
             let gen_cap = active_gen_cap(s)
-            let batch = if (s.save_pressured and not bulk) or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { if bulk and s.workers > 1 { 8usize } else { TERRAIN_BATCH } } else { 1usize }
+            let batch = if (s.save_pressured and not bulk) or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > gen_cap * 2 { if bulk and s.workers > 1 { 8usize } else { TERRAIN_BATCH } } else { 1usize }
             let task_cap = if bulk { gen_cap * 2 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
             while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
                 let job = sched.next(urgent_only: save_throttled) else break
                 let stage_q = job.stage_queue()
+                let first_kind = job.kind()
                 var spots = List<(i32, i32)>()
                 if let spot = job.terrain_at() {
                     spots.push(spot)
@@ -7190,8 +7581,40 @@ impl GenOut {
                     }
                 } else if bulk and s.workers > 1 and batch > 1usize and stage_q >= 0 {
                     let stage_cap = if stage_q == 0 { 8usize } else if stage_q == 1 { 2usize } else { 4usize }
+                    var has_anchor = false
+                    var anchor_x: i32 = 0
+                    var anchor_z: i32 = 0
+                    match first_kind {
+                        JobKind.Finish(fx, fz) => {
+                            has_anchor = true
+                            anchor_x = fx
+                            anchor_z = fz
+                        },
+                        JobKind.Decorate(dx, dz) => {
+                            has_anchor = true
+                            anchor_x = dx
+                            anchor_z = dz
+                        },
+                        _ => {},
+                    }
                     while jobs.len() < stage_cap {
-                        let more = sched.next_same_stage(stage_q, urgent_only: save_throttled) else break
+                        let more_opt = if has_anchor {
+                            sched.ready_stage_near(stage_q, anchor_x, anchor_z, urgent_only: save_throttled)
+                        } else {
+                            sched.next_same_stage(stage_q, urgent_only: save_throttled)
+                        }
+                        let more = more_opt else break
+                        match more.kind() {
+                            JobKind.Finish(fx, fz) => {
+                                anchor_x = fx
+                                anchor_z = fz
+                            },
+                            JobKind.Decorate(dx, dz) => {
+                                anchor_x = dx
+                                anchor_z = dz
+                            },
+                            _ => {},
+                        }
                         jobs.push(more)
                     }
                 }
@@ -7306,13 +7729,20 @@ impl GenOut {
         s.want_full.remove(fkey)
         _ = s.own_terrain.remove(fkey)
         _ = s.own_parked.remove(fkey)
-        s.finished_since_trim += 1
-        let trim_every = if s.bulk { 2048usize } else { 384usize }
-        if s.finished_since_trim >= trim_every {
-            s.finished_since_trim = 0
-            let now = unsafe { Instant.now() }.nanos_since(s.began)
-            if now >= s.last_trim_ns + TRIM_MIN_NANOS {
-                s.last_trim_ns = now
+        if not s.bulk {
+            s.finished_since_trim += 1
+            if s.finished_since_trim >= 384usize {
+                s.finished_since_trim = 0
+                let now = unsafe { Instant.now() }.nanos_since(s.began)
+                if now >= s.last_trim_ns + TRIM_MIN_NANOS {
+                    s.last_trim_ns = now
+                    release_thread_mem()
+                }
+            }
+        } else if s.workers == 1usize {
+            s.finished_since_trim += 1
+            if s.finished_since_trim >= 4096usize {
+                s.finished_since_trim = 0
                 release_thread_mem()
             }
         }
@@ -7344,8 +7774,17 @@ impl GenOut {
         _ = s.init_held.remove(chunk_key(x, z))
         _ = s.init_saved.remove(chunk_key(x, z))
         if epoch == s.epoch {
-            if let sched = mut s.sched {
+            if let g = s.sched.take() {
+                var sched = g
                 sched.finished_at(x, z)
+                if s.bulk {
+                    s.finished_since_prune += 1
+                    if s.finished_since_prune >= 128usize {
+                        s.finished_since_prune = 0
+                        _ = sched.prune_done_bulk(s.init_held, s.init_saved, s.sched_active, s.full_unwritten, 128usize)
+                    }
+                }
+                s.sched = some(sched)
             }
         }
         let key = chunk_key(x, z)
@@ -7371,7 +7810,16 @@ impl GenOut {
             }
             while not works.is_empty() {
                 let w = works.remove(0)
-                self.hand_back(mut s, w, Loaded.Saved(saved.copy()))
+                let hand = if let ChunkRead.Stored(_) = w.read {
+                    if let ctx = s.context {
+                        with_read_light(w.pos, saved.copy(), w.read.copy(), ctx.value)
+                    } else {
+                        saved.copy()
+                    }
+                } else {
+                    saved.copy()
+                }
+                self.hand_back(mut s, w, Loaded.Saved(hand))
             }
             if spawn_here {
                 self.check_spawn(mut s, saved.chunk.value)
@@ -7384,10 +7832,28 @@ impl GenOut {
         }
         while works.len() > 1 {
             let w = works.remove(0)
-            self.hand_back(mut s, w, Loaded.Saved(saved.copy()))
+            let hand = if let ChunkRead.Stored(_) = w.read {
+                if let ctx = s.context {
+                    with_read_light(w.pos, saved.copy(), w.read.copy(), ctx.value)
+                } else {
+                    saved.copy()
+                }
+            } else {
+                saved.copy()
+            }
+            self.hand_back(mut s, w, Loaded.Saved(hand))
         }
         if let w = works.pop() {
-            self.hand_back(mut s, w, Loaded.Saved(saved))
+            let hand = if let ChunkRead.Stored(_) = w.read {
+                if let ctx = s.context {
+                    with_read_light(w.pos, saved, w.read.copy(), ctx.value)
+                } else {
+                    saved
+                }
+            } else {
+                saved
+            }
+            self.hand_back(mut s, w, Loaded.Saved(hand))
         }
     }
 
@@ -7564,6 +8030,7 @@ impl GenOut {
     // told how far the chunk's decoration and finishing were as they were, `Done.RefsSaved`, for
     // a replay's generator to read them back there (CAL-1357).
     fn refs_saved(mut self, s: mut GenState, pos: ChunkPos) {
+        touch_region(mut s, pos.x, pos.z)
         if let sched = mut s.sched {
             let stage = sched.refs_saved_staged(pos.x, pos.z)
             self.done.send(Done.RefsSaved(pos, stage))
@@ -7871,7 +8338,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     fresh.own_terrain = s.own_terrain.copy()
     fresh.absent_regions = s.absent_regions.copy()
     fresh.no_old_regions = s.no_old_regions.copy()
-    fresh.cache_disk = s.bulk
+    fresh.cache_disk = false
     for (k, _) in s.full_unwritten {
         fresh.peeked(i32.wrap(k), i32.wrap(k >> 32), Saved.Full)
     }
@@ -7894,6 +8361,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     s.evict_active = false
     s.evict_stalls = 0
     s.evict_backoff = 0
+    s.has_last_prefetch_box = false
     var order = List<(u64, i64, bool)>()
     for (k, works) in s.asked {
         var init = true
@@ -8074,7 +8542,7 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                     sched.report_decorations = s.record_looks or s.live_terrain
                     sched.absent_regions = s.absent_regions.copy()
                     sched.no_old_regions = s.no_old_regions.copy()
-                    sched.cache_disk = s.bulk
+                    sched.cache_disk = false
                     sched.own_terrain = s.own_terrain.copy()
                     for (k, _) in s.full_unwritten {
                         sched.peeked(i32.wrap(k), i32.wrap(k >> 32), Saved.Full)
@@ -8172,8 +8640,9 @@ fn ensure_gen_workers(s: mut GenState, want: usize) {
         let sender = if let back = s.to_inbox { some(back.share()) } else { none }
         if let rx = receiver {
             if let back = sender {
+                let bg_priority = s.workers >= 16usize
                 while spawned < target {
-                    let thread = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share(), worker_cache: s.worker_cache }) }
+                    let thread = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share(), worker_cache: s.worker_cache, bg_priority: bg_priority }) }
                     if s.worker_cache { s.terrain_workers.push(thread) }
                     spawned += 1
                 }
@@ -8269,6 +8738,7 @@ fn release_gen_state(s: mut GenState) {
     s.evict_active = false
     s.evict_stalls = 0
     s.evict_backoff = 0
+    s.has_last_prefetch_box = false
 }
 
 fn settle(s: mut GenState, out: mut GenOut, now: u64) {
@@ -8304,15 +8774,19 @@ fn all_zero_bits(bits: List<u64>) -> bool {
     return true
 }
 
-fn touch_region(s: mut GenState, x: i32, z: i32) {
-    let region = chunk_key(x >> 5, z >> 5)
+fn touch_region_key(s: mut GenState, region: i64) {
     if not s.touched_regions.contains(region) {
         s.touched_regions.insert(region)
         s.absent_regions.remove(region)
+        s.has_last_prefetch_box = false
         if let sched = mut s.sched {
             sched.absent_regions.remove(region)
         }
     }
+}
+
+fn touch_region(s: mut GenState, x: i32, z: i32) {
+    touch_region_key(mut s, chunk_key(x >> 5, z >> 5))
 }
 
 fn touch_region_sched(s: mut GenState, sched: mut Scheduler, x: i32, z: i32) {
@@ -8320,6 +8794,7 @@ fn touch_region_sched(s: mut GenState, sched: mut Scheduler, x: i32, z: i32) {
     if not s.touched_regions.contains(region) {
         s.touched_regions.insert(region)
         s.absent_regions.remove(region)
+        s.has_last_prefetch_box = false
         sched.absent_regions.remove(region)
     }
 }
@@ -8505,6 +8980,15 @@ fn look(s: mut GenState, out: mut GenOut, sched: mut Scheduler, x: i32, z: i32) 
         s.to_io.send(Ask.Presence(ChunkPos { x: x >> 5, z: z >> 5 }))
     }
     s.looks[region].push((x, z))
+}
+
+fn prefetch_presence(s: mut GenState, rx: i32, rz: i32) {
+    let rk = chunk_key(rx, rz)
+    if s.presence.contains(rk) or s.looks.contains(rk) {
+        return
+    }
+    s.looks.insert(rk, List<(i32, i32)>())
+    s.to_io.send(Ask.Presence(ChunkPos { x: rx, z: rz }))
 }
 
 // Whether the spawn's search is trying the chunk at `x`, `z`.
@@ -8904,6 +9388,7 @@ pub struct ChunkJobs {
     saves: Receiver<Work>
     to_saves: Sender<Work>
     savers: usize = 0
+    save_tables: Shared<SaveTables>? = none
     worker_fence_id: u64 = 0
     stop_savers: usize = 1
     saves_sent: usize = 0
@@ -8942,6 +9427,7 @@ pub struct ChunkJobs {
     gen_init_count: usize = 0
     gen_dispatch_tx: Sender<u8>? = none
     gen_start_hold: Receiver<bool>? = none
+    gen_touched_regions: OpenHashSet<i64> = OpenHashSet<i64>()
 }
 
 fn empty_chunk_of(context: ChunkContext) -> Shared<Chunk>? {
@@ -8995,6 +9481,7 @@ impl ChunkJobs {
             if installed.wait() != some(true) { return false }
         }
         self.context = shared.value.copy()
+        self.save_tables = none
         if let t = tables {
             if let setup = self.gen.take() {
                 self.gen = some(setup.registry_tables(t.value))
@@ -9389,6 +9876,15 @@ impl ChunkJobs {
         }
     }
 
+    fn ensure_save_tables(mut self) -> Shared<SaveTables> {
+        if let existing = self.save_tables {
+            return existing.copy()
+        }
+        let built = Shared(SaveTables.build(self.context.format))
+        self.save_tables = some(built.copy())
+        return built
+    }
+
     fn notify_gen_saver_count(mut self) {
         let held = self.to_gen.take() else return
         var g = held
@@ -9404,7 +9900,7 @@ impl ChunkJobs {
         self.drain_io_depth()
         let io_limit = if self.bulk { 4usize } else { MAX_IO_WORKERS.min(2usize) }
         let reader_cap = self.most.min(io_limit)
-        if self.chunks_away >= self.started and self.started < reader_cap {
+        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < reader_cap) {
             self.add_worker()
         }
         self.flush_pending_gen_time()
@@ -9420,7 +9916,7 @@ impl ChunkJobs {
         self.drain_io_depth()
         let io_limit = if self.bulk { 4usize } else { MAX_IO_WORKERS.min(2usize) }
         let reader_cap = self.most.min(io_limit)
-        if self.started == 0 or (self.chunks_away >= self.started and self.started < reader_cap) {
+        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < reader_cap) {
             self.add_worker()
         }
         var reply = Receiver<Proto>()
@@ -9457,7 +9953,7 @@ impl ChunkJobs {
         self.drain_io_depth()
         let io_limit = if self.bulk { 4usize } else { MAX_IO_WORKERS.min(2usize) }
         let reader_cap = self.most.min(io_limit)
-        if self.chunks_away >= self.started and self.started < reader_cap {
+        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < reader_cap) {
             self.add_worker()
         }
         var seq: u64 = 0
@@ -9481,14 +9977,25 @@ impl ChunkJobs {
         let in_flight_saves = self.encoding_out
         let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { 1usize }
         let saver_cap = if self.bulk {
-            (self.most / 2).max(1usize).min(8usize)
+            (self.most / 2).max(1usize).min(4usize)
         } else {
             self.most.min(io_limit)
         }
-        if self.savers < saver_cap and (self.savers == 0 or in_flight_saves >= self.savers * 12 or self.save_pressured_flag) {
-            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves }) }
+        let spawn_threshold = if self.bulk { self.savers * 32 } else { self.savers * 12 }
+        if self.savers < saver_cap and (self.savers == 0 or in_flight_saves >= spawn_threshold or self.save_pressured_flag) {
+            let tables = self.ensure_save_tables()
+            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves, save_tables: some(tables) }) }
             self.savers += 1
             self.notify_gen_saver_count()
+        }
+        let rkey = chunk_key(pos.x >> 5, pos.z >> 5)
+        if not self.gen_touched_regions.contains(rkey) {
+            self.gen_touched_regions.insert(rkey)
+            if let held = self.to_gen.take() {
+                var g = held
+                g.send(GenIn.TouchRegion(rkey))
+                self.to_gen = some(g)
+            }
         }
         self.to_asks.send(Ask.Save(pos, whole, light))
     }
@@ -9516,9 +10023,12 @@ impl ChunkJobs {
             self.stop_savers.min(self.saves_sent)
         }
         let before = self.savers
-        while self.savers < want {
-            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves }) }
-            self.savers += 1
+        if self.savers < want {
+            let tables = self.ensure_save_tables()
+            while self.savers < want {
+                _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves, save_tables: some(tables.copy()) }) }
+                self.savers += 1
+            }
         }
         if self.savers > before {
             self.notify_gen_saver_count()
@@ -9981,7 +10491,7 @@ impl ChunkJobs {
         self.gate_notify.clear()
         let cache_recent = not self.record_looks and self.context.contain_test.decode == none
         let empty_chunk = if cache_recent { empty_chunk_of(self.context) } else { none }
-        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, release_on_close: self.release_on_close, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed_before_start, depth_tx: some(self.depth_tx.share()), bulk: self.bulk }) }
+        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, release_on_close: self.release_on_close, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed_before_start, depth_tx: some(self.depth_tx.share()), bulk: self.bulk, has_gen: self.to_gen != none }) }
     }
 
     // Starts the generator thread and its first chunk reader + saver workers on demand.
@@ -9991,7 +10501,8 @@ impl ChunkJobs {
             self.add_worker()
         }
         if self.savers == 0 and self.most > 0 {
-            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves }) }
+            let tables = self.ensure_save_tables()
+            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves, save_tables: some(tables) }) }
             self.savers += 1
         }
         let to_gen = self.to_gen else return

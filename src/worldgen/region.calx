@@ -370,6 +370,8 @@ pub struct RegionChunk {
     pub non_air: List<i32>
     /// Bitmask of sections `< 64` with `non_air[s] > 0`, avoiding heap pointer chase on block reads.
     pub non_air_mask: u64 = 0u64
+    /// True when `upscaled_biomes` came from saved chunk data or a terrain provider hook rather than `r.zoom.chunks`.
+    pub custom_upscaled_biomes: bool = false
     /// Cached maximum of `filled.ocean_floor` across all 256 columns, for O(1) sky-vein rejection.
     pub max_ocean_floor: i32 = i32.MAX
     // The final heightmaps, by kind, each made when it's first asked for.
@@ -781,6 +783,9 @@ impl RegionChunk {
     /// it's written as it was set with `keepPacked` true, as `getBlockEntityNbtForSaving` writes
     /// one waiting, for the level to keep waiting (CAL-921).
     pub fn saved_block_entities(self, facts: Facts, lines: mut List<Entry>) -> List<Tag> {
+        if self.block_entities.is_empty() and self.map_log.is_empty() and self.pending_log.is_empty() {
+            return List<Tag>()
+        }
         // Each real one set, in its map's order, and whether it's kept.
         let order = self.real_order()
         var kept: List<bool> = [false; self.block_entities.len()]
@@ -850,6 +855,9 @@ impl RegionChunk {
     /// `Object2ObjectOpenHashMap`'s, which the `LevelChunk` made of it sets them in (CAL-1212):
     /// what was put in and taken out of the map, `map_log`, done again in a map of its own.
     pub fn map_order(self) -> List<(i32, i32, i32)> {
+        if self.block_entities.is_empty() {
+            return List<(i32, i32, i32)>()
+        }
         var out = List<(i32, i32, i32)>()
         for i in self.real_order() {
             out.push((self.block_entities[i].x, self.block_entities[i].y, self.block_entities[i].z))
@@ -912,6 +920,9 @@ impl RegionChunk {
     /// (CAL-114): each as it is, a marker as the marker it is and a block entity something asked
     /// for with its data in full, in `getBlockEntitiesPos`'s order.
     pub fn part_way_block_entities(self) -> List<Tag> {
+        if self.block_entities.is_empty() {
+            return List<Tag>()
+        }
         var reals = List<BlockPos>()
         for i in self.real_order() {
             reals.push(BlockPos { x: self.block_entities[i].x, y: self.block_entities[i].y, z: self.block_entities[i].z })
@@ -927,6 +938,9 @@ impl RegionChunk {
     /// `LevelChunk` made of it puts in its own, `putAll`, for the level to put them in the
     /// chunk's waiting ones so (CAL-1311).
     pub fn pending_places(self) -> List<(i32, i32, i32)> {
+        if self.pending_log.is_empty() {
+            return List<(i32, i32, i32)>()
+        }
         var out = List<(i32, i32, i32)>()
         for pos in self.pending_order() {
             out.push((pos.x, pos.y, pos.z))
@@ -1073,6 +1087,7 @@ impl RegionChunk {
                 }
             }
             c.upscaled_biomes = ub
+            c.custom_upscaled_biomes = true
         }
         for kind in [WORLD_SURFACE_WG, OCEAN_FLOOR_WG, WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES] {
             let k = usize.wrap(kind)
@@ -1179,6 +1194,7 @@ impl RegionChunk {
         c.entities = entities
         c.upgrade = upgrade
         c.upgrading = upgrading
+        c.custom_upscaled_biomes = not old_biomes.is_empty()
         c.upscaled_biomes = old_biomes
         return c
     }
@@ -1401,6 +1417,7 @@ pub struct Region {
     pub c_reg_desc: List<usize> = List<usize>()
     pub c_place_stk: List<i32> = List<i32>()
     pub c_place_stk_top: i32 = 0
+    pub c_biome_skip: bool = false
     /// How many stacks each block a placement into the running level breaks drops, in the order
     /// it breaks them, as the level rolled them, so `destroy_block` draws `popResource`'s doubles
     /// for them from the placing's random where vanilla does (CAL-754); and how many it's broken.
@@ -1434,6 +1451,29 @@ pub struct Region {
     pub imposter_data: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
     /// Bitmask of chunks `0..15` modified during decoration (used to skip unmodified neighbor snapshots).
     pub dirty_chunks: u16 = 0u16
+}
+
+/// Pooled `init_c_fast9` buffers reused across chunk decorations.
+pub struct RegionScratch {
+    pub c_states_ptrs: List<usize>? = none
+    pub c_states_lens: List<usize>? = none
+    pub c_non_air_masks: List<u64>? = none
+    pub c_non_air_ptrs: List<usize>? = none
+    pub c_imposters: List<u8>? = none
+    pub c_hm_ptrs: List<usize>? = none
+    pub c_bio_single: List<i32>? = none
+    pub c_bio_bits: List<u8>? = none
+    pub c_bio_is_global: List<u8>? = none
+    pub c_bio_longs: List<usize>? = none
+    pub c_bio_pal: List<usize>? = none
+    pub c_reg_desc: List<usize>? = none
+    pub c_place_stk: List<i32>? = none
+}
+
+impl RegionScratch {
+    pub fn new() -> RegionScratch {
+        return RegionScratch {}
+    }
 }
 
 /// A structure's piece, its structure's name and its box's corners, least and most.
@@ -1592,91 +1632,162 @@ impl Region {
         return r
     }
 
+    /// Like `around`, reusing the 13 `init_c_fast9` lists from `scratch` to avoid per-chunk allocations.
+    pub fn around_scratch(cx: i32, cz: i32, chunks: own List<RegionChunk>, zoom: own Zoom, seed: i64, sea_level: i32, random: own AnyRandom, scratch: mut RegionScratch) -> Region {
+        let min_y = chunks[0].filled.min_y
+        let height = chunks[0].filled.height
+        var r = Region {
+            cx: cx, cz: cz, min_y: min_y, height: height, chunks: chunks, zoom: zoom, seed: seed, sea_level: sea_level,
+            poi: List<PoiChange>(), sub_ticks: 0, random: random,
+            c_states_ptrs: scratch.c_states_ptrs.take() ?? List<usize>(),
+            c_states_lens: scratch.c_states_lens.take() ?? List<usize>(),
+            c_non_air_masks: scratch.c_non_air_masks.take() ?? List<u64>(),
+            c_non_air_ptrs: scratch.c_non_air_ptrs.take() ?? List<usize>(),
+            c_imposters: scratch.c_imposters.take() ?? List<u8>(),
+            c_hm_ptrs: scratch.c_hm_ptrs.take() ?? List<usize>(),
+            c_bio_single: scratch.c_bio_single.take() ?? List<i32>(),
+            c_bio_bits: scratch.c_bio_bits.take() ?? List<u8>(),
+            c_bio_is_global: scratch.c_bio_is_global.take() ?? List<u8>(),
+            c_bio_longs: scratch.c_bio_longs.take() ?? List<usize>(),
+            c_bio_pal: scratch.c_bio_pal.take() ?? List<usize>(),
+            c_reg_desc: scratch.c_reg_desc.take() ?? List<usize>(),
+            c_place_stk: scratch.c_place_stk.take() ?? List<i32>(),
+        }
+        r.init_c_fast9()
+        return r
+    }
+
+    /// Returns the 13 `init_c_fast9` lists back into `scratch` for reuse on the next chunk.
+    pub fn into_scratch(own self, scratch: mut RegionScratch) {
+        scratch.c_states_ptrs = some(self.c_states_ptrs)
+        scratch.c_states_lens = some(self.c_states_lens)
+        scratch.c_non_air_masks = some(self.c_non_air_masks)
+        scratch.c_non_air_ptrs = some(self.c_non_air_ptrs)
+        scratch.c_imposters = some(self.c_imposters)
+        scratch.c_hm_ptrs = some(self.c_hm_ptrs)
+        scratch.c_bio_single = some(self.c_bio_single)
+        scratch.c_bio_bits = some(self.c_bio_bits)
+        scratch.c_bio_is_global = some(self.c_bio_is_global)
+        scratch.c_bio_longs = some(self.c_bio_longs)
+        scratch.c_bio_pal = some(self.c_bio_pal)
+        scratch.c_reg_desc = some(self.c_reg_desc)
+        scratch.c_place_stk = some(self.c_place_stk)
+    }
+
+    /// Consumes `self`, returns `(chunks, poi, imposter_sets)`, and pools the 13 `init_c_fast9` lists into `scratch`.
+    pub fn finish_decorate(own self, scratch: mut RegionScratch) -> (List<RegionChunk>, List<PoiChange>, List<(i32, i32, i32, u32)>) {
+        scratch.c_states_ptrs = some(self.c_states_ptrs)
+        scratch.c_states_lens = some(self.c_states_lens)
+        scratch.c_non_air_masks = some(self.c_non_air_masks)
+        scratch.c_non_air_ptrs = some(self.c_non_air_ptrs)
+        scratch.c_imposters = some(self.c_imposters)
+        scratch.c_hm_ptrs = some(self.c_hm_ptrs)
+        scratch.c_bio_single = some(self.c_bio_single)
+        scratch.c_bio_bits = some(self.c_bio_bits)
+        scratch.c_bio_is_global = some(self.c_bio_is_global)
+        scratch.c_bio_longs = some(self.c_bio_longs)
+        scratch.c_bio_pal = some(self.c_bio_pal)
+        scratch.c_reg_desc = some(self.c_reg_desc)
+        scratch.c_place_stk = some(self.c_place_stk)
+        return (self.chunks, self.poi, self.imposter_sets)
+    }
+
     pub fn init_c_fast9(mut self) {
-        if self.chunk_reach == 1 and self.chunks.len() == 9usize and self.height <= 1024 and not self.chunks.any(|ch| ch.filled.is_wide()) {
-            var sp: List<usize> = [0usize; 9usize]
-            var sl: List<usize> = [0usize; 9usize]
-            var nm: List<u64> = [0u64; 9usize]
-            var np: List<usize> = [0usize; 9usize]
-            var im: List<u8> = [0u8; 9usize]
-            var hm: List<usize> = [0usize; 54usize]
+        if self.chunk_reach == 1 and self.chunks.len() == 9usize and self.height >= 0 and (self.height & 15) == 0 and self.height <= 1024 and not self.chunks.any(|ch| ch.filled.is_wide()) {
+            if self.c_states_ptrs.len() != 9usize { self.c_states_ptrs = [0usize; 9usize] }
+            if self.c_states_lens.len() != 9usize { self.c_states_lens = [0usize; 9usize] }
+            if self.c_non_air_masks.len() != 9usize { self.c_non_air_masks = [0u64; 9usize] }
+            if self.c_non_air_ptrs.len() != 9usize { self.c_non_air_ptrs = [0usize; 9usize] }
+            if self.c_imposters.len() != 9usize { self.c_imposters = [0u8; 9usize] }
+            if self.c_hm_ptrs.len() != 54usize { self.c_hm_ptrs = [0usize; 54usize] }
             unsafe {
                 for c in 0usize..9usize {
-                    sp[c] = (self.chunks[c].filled.states.as_ptr()).addr()
-                    sl[c] = self.chunks[c].filled.states.len()
-                    nm[c] = self.chunks[c].non_air_mask
-                    np[c] = (self.chunks[c].non_air.as_ptr()).addr()
-                    im[c] = if self.chunks[c].imposter { 1u8 } else { 0u8 }
-                    hm[c * 6usize] = (self.chunks[c].filled.world_surface.as_ptr()).addr()
-                    hm[c * 6usize + 2usize] = (self.chunks[c].filled.ocean_floor.as_ptr()).addr()
+                    self.c_states_ptrs[c] = (self.chunks[c].filled.states.as_ptr()).addr()
+                    self.c_states_lens[c] = self.chunks[c].filled.states.len()
+                    self.c_non_air_masks[c] = self.chunks[c].non_air_mask
+                    self.c_non_air_ptrs[c] = (self.chunks[c].non_air.as_ptr()).addr()
+                    self.c_imposters[c] = if self.chunks[c].imposter { 1u8 } else { 0u8 }
+                    self.c_hm_ptrs[c * 6usize] = (self.chunks[c].filled.world_surface.as_ptr()).addr()
+                    self.c_hm_ptrs[c * 6usize + 2usize] = (self.chunks[c].filled.ocean_floor.as_ptr()).addr()
                     for k in [1usize, 3usize, 4usize, 5usize] {
-                        if self.chunks[c].primed[k] {
-                            hm[c * 6usize + k] = (self.chunks[c].finals[k].as_ptr()).addr()
+                        self.c_hm_ptrs[c * 6usize + k] = if self.chunks[c].primed[k] {
+                            (self.chunks[c].finals[k].as_ptr()).addr()
+                        } else {
+                            0usize
                         }
                     }
                 }
             }
-            self.c_states_ptrs = sp
-            self.c_states_lens = sl
-            self.c_non_air_masks = nm
-            self.c_non_air_ptrs = np
-            self.c_imposters = im
-            self.c_hm_ptrs = hm
             let n_sec = usize.wrap(self.height >> 4)
+            self.c_bio_n_sec = i32.wrap(n_sec)
             let n_bio = 9usize * n_sec
-            var bs: List<i32> = [-1; n_bio]
-            var bb: List<u8> = [0u8; n_bio]
-            var bg: List<u8> = [0u8; n_bio]
-            var bl: List<usize> = [0usize; n_bio]
-            var bp: List<usize> = [0usize; n_bio]
+            if self.c_bio_single.len() != n_bio { self.c_bio_single = [-1; n_bio] }
+            if self.c_bio_bits.len() != n_bio { self.c_bio_bits = [0u8; n_bio] }
+            if self.c_bio_is_global.len() != n_bio { self.c_bio_is_global = [0u8; n_bio] }
+            if self.c_bio_longs.len() != n_bio { self.c_bio_longs = [0usize; n_bio] }
+            if self.c_bio_pal.len() != n_bio { self.c_bio_pal = [0usize; n_bio] }
             for c in 0usize..9usize {
+                let base = c * n_sec
                 if self.chunks[c].upscaled_biomes.len() == n_sec {
-                    let base = c * n_sec
                     for sec in 0usize..n_sec {
                         let slot = base + sec
                         let (bits, val_or_global, lp, pp) = self.chunks[c].upscaled_biomes[sec].c_desc()
                         if bits == 0 {
-                            bs[slot] = val_or_global
+                            self.c_bio_single[slot] = val_or_global
+                            self.c_bio_bits[slot] = 0u8
+                            self.c_bio_is_global[slot] = 0u8
+                            self.c_bio_longs[slot] = 0usize
+                            self.c_bio_pal[slot] = 0usize
                         } else if bits >= 1 and bits <= 32 and lp != 0usize and (val_or_global != 0 or pp != 0usize) {
-                            bb[slot] = u8.wrap(bits)
-                            bg[slot] = if val_or_global != 0 { 1u8 } else { 0u8 }
-                            bl[slot] = lp
-                            bp[slot] = pp
+                            self.c_bio_single[slot] = -1
+                            self.c_bio_bits[slot] = u8.wrap(bits)
+                            self.c_bio_is_global[slot] = if val_or_global != 0 { 1u8 } else { 0u8 }
+                            self.c_bio_longs[slot] = lp
+                            self.c_bio_pal[slot] = pp
+                        } else {
+                            self.c_bio_single[slot] = -1
+                            self.c_bio_bits[slot] = 0u8
+                            self.c_bio_is_global[slot] = 0u8
+                            self.c_bio_longs[slot] = 0usize
+                            self.c_bio_pal[slot] = 0usize
                         }
+                    }
+                } else {
+                    for sec in 0usize..n_sec {
+                        let slot = base + sec
+                        self.c_bio_single[slot] = -1
+                        self.c_bio_bits[slot] = 0u8
+                        self.c_bio_is_global[slot] = 0u8
+                        self.c_bio_longs[slot] = 0usize
+                        self.c_bio_pal[slot] = 0usize
                     }
                 }
             }
-            self.c_bio_single = bs
-            self.c_bio_n_sec = i32.wrap(n_sec)
-            self.c_bio_bits = bb
-            self.c_bio_is_global = bg
-            self.c_bio_longs = bl
-            self.c_bio_pal = bp
-            var rd: List<usize> = [0usize; 15usize]
+            if self.c_reg_desc.len() != 15usize { self.c_reg_desc = [0usize; 15usize] }
             unsafe {
-                rd[0usize] = (self.c_states_ptrs.as_ptr()).addr()
-                rd[1usize] = (self.c_states_lens.as_ptr()).addr()
-                rd[2usize] = (self.c_non_air_masks.as_ptr()).addr()
-                rd[3usize] = (self.c_imposters.as_ptr()).addr()
-                rd[4usize] = (self.c_hm_ptrs.as_ptr()).addr()
-                rd[5usize] = if n_sec > 0usize { (self.c_bio_single.as_ptr()).addr() } else { 0usize }
-                rd[6usize] = n_sec
-                rd[7usize] = usize.wrap(i64(self.cx))
-                rd[8usize] = usize.wrap(i64(self.cz))
-                rd[9usize] = usize.wrap(i64(self.min_y))
-                rd[10usize] = usize.wrap(i64(self.height))
-                rd[11usize] = if n_sec > 0usize { (self.c_bio_bits.as_ptr()).addr() } else { 0usize }
-                rd[12usize] = if n_sec > 0usize { (self.c_bio_is_global.as_ptr()).addr() } else { 0usize }
-                rd[13usize] = if n_sec > 0usize { (self.c_bio_longs.as_ptr()).addr() } else { 0usize }
-                rd[14usize] = if n_sec > 0usize { (self.c_bio_pal.as_ptr()).addr() } else { 0usize }
+                self.c_reg_desc[0usize] = (self.c_states_ptrs.as_ptr()).addr()
+                self.c_reg_desc[1usize] = (self.c_states_lens.as_ptr()).addr()
+                self.c_reg_desc[2usize] = (self.c_non_air_masks.as_ptr()).addr()
+                self.c_reg_desc[3usize] = (self.c_imposters.as_ptr()).addr()
+                self.c_reg_desc[4usize] = (self.c_hm_ptrs.as_ptr()).addr()
+                self.c_reg_desc[5usize] = if n_sec > 0usize { (self.c_bio_single.as_ptr()).addr() } else { 0usize }
+                self.c_reg_desc[6usize] = n_sec
+                self.c_reg_desc[7usize] = usize.wrap(i64(self.cx))
+                self.c_reg_desc[8usize] = usize.wrap(i64(self.cz))
+                self.c_reg_desc[9usize] = usize.wrap(i64(self.min_y))
+                self.c_reg_desc[10usize] = usize.wrap(i64(self.height))
+                self.c_reg_desc[11usize] = if n_sec > 0usize { (self.c_bio_bits.as_ptr()).addr() } else { 0usize }
+                self.c_reg_desc[12usize] = if n_sec > 0usize { (self.c_bio_is_global.as_ptr()).addr() } else { 0usize }
+                self.c_reg_desc[13usize] = if n_sec > 0usize { (self.c_bio_longs.as_ptr()).addr() } else { 0usize }
+                self.c_reg_desc[14usize] = if n_sec > 0usize { (self.c_bio_pal.as_ptr()).addr() } else { 0usize }
             }
-            self.c_reg_desc = rd
             if self.c_place_stk.len() < 1024usize {
                 self.c_place_stk = [0; 1024usize]
             }
             self.c_place_stk_top = 0
             self.c_fast9 = true
         } else {
+            self.c_bio_n_sec = 0
             self.c_fast9 = false
         }
     }
@@ -2834,6 +2945,9 @@ impl BlockAccess for Region {
             return facts.ids.air_state
         }
         let idx = usize.wrap((ry << 8) | ((z & 15) << 4) | (x & 15))
+        if self.c_fast9 {
+            return unsafe { u32(self.c_states_ptrs.as_ptr().add(c).read().to_ptr<u16>().read_at(idx)) }
+        }
         return unsafe {
             if self.chunks[c].filled.wide_states.is_empty() {
                 u32(self.chunks[c].filled.states.as_ptr().add(idx).read())
@@ -2922,9 +3036,6 @@ impl BlockAccess for Region {
         if c < 16usize {
             self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
-        if c < 16usize {
-            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
-        }
         self.chunks[c].block_ticks.push(Tick { kind: block, x: x, y: y, z: z, priority: priority })
     }
 
@@ -2973,9 +3084,6 @@ impl BlockAccess for Region {
             if not fast_key {
                 self.chunks[c].fluid_tick_set = none
             }
-        }
-        if c < 16usize {
-            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
         if c < 16usize {
             self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))

@@ -5,6 +5,7 @@ module worldgen.beardifier
 
 import math.mth.{fast_inv_sqrt}
 import std.java.math.{pow}
+import std.memory.{uninit}
 import worldgen.noise.{Volume}
 
 /// `TerrainAdjustment`, as `worldgen.structures` numbers it, `none` being 0.
@@ -50,41 +51,79 @@ pub struct Beardifier {
 pub struct Gathered {
     rigids: List<Rigid>
     junctions: List<Point>
-    any: Extent?
 }
 
 impl Gathered {
     pub fn new() -> Gathered {
-        return Gathered { rigids: List<Rigid>(), junctions: List<Point>(), any: none }
+        return Gathered { rigids: List<Rigid>(), junctions: List<Point>() }
     }
 
     /// A rigid piece.
     pub fn add_rigid(mut self, bb: Extent, adjustment: i32, ground_delta: i32) {
         self.rigids.push(Rigid { bb: bb, adjustment: adjustment, ground_delta: ground_delta })
-        self.include(bb)
     }
 
     /// A junction.
     pub fn add_junction(mut self, x: i32, ground_y: i32, z: i32) {
         self.junctions.push(Point { x: x, ground_y: ground_y, z: z })
-        self.include(Extent { min_x: x, min_y: ground_y, min_z: z, max_x: x, max_y: ground_y, max_z: z })
     }
 
-    fn include(mut self, b: Extent) {
-        if let a = self.any {
-            self.any = some(Extent { min_x: a.min_x.min(b.min_x), min_y: a.min_y.min(b.min_y), min_z: a.min_z.min(b.min_z), max_x: a.max_x.max(b.max_x), max_y: a.max_y.max(b.max_y), max_z: a.max_z.max(b.max_z) })
-        } else {
-            self.any = some(b)
+    /// The beardifier, its box the exact union of what each gathered piece and junction can reach;
+    /// none, as `EMPTY`, where nothing can reach any block. `kernel` is `beard_kernel()`, or empty
+    /// for a beardifier given it later with `Beardifier.set_kernel`.
+    pub fn finish(own self, kernel: own List<f32>) -> Beardifier? {
+        if self.rigids.is_empty() and self.junctions.is_empty() {
+            return none
         }
-    }
-
-    /// The beardifier, its box everything gathered grown by 24; none, as `EMPTY`, where nothing
-    /// was. `kernel` is `beard_kernel()`, or empty for a beardifier given it later with
-    /// `Beardifier.set_kernel`.
-    pub fn finish(self, kernel: own List<f32>) -> Beardifier? {
-        let a = self.any else return none
-        let affected = Extent { min_x: a.min_x - 24, min_y: a.min_y - 24, min_z: a.min_z - 24, max_x: a.max_x + 24, max_y: a.max_y + 24, max_z: a.max_z + 24 }
-        return some(Beardifier { rigids: self.rigids.copy(), junctions: self.junctions.copy(), affected: affected, kernel: Shared(kernel) })
+        var min_x = i32.MAX
+        var min_y = i32.MAX
+        var min_z = i32.MAX
+        var max_x = i32.MIN
+        var max_y = i32.MIN
+        var max_z = i32.MIN
+        for r in self.rigids {
+            if r.adjustment < BURY or r.adjustment > ENCAPSULATE {
+                continue
+            }
+            let b = r.bb
+            let ground = b.min_y + r.ground_delta
+            let r_xz = if r.adjustment == BURY { 5 } else { 11 }
+            let (by0, by1) = if r.adjustment == BURY {
+                (ground - 11, ground + 11)
+            } else if r.adjustment == BEARD_THIN {
+                (ground - 12, ground + 11)
+            } else if r.adjustment == BEARD_BOX {
+                (ground - 11, b.max_y + 11)
+            } else {
+                (b.min_y - 11, b.max_y + 11)
+            }
+            if by0 > by1 {
+                continue
+            }
+            let bx0 = b.min_x - r_xz
+            let bx1 = b.max_x + r_xz
+            let bz0 = b.min_z - r_xz
+            let bz1 = b.max_z + r_xz
+            if bx0 < min_x { min_x = bx0 }
+            if bx1 > max_x { max_x = bx1 }
+            if by0 < min_y { min_y = by0 }
+            if by1 > max_y { max_y = by1 }
+            if bz0 < min_z { min_z = bz0 }
+            if bz1 > max_z { max_z = bz1 }
+        }
+        for j in self.junctions {
+            if j.x - 12 < min_x { min_x = j.x - 12 }
+            if j.x + 11 > max_x { max_x = j.x + 11 }
+            if j.ground_y - 12 < min_y { min_y = j.ground_y - 12 }
+            if j.ground_y + 11 > max_y { max_y = j.ground_y + 11 }
+            if j.z - 12 < min_z { min_z = j.z - 12 }
+            if j.z + 11 > max_z { max_z = j.z + 11 }
+        }
+        if min_x > max_x or min_y > max_y or min_z > max_z {
+            return none
+        }
+        let affected = Extent { min_x: min_x, min_y: min_y, min_z: min_z, max_x: max_x, max_y: max_y, max_z: max_z }
+        return some(Beardifier { rigids: self.rigids, junctions: self.junctions, affected: affected, kernel: Shared(kernel) })
     }
 }
 
@@ -221,12 +260,25 @@ impl Beardifier {
         var low = 0.0
         var high = 0.0
         for r in self.rigids {
-            let b = r.bb
-            let ground = b.min_y + r.ground_delta
-            if b.max_x + 12 < min_x or b.min_x - 12 > max_x or b.max_z + 12 < min_z or b.min_z - 12 > max_z {
+            if r.adjustment < BURY or r.adjustment > ENCAPSULATE {
                 continue
             }
-            if b.max_y.max(ground) + 24 < min_y or b.min_y.min(ground) - 24 > max_y {
+            let b = r.bb
+            let ground = b.min_y + r.ground_delta
+            let r_xz = if r.adjustment == BURY { 5 } else { 11 }
+            if b.max_x + r_xz < min_x or b.min_x - r_xz > max_x or b.max_z + r_xz < min_z or b.min_z - r_xz > max_z {
+                continue
+            }
+            let (by0, by1) = if r.adjustment == BURY {
+                (ground - 11, ground + 11)
+            } else if r.adjustment == BEARD_THIN {
+                (ground - 12, ground + 11)
+            } else if r.adjustment == BEARD_BOX {
+                (ground - 11, b.max_y + 11)
+            } else {
+                (b.min_y - 11, b.max_y + 11)
+            }
+            if by0 > by1 or by1 < min_y or by0 > max_y {
                 continue
             }
             if r.adjustment == BURY {
@@ -239,7 +291,7 @@ impl Beardifier {
             }
         }
         for j in self.junctions {
-            if j.x + 12 < min_x or j.x - 12 > max_x or j.z + 12 < min_z or j.z - 12 > max_z or j.ground_y + 12 < min_y or j.ground_y - 12 > max_y {
+            if j.x + 11 < min_x or j.x - 12 > max_x or j.z + 11 < min_z or j.z - 12 > max_z or j.ground_y + 11 < min_y or j.ground_y - 12 > max_y {
                 continue
             }
             low -= 0.3
@@ -288,11 +340,12 @@ impl Beardifier {
         var vj_heap = false
         for i in 0..self.rigids.len() {
             let r = self.rigids[i]
-            if r.adjustment == 0 {
+            if r.adjustment < BURY or r.adjustment > ENCAPSULATE {
                 continue
             }
             let b = r.bb
-            if b.max_x + 12 < vx0 or b.min_x - 12 > vx1 or b.max_z + 12 < vz0 or b.min_z - 12 > vz1 {
+            let r_xz = if r.adjustment == BURY { 5 } else { 11 }
+            if b.max_x + r_xz < vx0 or b.min_x - r_xz > vx1 or b.max_z + r_xz < vz0 or b.min_z - r_xz > vz1 {
                 continue
             }
             let ground = b.min_y + r.ground_delta
@@ -324,7 +377,7 @@ impl Beardifier {
         }
         for i in 0..self.junctions.len() {
             let j = self.junctions[i]
-            if j.x + 12 < vx0 or j.x - 12 > vx1 or j.z + 12 < vz0 or j.z - 12 > vz1 or j.ground_y + 11 < vy0 or j.ground_y - 12 > vy1 {
+            if j.x + 11 < vx0 or j.x - 12 > vx1 or j.z + 11 < vz0 or j.z - 12 > vz1 or j.ground_y + 11 < vy0 or j.ground_y - 12 > vy1 {
                 continue
             }
             if not vj_heap and vj_len < 64usize {
@@ -347,16 +400,24 @@ impl Beardifier {
             return
         }
         let col_len = usize.wrap(max_y - min_y + 1)
-        var col_stack: [f32; 384] = [0.0f32; 384]
+        var col_stack: [f32; 384] = unsafe { uninit() }
         var col_heap = List<f32>()
         let use_stack = col_len <= 384
         if not use_stack {
             col_heap = [0.0f32; col_len]
         }
-        var cr_stack: [usize; 64] = [0usize; 64]
-        var cj_stack: [usize; 64] = [0usize; 64]
+        var cr_stack: [usize; 64] = unsafe { uninit() }
+        var cr_y0: [i32; 64] = unsafe { uninit() }
+        var cr_y1: [i32; 64] = unsafe { uninit() }
+        var cj_stack: [usize; 64] = unsafe { uninit() }
+        var cj_y0: [i32; 64] = unsafe { uninit() }
+        var cj_y1: [i32; 64] = unsafe { uninit() }
         var rigids = List<usize>()
         var junctions = List<usize>()
+        var rigids_y0 = List<i32>()
+        var rigids_y1 = List<i32>()
+        var junctions_y0 = List<i32>()
+        var junctions_y1 = List<i32>()
         let step_y = v.step_y
         let v_min_y = v.min_y
         let klen = self.kernel.value.len()
@@ -368,6 +429,8 @@ impl Beardifier {
                 var cj_len: usize = 0
                 var cr_heap = false
                 var cj_heap = false
+                var t_lo = max_y + 1
+                var t_hi = min_y - 1
                 if vr_heap or vj_heap {
                     if not vr_heap {
                         vol_rigids.clear()
@@ -380,73 +443,92 @@ impl Beardifier {
                     self.near_column_from(bx, bz, vol_rigids, vol_junctions, mut rigids, mut junctions)
                     cr_heap = true
                     cj_heap = true
+                    rigids_y0.clear()
+                    rigids_y1.clear()
+                    junctions_y0.clear()
+                    junctions_y1.clear()
+                    for ri in 0..rigids.len() {
+                        let r = self.rigids[rigids[ri]]
+                        let b = r.bb
+                        let ground = b.min_y + r.ground_delta
+                        let (by0, by1) = if r.adjustment == BURY {
+                            (ground - 11, ground + 11)
+                        } else if r.adjustment == BEARD_THIN {
+                            (ground - 12, ground + 11)
+                        } else if r.adjustment == BEARD_BOX {
+                            (ground - 11, b.max_y + 11)
+                        } else {
+                            (b.min_y - 11, b.max_y + 11)
+                        }
+                        let y0 = min_y.max(ceil_div(by0 - v_min_y, step_y))
+                        let y1 = max_y.min(floor_div(by1 - v_min_y, step_y))
+                        rigids_y0.push(y0)
+                        rigids_y1.push(y1)
+                        if y0 <= y1 {
+                            if y0 < t_lo { t_lo = y0 }
+                            if y1 > t_hi { t_hi = y1 }
+                        }
+                    }
+                    for ji in 0..junctions.len() {
+                        let j = self.junctions[junctions[ji]]
+                        let y0 = min_y.max(ceil_div(j.ground_y - 12 - v_min_y, step_y))
+                        let y1 = max_y.min(floor_div(j.ground_y + 11 - v_min_y, step_y))
+                        junctions_y0.push(y0)
+                        junctions_y1.push(y1)
+                        if y0 <= y1 {
+                            if y0 < t_lo { t_lo = y0 }
+                            if y1 > t_hi { t_hi = y1 }
+                        }
+                    }
                 } else {
                     for k in 0..vr_len {
                         let i = vr_stack[k]
-                        let b = self.rigids[i].bb
-                        if bx >= b.min_x - 12 and bx <= b.max_x + 12 and bz >= b.min_z - 12 and bz <= b.max_z + 12 {
-                            cr_stack[cr_len] = i
-                            cr_len += 1usize
+                        let r = self.rigids[i]
+                        let b = r.bb
+                        let r_xz = if r.adjustment == BURY { 5 } else { 11 }
+                        if bx >= b.min_x - r_xz and bx <= b.max_x + r_xz and bz >= b.min_z - r_xz and bz <= b.max_z + r_xz {
+                            let ground = b.min_y + r.ground_delta
+                            let (by0, by1) = if r.adjustment == BURY {
+                                (ground - 11, ground + 11)
+                            } else if r.adjustment == BEARD_THIN {
+                                (ground - 12, ground + 11)
+                            } else if r.adjustment == BEARD_BOX {
+                                (ground - 11, b.max_y + 11)
+                            } else {
+                                (b.min_y - 11, b.max_y + 11)
+                            }
+                            let y0 = min_y.max(ceil_div(by0 - v_min_y, step_y))
+                            let y1 = max_y.min(floor_div(by1 - v_min_y, step_y))
+                            if y0 <= y1 {
+                                cr_stack[cr_len] = i
+                                cr_y0[cr_len] = y0
+                                cr_y1[cr_len] = y1
+                                cr_len += 1usize
+                                if y0 < t_lo { t_lo = y0 }
+                                if y1 > t_hi { t_hi = y1 }
+                            }
                         }
                     }
                     for k in 0..vj_len {
                         let i = vj_stack[k]
                         let j = self.junctions[i]
-                        if bx >= j.x - 12 and bx <= j.x + 12 and bz >= j.z - 12 and bz <= j.z + 12 {
-                            cj_stack[cj_len] = i
-                            cj_len += 1usize
+                        if bx >= j.x - 12 and bx <= j.x + 11 and bz >= j.z - 12 and bz <= j.z + 11 {
+                            let y0 = min_y.max(ceil_div(j.ground_y - 12 - v_min_y, step_y))
+                            let y1 = max_y.min(floor_div(j.ground_y + 11 - v_min_y, step_y))
+                            if y0 <= y1 {
+                                cj_stack[cj_len] = i
+                                cj_y0[cj_len] = y0
+                                cj_y1[cj_len] = y1
+                                cj_len += 1usize
+                                if y0 < t_lo { t_lo = y0 }
+                                if y1 > t_hi { t_hi = y1 }
+                            }
                         }
                     }
                 }
                 let cr_n = if cr_heap { rigids.len() } else { cr_len }
                 let cj_n = if cj_heap { junctions.len() } else { cj_len }
-                if cr_n == 0usize and cj_n == 0usize {
-                    continue
-                }
-                var t_lo = max_y + 1
-                var t_hi = min_y - 1
-                for ri in 0..cr_n {
-                    let i = if cr_heap { rigids[ri] } else { cr_stack[ri] }
-                    let r = self.rigids[i]
-                    let b = r.bb
-                    let ground = b.min_y + r.ground_delta
-                    let (by0, by1) = if r.adjustment == BURY {
-                        (ground - 11, ground + 11)
-                    } else if r.adjustment == BEARD_THIN {
-                        (ground - 12, ground + 11)
-                    } else if r.adjustment == BEARD_BOX {
-                        (ground - 11, b.max_y + 11)
-                    } else {
-                        (b.min_y - 11, b.max_y + 11)
-                    }
-                    let y0 = min_y.max(ceil_div(by0 - v_min_y, step_y))
-                    let y1 = max_y.min(floor_div(by1 - v_min_y, step_y))
-                    if y0 > y1 {
-                        continue
-                    }
-                    if y0 < t_lo {
-                        t_lo = y0
-                    }
-                    if y1 > t_hi {
-                        t_hi = y1
-                    }
-                }
-                for ji in 0..cj_n {
-                    let i = if cj_heap { junctions[ji] } else { cj_stack[ji] }
-                    let j = self.junctions[i]
-                    let y0 = min_y.max(ceil_div(j.ground_y - 12 - v_min_y, step_y))
-                    let y1 = max_y.min(floor_div(j.ground_y + 11 - v_min_y, step_y))
-                    if y0 > y1 {
-                        continue
-                    }
-                    if y0 < t_lo {
-                        t_lo = y0
-                    }
-                    if y1 > t_hi {
-                        t_hi = y1
-                    }
-                }
-                if t_lo > t_hi {
+                if (cr_n == 0usize and cj_n == 0usize) or t_lo > t_hi {
                     continue
                 }
                 unsafe {
@@ -456,6 +538,11 @@ impl Beardifier {
                         col_p.add(k).write(0.0f32)
                     }
                     for ri in 0..cr_n {
+                        let y0 = if cr_heap { rigids_y0[ri] } else { cr_y0[ri] }
+                        let y1 = if cr_heap { rigids_y1[ri] } else { cr_y1[ri] }
+                        if y0 > y1 {
+                            continue
+                        }
                         let i = if cr_heap { rigids[ri] } else { cr_stack[ri] }
                         let r = self.rigids[i]
                         let b = r.bb
@@ -470,11 +557,6 @@ impl Beardifier {
                             if fx2 + fz2 >= 36.0f32 {
                                 continue
                             }
-                            let y0 = min_y.max(ceil_div(ground - 11 - v_min_y, step_y))
-                            let y1 = max_y.min(floor_div(ground + 11 - v_min_y, step_y))
-                            if y0 > y1 {
-                                continue
-                            }
                             var by = v_min_y + y0 * step_y
                             for y in y0..y1 + 1 {
                                 let fy = f32.nearest(f64(by - ground)) / 2.0f32
@@ -487,23 +569,34 @@ impl Beardifier {
                                 by += step_y
                             }
                         } else if r.adjustment == BEARD_THIN {
-                            if dx >= 12 or dz >= 12 {
-                                continue
-                            }
-                            let y0 = min_y.max(ceil_div(ground - 12 - v_min_y, step_y))
-                            let y1 = max_y.min(floor_div(ground + 11 - v_min_y, step_y))
-                            if y0 > y1 {
-                                continue
-                            }
                             let k_xz = (dz + 12) * 576 + (dx + 12) * 24
                             var by = v_min_y + y0 * step_y
                             if klen >= 27648usize {
                                 let tp = kp.add(13824usize + usize.wrap(k_xz))
-                                for y in y0..y1 + 1 {
-                                    let yi = by - ground + 12
-                                    let q = col_p.add(usize.wrap(y - min_y))
-                                    q.write(q.read() + tp.add(usize.wrap(yi)).read() * 0.8f32)
-                                    by += step_y
+                                if step_y == 1 {
+                                    let len_y = usize.wrap(y1 - y0 + 1)
+                                    let qp_base = col_p.add(usize.wrap(y0 - min_y))
+                                    let tp_base = tp.add(usize.wrap(by - ground + 12))
+                                    let v08 = f32x8.splat(0.8f32)
+                                    var k = 0usize
+                                    while k + 8usize <= len_y {
+                                        let qv = f32x8.load(qp_base.add(k))
+                                        let tv = f32x8.load(tp_base.add(k))
+                                        (qv + tv * v08).store(qp_base.add(k))
+                                        k += 8usize
+                                    }
+                                    while k < len_y {
+                                        let q = qp_base.add(k)
+                                        q.write(q.read() + tp_base.add(k).read() * 0.8f32)
+                                        k += 1usize
+                                    }
+                                } else {
+                                    for y in y0..y1 + 1 {
+                                        let yi = by - ground + 12
+                                        let q = col_p.add(usize.wrap(y - min_y))
+                                        q.write(q.read() + tp.add(usize.wrap(yi)).read() * 0.8f32)
+                                        by += step_y
+                                    }
                                 }
                             } else {
                                 let fx = f32.nearest(f64(dx))
@@ -527,14 +620,6 @@ impl Beardifier {
                                 }
                             }
                         } else if r.adjustment == BEARD_BOX {
-                            if dx >= 12 or dz >= 12 {
-                                continue
-                            }
-                            let y0 = min_y.max(ceil_div(ground - 11 - v_min_y, step_y))
-                            let y1 = max_y.min(floor_div(b.max_y + 11 - v_min_y, step_y))
-                            if y0 > y1 {
-                                continue
-                            }
                             let fx = f32.nearest(f64(dx))
                             let fz = f32.nearest(f64(dz))
                             let fx2 = fx * fx
@@ -577,11 +662,6 @@ impl Beardifier {
                             if d_xz >= 36.0f32 {
                                 continue
                             }
-                            let y0 = min_y.max(ceil_div(b.min_y - 11 - v_min_y, step_y))
-                            let y1 = max_y.min(floor_div(b.max_y + 11 - v_min_y, step_y))
-                            if y0 > y1 {
-                                continue
-                            }
                             // Inside `[b.min_y ..= b.max_y]`, `dy == 0` so `add` is constant across the whole room height.
                             let add_in = (1.0f32 - f32.nearest(f64(d_xz).sqrt()) / 6.0f32) * 0.8f32
                             let in_y0 = y0.max(ceil_div(b.min_y - v_min_y, step_y))
@@ -600,9 +680,18 @@ impl Beardifier {
                                 by += step_y
                             }
                             if in_y0 <= in_y1 {
-                                for y in in_y0..in_y1 + 1 {
-                                    let q = col_p.add(usize.wrap(y - min_y))
+                                let in_len = usize.wrap(in_y1 - in_y0 + 1)
+                                let qp_base = col_p.add(usize.wrap(in_y0 - min_y))
+                                let va = f32x8.splat(add_in)
+                                var k = 0usize
+                                while k + 8usize <= in_len {
+                                    (f32x8.load(qp_base.add(k)) + va).store(qp_base.add(k))
+                                    k += 8usize
+                                }
+                                while k < in_len {
+                                    let q = qp_base.add(k)
                                     q.write(q.read() + add_in)
+                                    k += 1usize
                                 }
                             }
                             let hi_start = y0.max(in_y1 + 1)
@@ -622,56 +711,67 @@ impl Beardifier {
                             }
                         }
                     }
-                }
-                for ji in 0..cj_n {
-                    let i = if cj_heap { junctions[ji] } else { cj_stack[ji] }
-                    let j = self.junctions[i]
-                    let dx = bx - j.x
-                    let dz = bz - j.z
-                    let xi = dx + 12
-                    let zi = dz + 12
-                    if u32.wrap(xi) >= 24u32 or u32.wrap(zi) >= 24u32 {
-                        continue
-                    }
-                    let y0 = min_y.max(ceil_div(j.ground_y - 12 - v_min_y, step_y))
-                    let y1 = max_y.min(floor_div(j.ground_y + 11 - v_min_y, step_y))
-                    if y0 > y1 {
-                        continue
-                    }
-                    let k_xz = zi * 576 + xi * 24
-                    var by = v_min_y + y0 * step_y
-                    if klen >= 27648usize {
-                        unsafe {
-                            let col_p = if use_stack { col_stack.as_mut_ptr() } else { col_heap.as_mut_ptr() }
-                            let tp = self.kernel.value.as_ptr().add(13824usize + usize.wrap(k_xz))
-                            for y in y0..y1 + 1 {
-                                let yi = by - j.ground_y + 12
-                                let add = tp.add(usize.wrap(yi)).read() * 0.4f32
-                                let q = col_p.add(usize.wrap(y - min_y))
-                                q.write(q.read() + add)
-                                by += step_y
-                            }
+                    for ji in 0..cj_n {
+                        let y0 = if cj_heap { junctions_y0[ji] } else { cj_y0[ji] }
+                        let y1 = if cj_heap { junctions_y1[ji] } else { cj_y1[ji] }
+                        if y0 > y1 {
+                            continue
                         }
-                    } else {
-                        let fx = f32.nearest(f64(dx))
-                        let fz = f32.nearest(f64(dz))
-                        let fx2 = fx * fx
-                        let fz2 = fz * fz
-                        for y in y0..y1 + 1 {
-                            let dy = by - j.ground_y
-                            let yi = dy + 12
-                            if yi >= 0 and yi < 24 {
-                                let dy_offset = f32.nearest(f64(dy)) + 0.5f32
-                                let d = fx2 + dy_offset * dy_offset + fz2
-                                let val = -dy_offset * f32.nearest(fast_inv_sqrt(f64(d / 2.0f32))) / 2.0f32
-                                let ki = usize.wrap(k_xz + yi)
-                                if ki < klen {
-                                    let add = val * self.kernel.value[ki] * 0.4f32
-                                    let ci = usize.wrap(y - min_y)
-                                    if use_stack { col_stack[ci] += add } else { col_heap[ci] += add }
+                        let i = if cj_heap { junctions[ji] } else { cj_stack[ji] }
+                        let j = self.junctions[i]
+                        let dx = bx - j.x
+                        let dz = bz - j.z
+                        let xi = dx + 12
+                        let zi = dz + 12
+                        let k_xz = zi * 576 + xi * 24
+                        var by = v_min_y + y0 * step_y
+                        if klen >= 27648usize {
+                            let tp = kp.add(13824usize + usize.wrap(k_xz))
+                            if step_y == 1 {
+                                let len_y = usize.wrap(y1 - y0 + 1)
+                                let qp_base = col_p.add(usize.wrap(y0 - min_y))
+                                let tp_base = tp.add(usize.wrap(by - j.ground_y + 12))
+                                let v04 = f32x8.splat(0.4f32)
+                                var k = 0usize
+                                while k + 8usize <= len_y {
+                                    let qv = f32x8.load(qp_base.add(k))
+                                    let tv = f32x8.load(tp_base.add(k))
+                                    (qv + tv * v04).store(qp_base.add(k))
+                                    k += 8usize
+                                }
+                                while k < len_y {
+                                    let q = qp_base.add(k)
+                                    q.write(q.read() + tp_base.add(k).read() * 0.4f32)
+                                    k += 1usize
+                                }
+                            } else {
+                                for y in y0..y1 + 1 {
+                                    let yi = by - j.ground_y + 12
+                                    let q = col_p.add(usize.wrap(y - min_y))
+                                    q.write(q.read() + tp.add(usize.wrap(yi)).read() * 0.4f32)
+                                    by += step_y
                                 }
                             }
-                            by += step_y
+                        } else {
+                            let fx = f32.nearest(f64(dx))
+                            let fz = f32.nearest(f64(dz))
+                            let fx2 = fx * fx
+                            let fz2 = fz * fz
+                            for y in y0..y1 + 1 {
+                                let dy = by - j.ground_y
+                                let yi = dy + 12
+                                if yi >= 0 and yi < 24 {
+                                    let dy_offset = f32.nearest(f64(dy)) + 0.5f32
+                                    let d = fx2 + dy_offset * dy_offset + fz2
+                                    let val = -dy_offset * f32.nearest(fast_inv_sqrt(f64(d / 2.0f32))) / 2.0f32
+                                    let ki = usize.wrap(k_xz + yi)
+                                    if ki < klen {
+                                        let q = col_p.add(usize.wrap(y - min_y))
+                                        q.write(q.read() + val * kp.add(ki).read() * 0.4f32)
+                                    }
+                                }
+                                by += step_y
+                            }
                         }
                     }
                 }
@@ -680,15 +780,15 @@ impl Beardifier {
                 let cnt = usize.wrap(t_hi - t_lo + 1)
                 unsafe {
                     let op = out.as_mut_ptr().add(base)
-                    if use_stack {
-                        for k in 0..cnt {
-                            op.add(k).write(op.add(k).read() + col_stack[off + k])
-                        }
-                    } else {
-                        let cp = col_heap.as_ptr().add(off)
-                        for k in 0..cnt {
-                            op.add(k).write(op.add(k).read() + cp.add(k).read())
-                        }
+                    let cp = if use_stack { col_stack.as_ptr().add(off) } else { col_heap.as_ptr().add(off) }
+                    var k = 0usize
+                    while k + 8usize <= cnt {
+                        (f32x8.load(op.add(k)) + f32x8.load(cp.add(k))).store(op.add(k))
+                        k += 8usize
+                    }
+                    while k < cnt {
+                        op.add(k).write(op.add(k).read() + cp.add(k).read())
+                        k += 1usize
                     }
                 }
             }

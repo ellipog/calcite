@@ -1,6 +1,6 @@
 /// A folder of region files, as vanilla's `RegionFileStorage` keeps one: `region/`, `entities/`
 /// or `poi/`, each chunk's NBT in the file of its region of 32 × 32 chunks, `r.X.Z.mca`. The
-/// region files used last are kept, 256 of them, with their headers, as vanilla keeps its open
+/// region files used last are kept, 64 of them, with their headers, as vanilla keeps its open
 /// files, and so is a region whose file wasn't there when a chunk was read from it, which isn't
 /// looked for again until a chunk is written to it or it's dropped.
 ///
@@ -14,8 +14,8 @@ import std.fs.{FsError, is_file, list, make_dir_all}
 import storage.region.{Compression, ReadError, RegionFile, Stored, encode, encode_cached, unpack_cut}
 import world.pos.{ChunkPos}
 
-/// How many region files are kept, vanilla's `MAX_CACHE_SIZE`.
-pub const KEPT: usize = 256
+/// How many region files are kept in the LRU cache.
+pub const KEPT: usize = 64
 
 /// Minimum chunk `DataVersion` that doesn't trigger blending (`IOWorker.isOldChunk` /
 /// `DataFixers.BLENDING_VERSION`, 5122 in 26.4).
@@ -82,9 +82,13 @@ pub struct StartsScan {
 pub struct RegionStorage {
     folder: String
     sync: bool
+    dir_ready: bool = false
     sync_observer: Sender<i64>? = none
     // By region, packed as `ChunkPos.pack` packs one, the one used last first.
     kept: LinkedMap<i64, Kept>
+    // Single shared staging buffer loaned to each region file during a write batch so open
+    // regions do not retain up to KEPT * 2 MiB of idle buffers.
+    staging: List<u8>? = none
 }
 
 /// A chunk's NBT as `RegionStorage.write` takes it: `root`, a compound, written as `NbtIo.write`
@@ -234,14 +238,54 @@ impl RegionStorage {
             let made = try self.find(key, items[0].0, true, mut lines)
             var file = made else continue
             var failed: FsError? = none
+            file.set_staging(self.staging.take())
             match write_region_owned(mut file, items, now, self.sync, mut lines) {
                 ok => {},
                 err(e) => failed = some(e),
             }
-            self.kept.insert_first(key, Kept.Open(file))
+            self.staging = file.take_staging()
             if let e = failed {
                 fail e
             }
+            self.kept.insert_first(key, Kept.Open(file))
+        }
+    }
+
+    /// As `write_owned`, taking each payload from `chunks` in place so callers retain positions
+    /// for error reporting without allocating a parallel position list on successful batches.
+    pub fn write_taking(mut self, chunks: mut List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) ! FsError {
+        if chunks.is_empty() {
+            return
+        }
+        var regions = LinkedMap<i64, List<(ChunkPos, List<u8>?)>>()
+        for i in 0..chunks.len() {
+            let pos = chunks[i].0
+            let data = chunks[i].1.take()
+            let key = region_of(pos).pack()
+            if regions.contains(key) {
+                regions[key].push((pos, data))
+            } else {
+                var group = List<(ChunkPos, List<u8>?)>()
+                group.push((pos, data))
+                regions.insert(key, group)
+            }
+        }
+        loop {
+            let entry = regions.pop_first() else break
+            let (key, items) = entry
+            let made = try self.find(key, items[0].0, true, mut lines)
+            var file = made else continue
+            var failed: FsError? = none
+            file.set_staging(self.staging.take())
+            match write_region_owned(mut file, items, now, self.sync, mut lines) {
+                ok => {},
+                err(e) => failed = some(e),
+            }
+            self.staging = file.take_staging()
+            if let e = failed {
+                fail e
+            }
+            self.kept.insert_first(key, Kept.Open(file))
         }
     }
 
@@ -358,8 +402,20 @@ impl RegionStorage {
             try self.make_room()
             return none
         }
-        try make_dir_all(self.folder)
-        let file = try RegionFile.open(path, self.folder, mut lines)
+        if not self.dir_ready {
+            try make_dir_all(self.folder)
+            self.dir_ready = true
+        }
+        let file = match RegionFile.open(path, self.folder, mut lines) {
+            ok(f) => f,
+            err(FsError.NotFound) => {
+                self.dir_ready = false
+                try make_dir_all(self.folder)
+                self.dir_ready = true
+                try RegionFile.open(path, self.folder, mut lines)
+            },
+            err(e) => fail e,
+        }
         self.kept.insert_first(key, Kept.Open(file))
         try self.make_room()
         return match self.kept.remove(key) {

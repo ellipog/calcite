@@ -10,6 +10,7 @@ module worldgen.material
 
 import json.tree.{Json, Member, as_string, get}
 import pack.data.{Data}
+import std.memory.{uninit}
 import random.any.{AnyPositional, AnyRandom}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -28,7 +29,7 @@ import worldgen.sampler.{Context, FlatSurfBufs, Program, fill, ore_positive_y_ra
 import worldgen.secret.{Keyed, VEIN_RANDOM}
 import worldgen.temperature.{Temperatures}
 import worldgen.terrain.{Aquifer, Filled, Shape, StateReader, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, reprime_wg_heightmaps, reprime_wg_heightmaps_below, update}
-import worldgen.material_fast.{apply_surface_col, build_surface_chunk, flush_surface_col, flush_surface_span_carved, flush_surface_span_no_carve, scan_surface_spans}
+import worldgen.material_fast.{apply_surface_col, build_surface_chunk, flush_surface_col, flush_surface_span_carved, flush_surface_span_no_carve, scan_surface_spans, surf_ore_any_pos}
 import nbt.tag.{Tag}
 
 /// What a rule gives where it gives nothing: vanilla's `null`.
@@ -44,7 +45,7 @@ pub struct CarvingData {
     pub words_per_col: usize
     pub bits: List<u64>
     pub any: bool
-    pub uncarvable: List<u32>
+    pub uncarvable: Shared<List<u32>>
     pub dirt_block: u32
 }
 
@@ -710,38 +711,8 @@ fn compile_rule(p: Program, rules: Rules, ctx: mut Context, c: mut Compiled, see
                 dv = ctx.take_f32(usize.wrap(sz))
                 try fill(p, mut ctx, ds, mut dv, pos_vol)
                 let dlen = dv.len()
-                unsafe {
-                    let dp = dv.as_ptr()
-                    var vi: usize = 0
-                    while vi + 64usize <= dlen {
-                        var m: [f32; 8] = [0.0f32; 8]
-                        var off = vi
-                        let end = vi + 64usize
-                        while off < end {
-                            let q = dp.add(off)
-                            for lane in 0..8usize {
-                                let v = q.add(lane).read()
-                                if v > m[lane] {
-                                    m[lane] = v
-                                }
-                            }
-                            off += 8usize
-                        }
-                        if m[0] > 0.0f32 or m[1] > 0.0f32 or m[2] > 0.0f32 or m[3] > 0.0f32 or m[4] > 0.0f32 or m[5] > 0.0f32 or m[6] > 0.0f32 or m[7] > 0.0f32 {
-                            any_pos = true
-                            break
-                        }
-                        vi += 64usize
-                    }
-                    if not any_pos {
-                        while vi < dlen {
-                            if dp.add(vi).read() > 0.0f32 {
-                                any_pos = true
-                                break
-                            }
-                            vi += 1usize
-                        }
-                    }
+                if dlen > 0usize {
+                    any_pos = unsafe { surf_ore_any_pos(dv.as_ptr(), i32.wrap(dlen)) }
                 }
                 if not any_pos {
                     ctx.put_f32(dv)
@@ -2515,6 +2486,28 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
         }
     }
     let max_block_y = noise_low + max_col
+    var chunk_max_y = max_block_y
+    var has_eroded_badlands = not biomes.cheap_column_biomes()
+    var has_frozen_ocean = not biomes.cheap_column_biomes()
+    let poss_biomes = try biomes.possible()
+    if poss_biomes.is_empty() {
+        chunk_max_y = noise_max_y
+        has_eroded_badlands = true
+        has_frozen_ocean = true
+    } else {
+        for pb in poss_biomes {
+            if pb == mat.eroded_badlands {
+                chunk_max_y = noise_max_y
+                has_eroded_badlands = true
+            }
+            if pb == mat.frozen_ocean or pb == mat.deep_frozen_ocean {
+                has_frozen_ocean = true
+            }
+        }
+    }
+    if max_col < 0 and not f.provider_materials and f.fluid_marks.is_empty() and not has_eroded_badlands and not has_frozen_ocean {
+        return
+    }
     let narrowed = try volume(16, (max_block_y - noise_low + 1).max(1), 16, cx << 4, noise_low, cz << 4, 1, 1, 1)
     let preliminary = try volume(16, 1, 16, cx << 4, 0, cz << 4, 1, 1, 1)
     let c = try compile(p, mat, rules, mut ctx, narrowed, preliminary)
@@ -2522,6 +2515,8 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
     cur.in_chunk = true
     cur.chunk_x = cx << 4
     cur.chunk_z = cz << 4
+    cur.possible = poss_biomes
+    cur.possible_known = true
     var col = Runs.take_from(mut ctx, level_min, f.height)
     // The rule as the chunk's biomes leave it, made at the first column with blocks to give.
     var tree = List<Rule>()
@@ -2702,25 +2697,6 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
             if d > max_depth { max_depth = d }
         }
     }
-    var chunk_max_y = max_block_y
-    var has_eroded_badlands = not biomes.cheap_column_biomes()
-    var has_frozen_ocean = not biomes.cheap_column_biomes()
-    let poss_biomes = try biomes.possible()
-    if poss_biomes.is_empty() {
-        chunk_max_y = noise_max_y
-        has_eroded_badlands = true
-        has_frozen_ocean = true
-    } else {
-        for pb in poss_biomes {
-            if pb == mat.eroded_badlands {
-                chunk_max_y = noise_max_y
-                has_eroded_badlands = true
-            }
-            if pb == mat.frozen_ocean or pb == mat.deep_frozen_ocean {
-                has_frozen_ocean = true
-            }
-        }
-    }
     var tree_has_fluid = true
     var flat_surf = FlatSurface { b: ctx.surf_flat.take() ?? FlatSurfBufs {} }
     var n3_ptrs = List<usize>()
@@ -2813,7 +2789,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                 if col_biomes.len() < usize.wrap(f.height) {
                     col_biomes = [0; usize.wrap(f.height)]
                 }
-                var out_marks: [u32; 2048] = [0u32; 2048]
+                var out_marks: [u32; 2048] = unsafe { uninit() }
                 let skip_st_chunk: u32 = if (states.entry(mat.default_block) & (AIR | FLUID)) == 0 { mat.default_block } else { 0xFFFFFFFEu32 }
                 var carve_any_i = 0
                 var carve_min_y_i = 0
@@ -2829,12 +2805,13 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         carve_min_y_i = cd.min_y
                         carve_max_y_i = cd.max_y
                         carve_wpc_i = i32.wrap(cd.words_per_col)
-                        n_unc_i = i32.wrap(cd.uncarvable.len())
+                        n_unc_i = i32.wrap(cd.uncarvable.value.len())
                         dirt_blk_u = cd.dirt_block
                         carve_bits_addr = unsafe { (cd.bits.as_ptr()).addr() }
-                        unc_addr = unsafe { if cd.uncarvable.is_empty() { 0usize } else { (cd.uncarvable.as_ptr()).addr() } }
+                        unc_addr = unsafe { if cd.uncarvable.value.is_empty() { 0usize } else { (cd.uncarvable.value.as_ptr()).addr() } }
                     }
                 }
+                let zx_order = carve_any_i == 0 and nm_len == 0usize and not tree_has_fluid
                 var c_ptrs: [usize; 26] = [0usize; 26]
                 unsafe {
                     c_ptrs[0usize] = (f.states.as_mut_ptr()).addr()
@@ -2864,13 +2841,14 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                     n_unc_i, i32.wrap(dirt_blk_u),
                     has_aq_fast, aq_en_c, aq_sk_c, aq_pu_c,
                     c_sea, i32.wrap(c_lava), i32.wrap(c_df), c_fw, c_lg,
-                    aq_mgx, aq_mgy, aq_mgz, aq_sx, aq_sy, aq_sz, 0, 0
+                    aq_mgx, aq_mgy, aq_mgz, aq_sx, aq_sy, aq_sz, 0,
+                    if zx_order { 1 } else { 0 }
                 ]
-                var io_state: [i32; 16] = [0; 16]
+                var io_state: [i32; 17] = [0; 17]
                 let c_temp_v = 0.0f32
-                var temp_grid: [f32; 256] = [0.0f32; 256]
+                var temp_grid: [f32; 256] = unsafe { uninit() }
                 var has_temp_grid = false
-                var frozen_grid: [u8; 256] = [0u8; 256]
+                var frozen_grid: [u8; 256] = unsafe { uninit() }
                 var has_frozen_grid = false
                 loop {
                     unsafe {
@@ -2943,9 +2921,12 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         }
                         has_frozen_grid = true
                     } else if st == -9 {
-                        let ci_n3 = io_state[0]
-                        let bx_n3 = (cx << 4) + (ci_n3 >> 4)
-                        let bz_n3 = (cz << 4) + (ci_n3 & 15)
+                        let step_n3 = io_state[0]
+                        let n3_x = if zx_order { step_n3 & 15 } else { step_n3 >> 4 }
+                        let n3_z = if zx_order { step_n3 >> 4 } else { step_n3 & 15 }
+                        let ci_n3 = (n3_x << 4) | n3_z
+                        let bx_n3 = (cx << 4) + n3_x
+                        let bz_n3 = (cz << 4) + n3_z
                         fill_flat_noise3(
                             rules, mut cur, mut ctx,
                             level_min, usize.wrap(f.height),
@@ -2967,72 +2948,109 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         let pbx = (cx << 4) + px
                         let pbz = (cz << 4) + pz
                         let pcol_xz = usize.wrap((pz << 4) | px)
-                        let at_y = io_state[8]
+                        var cur_y = io_state[8]
                         var ct = io_state[9] != 0
-                        var block = u32.wrap(io_state[10])
+                        let first_block = u32.wrap(io_state[10])
                         var rm_n = usize.wrap(io_state[11])
                         let solid_base = io_state[12]
                         let ceil_bot = io_state[13]
                         let fluid_height = io_state[14]
-                        let carved = io_state[15] != 0
-                        let at = usize.wrap(at_y - level_min)
-                        let idx = (at << 8) | pcol_xz
+                        let first_carved = io_state[15] != 0
+                        let chunk_lo = io_state[16]
                         let air16 = u16.wrap(AIR_STATE)
-                        var skip_solid = false
+                        var did_reeval = false
                         if let cd = carving {
-                            if carved and (block == NONE or not u32_in(cd.uncarvable, states.block_of(block))) {
-                                if let shape = shape_opt {
-                                    if has_aquifer {
-                                        let sub = try aquifer.carved(p, mut ctx, shape, pbx, at_y, pbz)
-                                        let sched = aquifer.schedules()
-                                        if let aq_block = sub {
-                                            ct = ct or (solid_base - at_y == 1)
-                                            unsafe { f.states.as_mut_ptr().add(idx).write(u16.wrap(aq_block)) }
-                                            if aq_block != AIR_STATE and sched {
-                                                unsafe { col_rule_marks.as_mut_ptr().add(rm_n).write(at_y) }
-                                                rm_n += 1usize
+                            let in_carve_range = cur_y >= cd.min_y and cur_y <= cd.max_y
+                            let carve_base = usize.wrap(ci) * cd.words_per_col
+                            let word = if in_carve_range { cd.bits[carve_base + (usize.wrap(cur_y - cd.min_y) >> 6usize)] } else { 0u64 }
+                            var is_first = true
+                            while cur_y >= chunk_lo {
+                                var block = first_block
+                                var carved = first_carved
+                                let at = usize.wrap(cur_y - level_min)
+                                if not is_first {
+                                    if word == 0u64 and not ct {
+                                        break
+                                    }
+                                    block = unsafe { col.made.as_ptr().add(at).read() }
+                                    unsafe { col.made.as_mut_ptr().add(at).write(NONE) }
+                                    carved = if word != 0u64 {
+                                        let rb = cur_y - cd.min_y
+                                        (word & (1u64 << u64.wrap(rb & 63))) != 0u64
+                                    } else {
+                                        false
+                                    }
+                                }
+                                is_first = false
+                                let idx = (at << 8) | pcol_xz
+                                var skip_solid = false
+                                if carved and (block == NONE or not u32_in(cd.uncarvable.value, states.block_of(block))) {
+                                    if let shape = shape_opt {
+                                        if has_aquifer {
+                                            let sub = try aquifer.carved(p, mut ctx, shape, pbx, cur_y, pbz)
+                                            let sched = aquifer.schedules()
+                                            if let aq_block = sub {
+                                                ct = ct or (solid_base - cur_y == 1)
+                                                unsafe { f.states.as_mut_ptr().add(idx).write(u16.wrap(aq_block)) }
+                                                if aq_block != AIR_STATE and sched {
+                                                    unsafe { col_rule_marks.as_mut_ptr().add(rm_n).write(cur_y) }
+                                                    rm_n += 1usize
+                                                }
+                                                skip_solid = true
                                             }
-                                            skip_solid = true
                                         }
                                     }
                                 }
-                            }
-                            if not skip_solid {
-                                if ct {
-                                    if block != NONE and states.block_of(block) == cd.dirt_block {
-                                        let pgx = col_max_y[usize.wrap((px + 1).min(15) + pz * 16)] - col_max_y[usize.wrap((px - 1).max(0) + pz * 16)]
-                                        let pgz = col_max_y[usize.wrap(px + (pz + 1).min(15) * 16)] - col_max_y[usize.wrap(px + (pz - 1).max(0) * 16)]
-                                        cur.update_xz_depth(pbx, pbz, pgx, pgz, col_depth[usize.wrap(ci)])
-                                        var oc = one_col.take() ?? Runs.new(at_y, 1)
-                                        oc.base = at_y
-                                        oc.clear()
-                                        oc.made[0] = NONE
-                                        oc.add_with_ceiling(at_y, at_y, ceil_bot, 1, fluid_height)
-                                        var one_spans = oc.spans()
-                                        try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut oc, mut ctx, root, mut one_spans)
-                                        block = oc.made[0]
-                                        oc.put_spans(one_spans)
-                                        one_col = some(oc)
+                                if not skip_solid {
+                                    if ct {
+                                        if block != NONE and states.block_of(block) == cd.dirt_block {
+                                            let pgx = col_max_y[usize.wrap((px + 1).min(15) + pz * 16)] - col_max_y[usize.wrap((px - 1).max(0) + pz * 16)]
+                                            let pgz = col_max_y[usize.wrap(px + (pz + 1).min(15) * 16)] - col_max_y[usize.wrap(px + (pz - 1).max(0) * 16)]
+                                            cur.update_xz_depth(pbx, pbz, pgx, pgz, col_depth[usize.wrap(ci)])
+                                            var oc = one_col.take() ?? Runs.new(cur_y, 1)
+                                            oc.base = cur_y
+                                            oc.clear()
+                                            oc.made[0] = NONE
+                                            oc.add_with_ceiling(cur_y, cur_y, ceil_bot, 1, fluid_height)
+                                            var one_spans = oc.spans()
+                                            try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut oc, mut ctx, root, mut one_spans)
+                                            block = oc.made[0]
+                                            oc.put_spans(one_spans)
+                                            one_col = some(oc)
+                                            did_reeval = true
+                                        }
+                                        ct = false
                                     }
-                                    ct = false
-                                }
-                                if block != NONE {
-                                    unsafe { f.states.as_mut_ptr().add(idx).write(u16.wrap(block)) }
-                                    if (states.entry(block) & FLUID) != 0 {
-                                        unsafe { col_rule_marks.as_mut_ptr().add(rm_n).write(at_y) }
-                                        rm_n += 1usize
+                                    if block != skip_st_chunk {
+                                        if block != NONE {
+                                            unsafe { f.states.as_mut_ptr().add(idx).write(u16.wrap(block)) }
+                                            if (states.entry(block) & FLUID) != 0 {
+                                                unsafe { col_rule_marks.as_mut_ptr().add(rm_n).write(cur_y) }
+                                                rm_n += 1usize
+                                            }
+                                        } else {
+                                            unsafe { f.states.as_mut_ptr().add(idx).write(air16) }
+                                        }
                                     }
-                                } else {
-                                    unsafe { f.states.as_mut_ptr().add(idx).write(air16) }
+                                }
+                                cur_y -= 1
+                            }
+                            if did_reeval {
+                                for nid in 0..flat_surf.b.t2d_ptrs.len() {
+                                    if not cur.noise2_grids[nid].is_empty() {
+                                        flat_surf.b.t2d_ptrs[nid] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
+                                    }
                                 }
                             }
+                        } else {
+                            cur_y -= 1
                         }
-                        io_state[8] = at_y - 1
+                        io_state[8] = cur_y
                         io_state[9] = if ct { 1 } else { 0 }
                         io_state[11] = i32.wrap(rm_n)
                     } else {
                         // Rare single-column fallback (e.g. positive ore vein block or >64 runs):
-                        // drain marks so far, handle ONLY this column in Calx, then resume C loop at `ci + 1`.
+                        // drain marks so far, handle ONLY this column in Calx, then resume C loop at `step_rem + 1`.
                         let om_n = usize.wrap(io_state[2])
                         for mi in 0..om_n {
                             let mv = out_marks[mi]
@@ -3040,9 +3058,10 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         }
                         io_state[2] = 0
                         nm_idx = usize.wrap(io_state[1])
-                        let ci_rem = io_state[0]
-                        let x = ci_rem >> 4
-                        let z = ci_rem & 15
+                        let step_rem = io_state[0]
+                        let x = if zx_order { step_rem & 15 } else { step_rem >> 4 }
+                        let z = if zx_order { step_rem >> 4 } else { step_rem & 15 }
+                        let ci_rem = (x << 4) | z
                         let bx = (cx << 4) + x
                         let bz = (cz << 4) + z
                         let column = usize.wrap(x + z * 16)
@@ -3122,7 +3141,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                                         let idx = (at << 8) | col_xz
                                         let carved = cd.is_carved(x, at_y, z)
                                         var skip_solid = false
-                                        if carved and (block == NONE or not u32_in(cd.uncarvable, states.block_of(block))) {
+                                        if carved and (block == NONE or not u32_in(cd.uncarvable.value, states.block_of(block))) {
                                             if let shape = shape_opt {
                                                 if has_aquifer {
                                                     let sub = try aquifer.carved(p, mut ctx, shape, bx, at_y, bz)
@@ -3188,7 +3207,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                                 }
                             }
                         }
-                        io_state[0] = ci_rem + 1
+                        io_state[0] = step_rem + 1
                         io_state[1] = i32.wrap(nm_idx)
                         io_state[3] = 0
                         io_state[4] = 0
@@ -3679,8 +3698,8 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                                 } else {
                                     let hf_i = if tree_has_fluid { 1 } else { 0 }
                                     let sb_ptr = states.state_blocks_ptr()
-                                    let unc_ptr = if cd.uncarvable.is_empty() { dummy_u32.as_ptr() } else { cd.uncarvable.as_ptr() }
-                                    let unc_len = cd.uncarvable.len()
+                                    let unc_ptr = if cd.uncarvable.value.is_empty() { dummy_u32.as_ptr() } else { cd.uncarvable.value.as_ptr() }
+                                    let unc_len = cd.uncarvable.value.len()
                                     let has_root_i = if root != NOTHING { 1 } else { 0 }
                                     let bs_ptr = if has_aq_fast != 0 and aq_pu_c != 0 { aquifer.band_state_ptr() } else { dummy_u8.as_ptr() }
                                     let bl_ptr = if has_aq_fast != 0 and aq_pu_c != 0 { aquifer.band_level_ptr() } else { dummy_i32.as_ptr() }
@@ -3727,7 +3746,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                                         }
                                         var block = pblock_out[0]
                                         var skip_solid = false
-                                        if carved and (block == NONE or not u32_in(cd.uncarvable, states.block_of(block))) {
+                                        if carved and (block == NONE or not u32_in(cd.uncarvable.value, states.block_of(block))) {
                                             if let shape = shape_opt {
                                                 if has_aquifer {
                                                     let sub = try aquifer.carved(p, mut ctx, shape, bx, at_y, bz)
@@ -3814,6 +3833,9 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
         }
     }
     col.give_back(mut ctx)
+    if ctx.surface_spans.len() > 24576usize {
+        ctx.surface_spans = List<i32>()
+    }
     ctx.surf_flat = some(flat_surf.b)
     ctx.surf_col_biomes = some(col_biomes)
     ctx.surf_col_marks = some(col_rule_marks)

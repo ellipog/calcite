@@ -25,7 +25,7 @@
 module server.light_service
 
 import protocol.play.{LightData}
-import server.chunk_jobs.{pin_coordinator_pcore}
+import server.chunk_jobs.{pin_coordinator_pcore, restore_full_affinity}
 import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.log.{Entry}
 import std.net.{Waker}
@@ -52,8 +52,8 @@ pub const RESET_STEP: u64 = 1u64 << 62
 /// How many tasks vanilla's light thread takes before it runs, there and then, as the one that
 /// makes it this many is handed to it, `ThreadedLevelLightEngine.addTask` (CAL-546).
 pub const LIGHT_BATCH: i32 = 1000
-/// Log2 width of a shard tile in chunks (`8x8` chunks per tile, 16 tiles per region).
-pub const LIGHT_TILE_SHIFT: i32 = 3
+/// Log2 width of a shard tile in chunks (`16x16` chunks per tile, 4 tiles per region).
+pub const LIGHT_TILE_SHIFT: i32 = 4
 // How long light's thread goes without work before it lets go of what it kept of sections'
 // blocks, and gives the system back free memory, 2 s (D254).
 const QUIET_NANOS: u64 = 2000000000
@@ -72,14 +72,25 @@ pub fn bulk_light_shards(workers: usize) -> usize {
     return 4
 }
 
-/// Owning shard index for chunk `(cx, cz)` across `k` shards using tile coordinates `(cx >> 3, cz >> 3)`.
+/// Owning shard index for chunk `(cx, cz)` across `k` shards using tile coordinates `(cx >> 4, cz >> 4)`.
 pub fn light_shard_of(cx: i32, cz: i32, k: usize) -> usize {
     if k <= 1 {
         return 0
     }
-    let tx = u64.wrap(i64(cx >> LIGHT_TILE_SHIFT))
-    let tz = u64.wrap(i64(cz >> LIGHT_TILE_SHIFT))
-    var h = (tx * 0x9e3779b97f4a7c15u64) ^ (tz * 0xbf58476d1ce4e5b9u64)
+    let tx = cx >> LIGHT_TILE_SHIFT
+    let tz = cz >> LIGHT_TILE_SHIFT
+    if k == 2 {
+        return usize.wrap((tx + tz) & 1)
+    }
+    if k == 3 {
+        return usize.wrap(((i64(tx) + i64(tz)) % 3i64 + 3i64) % 3i64)
+    }
+    if k == 4 {
+        return usize.wrap((tx & 1) | ((tz & 1) << 1))
+    }
+    let ux = u64.wrap(i64(tx))
+    let uz = u64.wrap(i64(tz))
+    var h = (ux * 0x9e3779b97f4a7c15u64) ^ (uz * 0xbf58476d1ce4e5b9u64)
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
     h = (h ^ (h >> 27)) * 0x94d049bb133111ebu64
     h = h ^ (h >> 31)
@@ -91,15 +102,15 @@ pub fn light_halo_shards(cx: i32, cz: i32, k: usize, owner: usize) -> u64 {
     if k <= 1 {
         return 0u64
     }
-    let lx = cx & 7
-    let lz = cz & 7
-    if lx > 0 and lx < 7 and lz > 0 and lz < 7 {
+    let lx = cx & 15
+    let lz = cz & 15
+    if lx > 0 and lx < 15 and lz > 0 and lz < 15 {
         return 0u64
     }
     let dx0 = if lx == 0 { -1 } else { 0 }
-    let dx1 = if lx == 7 { 1 } else { 0 }
+    let dx1 = if lx == 15 { 1 } else { 0 }
     let dz0 = if lz == 0 { -1 } else { 0 }
-    let dz1 = if lz == 7 { 1 } else { 0 }
+    let dz1 = if lz == 15 { 1 } else { 0 }
     var mask: u64 = 0u64
     for dx in dx0..dx1 + 1 {
         for dz in dz0..dz1 + 1 {
@@ -260,6 +271,9 @@ pub struct LightDone {
     /// `onLightUpdate` (D342): each chunk, the section's place from the one below the world, and
     /// whether it's the sky's.
     pub light_sections: List<(i64, i32, bool)> = List<(i64, i32, bool)>()
+    /// Ghost chunks whose full lighting has completed on this shard (used by `LightRouter` to
+    /// ensure border chunks do not release to `Level` before halo shards report `unsaved` neighbors).
+    pub ghost_lit: List<i64> = List<i64>()
     /// Whether light has more chunks ready to light than the step lit, so another step follows
     /// with no more asks; the rig's gate waits for it, as the rig's agent waits for vanilla's light
     /// engine to have no work (CAL-501).
@@ -427,30 +441,9 @@ impl LightChunks for LightColumns {
                 let k = ChunkPos { x: cx, z: cz }.pack()
                 if let body = self.slots.find(k) {
                     match body {
-                        LightBody.Saved(_, s) => {
-                            for lz in lz0..lz1 {
-                                let row = (gz0 + (lz - lz0)) * 18
-                                for lx in lx0..lx1 {
-                                    out[usize.wrap(row + gx0 + (lx - lx0))] = s.lowest_source_y(lx, lz)
-                                }
-                            }
-                        },
-                        LightBody.Flat => {
-                            for lz in lz0..lz1 {
-                                let row = (gz0 + (lz - lz0)) * 18
-                                for lx in lx0..lx1 {
-                                    out[usize.wrap(row + gx0 + (lx - lx0))] = self.flat.sources.lowest_source_y(lx, lz)
-                                }
-                            }
-                        },
-                        LightBody.Changed(_, s) => {
-                            for lz in lz0..lz1 {
-                                let row = (gz0 + (lz - lz0)) * 18
-                                for lx in lx0..lx1 {
-                                    out[usize.wrap(row + gx0 + (lx - lx0))] = s.lowest_source_y(lx, lz)
-                                }
-                            }
-                        },
+                        LightBody.Saved(_, s) => s.copy_rect_into(lx0, lx1, lz0, lz1, gx0, gz0, mut out),
+                        LightBody.Flat => self.flat.sources.copy_rect_into(lx0, lx1, lz0, lz1, gx0, gz0, mut out),
+                        LightBody.Changed(_, s) => s.copy_rect_into(lx0, lx1, lz0, lz1, gx0, gz0, mut out),
                     }
                 } else {
                     for lz in lz0..lz1 {
@@ -552,6 +545,40 @@ impl LightService {
         return LightService { light: light, columns: LightColumns { flat: flat }, min_section: min_section, sections: sections }
     }
 
+    fn sync_noting(mut self) {
+        self.light.set_noting(not (self.bulk and self.watched.is_empty()))
+    }
+
+    fn has_arrived_near(self, k: i64) -> bool {
+        if self.arrived.is_empty() {
+            return false
+        }
+        let pos = unpacked(k)
+        for dx in -1..2 {
+            for dz in -1..2 {
+                if self.arrived.contains(ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fn has_ghost_to_light_near(self, k: i64) -> bool {
+        if self.ghosts_to_light.is_empty() {
+            return false
+        }
+        let pos = unpacked(k)
+        for dx in -1..2 {
+            for dz in -1..2 {
+                if self.ghosts_to_light.contains(ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Gives light what its chunks' blocks are set with, so it can be told of a block set
     /// (D321).
     pub fn set_table(mut self, table: own BlockStates) {
@@ -601,6 +628,7 @@ impl LightService {
             fresh.note_changes()
             fresh.enable_dial_queue()
             self.light = fresh
+            self.sync_noting()
         }
     }
 
@@ -720,13 +748,18 @@ impl LightService {
             worked = true
         }
         self.tasks = 0
-        for k in self.sending {
-            if self.watched.contains(k) and self.initialized.contains(k) {
-                let pos = unpacked(k)
-                done.data.push((k, self.light.compact_light_data(pos.x, pos.z)))
+        if not self.watched.is_empty() {
+            for k in self.sending {
+                if self.watched.contains(k) and self.initialized.contains(k) {
+                    let pos = unpacked(k)
+                    done.data.push((k, self.light.compact_light_data(pos.x, pos.z)))
+                }
             }
         }
         self.sending.clear()
+        if worked {
+            self.light.drain_hot()
+        }
         if not worked {
             return none
         }
@@ -784,11 +817,15 @@ impl LightService {
             LightAsk.GhostFull { k, full } => {
                 if full {
                     self.ghost_full.insert(k)
-                    if self.shards > 1 and self.ghosts.contains(k) and not self.lit.contains(k) {
-                        let pos = unpacked(k)
-                        let c = self.init_neighbors.get(k) ?? 0u8
-                        if c == expected_ghost_neighbors(pos.x, pos.z, self.shard, self.shards) {
-                            self.ghosts_to_light.insert(k)
+                    if self.shards > 1 and self.ghosts.contains(k) {
+                        if self.lit.contains(k) {
+                            done.ghost_lit.push(k)
+                        } else {
+                            let pos = unpacked(k)
+                            let c = self.init_neighbors.get(k) ?? 0u8
+                            if c == expected_ghost_neighbors(pos.x, pos.z, self.shard, self.shards) {
+                                self.ghosts_to_light.insert(k)
+                            }
                         }
                     }
                 } else {
@@ -798,11 +835,11 @@ impl LightService {
             },
             LightAsk.Went { k, save } => {
                 if self.shards > 1 {
-                    if (self.arrived.contains(k) and not self.ghosts.contains(k)) or (self.ghosts.contains(k) and self.initialized.contains(k) and not self.arrived.is_empty()) {
+                    if (self.arrived.contains(k) and not self.ghosts.contains(k)) or (self.ghosts.contains(k) and self.initialized.contains(k) and self.has_arrived_near(k)) {
                         self.forget_moved()
                         _ = self.initialize(mut done)
                     }
-                    if not self.ghosts_to_light.is_empty() and (save or self.ghosts_to_light.contains(k)) {
+                    if (save or self.ghosts_to_light.contains(k)) and self.has_ghost_to_light_near(k) {
                         self.flush_ghosts(mut done)
                     }
                 }
@@ -851,13 +888,18 @@ impl LightService {
                 if not self.ghosts.contains(k) {
                     self.watched.insert(k)
                     self.sending.insert(k)
+                    self.sync_noting()
                 }
             },
             LightAsk.Release(k) => {
                 self.watched.remove(k)
                 self.sending.remove(k)
+                self.sync_noting()
             },
-            LightAsk.Bulk(on) => self.bulk = on,
+            LightAsk.Bulk(on) => {
+                self.bulk = on
+                self.sync_noting()
+            },
             LightAsk.RegistryBarrier(_, _) => panic("registry barrier inside a light step"),
         }
     }
@@ -868,11 +910,11 @@ impl LightService {
     fn save(mut self, k: i64, done: mut LightDone) {
         self.test_saving(k)
         if self.shards > 1 {
-            if not self.arrived.is_empty() {
+            if self.has_arrived_near(k) {
                 self.forget_moved()
                 _ = self.initialize(mut done)
             }
-            if not self.ghosts_to_light.is_empty() {
+            if self.has_ghost_to_light_near(k) {
                 self.flush_ghosts(mut done)
             }
         }
@@ -900,6 +942,7 @@ impl LightService {
                     any = true
                 }
                 self.lit.insert(g)
+                done.ghost_lit.push(g)
             }
         }
         if any {
@@ -1076,6 +1119,7 @@ impl LightService {
             self.moved.push(k)
         }
         self.arrived.remove(k)
+        self.full.remove(k)
         self.to_light.remove(k)
         if self.initialized.contains(k) {
             self.initialized.remove(k)
@@ -1109,10 +1153,10 @@ impl LightService {
         self.light.set_light_enabled(self.columns, pos.x, pos.z, false)
         self.light.clear_column_queued(pos.x, pos.z)
         self.ys_scratch.clear()
-        for y in self.min_section..self.min_section + self.sections {
-            self.ys_scratch.push(y)
+        self.light.filled_column_ys(pos.x, pos.z, self.min_section, self.sections, mut self.ys_scratch)
+        if not self.ys_scratch.is_empty() {
+            self.light.update_column_status(pos.x, pos.z, self.ys_scratch, true)
         }
-        self.light.update_column_status(pos.x, pos.z, self.ys_scratch, true)
     }
 
     // The chunks that came to initialize now, in the order vanilla's light is told their
@@ -1369,6 +1413,7 @@ impl LightService {
                     self.light.propagate_light_sources(self.columns.flat.states, self.columns, gpos.x, gpos.z)
                 }
                 self.lit.insert(g)
+                done.ghost_lit.push(g)
             }
         }
         _ = self.light.run(self.columns.flat.states, self.columns)
@@ -1388,25 +1433,61 @@ impl LightService {
     // sections too, the one below its lowest and the one above its highest, as the 27 around a
     // section reach them and `sectionLightChanged` is told of them all (CAL-872).
     fn note(mut self, done: mut LightDone) {
+        let emit_changed = not (self.bulk and self.watched.is_empty())
         self.note_seen.clear()
         for c in self.light.take_changed() {
             let k = c.pack()
             if not self.initialized.contains(k) or self.ghosts.contains(k) {
                 continue
             }
-            done.changed.push(k)
+            if emit_changed {
+                done.changed.push(k)
+            }
             if self.lit.contains(k) {
                 done.unsaved.push(k)
                 if not self.note_seen.contains(k) {
                     self.note_seen.insert(k)
-                    let pos = unpacked(k)
-                    if self.light.any_block_light(pos.x, pos.z) {
-                        done.block_lit.push(k)
+                    var is_flat = false
+                    if let slot_body = self.columns.slots.find(k) {
+                        is_flat = match slot_body {
+                            LightBody.Flat => true,
+                            _ => false,
+                        }
+                    }
+                    if is_flat {
+                        let pos = unpacked(k)
+                        if self.light.any_block_light(pos.x, pos.z) {
+                            done.block_lit.push(k)
+                        }
                     }
                 }
             }
             if self.watched.contains(k) {
                 self.sending.insert(k)
+            }
+        }
+        let modified = self.light.take_modified()
+        if not self.light.is_noting() {
+            for c in modified {
+                let k = c.pack()
+                if not self.initialized.contains(k) or self.ghosts.contains(k) or self.note_seen.contains(k) {
+                    continue
+                }
+                self.note_seen.insert(k)
+                done.unsaved.push(k)
+                var is_flat = false
+                if let slot_body = self.columns.slots.find(k) {
+                    is_flat = match slot_body {
+                        LightBody.Flat => true,
+                        _ => false,
+                    }
+                }
+                if is_flat {
+                    let pos = unpacked(k)
+                    if self.light.any_block_light(pos.x, pos.z) {
+                        done.block_lit.push(k)
+                    }
+                }
             }
         }
         if not self.note_seen.is_empty() {
@@ -1654,6 +1735,7 @@ fn restarted(setup: mut LightSetup, p: Panic, had: u64, n: usize, saves: usize, 
     fresh.bulk = bulk
     fresh.shard = shard
     fresh.shards = shards
+    fresh.sync_noting()
     return (fresh, reset_done(covered, saves, lines))
 }
 
@@ -1676,6 +1758,7 @@ pub struct ShardThread {
 impl Task for ShardThread {
     fn run(own self) {
         thread_name("Light shard")
+        restore_full_affinity()
         var setup = self.setup
         var asks = self.asks
         var back = self.back
@@ -1688,6 +1771,7 @@ impl Task for ShardThread {
         s.bulk = true
         s.shard = shard
         s.shards = shards
+        s.sync_noting()
         var quiet = false
         var budget = Budget.new(Site.Light)
         loop {
@@ -1780,7 +1864,7 @@ impl Task for ShardThread {
     }
 }
 
-/// Ghost-halo router owning `shards` bulk `ShardThread` workers sharded by `8x8` chunk tiles.
+/// Ghost-halo router owning `shards` bulk `ShardThread` workers sharded by `16x16` chunk tiles.
 pub struct LightRouter {
     shards: usize
     senders: List<Sender<Deque<LightAsk>>>
@@ -1800,6 +1884,9 @@ pub struct LightRouter {
     deferred_went: List<OpenHashSet<i64>>
     released_deferred: List<i64> = List<i64>()
     lost_deferred: List<i64> = List<i64>()
+    pending_ghost_lit: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    held_lit: OpenHashMap<i64, (usize, u64)> = OpenHashMap<i64, (usize, u64)>()
+    extra_done: Deque<ShardDone> = Deque<ShardDone>()
 }
 
 impl LightRouter {
@@ -1863,6 +1950,9 @@ impl LightRouter {
     }
 
     pub fn work_away(self) -> bool {
+        if not self.extra_done.is_empty() {
+            return true
+        }
         for s in 0..self.shards {
             if self.shard_covered[s] < self.shard_handed[s] or self.shard_more[s] {
                 return true
@@ -1872,6 +1962,9 @@ impl LightRouter {
     }
 
     pub fn any_in_flight(self, include_more: bool) -> bool {
+        if not self.extra_done.is_empty() {
+            return true
+        }
         for s in 0..self.shards {
             if self.shard_covered[s] < self.shard_sent[s] or (include_more and self.shard_more[s]) {
                 return true
@@ -1881,6 +1974,9 @@ impl LightRouter {
     }
 
     pub fn has_pending(self) -> bool {
+        if not self.extra_done.is_empty() {
+            return true
+        }
         for s in 0..self.shards {
             if not self.pending_asks[s].is_empty() {
                 return true
@@ -2030,6 +2126,78 @@ impl LightRouter {
         }
     }
 
+    fn expected_ghost_present_mask(self, k: i64, halo_mask: u64) -> u64 {
+        let pos = unpacked(k)
+        var ready_mask: u64 = 0u64
+        for s in 0..self.shards {
+            let bit = 1u64 << u64(s)
+            if (halo_mask & bit) == 0u64 {
+                continue
+            }
+            var all_present = true
+            for dx in -1..2 {
+                for dz in -1..2 {
+                    let nx = pos.x + dx
+                    let nz = pos.z + dz
+                    let o = light_shard_of(nx, nz, self.shards)
+                    if o == s or (light_halo_shards(nx, nz, self.shards, o) & bit) != 0u64 {
+                        let nk = ChunkPos { x: nx, z: nz }.pack()
+                        if nk != k and not self.came_at.contains(nk) and not self.deferred_went[s].contains(nk) {
+                            all_present = false
+                            break
+                        }
+                    }
+                }
+                if not all_present {
+                    break
+                }
+            }
+            if all_present {
+                ready_mask |= bit
+            }
+        }
+        return ready_mask
+    }
+
+    fn release_pending_ghost_for_unloaded(mut self, k: i64) {
+        if self.pending_ghost_lit.is_empty() {
+            return
+        }
+        let pos = unpacked(k)
+        let k_owner = light_shard_of(pos.x, pos.z, self.shards)
+        let k_halo = light_halo_shards(pos.x, pos.z, self.shards, k_owner)
+        let affected_shards = (1u64 << u64(k_owner)) | k_halo
+        for dx in -1..2 {
+            for dz in -1..2 {
+                let nk = ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()
+                if let mask = self.pending_ghost_lit.get(nk) {
+                    var clear_bits: u64 = 0u64
+                    for s in 0..self.shards {
+                        let bit = 1u64 << u64(s)
+                        if (mask & bit) != 0u64 and (affected_shards & bit) != 0u64 and not self.deferred_went[s].contains(k) {
+                            clear_bits |= bit
+                        }
+                    }
+                    if clear_bits != 0u64 {
+                        let next = mask & ~clear_bits
+                        if next == 0u64 {
+                            _ = self.pending_ghost_lit.remove(nk)
+                            if let (ho, hcov) = self.held_lit.remove(nk) {
+                                let at = self.came_at.get(nk) ?? u64.MAX
+                                if at <= hcov and self.owner_active_unlit.contains(nk) {
+                                    self.release_owner_unlit(ho, nk)
+                                }
+                                self.extra_done.push_last(ShardDone { shard: ho, done: LightDone { covered: hcov, lit: [nk], more: self.shard_more[ho] } })
+                            }
+                        } else {
+                            self.pending_ghost_lit.insert(nk, next)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn send(mut self, ask: own LightAsk) {
         match ask {
             LightAsk.Came { k, body, sky, block, lighted } => {
@@ -2043,6 +2211,7 @@ impl LightRouter {
                     }
                 }
                 if halo != 0u64 {
+                    _ = self.held_lit.remove(k)
                     var mask: u64 = 0u64
                     let prev = self.ghost_shards.remove(k) ?? 0u64
                     for s in 0..self.shards {
@@ -2059,13 +2228,21 @@ impl LightRouter {
                         } else if (prev & bit) != 0u64 {
                             self.push_ask(s, LightAsk.Went { k: k, save: false })
                         }
-                        self.push_ask(s, LightAsk.GhostCame { k: k, body: copy_light_body(body), sky: sky.copy(), block: block.copy(), lighted: lighted })
+                        let sky_copy: List<List<u8>?> = if sky.is_empty() { [] } else { sky.copy() }
+                        let block_copy: List<List<u8>?> = if block.is_empty() { [] } else { block.copy() }
+                        self.push_ask(s, LightAsk.GhostCame { k: k, body: copy_light_body(body), sky: sky_copy, block: block_copy, lighted: lighted })
                         if self.full_chunks.contains(k) {
                             self.push_ask(s, LightAsk.GhostFull { k: k, full: true })
                         }
                         mask |= bit
                     }
                     self.ghost_shards.insert(k, mask)
+                    if self.full_chunks.contains(k) and mask != 0u64 {
+                        let pmask = self.expected_ghost_present_mask(k, mask)
+                        if pmask != 0u64 {
+                            self.pending_ghost_lit.insert(k, pmask)
+                        }
+                    }
                 }
                 self.push_ask(owner, LightAsk.Came { k: k, body: body, sky: sky, block: block, lighted: lighted })
                 self.came_at.insert(k, self.shard_sent[owner])
@@ -2084,6 +2261,8 @@ impl LightRouter {
                 _ = self.came_at.remove(k)
                 _ = self.watching.remove(k)
                 self.full_chunks.remove(k)
+                _ = self.pending_ghost_lit.remove(k)
+                _ = self.held_lit.remove(k)
                 if self.owner_active_unlit.contains(k) {
                     self.release_owner_unlit(owner, k)
                 }
@@ -2099,6 +2278,7 @@ impl LightRouter {
                         }
                     }
                 }
+                self.release_pending_ghost_for_unloaded(k)
             },
             LightAsk.Save(k) => {
                 let owner = self.owner_of(k)
@@ -2113,11 +2293,19 @@ impl LightRouter {
                     self.full_chunks.insert(k)
                 } else {
                     self.full_chunks.remove(k)
+                    _ = self.pending_ghost_lit.remove(k)
+                    _ = self.held_lit.remove(k)
                 }
                 let owner = self.owner_of(k)
                 self.push_ask(owner, LightAsk.Full { k: k, full: full })
                 if let mask = self.ghost_shards.get(k) {
                     if mask != 0u64 and (full or self.owner_active_unlit.contains(k)) {
+                        if full {
+                            let pmask = self.expected_ghost_present_mask(k, mask)
+                            if pmask != 0u64 {
+                                self.pending_ghost_lit.insert(k, pmask)
+                            }
+                        }
                         for s in 0..self.shards {
                             if (mask & (1u64 << u64(s))) != 0u64 {
                                 self.push_ask(s, LightAsk.GhostFull { k: k, full: full })
@@ -2285,24 +2473,33 @@ impl LightRouter {
     }
 
     pub fn take(mut self) -> ShardDone? {
-        let sd = self.back.next() else return none
-        self.note_done(sd.shard, sd.done)
+        if let extra = self.extra_done.pop_first() {
+            return some(extra)
+        }
+        var sd = self.back.next() else return none
+        self.note_done(sd.shard, mut sd.done)
         return some(sd)
     }
 
     pub fn wait(mut self) -> ShardDone? {
-        let sd = self.back.wait() else return none
-        self.note_done(sd.shard, sd.done)
+        if let extra = self.extra_done.pop_first() {
+            return some(extra)
+        }
+        var sd = self.back.wait() else return none
+        self.note_done(sd.shard, mut sd.done)
         return some(sd)
     }
 
     pub fn wait_for(mut self, timeout_ns: u64) -> ShardDone? {
-        let sd = unsafe { self.back.wait_for(timeout_ns) } else return none
-        self.note_done(sd.shard, sd.done)
+        if let extra = self.extra_done.pop_first() {
+            return some(extra)
+        }
+        var sd = unsafe { self.back.wait_for(timeout_ns) } else return none
+        self.note_done(sd.shard, mut sd.done)
         return some(sd)
     }
 
-    fn note_done(mut self, shard: usize, done: LightDone) {
+    fn note_done(mut self, shard: usize, done: mut LightDone) {
         let covered = done.covered
         self.shard_covered[shard] = covered
         self.shard_more[shard] = done.more
@@ -2349,13 +2546,104 @@ impl LightRouter {
             for (k, next) in upd_ghost_keys {
                 self.ghost_shards.insert(k, next)
             }
+            var drop_held = List<i64>()
+            for (hk, (ho, _)) in self.held_lit {
+                if ho == shard {
+                    drop_held.push(hk)
+                }
+            }
+            for hk in drop_held {
+                _ = self.held_lit.remove(hk)
+            }
+            var drop_pgl = List<i64>()
+            var upd_pgl = List<(i64, u64)>()
+            for (pk, mask) in self.pending_ghost_lit {
+                if (mask & bit) != 0u64 {
+                    let next = mask & ~bit
+                    if next == 0u64 {
+                        drop_pgl.push(pk)
+                    } else {
+                        upd_pgl.push((pk, next))
+                    }
+                }
+            }
+            for (pk, next) in upd_pgl {
+                self.pending_ghost_lit.insert(pk, next)
+            }
+            for pk in drop_pgl {
+                _ = self.pending_ghost_lit.remove(pk)
+                if let (ho, hcov) = self.held_lit.remove(pk) {
+                    let at = self.came_at.get(pk) ?? u64.MAX
+                    if at <= hcov and self.owner_active_unlit.contains(pk) {
+                        self.release_owner_unlit(ho, pk)
+                    }
+                    self.extra_done.push_last(ShardDone { shard: ho, done: LightDone { covered: hcov, lit: [pk], more: self.shard_more[ho] } })
+                }
+            }
             return
         }
-        for k in done.lit {
-            let at = self.came_at.get(k) ?? u64.MAX
-            if at <= covered and self.owner_active_unlit.contains(k) {
-                self.release_owner_unlit(shard, k)
+        if not done.ghost_lit.is_empty() and not self.pending_ghost_lit.is_empty() {
+            let bit = 1u64 << u64(shard)
+            var released_by_owner = List<List<(u64, i64)>>()
+            for g in done.ghost_lit {
+                if let mask = self.pending_ghost_lit.get(g) {
+                    if (mask & bit) != 0u64 {
+                        let next = mask & ~bit
+                        if next == 0u64 {
+                            _ = self.pending_ghost_lit.remove(g)
+                            if let (ho, hcov) = self.held_lit.remove(g) {
+                                let at = self.came_at.get(g) ?? u64.MAX
+                                if at <= hcov and self.owner_active_unlit.contains(g) {
+                                    self.release_owner_unlit(ho, g)
+                                }
+                                if released_by_owner.is_empty() {
+                                    for _ in 0..self.shards {
+                                        released_by_owner.push(List<(u64, i64)>())
+                                    }
+                                }
+                                released_by_owner[ho].push((hcov, g))
+                            }
+                        } else {
+                            self.pending_ghost_lit.insert(g, next)
+                        }
+                    }
+                }
             }
+            if not released_by_owner.is_empty() {
+                for ho in 0..self.shards {
+                    if not released_by_owner[ho].is_empty() {
+                        var max_cov: u64 = 0u64
+                        var lits = List<i64>()
+                        for (hcov, gk) in released_by_owner[ho] {
+                            if hcov > max_cov { max_cov = hcov }
+                            lits.push(gk)
+                        }
+                        self.extra_done.push_last(ShardDone { shard: ho, done: LightDone { covered: max_cov, lit: lits, more: self.shard_more[ho] } })
+                    }
+                }
+            }
+        }
+        if self.pending_ghost_lit.is_empty() {
+            for k in done.lit {
+                let at = self.came_at.get(k) ?? u64.MAX
+                if at <= covered and self.owner_active_unlit.contains(k) {
+                    self.release_owner_unlit(shard, k)
+                }
+            }
+        } else {
+            var keep_lit = List<i64>()
+            for k in done.lit {
+                let at = self.came_at.get(k) ?? u64.MAX
+                if at <= covered and self.pending_ghost_lit.contains(k) {
+                    self.held_lit.insert(k, (shard, covered))
+                } else {
+                    keep_lit.push(k)
+                    if at <= covered and self.owner_active_unlit.contains(k) {
+                        self.release_owner_unlit(shard, k)
+                    }
+                }
+            }
+            done.lit = keep_lit
         }
     }
 }

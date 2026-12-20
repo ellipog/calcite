@@ -335,6 +335,9 @@ pub struct Scheduler {
     pub center_trace: Shared<Receiver<CenterEvent>>? = none
     // What's ready, by kind.
     queues: List<Deque<i64>>
+    // Live count of READY nodes across job queues (0..JOBS), excluding tombstones left by
+    // `ready_terrain_near` and `ready_stage_near`.
+    ready_live: usize = 0
     urgent_chunks: Set<i64> = Set<i64>()
     urgent_nodes: Set<i64> = Set<i64>()
     urgent_ready: List<Deque<i64>> = List<Deque<i64>>()
@@ -345,6 +348,7 @@ pub struct Scheduler {
     // Of those out, the ring searches.
     rings_out: usize = 0
     starts: StartMap
+    empty_starts: Shared<List<Start>>
     // The chunks whose starts a decoration or claim mutated and that still have an unsaved origin
     // chunk or an undecorated chunk overlapping a mutated piece, kept across `renewed()` (CAL-114,
     // CAL-593), with a reverse index from each watched undecorated chunk to its start origins.
@@ -391,6 +395,7 @@ pub struct Scheduler {
     undec_cells: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
     evict_queue: Deque<i64> = Deque<i64>()
     evict_in_queue: OpenHashSet<i64> = OpenHashSet<i64>()
+    done_prune_queue: Deque<i64> = Deque<i64>()
     /// Region keys (`chunk_key(rx, rz)`) known completely empty on disk and untouched in memory,
     /// populated when look recording is off so `needs(BIOMES)` skips allocating 484 `PEEK` nodes.
     pub absent_regions: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -542,6 +547,7 @@ impl Scheduler {
             queues: ready,
             out: 0,
             starts: StartMap.new_indexed(),
+            empty_starts: Shared(List<Start>()),
             biomes: OpenHashMap<i64, Shared<List<i32>>>(),
             refs: OpenHashMap<i64, List<Refs>>(),
             protos: OpenHashMap<i64, RegionChunk>(),
@@ -1093,6 +1099,9 @@ impl Scheduler {
             return
         }
         let deps = self.needs(n)
+        if state == READY and kind_of(n) < i64.wrap(JOBS) {
+            self.ready_live = self.ready_live.saturating_sub(1usize)
+        }
         _ = self.nodes.remove(n)
         self.mark_active_cell(n, false)
         self.urgent_nodes.remove(n)
@@ -1348,13 +1357,9 @@ impl Scheduler {
         return out
     }
 
-    /// How many jobs are ready to go out.
+    /// How many jobs are ready to go out, excluding queue tombstones.
     pub fn ready(self) -> usize {
-        var n: usize = 0
-        for k in 0..JOBS {
-            n += self.queues[k].len()
-        }
-        return n
+        return self.ready_live
     }
 
     /// How many chunks' terrain is kept, to be decorated around and finished.
@@ -1438,6 +1443,85 @@ impl Scheduler {
             self.evict_one(k, hot_cells, shift, init_held, init_saved, active, full_unwritten, mut out)
         }
         return out
+    }
+
+    fn block_has_non_empty_starts(self, bx: i32, bz: i32) -> bool {
+        let x0 = bx << BLOCK_SHIFT
+        let z0 = bz << BLOCK_SHIFT
+        let side = 1 << BLOCK_SHIFT
+        for dz in 0..side {
+            for dx in 0..side {
+                if self.starts.non_empty.contains(chunk_key(x0 + dx, z0 + dz)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Prunes finished chunks in pregen order (`not by_asking`) without parking or disk I/O.
+    /// Leaves unfinished chunks and chunks still in `protos`, active radii, or pin sets untouched.
+    pub fn prune_done_bulk(
+        mut self,
+        init_held: Map<i64, bool>,
+        init_saved: Map<i64, bool>,
+        active: OpenHashSet<i64>,
+        full_unwritten: Map<i64, bool>,
+        budget: usize,
+    ) -> usize {
+        if budget == 0 or self.done_prune_queue.is_empty() {
+            return 0
+        }
+        if self.by_asking {
+            self.done_prune_queue.clear()
+            return 0
+        }
+        let max_checks = (budget * 4usize).min(self.done_prune_queue.len())
+        var checks: usize = 0
+        var pruned: usize = 0
+        while pruned < budget and checks < max_checks {
+            let k = self.done_prune_queue.pop_first() else break
+            checks += 1
+            if self.protos.contains(k) or self.kept_biomes.contains(k) {
+                continue
+            }
+            let x = i32.wrap(k)
+            let z = i32.wrap(k >> 32)
+            let bx = x >> BLOCK_SHIFT
+            let bz = z >> BLOCK_SHIFT
+            if self.block_has_non_empty_starts(bx, bz) {
+                continue
+            }
+            let fnode = node(FINISH, x, z)
+            let has_fnode = self.nodes.contains(fnode)
+            let has_biome = self.biomes.contains(k)
+            let has_start = self.starts.chunks.contains(k)
+            let has_seed = self.seeds.contains(k)
+            let has_node = has_fnode or self.nodes.contains(node(DECORATE, x, z)) or self.nodes.contains(node(TERRAIN, x, z)) or self.nodes.contains(node(PEEK, x, z)) or self.nodes.contains(node(READ, x, z))
+            if not has_biome and not has_start and not has_seed and not has_node {
+                if self.terrain_done.contains(k) and self.can_leave_terrain_done(x, z) {
+                    self.terrain_done.remove(k)
+                }
+                continue
+            }
+            if not self.is_finished_or_full(x, z) {
+                continue
+            }
+            if self.is_evict_pinned(k, init_held, init_saved, active, full_unwritten) or self.changed.contains(k) or self.claims_has(x, z) or self.any_active_in_radius(x, z, 13) or self.any_init_wanted_in_radius(x, z, 9) or not self.node_removable(fnode) or not self.node_removable(node(DECORATE, x, z)) or not self.node_removable(node(TERRAIN, x, z)) or not self.node_removable(node(PEEK, x, z)) or not self.node_removable(node(READ, x, z)) or not self.node_removable(node(BIOMES, bx, bz)) or not self.node_removable(node(STARTS, bx, bz)) {
+                self.done_prune_queue.push_last(k)
+                continue
+            }
+            if has_fnode and not self.scripted and self.seeds.get(k) != some(SAVED_FULL) {
+                self.pruned_finished.insert(k)
+            }
+            self.remove_chunk_data(k, x, z, bx, bz)
+            self.seeds.insert(k, SAVED_FULL)
+            if self.can_leave_terrain_done(x, z) {
+                self.terrain_done.remove(k)
+            }
+            pruned += 1
+        }
+        return pruned
     }
 
     fn refill_evict_queue(mut self, hot_cells: Map<i64, u32>, shift: i32) {
@@ -2068,6 +2152,43 @@ impl Scheduler {
         return none
     }
 
+    /// Takes another ready job of the same stage queue `k` (`0..JOBS`) near `(x, z)` when
+    /// available, falling back to `next_same_stage`.
+    pub fn ready_stage_near(mut self, stage: i32, x: i32, z: i32, urgent_only: bool = false) -> Job? {
+        if stage == i32.wrap(FINISH) and not self.scripted {
+            let dxs: [i32; 8] = [1, 0, -1, 0, 1, -1, 1, -1]
+            let dzs: [i32; 8] = [0, 1, 0, -1, 1, 1, -1, -1]
+            for d in 0..8usize {
+                let n = node(FINISH, x + dxs[d], z + dzs[d])
+                if self.nodes.contains(n) and self.nodes[n].state == READY and (not urgent_only or self.urgent_nodes.contains(n)) {
+                    if self.begin_ready(n) {
+                        self.out += 1
+                        let job = self.job(n)
+                        self.refs_due_now(n)
+                        return some(job)
+                    }
+                }
+            }
+        } else if stage == i32.wrap(DECORATE) and not self.scripted and not self.by_asking {
+            // In pregen order, simultaneously READY DECORATE nodes are always > 2 chunks apart
+            // in Chebyshev distance (overlapping pairs are strictly ordered).
+            let dxs: [i32; 8] = [3, 0, -3, 0, 3, -3, 3, -3]
+            let dzs: [i32; 8] = [0, 3, 0, -3, 3, 3, -3, -3]
+            for d in 0..8usize {
+                let n = node(DECORATE, x + dxs[d], z + dzs[d])
+                if self.nodes.contains(n) and self.nodes[n].state == READY and (not urgent_only or self.urgent_nodes.contains(n)) {
+                    if self.begin_ready(n) {
+                        self.out += 1
+                        let job = self.job(n)
+                        self.refs_due_now(n)
+                        return some(job)
+                    }
+                }
+            }
+        }
+        return self.next_same_stage(stage, urgent_only: urgent_only)
+    }
+
     /// The next chunk to look at what's saved of, which the caller finds and hands to `peeked`
     /// (D334), or none if no look is waiting.
     pub fn next_peek(mut self) -> (i32, i32)? {
@@ -2138,9 +2259,15 @@ impl Scheduler {
                 }
             }
             if self.nodes[n].missing != 0 {
+                if kind_of(n) < i64.wrap(JOBS) {
+                    self.ready_live = self.ready_live.saturating_sub(1usize)
+                }
                 self.nodes[n].state = WAITING
                 return false
             }
+        }
+        if kind_of(n) < i64.wrap(JOBS) {
+            self.ready_live = self.ready_live.saturating_sub(1usize)
         }
         self.nodes[n].state = RUNNING
         return true
@@ -2309,6 +2436,10 @@ impl Scheduler {
     pub fn peeked_with(mut self, x: i32, z: i32, saved: own Saved, starts: own Tag?) {
         let key = chunk_key(x, z)
         if self.seeds.contains(key) {
+            let n = node(PEEK, x, z)
+            if self.nodes.contains(n) and self.nodes[n].state != DONE {
+                self.complete(n)
+            }
             return
         }
         if let t = starts {
@@ -2419,6 +2550,7 @@ impl Scheduler {
         for d in 0..8usize {
             let n = node(TERRAIN, x + dxs[d], z + dzs[d])
             if self.nodes.contains(n) and self.nodes[n].state == READY {
+                self.ready_live = self.ready_live.saturating_sub(1usize)
                 self.nodes[n].state = RUNNING
                 self.out += 1
                 return some(self.job(n))
@@ -2474,7 +2606,8 @@ impl Scheduler {
                                     none => list,
                                 }
                             }
-                            self.starts.put(self.structures, key, Shared(own_starts))
+                            let shared_starts = if own_starts.is_empty() { self.empty_starts.copy() } else { Shared(own_starts) }
+                            self.starts.put(self.structures, key, shared_starts)
                         }
                     }
                 }
@@ -2560,7 +2693,8 @@ impl Scheduler {
                 rest.reverse()
                 for dz in -1..2 {
                     for dx in -1..2 {
-                        self.protos.insert(chunk_key(x + dx, z + dz), rest.pop()!)
+                        let ck = chunk_key(x + dx, z + dz)
+                        self.protos.insert(ck, rest.pop()!)
                     }
                 }
                 self.merge(x, z, starts)
@@ -2604,8 +2738,12 @@ impl Scheduler {
     /// Takes in that the chunk at `x`, `z` was finished, as a thread that made the server's chunk
     /// of it and kept it says.
     pub fn finished_at(mut self, x: i32, z: i32) {
-        self.init_finishing.remove(chunk_key(x, z))
+        let k = chunk_key(x, z)
+        self.init_finishing.remove(k)
         self.done(node(FINISH, x, z))
+        if not self.by_asking {
+            self.done_prune_queue.push_last(k)
+        }
     }
 
     /// The next chunk finished, by `take`, with where it is.
@@ -2671,6 +2809,55 @@ impl Scheduler {
     // it isn't done. With nothing to wait for it's ready, or, with no job to do, done (D334).
     // Whether it's done.
     fn expand(mut self, n: i64) -> bool {
+        if not self.absent_regions.is_empty() {
+            let node_kind = kind_of(n)
+            if node_kind == STARTS {
+                let bx = x_of(n)
+                let bz = z_of(n)
+                var has_rk = false
+                var last_rk: i64 = 0
+                var last_abs = false
+                for cz in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
+                    let rz = cz >> 5
+                    for cx in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
+                        let ck = chunk_key(cx, cz)
+                        if not self.seeds.contains(ck) {
+                            let rk = chunk_key(cx >> 5, rz)
+                            if not has_rk or rk != last_rk {
+                                has_rk = true
+                                last_rk = rk
+                                last_abs = self.absent_regions.contains(rk)
+                            }
+                            if last_abs {
+                                self.seeds.insert(ck, SAVED_NOTHING)
+                                let pn = node(PEEK, cx, cz)
+                                if self.nodes.contains(pn) and self.nodes[pn].state != DONE {
+                                    self.complete(pn)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if node_kind == TERRAIN or node_kind == DECORATE {
+                let r = if node_kind == TERRAIN { 1 } else { 2 }
+                let nx = x_of(n)
+                let nz = z_of(n)
+                for dz in -r..=r {
+                    for dx in -r..=r {
+                        let cx = nx + dx
+                        let cz = nz + dz
+                        let ck = chunk_key(cx, cz)
+                        if not self.seeds.contains(ck) and self.absent_regions.contains(chunk_key(cx >> 5, cz >> 5)) {
+                            self.seeds.insert(ck, SAVED_NOTHING)
+                            let pn = node(PEEK, cx, cz)
+                            if self.nodes.contains(pn) and self.nodes[pn].state != DONE {
+                                self.complete(pn)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         var missing: u32 = 0
         let seq = self.nodes[n].asked.0
         var deps = self.needs_pool.pop() ?? List<i64>()
@@ -2724,6 +2911,9 @@ impl Scheduler {
             return false
         }
         self.nodes[n].state = READY
+        if kind_of(n) < i64.wrap(JOBS) {
+            self.ready_live += 1
+        }
         self.queues[usize.wrap(kind_of(n))].push_last(n)
         if self.urgent_nodes.contains(n) {
             self.urgent_ready[usize.wrap(kind_of(n))].push_last(n)
@@ -2764,6 +2954,9 @@ impl Scheduler {
     // again with none.
     fn complete(mut self, n: i64) {
         if self.nodes[n].state != DONE {
+            if self.nodes[n].state == READY and kind_of(n) < i64.wrap(JOBS) {
+                self.ready_live = self.ready_live.saturating_sub(1usize)
+            }
             self.mark_active_cell(n, false)
         }
         self.nodes[n].state = DONE
@@ -2781,16 +2974,30 @@ impl Scheduler {
             self.forget_finished_state(chunk_key(x_of(n), z_of(n)))
         }
         self.refs_due_now(n)
-        let waiting = self.nodes[n].dependents.copy()
-        self.nodes[n].dependents = List<i64>()
-        if not self.by_asking and not self.scripted and kind_of(n) == FINISH and waiting.is_empty() and not self.nodes[n].starts_requested {
-            self.pruned_finished.insert(chunk_key(x_of(n), z_of(n)))
-            _ = self.nodes.remove(n)
+        let dep_len = self.nodes[n].dependents.len()
+        if dep_len == 0 {
+            if not self.by_asking and not self.scripted and kind_of(n) == FINISH and not self.nodes[n].starts_requested {
+                self.pruned_finished.insert(chunk_key(x_of(n), z_of(n)))
+                _ = self.nodes.remove(n)
+            }
             return
         }
-        for d in waiting {
+        if dep_len == 1 {
+            let d = self.nodes[n].dependents.pop()!
             self.ready_one(d)
+            return
         }
+        var waiting = self.needs_pool.pop() ?? List<i64>()
+        while let d = self.nodes[n].dependents.pop() {
+            waiting.push(d)
+        }
+        var i = waiting.len()
+        while i > 0 {
+            i -= 1
+            self.ready_one(waiting[i])
+        }
+        waiting.clear()
+        self.needs_pool.push(waiting)
     }
 
     // A job's node is done, and it's no longer out.
@@ -2936,6 +3143,16 @@ impl Scheduler {
         return out
     }
 
+    fn seed_or_absent(self, x: i32, z: i32) -> u8? {
+        if let s = self.seeds.get(chunk_key(x, z)) {
+            return some(s)
+        }
+        if not self.absent_regions.is_empty() and self.absent_regions.contains(chunk_key(x >> 5, z >> 5)) {
+            return some(SAVED_NOTHING)
+        }
+        return none
+    }
+
     fn needs_into(self, n: i64, out: mut List<i64>) {
         out.clear()
         let kind = kind_of(n)
@@ -2966,9 +3183,12 @@ impl Scheduler {
         if kind == STARTS {
             out.reserve(16usize)
             // A look at each of its chunks, whose saved starts are their own (CAL-271).
+            // Chunks already seeded or inside untouched empty regions need no `PEEK` node.
             for cz in z << BLOCK_SHIFT..(z + 1) << BLOCK_SHIFT {
                 for cx in x << BLOCK_SHIFT..(x + 1) << BLOCK_SHIFT {
-                    out.push(node(PEEK, cx, cz))
+                    if self.seed_or_absent(cx, cz) == none {
+                        out.push(node(PEEK, cx, cz))
+                    }
                 }
             }
             return
@@ -3016,8 +3236,13 @@ impl Scheduler {
         }
         if kind == TERRAIN {
             out.reserve(36usize)
-            out.push(node(PEEK, x, z))
-            let seed = self.seeds.get(chunk_key(x, z)) else return
+            let seed = match self.seed_or_absent(x, z) {
+                some(s) => s,
+                none => {
+                    out.push(node(PEEK, x, z))
+                    return
+                },
+            }
             if seed == SAVED_FULL {
                 // A full chunk's is its save read whole, read-only (CAL-1185).
                 out.push(node(READ, x, z))
@@ -3029,8 +3254,10 @@ impl Scheduler {
                 for dz in -1..2 {
                     for dx in -1..2 {
                         if dx != 0 or dz != 0 {
-                            out.push(node(PEEK, x + dx, z + dz))
-                            known = known and self.seeds.contains(chunk_key(x + dx, z + dz))
+                            if self.seed_or_absent(x + dx, z + dz) == none {
+                                out.push(node(PEEK, x + dx, z + dz))
+                                known = false
+                            }
                         }
                     }
                 }
@@ -3059,8 +3286,13 @@ impl Scheduler {
             }
         } else if kind == DECORATE {
             out.reserve(58usize)
-            out.push(node(PEEK, x, z))
-            let seed = self.seeds.get(chunk_key(x, z)) else return
+            let seed = match self.seed_or_absent(x, z) {
+                some(s) => s,
+                none => {
+                    out.push(node(PEEK, x, z))
+                    return
+                },
+            }
             if seed == SAVED_DECORATED {
                 // Decorated already: its terrain is read from what was saved, and nothing else.
                 out.push(node(TERRAIN, x, z))
@@ -3076,8 +3308,10 @@ impl Scheduler {
             for dz in -2..3 {
                 for dx in -2..3 {
                     if dx != 0 or dz != 0 {
-                        out.push(node(PEEK, x + dx, z + dz))
-                        known = known and self.seeds.contains(chunk_key(x + dx, z + dz))
+                        if self.seed_or_absent(x + dx, z + dz) == none {
+                            out.push(node(PEEK, x + dx, z + dz))
+                            known = false
+                        }
                     }
                 }
             }

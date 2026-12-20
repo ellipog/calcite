@@ -27,6 +27,7 @@ struct LightSpreadCtx {
     touched: usize
     run_cnt: u32
     bytes_at: usize
+    bytes_epoch: u32
     reads: u32
     bytes_of: usize
     bytes_ptrs: usize
@@ -91,7 +92,7 @@ unsafe fn light_spread_cross_one(
             let ti = index + LIGHT_CROSS_DELTAS[dir]
             let tlev = (i32(tlp.read_at(usize.wrap(ti >> 1))) >> ((ti & 1) << 2)) & 15
             if reach <= tlev { continue }
-            if bytes_at.read_at(ts) != lc.reads { return false }
+            if bytes_at.read_at(ts) != lc.bytes_epoch { return false }
             let tof = bytes_of.read_at(ts)
             var tb = 0
             if tof >= 1073741824u32 {
@@ -130,7 +131,7 @@ unsafe fn light_spread_cross_one(
         var one = -1
         var bp_addr = 0usize
         if inside != 0 or not from_empty {
-            if bytes_at.read_at(slot) != lc.reads { return false }
+            if bytes_at.read_at(slot) != lc.bytes_epoch { return false }
             let of = bytes_of.read_at(slot)
             if of >= 1073741824u32 {
                 one = i32.wrap(of - 1073741824u32)
@@ -263,7 +264,7 @@ unsafe fn light_spread_fast(
     count_io: *i32,
     layer_ptrs: *const usize, n_layers: usize,
     touched: *const u32, run_cnt: u32,
-    bytes_at: *const u32, reads: u32,
+    bytes_at: *const u32, bytes_epoch: u32, reads: u32,
     bytes_of: *const u32, bytes_ptrs: *const usize, n_bytes: usize,
     next_at: *const u32, next_slots: *const u32, n_next: usize, sky: bool,
     marks: *u32, around_p: *const u32, noting: bool,
@@ -282,7 +283,7 @@ unsafe fn light_spread_fast(
             q_buf: q_buf.addr(), q_mask: q_mask,
             dial: dial, d_buf: d_buf.addr(), d_mask: d_mask, level: fixed_level,
             layer_ptrs: layer_ptrs.addr(), n_layers: n_layers,
-            touched: touched.addr(), run_cnt: run_cnt, bytes_at: bytes_at.addr(), reads: reads,
+            touched: touched.addr(), run_cnt: run_cnt, bytes_at: bytes_at.addr(), bytes_epoch: bytes_epoch, reads: reads,
             bytes_of: bytes_of.addr(), bytes_ptrs: bytes_ptrs.addr(), n_bytes: n_bytes,
             next_at: next_at.addr(), next_slots: next_slots.addr(), n_next: n_next, sky: sky,
             marks: marks.addr(), around_p: around_p.addr(), noting: noting,
@@ -305,7 +306,7 @@ unsafe fn light_spread_fast(
                 if lp_addr == 0usize { break }
                 cached_slot = slot
                 cached_lp_addr = lp_addr
-                cached_bytes_ok = bytes_at.read_at(slot) == reads
+                cached_bytes_ok = bytes_at.read_at(slot) == bytes_epoch
                 cached_of = if cached_bytes_ok { bytes_of.read_at(slot) } else { 0u32 }
                 cached_bp_addr = if cached_bytes_ok and cached_of < 1073741824u32 and usize(cached_of) < n_bytes {
                     bytes_ptrs.read_at(usize(cached_of))
@@ -761,6 +762,7 @@ fn counted(had: i32, step: i32) -> i32 {
 }
 
 // The section a block is in, `SectionPos.blockToSection`.
+@inline
 fn section_of(node: i64) -> i64 {
     return section_node(node_x(node) >> 4, node_y(node) >> 4, node_z(node) >> 4)
 }
@@ -779,6 +781,7 @@ fn index_in(x: i32, y: i32, z: i32) -> i32 {
     return ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
 }
 
+@inline
 fn node_index(node: i64) -> i32 {
     return index_in(node_x(node), node_y(node), node_z(node))
 }
@@ -827,6 +830,7 @@ fn increase_from_emission(level: i32, empty: bool) -> i64 {
     return with_level(DIRECTIONS_MASK | FROM_EMISSION | empty_flag(empty), level)
 }
 
+@inline
 fn increase_skip_one(level: i32, empty: bool, skip: i32) -> i64 {
     return with_level((DIRECTIONS_MASK & ~direction_bit(skip)) | empty_flag(empty), level)
 }
@@ -1017,6 +1021,7 @@ impl LightStates {
     }
 
     /// How much light the state takes away, `getLightDampening`.
+    @inline
     pub fn dampening(self, state: u32) -> i32 {
         return i32.wrap(self.data.value.props[usize(state)] & 15)
     }
@@ -1039,6 +1044,7 @@ impl LightStates {
 
     /// Whether light sees no faces on the state, vanilla's `isEmptyShape`: it can't occlude, or
     /// doesn't use its shape for light.
+    @inline
     pub fn empty_shape(self, state: u32) -> bool {
         return self.data.value.props[usize(state)] & EMPTY_SHAPE != 0
     }
@@ -1095,122 +1101,206 @@ impl LightStates {
 pub struct SkySources {
     // One below the dimension's lowest block, which stands for a column whose sources go on below.
     min_y: i32
-    // For each column, `x` + 16 `z`, the lowest source's `y`.
-    lowest: List<i32>
+    // For each column, `x` + 16 `z`, the lowest source's `y` (shared CoW `i16` when in range).
+    lowest: Shared<List<i16>>
+    // Fallback storage only when a dimension's Y range exceeds `i16` (-32768..32767).
+    wide: Shared<List<i32>>?
 }
 
 impl SkySources {
     /// The sources of a chunk in a dimension from `min_y`, as a new chunk has them: every
     /// column's go on below the world.
     pub fn new(min_y: i32) -> SkySources {
-        return SkySources { min_y: min_y - 1, lowest: [min_y - 1; 256] }
+        let low = min_y - 1
+        if low >= -32768 and low <= 32767 {
+            return SkySources { min_y: low, lowest: Shared([i16.wrap(low); 256]), wide: none }
+        }
+        return SkySources { min_y: low, lowest: Shared([0i16; 256]), wide: some(Shared([low; 256])) }
     }
 
-    /// Works the sources out from the chunk's blocks, `fillFrom`: down each column from the top
-    /// of the highest section that isn't only air.
+    fn raw_at(self, i: usize) -> i32 {
+        if let w = self.wide {
+            return w.value[i]
+        }
+        return i32(self.lowest.value[i])
+    }
+
+    fn set_raw_at(mut self, i: usize, val: i32) {
+        if self.wide != none {
+            var next = List<i32>()
+            if let w = self.wide {
+                next = w.value.copy()
+            }
+            next[i] = val
+            self.wide = some(Shared(next))
+            return
+        }
+        if val >= -32768 and val <= 32767 {
+            var next = self.lowest.value.copy()
+            next[i] = i16.wrap(val)
+            self.lowest = Shared(next)
+            return
+        }
+        var promoted: List<i32> = [0; 256]
+        for j in 0..256usize {
+            promoted[j] = i32(self.lowest.value[j])
+        }
+        promoted[i] = val
+        self.wide = some(Shared(promoted))
+    }
+
+    /// Works the sources out from the chunk's blocks, `fillFrom`: down each section from the top
+    /// of the highest section that isn't only air, scanning Y-outer with a 256-bit active mask.
     pub fn fill_from(mut self, chunk: Chunk, states: LightStates) {
         let top = chunk.highest_filled_section()
         if top == -1 {
-            for i in 0..256usize {
-                self.lowest[i] = self.min_y
+            if self.min_y >= -32768 and self.min_y <= 32767 {
+                self.lowest = Shared([i16.wrap(self.min_y); 256])
+                self.wide = none
+            } else {
+                self.wide = some(Shared([self.min_y; 256]))
             }
             return
         }
         let bottom = chunk.min_y()
-        var done: [bool; 256] = [false; 256]
+        let top_bound = i64(bottom) + (i64(top) + 1i64) * 16i64
+        let use_wide = self.wide != none or self.min_y < -32768 or top_bound > 32767i64
+        var out16: List<i16> = if use_wide { List<i16>() } else { [i16.wrap(self.min_y); 256] }
+        var out32: List<i32> = if use_wide { [self.min_y; 256] } else { List<i32>() }
+        var active: [u64; 4] = [~0u64, ~0u64, ~0u64, ~0u64]
         var top_states: [u32; 256] = [AIR; 256]
-        var remaining = 256
+        let air_prop = states.data.value.props[usize(AIR)]
+        var top_props: [u32; 256] = [air_prop; 256]
         var wire = List<u8>()
         var vals = List<u32>()
         var index = top
-        while index >= 0 and remaining > 0 {
-            let section = usize.wrap(index)
-            let section_bottom = bottom + index * 16
-            if chunk.section_only_air(section) {
-                for col in 0..256usize {
-                    if not done[col] {
-                        top_states[col] = AIR
-                    }
-                }
-            } else {
-                let single = chunk.unpack_section(section, mut wire, mut vals)
-                if single >= 0 {
-                    let st = u32.wrap(single)
-                    let top_y = section_bottom + 16
-                    let self_occludes = states.edge_occluded(st, st)
-                    for col in 0..256usize {
-                        if done[col] {
-                            continue
-                        }
-                        if states.edge_occluded(top_states[col], st) {
-                            self.lowest[col] = top_y.max(self.min_y)
-                            done[col] = true
-                            remaining -= 1
-                        } else if self_occludes {
-                            self.lowest[col] = (top_y - 1).max(self.min_y)
-                            done[col] = true
-                            remaining -= 1
-                        } else {
-                            top_states[col] = st
+        unsafe {
+            let pp = states.data.value.props.as_ptr()
+            let po = states.data.value.pair_occludes.as_ptr()
+            let stride = states.data.value.face_stride
+            let po_pow2 = stride == 64usize
+            let lp_out = if use_wide { 0usize.to_ptr<i16>() } else { out16.as_mut_ptr() }
+            let wp_out = if use_wide { out32.as_mut_ptr() } else { 0usize.to_ptr<i32>() }
+            while index >= 0 and (active[0usize] | active[1usize] | active[2usize] | active[3usize]) != 0u64 {
+                let section = usize.wrap(index)
+                let section_bottom = bottom + index * 16
+                if chunk.section_only_air(section) {
+                    for w in 0..4usize {
+                        var bits = active[w]
+                        let col_base = w << 6
+                        while bits != 0u64 {
+                            let b = bits.trailing_zeros()
+                            bits &= bits - 1u64
+                            let col = col_base | usize.wrap(b)
+                            top_states[col] = AIR
+                            top_props[col] = air_prop
                         }
                     }
                 } else {
-                    unsafe {
-                        let vp = vals.as_ptr()
-                        let pp = states.data.value.props.as_ptr()
-                        let po = states.data.value.pair_occludes.as_ptr()
-                        let stride = states.data.value.face_stride
-                        for col in 0..256usize {
-                            if done[col] {
+                    let single = chunk.unpack_section(section, mut wire, mut vals)
+                    if single >= 0 {
+                        let st = u32.wrap(single)
+                        let top_y = section_bottom + 16
+                        let self_occludes = states.edge_occluded(st, st)
+                        let st_prop = pp.add(usize(st)).read()
+                        for w in 0..4usize {
+                            var bits = active[w]
+                            if bits == 0u64 {
                                 continue
                             }
-                            var top_state = top_states[col]
-                            var top_prop = pp.add(usize(top_state)).read()
-                            var top_y = section_bottom + 16
-                            var y = 15
-                            var hit = false
-                            while y >= 0 {
-                                let bottom_state = vp.add((usize.wrap(y) << 8) | col).read()
-                                if bottom_state == AIR and top_state == AIR {
-                                    top_y -= 1
-                                    y -= 1
+                            let col_base = w << 6
+                            var next_bits = bits
+                            while bits != 0u64 {
+                                let b = bits.trailing_zeros()
+                                let lbit = 1u64 << u64.wrap(b)
+                                bits &= bits - 1u64
+                                let col = col_base | usize.wrap(b)
+                                if states.edge_occluded(top_states[col], st) {
+                                    let val = top_y.max(self.min_y)
+                                    if use_wide {
+                                        wp_out.add(col).write(val)
+                                    } else {
+                                        lp_out.add(col).write(i16.wrap(val))
+                                    }
+                                    next_bits &= ~lbit
+                                } else if self_occludes {
+                                    let val = (top_y - 1).max(self.min_y)
+                                    if use_wide {
+                                        wp_out.add(col).write(val)
+                                    } else {
+                                        lp_out.add(col).write(i16.wrap(val))
+                                    }
+                                    next_bits &= ~lbit
+                                } else {
+                                    top_states[col] = st
+                                    top_props[col] = st_prop
+                                }
+                            }
+                            active[w] = next_bits
+                        }
+                    } else {
+                        let vp = vals.as_ptr()
+                        var y = 15
+                        while y >= 0 and (active[0usize] | active[1usize] | active[2usize] | active[3usize]) != 0u64 {
+                            let row_base = usize.wrap(y) << 8
+                            let top_y = section_bottom + y + 1
+                            for w in 0..4usize {
+                                var bits = active[w]
+                                if bits == 0u64 {
                                     continue
                                 }
-                                let below = pp.add(usize(bottom_state)).read()
-                                let occluded = if below & 15 != 0 {
-                                    true
-                                } else if below & top_prop & EMPTY_SHAPE != 0 {
-                                    false
-                                } else {
-                                    po.add(usize(top_prop >> FACES_SHIFT) * stride + usize(below >> FACES_SHIFT)).read() & 1 != 0
+                                let col_base = w << 6
+                                let vp_row = vp.add(row_base + col_base)
+                                var next_bits = bits
+                                while bits != 0u64 {
+                                    let b = bits.trailing_zeros()
+                                    let lbit = 1u64 << u64.wrap(b)
+                                    bits &= bits - 1u64
+                                    let col = col_base | usize.wrap(b)
+                                    let bottom_state = vp_row.add(usize.wrap(b)).read()
+                                    let top_state = top_states[col]
+                                    if bottom_state == AIR and top_state == AIR {
+                                        continue
+                                    }
+                                    let below = pp.add(usize(bottom_state)).read()
+                                    let top_prop = top_props[col]
+                                    let occluded = if below & 15 != 0 {
+                                        true
+                                    } else if below & top_prop & EMPTY_SHAPE != 0 {
+                                        false
+                                    } else {
+                                        let fi = usize(top_prop >> FACES_SHIFT)
+                                        let ti = usize(below >> FACES_SHIFT)
+                                        let p_idx = if po_pow2 { (fi << 6) | ti } else { fi * stride + ti }
+                                        po.add(p_idx).read() & 1 != 0
+                                    }
+                                    if occluded {
+                                        let val = top_y.max(self.min_y)
+                                        if use_wide {
+                                            wp_out.add(col).write(val)
+                                        } else {
+                                            lp_out.add(col).write(i16.wrap(val))
+                                        }
+                                        next_bits &= ~lbit
+                                    } else {
+                                        top_states[col] = bottom_state
+                                        top_props[col] = below
+                                    }
                                 }
-                                if occluded {
-                                    self.lowest[col] = top_y.max(self.min_y)
-                                    done[col] = true
-                                    remaining -= 1
-                                    hit = true
-                                    break
-                                }
-                                top_state = bottom_state
-                                top_prop = below
-                                top_y -= 1
-                                y -= 1
+                                active[w] = next_bits
                             }
-                            if not hit {
-                                top_states[col] = top_state
-                            }
+                            y -= 1
                         }
                     }
                 }
+                index -= 1
             }
-            index -= 1
         }
-        if remaining > 0 {
-            for col in 0..256usize {
-                if not done[col] {
-                    self.lowest[col] = self.min_y
-                }
-            }
+        if use_wide {
+            self.wide = some(Shared(out32))
+        } else {
+            self.lowest = Shared(out16)
+            self.wide = none
         }
     }
 
@@ -1218,7 +1308,7 @@ impl SkySources {
     /// `update`, and gives whether its sources moved.
     pub fn update(mut self, chunk: Chunk, states: LightStates, x: i32, y: i32, z: i32) -> bool {
         let i = usize.wrap(x + z * 16)
-        let current = self.lowest[i]
+        let current = self.raw_at(i)
         if y + 1 < current {
             return false
         }
@@ -1236,11 +1326,12 @@ impl SkySources {
         let i = usize.wrap(x + z * 16)
         if states.edge_occluded(top_state, bottom_state) {
             if top_y > old_top {
-                self.lowest[i] = top_y
+                self.set_raw_at(i, top_y)
                 return true
             }
         } else if top_y == old_top {
-            self.lowest[i] = self.find_lowest_below(chunk, states, x, z, top_y - 1, bottom_state)
+            let next_low = self.find_lowest_below(chunk, states, x, z, top_y - 1, bottom_state)
+            self.set_raw_at(i, next_low)
             return true
         }
         return false
@@ -1266,14 +1357,52 @@ impl SkySources {
     /// The `y` of the lowest source in the column at `x`, `z`, or `i32.MIN` when they go on
     /// below the world: `getLowestSourceY`.
     pub fn lowest_source_y(self, x: i32, z: i32) -> i32 {
-        return self.below_world(self.lowest[usize.wrap(x + z * 16)])
+        return self.below_world(self.raw_at(usize.wrap(x + z * 16)))
+    }
+
+    /// Copies `[lx0..lx1) x [lz0..lz1)` of lowest source Y values (`i32.MIN` when open below the
+    /// world) into `out` at `(gx0, gz0)` with stride 18.
+    pub fn copy_rect_into(self, lx0: i32, lx1: i32, lz0: i32, lz1: i32, gx0: i32, gz0: i32, out: mut [i32; 324]) {
+        let low = self.min_y
+        if let w = self.wide {
+            unsafe {
+                let wp = w.value.as_ptr()
+                for lz in lz0..lz1 {
+                    let row = (gz0 + (lz - lz0)) * 18
+                    let srow = lz << 4
+                    for lx in lx0..lx1 {
+                        let v = wp.add(usize.wrap(srow | lx)).read()
+                        out[usize.wrap(row + gx0 + (lx - lx0))] = if v == low { i32.MIN } else { v }
+                    }
+                }
+            }
+            return
+        }
+        let low16 = i16.wrap(low)
+        unsafe {
+            let lp = self.lowest.value.as_ptr()
+            for lz in lz0..lz1 {
+                let row = (gz0 + (lz - lz0)) * 18
+                let srow = lz << 4
+                for lx in lx0..lx1 {
+                    let v = lp.add(usize.wrap(srow | lx)).read()
+                    out[usize.wrap(row + gx0 + (lx - lx0))] = if v == low16 { i32.MIN } else { i32(v) }
+                }
+            }
+        }
     }
 
     /// The highest of the columns' lowest sources, as `getHighestLowestSourceY`.
     pub fn highest_lowest_source_y(self) -> i32 {
         var highest = i32.MIN
-        for y in self.lowest {
-            highest = highest.max(y)
+        if let w = self.wide {
+            for y in w.value {
+                highest = highest.max(y)
+            }
+        } else {
+            for y in self.lowest.value {
+                highest = highest.max(i32(y))
+            }
         }
         return self.below_world(highest)
     }
@@ -1778,6 +1907,7 @@ impl Layer {
     }
 
     /// The light of the block at `index`.
+    @inline
     pub fn get(self, index: i32) -> i32 {
         return match self.kind {
             LayerKind.Sliced(sh) => (i32(sh.value.byte_at(usize.wrap(index >> 1))) >> ((index & 1) * 4)) & 15,
@@ -1863,29 +1993,36 @@ impl Layer {
         }
     }
 
-    fn to_compact(mut self) -> CompactLayer {
-        match self.kind {
-            LayerKind.Sliced(sh) => return CompactLayer.Sliced(sh.copy()),
-            LayerKind.Shared(sh) => return CompactLayer.Data(sh.copy()),
-            LayerKind.Fill(f) => return CompactLayer.Uniform(u8.wrap(f * 17)),
-            LayerKind.ZeroData => return CompactLayer.Uniform(0u8),
-            LayerKind.Owned(_) => {},
+    fn is_owned(self) -> bool {
+        return match self.kind {
+            LayerKind.Owned(_) => true,
+            _ => false,
         }
-        self.compact()
-        match self.kind {
-            LayerKind.Fill(f) => return CompactLayer.Uniform(u8.wrap(f * 17)),
-            LayerKind.ZeroData => return CompactLayer.Uniform(0u8),
-            LayerKind.Sliced(sh) => return CompactLayer.Sliced(sh.copy()),
-            LayerKind.Shared(sh) => return CompactLayer.Data(sh.copy()),
-            LayerKind.Owned(_) => {},
+    }
+
+    fn into_compact(own self) -> (Layer, CompactLayer) {
+        var cur = self
+        if cur.is_owned() {
+            cur.compact()
         }
-        let d = match self.kind {
-            LayerKind.Owned(buf) => buf.copy(),
-            _ => List<u8>(),
+        let Layer { kind: k } = cur
+        return match k {
+            LayerKind.Fill(f) => (Layer { kind: LayerKind.Fill(f) }, CompactLayer.Uniform(u8.wrap(f * 17))),
+            LayerKind.ZeroData => (Layer { kind: LayerKind.ZeroData }, CompactLayer.Uniform(0u8)),
+            LayerKind.Sliced(sh) => {
+                let kept = sh.copy()
+                (Layer { kind: LayerKind.Sliced(kept) }, CompactLayer.Sliced(sh))
+            },
+            LayerKind.Shared(sh) => {
+                let kept = sh.copy()
+                (Layer { kind: LayerKind.Shared(kept) }, CompactLayer.Data(sh))
+            },
+            LayerKind.Owned(buf) => {
+                let sh = Shared(buf)
+                let kept = sh.copy()
+                (Layer { kind: LayerKind.Shared(kept) }, CompactLayer.Data(sh))
+            },
         }
-        let sh = Shared(d)
-        self.kind = LayerKind.Shared(sh.copy())
-        return CompactLayer.Data(sh)
     }
 
     fn as_compact_view(self) -> CompactLayer {
@@ -2075,7 +2212,7 @@ struct Storage {
     rows_low: i32
     rows_height: i32
     rows: Map<i64, u32> = Map<i64, u32>()
-    cells: List<i32> = List<i32>()
+    cells: List<u8> = List<u8>()
     row_used: List<u32> = List<u32>()
     free_rows: List<u32> = List<u32>()
     far_states: Map<i64, i32> = Map<i64, i32>()
@@ -2109,8 +2246,11 @@ struct Storage {
     tops: Map<i64, i32> = Map<i64, i32>()
     lowest: i32 = i32.MAX
     noting: bool = false
+    track_changed: bool = false
     noted: List<i64> = List<i64>()
     noted_seen: OpenHashSet<i64> = OpenHashSet<i64>(64, 0.5)
+    modified: List<i64> = List<i64>()
+    modified_seen: OpenHashSet<i64> = OpenHashSet<i64>(64, 0.5)
     around: List<u32> = List<u32>()
     marks: List<u32> = List<u32>()
     affected_cols: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>(64, 0.5)
@@ -2127,8 +2267,8 @@ struct Storage {
     section_at: List<i64> = List<i64>()
 }
 
-// Max `Owned` slots kept uncompacted in `Storage.hot_ring` (1024 * 2 KiB = 2 MiB).
-const HOT_OWNED_CAP: usize = 1024
+// Max `Owned` slots kept uncompacted in `Storage.hot_ring` (128 * 2 KiB = 256 KiB).
+const HOT_OWNED_CAP: usize = 128
 
 // Where a section's slot is kept at hand.
 fn cache_place(section: i64) -> usize {
@@ -2215,7 +2355,10 @@ impl Storage {
     }
 
     fn layer_to_compact(mut self, slot: usize) -> CompactLayer {
-        let out = self.layers[slot].to_compact()
+        self.layers.push(Layer.filled(0))
+        let layer = self.layers.swap_remove(slot)
+        let (next, out) = layer.into_compact()
+        self.layers[slot] = next
         self.layer_ptrs[slot] = 0usize
         return out
     }
@@ -2274,8 +2417,15 @@ impl Storage {
         }
     }
 
+    fn note_modified(mut self, column: i64) {
+        if not self.modified_seen.contains(column) {
+            self.modified_seen.insert(column)
+            self.modified.push(column)
+        }
+    }
+
     fn clear_column_queued(mut self, x: i32, z: i32, min_section: i32, sections: i32) {
-        if self.noting {
+        if self.track_changed {
             self.note_column(column_node(x, z))
         }
         if self.queued.is_empty() and self.shared.is_empty() {
@@ -2305,6 +2455,7 @@ impl Storage {
 
     // From now on, notes which chunks' light may change, and which sections a light set reached.
     fn start_noting(mut self) {
+        self.track_changed = true
         self.noting = true
         if self.around.is_empty() {
             self.around = around_masks()
@@ -2312,6 +2463,29 @@ impl Storage {
         while self.marks.len() < self.layers.len() {
             self.marks.push(0)
         }
+    }
+
+    // Stops per-block/per-section `marks` and `affected` tracking (flushing any residual marks
+    // from changed sections first) while preserving `track_changed` for unsaved tracking.
+    fn stop_noting(mut self) {
+        if not self.noting {
+            return
+        }
+        if not self.changed.is_empty() and not self.marks.is_empty() {
+            var pending = List<(i64, usize)>()
+            for section in self.changed {
+                if let slot = self.slots.get(section) {
+                    pending.push((section, usize(slot)))
+                }
+            }
+            for (section, slot) in pending {
+                if slot < self.marks.len() {
+                    self.flush_marks(section, slot)
+                }
+            }
+        }
+        self.noting = false
+        self.marks = List<u32>()
     }
 
     // Puts the sections a light set in the section at `slot` reached, as its marks have them, in
@@ -2477,7 +2651,7 @@ impl Storage {
         }
         var kept = List<(i64, usize)>()
         kept.reserve(self.changed.len())
-        if self.noting {
+        if self.noting or self.track_changed {
             var cols = List<i64>()
             for section in self.changed {
                 cols.push(zero_node(section))
@@ -2487,10 +2661,17 @@ impl Storage {
             }
             for col in cols {
                 self.note_column(col)
+                self.note_modified(col)
             }
-            for (section, slot) in kept {
-                self.flush_marks(section, slot)
-                self.defer_compact(slot)
+            if self.noting {
+                for (section, slot) in kept {
+                    self.flush_marks(section, slot)
+                    self.defer_compact(slot)
+                }
+            } else {
+                for (_, slot) in kept {
+                    self.defer_compact(slot)
+                }
             }
         } else {
             for section in self.changed {
@@ -2558,7 +2739,7 @@ impl Storage {
     }
 
     fn queue(mut self, section: i64, data: own Layer?) {
-        if self.noting {
+        if self.track_changed {
             self.note_column(zero_node(section))
         }
         self.shared.remove(section)
@@ -2613,7 +2794,7 @@ impl Storage {
                 row = self.rows.get(zero_node(section)) ?? NO_ROW
                 self.near_rows[4] = row
             }
-            let state = if row == NO_ROW { 0 } else { self.cells[self.cell(row, here)] }
+            let state = if row == NO_ROW { 0 } else { i32(self.cells[self.cell(row, here)]) }
             let next = if empty { state & ~HAS_DATA } else { state | HAS_DATA }
             if state == next {
                 return
@@ -2649,7 +2830,7 @@ impl Storage {
                             row = self.rows.get(zero_node(neighbour)) ?? NO_ROW
                             self.near_rows[near] = row
                         }
-                        let had = if row == NO_ROW { 0 } else { self.cells[self.cell(row, at)] }
+                        let had = if row == NO_ROW { 0 } else { i32(self.cells[self.cell(row, at)]) }
                         let now = (had & ~NEIGHBOURS) | counted(had, step)
                         if now != 0 {
                             if row == NO_ROW {
@@ -2690,7 +2871,28 @@ impl Storage {
             return self.far_states.get(section) ?? 0
         }
         let row = self.rows.get(zero_node(section)) else return 0
-        return self.cells[self.cell(row, at)]
+        return i32(self.cells[self.cell(row, at)])
+    }
+
+    fn filled_column_ys(self, x: i32, z: i32, min_section: i32, sections: i32, ys: mut List<i32>) {
+        let row_opt = self.rows.get(column_node(x, z))
+        let h = self.rows_height
+        let low = self.rows_low
+        if row_opt == none and min_section >= low and min_section + sections <= low + h {
+            return
+        }
+        for y in min_section..min_section + sections {
+            let at = y - low
+            if at < 0 or at >= h {
+                if ((self.far_states.get(section_node(x, y, z)) ?? 0) & HAS_DATA) != 0 {
+                    ys.push(y)
+                }
+            } else if let row = row_opt {
+                if (i32(self.cells[self.cell(row, at)]) & HAS_DATA) != 0 {
+                    ys.push(y)
+                }
+            }
+        }
     }
 
     fn put_state(mut self, section: i64, state: i32) {
@@ -2740,8 +2942,8 @@ impl Storage {
     // Sets the state `at` sections up the row, and gives the one it had.
     fn set_cell(mut self, row: u32, at: i32, state: i32) -> i32 {
         let i = self.cell(row, at)
-        let old = self.cells[i]
-        self.cells[i] = state
+        let old = i32(self.cells[i])
+        self.cells[i] = u8.wrap(state)
         if old == 0 and state != 0 {
             self.row_used[usize(row)] += 1
         } else if old != 0 and state == 0 {
@@ -2761,7 +2963,7 @@ impl Storage {
         let row = u32.wrap(self.row_used.len())
         self.row_used.push(0)
         for _ in 0..self.rows_height {
-            self.cells.push(0)
+            self.cells.push(0u8)
         }
         return row
     }
@@ -3036,6 +3238,7 @@ struct RingQueue {
 }
 
 impl RingQueue {
+    @inline
     fn is_empty(self) -> bool {
         return self.head == self.tail
     }
@@ -3050,6 +3253,7 @@ impl RingQueue {
         self.tail += 1
     }
 
+    @inline
     fn reset_if_empty(mut self) {
         if self.head == self.tail {
             self.head = 0
@@ -3057,9 +3261,20 @@ impl RingQueue {
         }
     }
 
+    fn shrink_if_large(mut self) {
+        if self.head == self.tail {
+            self.head = 0
+            self.tail = 0
+            if self.buf.len() > 4096usize {
+                self.buf = List<i64>()
+                self.mask = 0
+            }
+        }
+    }
+
     fn grow(mut self) {
         let old_cap = self.buf.len()
-        let new_cap = if old_cap == 0 { 1024usize } else { old_cap * 2 }
+        let new_cap = if old_cap == 0 { 256usize } else { old_cap * 2 }
         var next: List<i64> = [0i64; new_cap]
         let len = self.tail - self.head
         if len > 0 {
@@ -3089,6 +3304,7 @@ struct PairRingQueue {
 }
 
 impl PairRingQueue {
+    @inline
     fn is_empty(self) -> bool {
         return self.head == self.tail
     }
@@ -3105,6 +3321,7 @@ impl PairRingQueue {
         self.tail += 1
     }
 
+    @inline
     fn pop(mut self) -> (i64, i64) {
         let idx = self.head & self.mask
         let n = unsafe { self.nodes.as_ptr().add(idx).read() }
@@ -3113,10 +3330,15 @@ impl PairRingQueue {
         return (n, e)
     }
 
-    fn reset_if_empty(mut self) {
+    fn shrink_if_large(mut self) {
         if self.head == self.tail {
             self.head = 0
             self.tail = 0
+            if self.nodes.len() > 4096usize {
+                self.nodes = List<i64>()
+                self.entries = List<i64>()
+                self.mask = 0
+            }
         }
     }
 
@@ -3154,6 +3376,170 @@ impl PairRingQueue {
 // section's states the first time it reads one there, and reads the rest there: `read_at` holds,
 // for each slot, the run it was last asked in, `reads`, and `read_index` where in `read` its
 // states are. Nothing changes a block during a run, and they're let go at its end (D244).
+// Shared light-property bytes cache across block and sky engines (256 * 4 KiB = 1 MiB max per `Light`).
+struct BytesCache {
+    bytes: List<List<u8>> = List<List<u8>>()
+    bytes_section: List<i64> = List<i64>()
+    bytes_read: List<u32> = List<u32>()
+    bytes_owner: List<u32> = List<u32>()
+    bytes_ptrs: List<usize> = List<usize>()
+    bytes_all_current: bool = false
+    kept: Map<i64, u32> = Map<i64, u32>()
+    kept_cols: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>(64, 0.5)
+    spare: List<u32> = List<u32>()
+    hand: usize = 0
+    epoch: u32 = 0
+}
+
+// How many sections' bytes of light properties are kept between runs before clock eviction.
+const BYTES_KEPT: usize = 256
+// Hard cap on pooled byte buffers (never grows past this mid-run; trimmed to `BYTES_KEPT`).
+const BYTES_POOL_CAP: usize = 256
+// In `bytes_of`, a section whose blocks all have the byte it's added to.
+const ONE_BYTE: u32 = 1073741824
+
+impl BytesCache {
+    fn inc_kept_col(mut self, section: i64) {
+        let col = zero_node(section)
+        let prev = self.kept_cols.get(col) ?? 0u32
+        self.kept_cols.insert(col, prev + 1u32)
+    }
+
+    fn dec_kept_col(mut self, section: i64) {
+        let col = zero_node(section)
+        let prev = self.kept_cols.get(col) ?? 0u32
+        if prev <= 1u32 {
+            _ = self.kept_cols.remove(col)
+        } else {
+            self.kept_cols.insert(col, prev - 1u32)
+        }
+    }
+
+    fn begin_run(mut self) {
+        self.epoch += 1u32
+        self.bytes_all_current = false
+    }
+
+    fn reset_epochs(mut self) {
+        for i in 0..self.bytes_read.len() {
+            self.bytes_read[i] = 0u32
+            self.bytes_owner[i] = NO_SLOT
+        }
+        self.epoch = 0u32
+        self.bytes_all_current = false
+    }
+
+    // Returns a cache entry index for a section's bytes, never growing past `BYTES_POOL_CAP`.
+    // When all entries are from the current epoch, evicts the clock hand and invalidates the
+    // owning slot in `owner_bytes_at` so revisiting that slot re-reads cleanly.
+    fn spare_bytes(mut self, owner_bytes_at: mut List<u32>) -> u32 {
+        if let at = self.spare.pop() {
+            return at
+        }
+        let count = self.bytes.len()
+        if count < BYTES_POOL_CAP {
+            self.bytes.push(List<u8>())
+            self.bytes_section.push(0)
+            self.bytes_read.push(0)
+            self.bytes_owner.push(NO_SLOT)
+            self.bytes_ptrs.push(0usize)
+            return u32.wrap(count)
+        }
+        if not self.bytes_all_current {
+            for _ in 0usize..count {
+                let at = self.hand
+                self.hand = if at + 1 == count { 0 } else { at + 1 }
+                if self.bytes_read[at] != self.epoch {
+                    let evicted = self.bytes_section[at]
+                    if self.kept.remove(evicted) != none {
+                        self.dec_kept_col(evicted)
+                    }
+                    self.bytes_ptrs[at] = 0usize
+                    self.bytes_owner[at] = NO_SLOT
+                    self.bytes_read[at] = 0u32
+                    return u32.wrap(at)
+                }
+            }
+            self.bytes_all_current = true
+        }
+        let evict_at = self.hand
+        self.hand = if evict_at + 1 == count { 0 } else { evict_at + 1 }
+        let evicted = self.bytes_section[evict_at]
+        if self.kept.remove(evicted) != none {
+            self.dec_kept_col(evicted)
+        }
+        if self.bytes_read[evict_at] == self.epoch {
+            let prev_slot = self.bytes_owner[evict_at]
+            if prev_slot != NO_SLOT and usize(prev_slot) < owner_bytes_at.len() {
+                owner_bytes_at[usize(prev_slot)] = 0u32
+            }
+        }
+        self.bytes_ptrs[evict_at] = 0usize
+        self.bytes_owner[evict_at] = NO_SLOT
+        self.bytes_read[evict_at] = 0u32
+        return u32.wrap(evict_at)
+    }
+
+    fn forget_bytes(mut self, section: i64) {
+        if let at = self.kept.remove(section) {
+            self.dec_kept_col(section)
+            self.bytes_ptrs[usize(at)] = 0usize
+            self.bytes_owner[usize(at)] = NO_SLOT
+            self.bytes_read[usize(at)] = 0u32
+            self.spare.push(at)
+        }
+    }
+
+    fn has_kept_in_column(self, col: i64) -> bool {
+        return (self.kept_cols.get(col) ?? 0u32) > 0u32
+    }
+
+    fn clear(mut self) {
+        self.bytes = List<List<u8>>()
+        self.bytes_section = List<i64>()
+        self.bytes_read = List<u32>()
+        self.bytes_owner = List<u32>()
+        self.bytes_ptrs = List<usize>()
+        self.bytes_all_current = false
+        self.kept = Map<i64, u32>()
+        self.kept_cols = OpenHashMap<i64, u32>(64, 0.5)
+        self.spare = List<u32>()
+        self.hand = 0
+        if self.epoch < u32.MAX - 2u32 {
+            self.epoch += 1u32
+        }
+    }
+
+    fn trim_bytes(mut self) {
+        if self.bytes.len() <= BYTES_KEPT {
+            return
+        }
+        for at in BYTES_KEPT..self.bytes.len() {
+            let section = self.bytes_section[at]
+            if let kept = self.kept.get(section) {
+                if usize(kept) == at {
+                    _ = self.kept.remove(section)
+                    self.dec_kept_col(section)
+                }
+            }
+        }
+        self.bytes.truncate(BYTES_KEPT)
+        self.bytes_section.truncate(BYTES_KEPT)
+        self.bytes_read.truncate(BYTES_KEPT)
+        self.bytes_owner.truncate(BYTES_KEPT)
+        self.bytes_ptrs.truncate(BYTES_KEPT)
+        var spare = List<u32>()
+        for at in self.spare {
+            if usize(at) < BYTES_KEPT {
+                spare.push(at)
+            }
+        }
+        self.spare = spare
+        self.hand = 0
+        self.bytes_all_current = false
+    }
+}
+
 struct Engine {
     sky: bool
     storage: Storage
@@ -3172,25 +3558,9 @@ struct Engine {
     dial: bool = false
     dial_buckets: List<RingQueue> = List<RingQueue>()
     dial_mask: u16 = 0u16
-    // The light properties of each section read this run, a byte a block, as `LightStates`
-    // has them: for each slot read in the run `bytes_at` says, in `bytes[bytes_of[slot]]`, or
-    // where every block has one, `ONE_BYTE` and the byte (D244, D246).
+    // Per-slot binding into `Light.bytes_cache` for the current `cache.epoch`.
     bytes_at: List<u32> = List<u32>()
     bytes_of: List<u32> = List<u32>()
-    // A section's list is kept across runs, the list `kept` gives the section, until its blocks
-    // change, as `Light.forget_bytes` is told, or it's the next not read this run, from `hand`
-    // on, when another's needed and there are `BYTES_KEPT`. `bytes_section` has the section each
-    // list is for, and `bytes_read` the run it was last read in; `spare` has the lists for none.
-    // A section whose blocks all have one byte isn't kept: it's read again (D254).
-    bytes: List<List<u8>> = List<List<u8>>()
-    bytes_section: List<i64> = List<i64>()
-    bytes_read: List<u32> = List<u32>()
-    bytes_ptrs: List<usize> = List<usize>()
-    bytes_all_current: bool = false
-    kept: Map<i64, u32> = Map<i64, u32>()
-    kept_cols: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>(64, 0.5)
-    spare: List<u32> = List<u32>()
-    hand: usize = 0
     // `edges_of` of each index, worked out once (D248).
     edge_bits: List<u8> = List<u8>()
     // The slots of each slot's six neighbours, for the run `next_at` says, as
@@ -3199,15 +3569,9 @@ struct Engine {
     next_slots: List<u32> = List<u32>()
 }
 
-// How many sections' bytes of light properties an engine keeps between runs before clock eviction.
-const BYTES_KEPT: usize = 512
-// Max pooled byte buffers retained between runs (freed completely on `let_go_of_bytes`).
-const BYTES_POOL_CAP: usize = 1024
-// In `bytes_of`, a section whose blocks all have the byte it's added to.
-const ONE_BYTE: u32 = 1073741824
-
 // An entry of the queue light spreads from: the slot of the block's section, the block's index
 // in it, and the entry, `slot << 24 | index << 12 | entry`.
+@inline
 fn spread_entry(slot: usize, index: i32, entry: i64) -> i64 {
     return (i64.wrap(slot) << 24) | (i64(index) << 12) | (entry & 4095)
 }
@@ -3235,6 +3599,7 @@ impl Engine {
         }
     }
 
+    @inline
     fn dial_push(mut self, slot: usize, index: i32, entry: i64) {
         let level = i32.wrap(entry) & 15
         if level <= 0 {
@@ -3243,22 +3608,6 @@ impl Engine {
         let b = usize.wrap(level - 1)
         self.dial_buckets[b].push(spread_entry(slot, index, entry))
         self.dial_mask |= u16.wrap(1u32 << b)
-    }
-
-    fn inc_kept_col(mut self, section: i64) {
-        let col = zero_node(section)
-        let prev = self.kept_cols.get(col) ?? 0u32
-        self.kept_cols.insert(col, prev + 1u32)
-    }
-
-    fn dec_kept_col(mut self, section: i64) {
-        let col = zero_node(section)
-        let prev = self.kept_cols.get(col) ?? 0u32
-        if prev <= 1u32 {
-            _ = self.kept_cols.remove(col)
-        } else {
-            self.kept_cols.insert(col, prev - 1u32)
-        }
     }
 
     fn increase(mut self, node: i64, entry: i64) {
@@ -3289,103 +3638,61 @@ impl Engine {
 
     // The byte of light properties of the block at `index` of the section in `slot`, as
     // `state_in`'s state has them (D244).
-    fn byte_in<C: LightChunks>(mut self, states: LightStates, chunks: C, slot: usize, index: i32) -> i32 {
-        if slot >= self.bytes_at.len() or self.bytes_at[slot] != self.reads {
-            self.read_bytes(states, chunks, slot)
+    fn byte_in<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, slot: usize, index: i32) -> i32 {
+        if slot >= self.bytes_at.len() or self.bytes_at[slot] != cache.epoch {
+            self.read_bytes(states, chunks, mut cache, slot)
         }
         let of = self.bytes_of[slot]
         if of >= ONE_BYTE {
             return i32.wrap(of - ONE_BYTE)
         }
-        return i32(self.bytes[usize(of)][usize.wrap(index)])
+        return i32(cache.bytes[usize(of)][usize.wrap(index)])
     }
 
     // Reads the light properties of the section in `slot` for this run, as `state_in` reads its
     // states: `BEDROCK`'s where its chunk isn't there.
-    fn read_bytes<C: LightChunks>(mut self, states: LightStates, chunks: C, slot: usize) {
+    fn read_bytes<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, slot: usize) {
         while self.bytes_at.len() <= slot {
             self.bytes_at.push(0)
             self.bytes_of.push(0)
         }
-        self.bytes_at[slot] = self.reads
         let section = self.storage.section_at[slot]
-        if let kept = self.kept.get(section) {
-            self.bytes_read[usize(kept)] = self.reads
+        if let kept = cache.kept.get(section) {
+            cache.bytes_read[usize(kept)] = cache.epoch
+            cache.bytes_owner[usize(kept)] = u32.wrap(slot)
             self.bytes_of[slot] = kept
+            self.bytes_at[slot] = cache.epoch
             return
         }
-        let at = self.spare_bytes()
-        let one = chunks.light_bytes(x_of(section), y_of(section), z_of(section), states.data.value.bytes, mut self.bytes[usize(at)])
+        let at = cache.spare_bytes(mut self.bytes_at)
+        let one = chunks.light_bytes(x_of(section), y_of(section), z_of(section), states.data.value.bytes, mut cache.bytes[usize(at)])
         if one == NO_CHUNK {
             self.bytes_of[slot] = ONE_BYTE + u32(states.data.value.bytes[usize(BEDROCK)])
-            self.bytes_ptrs[usize(at)] = 0usize
-            self.spare.push(at)
+            cache.bytes_ptrs[usize(at)] = 0usize
+            cache.bytes_read[usize(at)] = 0u32
+            cache.bytes_owner[usize(at)] = NO_SLOT
+            cache.spare.push(at)
         } else if one >= 0 {
             self.bytes_of[slot] = ONE_BYTE + u32.wrap(one)
-            self.bytes_ptrs[usize(at)] = 0usize
-            self.spare.push(at)
+            cache.bytes_ptrs[usize(at)] = 0usize
+            cache.bytes_read[usize(at)] = 0u32
+            cache.bytes_owner[usize(at)] = NO_SLOT
+            cache.spare.push(at)
         } else {
             self.bytes_of[slot] = at
-            self.bytes_section[usize(at)] = section
-            self.bytes_read[usize(at)] = self.reads
-            self.kept.insert(section, at)
-            self.inc_kept_col(section)
-            self.bytes_ptrs[usize(at)] = unsafe { (self.bytes[usize(at)].as_ptr()).addr() }
+            cache.bytes_section[usize(at)] = section
+            cache.bytes_read[usize(at)] = cache.epoch
+            cache.bytes_owner[usize(at)] = u32.wrap(slot)
+            cache.kept.insert(section, at)
+            cache.inc_kept_col(section)
+            cache.bytes_ptrs[usize(at)] = unsafe { (cache.bytes[usize(at)].as_ptr()).addr() }
         }
+        self.bytes_at[slot] = cache.epoch
     }
 
-    // A list for a section's bytes: a spare one, a new one while there are fewer than
-    // `BYTES_KEPT`, or the next from `hand` on not read this run, which its section lets go of;
-    // a new one if every list is read this run (D254).
-    fn spare_bytes(mut self) -> u32 {
-        if let at = self.spare.pop() {
-            return at
-        }
-        let count = self.bytes.len()
-        if count >= BYTES_KEPT and not self.bytes_all_current {
-            for _ in 0usize..count {
-                let at = self.hand
-                self.hand = if at + 1 == count { 0 } else { at + 1 }
-                if self.bytes_read[at] != self.reads {
-                    let evicted = self.bytes_section[at]
-                    if self.kept.remove(evicted) != none {
-                        self.dec_kept_col(evicted)
-                    }
-                    self.bytes_ptrs[at] = 0usize
-                    return u32.wrap(at)
-                }
-            }
-            self.bytes_all_current = true
-        }
-        self.bytes.push(List<u8>())
-        self.bytes_section.push(0)
-        self.bytes_read.push(0)
-        self.bytes_ptrs.push(0usize)
-        return u32.wrap(count)
-    }
-
-    // The section's blocks changed, or aren't there: what's kept of them goes (D254).
-    fn forget_bytes(mut self, section: i64) {
-        if let at = self.kept.remove(section) {
-            self.dec_kept_col(section)
-            self.bytes_ptrs[usize(at)] = 0usize
-            self.spare.push(at)
-        }
-    }
-
-    // Every list goes, between runs (D254). When all chunks have unloaded, also release the
-    // high-water freelist tables so peak pregen/flight light slots don't stay pinned (CAL-593).
+    // Releases per-engine queues and high-water freelist tables when chunks unload (CAL-593).
     fn let_go_of_bytes(mut self) {
         self.storage.drain_hot()
-        self.bytes = List<List<u8>>()
-        self.bytes_section = List<i64>()
-        self.bytes_read = List<u32>()
-        self.bytes_ptrs = List<usize>()
-        self.bytes_all_current = false
-        self.kept = Map<i64, u32>()
-        self.kept_cols = OpenHashMap<i64, u32>(64, 0.5)
-        self.spare = List<u32>()
-        self.hand = 0
         if self.decreases.is_empty() {
             self.decreases = PairRingQueue {}
         }
@@ -3414,7 +3721,7 @@ impl Engine {
             self.storage.touched = List<u32>()
             self.storage.section_at = List<i64>()
             self.storage.marks = List<u32>()
-            self.storage.cells = List<i32>()
+            self.storage.cells = List<u8>()
             self.storage.row_used = List<u32>()
             self.storage.free_rows = List<u32>()
             self.storage.near_rows = List<u32>()
@@ -3479,7 +3786,7 @@ impl Engine {
             if self.storage.rows.len() * 4 < self.storage.row_used.len() and self.storage.row_used.len() > 512 {
                 let h = usize.wrap(self.storage.rows_height)
                 var new_rows = Map<i64, u32>()
-                var new_cells = List<i32>()
+                var new_cells = List<u8>()
                 var new_row_used = List<u32>()
                 new_cells.reserve(self.storage.rows.len() * h)
                 new_row_used.reserve(self.storage.rows.len())
@@ -3499,35 +3806,6 @@ impl Engine {
                 self.storage.near_rows = List<u32>()
             }
         }
-    }
-
-    // After a run that needed more than `BYTES_POOL_CAP` lists, those past them go (D254).
-    fn trim_bytes(mut self) {
-        if self.bytes.len() <= BYTES_POOL_CAP {
-            return
-        }
-        for at in BYTES_POOL_CAP..self.bytes.len() {
-            let section = self.bytes_section[at]
-            if let kept = self.kept.get(section) {
-                if usize(kept) == at {
-                    _ = self.kept.remove(section)
-                    self.dec_kept_col(section)
-                }
-            }
-        }
-        self.bytes.truncate(BYTES_POOL_CAP)
-        self.bytes_section.truncate(BYTES_POOL_CAP)
-        self.bytes_read.truncate(BYTES_POOL_CAP)
-        self.bytes_ptrs.truncate(BYTES_POOL_CAP)
-        var spare = List<u32>()
-        for at in self.spare {
-            if usize(at) < BYTES_POOL_CAP {
-                spare.push(at)
-            }
-        }
-        self.spare = spare
-        self.hand = 0
-        self.bytes_all_current = false
     }
 
     // `state_in` for a section this run hasn't read yet: its states are asked for.
@@ -3575,6 +3853,89 @@ impl Engine {
         }
     }
 
+    // Returns whether a level-15 sky source at `(x, y, z)` can reach any stored neighbor below 14.
+    fn sky_source_useful(mut self, s: usize, section: i64, x: i32, y: i32, z: i32, min_y: i32, down: bool, north: bool, south: bool, west: bool, east: bool) -> bool {
+        if down {
+            if y > min_y {
+                if self.storage.layers[s].get(index_in(x, y - 1, z)) < 14 { return true }
+            } else if let found = self.storage.find_slot(section_offset(section, 0, -1, 0)) {
+                if self.storage.layers[usize(found)].get(index_in(x, 15, z)) < 14 { return true }
+            }
+        }
+        if north {
+            if z > 0 {
+                if self.storage.layers[s].get(index_in(x, y, z - 1)) < 14 { return true }
+            } else if let found = self.storage.find_slot(section_offset(section, 0, 0, -1)) {
+                if self.storage.layers[usize(found)].get(index_in(x, y, 15)) < 14 { return true }
+            }
+        }
+        if south {
+            if z < 15 {
+                if self.storage.layers[s].get(index_in(x, y, z + 1)) < 14 { return true }
+            } else if let found = self.storage.find_slot(section_offset(section, 0, 0, 1)) {
+                if self.storage.layers[usize(found)].get(index_in(x, y, 0)) < 14 { return true }
+            }
+        }
+        if west {
+            if x > 0 {
+                if self.storage.layers[s].get(index_in(x - 1, y, z)) < 14 { return true }
+            } else if let found = self.storage.find_slot(section_offset(section, -1, 0, 0)) {
+                if self.storage.layers[usize(found)].get(index_in(15, y, z)) < 14 { return true }
+            }
+        }
+        if east {
+            if x < 15 {
+                if self.storage.layers[s].get(index_in(x + 1, y, z)) < 14 { return true }
+            } else if let found = self.storage.find_slot(section_offset(section, 1, 0, 0)) {
+                if self.storage.layers[usize(found)].get(index_in(0, y, z)) < 14 { return true }
+            }
+        }
+        return false
+    }
+
+    fn push_sky_column(mut self, s: usize, section: i64, x: i32, z: i32, min_y: i32, max_y: i32, lowest: i32, north: i32, south: i32, west: i32, east: i32, check_useful: bool) -> bool {
+        if lowest > max_y {
+            return false
+        }
+        let neighbour = north.max(south).max(west.max(east))
+        let low = min_y.max(lowest)
+        if neighbour > low {
+            var y = max_y.min(neighbour - 1)
+            while y >= low {
+                let d_down = y == lowest
+                let d_north = y < north
+                let d_south = y < south
+                let d_west = y < west
+                let d_east = y < east
+                if not check_useful or self.sky_source_useful(s, section, x, y, z, min_y, d_down, d_north, d_south, d_west, d_east) {
+                    let entry = sky_source_in_directions(d_down, d_north, d_south, d_west, d_east)
+                    let idx = index_in(x, y, z)
+                    if self.dial {
+                        self.dial_push(s, idx, entry)
+                    } else {
+                        self.spreading.push(spread_entry(s, idx, entry))
+                    }
+                }
+                y -= 1
+            }
+        } else if lowest >= min_y {
+            let d_north = lowest < north
+            let d_south = lowest < south
+            let d_west = lowest < west
+            let d_east = lowest < east
+            if not check_useful or self.sky_source_useful(s, section, x, lowest, z, min_y, true, d_north, d_south, d_west, d_east) {
+                let entry = sky_source_in_directions(true, d_north, d_south, d_west, d_east)
+                let idx = index_in(x, lowest, z)
+                if self.dial {
+                    self.dial_push(s, idx, entry)
+                } else {
+                    self.spreading.push(spread_entry(s, idx, entry))
+                }
+            }
+        }
+        return lowest < min_y
+    }
+
     // `propagateLightSources`: light starts from each block that gives it, or from the sky.
     fn propagate_light_sources<C: LightChunks>(mut self, states: LightStates, chunks: C, chunk_x: i32, chunk_z: i32) {
         let column = column_node(chunk_x, chunk_z)
@@ -3589,6 +3950,7 @@ impl Engine {
         }
         let top = self.storage.top(column)
         let bottom = self.storage.lowest
+        let check_useful = self.dial and self.decreases.is_empty() and self.checks.is_empty()
         // The lowest source of each column of the chunk and the one around it, `x` + 1 + 18
         // (`z` + 1), read once rather than for each section: they don't change while it lights.
         var around: [i32; 324] = [0; 324]
@@ -3655,44 +4017,31 @@ impl Engine {
                 }
                 if max_around < min_y {
                     sources_below = true
+                } else if deepest < min_y {
+                    // When every interior column goes strictly below `min_y`, only the 60 border
+                    // columns can face a neighbor starting at or above `min_y`.
+                    sources_below = true
+                    for z in 0..16 {
+                        if z == 0 or z == 15 {
+                            for x in 0..16 {
+                                let at = usize.wrap(x + 1 + 18 * (z + 1))
+                                _ = self.push_sky_column(s, section, x, z, min_y, max_y, around[at], around[at - 18], around[at + 18], around[at - 1], around[at + 1], check_useful)
+                            }
+                        } else {
+                            let at_w = usize.wrap(1 + 18 * (z + 1))
+                            _ = self.push_sky_column(s, section, 0, z, min_y, max_y, around[at_w], around[at_w - 18], around[at_w + 18], around[at_w - 1], around[at_w + 1], check_useful)
+                            let at_e = usize.wrap(16 + 18 * (z + 1))
+                            _ = self.push_sky_column(s, section, 15, z, min_y, max_y, around[at_e], around[at_e - 18], around[at_e + 18], around[at_e - 1], around[at_e + 1], check_useful)
+                        }
+                    }
                 } else {
                     // Light spreads from the lowest source, and from each source above a neighbour's
                     // lowest, so down from where the neighbours' start, in vanilla's order.
                     for z in 0..16 {
                         for x in 0..16 {
                             let at = usize.wrap(x + 1 + 18 * (z + 1))
-                            let lowest = around[at]
-                            if lowest <= max_y {
-                                let north = around[at - 18]
-                                let south = around[at + 18]
-                                let west = around[at - 1]
-                                let east = around[at + 1]
-                                let neighbour = north.max(south).max(west.max(east))
-                                let low = min_y.max(lowest)
-                                if neighbour > low {
-                                    var y = max_y.min(neighbour - 1)
-                                    while y >= low {
-                                        let entry = sky_source_in_directions(y == lowest, y < north, y < south, y < west, y < east)
-                                        let idx = index_in(x, y, z)
-                                        if self.dial {
-                                            self.dial_push(s, idx, entry)
-                                        } else {
-                                            self.spreading.push(spread_entry(s, idx, entry))
-                                        }
-                                        y -= 1
-                                    }
-                                } else if lowest >= min_y {
-                                    let entry = sky_source_in_directions(true, lowest < north, lowest < south, lowest < west, lowest < east)
-                                    let idx = index_in(x, lowest, z)
-                                    if self.dial {
-                                        self.dial_push(s, idx, entry)
-                                    } else {
-                                        self.spreading.push(spread_entry(s, idx, entry))
-                                    }
-                                }
-                                if lowest < min_y {
-                                    sources_below = true
-                                }
+                            if self.push_sky_column(s, section, x, z, min_y, max_y, around[at], around[at - 18], around[at + 18], around[at - 1], around[at + 1], check_useful) {
+                                sources_below = true
                             }
                         }
                     }
@@ -3706,21 +4055,15 @@ impl Engine {
     }
 
     // `runLightUpdates`: the blocks to check, then light taken away, then light spread.
-    fn run<C: LightChunks>(mut self, states: LightStates, chunks: C) -> i32 {
+    fn run<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache) -> i32 {
         if self.reads == u32.MAX {
             for i in 0..self.read_at.len() {
                 self.read_at[i] = 0
             }
-            for i in 0..self.bytes_at.len() {
-                self.bytes_at[i] = 0
-            }
-            for i in 0..self.bytes_read.len() {
-                self.bytes_read[i] = 0
-            }
             self.reads = 0
         }
         self.reads += 1
-        self.bytes_all_current = false
+        cache.begin_run()
         self.storage.running = true
         if not self.checks.is_empty() {
             var nodes = List<i64>()
@@ -3742,14 +4085,14 @@ impl Engine {
             }
             while not self.decreases.is_empty() {
                 let (node, entry) = self.decreases.pop()
-                self.propagate_decrease(states, chunks, node, entry)
+                self.propagate_decrease(states, chunks, mut cache, node, entry)
                 count += 1
             }
-            self.decreases.reset_if_empty()
+            self.decreases.shrink_if_large()
         }
-        count += self.spread(states, chunks)
+        count += self.spread(states, chunks, mut cache)
         self.read.clear()
-        self.trim_bytes()
+        cache.trim_bytes()
         self.storage.mark_new_inconsistencies()
         self.storage.running = false
         self.storage.swap()
@@ -3876,7 +4219,7 @@ impl Engine {
     // neighbour changes another's light: its own is set, and below it, in its column, where
     // `propagate_from_empty_sections` sets light, there's none of the block's neighbours. Gives
     // how many entries there were (D244).
-    fn spread<C: LightChunks>(mut self, states: LightStates, chunks: C) -> i32 {
+    fn spread<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache) -> i32 {
         if self.dial {
             self.ensure_dial_buckets()
             while not self.spreading.is_empty() {
@@ -3886,13 +4229,13 @@ impl Engine {
                 let idx = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
                 self.dial_push(slot, idx, e & 4095)
             }
-            self.spreading.reset_if_empty()
+            self.spreading.shrink_if_large()
             while not self.increases.is_empty() {
                 let (node, entry) = self.increases.pop()
                 let found = self.storage.find_slot(section_of(node)) else panic("light spread from a section it isn't kept for")
                 self.dial_push(usize(found), node_index(node), entry)
             }
-            self.increases.reset_if_empty()
+            self.increases.shrink_if_large()
             if self.dial_mask == 0u16 {
                 return 0
             }
@@ -3902,7 +4245,7 @@ impl Engine {
                 let found = self.storage.find_slot(section_of(node)) else panic("light spread from a section it isn't kept for")
                 self.spreading.push(spread_entry(usize(found), node_index(node), entry))
             }
-            self.increases.reset_if_empty()
+            self.increases.shrink_if_large()
             if self.spreading.is_empty() {
                 return 0
             }
@@ -3920,11 +4263,6 @@ impl Engine {
             for _ in 0..6 {
                 self.next_slots.push(NO_SLOT)
             }
-        }
-        // `bytes[0]` is pointed at, not read, for a section whose blocks all have one byte.
-        if self.bytes.is_empty() {
-            let first = self.spare_bytes()
-            self.spare.push(first)
         }
         if self.edge_bits.is_empty() {
             for i in 0..4096 {
@@ -3945,8 +4283,6 @@ impl Engine {
             let po_p = states.data.value.pair_occludes.as_ptr()
             let po_stride = states.data.value.face_stride
             let po_pow2 = po_stride == 64usize
-            let deltas: List<i32> = [-256, 256, -16, 16, -1, 1]
-            let delta_p = deltas.as_ptr()
             loop {
                 var active_b: usize = 0
                 var fixed_level: i32 = 0
@@ -3985,22 +4321,38 @@ impl Engine {
                 var q_tail = if dial { self.dial_buckets[active_b].tail } else { self.spreading.tail }
                 var q_mask = if dial { self.dial_buckets[active_b].mask } else { self.spreading.mask }
                 var q_cap = if dial { self.dial_buckets[active_b].buf.len() } else { self.spreading.buf.len() }
+                let use_dst = dial and fixed_level > 2
+                let dst_b = if use_dst { active_b - 1 } else { 0usize }
+                let dst_bit = if use_dst { u16.wrap(1u32 << dst_b) } else { 0u16 }
+                var d_buf = if use_dst { self.dial_buckets[dst_b].buf.as_mut_ptr() } else { q_buf }
+                var d_head = if use_dst { self.dial_buckets[dst_b].head } else { 0usize }
+                var d_tail = if use_dst { self.dial_buckets[dst_b].tail } else { 0usize }
+                var d_mask = if use_dst { self.dial_buckets[dst_b].mask } else { 0usize }
+                var d_cap = if use_dst { self.dial_buckets[dst_b].buf.len() } else { 0usize }
+                var d_dirty = false
                 while q_head != q_tail {
-                    if dial and fixed_level > 2 {
-                        let dst_b = active_b - 1
-                        if self.dial_buckets[dst_b].buf.len() - (self.dial_buckets[dst_b].tail - self.dial_buckets[dst_b].head) < 6usize {
+                    if use_dst {
+                        if d_dirty {
+                            d_buf = self.dial_buckets[dst_b].buf.as_mut_ptr()
+                            d_head = self.dial_buckets[dst_b].head
+                            d_tail = self.dial_buckets[dst_b].tail
+                            d_mask = self.dial_buckets[dst_b].mask
+                            d_cap = self.dial_buckets[dst_b].buf.len()
+                            d_dirty = false
+                        }
+                        if d_cap - (d_tail - d_head) < 6usize {
                             self.dial_buckets[dst_b].grow()
+                            d_buf = self.dial_buckets[dst_b].buf.as_mut_ptr()
+                            d_head = self.dial_buckets[dst_b].head
+                            d_tail = self.dial_buckets[dst_b].tail
+                            d_mask = self.dial_buckets[dst_b].mask
+                            d_cap = self.dial_buckets[dst_b].buf.len()
                         }
                     }
                     if dial or q_tail - q_head + 6usize <= q_cap {
-                        let d_buf = if dial and fixed_level > 2 { self.dial_buckets[active_b - 1].buf.as_mut_ptr() } else { q_buf }
-                        let d_head = if dial and fixed_level > 2 { self.dial_buckets[active_b - 1].head } else { 0usize }
-                        let d_tail0 = if dial and fixed_level > 2 { self.dial_buckets[active_b - 1].tail } else { 0usize }
-                        let d_mask = if dial and fixed_level > 2 { self.dial_buckets[active_b - 1].mask } else { 0usize }
-                        let d_cap = if dial and fixed_level > 2 { self.dial_buckets[active_b - 1].buf.len() } else { 0usize }
                         var qh_io = [q_head]
                         var qt_io = [q_tail]
-                        var dt_io = [d_tail0]
+                        var dt_io = [d_tail]
                         var cnt_io = [count]
                         light_spread_fast(
                             q_buf, qh_io.as_mut_ptr(), qt_io.as_mut_ptr(), q_mask, q_cap,
@@ -4009,25 +4361,28 @@ impl Engine {
                             cnt_io.as_mut_ptr(),
                             self.storage.layer_ptrs.as_ptr(), n_lay,
                             self.storage.touched.as_ptr(), run_cnt,
-                            self.bytes_at.as_ptr(), self.reads,
-                            self.bytes_of.as_ptr(), self.bytes_ptrs.as_ptr(), self.bytes_ptrs.len(),
+                            self.bytes_at.as_ptr(), cache.epoch, self.reads,
+                            self.bytes_of.as_ptr(), cache.bytes_ptrs.as_ptr(), cache.bytes_ptrs.len(),
                             self.next_at.as_ptr(), self.next_slots.as_ptr(), self.next_at.len(), sky,
                             self.storage.marks.as_mut_ptr(), around_p, noting,
                             edge_p, de_p, face_p, po_p, po_stride
                         )
                         q_head = qh_io[0]
                         q_tail = qt_io[0]
+                        d_tail = dt_io[0]
                         count = cnt_io[0]
-                        if dial and fixed_level > 2 {
-                            let dst_b = active_b - 1
-                            self.dial_buckets[dst_b].tail = dt_io[0]
-                            if dt_io[0] != d_head {
-                                self.dial_mask |= u16.wrap(1u32 << dst_b)
+                        if use_dst {
+                            self.dial_buckets[dst_b].tail = d_tail
+                            if d_tail != d_head {
+                                self.dial_mask |= dst_bit
                             }
                         }
                         if q_head == q_tail {
                             break
                         }
+                    }
+                    if use_dst {
+                        d_dirty = true
                     }
                     let e = q_buf.add(q_head & q_mask).read()
                     q_head += 1
@@ -4120,12 +4475,12 @@ impl Engine {
                         continue
                     }
                     // The light properties of the block's section, read once for its neighbours there:
-                    // `one`, the byte every block has, or else from `bytes[at]`.
+                    // `one`, the byte every block has, or else from `cache.bytes[at]`.
                     var one = -1
                     var at: usize = 0
                     if inside != 0 {
-                        if self.bytes_at.as_ptr().add(slot).read() != self.reads {
-                            self.read_bytes(states, chunks, slot)
+                        if self.bytes_at.as_ptr().add(slot).read() != cache.epoch {
+                            self.read_bytes(states, chunks, mut cache, slot)
                         }
                         let of = self.bytes_of.as_ptr().add(slot).read()
                         if of >= ONE_BYTE {
@@ -4140,7 +4495,7 @@ impl Engine {
                             at = usize(of)
                         }
                     }
-                    let bp = self.bytes[at].as_ptr()
+                    var bp = if inside != 0 and one < 0 { cache.bytes[at].as_ptr() } else { 0usize.to_ptr<u8>() }
                     if edges == 0 and one < 0 {
                         // Branchlessly drop opaque (dampening == 15, byte >= 128) interior neighbours.
                         let idx_u = usize.wrap(index)
@@ -4179,7 +4534,7 @@ impl Engine {
                         while todo != 0 {
                             let direction = todo.trailing_zeros()
                             todo &= todo - 1
-                            let to_index = index + delta_p.add(usize.wrap(direction)).read()
+                            let to_index = index + LIGHT_DELTAS[usize.wrap(direction)]
                             let to_at = lp.add(usize.wrap(to_index >> 1))
                             let to_shift = (to_index & 1) << 2
                             to_at.write(u8.wrap((i32(to_at.read()) & ~(15 << to_shift)) | (nl << to_shift)))
@@ -4219,7 +4574,7 @@ impl Engine {
                         while todo != 0 {
                             let direction = todo.trailing_zeros()
                             todo &= todo - 1
-                            let to_index = index + delta_p.add(usize.wrap(direction)).read()
+                            let to_index = index + LIGHT_DELTAS[usize.wrap(direction)]
                             let to_byte = i32(bp.add(usize.wrap(to_index)).read())
                             if to_byte == BYTE_AIR and from_empty {
                                 if not slot_touched {
@@ -4361,7 +4716,22 @@ impl Engine {
                                 self.spreading.head = q_head
                                 self.spreading.tail = q_tail
                             }
-                            from_byte = self.spread_across(states, chunks, slot, index, level, from_empty, from_byte, direction, to_slot, to_index, to_level, empty_below)
+                            from_byte = self.spread_across(states, chunks, mut cache, slot, index, level, from_empty, from_byte, direction, to_slot, to_index, to_level, empty_below)
+                            if inside != 0 and one < 0 {
+                                if self.bytes_at.as_ptr().add(slot).read() != cache.epoch {
+                                    self.read_bytes(states, chunks, mut cache, slot)
+                                }
+                                let of_now = self.bytes_of.as_ptr().add(slot).read()
+                                if of_now < ONE_BYTE {
+                                    at = usize(of_now)
+                                    bp = cache.bytes[at].as_ptr()
+                                } else {
+                                    one = i32.wrap(of_now - ONE_BYTE)
+                                    if one >= BYTE_OPAQUE {
+                                        inside = 0
+                                    }
+                                }
+                            }
                             q_buf = if dial { self.dial_buckets[active_b].buf.as_mut_ptr() } else { self.spreading.buf.as_mut_ptr() }
                             q_head = if dial { self.dial_buckets[active_b].head } else { self.spreading.head }
                             q_tail = if dial { self.dial_buckets[active_b].tail } else { self.spreading.tail }
@@ -4369,7 +4739,7 @@ impl Engine {
                             q_cap = if dial { self.dial_buckets[active_b].buf.len() } else { self.spreading.buf.len() }
                             continue
                         }
-                        let to_index = index + delta_p.add(usize.wrap(direction)).read()
+                        let to_index = index + LIGHT_DELTAS[usize.wrap(direction)]
                         let to_byte = if one >= 0 { one } else { i32(bp.add(usize.wrap(to_index)).read()) }
                         if to_byte >= BYTE_OPAQUE {
                             continue
@@ -4484,7 +4854,13 @@ impl Engine {
                 }
             }
         }
-        self.spreading.reset_if_empty()
+        self.spreading.shrink_if_large()
+        self.increases.shrink_if_large()
+        if dial and self.dial_mask == 0u16 and not self.dial_buckets.is_empty() {
+            for i in 0..15usize {
+                self.dial_buckets[i].shrink_if_large()
+            }
+        }
         self.spreading_now = false
         return count
     }
@@ -4493,8 +4869,8 @@ impl Engine {
     // neighbour in `direction`, at `to_index` of the next section, in `to_slot`, which has
     // `to_level`, below `level - 1`: the rest of `propagateIncrease` for it. Gives the block's
     // byte of light properties, as `from_byte` or read now if it's `BYTE_UNREAD` (D248).
-    fn spread_across<C: LightChunks>(mut self, states: LightStates, chunks: C, slot: usize, index: i32, level: i32, from_empty: bool, from_byte: i32, direction: i32, to_slot: usize, to_index: i32, to_level: i32, empty_below: i32) -> i32 {
-        let to_byte = self.byte_in(states, chunks, to_slot, to_index)
+    fn spread_across<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, slot: usize, index: i32, level: i32, from_empty: bool, from_byte: i32, direction: i32, to_slot: usize, to_index: i32, to_level: i32, empty_below: i32) -> i32 {
+        let to_byte = self.byte_in(states, chunks, mut cache, to_slot, to_index)
         if to_byte >= BYTE_OPAQUE {
             return from_byte
         }
@@ -4517,7 +4893,7 @@ impl Engine {
         }
         var byte = from_byte
         if byte == BYTE_UNREAD {
-            byte = self.byte_in(states, chunks, slot, index)
+            byte = self.byte_in(states, chunks, mut cache, slot, index)
         }
         // Two empty shapes never occlude; otherwise look up pair occlusion.
         if (byte | to_byte) >= BYTE_EMPTY_LIMIT {
@@ -4601,7 +4977,7 @@ impl Engine {
 
     // Takes light away around `from`. Its section may keep no light, unlike an increase's; as
     // there, the slots found stay right throughout.
-    fn propagate_decrease<C: LightChunks>(mut self, states: LightStates, chunks: C, from: i64, entry: i64) {
+    fn propagate_decrease<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, from: i64, entry: i64) {
         let from_index = node_index(from)
         let edges = i32(self.edge_bits[usize.wrap(from_index)])
         let empty_below = if self.sky and from_index < 256 and (edges & 60) != 0 { self.count_empty_sections_below_if_at_border(from) } else { 0 }
@@ -4639,7 +5015,7 @@ impl Engine {
                 }
                 continue
             }
-            let to_byte = self.byte_in(states, chunks, slot, index)
+            let to_byte = self.byte_in(states, chunks, mut cache, slot, index)
             var to_emission = 0
             var to_empty = true
             if to_byte < BYTE_EMPTY_LIMIT {
@@ -4735,6 +5111,7 @@ impl Engine {
 pub struct Light {
     block: Engine
     sky: Engine
+    bytes_cache: BytesCache = BytesCache {}
     has_sky: bool
     min_section: i32
     sections: i32
@@ -4823,15 +5200,28 @@ impl Light {
     /// kept of the section's blocks, or of the column's, goes (D254).
     pub fn forget_section_bytes(mut self, chunk_x: i32, section_y: i32, chunk_z: i32) {
         let section = section_node(chunk_x, section_y, chunk_z)
-        self.block.forget_bytes(section)
-        self.sky.forget_bytes(section)
+        self.bytes_cache.forget_bytes(section)
     }
 
     /// Lets go of everything light kept of sections' blocks, for when it's gone quiet: it reads
     /// them again as it needs them (D254).
     pub fn let_go_of_bytes(mut self) {
+        self.bytes_cache.clear()
         self.block.let_go_of_bytes()
         self.sky.let_go_of_bytes()
+    }
+
+    /// Compacts any deferred `Owned` light layers sitting in `hot_ring` on both engines.
+    pub fn drain_hot(mut self) {
+        self.block.storage.drain_hot()
+        if self.has_sky {
+            self.sky.storage.drain_hot()
+        }
+    }
+
+    /// Appends every section Y in `[min_section, min_section + sections)` with `HAS_DATA` at `(x, z)`.
+    pub fn filled_column_ys(self, x: i32, z: i32, min_section: i32, sections: i32, ys: mut List<i32>) {
+        self.block.storage.filled_column_ys(x, z, min_section, sections, mut ys)
     }
 
     /// Counts of allocated layer, cell, and freelist tables across block and sky engines (CAL-593).
@@ -4861,10 +5251,9 @@ impl Light {
         }
     }
 
-    /// Whether either engine currently keeps cached section bytes for the column at `x`, `z`.
+    /// Whether the shared bytes cache currently keeps cached section bytes for the column at `x`, `z`.
     pub fn has_kept_in_column(self, x: i32, z: i32) -> bool {
-        let col = column_node(x, z)
-        return (self.block.kept_cols.get(col) ?? 0u32) > 0u32 or (self.has_sky and (self.sky.kept_cols.get(col) ?? 0u32) > 0u32)
+        return self.bytes_cache.has_kept_in_column(column_node(x, z))
     }
 
     /// Tells light of a block in a chunk set from `old` to `new`, as `LevelChunk.setBlockState`
@@ -4905,9 +5294,18 @@ impl Light {
     /// Works out the light that changed, `runLightUpdates`, and gives how many queue entries it
     /// went through.
     pub fn run<C: LightChunks>(mut self, states: LightStates, chunks: C) -> i32 {
-        var count = self.block.run(states, chunks)
+        if self.bytes_cache.epoch >= u32.MAX - 2u32 {
+            self.bytes_cache.reset_epochs()
+            for i in 0..self.block.bytes_at.len() {
+                self.block.bytes_at[i] = 0u32
+            }
+            for i in 0..self.sky.bytes_at.len() {
+                self.sky.bytes_at[i] = 0u32
+            }
+        }
+        var count = self.block.run(states, chunks, mut self.bytes_cache)
         if self.has_sky {
-            count += self.sky.run(states, chunks)
+            count += self.sky.run(states, chunks, mut self.bytes_cache)
         }
         return count
     }
@@ -4917,6 +5315,27 @@ impl Light {
     pub fn note_changes(mut self) {
         self.block.storage.start_noting()
         self.sky.storage.start_noting()
+    }
+
+    /// Enables or disables per-block/per-section `marks` and `affected` tracking while keeping
+    /// column-level change tracking (`take_changed`) intact for saves.
+    pub fn set_noting(mut self, on: bool) {
+        if on {
+            self.block.storage.start_noting()
+            if self.has_sky {
+                self.sky.storage.start_noting()
+            }
+        } else {
+            self.block.storage.stop_noting()
+            if self.has_sky {
+                self.sky.storage.stop_noting()
+            }
+        }
+    }
+
+    /// Whether per-block/per-section `marks` and `affected` tracking is currently active.
+    pub fn is_noting(self) -> bool {
+        return self.block.storage.noting
     }
 
     /// The sections whose light a run may have changed since this was last asked, once changes
@@ -4951,6 +5370,24 @@ impl Light {
         self.block.storage.noted_seen.clear()
         self.sky.storage.noted.clear()
         self.sky.storage.noted_seen.clear()
+        return out
+    }
+
+    /// Columns whose light values were actually modified by a run (excluding pure queued-layer loads).
+    pub fn take_modified(mut self) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for column in self.block.storage.modified {
+            out.push(ChunkPos { x: x_of(column), z: z_of(column) })
+        }
+        for column in self.sky.storage.modified {
+            if not self.block.storage.modified_seen.contains(column) {
+                out.push(ChunkPos { x: x_of(column), z: z_of(column) })
+            }
+        }
+        self.block.storage.modified.clear()
+        self.block.storage.modified_seen.clear()
+        self.sky.storage.modified.clear()
+        self.sky.storage.modified_seen.clear()
         return out
     }
 

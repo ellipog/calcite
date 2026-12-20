@@ -256,6 +256,7 @@ impl BlockStates {
     }
 
     /// Raw pointer to packed state flags entries for unchecked hot loops.
+    @inline
     pub unsafe fn entries_ptr(self) -> *const u32 {
         unsafe { return self.data.value.entries.as_ptr() }
     }
@@ -419,7 +420,9 @@ impl Section {
 
     /// A section from a pre-built `BlockContainer` and precomputed counts (zero redundant repack).
     pub fn from_counted_container(strategy: Strategy, states: own BlockContainer, biomes: own BiomeContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32, comparators: i32) -> Section {
-        return Section { block_container: states, block_registry_size: strategy.registry_size(), biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi, comparator_count: comparators, y_mask: if non_empty == 0 { 0u16 } else { 0xFFFFu16 } }
+        var bc = states
+        bc.set_strategy(strategy)
+        return Section { block_container: bc, block_registry_size: strategy.registry_size(), biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi, comparator_count: comparators, y_mask: if non_empty == 0 { 0u16 } else { 0xFFFFu16 } }
     }
 
     /// The state at `x`, `y`, `z`, each from 0 to 15.
@@ -997,14 +1000,20 @@ impl Chunk {
     fn heightmap_eq(self, other: Chunk) -> bool {
         if let a = self.shared_heightmaps {
             if let b = other.shared_heightmaps {
-                return a.value == b.value
+                return hm_list_eq(a.value, b.value)
             }
-            return a.value == other.heightmaps
+            return hm_list_eq(a.value, other.heightmaps)
         }
         if let b = other.shared_heightmaps {
-            return self.heightmaps == b.value
+            return hm_list_eq(self.heightmaps, b.value)
         }
-        return self.heightmaps == other.heightmaps
+        return hm_list_eq(self.heightmaps, other.heightmaps)
+    }
+
+    fn ensure_heightmap(mut self, i: usize) {
+        if self.heightmaps[i].bits() == 0 {
+            self.heightmaps[i] = BitStorage.new(heightmap_bits_for(self.place.len()), 256)
+        }
     }
 
     fn heightmap_get(self, i: usize, col: usize) -> u32 {
@@ -1050,7 +1059,7 @@ impl Chunk {
                     return false
                 }
                 for i in 0..4usize {
-                    if sa.value[i] != sb.value[i] {
+                    if not hm_slot_eq(sa.value[i], sb.value[i]) {
                         return false
                     }
                 }
@@ -1059,7 +1068,7 @@ impl Chunk {
                     return false
                 }
                 for i in 0..4usize {
-                    if sa.value[i] != other.heightmaps[i] {
+                    if not hm_slot_eq(sa.value[i], other.heightmaps[i]) {
                         return false
                     }
                 }
@@ -1069,7 +1078,7 @@ impl Chunk {
                 return false
             }
             for i in 0..4usize {
-                if self.heightmaps[i] != sb.value[i] {
+                if not hm_slot_eq(self.heightmaps[i], sb.value[i]) {
                     return false
                 }
             }
@@ -1078,7 +1087,7 @@ impl Chunk {
                 return false
             }
             for i in 0..4usize {
-                if self.heightmaps[i] != other.heightmaps[i] {
+                if not hm_slot_eq(self.heightmaps[i], other.heightmaps[i]) {
                     return false
                 }
             }
@@ -1200,15 +1209,12 @@ impl Chunk {
             panic("a chunk has 254 sections at most, not {sections.len()}")
         }
         // As vanilla's `Heightmap`: as many bits as the heights from 0 to the dimension's height
-        // take, 9 for the overworld's 384.
-        let height = i32.wrap(sections.len()) * 16
-        var bits = 0
-        while (1 << bits) < height + 1 {
-            bits += 1
-        }
+        // take, 9 for the overworld's 384. `_WG` heightmaps stay unallocated (0-bit) until held.
+        let bits = heightmap_bits_for(sections.len())
         var heightmaps = List<BitStorage>()
-        for _ in 0..HEIGHTMAP_KINDS {
-            heightmaps.push(BitStorage.new(bits, 256))
+        for k in 0..HEIGHTMAP_KINDS {
+            let lazy = k == WORLD_SURFACE_WG or k == OCEAN_FLOOR_WG
+            heightmaps.push(BitStorage.new(if lazy { 0 } else { bits }, 256))
         }
         var place = List<u8>()
         var kept = List<Shared<Section>?>()
@@ -1255,13 +1261,10 @@ impl Chunk {
         var place = List<u8>()
         kept.reserve(n)
         place.reserve(n)
-        var rev = List<Section?>()
         var src = sections
-        while let s = src.pop() {
-            rev.push(s)
-        }
+        src.reverse()
         var idx: usize = 0
-        while let s = rev.pop() {
+        while let s = src.pop() {
             match s {
                 some(sec) => {
                     place.push(u8.wrap(mine.len()))
@@ -1285,14 +1288,11 @@ impl Chunk {
         if place.len() > 254 {
             panic("a chunk has 254 sections at most, not {place.len()}")
         }
-        let height = i32.wrap(place.len()) * 16
-        var bits = 0
-        while (1 << bits) < height + 1 {
-            bits += 1
-        }
+        let bits = heightmap_bits_for(place.len())
         var heightmaps = List<BitStorage>()
-        for _ in 0..HEIGHTMAP_KINDS {
-            heightmaps.push(BitStorage.new(bits, 256))
+        for k in 0..HEIGHTMAP_KINDS {
+            let lazy = k == WORLD_SURFACE_WG or k == OCEAN_FLOOR_WG
+            heightmaps.push(BitStorage.new(if lazy { 0 } else { bits }, 256))
         }
         var tick_mask = 0u64
         var sbiome = -1
@@ -1373,6 +1373,10 @@ impl Chunk {
             }
             var uh = [i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN]
             for hi in 0usize..hm.len().min(6usize) {
+                if hm[hi].bits() == 0 {
+                    uh[hi] = self.bottom
+                    continue
+                }
                 let first = hm[hi].get(0usize)
                 var all_same = true
                 for col in 1usize..256usize {
@@ -1644,6 +1648,49 @@ impl Chunk {
         return none
     }
 
+    /// Single block state ID if section `index` holds a 0-bit uniform container, else `-1`.
+    @track_caller
+    pub fn section_single_block(self, index: usize) -> i32 {
+        let p = self.place[index]
+        if p != SHARED {
+            if self.mine[usize(p)].block_container.bits() == 0 {
+                return i32.wrap(self.mine[usize(p)].block_container.get_index(0))
+            }
+            return -1
+        }
+        return match self.kept[index] {
+            some(s) => if s.value.block_container.bits() == 0 { i32.wrap(s.value.block_container.get_index(0)) } else { -1 },
+            none => panic("section {index} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// Returns a copy of section `index`'s `BlockContainer` when it is compact and directly
+    /// streamable (`Sub4` or `FullPacked`), else `none`.
+    @track_caller
+    pub fn section_compact_blocks_copy(self, index: usize) -> BlockContainer? {
+        let p = self.place[index]
+        if p != SHARED {
+            return self.mine[usize(p)].block_container.copy_compact()
+        }
+        return match self.kept[index] {
+            some(s) => s.value.block_container.copy_compact(),
+            none => panic("section {index} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// Raw address of section `index`'s cached `Shared<Packed>` (`0` if absent), avoiding atomic
+    /// refcount bumps on fast-path equality checks.
+    pub fn section_packed_addr(self, index: usize) -> usize {
+        if let pk = self.packed {
+            if index < pk.value.len() {
+                if let p = pk.value[index] {
+                    return unsafe { addr_of(p.value).addr() }
+                }
+            }
+        }
+        return 0usize
+    }
+
     /// Fast O(1) check whether section `index` in `self` and `other` is definitely identical,
     /// without unpacking or serializing containers.
     @track_caller
@@ -1652,24 +1699,24 @@ impl Chunk {
         let pb = other.place[index]
         let ha = self.section_hash(index)
         let hb = other.section_hash(index)
-        let pk_a = self.section_packed_blocks(index)
-        let pk_b = other.section_packed_blocks(index)
+        let addr_a = self.section_packed_addr(index)
+        let addr_b = other.section_packed_addr(index)
         if pa != SHARED {
             if pb != SHARED {
-                return section_definitely_equal(self.mine[usize(pa)], other.mine[usize(pb)], ha, hb, pk_a, pk_b)
+                return section_definitely_equal(self.mine[usize(pa)], other.mine[usize(pb)], ha, hb, addr_a, addr_b, self.packed, other.packed, index)
             }
             return match other.kept[index] {
-                some(sb) => section_definitely_equal(self.mine[usize(pa)], sb.value, ha, hb, pk_a, pk_b),
+                some(sb) => section_definitely_equal(self.mine[usize(pa)], sb.value, ha, hb, addr_a, addr_b, self.packed, other.packed, index),
                 none => panic("section {index} is neither a chunk's own nor shared"),
             }
         }
         return match self.kept[index] {
             some(sa) => {
                 if pb != SHARED {
-                    section_definitely_equal(sa.value, other.mine[usize(pb)], ha, hb, pk_a, pk_b)
+                    section_definitely_equal(sa.value, other.mine[usize(pb)], ha, hb, addr_a, addr_b, self.packed, other.packed, index)
                 } else {
                     match other.kept[index] {
-                        some(sb) => section_definitely_equal(sa.value, sb.value, ha, hb, pk_a, pk_b),
+                        some(sb) => section_definitely_equal(sa.value, sb.value, ha, hb, addr_a, addr_b, self.packed, other.packed, index),
                         none => panic("section {index} is neither a chunk's own nor shared"),
                     }
                 }
@@ -2100,7 +2147,6 @@ impl Chunk {
     /// its own, a copy, unless nothing changes (D331).
     @track_caller
     pub fn set_block(mut self, table: BlockStates, x: i32, y: i32, z: i32, state: u32) -> u32? {
-        self.changed = true
         let i = self.section_index(y)
         if self.section_only_air(i) and table.is_air(state) {
             return none
@@ -2113,6 +2159,7 @@ impl Chunk {
         if old == state {
             return none
         }
+        self.changed = true
         if i < 64usize {
             let bit = 1u64 << u64(i)
             if self.mine[o].ticking() > 0 or self.mine[o].ticking_fluids() > 0 {
@@ -2321,11 +2368,11 @@ impl Chunk {
         self.changed = true
         self.own_heightmaps()
         let i = heightmap_index(kind)
-        let want = self.heightmaps[i].longs().len()
+        let bits = heightmap_bits_for(self.place.len())
+        let want = heightmap_longs_for(bits)
         if longs.len() != want {
             return some(want)
         }
-        let bits = self.heightmaps[i].bits()
         match BitStorage.from_longs(bits, 256, longs) {
             ok(storage) => self.heightmaps[i] = storage,
             err(_) => return some(want),
@@ -2336,7 +2383,9 @@ impl Chunk {
     fn set_height(mut self, kind: i32, x: i32, z: i32, height: i32) {
         self.changed = true
         self.own_heightmaps()
-        self.heightmaps[heightmap_index(kind)].set(column(x, z), u32.wrap(height - self.bottom))
+        let idx = heightmap_index(kind)
+        self.ensure_heightmap(idx)
+        self.heightmaps[idx].set(column(x, z), u32.wrap(height - self.bottom))
     }
 
     /// Updates heightmap `kind` for `state` set at `x`, `y`, `z`, as `Heightmap.update`, and
@@ -2422,6 +2471,9 @@ impl Chunk {
         if top_sec < 0 {
             return
         }
+        for kind in kinds {
+            self.ensure_heightmap(heightmap_index(kind))
+        }
         var left: [u32; 256] = [all; 256]
         var remaining = 256
         var wire = List<u8>()
@@ -2501,7 +2553,7 @@ impl Chunk {
     }
 
     /// Primes the four final heightmaps directly from a flat `Filled.states` array and its
-    /// per-section `non_air` counts in one top-down pass, avoiding paletted-container decoding.
+    /// per-section `non_air` counts in one Y-outer `u16x16` SIMD top-down pass.
     pub fn prime_finals_flat(mut self, table: BlockStates, states: List<u16>, non_air: List<i32>) {
         self.changed = true
         self.own_heightmaps()
@@ -2522,50 +2574,80 @@ impl Chunk {
         if top_sec == 0 {
             return
         }
-        let min_y = self.bottom
-        let max_y = min_y + i32.wrap(top_sec) * 16 - 1
         let idx_ws = usize.wrap(WORLD_SURFACE)
         let idx_of = usize.wrap(OCEAN_FLOOR)
         let idx_mb = usize.wrap(MOTION_BLOCKING)
         let idx_mn = usize.wrap(MOTION_BLOCKING_NO_LEAVES)
+        let vz = u16x16.splat(u16.wrap(AIR_STATE))
+        var rem_ws: [u64; 4] = [u64.MAX, u64.MAX, u64.MAX, u64.MAX]
+        var rem_of: [u64; 4] = [u64.MAX, u64.MAX, u64.MAX, u64.MAX]
+        var rem_mb: [u64; 4] = [u64.MAX, u64.MAX, u64.MAX, u64.MAX]
+        var rem_mn: [u64; 4] = [u64.MAX, u64.MAX, u64.MAX, u64.MAX]
         unsafe {
             let sp = states.as_ptr()
             let ep = table.data.value.entries.as_ptr()
-            for col in 0..256usize {
-                var rem = want
-                var y = max_y
-                while y >= min_y and rem != 0 {
-                    let sec = usize.wrap((y - min_y) >> 4)
-                    if non_air[sec] == 0 {
-                        y = ((y - min_y) & ~15) + min_y - 1
-                        continue
+            var sec = top_sec
+            while sec > 0usize {
+                sec -= 1usize
+                if non_air[sec] == 0 {
+                    continue
+                }
+                let sec_base = sec << 12usize
+                var ly: usize = 16usize
+                while ly > 0usize {
+                    ly -= 1usize
+                    let left_all = rem_ws[0] | rem_of[0] | rem_mb[0] | rem_mn[0] |
+                    rem_ws[1] | rem_of[1] | rem_mb[1] | rem_mn[1] |
+                    rem_ws[2] | rem_of[2] | rem_mb[2] | rem_mn[2] |
+                    rem_ws[3] | rem_of[3] | rem_mb[3] | rem_mn[3]
+                    if left_all == 0u64 {
+                        return
                     }
-                    let sec_bottom = ((y - min_y) & ~15) + min_y
-                    var idx = usize.wrap((y - min_y) << 8) | col
-                    var cy = y
-                    while cy >= sec_bottom {
-                        let st = usize(sp.add(idx).read())
-                        if st != usize(AIR_STATE) {
-                            let hit = ep.add(st).read() & rem
-                            if hit != 0 {
-                                let v = u32.wrap(cy + 1 - min_y)
-                                if (hit & m_ws) != 0 { self.heightmaps[idx_ws].set(col, v) }
-                                if (hit & m_of) != 0 { self.heightmaps[idx_of].set(col, v) }
-                                if (hit & m_mb) != 0 { self.heightmaps[idx_mb].set(col, v) }
-                                if (hit & m_mn) != 0 { self.heightmaps[idx_mn].set(col, v) }
-                                rem = rem & ~hit
-                                if rem == 0 {
-                                    break
-                                }
+                    let row = sp.add(sec_base | (ly << 8usize))
+                    let v = u32.wrap((sec << 4usize) + ly + 1usize)
+                    for w in 0usize..4usize {
+                        let act = rem_ws[w] | rem_of[w] | rem_mb[w] | rem_mn[w]
+                        if act == 0u64 {
+                            continue
+                        }
+                        let rp = row.add(w << 6usize)
+                        let n0 = u16x16.load(rp).ne(vz)
+                        let n1 = u16x16.load(rp.add(16usize)).ne(vz)
+                        let n2 = u16x16.load(rp.add(32usize)).ne(vz)
+                        let n3 = u16x16.load(rp.add(48usize)).ne(vz)
+                        if not ((n0 | n1) | (n2 | n3)).any() {
+                            continue
+                        }
+                        let m0 = u64(n0.movemask())
+                        let m1 = u64(n1.movemask())
+                        let m2 = u64(n2.movemask())
+                        let m3 = u64(n3.movemask())
+                        var bits = act & (m0 | (m1 << 16u64) | (m2 << 32u64) | (m3 << 48u64))
+                        while bits != 0u64 {
+                            let b = bits.trailing_zeros()
+                            bits &= bits - 1u64
+                            let cbit = 1u64 << u64.wrap(b)
+                            let col = (w << 6usize) | usize.wrap(b)
+                            let st = usize(row.read_at(col))
+                            let fl = ep.read_at(st)
+                            if (rem_ws[w] & cbit) != 0u64 and (fl & m_ws) != 0u32 {
+                                self.heightmaps[idx_ws].set(col, v)
+                                rem_ws[w] &= ~cbit
+                            }
+                            if (rem_of[w] & cbit) != 0u64 and (fl & m_of) != 0u32 {
+                                self.heightmaps[idx_of].set(col, v)
+                                rem_of[w] &= ~cbit
+                            }
+                            if (rem_mb[w] & cbit) != 0u64 and (fl & m_mb) != 0u32 {
+                                self.heightmaps[idx_mb].set(col, v)
+                                rem_mb[w] &= ~cbit
+                            }
+                            if (rem_mn[w] & cbit) != 0u64 and (fl & m_mn) != 0u32 {
+                                self.heightmaps[idx_mn].set(col, v)
+                                rem_mn[w] &= ~cbit
                             }
                         }
-                        if cy == sec_bottom {
-                            break
-                        }
-                        idx -= 256
-                        cy -= 1
                     }
-                    y = sec_bottom - 1
                 }
             }
         }
@@ -2599,8 +2681,10 @@ impl Chunk {
     pub fn hold_heights(mut self, kind: i32, heights: List<i32>) {
         self.changed = true
         self.own_heightmaps()
+        let idx = heightmap_index(kind)
+        self.ensure_heightmap(idx)
         for i in 0..256usize {
-            self.heightmaps[heightmap_index(kind)].set(i, u32.wrap(heights[i] - self.bottom))
+            self.heightmaps[idx].set(i, u32.wrap(heights[i] - self.bottom))
         }
         self.hold_heightmap(kind)
     }
@@ -2623,7 +2707,13 @@ impl Chunk {
     pub fn heightmap_longs(self, kind: i32) -> List<i64> {
         let idx = heightmap_index(kind)
         if let sh = self.shared_heightmaps {
+            if sh.value[idx].bits() == 0 {
+                return [0i64; heightmap_longs_for(heightmap_bits_for(self.place.len()))]
+            }
             return sh.value[idx].longs()
+        }
+        if self.heightmaps[idx].bits() == 0 {
+            return [0i64; heightmap_longs_for(heightmap_bits_for(self.place.len()))]
         }
         return self.heightmaps[idx].longs()
     }
@@ -3252,6 +3342,63 @@ fn storage_bytes(bits: i32, size: usize) -> u64 {
     return u64((size + per - 1) / per) * 8
 }
 
+fn heightmap_bits_for(section_count: usize) -> i32 {
+    let height = i32.wrap(section_count) * 16
+    var bits = 0
+    while (1 << bits) < height + 1 {
+        bits += 1
+    }
+    return bits
+}
+
+fn heightmap_longs_for(bits: i32) -> usize {
+    let per_long = usize.wrap(64 / bits)
+    return (256usize + per_long - 1usize) / per_long
+}
+
+fn hm_slot_eq(a: BitStorage, b: BitStorage) -> bool {
+    if a.bits() == b.bits() {
+        return a == b
+    }
+    if a.bits() == 0 {
+        let n = b.longs_len()
+        unsafe {
+            let bp = b.longs_ptr()
+            for k in 0usize..n {
+                if bp.read_at(k) != 0i64 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if b.bits() == 0 {
+        let n = a.longs_len()
+        unsafe {
+            let ap = a.longs_ptr()
+            for k in 0usize..n {
+                if ap.read_at(k) != 0i64 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    return false
+}
+
+fn hm_list_eq(a: List<BitStorage>, b: List<BitStorage>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0usize..a.len() {
+        if not hm_slot_eq(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
 fn heightmap_index(kind: i32) -> usize {
     if kind < 0 or kind >= HEIGHTMAP_KINDS {
         panic("{kind} isn't a heightmap")
@@ -3314,7 +3461,7 @@ fn sections_same_counts(a: Section, b: Section) -> bool {
     return a.non_empty_count == b.non_empty_count and a.ticking_count == b.ticking_count and a.fluid_count == b.fluid_count and a.ticking_fluid_count == b.ticking_fluid_count and a.light_count == b.light_count and a.poi_count == b.poi_count
 }
 
-fn section_definitely_equal(a: Section, b: Section, ha: (u64, u64)?, hb: (u64, u64)?, pk_a: Shared<Packed>?, pk_b: Shared<Packed>?) -> bool {
+fn section_definitely_equal(a: Section, b: Section, ha: (u64, u64)?, hb: (u64, u64)?, addr_a: usize, addr_b: usize, pk_a: Shared<List<Shared<Packed>?>>?, pk_b: Shared<List<Shared<Packed>?>>?, index: usize) -> bool {
     let air_a = a.only_air()
     let air_b = b.only_air()
     if air_a and air_b {
@@ -3340,10 +3487,19 @@ fn section_definitely_equal(a: Section, b: Section, ha: (u64, u64)?, hb: (u64, u
             }
         }
     }
-    if let pa_pk = pk_a {
-        if let pb_pk = pk_b {
-            if packed_equal(pa_pk.value, pb_pk.value) {
-                return true
+    if addr_a != 0usize and addr_a == addr_b {
+        return true
+    }
+    if addr_a != 0usize and addr_b != 0usize {
+        if let la = pk_a {
+            if let lb = pk_b {
+                if let pa_pk = la.value[index] {
+                    if let pb_pk = lb.value[index] {
+                        if packed_equal(pa_pk.value, pb_pk.value) {
+                            return true
+                        }
+                    }
+                }
             }
         }
     }
