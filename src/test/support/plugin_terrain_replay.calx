@@ -2597,6 +2597,7 @@ fn all_replay_sources() -> List<(str, String)> {
     sources.push(("ridge", density_source(true)))
     sources.push(("ridge", String(WORKER_CACHE)))
     sources.push(("ridge", String(LIFECYCLE)))
+    sources.extend(cache_review_sources())
     return sources
 }
 
@@ -2829,12 +2830,17 @@ fn stage_sources() -> List<(str, String)> {
 }
 
 fn lifecycle_sources() -> List<(str, String)> {
-    return [("ridge", density_source(false)), ("ridge", density_source(true)), ("ridge", String(LIFECYCLE))]
+    var sources: List<(str, String)> = [("ridge", density_source(false)), ("ridge", density_source(true)), ("ridge", String(LIFECYCLE))]
+    sources.extend(cache_review_sources())
+    return sources
+}
+
+fn failing_init_source() -> String {
+    return String(WORKER_CACHE).replace("abi.worldgen_claim(ctx, \"*\", 1, 0, 4, mut claim)", "abi.provider_claim(ctx, 0, \"*\", 1, 0, mut claim)").replace("return abi.invocation_output(ctx, [2 + (input[4] & 1)])", "return -1")
 }
 
 fn legacy_init_fault(world: World, dir: String, builds: Builds) {
-    let source = String(WORKER_CACHE).replace("abi.worldgen_claim(ctx, \"*\", 1, 0, 4, mut claim)", "abi.provider_claim(ctx, 0, \"*\", 1, 0, mut claim)").replace("return abi.invocation_output(ctx, [2 + (input[4] & 1)])", "return -1")
-    plugins("{dir}/legacy-init-fault", [("ridge", source)])
+    plugins("{dir}/legacy-init-fault", [("ridge", failing_init_source())])
     var host = open_host(world, dir, builds, "legacy-init-fault", "live", ["ridge"], 2, false, terrain_inputs: false)
     let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
     let table = world.ctx.table.copy()
@@ -2855,6 +2861,7 @@ fn legacy_init_fault(world: World, dir: String, builds: Builds) {
 
 const CACHE_WRAPPER: str = #"
 import calcite.abi
+import std.bytes.{i32_le}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
@@ -2866,6 +2873,9 @@ fn load(ctx: u64) -> i32 {
 fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
     var input = List<u8>()
     if abi.invocation_input(ctx, mut input) != 4 { return -1 }
+    var info = List<u8>()
+    if abi.worldgen_stage(ctx, mut info) < 0 { return -1 }
+    if i32_le(info, 16) == 1 { return 0 }
     var out = List<u8>()
     let status = abi.provider_call_next(ctx, target, input, mut out)
     if status < 0 { return status }
@@ -2876,8 +2886,8 @@ fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
 }
 "#
 
-fn wrapper_init_budget(world: World, dir: String, builds: Builds) {
-    let slow = String(WORKER_CACHE).replace("_ = abi.log(ctx, 1, \"worker init\")", #"
+fn slow_init_source() -> String {
+    return String(WORKER_CACHE).replace("_ = abi.log(ctx, 1, \"worker init\")", #"
         var work = u32_le(input, 4)
         for _ in 0..50000000 {
             work = (work ^ (work >> 13)).wrapping_mul(1664525) + 1013904223
@@ -2885,8 +2895,15 @@ fn wrapper_init_budget(world: World, dir: String, builds: Builds) {
         if work == 0 { return -1 }
         _ = abi.log(ctx, 1, "worker init {work}")
     "#)
+}
+
+fn cache_review_sources() -> List<(str, String)> {
+    return [("ridge", failing_init_source()), ("ridge", slow_init_source()), ("valley", String(CACHE_WRAPPER))]
+}
+
+fn wrapper_init_budget(world: World, dir: String, builds: Builds) {
     let set = "wrapper-init-budget"
-    plugins("{dir}/{set}", [("ridge", slow), ("valley", String(CACHE_WRAPPER))])
+    plugins("{dir}/{set}", [("ridge", slow_init_source()), ("valley", String(CACHE_WRAPPER))])
     write_text("{dir}/{set}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\nworldgen-budget-ms = 3000\n[plugins.valley]\ngrant = [\"providers\"]\nworldgen-budget-ms = 10\n")!
     var host = open_host(world, dir, builds, set, "live", ["ridge", "valley"], 40, false, terrain_inputs: false)
     let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
@@ -2896,6 +2913,10 @@ fn wrapper_init_budget(world: World, dir: String, builds: Builds) {
     worker_cache.begin()
     var chunk = source.copy()
     var vanilla = true
+    let TerrainResult.Replaced(skipped) = hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, 1, 0, table, source, mut chunk, mut vanilla, none, none) else panic("wrapper did not skip the downstream provider")
+    assert(skipped == "valley" and chunk.block(0, 304, 0) == 0)
+    host.collect_terrain()
+    assert(host.plugins[0].guard.metrics().busy_ns == before, "uncalled provider initialized")
     let TerrainResult.Replaced(id) = hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, 0, 0, table, source, mut chunk, mut vanilla, none, none) else panic("slow downstream init lost wrapper output")
     assert(id == "valley" and not vanilla and chunk.block(0, 304, 0) == 3 and chunk.block(1, 304, 0) == 4)
     worker_cache.end(false)
