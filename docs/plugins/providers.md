@@ -339,7 +339,9 @@ A hit asks three ops:
 - `damage`, op 0, once the hit counts. It answers with the damage left for absorption and health, as a little-endian `f32`.
 - `knockback`, op 3, each time the hit pushes its victim: the hurt's own push, an attack's extra push, a sweep's, a projectile's from its weapon, and a player's push from a hit their shield blocks part of. An explosion asks it too, for each living entity it pushes. The input's `KnockbackIn` says which push it is, how hard, what the victim resists of it and its way, with any way vanilla draws at random already drawn. It answers with the victim's new velocity, as a `Vec3`.
 
-`attack_strength`, op 1, runs only for player melee, before the target's hurt pipeline. It uses the `minecraft:player` chain for the attacker, not the victim's type. `damage` replaces the prepared base damage (also used for sweep damage); the separate enchantment contribution stays vanilla. `sweep` and `critical` override the prepared decisions. Mob melee does not call it. The [provider reference](api/providers.md#combat) gives each op's input and output bytes.
+`attack_strength`, op 1, runs for player and mob melee before the target's hurt pipeline. It uses the attacker's type, not the victim's, to select the chain. `damage` replaces the prepared base damage; the separate enchantment contribution stays vanilla. For players, `sweep` and `critical` override the prepared decisions, and sweep damage uses the substituted base. Mobs have neither decision: both fields are zero in the input, and their values in the answer are ignored. The [provider reference](api/providers.md#combat) gives each op's input and output bytes.
+
+`sweep`, op 5, runs for each eligible secondary target in vanilla order on the attacker's chain. It can omit a target or replace its base sweep damage before enchantments and attack strength scaling. It cannot add targets, bypass PvP or team rules, or change knockback. Armor stands use only the hit decision.
 
 `shield`, op 4, uses the blocking player's chain after the eligibility checks and before wear. It can change how much damage the shield blocks and the base time the attacking weapon disables it for. The server still applies wear, the attacker's response, pushes, cooldown and sounds.
 
@@ -416,7 +418,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Natural and special spawners. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
 | `"physics"` | `providers` | 0 `move` | Pre-collision travel of claimed server-controlled mobs. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Scheduled water and lava spread. See [Fluid rules](#fluid-rules). |
@@ -429,7 +431,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed`, `random_tick` and `redstone_power` are called.
+Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `attack_strength`, `invulnerability`, `knockback`, `shield` and `sweep` are called. Of the `"block_rules"` ops only `neighbor_changed`, `random_tick` and `redstone_power` are called.
 
 Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Minecarts and chunk-generation spawning are not routed.
 

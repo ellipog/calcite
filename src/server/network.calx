@@ -113,6 +113,8 @@ import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, PluginRegistries, entry_handle}
 import plugin.abi_v1.{PROVIDER_COMBAT_OP_ATTACK_STRENGTH}
 import plugin.combat.{AttackStrength, attack_strength_answer, attack_strength_input, cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
+import plugin.abi_v1.{PROVIDER_COMBAT_OP_SWEEP}
+import plugin.combat.{sweep_answer, sweep_input}
 import plugin.combat.{shield_answer, shield_input}
 import plugin.abi_v1.{PROVIDER_COMBAT_OP_SHIELD}
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
@@ -8922,8 +8924,8 @@ enum ShotBreak {
 /// What a sweep reaches, in its sections' order (CAL-291): a mob or an armor stand by its ID,
 /// or another player by their slot.
 enum Swept {
-    Living(i32)
-    Player(usize)
+    Living(i32, f32?)
+    Player(usize, f32?)
 }
 
 // --- Hot restart (CAL-909) -----------------------------------------------------------------------
@@ -55411,6 +55413,29 @@ impl Network {
         return self.mob_attack_player(all, d, target, blow)
     }
 
+    fn attack_strength_claimed(self, d: usize, kind: u32) -> bool {
+        return self.levels[d].combat_asks(kind, PROVIDER_COMBAT_OP_ATTACK_STRENGTH)
+    }
+
+    fn mob_attack_strength(mut self, d: usize, id: i32, kind: u32, at: (f64, f64, f64), held: Tag?, base: f32) -> f32? {
+        let op = PROVIDER_COMBAT_OP_ATTACK_STRENGTH
+        var frame = if let found = self.combat_frames.find(d) { found.copy() } else { return none }
+        if frame.host != self.plugin_hosts { return none }
+        let selected = if let driver = self.driver.value { combat_chain(driver.host, frame, kind, op) } else { none }
+        let chain = selected else return none
+        frame.moved = self.combat_moved.copy()
+        let attacker = mob_handle(id)
+        let input = attack_strength_input(attacker, held.copy(), AttackStrength { damage: base, sweep: false, critical: false }) else return none
+        self.combat_clock()
+        let turn = CombatAt { lent: LentLevel.of(self.levels, d), d: d, seed: u64.wrap(self.world.seed), time: self.world.game_time, n: self.combat_calls }
+        self.combat_calls += 1
+        let (x, _, z) = at
+        let dr = mut self.driver.value else return none
+        let out = combat_call(mut dr, frame, turn, chain, op, attacker, x, z, input) else return none
+        let answer = attack_strength_answer(out) else return none
+        return some(answer.damage)
+    }
+
     // What `mob_attack` shows and does before the mob `id` in the level `d` hurts `target`, in a
     // function of its own, so its locals aren't in a debug build's frame of `mob_attack`, which
     // stays as its attack runs (CAL-1375).
@@ -55534,11 +55559,17 @@ impl Network {
             weapon = named_weapon(held.copy(), items)
         }
         var damage = blow.damage
+        let base = if not self.combat_frames.is_empty() and self.attack_strength_claimed(d, mob.living.kind) {
+            self.mob_attack_strength(d, id, mob.living.kind, source.at!, held, damage)
+        } else { none }
         if enchanted {
             // `EnchantmentHelper.modifyDamage`: its weapon's enchantments' damage against them.
             if let stack = held.copy() {
                 damage = self.mob_enchanted(d, mut con, mob, stack, "minecraft:damage", damage, kind, frozen.copy())
             }
+        }
+        if let changed = base {
+            if changed != blow.damage { damage = changed + (damage - blow.damage) }
         }
         if smash {
             damage = damage + self.mob_smash_bonus(d, mut con, mob, blow, frozen.copy())
@@ -55715,6 +55746,9 @@ impl Network {
             var random = self.levels[d].lend_level_random()
             damage = strength / 2.0f32 + f32.nearest(random.next_int_below(whole))
             self.levels[d].give_back_level_random(random)
+        }
+        if not self.combat_frames.is_empty() and self.attack_strength_claimed(d, hoglin.living.kind) {
+            damage = self.mob_attack_strength(d, hoglin.living.body.id, hoglin.living.kind, blow.source.at!, blow.brief.hand, damage) ?? damage
         }
         let source = Damage { kind: lf.damage.id("mob_attack"), cause: hoglin.living.body.id, direct: hoglin.living.body.id, at: blow.source.at, living_cause: true, mob: some(hoglin.living.body.uuid) }
         let this = self.striker_brief(d, hoglin, con, blow)
@@ -56066,7 +56100,10 @@ impl Network {
     fn golem_hit(mut self, con: mut Connection, d: usize, mob: own Mob, blow: MobAttack) -> Mob {
         var golem = mob
         let lf = self.living_facts.take() else return golem
-        let damage = golem.golem_damage(some(blow.damage))
+        var damage = golem.golem_damage(some(blow.damage))
+        if not self.combat_frames.is_empty() and self.attack_strength_claimed(d, golem.living.kind) {
+            damage = self.mob_attack_strength(d, golem.living.body.id, golem.living.kind, blow.source.at!, blow.brief.hand, damage) ?? damage
+        }
         let source = Damage { kind: lf.damage.id("mob_attack"), cause: golem.living.body.id, direct: golem.living.body.id, at: blow.source.at, living_cause: true, mob: some(golem.living.body.uuid) }
         let this = self.striker_brief(d, golem, con, blow)
         let shown = blow.shown.copy()
@@ -56131,11 +56168,14 @@ impl Network {
             return all
         }
         var golem = all.list.lend_mob(id) else return all
-        let damage = golem.golem_damage(if let hit = captured { some(hit.damage) } else { none })
+        var damage = golem.golem_damage(if let hit = captured { some(hit.damage) } else { none })
         let uuid = golem.living.body.uuid
         let this = if let hit = captured { hit.brief.copy() } else { self.mob_brief(d, golem) }
         // What it holds, whose armor effectiveness the mob's ward takes (CAL-681).
         let held = if let hit = captured { hit.brief.hand.copy() } else { golem.living.equipment[0].copy() }
+        if not self.combat_frames.is_empty() and self.attack_strength_claimed(d, golem.living.kind) {
+            damage = self.mob_attack_strength(d, id, golem.living.kind, (ax, ay, az), held, damage) ?? damage
+        }
         var enchanted = false
         if let stack = held.copy() {
             if let items = self.items {
@@ -56249,7 +56289,10 @@ impl Network {
     fn bee_sting(mut self, con: mut Connection, d: usize, mob: own Mob, blow: MobAttack) -> Mob {
         var bee = mob
         let lf = self.living_facts.take() else return bee
-        let damage = blow.damage
+        var damage = blow.damage
+        if not self.combat_frames.is_empty() and self.attack_strength_claimed(d, bee.living.kind) {
+            damage = self.mob_attack_strength(d, bee.living.body.id, bee.living.kind, blow.source.at!, blow.brief.hand, damage) ?? damage
+        }
         let source = Damage { kind: lf.damage.id("sting"), cause: bee.living.body.id, direct: bee.living.body.id, at: blow.source.at, living_cause: true, mob: some(bee.living.body.uuid) }
         let this = self.striker_brief(d, bee, con, blow)
         let shown = blow.shown.copy()
@@ -56306,9 +56349,12 @@ impl Network {
             return all
         }
         let bee = all.list.mob(id)
-        let damage = if let hit = captured { hit.damage } else { f32.nearest(i32.saturate(bee.living.attributes.value(attribute_id(String("attack_damage")) ?? 0))) }
+        var damage = if let hit = captured { hit.damage } else { f32.nearest(i32.saturate(bee.living.attributes.value(attribute_id(String("attack_damage")) ?? 0))) }
         let uuid = bee.living.body.uuid
         let this = if let hit = captured { hit.brief.copy() } else { self.mob_brief(d, bee) }
+        if not self.combat_frames.is_empty() and self.attack_strength_claimed(d, bee.living.kind) {
+            damage = self.mob_attack_strength(d, id, bee.living.kind, (ax, ay, az), this.hand, damage) ?? damage
+        }
         let source = Damage { kind: kind, cause: id, direct: id, at: some((ax, ay, az)), living_cause: true, mob: some(uuid) }
         // What it holds, whose armor effectiveness the mob's ward takes (CAL-681).
         self.armor_weapon = if let hit = captured { hit.brief.hand.copy() } else { bee.living.equipment[0].copy() }
@@ -56388,6 +56434,9 @@ impl Network {
             var random = self.levels[d].lend_level_random()
             damage = strength / 2.0f32 + f32.nearest(random.next_int_below(whole))
             self.levels[d].give_back_level_random(random)
+        }
+        if not self.combat_frames.is_empty() and self.attack_strength_claimed(d, attacker.living.kind) {
+            damage = self.mob_attack_strength(d, id, attacker.living.kind, (ax, ay, az), this.hand, damage) ?? damage
         }
         let source = Damage { kind: kind, cause: id, direct: id, at: some((ax, ay, az)), living_cause: true, mob: some(uuid) }
         // What it holds, whose armor effectiveness the mob's ward takes (CAL-681).
@@ -56642,7 +56691,8 @@ impl Network {
             let brief = self.mob_brief(d, actor)
             self.attack_from(actor, brief, Component.empty(), none, false, some((ax, ay, az)))
         }
-        var damage = blow.damage
+        let vanilla_damage = blow.damage
+        var damage = vanilla_damage
         var source = blow.source
         let MobAttack { enchanted, smash, brief: this, turn, knock: raw_knock, .. } = blow
         let held = this.hand.copy()
@@ -56653,6 +56703,9 @@ impl Network {
         if kind < 0 {
             return all
         }
+        let base = if not self.combat_frames.is_empty() and self.attack_strength_claimed(d, all.list.mob(id).living.kind) {
+            self.mob_attack_strength(d, id, all.list.mob(id).living.kind, (ax, ay, az), held, damage)
+        } else { none }
         // Its damage as its weapon's enchantments change it against the mob, `modifyDamage`.
         if enchanted and all.list.is_mob(target) {
             if let stack = held.copy() {
@@ -56660,6 +56713,9 @@ impl Network {
                 all = back
                 damage = changed
             }
+        }
+        if let changed = base {
+            if changed != vanilla_damage { damage = changed + (damage - vanilla_damage) }
         }
         // A mace's smash bonus, `MaceItem.getAttackDamageBonus`, as `mob_smash_bonus` has it on a
         // player, density's against the mob (CAL-496).
@@ -104131,7 +104187,7 @@ impl Network {
             return
         }
         let sweeps = s.sweep and s.hurt
-        let players = if sweeps { self.sweep_attack(mut con, d, b, id) } else { List<Swept>() }
+        let players = if sweeps { self.sweep_attack(mut con, d, b, id, s.base) } else { List<Swept>() }
         self.put_conn(slot, con)
         self.run_bursts(d)
         self.sweep_players(slot, d, s, players)
@@ -104278,7 +104334,7 @@ impl Network {
         var players = List<Swept>()
         if sweeps {
             if let (b, _, _) = self.player_box(t) {
-                players = self.sweep_attack(mut mine, d, b, id)
+                players = self.sweep_attack(mut mine, d, b, id, s.base)
             }
         }
         self.put_conn(slot, mine)
@@ -104911,13 +104967,13 @@ impl Network {
     // `player_post_attack`. Each connection's out of the others only while what's done to it is.
     fn sweep_players(mut self, slot: usize, d: usize, s: Struck, swept: List<Swept>) {
         for v in swept {
-            let p = match v {
-                Swept.Player(at) => at,
-                Swept.Living(id) => {
+            let (p, damage) = match v {
+                Swept.Player(at, damage) => (at, damage),
+                Swept.Living(id, damage) => {
                     // A mob or armor stand among them, hurt with the attacker's connection lent,
                     // its death's drops out once it's back.
                     var mine = self.take_conn(slot) else return
-                    self.sweep_living(mut mine, d, s, id)
+                    self.sweep_living(mut mine, d, s, id, damage)
                     self.put_conn(slot, mine)
                     self.run_bursts(d)
                     continue
@@ -104925,7 +104981,7 @@ impl Network {
             }
             let con = self.take_conn(slot) else return
             let ratio = f32.nearest(con.player.attributes.value(attribute_id(String("sweeping_damage_ratio")) ?? 0))
-            let raw = 1.0f32 + ratio * s.base
+            let raw = damage ?? (1.0f32 + ratio * s.base)
             var amount = raw
             // Their weapon and its damage context against this player, for its armor
             // effectiveness against their armor, `armor_pending`, as the attack's target's
@@ -105750,9 +105806,9 @@ impl Network {
         let across = kx * kx + kz * kz
         var sweep = full and not crit and not knockback_attack and con.player.on_ground and across < most * most and lf.swords.contains(stack_item(held_in(con, 0)))
         self.living_facts = some(lf)
-        if not self.combat_frames.is_empty() {
+        if not self.combat_frames.is_empty() and self.combat_player_claimed(d, PROVIDER_COMBAT_OP_ATTACK_STRENGTH) {
             let vanilla = AttackStrength { damage: base, sweep: sweep, critical: crit }
-            if let answer = self.route_attack_strength(mut con, held, vanilla) {
+            if let answer = self.route_attack_strength(mut con, held, vanilla, knockback_attack) {
                 base = answer.damage
                 sweep = answer.sweep
                 crit = answer.critical
@@ -105761,12 +105817,17 @@ impl Network {
         return some(Struck { hurt: false, dies: false, full: full, knockback_attack: knockback_attack, sweep: sweep, crit: crit, target: body.id, per: none, old_health: old_health, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: armored })
     }
 
-    fn route_attack_strength(mut self, con: mut Connection, weapon: Tag?, vanilla: AttackStrength) -> AttackStrength? {
+    fn combat_player_claimed(self, d: usize, op: u32) -> bool {
+        let kind = self.combat_player else return false
+        return self.levels[d].combat_asks(kind, op)
+    }
+
+    fn route_attack_strength(mut self, con: mut Connection, weapon: Tag?, vanilla: AttackStrength, sprint_knockback: bool) -> AttackStrength? {
         let op = PROVIDER_COMBAT_OP_ATTACK_STRENGTH
         let (frame, chain) = self.player_chain(con.player.dim, op) else return none
         let attacker = player_handle(mut con.player, mut self.plugin_entities)
         if attacker == 0 { return none }
-        let input = attack_strength_input(attacker, weapon.copy(), vanilla) else return none
+        let input = attack_strength_input(attacker, weapon.copy(), vanilla, some(sprint_knockback)) else return none
         let out = self.player_combat_call(con, frame, chain, op, attacker, input) else return none
         return attack_strength_answer(out)
     }
@@ -106033,7 +106094,7 @@ impl Network {
             self.put_entities(d, es)
         }
         let sweeps = s.sweep and s.hurt
-        let players = if sweeps { self.sweep_attack(mut con, d, bounds, id) } else { List<Swept>() }
+        let players = if sweeps { self.sweep_attack(mut con, d, bounds, id, s.base) } else { List<Swept>() }
         self.put_conn(slot, con)
         self.run_bursts(d)
         self.sweep_players(slot, d, s, players)
@@ -106159,7 +106220,7 @@ impl Network {
             }
         }
         let bounds = b.body.bounding_box()
-        let players = if s.sweep { self.sweep_attack(mut con, d, bounds, id) } else { List<Swept>() }
+        let players = if s.sweep { self.sweep_attack(mut con, d, bounds, id, s.base) } else { List<Swept>() }
         let removed = b.body.removed
         if not removed {
             es = self.take_entities(d)
@@ -106247,7 +106308,7 @@ impl Network {
             slowed(mut con)
         }
         let bounds = b.body.bounding_box()
-        let players = if s.sweep { self.sweep_attack(mut con, d, bounds, id) } else { List<Swept>() }
+        let players = if s.sweep { self.sweep_attack(mut con, d, bounds, id, s.base) } else { List<Swept>() }
         let removed = b.body.removed
         if not removed {
             es = self.take_entities(d)
@@ -107200,7 +107261,7 @@ impl Network {
             slowed(mut con)
         }
         let bounds = c.body.bounding_box()
-        let players = if s.sweep { self.sweep_attack(mut con, d, bounds, id) } else { List<Swept>() }
+        let players = if s.sweep { self.sweep_attack(mut con, d, bounds, id, s.base) } else { List<Swept>() }
         self.put_conn(slot, con)
         self.run_bursts(d)
         self.sweep_players(slot, d, s, players)
@@ -107271,7 +107332,7 @@ impl Network {
             slowed(mut con)
         }
         let bounds = b.bounding_box()
-        let players = if s.sweep { self.sweep_attack(mut con, d, bounds, id) } else { List<Swept>() }
+        let players = if s.sweep { self.sweep_attack(mut con, d, bounds, id, s.base) } else { List<Swept>() }
         self.put_conn(slot, con)
         self.run_bursts(d)
         self.sweep_players(slot, d, s, players)
@@ -107368,7 +107429,7 @@ impl Network {
         if self.knockback_of(con, d, s, mut body, this) > 0.0f32 {
             slowed(mut con)
         }
-        let players = if s.sweep { self.sweep_attack(mut con, d, b, id) } else { List<Swept>() }
+        let players = if s.sweep { self.sweep_attack(mut con, d, b, id, s.base) } else { List<Swept>() }
         self.put_conn(slot, con)
         self.run_bursts(d)
         self.sweep_players(slot, d, s, players)
@@ -108802,15 +108863,25 @@ impl Network {
     // but those allied to the attacker, `isAlliedTo`, their own tame animals among them (CAL-517);
     // and each other player there, not a spectator, not an ally, within 3 of the attacker, by
     // their slot (CAL-162).
-    fn sweep_attack(mut self, con: mut Connection, d: usize, b: Aabb, target: i32) -> List<Swept> {
+    fn sweep_attack(mut self, con: mut Connection, d: usize, b: Aabb, target: i32, base: f32) -> List<Swept> {
         self.player_sound(d, con, "entity.player.attack.sweep")
         self.send_level_events_with(d, mut con)
+        if not self.combat_frames.is_empty() {
+            if let route = self.player_chain(d, PROVIDER_COMBAT_OP_SWEEP) {
+                return self.sweep_targets<2>(mut con, d, b, target, base, some(route))
+            }
+        }
+        return self.sweep_targets<1>(mut con, d, b, target, 0.0f32, none)
+    }
+
+    fn sweep_targets<const ROUTED: usize>(mut self, con: mut Connection, d: usize, b: Aabb, target: i32, base: f32, route: (CombatFrame, List<(usize, u64)>)?) -> List<Swept> {
         let around = b.inflate(1.0, 0.25, 1.0)
         let me = con.player.entity_id
         let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
         let mine = self.player_side(con)
         let es = self.take_entities(d)
         var found = List<(i32, bool, (i64, i64)?)>()
+        var eligible = List<bool>()
         for id in es.list.find_living_and_players(around, target) {
             let player = es.list.is_player(id)
             if not player {
@@ -108820,11 +108891,22 @@ impl Network {
                     }
                 }
             }
+            if ROUTED == 2 {
+                var reachable = false
+                if not player {
+                    if let (x, y, z) = es.list.place(id) {
+                        let (dx, dy, dz) = (px - x, py - y, pz - z)
+                        reachable = dx * dx + dy * dy + dz * dz < 9.0 and (not es.list.is_stand(id) or not es.list.stand(id).marker())
+                    }
+                }
+                eligible.push(reachable)
+            }
             found.push((id, player, es.list.tame_owner_of(id)))
         }
         self.put_entities(d, es)
         var out = List<Swept>()
-        for (id, player, owner) in found {
+        for (i, candidate) in found.enumerate() {
+            let (id, player, owner) = candidate
             if not player {
                 // Not a pet of theirs or of a player of their team here, `isAlliedTo`, as
                 // `TamableAnimal.considersEntityAsAlly` and its owner's team, `getTeam`, have it
@@ -108844,19 +108926,50 @@ impl Network {
                         }
                     }
                 }
-                out.push(Swept.Living(id))
+                var changed: f32? = none
+                if ROUTED == 2 and eligible[i] {
+                    if let (frame, chain) = route {
+                        let (take, damage) = self.route_sweep(mut con, frame, chain, mob_handle(id), base)
+                        if not take { continue }
+                        changed = damage
+                    }
+                }
+                out.push(Swept.Living(id, changed))
                 continue
             }
             let slot = self.player_slot(d, id) else continue
-            let cx_cb_96470 = self.connections[slot] else continue
-            let c = cx_cb_96470.value else panic("empty conn")
-            let other = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
-            let (ox, oy, oz) = (px - c.player.x, py - c.player.y, pz - c.player.z)
-            if id != me and not c.player.removed and c.player.mode != GameType.Spectator and not self.allied(con, c) and other.intersects(around.min_x, around.min_y, around.min_z, around.max_x, around.max_y, around.max_z) and ox * ox + oy * oy + oz * oz < 9.0 {
-                out.push(Swept.Player(slot))
+            {
+                let cx_cb_96470 = self.connections[slot] else continue
+                let c = cx_cb_96470.value else panic("empty conn")
+                let other = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
+                let (ox, oy, oz) = (px - c.player.x, py - c.player.y, pz - c.player.z)
+                if not (id != me and not c.player.removed and c.player.mode != GameType.Spectator and not self.allied(con, c) and other.intersects(around.min_x, around.min_y, around.min_z, around.max_x, around.max_y, around.max_z) and ox * ox + oy * oy + oz * oz < 9.0) { continue }
             }
+            var changed: f32? = none
+            if ROUTED == 2 {
+                if let (frame, chain) = route {
+                    let handle = party_handle(frame, id, true)
+                    if handle != 0 and self.pvp_in(d) {
+                        let (take, damage) = self.route_sweep(mut con, frame, chain, handle, base)
+                        if not take { continue }
+                        changed = damage
+                    }
+                }
+            }
+            out.push(Swept.Player(slot, changed))
         }
         return out
+    }
+
+    fn route_sweep(mut self, con: mut Connection, frame: CombatFrame, chain: List<(usize, u64)>, target: u64, base: f32) -> (bool, f32?) {
+        let attacker = player_handle(mut con.player, mut self.plugin_entities)
+        if attacker == 0 { return (true, none) }
+        let ratio = f32.nearest(con.player.attributes.value(attribute_id(String("sweeping_damage_ratio")) ?? 0))
+        let raw = 1.0f32 + ratio * base
+        let op = PROVIDER_COMBAT_OP_SWEEP
+        let out = self.player_combat_call(con, frame, chain, op, attacker, sweep_input(attacker, target, raw)) else return (true, none)
+        let (take, damage) = sweep_answer(out) else return (true, none)
+        return (take, if damage == raw { none } else { some(damage) })
     }
 
     // The mob or armor stand `id` of the level `d` a sweep of the attack `s` by the player `con`
@@ -108865,9 +108978,9 @@ impl Network {
     // `hurt_mob`, and where it's hurt, knocked back `0.4F` along their facing and what their
     // weapon's enchantments do after an attack done to it, `doPostAttackEffects`. An armor stand
     // that isn't a marker is hurt by it as a mob is, `hurt_stand`, which shakes or breaks it (D441).
-    fn sweep_living(mut self, con: mut Connection, d: usize, s: Struck, id: i32) {
+    fn sweep_living(mut self, con: mut Connection, d: usize, s: Struck, id: i32, damage: f32?) {
         let ratio = f32.nearest(con.player.attributes.value(attribute_id(String("sweeping_damage_ratio")) ?? 0))
-        let raw = 1.0f32 + ratio * s.base
+        let vanilla = 1.0f32 + ratio * s.base
         let held = weapon_of(con)
         let turn = con.player.y_rot * 0.017453292f32
         let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
@@ -108884,7 +108997,7 @@ impl Network {
             if s.enchanted {
                 if let w = held.copy() {
                     let it = self.stand_brief(d, a)
-                    _ = self.enchanted(d, con, w, "minecraft:damage", mut a.living, it, raw, s.source.kind)
+                    _ = self.enchanted(d, con, w, "minecraft:damage", mut a.living, it, vanilla, s.source.kind)
                 }
             }
             self.put_entities(d, es)
@@ -108915,6 +109028,7 @@ impl Network {
             self.put_entities(d, es)
             return
         }
+        let raw = damage ?? vanilla
         var amount = raw
         if s.enchanted {
             if let w = held.copy() {

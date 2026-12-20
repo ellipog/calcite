@@ -7,7 +7,7 @@
 /// `SECONDS`, then prints what happened as one line of JSON, with times in milliseconds since
 /// it started:
 ///
-///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee] [--roam=N] [--use-item]
+///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item]
 ///
 /// `VIEW` is the server's view distance, which gives the chunks each player should have. It's
 /// the same each run, so runs can be compared, and isn't a test: bench/run.py runs it.
@@ -35,6 +35,7 @@ import protocol.play.{ClientboundAddEntity, ServerboundAcceptTeleportation, Serv
 import protocol.play.{ServerboundUseItem}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
+import registry.builtin.{builtin_entries, builtin_names}
 import server.chunks.{in_view_count}
 import std.env.{args}
 import std.fs.{exists}
@@ -112,6 +113,7 @@ fn roam_reverses_within_radius() {
 struct Bot {
     index: u64
     melee: bool = false
+    melee_at: (f64, f64, f64, i32)? = none
     melee_target: i32? = none
     next_melee: u64 = 0
     next_block: u64 = 0
@@ -216,10 +218,15 @@ impl Bot {
                         var data = Reader.new(entity.body)
                         _ = data.i64()!
                         _ = data.i64()!
-                        _ = data.varint()!
+                        let kind = data.varint()!
                         let (x, y, z) = (data.f64()!, data.f64()!, data.f64()!)
-                        let (dx, dy, dz) = (x - self.x, y - self.y, z - self.z)
-                        if dx * dx + dy * dy + dz * dz <= 4.0 {
+                        let matches = if let target = self.melee_at {
+                            target == (x, y, z, kind)
+                        } else {
+                            let (dx, dy, dz) = (x - self.x, y - self.y, z - self.z)
+                            dx * dx + dy * dy + dz * dz <= 4.0
+                        }
+                        if matches {
                             self.melee_target = some(entity.entity_id)
                         }
                     } else if name == "level_chunk_with_light" {
@@ -294,10 +301,21 @@ impl Bot {
     }
 }
 
+fn pig_type() -> i32 {
+    for (r, name) in builtin_names().enumerate() {
+        if name == "entity_type" {
+            for (id, entity) in builtin_entries(r).enumerate() {
+                if entity == "pig" { return i32.wrap(id) }
+            }
+        }
+    }
+    panic("swarm: missing pig entity type")
+}
+
 pub fn main() {
     let given = args()
     if given.len() < 5 {
-        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee] [--roam=N] [--use-item]")
+        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item]")
     }
     let port = u16.wrap(number(given[0]))
     let count = number(given[1])
@@ -308,6 +326,7 @@ pub fn main() {
     var speed: f64 = 1.0
     var walk_at_once = false
     var melee = false
+    var melee_at: (f64, f64, f64, i32)? = none
     var roam = 0u64
     var use_item = false
     var wait_for_view: u64 = 0
@@ -322,6 +341,10 @@ pub fn main() {
             walk_at_once = true
         } else if flag == "--melee" {
             melee = true
+        } else if flag.starts_with("--melee=") {
+            let at = flag[8..].split(",")
+            if at.len() != 3 { panic("swarm: --melee needs X,Y,Z") }
+            melee_at = some((f64.parse(at[0].copy())!, f64.parse(at[1].copy())!, f64.parse(at[2].copy())!, pig_type()))
         } else if flag.starts_with("--roam=") {
             roam = number(flag[7..])
         } else if flag == "--use-item" {
@@ -351,10 +374,11 @@ pub fn main() {
             let i = u64(bots.len())
             let conn = net.connect("127.0.0.1", port)!
             let angle = GOLDEN * f64.nearest(i)
-            let attacker = melee and i == 0
+            let target = if i == 0 { melee_at } else { none }
+            let attacker = i == 0 and (melee or target != none)
             let step = if attacker { 0.0 } else { speed * WALK }
             assert(roam == 0 or step <= f64.nearest(roam), "--roam must be at least one step")
-            bots.push(Bot { index: i, melee: attacker, conn: conn, codec: Codec.new(), state: State.Login, closed: false, connected_at: now, dx: step * cos(angle), dz: step * sin(angle), roam: Roam { radius: roam, length: step }, use_item: use_item })
+            bots.push(Bot { index: i, melee: attacker, melee_at: target, conn: conn, codec: Codec.new(), state: State.Login, closed: false, connected_at: now, dx: step * cos(angle), dz: step * sin(angle), roam: Roam { radius: roam, length: step }, use_item: use_item })
             let at = bots.len() - 1
             bots[at].send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
             bots[at].send(net, packet(ServerboundHello { name: "bot{i}", profile_id: Uuid.new(0, 0) }, State.Login))
