@@ -1373,8 +1373,9 @@ struct PushOrigin {
     may_push: bool? = none
 }
 
-/// Compact 96-byte representation for plain vertically-falling blocks without players, mobs,
-/// block data, or hurt_entities. Materialized into a full `Entity.Falling` on demand.
+/// Compact representation for plain vertically-falling blocks without mobs, block data,
+/// or hurt_entities, including inline tracker state for online players. Materialized into a full
+/// `Entity.Falling` + `Tracker` on demand.
 pub struct CompactFalling {
     pub id: i32
     pub bx: i32
@@ -1393,6 +1394,14 @@ pub struct CompactFalling {
     pub seed: i64
     pub arrival_seq: i64
     pub alive: bool
+    pub base_y: f64
+    pub sent_vy: f64
+    pub tr_tick: i32
+    pub tr_tp_delay: i32
+    pub tr_sy: i32
+    pub tr_dirty: bool
+    pub tr_sec_changed: bool
+    pub viewers: u64
 }
 
 pub struct Entities {
@@ -1439,7 +1448,8 @@ pub struct Entities {
     hot: List<EntityHot> = List<EntityHot>()
     stores: List<EntityStore> = [EntityStore()]
     free_boxes: List<Box<Entity?>> = List<Box<Entity?>>()
-    compact_falling: List<CompactFalling> = List<CompactFalling>()
+    pub compact_falling: List<CompactFalling> = List<CompactFalling>()
+    pub compact_removed: List<(i32, i32, i32, i32, u32, u64)> = List<(i32, i32, i32, i32, u32, u64)>()
     compact_cursor: usize = 0
     compact_end: usize = 0
     compact_live: usize = 0
@@ -2805,6 +2815,10 @@ impl Entities {
         return self.compact_live > 0usize
     }
 
+    pub fn compact_falling_live(self) -> usize {
+        return self.compact_live
+    }
+
     pub fn can_use_compact_falling(self) -> bool {
         return self.width == 1 and not self.has_mobs() and not self.check_entities
     }
@@ -2907,7 +2921,7 @@ impl Entities {
 
     /// Appends a plain vertically-falling block to the compact store without allocating `Body`
     /// or touching section/UUID maps.
-    pub fn add_compact_falling(mut self, id: i32, seed: i64, x: i32, y: i32, z: i32, state: u32, entered: u64) {
+    pub fn add_compact_falling(mut self, id: i32, seed: i64, x: i32, y: i32, z: i32, state: u32, entered: u64, viewers: u64 = 0u64) {
         self.arrivals += 1
         let yf = f64(y)
         self.compact_falling.push(CompactFalling {
@@ -2928,8 +2942,39 @@ impl Entities {
             seed: seed,
             arrival_seq: self.arrivals,
             alive: true,
+            base_y: yf,
+            sent_vy: 0.0,
+            tr_tick: 0,
+            tr_tp_delay: 0,
+            tr_sy: y >> 4,
+            tr_dirty: x != 0 or y != 0 or z != 0,
+            tr_sec_changed: false,
+            viewers: viewers,
         })
         self.compact_live += 1usize
+    }
+
+    /// Takes queued `(id, bx, by, bz, state, viewers)` entries from fast-landed compact falling blocks.
+    pub fn take_compact_removed(mut self) -> List<(i32, i32, i32, i32, u32, u64)> {
+        if self.compact_removed.is_empty() {
+            return List<(i32, i32, i32, i32, u32, u64)>()
+        }
+        let out = self.compact_removed.copy()
+        self.compact_removed.clear()
+        return out
+    }
+
+    /// Whether any live compact falling block resides in chunk `(cx, cz)`.
+    pub fn has_compact_in_chunk(self, cx: i32, cz: i32) -> bool {
+        if self.compact_live == 0usize {
+            return false
+        }
+        for cf in self.compact_falling {
+            if cf.alive and (cf.bx >> 4) == cx and (cf.bz >> 4) == cz {
+                return true
+            }
+        }
+        return false
     }
 
     /// Takes all compact falling blocks and resets the compact store, returning
@@ -16833,6 +16878,11 @@ impl Entities {
                     if floor_ok {
                         let (placed_ok, dirty_lv) = blocks.fast_land_block(f, bx, land_y, bz, st)
                         if placed_ok {
+                            let vmask = self.compact_falling[idx].viewers
+                            if vmask != 0u64 {
+                                self.compact_removed.push((self.compact_falling[idx].id, bx, land_y, bz, st, vmask))
+                                self.compact_falling[idx].viewers = 0u64
+                            }
                             self.compact_falling[idx].alive = false
                             self.compact_live -= 1usize
                             self.compact_cursor += 1
@@ -16870,6 +16920,11 @@ impl Entities {
             }
             ran += 1
             let by = i32.saturate(y1.floor())
+            let new_sy = by >> 4
+            if new_sy != self.compact_falling[idx].tr_sy {
+                self.compact_falling[idx].tr_sy = new_sy
+                self.compact_falling[idx].tr_sec_changed = true
+            }
             if (new_time > 100 and (by <= min_y or by > max_y)) or new_time > 600 {
                 let promoted = self.compact_falling[idx]
                 self.compact_falling[idx].alive = false
