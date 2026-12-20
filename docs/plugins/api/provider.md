@@ -381,3 +381,45 @@ int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | A relative file name. |
 
 Result: `u64`. The size in bytes.
+
+## brain_sensor_edit
+
+Removes or reorders a named native sensor in a Brain-driven mob type. Edits are applied in registration order. An edit with no matching entry or an out-of-range destination has no effect on that Brain. Goal-driven types are unsupported.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 228 | 1.5 | global, load phase only | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | The mob type, such as `minecraft:villager`. |
+| `sensor` | `str` | The native sensor name, such as `nearest_living_entities`. |
+| `order` | `i32` | Zero-based destination in the sensor list, or -1 to remove. |
+
+Returns 0 on success.
+
+## brain_behavior_edit
+
+Removes or reorders a named native behavior within one activity of a Brain-driven mob type. Edits are applied in registration order. An edit with no matching entry or an out-of-range destination has no effect on that Brain. Goal-driven types are unsupported.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 229 | 1.5 | global, load phase only | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | The mob type, such as `minecraft:villager`. |
+| `activity` | `str` | The native activity name, such as `core`. |
+| `behavior` | `str` | The native behavior name, such as `move_to_target`. |
+| `occurrence` | `u32` | Zero-based occurrence of the name in that activity. |
+| `order` | `i32` | Zero-based destination within the activity, or -1 to remove. |
+
+Returns 0 on success.

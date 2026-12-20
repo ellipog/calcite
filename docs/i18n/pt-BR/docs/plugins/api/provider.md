@@ -381,3 +381,45 @@ int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | Nome relativo do arquivo. |
 
 Resultado: `u64`. Tamanho em bytes.
+
+## brain_sensor_edit
+
+Remove ou reordena um sensor nativo pelo nome em um tipo de criatura que usa Brain. Aplica as alterações na ordem de registro. Se não houver entrada correspondente ou o destino estiver fora da lista, o Brain não muda. Não aceita tipos que usam objetivos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 228 | 1.5 | global, somente durante o carregamento | `providers` | `providers` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `target` | `str` | O tipo de criatura, como `minecraft:villager`. |
+| `sensor` | `str` | O nome do sensor nativo, como `nearest_living_entities`. |
+| `order` | `i32` | A posição de destino na lista de sensores, a partir de zero, ou -1 para remover. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## brain_behavior_edit
+
+Remove ou reordena um comportamento nativo pelo nome dentro de uma atividade de um tipo de criatura que usa Brain. Aplica as alterações na ordem de registro. Se não houver entrada correspondente ou o destino estiver fora da lista, o Brain não muda. Não aceita tipos que usam objetivos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 229 | 1.5 | global, somente durante o carregamento | `providers` | `providers` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `target` | `str` | O tipo de criatura, como `minecraft:villager`. |
+| `activity` | `str` | O nome da atividade nativa, como `core`. |
+| `behavior` | `str` | O nome do comportamento nativo, como `move_to_target`. |
+| `occurrence` | `u32` | A ocorrência do nome na atividade, a partir de zero. |
+| `order` | `i32` | A posição de destino na atividade, a partir de zero, ou -1 para remover. |
+
+Retorna 0 se a operação for bem-sucedida.

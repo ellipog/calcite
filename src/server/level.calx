@@ -107,6 +107,7 @@ import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
 import world.entities.{Entities, EntityTicking}
 import world.body.{HOSTILE_SOURCE}
+import world.brain.{BrainEdit, BrainTable}
 import world.event_source.{EventSource}
 import world.game_events.{post, post_at_block}
 import world.sculk_spread.{bloom}
@@ -2039,6 +2040,41 @@ fn weather_hit_supported(f: Facts, state: u32, flags: u32) -> bool {
 }
 
 @test
+fn weather_loan_refreshes_changed_and_removed_columns() {
+    var level = Level.new(0, 0)
+    var worker = Level.new(0, 0)
+    level.set_bounds(0, 16, 0)
+    level.track_weather_chunks()
+    let a = ChunkPos { x: 0, z: 0 }.pack()
+    let b = ChunkPos { x: 1, z: 0 }.pack()
+    let table = BlockStates.new([1], [1], 1)
+    level.table = some(table.copy())
+    for k in [a, b] {
+        level.accept(k, Loaded.Generate)
+        level.columns.put_live(k, Chunk.new(table, 0, 1, 0))
+        level.mark_terrain_dirty(k)
+    }
+    var keys = OpenHashSet<i64>()
+    keys.insert(a)
+    keys.insert(b)
+    level.refresh_weather_loan(mut worker, keys, true)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[b]].take_changed())
+
+    level.set_section_block(a, 0, 0, 0, 1)
+    level.refresh_weather_loan(mut worker, keys, false)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[a]].block(0, 0, 0) == 1)
+    assert(not worker.columns.live_chunks[worker.columns.live_idx[b]].take_changed())
+
+    _ = worker.columns.live_chunks[worker.columns.live_idx[a]].set_block(table, 0, 0, 0, 0)
+    worker.weather_loan_revisions.insert(a, (0, false))
+    keys.remove(b)
+    level.refresh_weather_loan(mut worker, keys, true)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[a]].block(0, 0, 0) == 1)
+    assert(not worker.columns.has_live(b) and not worker.full_k(b))
+    assert(not worker.weather_loan_revisions.contains(b))
+}
+
+@test
 fn weather_level_revisions_follow_chunk_lifecycle() {
     var level = Level.new(0, 0)
     level.track_weather_chunks()
@@ -2709,6 +2745,7 @@ pub struct Level {
     weather_full_revision: u64 = 0
     weather_config_revision: u64 = 0
     weather_chunk_revisions: OpenHashMap<i64, u64>? = none
+    weather_loan_revisions: OpenHashMap<i64, (u64, bool)> = OpenHashMap<i64, (u64, bool)>()
     weather_sequence: u64 = 0
     region_reads: RegionReadCaches? = none
     spawn_inputs: Shared<SpawnInputs>? = none
@@ -3806,6 +3843,7 @@ pub struct Level {
     pub plugin_physics: dyn TravelCalls? = none
     pub pathfinding_types: Shared<Map<u32, [List<(usize, u64)>; 2]>>? = none
     pub plugin_paths: dyn PathCalls? = none
+    pub brain_edits: BrainTable = BrainTable()
     /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
     /// view and a dry run's have the live level's (CAL-2201).
     pub rule_claims: BlockRules = BlockRules {}
@@ -4118,8 +4156,8 @@ impl Level {
 
     // Body, live column and light changes dirty terrain; holder promotions and demotions can
     // change FULL without replacing the body. Section edits and facts/bounds also affect admission.
-    pub fn weather_revisions(self) -> (u64, u64, u64, u64) {
-        return (self.terrain_revision, self.weather_full_revision, self.block_edits, self.weather_config_revision)
+    pub fn weather_revisions(self) -> (u64, u64, u64, u64, u64) {
+        return (self.terrain_revision, self.weather_full_revision, self.block_edits, self.weather_config_revision, self.weather_sequence)
     }
 
     pub fn track_weather_chunks(mut self) {
@@ -4147,7 +4185,7 @@ impl Level {
         }
     }
 
-    pub fn refresh_weather_loan(mut self, worker: mut Level, keys: OpenHashSet<i64>) {
+    pub fn refresh_weather_loan(mut self, worker: mut Level, keys: OpenHashSet<i64>, membership_changed: bool) {
         worker.opened = true
         worker.min_section = self.min_section
         worker.sections = self.sections
@@ -4161,33 +4199,51 @@ impl Level {
         worker.sea = self.sea
         worker.void_air_state = self.void_air_state
         worker.columns.invalidate_rtick()
-        worker.columns.slots.clear()
-        worker.columns.live_idx.clear()
-        worker.columns.live_keys.clear()
-        worker.columns.live_chunks.clear()
-        worker.columns.read_ok = false
-        worker.columns.chunk_flags.clear()
-        worker.columns.grid_flags.clear()
-        worker.columns.cf_origin_x = self.columns.cf_origin_x
-        worker.columns.cf_origin_z = self.columns.cf_origin_z
-        worker.full_chunks.clear()
-        worker.light_data.clear()
+        if worker.weather_loan_revisions.is_empty() {
+            worker.columns.cf_origin_x = self.columns.cf_origin_x
+            worker.columns.cf_origin_z = self.columns.cf_origin_z
+        } else if membership_changed {
+            var removed = List<i64>()
+            for (k, _) in worker.weather_loan_revisions {
+                if not keys.contains(k) { removed.push(k) }
+            }
+            for k in removed {
+                _ = worker.weather_loan_revisions.remove(k)
+                worker.remove_weather_loan_column(k)
+            }
+        }
         for k in keys {
+            let revision = self.weather_chunk_revision(k)
+            if worker.weather_loan_revisions.get(k) == some((revision, true)) { continue }
+            worker.weather_loan_revisions.insert(k, (revision, true))
             if let slot_body = self.columns.slots.find(k) {
                 worker.full_chunks.insert(k)
                 cf_set(mut worker.columns.chunk_flags, mut worker.columns.grid_flags, worker.columns.cf_origin_x, worker.columns.cf_origin_z, k, CF_FULL)
                 worker.columns.slots.insert(k, slot_body.copy())
             } else {
+                worker.remove_weather_loan_column(k)
                 continue
             }
             if let idx = self.columns.live_idx.get(k) {
                 self.columns.live_chunks[idx].share_own()
                 worker.columns.put_live(k, self.columns.live_chunks[idx].copy())
+            } else {
+                _ = worker.columns.remove_live(k)
             }
             if let light = self.light_data.find(k) {
                 worker.light_data.insert(k, light.copy())
+            } else {
+                _ = worker.light_data.remove(k)
             }
         }
+    }
+
+    fn remove_weather_loan_column(mut self, k: i64) {
+        _ = self.columns.remove_live(k)
+        _ = self.columns.slots.remove(k)
+        _ = self.light_data.remove(k)
+        self.full_chunks.remove(k)
+        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
     }
 
     pub fn start_weather_loan(self, worker: mut Level, owners: own Shared<Owners>, loan: own TerrainLoan, random: own TapedRandom) {
@@ -4253,6 +4309,7 @@ impl Level {
             self.terrain_trial_failed = true
             return false
         }
+        self.weather_loan_revisions.insert(k, (0, false))
         if not self.columns.slots.contains(k) or not self.made_live(k) {
             self.terrain_trial_failed = true
             return false
@@ -5105,6 +5162,9 @@ impl Level {
     // Worker views live only within a player cut. Eligibility and inhabited
     // time have already been resolved against the live level by lend_turn.
     pub fn mob_view(self, v: mut Box<Level>, terrain: Shared<MobTerrain>) {
+        if not self.brain_edits.edits.is_empty() or not v.value.brain_edits.edits.is_empty() {
+            v.value.brain_edits = self.brain_edits.copy()
+        }
         v.value.asked_chunks.clear()
         v.value.gateway_cooldowns = self.gateway_cooldowns.copy()
         v.value.portals_closed = self.portals_closed
@@ -23500,6 +23560,7 @@ impl Level {
                         let cl = CompactLight.of(f)
                         self.note_light_flag(n, cl)
                         self.light_data.insert(n, Shared(cl))
+                        self.mark_weather_chunk(n)
                         if not self.columns.terrain_dirty_all {
                             self.columns.terrain_dirty.insert(n)
                         }
@@ -28788,6 +28849,13 @@ impl Rain for Level {
 
 // What a mob's navigation reads of its level besides its blocks (CAL-157).
 impl NavLevel for Level {
+    fn brain_edits_for(self, species: i32) -> List<BrainEdit>? {
+        if let edits = self.brain_edits.edits.find(species) {
+            return some(edits.copy())
+        }
+        return none
+    }
+
     fn level_time(self) -> i64 {
         return self.game_time
     }

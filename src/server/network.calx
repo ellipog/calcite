@@ -267,7 +267,7 @@ import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import protocol.play.{ClientboundInitializeBorder, ClockUpdate, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly, ServerboundPlayerInput}
 import world.clocks.{Clocks, saved_id as clocks_id}
 import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
-import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
+import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
@@ -3744,6 +3744,7 @@ struct WeatherTurn {
     level: Box<Level>? = none
     loan: TerrainLoan? = none
     view_ready: bool = false
+    membership_changed: bool = true
     failed: bool = false
     deferred: (usize, DeferredWeatherHit)? = none
 }
@@ -3781,7 +3782,6 @@ enum WeatherRoute {
 }
 
 struct WeatherAdmission {
-    owner_revision: u64
     route: WeatherRoute
     revisions: [u64; 9]? = none
     ready: bool = false
@@ -3834,13 +3834,13 @@ fn weather_admission_owner_slot() {
 
 struct WeatherPlan {
     owner_revision: u64 = 0
-    revisions: (u64, u64, u64, u64)? = none
+    revisions: (u64, u64, u64, u64, u64)? = none
     ticking: Shared<List<ChunkPos>>? = none
     owners: Shared<Owners>? = none
     turns: List<WeatherTurn> = []
     dispatch: List<usize?> = []
     undispatched: List<ChunkPos> = []
-    admission: OpenHashMap<i64, WeatherAdmission> = OpenHashMap<i64, WeatherAdmission>()
+    admission: List<WeatherAdmission> = []
     fallback: usize = 0
     halo: usize = 0
     missing: usize = 0
@@ -3857,14 +3857,94 @@ impl WeatherPlan {
         }
     }
 
-    fn matches(self, owner_revision: u64, revisions: (u64, u64, u64, u64), ticking: List<ChunkPos>) -> bool {
-        if self.owner_revision != owner_revision or self.revisions != some(revisions) { return false }
+    fn routes_match(self, owner_revision: u64, ticking: List<ChunkPos>) -> bool {
+        if self.owner_revision != owner_revision { return false }
         let old = self.ticking else return false
         if old.value.len() != ticking.len() { return false }
         for (i, pos) in ticking.enumerate() {
             if pos.x != old.value[i].x or pos.z != old.value[i].z { return false }
         }
         return true
+    }
+
+    fn matches(self, owner_revision: u64, revisions: (u64, u64, u64, u64, u64), ticking: List<ChunkPos>) -> bool {
+        return self.revisions == some(revisions) and self.routes_match(owner_revision, ticking)
+    }
+
+    fn prepare(mut self, d: usize, owner_revision: u64, owners: Shared<Owners>, ticking: Shared<List<ChunkPos>>, level: Level) -> bool {
+        let revisions = level.weather_revisions()
+        if self.matches(owner_revision, revisions, ticking.value) { return true }
+        let routes_changed = not self.routes_match(owner_revision, ticking.value)
+        let config_changed = self.revisions != none and self.revisions!.3 != revisions.3
+        if routes_changed {
+            var slots = OpenHashMap<u32, usize>()
+            for i in 0..self.turns.len() { slots.insert(self.turns[i].owner, i) }
+            self.admission.clear()
+            for pos in ticking.value {
+                self.admission.push(WeatherAdmission { route: WeatherAdmission.resolve_route(d, pos, owners.value, slots) })
+            }
+        }
+        var dispatch_changed = routes_changed
+        for (i, pos) in ticking.value.enumerate() {
+            if config_changed { self.admission[i].revisions = none }
+            if let WeatherRoute.Slot(_) = self.admission[i].route {
+                let was_ready = self.admission[i].ready
+                self.admission[i].check_ready(level, pos)
+                dispatch_changed = dispatch_changed or was_ready != self.admission[i].ready
+            }
+        }
+        for turn in mut self.turns {
+            turn.view_ready = false
+            if config_changed { turn.level = none }
+        }
+        if dispatch_changed {
+            for turn in mut self.turns {
+                turn.chunks.clear()
+                turn.keys.clear()
+                turn.membership_changed = true
+            }
+            self.dispatch.clear()
+            self.undispatched.clear()
+            self.fallback = 0
+            self.halo = 0
+            self.missing = 0
+            self.no_owner = 0
+            for (i, pos) in ticking.value.enumerate() {
+                var target: usize? = none
+                match self.admission[i].route {
+                    WeatherRoute.NoOwner => {
+                        self.no_owner += 1
+                    },
+                    WeatherRoute.Halo => {
+                        self.halo += 1
+                    },
+                    WeatherRoute.Slot(slot) => {
+                        if self.admission[i].ready {
+                            target = some(slot)
+                        } else {
+                            self.missing += 1
+                        }
+                    },
+                }
+                if target == none { self.fallback += 1 }
+                self.route_chunk(pos, target)
+            }
+            if ticking.value.len() - self.fallback >= MIN_WEATHER_DISPATCH_CHUNKS {
+                for turn in mut self.turns {
+                    for pos in turn.chunks {
+                        for dx in -1..2 {
+                            for dz in -1..2 {
+                                turn.keys.insert(ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.revisions = some(revisions)
+        self.ticking = some(ticking.copy())
+        self.owner_revision = owner_revision
+        return not dispatch_changed
     }
 }
 
@@ -8218,6 +8298,9 @@ pub struct Network {
     goal_table: GoalTable = GoalTable()
     goal_version: u64 = 0
     goal_host: u64 = 0
+    brain_table: BrainTable = BrainTable()
+    brain_version: u64 = 0
+    brain_host: u64 = 0
     goal_adds: bool = false
     goal_frames: Map<usize, GoalFrame> = Map<usize, GoalFrame>()
     goal_turn: List<GoalTurn> = List<GoalTurn>()
@@ -16026,6 +16109,7 @@ impl Network {
         // What plugins change of mob types' goals from this tick, before any goal runs in it
         // (CAL-1853).
         self.set_goal_edits()
+        self.set_brain_edits()
         // And of pathfinding, before any mob finds its way in it (CAL-2138).
         self.set_path_edits()
         // The frame callbacks read is made afresh in each tick (CAL-2160).
@@ -26474,12 +26558,8 @@ impl Network {
         let audit_start = unsafe { Instant.now() }
         self.levels[d].track_weather_chunks()
         let owner_revision = self.regions.entity_owners_revision()
-        let revisions = self.levels[d].weather_revisions()
         while self.weather_plans.len() <= d { self.weather_plans.push(none) }
         var plan = self.weather_plans[d].take() ?? WeatherPlan {}
-        if plan.revisions == none or plan.revisions!.3 != revisions.3 {
-            plan.admission.clear()
-        }
         let ownership_changed = plan.owners == none or plan.owner_revision != owner_revision
         if ownership_changed {
             let owners = Shared(self.regions.entity_owners.copy())
@@ -26488,79 +26568,10 @@ impl Network {
                 plan.turns.push(WeatherTurn { owner: owner })
             }
             plan.owners = some(owners)
-            plan.owner_revision = owner_revision
         }
         let owners = plan.owners.copy()!
         let admission_start = unsafe { Instant.now() }
-        let reused = not ownership_changed and plan.matches(owner_revision, revisions, ticking.value)
-        if not reused {
-            var slots = OpenHashMap<u32, usize>()
-            for i in 0..plan.turns.len() {
-                slots.insert(plan.turns[i].owner, i)
-                plan.turns[i].chunks.clear()
-                plan.turns[i].keys.clear()
-                plan.turns[i].view_ready = false
-            }
-            plan.dispatch.clear()
-            plan.undispatched.clear()
-            plan.fallback = 0
-            plan.halo = 0
-            plan.missing = 0
-            plan.no_owner = 0
-            if plan.admission.len() > ticking.value.len() * 2 { plan.admission.clear() }
-            for pos in ticking.value {
-                let k = pos.pack()
-                var entry = if let old = plan.admission.get(k) {
-                    old
-                } else {
-                    WeatherAdmission { owner_revision: owner_revision, route: WeatherAdmission.resolve_route(d, pos, owners.value, slots) }
-                }
-                if entry.owner_revision != owner_revision {
-                    entry.route = WeatherAdmission.resolve_route(d, pos, owners.value, slots)
-                    entry.owner_revision = owner_revision
-                }
-                let slot = match entry.route {
-                    WeatherRoute.NoOwner => {
-                        plan.route_chunk(pos, none)
-                        plan.no_owner += 1
-                        plan.fallback += 1
-                        plan.admission.insert(k, entry)
-                        continue
-                    },
-                    WeatherRoute.Halo => {
-                        plan.route_chunk(pos, none)
-                        plan.halo += 1
-                        plan.fallback += 1
-                        plan.admission.insert(k, entry)
-                        continue
-                    },
-                    WeatherRoute.Slot(index) => index,
-                }
-                entry.check_ready(self.levels[d], pos)
-                if not entry.ready {
-                    plan.route_chunk(pos, none)
-                    plan.admission.insert(k, entry)
-                    plan.missing += 1
-                    plan.fallback += 1
-                    continue
-                }
-                plan.admission.insert(k, entry)
-                plan.route_chunk(pos, some(slot))
-            }
-            if ticking.value.len() - plan.fallback >= MIN_WEATHER_DISPATCH_CHUNKS {
-                for turn in mut plan.turns {
-                    for pos in turn.chunks {
-                        for dx in -1..2 {
-                            for dz in -1..2 {
-                                turn.keys.insert(ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack())
-                            }
-                        }
-                    }
-                }
-            }
-            plan.revisions = some(revisions)
-            plan.ticking = some(ticking.copy())
-        }
+        let reused = plan.prepare(d, owner_revision, owners, ticking, self.levels[d])
         let admission_end = unsafe { Instant.now() }
         if self.weather_loan_audit {
             println("audit-weather-rejections tick={self.ticks} dim={d} no_owner={plan.no_owner} halo={plan.halo} missing={plan.missing} admitted={ticking.value.len() - plan.fallback}")
@@ -26594,10 +26605,11 @@ impl Network {
             alloc += view_start.nanos_since(allocate)
             if let worker = mut turn.level {
                 if not turn.view_ready {
-                    self.levels[d].refresh_weather_loan(mut worker.value, turn.keys)
+                    self.levels[d].refresh_weather_loan(mut worker.value, turn.keys, turn.membership_changed)
                 }
                 self.levels[d].start_weather_loan(mut worker.value, owners.copy(), loan, TapedRandom.new(local_seed))
             }
+            turn.membership_changed = false
             let view_end = unsafe { Instant.now() }
             views += view_end.nanos_since(view_start)
         }
@@ -32284,6 +32296,17 @@ impl Network {
         }
     }
 
+    fn set_brain_edits(mut self) {
+        let version = if let driver = self.driver.value { driver.host.brain_version } else { 0u64 }
+        if version == self.brain_version and self.plugin_hosts == self.brain_host { return }
+        self.brain_version = version
+        self.brain_host = self.plugin_hosts
+        self.brain_table = if let driver = self.driver.value { driver.host.brain_table() } else { BrainTable() }
+        for d in 0..self.levels.len() {
+            self.levels[d].brain_edits = self.brain_table.copy()
+        }
+    }
+
     // What plugins change of mob types' goals from now, read from the plugin host installed now as
     // the tick starts, before any goal runs in it (CAL-1853): only when its plugins' edits or the
     // host itself changed since the last tick, so with neither it's two comparisons. Mobs made
@@ -34994,6 +35017,7 @@ impl Network {
         var dim = dimension
         let key = dim.id.to_string()
         var level = Level.new(self.world.settings.server_view(), self.world.settings.simulation_distance)
+        level.brain_edits = self.brain_table.copy()
         level.set_player_loads(usize.wrap(self.world.settings.player_chunk_loads))
         level.hold_light_steps(self.world.settings.rig_gate)
         level.set_dimension(d, key.copy())
@@ -160316,14 +160340,17 @@ fn weather_plan_rechecks_revisions_and_ordered_membership() {
     let a = ChunkPos { x: 0, z: 0 }
     let b = ChunkPos { x: 1, z: 0 }
     let c = ChunkPos { x: 2, z: 0 }
-    let revisions = (1u64, 2u64, 3u64, 4u64)
+    let revisions = (1u64, 2u64, 3u64, 4u64, 5u64)
     let plan = WeatherPlan { owner_revision: 5, revisions: some(revisions), ticking: some(Shared([a, b])) }
     assert(plan.matches(5, revisions, [a, b]))
+    assert(plan.routes_match(5, [a, b]))
+    assert(not plan.routes_match(6, [a, b]))
+    assert(not plan.routes_match(5, [b, a]))
     assert(not plan.matches(6, revisions, [a, b]))
-    assert(not plan.matches(5, (2, 2, 3, 4), [a, b]))
-    assert(not plan.matches(5, (1, 3, 3, 4), [a, b]))
-    assert(not plan.matches(5, (1, 2, 4, 4), [a, b]))
-    assert(not plan.matches(5, (1, 2, 3, 5), [a, b]))
+    assert(not plan.matches(5, (2, 2, 3, 4, 5), [a, b]))
+    assert(not plan.matches(5, (1, 3, 3, 4, 5), [a, b]))
+    assert(not plan.matches(5, (1, 2, 4, 4, 5), [a, b]))
+    assert(not plan.matches(5, (1, 2, 3, 5, 5), [a, b]))
     assert(not plan.matches(5, revisions, [b, a]))
     assert(not plan.matches(5, revisions, [a, c]))
     assert(not plan.matches(5, revisions, [a]))
@@ -160354,6 +160381,7 @@ fn weather_plan_rechecks_layout_and_dimension_ownership() {
     plan.owner_revision = server.regions.entity_owners_revision()
     server.levels[0].clear_env()
     assert(not plan.matches(plan.owner_revision, server.levels[0].weather_revisions(), chunks.value))
+    assert(plan.routes_match(plan.owner_revision, chunks.value))
 }
 
 @test

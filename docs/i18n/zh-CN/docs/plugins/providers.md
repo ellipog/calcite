@@ -56,7 +56,7 @@ permissions = "ranks"
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或不由 goal 驱动的生物类型的 `"mob_ai"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，或对 `*` 的 `"block_rules"` 声明，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"` 或 `"block_rules"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或没有目标选择器或 Brain 的生物类型的 `"mob_ai"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，或对 `*` 的 `"block_rules"` 声明，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"` 或 `"block_rules"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用（它的 `sense` 和 `act`，或 `"combat"` 或 `"block_rules"` 操作）之外调用，或在其中一次里第二次调用（在 `"combat"` 操作中包括之后的 `provider_call_vanilla`），返回 `wrong_phase`。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。在 `"mob_ai"`、`"combat"` 或 `"block_rules"` 调用之外指定其他提供者的声明，返回 `unsupported`。在 `"combat"` 或 `"block_rules"` 操作中，输入不是该操作的完整输入时返回 `bad_layout`。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
 | `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"`、`"block_rules"` 或 `"fluid_rules"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。对 `"combat"` 和 `"block_rules"` 的声明，`@override` 上的 `ops:` 会替你调用它。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
@@ -192,6 +192,10 @@ goal 在各层的命令之间、链到达原版的位置运行。在此之前给
 当某一层的插件在游戏刻中途被禁用时，到达它的调用返回 `stale_handle`。从下一个游戏刻起，链在没有它的情况下运行，与替换相同。
 
 权限提供者也可以是一层。它此时无法答复的检查，因为它正在链的上游运行，或者它就是在自己的 `act` 内部发起询问的插件，会得到该节点的默认值，并像任何答复一样在本游戏刻内缓存。需要在那里使用自己答复的提供者，应把答复保存在自己的状态中，而不是询问宿主。
+
+## Brain 调度
+
+在加载时使用 `brain_sensor_edit` 和 `brain_behavior_edit` 删除村民等 Brain 生物的原生条目，或调整其顺序。不必声明其 AI。行为的位置是其活动内的位置。
 
 ## 生物 goal {#mob-goals}
 
