@@ -29,13 +29,14 @@
 module world.entities
 
 import world.hopper_reach.{HopperWorld, ReachedBox, ReachedItem, Shearable, Wearer}
-import math.mth.{RAD_TO_DEG, floor, table_atan2, table_cos, table_sin, wrap_degrees}
+import math.mth.{RAD_TO_DEG, floor, round_double, table_atan2, table_cos, table_sin, wrap_degrees}
 import nbt.tag.{MAX_DEPTH, Tag}
+import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
-import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, push_between}
+import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, insecure_uuid, push_between}
 import chat.component.{Component}
 import world.combat.{Blame}
 import server.log.{Entry}
@@ -1373,8 +1374,9 @@ struct PushOrigin {
     may_push: bool? = none
 }
 
-/// Compact 96-byte representation for plain vertically-falling blocks without players, mobs,
-/// block data, or hurt_entities. Materialized into a full `Entity.Falling` on demand.
+/// Compact representation for plain vertically-falling blocks without mobs, block data,
+/// or hurt_entities, including inline tracker state for online players. Materialized into a full
+/// `Entity.Falling` + `Tracker` on demand.
 pub struct CompactFalling {
     pub id: i32
     pub bx: i32
@@ -1393,6 +1395,14 @@ pub struct CompactFalling {
     pub seed: i64
     pub arrival_seq: i64
     pub alive: bool
+    pub base_y: f64
+    pub sent_vy: f64
+    pub tr_tick: i32
+    pub tr_tp_delay: i32
+    pub tr_sy: i32
+    pub tr_dirty: bool
+    pub tr_sec_changed: bool
+    pub viewers: u64
 }
 
 pub struct Entities {
@@ -1439,7 +1449,10 @@ pub struct Entities {
     hot: List<EntityHot> = List<EntityHot>()
     stores: List<EntityStore> = [EntityStore()]
     free_boxes: List<Box<Entity?>> = List<Box<Entity?>>()
-    compact_falling: List<CompactFalling> = List<CompactFalling>()
+    pub compact_falling: List<CompactFalling> = List<CompactFalling>()
+    pub compact_removed: List<(i32, i32, i32, i32, u32, u64)> = List<(i32, i32, i32, i32, u32, u64)>()
+    pub compact_dirty_removed: (i32, i32, i32, i32, u32, u64)? = none
+    pub compact_any_sec_changed: bool = false
     compact_cursor: usize = 0
     compact_end: usize = 0
     compact_live: usize = 0
@@ -2805,8 +2818,12 @@ impl Entities {
         return self.compact_live > 0usize
     }
 
+    pub fn compact_falling_live(self) -> usize {
+        return self.compact_live
+    }
+
     pub fn can_use_compact_falling(self) -> bool {
-        return self.width == 1 and not self.has_mobs() and not self.check_entities
+        return self.width == 1 and not self.check_entities
     }
 
     pub fn compact_falling_live_accessible(self) -> usize {
@@ -2907,7 +2924,7 @@ impl Entities {
 
     /// Appends a plain vertically-falling block to the compact store without allocating `Body`
     /// or touching section/UUID maps.
-    pub fn add_compact_falling(mut self, id: i32, seed: i64, x: i32, y: i32, z: i32, state: u32, entered: u64) {
+    pub fn add_compact_falling(mut self, id: i32, seed: i64, x: i32, y: i32, z: i32, state: u32, entered: u64, viewers: u64 = 0u64) {
         self.arrivals += 1
         let yf = f64(y)
         self.compact_falling.push(CompactFalling {
@@ -2928,8 +2945,125 @@ impl Entities {
             seed: seed,
             arrival_seq: self.arrivals,
             alive: true,
+            base_y: yf,
+            sent_vy: 0.0,
+            tr_tick: 0,
+            tr_tp_delay: 0,
+            tr_sy: y >> 4,
+            tr_dirty: x != 0 or y != 0 or z != 0,
+            tr_sec_changed: false,
+            viewers: viewers,
         })
         self.compact_live += 1usize
+    }
+
+    pub fn compact_has_uuid(self, uuid: (i64, i64)) -> bool {
+        if self.compact_live == 0usize {
+            return false
+        }
+        for cf in self.compact_falling {
+            if cf.alive {
+                var rng = LegacyRandom.new(cf.seed)
+                if insecure_uuid(mut rng) == uuid {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Whether any live compact falling block resides in chunk `(cx, cz)`.
+    pub fn has_compact_in_chunk(self, cx: i32, cz: i32) -> bool {
+        if self.compact_live == 0usize {
+            return false
+        }
+        for cf in self.compact_falling {
+            if cf.alive and (cf.bx >> 4) == cx and (cf.bz >> 4) == cz {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Advances `CompactFalling` inline tracker state when 0 players are in the dimension,
+    /// matching `Tracker.send_changes` (`track_non_players_silent`) without emitting packets.
+    pub fn tick_compact_falling_trackers_silent<F: Fn(i32, i32) -> bool>(mut self, chunk_ticking: F) {
+        let n = self.compact_falling.len()
+        if n == 0usize or self.compact_live == 0usize {
+            return
+        }
+        self.compact_any_sec_changed = false
+        var last_cx: i32 = 0
+        var last_cz: i32 = 0
+        var last_ticking = false
+        var has_last_chunk = false
+        for idx in 0..n {
+            if not self.compact_falling[idx].alive {
+                continue
+            }
+            let bx = self.compact_falling[idx].bx
+            let bz = self.compact_falling[idx].bz
+            let sec_ch = self.compact_falling[idx].tr_sec_changed
+            let ticking = if sec_ch {
+                true
+            } else {
+                let cx = bx >> 4
+                let cz = bz >> 4
+                if has_last_chunk and cx == last_cx and cz == last_cz {
+                    last_ticking
+                } else {
+                    let t = chunk_ticking(cx, cz)
+                    last_cx = cx
+                    last_cz = cz
+                    last_ticking = t
+                    has_last_chunk = true
+                    t
+                }
+            }
+            if not ticking {
+                continue
+            }
+            self.compact_falling[idx].tr_sec_changed = false
+            let tr_tick = self.compact_falling[idx].tr_tick
+            let tr_dirty = self.compact_falling[idx].tr_dirty
+            if not tr_dirty and tr_tick % 20 != 0 {
+                self.compact_falling[idx].tr_tick = tr_tick + 1
+                continue
+            }
+            let y = self.compact_falling[idx].y
+            let vy = self.compact_falling[idx].vy
+            let base_y = self.compact_falling[idx].base_y
+            let sent_vy = self.compact_falling[idx].sent_vy
+            let tp_delay = self.compact_falling[idx].tr_tp_delay + 1
+            let dy = y - base_y
+            let changed = dy * dy >= f64(7.6293945e-6f32)
+            let send_position = changed or tr_tick % 60 == 0
+            let my = vy - sent_vy
+            let diff = my * my
+            let still = vy == 0.0
+            var moved_pos = false
+            if tp_delay > 400 {
+                self.compact_falling[idx].tr_tp_delay = 0
+                moved_pos = true
+            } else {
+                self.compact_falling[idx].tr_tp_delay = tp_delay
+                if send_position {
+                    let ya = round_double(y * 4096.0) - round_double(base_y * 4096.0)
+                    _ = ya
+                    moved_pos = true
+                }
+            }
+            if diff > 1.0e-7 or (diff > 0.0 and still) {
+                self.compact_falling[idx].sent_vy = vy
+            }
+            if moved_pos {
+                self.compact_falling[idx].base_y = y
+            }
+            if tr_dirty {
+                self.compact_falling[idx].tr_dirty = false
+            }
+            self.compact_falling[idx].tr_tick = tr_tick + 1
+        }
     }
 
     /// Takes all compact falling blocks and resets the compact store, returning
@@ -2942,6 +3076,7 @@ impl Entities {
         self.compact_cursor = 0usize
         self.compact_end = 0usize
         self.compact_live = 0usize
+        self.compact_any_sec_changed = false
         return (taken, oc, oe)
     }
 
@@ -4945,41 +5080,59 @@ impl Entities {
                 }
             }
         }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive {
+                    out.push(compact_aabb(cf))
+                }
+            }
+        }
         return out
     }
 
     /// Whether no accessible non-removed blocking entity (`blocking`) intersects `b`, querying
     /// only sections in `EntitySectionStorage.forEachAccessibleNonEmptySection` range (CAL-1763).
     pub fn unobstructed_in(self, b: Aabb) -> bool {
-        if self.chunk_sections.is_empty() {
-            return true
-        }
-        let x0 = section(b.min_x - 2.0)
-        let y0 = section(b.min_y - 4.0)
-        let z0 = section(b.min_z - 2.0)
-        let x1 = section(b.max_x + 2.0)
-        let y1 = section(b.max_y + 0.0)
-        let z1 = section(b.max_z + 2.0)
-        for sx in x0..=x1 {
-            for sz in z0..=z1 {
-                let ck = ChunkPos { x: sx, z: sz }.pack()
-                if not self.chunk_accessible(ck) {
-                    continue
-                }
-                let secs = self.chunk_sections.find(ck) else continue
-                for key in secs {
-                    let sy = i32.wrap((key << 44) >> 44)
-                    if sy < y0 or sy > y1 {
+        if not self.chunk_sections.is_empty() {
+            let x0 = section(b.min_x - 2.0)
+            let y0 = section(b.min_y - 4.0)
+            let z0 = section(b.min_z - 2.0)
+            let x1 = section(b.max_x + 2.0)
+            let y1 = section(b.max_y + 0.0)
+            let z1 = section(b.max_z + 2.0)
+            for sx in x0..=x1 {
+                for sz in z0..=z1 {
+                    let ck = ChunkPos { x: sx, z: sz }.pack()
+                    if not self.chunk_accessible(ck) {
                         continue
                     }
-                    let sec = self.sections.find(key) else continue
-                    for id in sec {
-                        let idx = self.at.get(id) else continue
-                        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                        if let box = entity_blocking_box(e.value!) {
-                            if box.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                return false
+                    let secs = self.chunk_sections.find(ck) else continue
+                    for key in secs {
+                        let sy = i32.wrap((key << 44) >> 44)
+                        if sy < y0 or sy > y1 {
+                            continue
+                        }
+                        let sec = self.sections.find(key) else continue
+                        for id in sec {
+                            let idx = self.at.get(id) else continue
+                            let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                            if let box = entity_blocking_box(e.value!) {
+                                if box.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                                    return false
+                                }
                             }
+                        }
+                    }
+                }
+            }
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        if self.chunk_accessible(ChunkPos { x: cf.bx >> 4, z: cf.bz >> 4 }.pack()) {
+                            return false
                         }
                     }
                 }
@@ -13876,6 +14029,16 @@ impl Entities {
         if not self.found(b, except, 2047 | KNOTS | FANGS | BOLTS | FALLING | BOATS | CARTS | HANGING | OMENS | PROPS).is_empty() {
             return true
         }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != except {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        return true
+                    }
+                }
+            }
+        }
         return not self.parts_reached(b, except).is_empty()
     }
 
@@ -15074,6 +15237,16 @@ impl Entities {
                 _ => all += 1,
             }
         }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != id {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        all += 1
+                    }
+                }
+            }
+        }
         all += i32.wrap(self.parts_reached(b, id).len())
         return (all, living)
     }
@@ -15109,6 +15282,13 @@ impl Entities {
                 Entity.Prop(_) => {},
                 Entity.Omen(_) => {},
                 _ => out.push((box_of(e.value!), false)),
+            }
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive {
+                    out.push((compact_aabb(cf), false))
+                }
             }
         }
         return out
@@ -16730,7 +16910,9 @@ impl Entities {
         var floor0_ok = false
         var floor1_st: u32 = u32.MAX
         var floor1_ok = false
-        let allow_land = can_fast_land and self.mob_ids.is_empty()
+        let allow_land = can_fast_land
+        let has_mobs_here = not self.mob_ids.is_empty()
+        let nav_spheres = if allow_land and has_mobs_here { self.nav_spheres_conservative() } else { List<(f64, f64, f64, f64)>() }
         let max_y = self.max_y
         while self.compact_cursor < self.compact_end {
             let idx = self.compact_cursor
@@ -16831,20 +17013,52 @@ impl Entities {
                         ok_f
                     }
                     if floor_ok {
-                        let (placed_ok, dirty_lv) = blocks.fast_land_block(f, bx, land_y, bz, st)
-                        if placed_ok {
-                            self.compact_falling[idx].alive = false
-                            self.compact_live -= 1usize
-                            self.compact_cursor += 1
-                            if not self.fell_away.is_empty() {
-                                self.fell_away.clear()
+                        var hit_nav = false
+                        if not nav_spheres.is_empty() {
+                            let nfx = f64(bx) + 0.5
+                            let nfy = f64(land_y) + 0.5
+                            let nfz = f64(bz) + 0.5
+                            for (mx, my, mz, r_sq) in nav_spheres {
+                                let ndx = nfx - mx
+                                let ndy = nfy - my
+                                let ndz = nfz - mz
+                                if ndx * ndx + ndy * ndy + ndz * ndz < r_sq {
+                                    hit_nav = true
+                                    break
+                                }
                             }
-                            ran += 1
-                            if dirty_lv {
-                                land_dirty = true
-                                break
+                        }
+                        if not hit_nav {
+                            let (placed_ok, dirty_lv) = blocks.fast_land_block(f, bx, land_y, bz, st)
+                            if placed_ok {
+                                if has_mobs_here {
+                                    if let cache = mut self.path_types {
+                                        if not cache.is_empty() {
+                                            cache.invalidate(bx, land_y, bz)
+                                        }
+                                    }
+                                }
+                                let vmask = self.compact_falling[idx].viewers
+                                self.compact_falling[idx].viewers = 0u64
+                                self.compact_falling[idx].alive = false
+                                self.compact_live -= 1usize
+                                self.compact_cursor += 1
+                                if not self.fell_away.is_empty() {
+                                    self.fell_away.clear()
+                                }
+                                ran += 1
+                                if dirty_lv {
+                                    if vmask != 0u64 {
+                                        self.compact_dirty_removed = some((self.compact_falling[idx].id, bx, land_y, bz, st, vmask))
+                                    }
+                                    land_dirty = true
+                                    break
+                                }
+                                if vmask != 0u64 {
+                                    self.compact_removed.push((self.compact_falling[idx].id, bx, land_y, bz, st, vmask))
+                                }
+                                continue
                             }
-                            continue
                         }
                     }
                 }
@@ -16870,6 +17084,12 @@ impl Entities {
             }
             ran += 1
             let by = i32.saturate(y1.floor())
+            let new_sy = by >> 4
+            if new_sy != self.compact_falling[idx].tr_sy {
+                self.compact_falling[idx].tr_sy = new_sy
+                self.compact_falling[idx].tr_sec_changed = true
+                self.compact_any_sec_changed = true
+            }
             if (new_time > 100 and (by <= min_y or by > max_y)) or new_time > 600 {
                 let promoted = self.compact_falling[idx]
                 self.compact_falling[idx].alive = false
@@ -17320,7 +17540,7 @@ impl Entities {
             near_y: if self.near_players_ready { self.near_players_y.copy() } else { List<f64>() },
             near_z: if self.near_players_ready { self.near_players_z.copy() } else { List<f64>() },
         }
-        if max_lanes <= 1usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
+        if max_lanes <= 1usize or self.compact_live > 0usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
             return (0usize, empty_cfg)
         }
         self.iso_non_iso_cells.clear()
@@ -23555,6 +23775,25 @@ impl Entities {
         mob.set_nav_recompute_state_for_test(last_recompute, delayed)
         self.give_back_mob(mob)
         return ok_move
+    }
+
+    fn nav_spheres_conservative(self) -> List<(f64, f64, f64, f64)> {
+        var spheres = List<(f64, f64, f64, f64)>()
+        if not self.mob_ids.is_empty() {
+            for id in self.mob_ids {
+                if let idx = self.at.get(id) {
+                    if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
+                        if let Entity.Mob(__mb) = slot.value {
+                            let mob = __mb.value else panic("empty mob")
+                            if let sp = mob.nav_recompute_sphere() {
+                                spheres.push(sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return spheres
     }
 
     /// Collects the active `shouldRecomputePath` spheres `(mx, my, mz, r_sq)` for all non-delayed
@@ -30774,6 +31013,7 @@ impl Entities {
         self.compact_end = 0
         self.heard = 0
         if self.compact_live == 0usize {
+            self.compact_any_sec_changed = false
             if not self.compact_falling.is_empty() {
                 self.compact_falling.clear()
             }
@@ -33160,6 +33400,13 @@ fn shulker_spot(at: (f64, f64, f64)) -> (f64, f64, f64) {
 
 // Whether `e` blocks building (`blocksBuilding`) and is not removed, returning its bounding box
 // (CAL-182, CAL-530, CAL-1763).
+fn compact_aabb(cf: CompactFalling) -> Aabb {
+    let half = f64(0.98f32) * 0.5
+    let fx = f64(cf.bx) + 0.5
+    let fz = f64(cf.bz) + 0.5
+    return Aabb { min_x: fx - half, min_y: cf.y, min_z: fz - half, max_x: fx + half, max_y: cf.y + f64(0.98f32), max_z: fz + half }
+}
+
 fn entity_blocking_box(e: Entity) -> Aabb? {
     return match e {
         Entity.Stand(__sb494) => {
