@@ -1674,6 +1674,7 @@ pub struct LivingFacts {
     pub step_kinds: Shared<List<u8>>
     pub fall_kinds: Shared<List<u8>>
     pub block_flags: Shared<List<u8>>
+    pub tag_gen: u64 = 0
 }
 
 const STEP_NONE: u8 = 0u8
@@ -1752,6 +1753,21 @@ pub struct Hurt {
 }
 
 impl LivingFacts {
+    pub fn is_plain_flat_surface(self, f: Facts, m: MovementStates, t: BodyFacts, state: u32) -> bool {
+        if f.is_air(state) {
+            return false
+        }
+        let blk = f.block(state)
+        if m.friction(blk) != 0.6f32 or m.jump_factor(blk) != 1.0f32 or m.speed_factor(blk) != 1.0f32 or m.bounce(blk) != 0.0f32 {
+            return false
+        }
+        if f.in_set(state, t.fences) or f.in_set(state, self.climbable) {
+            return false
+        }
+        let bidx = usize(blk)
+        return bidx < self.step_kinds.value.len() and self.step_kinds.value[bidx] == STEP_NONE
+    }
+
     /// What plugins change of pathfinding, `table` (CAL-2138): its maluses for the mobs made from
     /// now on, and its block states' types in `paths`, the rest's as the world's tags give them.
     pub fn take_path_edits(mut self, table: PathTable) {
@@ -2016,6 +2032,7 @@ pub struct Living {
     pub attributes: Attributes
     pub attrs_version: u64 = 0
     cached_attrs_ver: u64 = u64.MAX
+    frost_clean_mod: u64 = u64.MAX
     cached_step: f32 = 0.0f32
     cached_gravity: f64 = 0.0
     cached_air_drag_mod: f32 = 0.0f32
@@ -2024,7 +2041,9 @@ pub struct Living {
     cached_friction_mod: f32 = 0.0f32
     cached_follow_range: f64 = 0.0
     cached_movement_speed: f64 = 0.0
+    cached_jump_strength: f64 = 0.0
     cached_max_health: f32 = 0.0f32
+    cached_waypoint_tx_on: bool = false
     pub data: EntityData
     /// Its turns as its tick began, `yRotO` and `xRotO`, and its head's and body's, now and then.
     pub y_rot_o: f32 = 0.0f32
@@ -2246,6 +2265,7 @@ pub struct Living {
     /// preserved when `#can_breathe_under_water` is read dynamically from `LivingFacts` (CAL-1441).
     pub extra_breathes_water: bool = false
     pub fall_immune: bool = false
+    tags_synced_gen: u64 = 0
     /// How much less a fall hurts it, `calculateFallDamage`, a goat's 10 (CAL-207).
     pub fall_less: i32 = 0
     /// Whether its travel through the air keeps all its motion, `shouldDiscardFriction`, as a goat's
@@ -2528,7 +2548,7 @@ impl Living {
         var body = Body.made(id, seed, x, y, z, width, height, eyes, 0.0)
         body.alive = true
         let drawn = if bound > 0 { body.random.next_int_below(bound) } else { -1 }
-        var l = Living { body: body, kind: kind, attributes: Attributes.of_type(kind), data: data, small_fall: String("entity.generic.small_fall"), big_fall: String("entity.generic.big_fall"), swim: String("entity.generic.swim"), equipment: unworn(), last_equipment: unworn() }
+        var l = Living { body: body, kind: kind, attributes: Attributes.of_type(kind), data: data, small_fall: String("entity.generic.small_fall"), big_fall: String("entity.generic.big_fall"), swim: String("entity.generic.swim"), equipment: unworn(), last_equipment: List<Tag?>() }
         l.refresh_body(lf)
         let most = l.max_health(lf)
         l.set_health(lf, most)
@@ -2576,7 +2596,9 @@ impl Living {
             self.cached_friction_mod = f32.nearest(self.attributes.value(lf.friction_modifier))
             self.cached_follow_range = self.attributes.value(lf.follow_range)
             self.cached_movement_speed = self.attributes.value(lf.movement_speed)
+            self.cached_jump_strength = self.attributes.value(lf.jump_strength)
             self.cached_max_health = f32.nearest(self.attributes.value(lf.max_health))
+            self.cached_waypoint_tx_on = self.attributes.value(lf.waypoint_transmit) > 0.0
             self.cached_attrs_ver = ver
         }
         self.body.step = if self.hard_bodied { 0.0f32 } else { self.cached_step }
@@ -2605,6 +2627,282 @@ impl Living {
             return self.cached_movement_speed
         }
         return self.attributes.value(lf.movement_speed)
+    }
+
+    pub fn fast_slime_ready(self, lf: LivingFacts, surf_y: i32) -> bool {
+        let surf = f64(surf_y)
+        if self.body.on_ground {
+            if self.body.y != surf or self.body.fall != 0.0 {
+                return false
+            }
+            let extra = if self.no_jump_delay > 0 { self.cached_movement_speed } else { 0.0 }
+            let max_step = f32.nearest((self.body.vx.abs() + self.body.vz.abs() + extra) * 0.62) + 0.005f32
+            if self.move_dist + max_step > self.next_step {
+                return false
+            }
+        } else {
+            if self.body.y <= surf {
+                return false
+            }
+            let pred_vy = if self.body.vy.abs() < 0.003 { 0.0 } else { self.body.vy }
+            if self.body.y + pred_vy <= surf + 1.0e-6 {
+                if self.body.fall + (self.body.y - surf) > 3.0 {
+                    return false
+                }
+                let max_step = f32.nearest((self.body.vx.abs() + self.body.vz.abs() + 0.05) * 0.62) + 0.005f32
+                if self.move_dist + max_step > self.next_step {
+                    return false
+                }
+            }
+        }
+        if self.body.vx.abs() >= 0.8 or self.body.vz.abs() >= 0.8 {
+            return false
+        }
+        if not self.alive() or self.body.removed or self.body.first_tick {
+            return false
+        }
+        if self.body.vehicle != none or not self.body.passengers.is_empty() or self.body.no_gravity or self.body.no_physics or self.body.still {
+            return false
+        }
+        if self.body.in_water or self.body.in_lava() or self.body.in_powder_snow or self.body.was_in_powder_snow or self.body.water_eyes or self.body.swimmable_eyes or self.body.in_swimmable {
+            return false
+        }
+        if self.body.portal_process != none or self.body.portal_cooldown != 0 or self.body.extinguish_cooldown != 0 or self.body.boarding_cooldown != 0 {
+            return false
+        }
+        if self.body.fire > 0 or self.body.bounciness != 0.0 or not self.body.owned or self.body.snaps_to_block or self.body.own_box != none or self.body.sunk != 0.0 or self.body.predicting {
+            return false
+        }
+        if self.body.stuck.0 != 0.0 or self.body.stuck.1 != 0.0 or self.body.stuck.2 != 0.0 {
+            return false
+        }
+        if self.hurt_time != 0 or self.damage_cooldown != 0 or self.death_time != 0 or self.impulse_grace != 0 or self.hurt_by_player_memory != 0 or self.hurt_by_player != none or self.hurt_by_mob != none {
+            return false
+        }
+        if let c = self.combat {
+            if c.active() {
+                return false
+            }
+        }
+        if not self.effects.is_empty() or self.effects_dirty or self.sleeping != none or self.using_item() or self.sprinting or self.swimming or self.gliding or self.discards_friction or self.omni_air or self.flies_free or self.moves_as_is or self.flying or self.camel_still {
+            return false
+        }
+        if self.listening != none or not self.shown.is_empty() or not self.body.moves.is_empty() or not self.body.others.is_empty() or not self.teleport_boxes.is_empty() or self.body.bounced_on != none {
+            return false
+        }
+        if self.air() < self.max_air or self.data.number(TICKS_FROZEN) != 0 or self.data.number(ARROW_COUNT) != 0 or self.data.number(STINGER_COUNT) != 0 {
+            return false
+        }
+        if (i32(self.data.byte(SHARED_FLAGS)) & (ON_FIRE_FLAG | 8 | SWIMMING_FLAG)) != 0 {
+            return false
+        }
+        if self.attributes.has_updated() {
+            return false
+        }
+        let ver = self.attributes.version()
+        if self.cached_attrs_ver != ver or self.frost_clean_mod != ver or self.cached_waypoint_tx_on or self.cached_friction_mod != 1.0f32 or self.cached_air_drag_mod != 1.0f32 or self.jump_multiplier != 1.0f32 or self.body.gravity != 0.08 or self.body.slow_falling {
+            return false
+        }
+        if self.body.fall_distance_multiplier() != 1.0 {
+            return false
+        }
+        if self.health() > self.cached_max_health {
+            return false
+        }
+        if lf.tag_gen != 0 and self.tags_synced_gen != lf.tag_gen {
+            return false
+        }
+        if not self.last_equipment.is_empty() {
+            for s in self.last_equipment {
+                if s != none {
+                    return false
+                }
+            }
+        }
+        for s in self.equipment {
+            if s != none {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fn player_flat_travel_check(self, attr_ver: u64, x: f64, y: f64, z: f64, old_x: f64, old_y: f64, old_z: f64, half_w: f64) -> (bool, f64, f64, f64, f64, f64) {
+        if self.attrs_version != attr_ver or self.cached_attrs_ver != attr_ver {
+            return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+        if self.body.removed or self.body.snaps_to_block or self.body.own_box != none or self.body.sunk != 0.0 {
+            return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+        if self.body.stuck != (0.0, 0.0, 0.0) or self.body.bounced_on != none {
+            return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+        if self.body.in_powder_snow or self.body.was_in_powder_snow or self.discards_friction or self.omni_air or self.jumping {
+            return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+        if self.xxa != 0.0f32 or self.yya != 0.0f32 or self.zza != 0.0f32 or self.move_dist > self.next_step {
+            return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+        if old_y != y {
+            return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+        var min_x = if x < old_x { x } else { old_x }
+        var max_x = if x > old_x { x } else { old_x }
+        var min_z = if z < old_z { z } else { old_z }
+        var max_z = if z > old_z { z } else { old_z }
+        for mv in self.body.moves {
+            if mv.from.1 != y or mv.to.1 != y {
+                return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
+            }
+            if mv.from.0 < min_x { min_x = mv.from.0 }
+            if mv.from.0 > max_x { max_x = mv.from.0 }
+            if mv.to.0 < min_x { min_x = mv.to.0 }
+            if mv.to.0 > max_x { max_x = mv.to.0 }
+            if mv.from.2 < min_z { min_z = mv.from.2 }
+            if mv.from.2 > max_z { max_z = mv.from.2 }
+            if mv.to.2 < min_z { min_z = mv.to.2 }
+            if mv.to.2 > max_z { max_z = mv.to.2 }
+        }
+        let next_vy = -self.body.gravity * f64(modified_friction(0.98f32, self.cached_air_drag_mod))
+        return (true, min_x - half_w, max_x + half_w, min_z - half_w, max_z + half_w, next_vy)
+    }
+
+    pub fn finish_player_flat_travel(mut self, x: f64, y: f64, z: f64, old_x: f64, old_y: f64, old_z: f64) {
+        self.body.fall_reset = none
+        self.body.x = x
+        self.body.y = y
+        self.body.z = z
+        self.body.xo = old_x
+        self.body.yo = old_y
+        self.body.zo = old_z
+        self.body.finish_moves()
+    }
+
+    pub fn try_player_flat_client_move(mut self, attr_ver: u64, x: f64, y: f64, z: f64, dx: f64, dz: f64) -> bool {
+        if self.attrs_version != attr_ver or self.cached_attrs_ver != attr_ver {
+            return false
+        }
+        if self.body.removed or self.body.snaps_to_block or self.body.own_box != none or self.body.sunk != 0.0 {
+            return false
+        }
+        if self.body.stuck != (0.0, 0.0, 0.0) or self.body.bounced_on != none {
+            return false
+        }
+        if not self.emits_sounds and not self.emits_events {
+            return false
+        }
+        let length = (dx * dx + dz * dz).sqrt()
+        let gone = f32.nearest(length * f64(0.6f32))
+        if self.move_dist + gone > self.next_step {
+            return false
+        }
+        self.body.fall_reset = none
+        self.body.record_move(Movement { from: (x, y, z), to: (x + dx, y, z + dz), asked: some((dx, 0.0, dz)) })
+        let (px, py, pz) = self.body.predicted
+        self.body.predicted = (px + dx, py, pz + dz)
+        self.move_dist = self.move_dist + gone
+        self.fly_dist = self.fly_dist + gone
+        self.body.x = x + dx
+        self.body.y = y
+        self.body.z = z + dz
+        return true
+    }
+
+    pub fn fast_slime_base(mut self) {
+        self.moved_heard = none
+        self.body.xo = self.body.x
+        self.body.yo = self.body.y
+        self.body.zo = self.body.z
+        self.y_rot_o = self.body.y_rot
+        self.x_rot_o = self.body.x_rot
+        self.body.tick_count += 1
+        self.body.compute_speed()
+        self.body.was_in_powder_snow = false
+        self.body.in_powder_snow = false
+        self.body.walks_on_snow = false
+        self.under_water = false
+        self.y_head_rot_o = self.y_head_rot
+        self.y_body_rot_o = self.y_body_rot
+    }
+
+    pub fn fast_slime_travel(mut self, surf_y: i32, sounds: List<EntitySound>) {
+        self.fall_hurt = none
+        if self.jumping {
+            if self.body.on_ground and self.no_jump_delay == 0 {
+                let power = f32.nearest(self.cached_jump_strength)
+                self.body.vy = f64(power)
+                self.body.needs_sync = true
+                self.no_jump_delay = 10
+            }
+        } else {
+            self.no_jump_delay = 0
+        }
+        let was_on = self.body.on_ground
+        let friction = if was_on { 0.6f32 } else { 1.0f32 }
+        let walk = if was_on { self.speed } else { 0.02f32 }
+        self.move_relative(walk)
+        let dx = self.body.vx
+        let dy = self.body.vy
+        let dz = self.body.vz
+        let surf = f64(surf_y)
+        let px = self.body.x
+        let py = self.body.y
+        let pz = self.body.z
+        let mx = dx
+        var my = dy
+        let mz = dz
+        if py + dy < surf {
+            my = surf - py
+        }
+        let asked = dx * dx + dy * dy + dz * dz
+        let len2 = mx * mx + my * my + mz * mz
+        var pos_dy = 0.0
+        self.body.last_moves.clear()
+        if len2 > 1.0e-7 or asked - len2 < 1.0e-7 {
+            let to_y = py + my
+            pos_dy = to_y - py
+            self.body.x = px + mx
+            self.body.y = to_y
+            self.body.z = pz + mz
+            self.body.last_moves.push(Movement { from: (px, py, pz), to: (self.body.x, to_y, self.body.z), asked: some((dx, dy, dz)) })
+        } else {
+            self.body.last_moves.push(Movement { from: (self.body.xo, self.body.yo, self.body.zo), to: (self.body.x, self.body.y, self.body.z) })
+        }
+        if self.body.x != px or self.body.y != py or self.body.z != pz {
+            self.show_listener_moved(sounds.len())
+        }
+        self.body.horizontal_collision = false
+        self.body.vertical_collision = dy != my
+        self.body.vertical_below = self.body.vertical_collision and dy < 0.0
+        self.body.on_ground = self.body.vertical_below
+        if self.body.on_ground {
+            self.body.support = some((i32.saturate(self.body.x.floor()), surf_y - 1, i32.saturate(self.body.z.floor())))
+            self.body.no_blocks = false
+        } else {
+            self.body.support = none
+            self.body.no_blocks = false
+        }
+        if dy.abs() > 0.0 and self.body.vertical_collision {
+            self.body.vy = 0.0
+        }
+        if self.emits_sounds or self.emits_events {
+            let dist_len = (mx * mx + my * my + mz * mz).sqrt()
+            let dist_across = (mx * mx + mz * mz).sqrt()
+            self.move_dist = self.move_dist + f32.nearest(dist_across * f64(0.6f32))
+            self.fly_dist = self.fly_dist + f32.nearest(dist_len * f64(0.6f32))
+        }
+        let across = friction * 0.91f32
+        self.body.vx = self.body.vx * f64(across)
+        self.body.vy = (self.body.vy - 0.08) * f64(0.98f32)
+        self.body.vz = self.body.vz * f64(across)
+        self.step_heard = sounds.len()
+        if pos_dy < 0.0 {
+            self.body.fall = self.body.fall - pos_dy
+        }
+        if self.body.on_ground {
+            self.body.fall = 0.0
+            self.last_climbable = none
+        }
     }
 
     /// Its air drag as its attributes are now, `LivingEntity.getAirDrag`: 0.98, 0.91 where it moves
@@ -2640,22 +2938,38 @@ impl Living {
     /// What it wore in the slot `slot` as its equipment was last looked at, `lastEquipmentItems`
     /// (CAL-402).
     pub fn last_worn(self, slot: usize) -> Tag? {
+        if slot >= self.last_equipment.len() {
+            return none
+        }
         return self.last_equipment[slot].copy()
     }
 
     pub fn detect_equipment<W: Wearing>(mut self, items: W, heard: usize) {
         var any_changed = false
-        for slot in 0..self.equipment.len() {
-            if self.last_equipment[slot] == none and self.equipment[slot] == none {
-                continue
+        if self.last_equipment.is_empty() {
+            for slot in 0..self.equipment.len() {
+                if self.equipment[slot] != none {
+                    any_changed = true
+                    break
+                }
             }
-            if not same_stack(self.last_equipment[slot].copy(), self.equipment[slot].copy()) {
-                any_changed = true
-                break
+            if not any_changed {
+                return
             }
-        }
-        if not any_changed {
-            return
+            self.last_equipment = unworn()
+        } else {
+            for slot in 0..self.equipment.len() {
+                if self.last_equipment[slot] == none and self.equipment[slot] == none {
+                    continue
+                }
+                if not same_stack(self.last_equipment[slot].copy(), self.equipment[slot].copy()) {
+                    any_changed = true
+                    break
+                }
+            }
+            if not any_changed {
+                return
+            }
         }
         var changed = List<usize>()
         for slot in 0..self.equipment.len() {
@@ -3743,6 +4057,9 @@ impl Living {
     /// Refreshes cached entity-type movement tag flags from `lf` when registry tags are loaded
     /// (CAL-1441).
     pub fn sync_tags(mut self, lf: LivingFacts) {
+        if lf.tag_gen != 0 and self.tags_synced_gen == lf.tag_gen {
+            return
+        }
         if let list = lf.powder_snow_walkable {
             self.snow_walker = list.contains(self.kind)
         }
@@ -3752,12 +4069,17 @@ impl Living {
         if let list = lf.can_float_while_ridden {
             self.floats_ridden = list.contains(self.kind)
         }
+        self.tags_synced_gen = lf.tag_gen
     }
 
     pub fn breathe<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, lf: LivingFacts, breathing: bool, refills: bool, heard: usize) -> bool {
-        let eye = self.body.y + f64(self.body.eyes)
-        let at_eyes = blocks.collision_state(floor(self.body.x), floor(eye), floor(self.body.z)) ?? 0
-        if self.body.water_eyes and f.block(at_eyes) != t.bubble_column {
+        var in_water_air = false
+        if self.body.water_eyes {
+            let eye = self.body.y + f64(self.body.eyes)
+            let at_eyes = blocks.collision_state(floor(self.body.x), floor(eye), floor(self.body.z)) ?? 0
+            in_water_air = f.block(at_eyes) != t.bubble_column
+        }
+        if in_water_air {
             let can_breathe = match lf.can_breathe_under_water {
                 some(list) => list.contains(self.kind) or self.extra_breathes_water,
                 none => self.breathes_water,
@@ -3878,8 +4200,12 @@ impl Living {
     /// `LivingEntity.isWearingFreezeImmuneWearables`: whether any armor slot (feet, legs, chest,
     /// head, or body) holds an item in `#freeze_immune_wearables`.
     pub fn wearing_freeze_immune(self, lf: LivingFacts) -> bool {
+        let n = self.equipment.len()
         for slot in 2usize..7usize {
-            if slot < self.equipment.len() {
+            if slot < n {
+                if self.equipment[slot] == none {
+                    continue
+                }
                 let id = held_item(self.equipment[slot].copy())
                 if not id.is_empty() and lf.freeze_immune.contains(id) {
                     return true
@@ -3935,7 +4261,7 @@ impl Living {
         if self.body.player {
             return self.body.walks_on_snow
         }
-        return self.snow_walker or (2 < self.equipment.len() and held_item(self.equipment[2].copy()) == "minecraft:leather_boots")
+        return self.snow_walker or (2 < self.equipment.len() and self.equipment[2] != none and held_item(self.equipment[2].copy()) == "minecraft:leather_boots")
     }
 
     /// `Entity.freezeForTicks`: adds `ticks` to `DATA_TICKS_FROZEN` (capped at `TICKS_TO_FREEZE`)
@@ -4486,12 +4812,14 @@ impl Living {
         let can = self.can_freeze(lf)
         let thawed = if not can or (not self.body.in_powder_snow and not self.has_effect(FREEZING)) { if frozen - 2 > 0 { frozen - 2 } else { 0 } } else { frozen }
         self.data.set(TICKS_FROZEN, Value.Number(thawed))
-        let snow = powder_snow_id()
         if thawed > 0 {
+            let snow = powder_snow_id()
             let part = f32.nearest(f64(thawed.min(TICKS_TO_FREEZE))) / f32.nearest(f64(TICKS_TO_FREEZE))
             self.attributes.replace(lf.movement_speed, Modifier { id: snow, amount: f64(-0.05f32 * part), operation: ADD_VALUE })
-        } else {
-            self.attributes.take_off(lf.movement_speed, snow)
+            self.frost_clean_mod = u64.MAX
+        } else if self.frost_clean_mod != self.attributes.version() {
+            self.attributes.take_off(lf.movement_speed, powder_snow_id())
+            self.frost_clean_mod = self.attributes.version()
         }
         return self.body.tick_count % 40 == 0 and thawed >= TICKS_TO_FREEZE and can
     }
@@ -4565,9 +4893,16 @@ impl Living {
     pub fn waypoint_at_end(mut self, lf: LivingFacts, updated: List<u32>, heard: usize) {
         let moved_at = self.moved_heard.take()
         let transmit = lf.waypoint_transmit
-        let changed = updated.contains(transmit)
-        if not changed and not (self.attributes.value(transmit) > 0.0) {
-            return
+        let changed = not updated.is_empty() and updated.contains(transmit)
+        if not changed {
+            let tx_on = if self.attributes.version() == self.cached_attrs_ver {
+                self.cached_waypoint_tx_on
+            } else {
+                self.attributes.value(transmit) > 0.0
+            }
+            if not tx_on {
+                return
+            }
         }
         let went = self.body.x != self.body.xo or self.body.y != self.body.yo or self.body.z != self.body.zo
         // Among its sounds and what it showed where its own move last put it somewhere else, as
@@ -4934,8 +5269,8 @@ impl Living {
     // it falls as its gravity says with slow falling, `getEffectiveGravity` (D515); and it's slowed
     // by the air and that block.
     fn travel_in_air<B: CollisionBlocks, const ROUTED: usize>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
-        let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
         let friction = if self.body.on_ground {
+            let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
             let fmod = if self.cached_attrs_ver == self.attributes.version() { self.cached_friction_mod } else { f32.nearest(self.attributes.value(lf.friction_modifier)) }
             modified_friction(m.friction(f.block(blocks.collision_state(px, py, pz) ?? 0)), fmod)
         } else {
@@ -5303,6 +5638,13 @@ impl Living {
         var move_dy = 0.0
         for mv in moves {
             move_dy = move_dy + (mv.to.1 - mv.from.1)
+        }
+        self.check_fall_dy(lf, f, m, t, blocks, move_dy, mut sounds)
+    }
+
+    pub fn check_fall_dy<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, move_dy: f64, sounds: mut List<EntitySound>) {
+        if not self.body.owned {
+            return
         }
         let (ex, ey, ez) = self.body.on_pos(f, t, blocks, 0.2f32)
         let effect = blocks.collision_state(ex, ey, ez) ?? 0
@@ -7368,7 +7710,7 @@ pub fn in_wall_at<B: CollisionBlocks>(f: Facts, m: MovementStates, lf: LivingFac
         for bz in floor(b.min_z)..=floor(b.max_z) {
             for bx in floor(b.min_x)..=floor(b.max_x) {
                 let state = blocks.collision_state(bx, by, bz) else continue
-                if not f.suffocating(state, lf.suffocation) {
+                if state == 0 or not f.suffocating(state, lf.suffocation) {
                     continue
                 }
                 if f.lidded(state) and blocks.shulker_open(bx, by, bz) {
@@ -8279,11 +8621,19 @@ pub fn any_worn_enchanted<W: Wearing>(worn: List<Tag?>, items: W) -> bool {
 
 /// Whether two equipment slot lists hold identical stacks in every slot (CAL-1437).
 pub fn same_worn(a: List<Tag?>, b: List<Tag?>) -> bool {
-    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let al = a.len()
+    let bl = b.len()
+    let n = if al > bl { al } else { bl }
     for slot in 0..n {
-        let sa: Tag? = if slot < a.len() { a[slot].copy() } else { none }
-        let sb: Tag? = if slot < b.len() { b[slot].copy() } else { none }
-        if not same_stack(sa, sb) {
+        let has_a = slot < al and a[slot] != none
+        let has_b = slot < bl and b[slot] != none
+        if not has_a and not has_b {
+            continue
+        }
+        if has_a != has_b {
+            return false
+        }
+        if not same_stack(a[slot].copy(), b[slot].copy()) {
             return false
         }
     }

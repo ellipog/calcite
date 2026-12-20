@@ -142,6 +142,10 @@ Tanto com `@export_fn` quanto com `@export_service`, chame um handler que declar
 
 Qualquer plugin carregado pode procurar um serviço e chamá-lo. O host define `caller`, então um plugin não pode chamar como se fosse outro, e um serviço que age por quem chama, ou que confia no que recebe, verifica `caller` primeiro e recusa plugins que não conhece.
 
+Se um serviço precisa de entradas que não são gravadas, use `@export_service("live:bank", version: "1.2.0")` ou passe `live:bank` a `service_export`. Só a exportação leva `live:`. Use `bank` em `@service_fn` e `service_lookup`. Exportar `bank` e `live:bank` no mesmo plugin retorna `conflict`. Buscar `live:bank` retorna `bad_argument`. O servidor nega essas exportações quando `record-inputs` está ativado ou durante a reprodução.
+
+Um plugin pode exportar até 256 serviços. O nome público ocupa de 1 a 128 bytes, sem contar `live:`. Use letras minúsculas `a-z`, `0-9`, `_` e `-` em segmentos não vazios separados por pontos. A versão exportada admite até 128 bytes e o requisito de versão na busca admite até 256 bytes.
+
 Este banco guarda um total de moedas e exporta um serviço de depósito, só para a loja, que soma ao total e responde com o novo total como texto:
 
 ```calx
@@ -215,6 +219,8 @@ Um plugin não pode chamar os próprios serviços, nem um plugin que já está r
 
 Uma [recarga ao vivo](reloading.md#services) do plugin do serviço mantém o handle quando a nova versão dele exporta o serviço de novo numa versão que atende a cada requisito com que quem chama o buscou, então quem chama continua chamando a nova versão. Se não, o handle fica obsoleto.
 
+Se o plugin mantém um recurso durante toda a vida do processo, defina `reloadable = false` no nível superior de `plugin.toml`. O valor padrão é `true`. Se qualquer uma das versões definir `false`, é preciso reiniciar para substituir o plugin. O [provedor de identidade local](providers.md#authentication) ativo sempre exige reinicialização.
+
 Em `plugin.toml`, liste os nomes exportados em `query_services = ["lookup"]` para permitir chamadas de `sense` e `act` de `mob_ai`. Os demais serviços retornam `denied`. Consultas podem ler e responder; alterações no host, sorteios aleatórios, chamadas aninhadas e ordens de mob retornam `wrong_phase`. WASM usa uma instância descartável com os registros da carga, não a memória ativa. Código nativo confiável não deve alterar estado persistente fora da ABI. A reprodução devolve o status e os bytes registrados, inclusive recusas por orçamento ou atrasos, sem executar o serviço.
 
 ## Tempo {#time}
@@ -273,7 +279,7 @@ Um panic, uma parada por orçamento, uma chamada pulada ou um resultado que não
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `service_export(name, version)` | Exporta um serviço e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome ou versão inválidos, `conflict` quando o plugin já exporta esse nome. |
+| `service_export(name, version)` | Exporta um serviço e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome ou versão inválidos, `conflict` quando o plugin já exporta esse nome. `denied` ao exportar um serviço ao vivo durante a gravação ou reprodução. `budget_exceeded` ao atingir o limite de serviços ou handles. |
 | `service_lookup(plugin, name, version)` | Encontra um serviço de outro plugin cuja versão atende a um requisito, como `^1.2`, e retorna seu handle. Região, instância global e thread de rede. | `not_found` quando o plugin não está carregado ou não exporta esse serviço, `bad_argument` para um ID, nome ou requisito malformado. |
 | `service_call(service, function, input)` | Chama uma função de um serviço, pelo índice, no escopo de quem chama, e retorna seu resultado. O serviço define o que `input` e o resultado contêm. Região, instância global e thread de rede. | Os status abaixo. |
 | `rpc_register(name, description)` | Registra um método RPC de gerenciamento, `plugin:<id>/<name>`, e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome que não tenha de 1 a 64 caracteres de `a-z`, `0-9`, `_`, `-`, `.` e `/`, ou que comece ou termine com `/`, ou para uma descrição com mais de 256 bytes; `conflict` quando o plugin já registrou esse nome; `missing_capability` sem `management_rpc`. |

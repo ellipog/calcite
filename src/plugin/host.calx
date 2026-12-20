@@ -16,6 +16,7 @@ import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
+import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
@@ -243,6 +244,7 @@ pub struct Registration {
     pub paths: List<PathEditReg> = List<PathEditReg>()
     pub permission_priority: i32? = none
     pub auth_claimed: bool = false
+    pub local_identity_claimed: bool = false
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
     pub hooks: Declarations
@@ -410,6 +412,16 @@ pub const MAX_BLOCKS_READ: i64 = 4096
 /// The most blocks one call sets, `block_set`'s and `blocks_write`'s together, its services'
 /// included: vanilla's `max_block_modifications` default, which caps a `/fill` (CAL-2200).
 pub const MAX_BLOCK_WRITES: usize = 32768
+
+/// A deferred mining request. Never carries a borrowed world, player or tool across ticks.
+pub struct MineRequest {
+    pub player: u64
+    pub world: u64
+    pub pos: BlockPos
+    pub expected: u32
+    pub origin: i64
+    pub request: i64
+}
 
 // The effect bytes a block a call sets keeps until the server sets it.
 const BLOCK_WRITE_BYTES: usize = 32
@@ -799,6 +811,7 @@ pub struct Effects {
     /// The blocks the call set, its services' after its own as each returned, in call order
     /// (CAL-2200).
     pub blocks: List<BlockWrite> = List<BlockWrite>()
+    pub mines: List<MineRequest> = []
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -939,6 +952,7 @@ fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
 }
 
 pub struct OnlinePlayer {
+    pub mining_origin: i64 = 0
     pub abilities: Abilities = Abilities()
     pub food: FoodStatus = FoodStatus { food: 20, saturation: 5.0f32 }
     pub snapshot: EntitySnapshot = EntitySnapshot {}
@@ -1079,6 +1093,9 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
+    // Only the plugin owning this top-level call can spend its queue budget.
+    pub mining: (String, usize)? = none
+    pub secondary_break: bool = false
     pub bans: BanFrame? = none
     pub world_borders: Shared<Map<u64, WorldBorderState>>? = none
     pub world_clocks: Shared<Map<u64, bool>>? = none
@@ -1104,6 +1121,10 @@ pub struct Bindings {
     pub region_player: u64 = 0
     pub permissions: u32? = none
     pub auth_owner: u32? = none
+    /// Only true during the configured, trusted provider's initial on_load.
+    pub local_identity_allowed: bool = false
+    /// An existing offline auth claim never grants authority over an online login.
+    pub local_identity_claimed: bool = false
     pub auth_pending: Shared<Set<u64>>? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
@@ -1299,7 +1320,10 @@ impl Bindings {
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
         self.path_edits = Shared(registration.paths)
-        if registration.auth_claimed { self.auth_owner = some(self.plugin) }
+        if registration.auth_claimed {
+            self.auth_owner = some(self.plugin)
+            self.local_identity_claimed = registration.local_identity_claimed
+        }
     }
 
     /// The path edits of the plugin `plugin` let go, as it's disabled (CAL-2138): whether it had
@@ -1341,6 +1365,7 @@ impl Bindings {
 
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
+    last_mine_request: i64 = 0
     id: String = String()
     bindings: Bindings? = none
     storage: (u64, StorageFiles)? = none
@@ -3891,6 +3916,8 @@ impl HostV1 for CoreHost {
             if (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) or key == "*" { return STATUS_UNSUPPORTED }
             let species = species_named(key) else return STATUS_UNSUPPORTED
             if not goal_driven(species) { return STATUS_UNSUPPORTED }
+        } else if auth and key == "local:identity" {
+            if mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
         } else if mode != PROVIDER_MODE_REPLACE or (if worldgen { not valid_target(key) } else { key != "*" }) {
             // Only explicit, whole-provider replacements are supported here.
             return STATUS_BAD_ARGUMENT
@@ -3930,12 +3957,19 @@ impl HostV1 for CoreHost {
         if auth {
             let owner = s.value.bindings!.auth_owner
             let reload = s.value.bindings!.check_reload
+            let local = key == "local:identity"
+            if local and (reload or not s.value.bindings!.local_identity_allowed) {
+                return leave(s, e, STATUS_DENIED)
+            }
             if e.value.load!.auth_claimed or (owner != none and (not reload or owner != some(plugin))) {
                 return leave(s, e, STATUS_CONFLICT)
             }
             if reload and owner == none { return leave(s, e, STATUS_WRONG_PHASE) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, AUTH_CLAIM)
-            if let reg = mut e.value.load { reg.auth_claimed = true }
+            if let reg = mut e.value.load {
+                reg.auth_claimed = true
+                reg.local_identity_claimed = local
+            }
             return leave(s, e, STATUS_OK)
         }
         if trades {
@@ -4287,6 +4321,37 @@ impl HostV1 for CoreHost {
             }
         }
         return STATUS_OK
+    }
+
+    fn try_break_as_player(mut self, ctx: CtxToken, player: AbiHandle, world: AbiHandle, pos: BlockPos, expected: u32, origin: i64, out: mut i64) -> i32 {
+        if origin <= 0 { return STATUS_BAD_ARGUMENT }
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if p.info.world != world.raw { return STATUS_OUT_OF_REGION }
+        if p.mining_origin != origin { return STATUS_CONFLICT }
+        var state = 0u32
+        let status = self.block_get(ctx, world, pos, mut state)
+        if status != STATUS_OK { return status }
+        if state != expected { return STATUS_CONFLICT }
+        var s = unsafe { state_at(self.state) }
+        var capacity: usize? = none
+        if let b = s.value.bindings {
+            if let (owner, left) = b.mining {
+                if owner == s.value.id and b.region_player == player.raw and not b.lent and not b.serving and b.subject == none and b.mob == none { capacity = some(left) }
+            }
+        }
+        let left = capacity else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        if e.value.mines.len() >= left or s.value.last_mine_request == 9223372036854775807 or not s.value.reserve(64) {
+            return leave(s, e, STATUS_BUDGET_EXCEEDED)
+        }
+        s.value.last_mine_request += 1
+        out = s.value.last_mine_request
+        e.value.mines.push(MineRequest { player: player.raw, world: world.raw, pos: pos, expected: expected, origin: origin, request: out })
+        return leave(s, e, STATUS_OK)
     }
 
     // Region calls read blocks in their own region, from the level as it is while the call runs:
@@ -4981,6 +5046,12 @@ impl HostV1 for CoreHost {
     }
 
     fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
+        if event == EVENT_PLAYER_BREAK_CHECK and priority < PRIORITY_OBSERVE and self.has_capability(ctx, CAP_PROTECT_MINING) == 0 {
+            return STATUS_MISSING_CAPABILITY
+        }
+        if event == EVENT_PLAYER_MINED or event == EVENT_PLAYER_BREAK_RESULT {
+            if self.has_capability(ctx, CAP_MINE_AS_PLAYER) == 0 { return STATUS_MISSING_CAPABILITY }
+        }
         if event >= PLUGIN_EVENT_BASE {
             if self.has_feature(ctx, FEATURE_PLUGIN_EVENTS) == 0 { return STATUS_UNSUPPORTED }
             let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
@@ -5020,7 +5091,9 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         var writable: bool? = none
         if let b = s.value.bindings {
-            if let ev = b.event { writable = some(ev.writable) }
+            if let ev = b.event {
+                writable = some(ev.writable and (ev.event != EVENT_PLAYER_BREAK_CHECK or cancelled))
+            }
         }
         let can_write = writable else {
             unsafe { _ = s.into_ptr() }
@@ -5899,13 +5972,17 @@ impl HostV1 for CoreHost {
         let s = unsafe { state_at(self.state) }
         let live = s.value.live
         let query = if let b = s.value.bindings { b.query_service } else { false }
+        var preflight = false
+        if let b = s.value.bindings {
+            if let ev = b.event { preflight = ev.event == EVENT_PLAYER_BREAK_CHECK }
+        }
         unsafe {
             _ = s.into_ptr()
         }
         if live == 0 or ctx.raw != live {
             return none
         }
-        return some(Invocation { token: ctx, granted: self.granted, features: self.features, query: query })
+        return some(Invocation { token: ctx, granted: self.granted, features: self.features, query: query, break_check: preflight })
     }
 
     fn feature_refused(mut self, ctx: CtxToken, id: u32) {

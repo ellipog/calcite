@@ -11,7 +11,7 @@ E/S fuera del tick. Sus resultados entran en el tick como entradas registradas, 
 
 ## async_http
 
-Inicia una solicitud HTTP o HTTPS fuera del tick. En el ámbito net, solo puede iniciarla el callback de inicio de sesión del proveedor de autenticación sin conexión.
+Inicia una solicitud HTTP o HTTPS fuera del tick. En el ámbito net, solo puede iniciarla el callback de inicio de sesión del proveedor de autenticación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultado: [`handle:async_op`](README.md#handles). La operación.
 
 ## async_sql
 
-Ejecuta una instrucción en la base SQLite del complemento fuera del tick. En el ámbito net, solo puede iniciarla el callback de inicio de sesión del proveedor de autenticación sin conexión.
+Ejecuta una instrucción en la base SQLite del complemento fuera del tick. En el ámbito net, solo puede iniciarla el callback de inicio de sesión del proveedor de autenticación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

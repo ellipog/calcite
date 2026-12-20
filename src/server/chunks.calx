@@ -317,6 +317,9 @@ pub struct ChunkSender {
     // view, `markChunkPendingToSend`, and taken out as it's sent or leaves the view (CAL-501).
     pending: LongOpenHashSet = LongOpenHashSet()
     pub gen: u64 = 1
+    pub full_gen: u64 = 1
+    pub change_seq: u64 = 0
+    change_ring: List<i64> = []
 }
 
 /// The most batches a tick's chunks go in (D270). The client's rate is its own measure of how
@@ -355,9 +358,95 @@ impl ChunkSender {
         return self.desired_chunks_per_tick
     }
 
+    fn note_chunk_change(mut self, k: i64) {
+        if self.change_ring.len() < 256usize {
+            while self.change_ring.len() < 256usize {
+                self.change_ring.push(0i64)
+            }
+        }
+        self.change_seq += 1
+        self.change_ring[usize.wrap(self.change_seq & 255u64)] = k
+    }
+
+    /// Appends every chunk key whose sent bit changed since `since` into `out`.
+    /// Returns `false` if the ring overflowed and a full rescan is needed.
+    pub fn changed_chunks_since(self, since: u64, out: mut List<i64>) -> bool {
+        if self.change_seq == since {
+            return true
+        }
+        if self.change_seq < since or self.change_seq - since > 256u64 or self.change_ring.len() < 256usize {
+            return false
+        }
+        var g = since + 1
+        while g <= self.change_seq {
+            let k = self.change_ring[usize.wrap(g & 255u64)]
+            if not out.contains(k) {
+                out.push(k)
+            }
+            g += 1
+        }
+        return true
+    }
+
+    /// Whether chunk key `key` appears in `change_ring` for sequence numbers `(since, to]`.
+    /// Returns `true` conservatively if the ring has wrapped past `since`.
+    pub fn chunk_changed_in_range(self, since: u64, to: u64, ck: i64) -> bool {
+        if since == to {
+            return false
+        }
+        if to < since or self.change_seq < since or self.change_seq - since > 256u64 or self.change_ring.len() < 256usize {
+            return true
+        }
+        let end = if to < self.change_seq { to } else { self.change_seq }
+        var g = since + 1
+        while g <= end {
+            if self.change_ring[usize.wrap(g & 255u64)] == ck {
+                return true
+            }
+            g += 1
+        }
+        return false
+    }
+
+    /// Returns `(single_chunk, min_cx, max_cx, min_cz, max_cz)` for chunks changed in `(since, to]`.
+    /// When exactly one chunk changed, `single_chunk != i64.MIN`; otherwise `single_chunk == i64.MIN`
+    /// and the bounding box conservatively contains all changed chunks (or full `i32` range on overflow).
+    pub fn changed_bounds(self, since: u64, to: u64) -> (i64, i32, i32, i32, i32) {
+        if since == to {
+            return (i64.MIN, 1, 0, 1, 0)
+        }
+        if to < since or self.change_seq < since or self.change_seq - since > 256u64 or self.change_ring.len() < 256usize {
+            return (i64.MIN, i32.MIN, i32.MAX, i32.MIN, i32.MAX)
+        }
+        let end = if to < self.change_seq { to } else { self.change_seq }
+        if end == since + 1u64 {
+            let ck = self.change_ring[usize.wrap(end & 255u64)]
+            let cx = i32.wrap(ck)
+            let cz = i32.wrap(ck >> 32)
+            return (ck, cx, cx, cz, cz)
+        }
+        var min_cx = i32.MAX
+        var max_cx = i32.MIN
+        var min_cz = i32.MAX
+        var max_cz = i32.MIN
+        var g = since + 1u64
+        while g <= end {
+            let ck = self.change_ring[usize.wrap(g & 255u64)]
+            let cx = i32.wrap(ck)
+            let cz = i32.wrap(ck >> 32)
+            if cx < min_cx { min_cx = cx }
+            if cx > max_cx { max_cx = cx }
+            if cz < min_cz { min_cz = cz }
+            if cz > max_cz { max_cz = cz }
+            g += 1u64
+        }
+        return (i64.MIN, min_cx, max_cx, min_cz, max_cz)
+    }
+
     /// Moves the view to `center`, `view` chunks wide, once the chunks that left it are dropped
     /// and before those that came into it are queued.
     pub fn move_to(mut self, center: ChunkPos, view: i32) {
+        let full_change = self.width == 0 or view != self.view
         if 2 * view + 3 > self.width {
             self.widen(2 * view + 3)
         }
@@ -373,6 +462,9 @@ impl ChunkSender {
         self.center_z = center.z
         self.view = view
         self.gen += 1
+        if full_change {
+            self.full_gen += 1
+        }
     }
 
     // Makes the square `width` chunks wide, keeping the chunks the client has, which are around
@@ -419,6 +511,7 @@ impl ChunkSender {
             self.from = k
         }
         self.gen += 1
+        self.note_chunk_change(pos.pack())
     }
 
     /// Queues every chunk of the view, which the client has none of, as a player joins or goes
@@ -427,6 +520,7 @@ impl ChunkSender {
         self.count += in_view_count(self.view)
         self.from = 0
         self.gen += 1
+        self.full_gen += 1
     }
 
     /// The chunk at `pos` is ready to send: where it's near the player, in the view and not sent,
@@ -590,6 +684,7 @@ impl ChunkSender {
         s.pending = LongOpenHashSet()
         s.repend(chunks)
         s.gen = self.gen + 1
+        s.full_gen = self.full_gen + 1
         return some(s)
     }
 
@@ -632,6 +727,26 @@ impl ChunkSender {
         return self.width > 0 and self.count == 0
     }
 
+    /// Fast in-place tick for `send_chunks` when no chunks are queued to send: performs the exact
+    /// same `parts` and `batch_quota` update as `next_batch_at` and returns `true`, or returns
+    /// `false` if any chunk may be sent.
+    pub fn idle_tick_no_chunks(mut self) -> bool {
+        if self.view <= VANILLA_VIEW {
+            if self.pending.len() != 0 {
+                return false
+            }
+        } else if self.count != 0 {
+            return false
+        }
+        self.parts = 0
+        if self.unacknowledged_batches < self.max_unacknowledged_batches {
+            let most = if self.desired_chunks_per_tick > 1.0 { self.desired_chunks_per_tick } else { 1.0 }
+            let quota = self.batch_quota + self.desired_chunks_per_tick
+            self.batch_quota = if quota < most { quota } else { most }
+        }
+        return true
+    }
+
     /// Whether the chunk at `pos` is in the view and the client hasn't it, so it's still to be
     /// sent.
     pub fn waiting(self, pos: ChunkPos) -> bool {
@@ -663,6 +778,7 @@ impl ChunkSender {
             if (self.sent[at / 64] & bit) != 0 {
                 self.sent[at / 64] &= ~bit
                 self.gen += 1
+                self.note_chunk_change(pos.pack())
                 return true
             }
         }
@@ -725,9 +841,11 @@ impl ChunkSender {
                         let near = abs(pos.x - center.x) <= NEAR and abs(pos.z - center.z) <= NEAR
                         match chunks.next(pos, near) {
                             Next.Send => {
+                                let pk = pos.pack()
                                 self.sent[place / 64] |= bit
                                 self.count -= 1
-                                _ = self.pending.remove(pos.pack())
+                                _ = self.pending.remove(pk)
+                                self.note_chunk_change(pk)
                                 out.push(pos)
                             },
                             Next.Skip => {
@@ -794,6 +912,7 @@ impl ChunkSender {
                     self.sent[word] |= bit
                     self.count -= 1
                     _ = self.pending.remove(k)
+                    self.note_chunk_change(k)
                     out.push(pos)
                 },
                 _ => {},

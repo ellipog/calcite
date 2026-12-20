@@ -160,7 +160,7 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 				</div>
 				<p className="flex flex-wrap items-center gap-x-6 gap-y-2 font-mono text-xs leading-none" aria-live="off">
 					<span>
-						{th} · {tpl(bc.nextFastest, { x: lead.toFixed(2) })}
+						{th} · {tpl(bc.nextFastest, { x: lead.toLocaleString(intl, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) })}
 					</span>
 					<span ref={clock} className="tabular-nums" />
 					<button type="button" className="link" onClick={() => setRun((r) => r + 1)}>

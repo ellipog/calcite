@@ -1,0 +1,2059 @@
+/// Pure-Calx SIMD surface span scanner, surface rule evaluator, and block flush kernels.
+module worldgen.material_fast
+
+import std.memory.{uninit}
+import worldgen.noise_simd.{floor_i32}
+import worldgen.terrain_fast.{aq_try_fast}
+
+const SURF_MAX_SPANS: i32 = 128
+
+const TH5: [u64; 5] = [16777216u64, 13421773u64, 10066330u64, 6710887u64, 3355444u64]
+
+struct SurfSpan {
+    run: i32
+    top: i32
+    bot: i32
+}
+
+struct SurfCtx {
+    r_op: *const u8
+    r_a: *const u32
+    r_b: *const u32
+    seq_kids: *const u32
+    c_op: *const u8
+    c_a: *const u32
+    c_i0: *const i32
+    c_i1: *const i32
+    c_l0: *const i64
+    c_l1: *const i64
+    c_d0: *const f64
+    c_d1: *const f64
+    biome_sets: *const u8
+    run_top: *const i32
+    run_ceil: *const i32
+    run_above: *const i32
+    run_water: *const i32
+    made: *u32
+    sec_grid: *const f32
+    prelim_grid: *const f32
+    t2d_ptrs: *const usize
+    col_biomes: *const i32
+    bx: i32
+    bz: i32
+    depth: i32
+    gx: i32
+    gz: i32
+    col_xz_idx: i32
+    prelim_idx: i32
+    base: i32
+    has_sec: bool
+    has_prelim: bool
+    bio_lo: i32
+    bio_hi: i32
+    req_y_io: *i32
+    pool: *SurfSpan
+    pool_top: i32
+    pool_cap: i32
+    xz_seed: u64
+    bands: *const u32
+    has_clay: bool
+    clay_offset: i32
+    bio_temp: *const f32
+    bio_frozen: *const u8
+    snow_y: i32
+    has_temp_v: bool
+    col_temp_v: f32
+    has_frozen: bool
+    col_frozen_warm: i32
+    uniq_biomes: [i32; 8]
+    n_uniq: i32
+    bio_covers_all: bool
+    ore_ptrs: *const usize
+    ore_meta: *const i32
+    nv_meta: *const i32
+}
+
+@inline
+fn sat_f64_i32(v: f64) -> i32 {
+    return i32.saturate(v)
+}
+
+@inline
+unsafe fn row_all_eq_u16(row: *const u16, val: u16) -> bool {
+    unsafe {
+        let v = u16x16.splat(val)
+        let vz = u16x16.splat(0u16)
+        var acc = vz
+        var k = 0usize
+        while k < 256usize {
+            let a = u16x16.load(row.add(k)) ^ v
+            let b = u16x16.load(row.add(k + 16usize)) ^ v
+            acc = acc | (a | b)
+            k += 32usize
+        }
+        return not acc.ne(vz).any()
+    }
+}
+
+@inline
+unsafe fn add_256_i32(dst: *i32, delta: i32) {
+    unsafe {
+        let vd = i32x8.splat(delta)
+        var k = 0usize
+        while k < 256usize {
+            let a = i32x8.load(dst.add(k)) + vd
+            let b = i32x8.load(dst.add(k + 8usize)) + vd
+            a.store(dst.add(k))
+            b.store(dst.add(k + 8usize))
+            k += 16usize
+        }
+    }
+}
+
+@inline
+unsafe fn emit_surface_span(
+    spans_out: *i32, count: mut i32, cap: i32,
+    col_head: *i32, col_tail: *i32, xz: usize,
+    top: i32, bot: i32, ceil_y: i32, above: i32, water: i32
+) -> bool {
+    let ri = count
+    if ri >= cap { return false }
+    count = ri + 1
+    unsafe {
+        let s = spans_out.add(usize.wrap(ri) * 6usize)
+        s.write_at(0usize, top)
+        s.write_at(1usize, bot)
+        s.write_at(2usize, ceil_y)
+        s.write_at(3usize, above)
+        s.write_at(4usize, water)
+        s.write_at(5usize, -1)
+        let tl = col_tail.read_at(xz)
+        if tl < 0 {
+            col_head.write_at(xz, ri)
+        } else {
+            spans_out.write_at(usize.wrap(tl) * 6usize + 5usize, ri)
+        }
+        col_tail.write_at(xz, ri)
+    }
+    return true
+}
+
+pub unsafe fn scan_surface_spans(
+    states_u16: *const u16, entries: *const u32,
+    air_mask: u32, fluid_mask: u32,
+    air_zero: i32, solid1: i32, def_s16: u16,
+    level_min: i32, noise_low: i32, max_block_y: i32, bottom_ceil: i32,
+    col_top_y: *const i32, min_col_top_y: i32,
+    col_head: *i32, spans_out: *i32, cap: i32
+) -> i32 {
+    var col_tail = [-1; 256]
+    var top_a = [i32.MIN; 256]
+    var tab_a = [0; 256]
+    var tw_a = [0; 256]
+    var ab_a = [0; 256]
+    var wat_a = [i32.MIN; 256]
+    unsafe {
+        for i in 0..256usize {
+            col_head.write_at(i, -1)
+        }
+        var count = 0
+        var open_count = 0
+        var y = max_block_y
+        while y >= noise_low {
+            let row = states_u16.add(usize.wrap(y - level_min) << 8usize)
+            let all_def = solid1 != 0 and y <= min_col_top_y and row_all_eq_u16(row, def_s16)
+            if all_def {
+                if open_count == 256 {
+                    var run = 1
+                    y -= 1
+                    while y >= noise_low {
+                        let nrow = states_u16.add(usize.wrap(y - level_min) << 8usize)
+                        if not row_all_eq_u16(nrow, def_s16) { break }
+                        run += 1
+                        y -= 1
+                    }
+                    add_256_i32(ab_a.as_mut_ptr(), run)
+                    continue
+                }
+                for xz in 0..256usize {
+                    let na = ab_a[xz] + 1
+                    ab_a[xz] = na
+                    if top_a[xz] == i32.MIN {
+                        top_a[xz] = y
+                        tab_a[xz] = na
+                        tw_a[xz] = wat_a[xz]
+                        open_count += 1
+                    }
+                }
+                y -= 1
+                continue
+            }
+            for xz in 0..256usize {
+                if y > col_top_y.read_at(xz) { continue }
+                let st16 = row.read_at(xz)
+                if solid1 != 0 and st16 == def_s16 {
+                    let na = ab_a[xz] + 1
+                    ab_a[xz] = na
+                    if top_a[xz] == i32.MIN {
+                        top_a[xz] = y
+                        tab_a[xz] = na
+                        tw_a[xz] = wat_a[xz]
+                        open_count += 1
+                    }
+                    continue
+                }
+                if air_zero != 0 and st16 == 0u16 {
+                    let t = top_a[xz]
+                    if t != i32.MIN {
+                        if not emit_surface_span(spans_out, mut count, cap, col_head, col_tail.as_mut_ptr(), xz, t, y + 1, y + 1, tab_a[xz], tw_a[xz]) { return -1 }
+                        top_a[xz] = i32.MIN
+                        open_count -= 1
+                    }
+                    ab_a[xz] = 0
+                    wat_a[xz] = i32.MIN
+                    continue
+                }
+                let flags = entries.read_at(usize(st16))
+                if (flags & air_mask) != 0u32 {
+                    let t = top_a[xz]
+                    if t != i32.MIN {
+                        if not emit_surface_span(spans_out, mut count, cap, col_head, col_tail.as_mut_ptr(), xz, t, y + 1, y + 1, tab_a[xz], tw_a[xz]) { return -1 }
+                        top_a[xz] = i32.MIN
+                        open_count -= 1
+                    }
+                    ab_a[xz] = 0
+                    wat_a[xz] = i32.MIN
+                } else if (flags & fluid_mask) != 0u32 {
+                    let t = top_a[xz]
+                    if t != i32.MIN {
+                        if not emit_surface_span(spans_out, mut count, cap, col_head, col_tail.as_mut_ptr(), xz, t, y + 1, y + 1, tab_a[xz], tw_a[xz]) { return -1 }
+                        top_a[xz] = i32.MIN
+                        open_count -= 1
+                    }
+                    if wat_a[xz] == i32.MIN { wat_a[xz] = y + 1 }
+                } else {
+                    let na = ab_a[xz] + 1
+                    ab_a[xz] = na
+                    if top_a[xz] == i32.MIN {
+                        top_a[xz] = y
+                        tab_a[xz] = na
+                        tw_a[xz] = wat_a[xz]
+                        open_count += 1
+                    }
+                }
+            }
+            y -= 1
+        }
+        for xz in 0..256usize {
+            let t = top_a[xz]
+            if t != i32.MIN {
+                if not emit_surface_span(spans_out, mut count, cap, col_head, col_tail.as_mut_ptr(), xz, t, noise_low, bottom_ceil, tab_a[xz], tw_a[xz]) { return -1 }
+            }
+        }
+        return count
+    }
+}
+
+@inline
+unsafe fn fill_none_u32(dst: *u32, cnt: usize) {
+    unsafe {
+        let v = u32x8.splat(0xFFFFFFFFu32)
+        var i = 0usize
+        while i + 8usize <= cnt {
+            v.store(dst.add(i))
+            i += 8usize
+        }
+        while i < cnt {
+            dst.write_at(i, 0xFFFFFFFFu32)
+            i += 1usize
+        }
+    }
+}
+
+pub unsafe fn flush_surface_col(
+    states: *u16, made: *u32, entries: *const u32, fluid_flag: u32,
+    run_tops: *const i32, run_bots: *const i32, nruns: usize,
+    level_min: i32, w_low: i32, w_high: i32, col_xz: usize,
+    air16: u16, skip_st: u32, has_fluid: i32, marks_out: *i32
+) -> i32 {
+    unsafe {
+        var nmarks = 0
+        for r in 0..nruns {
+            let top_y = run_tops.read_at(r)
+            let bot_y = run_bots.read_at(r)
+            let fast_lo = if bot_y > w_low { bot_y } else { w_low }
+            let fast_hi = if top_y < w_high { top_y } else { w_high }
+            if fast_hi >= fast_lo {
+                if has_fluid == 0 {
+                    var at_y = fast_lo
+                    while at_y <= fast_hi {
+                        let at = usize.wrap(at_y - level_min)
+                        let st = made.read_at(at)
+                        if st != skip_st {
+                            states.write_at((at << 8usize) | col_xz, if st != 0xFFFFFFFFu32 { u16.wrap(st) } else { air16 })
+                        }
+                        at_y += 1
+                    }
+                } else {
+                    var at_y = fast_hi
+                    while at_y >= fast_lo {
+                        let at = usize.wrap(at_y - level_min)
+                        let st = made.read_at(at)
+                        if st != skip_st {
+                            if st != 0xFFFFFFFFu32 {
+                                states.write_at((at << 8usize) | col_xz, u16.wrap(st))
+                                if (entries.read_at(usize(st)) & fluid_flag) != 0u32 {
+                                    marks_out.write_at(usize.wrap(nmarks), at_y)
+                                    nmarks += 1
+                                }
+                            } else {
+                                states.write_at((at << 8usize) | col_xz, air16)
+                            }
+                        }
+                        at_y -= 1
+                    }
+                }
+            }
+            if top_y >= bot_y {
+                let b_at = usize.wrap(bot_y - level_min)
+                let cnt = usize.wrap(top_y - bot_y + 1)
+                fill_none_u32(made.add(b_at), cnt)
+            }
+        }
+        return nmarks
+    }
+}
+
+pub unsafe fn flush_surface_span_no_carve(
+    states: *u16, made: *u32, entries: *const u32, fluid_flag: u32,
+    level_min: i32, hi_y: i32, lo_y: i32, col_xz: usize,
+    air16: u16, skip_st: u32, has_fluid: i32, marks_out: *i32, nmarks_io: *i32
+) {
+    if hi_y < lo_y { return }
+    unsafe {
+        if has_fluid == 0 {
+            var at_y = lo_y
+            while at_y <= hi_y {
+                let at = usize.wrap(at_y - level_min)
+                let st = made.read_at(at)
+                if st != skip_st {
+                    states.write_at((at << 8usize) | col_xz, if st != 0xFFFFFFFFu32 { u16.wrap(st) } else { air16 })
+                }
+                at_y += 1
+            }
+        } else {
+            var nm = nmarks_io.read_at(0usize)
+            var at_y = hi_y
+            while at_y >= lo_y {
+                let at = usize.wrap(at_y - level_min)
+                let st = made.read_at(at)
+                if st != skip_st {
+                    if st != 0xFFFFFFFFu32 {
+                        states.write_at((at << 8usize) | col_xz, u16.wrap(st))
+                        if (entries.read_at(usize(st)) & fluid_flag) != 0u32 {
+                            marks_out.write_at(usize.wrap(nm), at_y)
+                            nm += 1
+                        }
+                    } else {
+                        states.write_at((at << 8usize) | col_xz, air16)
+                    }
+                }
+                at_y -= 1
+            }
+            nmarks_io.write_at(0usize, nm)
+        }
+        let b_at = usize.wrap(lo_y - level_min)
+        let cnt = usize.wrap(hi_y - lo_y + 1)
+        fill_none_u32(made.add(b_at), cnt)
+    }
+}
+
+pub unsafe fn flush_surface_span_carved(
+    states: *u16, made: *u32, entries: *const u32, state_blocks: *const u32,
+    fluid_flag: u32,
+    level_min: i32, hi_y: i32, lo_y: i32, col_xz: usize,
+    air16: u16, skip_st: u32, has_fluid: i32,
+    carve_word: u64, carve_min_y: i32,
+    uncarvable: *const u32, n_uncarvable: usize,
+    dirt_block: u32, has_root: i32, solid_base: i32, carved_top_io: *i32,
+    marks_out: *i32, nmarks_io: *i32, paused_block_out: *u32,
+    has_aq_fast: i32, bx: i32, bz: i32,
+    aq_enabled: i32, aq_skip_above: i32, aq_pure: i32,
+    sea_level: i32, lava: u32, default_fluid: u32, fluid_water: i32, lava_guard: i32,
+    min_gx: i32, min_gy: i32, min_gz: i32, size_x: i32, size_y: i32, size_z: i32,
+    band_state: *const u8, band_level: *const i32, band_fluid: *const u32
+) -> i32 {
+    unsafe {
+        var nm = nmarks_io.read_at(0usize)
+        var ct = carved_top_io.read_at(0usize)
+        var at_y = hi_y
+        while at_y >= lo_y {
+            let at = usize.wrap(at_y - level_min)
+            let block = made.read_at(at)
+            made.write_at(at, 0xFFFFFFFFu32)
+            var carved = false
+            if carve_word != 0u64 {
+                let rb = at_y - carve_min_y
+                carved = ((carve_word >> u64.wrap(rb & 63)) & 1u64) != 0u64
+            }
+            if carved {
+                var uncarv = false
+                if block != 0xFFFFFFFFu32 {
+                    let bid = state_blocks.read_at(usize(block))
+                    for k in 0..n_uncarvable {
+                        if uncarvable.read_at(k) == bid { uncarv = true; break }
+                    }
+                }
+                if not uncarv {
+                    if has_aq_fast != 0 {
+                        let (fast_ok, aq_st) = aq_try_fast(
+                            bx, at_y, bz, aq_enabled, aq_skip_above, aq_pure,
+                            sea_level, lava, default_fluid, fluid_water, lava_guard,
+                            min_gx, min_gy, min_gz, size_x, size_y, size_z,
+                            band_state, band_level, band_fluid
+                        )
+                        if fast_ok {
+                            if solid_base - at_y == 1 { ct = 1 }
+                            states.write_at((at << 8usize) | col_xz, u16.wrap(aq_st))
+                            at_y -= 1
+                            continue
+                        }
+                    }
+                    nmarks_io.write_at(0usize, nm)
+                    carved_top_io.write_at(0usize, ct)
+                    paused_block_out.write_at(0usize, block)
+                    return at_y
+                }
+            }
+            if ct != 0 {
+                if block != 0xFFFFFFFFu32 and state_blocks.read_at(usize(block)) == dirt_block and has_root != 0 {
+                    nmarks_io.write_at(0usize, nm)
+                    carved_top_io.write_at(0usize, ct)
+                    paused_block_out.write_at(0usize, block)
+                    return at_y
+                }
+                ct = 0
+            }
+            if block != skip_st {
+                let idx = (at << 8usize) | col_xz
+                if block != 0xFFFFFFFFu32 {
+                    states.write_at(idx, u16.wrap(block))
+                    if has_fluid != 0 and (entries.read_at(usize(block)) & fluid_flag) != 0u32 {
+                        marks_out.write_at(usize.wrap(nm), at_y)
+                        nm += 1
+                    }
+                } else {
+                    states.write_at(idx, air16)
+                }
+            }
+            at_y -= 1
+        }
+        nmarks_io.write_at(0usize, nm)
+        carved_top_io.write_at(0usize, ct)
+        return lo_y - 1
+    }
+}
+
+@inline
+fn surf_lcg_next(seed: mut u64, bits: i32) -> i32 {
+    seed = seed.wrapping_mul(25214903917u64).wrapping_add(11u64) & 281474976710655u64
+    return i32.wrap(seed >> u64.wrap(48 - bits))
+}
+
+@inline
+fn surf_lcg_float(seed: mut u64) -> f32 {
+    return f32.nearest(surf_lcg_next(mut seed, 24)) * 5.9604645e-8f32
+}
+
+@inline
+fn surf_pos_seed_xz(xz_seed: u64, y: i32) -> i64 {
+    let s0 = xz_seed ^ u64.wrap(i64(y))
+    let s1 = s0.wrapping_mul(s0).wrapping_mul(42317861u64).wrapping_add(s0.wrapping_mul(11u64))
+    return i64.wrap(s1) >> 16
+}
+
+@inline
+fn surf_rotl64(x: u64, k: u64) -> u64 {
+    return (x << k) | (x >> (64u64 - k))
+}
+
+@inline
+fn surf_gradient_holds_pt(is_xoro: bool, lo: i64, hi: i64, xz_seed: u64, y: i32, t: i32, f: i32) -> bool {
+    if is_xoro {
+        let span_i = f - t
+        var s1 = u64.wrap(hi)
+        if s1 != 0u64 and (span_i == 8 or span_i == 5 or span_i == 4) {
+            let s0 = u64.wrap(surf_pos_seed_xz(xz_seed, y) ^ lo)
+            let bits24 = surf_rotl64(s0.wrapping_add(s1), 17u64).wrapping_add(s0) >> 40u64
+            if span_i == 8 { return bits24 < (u64.wrap(f - y) << 21u64) }
+            if span_i == 4 { return bits24 < (u64.wrap(f - y) << 22u64) }
+            let off = y - t
+            return off >= 0 and off < 5 and bits24 < TH5[usize.wrap(off)]
+        }
+        var s0 = u64.wrap(surf_pos_seed_xz(xz_seed, y) ^ lo)
+        if (s0 | s1) == 0u64 { s0 = 0x9E3779B97F4A7C15u64; s1 = 0x6A09E667F3BCC909u64 }
+        let bits24 = surf_rotl64(s0.wrapping_add(s1), 17u64).wrapping_add(s0) >> 40u64
+        let rf = f32.nearest(u32.wrap(bits24)) * 5.9604645e-8f32
+        let ft = f64(t)
+        let span = f64(f) - ft
+        let prob = 1.0 + ((f64(y) - ft) / span) * (0.0 - 1.0)
+        return f64(rf) < prob
+    } else {
+        var seed = (u64.wrap(surf_pos_seed_xz(xz_seed, y) ^ lo) ^ 25214903917u64) & 281474976710655u64
+        let rf = surf_lcg_float(mut seed)
+        let ft = f64(t)
+        let span = f64(f) - ft
+        let prob = 1.0 + ((f64(y) - ft) / span) * (0.0 - 1.0)
+        return f64(rf) < prob
+    }
+}
+
+@inline
+unsafe fn surf_fill_u32(made: *u32, base: i32, bot: i32, top: i32, state: u32) {
+    unsafe {
+        let dst = made.add(usize.wrap(bot - base))
+        let cnt = usize.wrap(top - bot + 1)
+        var i = 0usize
+        if cnt >= 4usize {
+            let vs = u32x4.splat(state)
+            while i + 4usize <= cnt {
+                vs.store(dst.add(i))
+                i += 4usize
+            }
+        }
+        while i < cnt {
+            dst.write_at(i, state)
+            i += 1usize
+        }
+    }
+}
+
+unsafe fn surf_uniform(sc: SurfCtx, ci: u32) -> i32 {
+    unsafe {
+        let cu = usize(ci)
+        let op = sc.c_op.read_at(cu)
+        if op == 0u8 { return if sc.depth <= 0 { 1 } else { 0 } }
+        if op == 1u8 { return if sc.gx <= -4 or sc.gz >= 4 { 1 } else { 0 } }
+        if op == 2u8 {
+            let v = surf_uniform(sc, sc.c_a.read_at(cu))
+            if v < 0 { return v }
+            return if v == 1 { 0 } else if v == 0 { 1 } else { 2 }
+        }
+        if op == 7u8 {
+            let gi = sc.c_a.read_at(cu)
+            let ptr = sc.t2d_ptrs.read_at(usize(gi))
+            if ptr == 0usize { return -(100 + i32.wrap(gi)) }
+            let v = f64(ptr.to_ptr<f32>().read_at(usize.wrap(sc.col_xz_idx)))
+            return if v >= sc.c_d0.read_at(cu) and v <= sc.c_d1.read_at(cu) { 1 } else { 0 }
+        }
+        return 2
+    }
+}
+
+@inline
+unsafe fn surf_ore_any_pos(p: *const f32, n: i32) -> bool {
+    unsafe {
+        let vz = f32x8.splat(0.0f32)
+        var vm0 = vz
+        var vm1 = vz
+        var i = 0
+        while i + 16 <= n {
+            vm0 = f32x8.load(p.add(usize.wrap(i))).fast_max(vm0)
+            vm1 = f32x8.load(p.add(usize.wrap(i + 8))).fast_max(vm1)
+            i += 16
+        }
+        if i + 8 <= n {
+            vm0 = f32x8.load(p.add(usize.wrap(i))).fast_max(vm0)
+            i += 8
+        }
+        vm0 = vm0.fast_max(vm1)
+        if vm0.gt(vz).any() { return true }
+        while i < n {
+            if p.read_at(usize.wrap(i)) > 0.0f32 { return true }
+            i += 1
+        }
+        return false
+    }
+}
+
+@inline
+unsafe fn surf_push_span(dst: *SurfSpan, cnt: mut i32, run: i32, top: i32, bot: i32) -> bool {
+    if cnt >= SURF_MAX_SPANS { return false }
+    unsafe {
+        dst.write_at(usize.wrap(cnt), SurfSpan { run: run, top: top, bot: bot })
+    }
+    cnt += 1
+    return true
+}
+
+unsafe fn surf_split(
+    sc: SurfCtx, ci: u32,
+    spans: *const SurfSpan, n_spans: i32,
+    yes: *SurfSpan, n_yes: mut i32,
+    no: *SurfSpan, n_no: mut i32
+) -> i32 {
+    unsafe {
+        let cu = usize(ci)
+        let cop = sc.c_op.read_at(cu)
+        if cop == 0u8 {
+            let h = sc.depth <= 0
+            if h {
+                if n_yes + n_spans > SURF_MAX_SPANS { return -4 }
+                yes.add(usize.wrap(n_yes)).copy_from(spans, usize.wrap(n_spans))
+                n_yes += n_spans
+            } else {
+                if n_no + n_spans > SURF_MAX_SPANS { return -4 }
+                no.add(usize.wrap(n_no)).copy_from(spans, usize.wrap(n_spans))
+                n_no += n_spans
+            }
+            return 0
+        }
+        if cop == 1u8 {
+            let h = sc.gx <= -4 or sc.gz >= 4
+            if h {
+                if n_yes + n_spans > SURF_MAX_SPANS { return -4 }
+                yes.add(usize.wrap(n_yes)).copy_from(spans, usize.wrap(n_spans))
+                n_yes += n_spans
+            } else {
+                if n_no + n_spans > SURF_MAX_SPANS { return -4 }
+                no.add(usize.wrap(n_no)).copy_from(spans, usize.wrap(n_spans))
+                n_no += n_spans
+            }
+            return 0
+        }
+        if cop == 2u8 {
+            return surf_split(sc, sc.c_a.read_at(cu), spans, n_spans, no, mut n_no, yes, mut n_yes)
+        }
+        if cop == 3u8 {
+            let level = sc.c_i0.read_at(cu) + sc.depth * sc.c_i1.read_at(cu)
+            let add = sc.c_a.read_at(cu) != 0u32
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                if add {
+                    let ru = usize.wrap(sp.run)
+                    if sc.run_top.read_at(ru) + sc.run_above.read_at(ru) >= level {
+                        if not surf_push_span(yes, mut n_yes, sp.run, sp.top, sp.bot) { return -4 }
+                    } else {
+                        if not surf_push_span(no, mut n_no, sp.run, sp.top, sp.bot) { return -4 }
+                    }
+                } else {
+                    let hb = if sp.bot > level { sp.bot } else { level }
+                    if sp.top >= hb { if not surf_push_span(yes, mut n_yes, sp.run, sp.top, hb) { return -4 } }
+                    let ft = if sp.top < level - 1 { sp.top } else { level - 1 }
+                    if ft >= sp.bot { if not surf_push_span(no, mut n_no, sp.run, ft, sp.bot) { return -4 } }
+                }
+            }
+            return 0
+        }
+        if cop == 4u8 {
+            let off = sc.c_i0.read_at(cu)
+            let mult = sc.c_i1.read_at(cu)
+            let add = sc.c_a.read_at(cu) != 0u32
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let ru = usize.wrap(sp.run)
+                let w = sc.run_water.read_at(ru)
+                if w == i32.MIN {
+                    if not surf_push_span(yes, mut n_yes, sp.run, sp.top, sp.bot) { return -4 }
+                } else {
+                    let level = w + off + sc.depth * mult
+                    if add {
+                        if sc.run_top.read_at(ru) + sc.run_above.read_at(ru) >= level {
+                            if not surf_push_span(yes, mut n_yes, sp.run, sp.top, sp.bot) { return -4 }
+                        } else {
+                            if not surf_push_span(no, mut n_no, sp.run, sp.top, sp.bot) { return -4 }
+                        }
+                    } else {
+                        let hb = if sp.bot > level { sp.bot } else { level }
+                        if sp.top >= hb { if not surf_push_span(yes, mut n_yes, sp.run, sp.top, hb) { return -4 } }
+                        let ft = if sp.top < level - 1 { sp.top } else { level - 1 }
+                        if ft >= sp.bot { if not surf_push_span(no, mut n_no, sp.run, ft, sp.bot) { return -4 } }
+                    }
+                }
+            }
+            return 0
+        }
+        if cop == 5u8 {
+            let off = sc.c_i0.read_at(cu)
+            let range = sc.c_i1.read_at(cu)
+            let ca = sc.c_a.read_at(cu)
+            let add = (ca & 1u32) != 0u32
+            let ceil_f = (ca & 2u32) != 0u32
+            var extra = 0
+            if range != 0 {
+                if not sc.has_sec { return -2 }
+                let v = f64(sc.sec_grid.read_at(usize.wrap(sc.col_xz_idx)))
+                extra = sat_f64_i32(0.0 + ((v - -1.0) / (1.0 - -1.0)) * (f64(range) - 0.0))
+            }
+            let most = 1 + off + (if add { sc.depth } else { 0 }) + extra
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let ru = usize.wrap(sp.run)
+                if ceil_f {
+                    let cut = sc.run_ceil.read_at(ru) + most
+                    let ht = if sp.top < cut - 1 { sp.top } else { cut - 1 }
+                    if ht >= sp.bot { if not surf_push_span(yes, mut n_yes, sp.run, ht, sp.bot) { return -4 } }
+                    let fb = if sp.bot > cut { sp.bot } else { cut }
+                    if sp.top >= fb { if not surf_push_span(no, mut n_no, sp.run, sp.top, fb) { return -4 } }
+                } else {
+                    let cut = sc.run_top.read_at(ru) + sc.run_above.read_at(ru) - most
+                    let hb = if sp.bot > cut { sp.bot } else { cut }
+                    if sp.top >= hb { if not surf_push_span(yes, mut n_yes, sp.run, sp.top, hb) { return -4 } }
+                    let ft = if sp.top < cut - 1 { sp.top } else { cut - 1 }
+                    if ft >= sp.bot { if not surf_push_span(no, mut n_no, sp.run, ft, sp.bot) { return -4 } }
+                }
+            }
+            return 0
+        }
+        if cop == 6u8 {
+            let is_xoro = sc.c_a.read_at(cu) != 0u32
+            let t = sc.c_i0.read_at(cu)
+            let f = sc.c_i1.read_at(cu)
+            let lo = sc.c_l0.read_at(cu)
+            let hi = sc.c_l1.read_at(cu)
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let ht = if sp.top < t { sp.top } else { t }
+                if ht >= sp.bot { if not surf_push_span(yes, mut n_yes, sp.run, ht, sp.bot) { return -4 } }
+                let t1 = t + 1
+                let tf = if t1 > f { t1 } else { f }
+                let fb = if sp.bot > tf { sp.bot } else { tf }
+                if sp.top >= fb { if not surf_push_span(no, mut n_no, sp.run, sp.top, fb) { return -4 } }
+                let high = if sp.top < f - 1 { sp.top } else { f - 1 }
+                let low = if sp.bot > t1 { sp.bot } else { t1 }
+                if high >= low {
+                    var start = high
+                    var held = surf_gradient_holds_pt(is_xoro, lo, hi, sc.xz_seed, high, t, f)
+                    var y = high - 1
+                    while y >= low {
+                        let h = surf_gradient_holds_pt(is_xoro, lo, hi, sc.xz_seed, y, t, f)
+                        if h != held {
+                            if held {
+                                if not surf_push_span(yes, mut n_yes, sp.run, start, y + 1) { return -4 }
+                            } else {
+                                if not surf_push_span(no, mut n_no, sp.run, start, y + 1) { return -4 }
+                            }
+                            start = y
+                            held = h
+                        }
+                        y -= 1
+                    }
+                    if held {
+                        if not surf_push_span(yes, mut n_yes, sp.run, start, low) { return -4 }
+                    } else {
+                        if not surf_push_span(no, mut n_no, sp.run, start, low) { return -4 }
+                    }
+                }
+            }
+            return 0
+        }
+        if cop == 7u8 {
+            let gi = sc.c_a.read_at(cu)
+            let ptr = sc.t2d_ptrs.read_at(usize(gi))
+            if ptr == 0usize { return -(100 + i32.wrap(gi)) }
+            let v = f64(ptr.to_ptr<f32>().read_at(usize.wrap(sc.col_xz_idx)))
+            let h = v >= sc.c_d0.read_at(cu) and v <= sc.c_d1.read_at(cu)
+            if h {
+                if n_yes + n_spans > SURF_MAX_SPANS { return -4 }
+                yes.add(usize.wrap(n_yes)).copy_from(spans, usize.wrap(n_spans))
+                n_yes += n_spans
+            } else {
+                if n_no + n_spans > SURF_MAX_SPANS { return -4 }
+                no.add(usize.wrap(n_no)).copy_from(spans, usize.wrap(n_spans))
+                n_no += n_spans
+            }
+            return 0
+        }
+        if cop == 8u8 {
+            if not sc.has_prelim { return -1 }
+            let level = floor_i32(f64(sc.prelim_grid.read_at(usize.wrap(sc.prelim_idx)))) + sc.depth - 8
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let hb = if sp.bot > level { sp.bot } else { level }
+                if sp.top >= hb { if not surf_push_span(yes, mut n_yes, sp.run, sp.top, hb) { return -4 } }
+                let ft = if sp.top < level - 1 { sp.top } else { level - 1 }
+                if ft >= sp.bot { if not surf_push_span(no, mut n_no, sp.run, ft, sp.bot) { return -4 } }
+            }
+            return 0
+        }
+        if cop == 9u8 {
+            var rlo = i32.MAX
+            var rhi = i32.MIN
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                if sp.bot < rlo { rlo = sp.bot }
+                if sp.top > rhi { rhi = sp.top }
+            }
+            if rlo < sc.bio_lo or rhi > sc.bio_hi {
+                sc.req_y_io.write_at(0usize, if sc.bio_lo <= sc.bio_hi and sc.bio_lo < rlo { sc.bio_lo } else { rlo })
+                sc.req_y_io.write_at(1usize, if sc.bio_lo <= sc.bio_hi and sc.bio_hi > rhi { sc.bio_hi } else { rhi })
+                return -3
+            }
+            let bset = sc.biome_sets.add(usize(sc.c_a.read_at(cu)))
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                var start = sp.top
+                var held = bset.read_at(usize.wrap(sc.col_biomes.read_at(usize.wrap(sp.top - sc.base)))) != 0u8
+                var y = sp.top - 1
+                while y >= sp.bot {
+                    let h = bset.read_at(usize.wrap(sc.col_biomes.read_at(usize.wrap(y - sc.base)))) != 0u8
+                    if h != held {
+                        if held {
+                            if not surf_push_span(yes, mut n_yes, sp.run, start, y + 1) { return -4 }
+                        } else {
+                            if not surf_push_span(no, mut n_no, sp.run, start, y + 1) { return -4 }
+                        }
+                        start = y
+                        held = h
+                    }
+                    y -= 1
+                }
+                if held {
+                    if not surf_push_span(yes, mut n_yes, sp.run, start, sp.bot) { return -4 }
+                } else {
+                    if not surf_push_span(no, mut n_no, sp.run, start, sp.bot) { return -4 }
+                }
+            }
+            return 0
+        }
+        if cop == 10u8 {
+            var rlo = i32.MAX
+            var rhi = i32.MIN
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                if sp.bot < rlo { rlo = sp.bot }
+                if sp.top > rhi { rhi = sp.top }
+            }
+            if rlo < sc.bio_lo or rhi > sc.bio_hi {
+                sc.req_y_io.write_at(0usize, if sc.bio_lo <= sc.bio_hi and sc.bio_lo < rlo { sc.bio_lo } else { rlo })
+                sc.req_y_io.write_at(1usize, if sc.bio_lo <= sc.bio_hi and sc.bio_hi > rhi { sc.bio_hi } else { rhi })
+                return -3
+            }
+            if rhi > sc.snow_y and not sc.has_temp_v { return -6 }
+            let snow_y = sc.snow_y
+            let snow_f = f32.nearest(snow_y)
+            let tv = sc.col_temp_v
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                var start = sp.top
+                let b0 = usize.wrap(sc.col_biomes.read_at(usize.wrap(sp.top - sc.base)))
+                var t0 = sc.bio_temp.read_at(b0)
+                if sc.bio_frozen.read_at(b0) != 0u8 {
+                    if not sc.has_frozen { return -7 }
+                    if sc.col_frozen_warm != 0 { t0 = 0.2f32 }
+                }
+                if sp.top > snow_y { t0 = t0 - ((tv + f32.nearest(sp.top) - snow_f) * 0.05f32) / 40.0f32 }
+                var held = not (t0 >= 0.15f32)
+                var y = sp.top - 1
+                while y >= sp.bot {
+                    let b = usize.wrap(sc.col_biomes.read_at(usize.wrap(y - sc.base)))
+                    var t = sc.bio_temp.read_at(b)
+                    if sc.bio_frozen.read_at(b) != 0u8 {
+                        if not sc.has_frozen { return -7 }
+                        if sc.col_frozen_warm != 0 { t = 0.2f32 }
+                    }
+                    if y > snow_y { t = t - ((tv + f32.nearest(y) - snow_f) * 0.05f32) / 40.0f32 }
+                    let h = not (t >= 0.15f32)
+                    if h != held {
+                        if held {
+                            if not surf_push_span(yes, mut n_yes, sp.run, start, y + 1) { return -4 }
+                        } else {
+                            if not surf_push_span(no, mut n_no, sp.run, start, y + 1) { return -4 }
+                        }
+                        start = y
+                        held = h
+                    }
+                    y -= 1
+                }
+                if held {
+                    if not surf_push_span(yes, mut n_yes, sp.run, start, sp.bot) { return -4 }
+                } else {
+                    if not surf_push_span(no, mut n_no, sp.run, start, sp.bot) { return -4 }
+                }
+            }
+            return 0
+        }
+        return -4
+    }
+}
+
+@noinline
+unsafe fn surf_apply_bands(sc: SurfCtx, spans: *SurfSpan, n_spans: mut i32) -> i32 {
+    if not sc.has_clay { return -5 }
+    unsafe {
+        let off = sc.clay_offset
+        for i in 0..usize.wrap(n_spans) {
+            let sp = spans.read_at(i)
+            if sp.bot + off + 192 < 0 { return -4 }
+            var y = sp.top
+            while y >= sp.bot {
+                let bi = (y + off + 192) % 192
+                sc.made.write_at(usize.wrap(y - sc.base), sc.bands.read_at(usize.wrap(bi)))
+                y -= 1
+            }
+        }
+        n_spans = 0
+        return 0
+    }
+}
+
+@noinline
+unsafe fn surf_apply_ore(sc: SurfCtx, k: u32, spans: *SurfSpan, n_spans: i32) -> i32 {
+    unsafe {
+        let nv = sc.nv_meta
+        let rx = sc.bx - nv.read_at(0usize)
+        let rz = sc.bz - nv.read_at(2usize)
+        if nv.read_at(6usize) == 0 or rx < 0 or rz < 0 or rx >= nv.read_at(3usize) or rz >= nv.read_at(5usize) { return -4 }
+        let nv_y0 = nv.read_at(1usize)
+        let nv_y1 = nv_y0 + nv.read_at(4usize)
+        for i in 0..usize.wrap(n_spans) {
+            let sp = spans.read_at(i)
+            if sp.bot < nv_y0 or sp.top >= nv_y1 { return -4 }
+        }
+        let om = sc.ore_meta.add(usize(k) * 8usize)
+        if om.read_at(0usize) == 0 { return 0 }
+        let pv_y0 = om.read_at(2usize)
+        let pv_sy = om.read_at(5usize)
+        let pv_y1 = pv_y0 + pv_sy
+        let prx = sc.bx - om.read_at(1usize)
+        let prz = sc.bz - om.read_at(3usize)
+        if prx < 0 or prz < 0 or prx >= om.read_at(4usize) or prz >= om.read_at(6usize) { return 0 }
+        let dv = sc.ore_ptrs.read_at(usize(k)).to_ptr<f32>()
+        let col_dv = dv.add((usize.wrap(prz) * usize.wrap(om.read_at(4usize)) + usize.wrap(prx)) * usize.wrap(pv_sy))
+        for i in 0..usize.wrap(n_spans) {
+            let sp = spans.read_at(i)
+            let top = if sp.top < pv_y1 - 1 { sp.top } else { pv_y1 - 1 }
+            let bot = if sp.bot > pv_y0 { sp.bot } else { pv_y0 }
+            if top >= bot and surf_ore_any_pos(col_dv.add(usize.wrap(bot - pv_y0)), top - bot + 1) { return -4 }
+        }
+        return 0
+    }
+}
+
+@inline
+unsafe fn surf_apply_if_block(sc: SurfCtx, ci: u32, cop: u8, state: u32, spans: *SurfSpan, n_spans: mut i32) -> i32 {
+    unsafe {
+        let pmark = sc.pool_top
+        if pmark + SURF_MAX_SPANS > sc.pool_cap { return -4 }
+        let fail_buf = sc.pool.add(usize.wrap(pmark))
+        var n_fail = 0
+        let cu = usize(ci)
+        if cop == 6u8 {
+            let is_xoro = sc.c_a.read_at(cu) != 0u32
+            let t = sc.c_i0.read_at(cu)
+            let f = sc.c_i1.read_at(cu)
+            let lo = sc.c_l0.read_at(cu)
+            let hi = sc.c_l1.read_at(cu)
+            let t1 = t + 1
+            let tf = if t1 > f { t1 } else { f }
+            let span_i = f - t
+            let s1 = u64.wrap(hi)
+            let fast_xoro_span = if is_xoro and s1 != 0u64 and (span_i == 8 or span_i == 5 or span_i == 4) { span_i } else { 0 }
+            let made = sc.made
+            let base = sc.base
+            let xz_seed = sc.xz_seed
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let ht = if sp.top < t { sp.top } else { t }
+                if ht >= sp.bot { surf_fill_u32(made, base, sp.bot, ht, state) }
+                let fb = if sp.bot > tf { sp.bot } else { tf }
+                if sp.top >= fb { if not surf_push_span(fail_buf, mut n_fail, sp.run, sp.top, fb) { return -4 } }
+                let high = if sp.top < f - 1 { sp.top } else { f - 1 }
+                let low = if sp.bot > t1 { sp.bot } else { t1 }
+                if high >= low {
+                    var fstart = i32.MIN
+                    if fast_xoro_span == 8 {
+                        var y = high
+                        while y >= low {
+                            let s0 = u64.wrap(surf_pos_seed_xz(xz_seed, y) ^ lo)
+                            let bits24 = surf_rotl64(s0.wrapping_add(s1), 17u64).wrapping_add(s0) >> 40u64
+                            if bits24 < (u64.wrap(f - y) << 21u64) {
+                                made.write_at(usize.wrap(y - base), state)
+                                if fstart != i32.MIN {
+                                    if not surf_push_span(fail_buf, mut n_fail, sp.run, fstart, y + 1) { return -4 }
+                                    fstart = i32.MIN
+                                }
+                            } else if fstart == i32.MIN {
+                                fstart = y
+                            }
+                            y -= 1
+                        }
+                    } else if fast_xoro_span == 5 {
+                        var y = high
+                        while y >= low {
+                            let s0 = u64.wrap(surf_pos_seed_xz(xz_seed, y) ^ lo)
+                            let bits24 = surf_rotl64(s0.wrapping_add(s1), 17u64).wrapping_add(s0) >> 40u64
+                            let off = y - t
+                            if off >= 0 and off < 5 and bits24 < TH5[usize.wrap(off)] {
+                                made.write_at(usize.wrap(y - base), state)
+                                if fstart != i32.MIN {
+                                    if not surf_push_span(fail_buf, mut n_fail, sp.run, fstart, y + 1) { return -4 }
+                                    fstart = i32.MIN
+                                }
+                            } else if fstart == i32.MIN {
+                                fstart = y
+                            }
+                            y -= 1
+                        }
+                    } else if is_xoro and s1 != 0u64 {
+                        let ft = f64(t)
+                        let span = f64(f) - ft
+                        var y = high
+                        while y >= low {
+                            let s0 = u64.wrap(surf_pos_seed_xz(xz_seed, y) ^ lo)
+                            let bits24 = surf_rotl64(s0.wrapping_add(s1), 17u64).wrapping_add(s0) >> 40u64
+                            let rf = f32.nearest(u32.wrap(bits24)) * 5.9604645e-8f32
+                            let prob = 1.0 + ((f64(y) - ft) / span) * (0.0 - 1.0)
+                            if f64(rf) < prob {
+                                made.write_at(usize.wrap(y - base), state)
+                                if fstart != i32.MIN {
+                                    if not surf_push_span(fail_buf, mut n_fail, sp.run, fstart, y + 1) { return -4 }
+                                    fstart = i32.MIN
+                                }
+                            } else if fstart == i32.MIN {
+                                fstart = y
+                            }
+                            y -= 1
+                        }
+                    } else {
+                        var y = high
+                        while y >= low {
+                            if surf_gradient_holds_pt(is_xoro, lo, hi, xz_seed, y, t, f) {
+                                made.write_at(usize.wrap(y - base), state)
+                                if fstart != i32.MIN {
+                                    if not surf_push_span(fail_buf, mut n_fail, sp.run, fstart, y + 1) { return -4 }
+                                    fstart = i32.MIN
+                                }
+                            } else if fstart == i32.MIN {
+                                fstart = y
+                            }
+                            y -= 1
+                        }
+                    }
+                    if fstart != i32.MIN {
+                        if not surf_push_span(fail_buf, mut n_fail, sp.run, fstart, low) { return -4 }
+                    }
+                }
+            }
+            n_spans = n_fail
+            if n_fail > 0 { spans.copy_from(fail_buf, usize.wrap(n_fail)) }
+            return 0
+        }
+        if cop == 5u8 {
+            let off = sc.c_i0.read_at(cu)
+            let range = sc.c_i1.read_at(cu)
+            let ca = sc.c_a.read_at(cu)
+            let add = (ca & 1u32) != 0u32
+            let ceil_f = (ca & 2u32) != 0u32
+            var extra = 0
+            if range != 0 {
+                if not sc.has_sec { return -2 }
+                let v = f64(sc.sec_grid.read_at(usize.wrap(sc.col_xz_idx)))
+                extra = sat_f64_i32(0.0 + ((v - -1.0) / (1.0 - -1.0)) * (f64(range) - 0.0))
+            }
+            let most = 1 + off + (if add { sc.depth } else { 0 }) + extra
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let ru = usize.wrap(sp.run)
+                if ceil_f {
+                    let cut = sc.run_ceil.read_at(ru) + most
+                    let ht = if sp.top < cut - 1 { sp.top } else { cut - 1 }
+                    if ht >= sp.bot { surf_fill_u32(sc.made, sc.base, sp.bot, ht, state) }
+                    let fb = if sp.bot > cut { sp.bot } else { cut }
+                    if sp.top >= fb { if not surf_push_span(fail_buf, mut n_fail, sp.run, sp.top, fb) { return -4 } }
+                } else {
+                    let cut = sc.run_top.read_at(ru) + sc.run_above.read_at(ru) - most
+                    let hb = if sp.bot > cut { sp.bot } else { cut }
+                    if sp.top >= hb { surf_fill_u32(sc.made, sc.base, hb, sp.top, state) }
+                    let ft = if sp.top < cut - 1 { sp.top } else { cut - 1 }
+                    if ft >= sp.bot { if not surf_push_span(fail_buf, mut n_fail, sp.run, ft, sp.bot) { return -4 } }
+                }
+            }
+            n_spans = n_fail
+            if n_fail > 0 { spans.copy_from(fail_buf, usize.wrap(n_fail)) }
+            return 0
+        }
+        if cop == 3u8 and sc.c_a.read_at(cu) == 0u32 {
+            let level = sc.c_i0.read_at(cu) + sc.depth * sc.c_i1.read_at(cu)
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let hb = if sp.bot > level { sp.bot } else { level }
+                if sp.top >= hb { surf_fill_u32(sc.made, sc.base, hb, sp.top, state) }
+                let ft = if sp.top < level - 1 { sp.top } else { level - 1 }
+                if ft >= sp.bot { if not surf_push_span(fail_buf, mut n_fail, sp.run, ft, sp.bot) { return -4 } }
+            }
+            n_spans = n_fail
+            if n_fail > 0 { spans.copy_from(fail_buf, usize.wrap(n_fail)) }
+            return 0
+        }
+        if cop == 8u8 {
+            if not sc.has_prelim { return -1 }
+            let level = floor_i32(f64(sc.prelim_grid.read_at(usize.wrap(sc.prelim_idx)))) + sc.depth - 8
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let hb = if sp.bot > level { sp.bot } else { level }
+                if sp.top >= hb { surf_fill_u32(sc.made, sc.base, hb, sp.top, state) }
+                let ft = if sp.top < level - 1 { sp.top } else { level - 1 }
+                if ft >= sp.bot { if not surf_push_span(fail_buf, mut n_fail, sp.run, ft, sp.bot) { return -4 } }
+            }
+            n_spans = n_fail
+            if n_fail > 0 { spans.copy_from(fail_buf, usize.wrap(n_fail)) }
+            return 0
+        }
+        if cop == 9u8 {
+            if not sc.bio_covers_all {
+                var rlo = spans.read_at(0usize).bot
+                var rhi = spans.read_at(0usize).top
+                for i in 1..usize.wrap(n_spans) {
+                    let sp = spans.read_at(i)
+                    if sp.bot < rlo { rlo = sp.bot }
+                    if sp.top > rhi { rhi = sp.top }
+                }
+                if rlo < sc.bio_lo or rhi > sc.bio_hi {
+                    sc.req_y_io.write_at(0usize, if sc.bio_lo <= sc.bio_hi and sc.bio_lo < rlo { sc.bio_lo } else { rlo })
+                    sc.req_y_io.write_at(1usize, if sc.bio_lo <= sc.bio_hi and sc.bio_hi > rhi { sc.bio_hi } else { rhi })
+                    return -3
+                }
+            }
+            let bset = sc.biome_sets.add(usize(sc.c_a.read_at(cu)))
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                var fstart = i32.MIN
+                var y = sp.top
+                while y >= sp.bot {
+                    if bset.read_at(usize.wrap(sc.col_biomes.read_at(usize.wrap(y - sc.base)))) != 0u8 {
+                        sc.made.write_at(usize.wrap(y - sc.base), state)
+                        if fstart != i32.MIN {
+                            if not surf_push_span(fail_buf, mut n_fail, sp.run, fstart, y + 1) { return -4 }
+                            fstart = i32.MIN
+                        }
+                    } else if fstart == i32.MIN {
+                        fstart = y
+                    }
+                    y -= 1
+                }
+                if fstart != i32.MIN {
+                    if not surf_push_span(fail_buf, mut n_fail, sp.run, fstart, sp.bot) { return -4 }
+                }
+            }
+            n_spans = n_fail
+            if n_fail > 0 { spans.copy_from(fail_buf, usize.wrap(n_fail)) }
+            return 0
+        }
+        return 1
+    }
+}
+
+@inline
+unsafe fn surf_apply_if_split(sc: mut SurfCtx, ci: u32, then_r: u32, spans: *SurfSpan, n_spans: mut i32) -> i32 {
+    unsafe {
+        let pmark = sc.pool_top
+        if pmark + 2 * SURF_MAX_SPANS > sc.pool_cap { return -4 }
+        let no_buf = sc.pool.add(usize.wrap(pmark))
+        let yes_tmp = sc.pool.add(usize.wrap(pmark + SURF_MAX_SPANS))
+        var n_yes = 0
+        var n_no = 0
+        var st = surf_split(sc, ci, spans, n_spans, yes_tmp, mut n_yes, no_buf, mut n_no)
+        if st < 0 { return st }
+        if n_yes == 0 { return 0 }
+        if n_no == 0 { return surf_apply_rec(mut sc, then_r, spans, mut n_spans) }
+        if pmark + n_no + SURF_MAX_SPANS > sc.pool_cap { return -4 }
+        let yes = sc.pool.add(usize.wrap(pmark + n_no))
+        yes.copy_overlapping(yes_tmp, usize.wrap(n_yes))
+        sc.pool_top = pmark + n_no + SURF_MAX_SPANS
+        st = surf_apply_rec(mut sc, then_r, yes, mut n_yes)
+        sc.pool_top = pmark
+        if st < 0 { return st }
+        if n_yes + n_no > SURF_MAX_SPANS { return -4 }
+        if n_yes > 0 { spans.copy_from(yes, usize.wrap(n_yes)) }
+        spans.add(usize.wrap(n_yes)).copy_from(no_buf, usize.wrap(n_no))
+        n_spans = n_yes + n_no
+        return 0
+    }
+}
+
+unsafe fn surf_apply_rec(sc: mut SurfCtx, ri_in: u32, spans: *SurfSpan, n_spans: mut i32) -> i32 {
+    unsafe {
+        var ri = ri_in
+        loop {
+            let ns = n_spans
+            if ns == 0 { return 0 }
+            let riu = usize(ri)
+            let op = sc.r_op.read_at(riu)
+            if op == 2u8 {
+                let ci = sc.r_a.read_at(riu)
+                let then_r = sc.r_b.read_at(riu)
+                let cu = usize(ci)
+                let cop = sc.c_op.read_at(cu)
+                if cop <= 2u8 or cop == 7u8 {
+                    let u = surf_uniform(sc, ci)
+                    if u <= 0 { return u }
+                    if u == 1 { ri = then_r; continue }
+                }
+                if cop == 3u8 and sc.c_a.read_at(cu) == 0u32 {
+                    let level = sc.c_i0.read_at(cu) + sc.depth * sc.c_i1.read_at(cu)
+                    var rlo = spans.read_at(0usize).bot
+                    var rhi = spans.read_at(0usize).top
+                    for i in 1..usize.wrap(ns) {
+                        let sp = spans.read_at(i)
+                        if sp.bot < rlo { rlo = sp.bot }
+                        if sp.top > rhi { rhi = sp.top }
+                    }
+                    if rhi < level { return 0 }
+                    if rlo >= level { ri = then_r; continue }
+                } else if cop == 6u8 {
+                    let t = sc.c_i0.read_at(cu)
+                    let f = sc.c_i1.read_at(cu)
+                    var rlo = spans.read_at(0usize).bot
+                    var rhi = spans.read_at(0usize).top
+                    for i in 1..usize.wrap(ns) {
+                        let sp = spans.read_at(i)
+                        if sp.bot < rlo { rlo = sp.bot }
+                        if sp.top > rhi { rhi = sp.top }
+                    }
+                    let tf = if t + 1 > f { t + 1 } else { f }
+                    if rlo >= tf { return 0 }
+                    if rhi <= t { ri = then_r; continue }
+                } else if cop == 8u8 and sc.has_prelim {
+                    let level = floor_i32(f64(sc.prelim_grid.read_at(usize.wrap(sc.prelim_idx)))) + sc.depth - 8
+                    var rlo = spans.read_at(0usize).bot
+                    var rhi = spans.read_at(0usize).top
+                    for i in 1..usize.wrap(ns) {
+                        let sp = spans.read_at(i)
+                        if sp.bot < rlo { rlo = sp.bot }
+                        if sp.top > rhi { rhi = sp.top }
+                    }
+                    if rhi < level { return 0 }
+                    if rlo >= level { ri = then_r; continue }
+                } else if cop == 9u8 and sc.n_uniq > 0 {
+                    var ok_cov = sc.bio_covers_all
+                    if not ok_cov {
+                        var rlo = spans.read_at(0usize).bot
+                        var rhi = spans.read_at(0usize).top
+                        for i in 1..usize.wrap(ns) {
+                            let sp = spans.read_at(i)
+                            if sp.bot < rlo { rlo = sp.bot }
+                            if sp.top > rhi { rhi = sp.top }
+                        }
+                        ok_cov = rlo >= sc.bio_lo and rhi <= sc.bio_hi
+                    }
+                    if ok_cov {
+                        let bset = sc.biome_sets.add(usize(sc.c_a.read_at(cu)))
+                        if sc.n_uniq == 1 {
+                            if bset.read_at(usize.wrap(sc.uniq_biomes[0usize])) == 0u8 { return 0 }
+                            ri = then_r
+                            continue
+                        }
+                        var any_y = false
+                        var any_n = false
+                        for k in 0..usize.wrap(sc.n_uniq) {
+                            if bset.read_at(usize.wrap(sc.uniq_biomes[k])) != 0u8 { any_y = true } else { any_n = true }
+                        }
+                        if not any_y { return 0 }
+                        if not any_n { ri = then_r; continue }
+                    }
+                }
+                if sc.r_op.read_at(usize(then_r)) == 0u8 and (cop == 6u8 or cop == 5u8 or (cop == 3u8 and sc.c_a.read_at(cu) == 0u32) or cop == 8u8 or cop == 9u8) {
+                    return surf_apply_if_block(sc, ci, cop, sc.r_a.read_at(usize(then_r)), spans, mut n_spans)
+                }
+                return surf_apply_if_split(mut sc, ci, then_r, spans, mut n_spans)
+            }
+            if op == 1u8 {
+                let off = usize(sc.r_a.read_at(riu))
+                let len = usize(sc.r_b.read_at(riu))
+                let kids = sc.seq_kids.add(off)
+                var tail_next = false
+                for k in 0..len {
+                    var kid = kids.read_at(k)
+                    var skip = false
+                    if n_spans == 1 {
+                        let s0 = spans.read_at(0usize)
+                        let s_lo = s0.bot
+                        let s_hi = s0.top
+                        while sc.r_op.read_at(usize(kid)) == 2u8 {
+                            let ci = sc.r_a.read_at(usize(kid))
+                            let cu = usize(ci)
+                            let cop = sc.c_op.read_at(cu)
+                            if cop == 7u8 {
+                                let gi = sc.c_a.read_at(cu)
+                                let ptr = sc.t2d_ptrs.read_at(usize(gi))
+                                if ptr == 0usize { break }
+                                let v = f64(ptr.to_ptr<f32>().read_at(usize.wrap(sc.col_xz_idx)))
+                                if not (v >= sc.c_d0.read_at(cu) and v <= sc.c_d1.read_at(cu)) { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 9u8 and sc.n_uniq == 1 and (sc.bio_covers_all or (s_lo >= sc.bio_lo and s_hi <= sc.bio_hi)) {
+                                if sc.biome_sets.read_at(usize(sc.c_a.read_at(cu)) + usize.wrap(sc.uniq_biomes[0usize])) == 0u8 { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 3u8 and sc.c_a.read_at(cu) == 0u32 {
+                                let level = sc.c_i0.read_at(cu) + sc.depth * sc.c_i1.read_at(cu)
+                                if s_hi < level { skip = true; break }
+                                if s_lo < level { break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 6u8 {
+                                let t = sc.c_i0.read_at(cu)
+                                let f = sc.c_i1.read_at(cu)
+                                let tf = if t + 1 > f { t + 1 } else { f }
+                                if s_lo >= tf { skip = true; break }
+                                if s_hi > t { break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 8u8 and sc.has_prelim {
+                                let level = floor_i32(f64(sc.prelim_grid.read_at(usize.wrap(sc.prelim_idx)))) + sc.depth - 8
+                                if s_hi < level { skip = true; break }
+                                if s_lo < level { break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 0u8 {
+                                if sc.depth > 0 { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 1u8 {
+                                if not (sc.gx <= -4 or sc.gz >= 4) { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else {
+                                break
+                            }
+                        }
+                        if skip { continue }
+                        if sc.r_op.read_at(usize(kid)) == 0u8 {
+                            surf_fill_u32(sc.made, sc.base, s_lo, s_hi, sc.r_a.read_at(usize(kid)))
+                            n_spans = 0
+                            return 0
+                        }
+                    }
+                    if k + 1usize == len {
+                        ri = kid
+                        tail_next = true
+                        break
+                    }
+                    let st = surf_apply_rec(mut sc, kid, spans, mut n_spans)
+                    if st < 0 or n_spans == 0 { return st }
+                }
+                if tail_next { continue }
+                return 0
+            }
+            if op == 0u8 {
+                let state = sc.r_a.read_at(riu)
+                for i in 0..usize.wrap(ns) {
+                    let sp = spans.read_at(i)
+                    surf_fill_u32(sc.made, sc.base, sp.bot, sp.top, state)
+                }
+                n_spans = 0
+                return 0
+            }
+            if op == 4u8 { return surf_apply_ore(sc, sc.r_a.read_at(riu), spans, ns) }
+            if op == 3u8 { return surf_apply_bands(sc, spans, mut n_spans) }
+            return 0
+        }
+    }
+}
+
+pub unsafe fn apply_surface_col(
+    fs_d: *const usize,
+    root_r: u32,
+    run_top: *const i32, run_bot: *const i32, run_ceil: *const i32,
+    run_above: *const i32, run_water: *const i32, n_runs: i32,
+    made: *u32,
+    sec_grid: *const f32, has_sec: i32,
+    prelim_grid: *const f32, has_prelim: i32,
+    col_biomes: *const i32, bio_lo: i32, bio_hi: i32, req_y_io: *i32,
+    has_clay: i32, clay_offset: i32,
+    has_temp_v: i32, col_temp_v: f32, has_frozen: i32, col_frozen_warm: i32,
+    col_meta: *const i32
+) -> i32 {
+    if n_runs <= 0 { return 0 }
+    if n_runs > SURF_MAX_SPANS { return -4 }
+    unsafe {
+        var spans: [SurfSpan; 128] = uninit()
+        var pool: [SurfSpan; 2048] = uninit()
+        var col_min_bot = run_bot.read_at(0usize)
+        var col_max_top = run_top.read_at(0usize)
+        for i in 0..usize.wrap(n_runs) {
+            let rt = run_top.read_at(i)
+            let rb = run_bot.read_at(i)
+            spans[i] = SurfSpan { run: i32.wrap(i), top: rt, bot: rb }
+            if rb < col_min_bot { col_min_bot = rb }
+            if rt > col_max_top { col_max_top = rt }
+        }
+        let bio_covers_all = bio_lo <= bio_hi and bio_lo <= col_min_bot and bio_hi >= col_max_top
+        let bx = col_meta.read_at(0usize)
+        let bz = col_meta.read_at(1usize)
+        let depth = col_meta.read_at(2usize)
+        let gx = col_meta.read_at(3usize)
+        let gz = col_meta.read_at(4usize)
+        let col_xz_idx = col_meta.read_at(5usize)
+        let prelim_idx = col_meta.read_at(6usize)
+        let base = col_meta.read_at(7usize)
+        let xz_seed = u64.wrap(i64(i32.wrap(u32.wrap(bx).wrapping_mul(3129871u32)))) ^ u64.wrap(i64(bz)).wrapping_mul(116129781u64)
+        var sc = SurfCtx {
+            r_op: fs_d.read_at(0usize).to_ptr<u8>(),
+            r_a: fs_d.read_at(1usize).to_ptr<u32>(),
+            r_b: fs_d.read_at(2usize).to_ptr<u32>(),
+            seq_kids: fs_d.read_at(3usize).to_ptr<u32>(),
+            c_op: fs_d.read_at(4usize).to_ptr<u8>(),
+            c_a: fs_d.read_at(5usize).to_ptr<u32>(),
+            c_i0: fs_d.read_at(6usize).to_ptr<i32>(),
+            c_i1: fs_d.read_at(7usize).to_ptr<i32>(),
+            c_l0: fs_d.read_at(8usize).to_ptr<i64>(),
+            c_l1: fs_d.read_at(9usize).to_ptr<i64>(),
+            c_d0: fs_d.read_at(10usize).to_ptr<f64>(),
+            c_d1: fs_d.read_at(11usize).to_ptr<f64>(),
+            biome_sets: fs_d.read_at(12usize).to_ptr<u8>(),
+            run_top: run_top,
+            run_ceil: run_ceil,
+            run_above: run_above,
+            run_water: run_water,
+            made: made,
+            sec_grid: sec_grid,
+            prelim_grid: prelim_grid,
+            t2d_ptrs: fs_d.read_at(13usize).to_ptr<usize>(),
+            col_biomes: col_biomes,
+            bx: bx,
+            bz: bz,
+            depth: depth,
+            gx: gx,
+            gz: gz,
+            col_xz_idx: col_xz_idx,
+            prelim_idx: prelim_idx,
+            base: base,
+            has_sec: has_sec != 0,
+            has_prelim: has_prelim != 0,
+            bio_lo: bio_lo,
+            bio_hi: bio_hi,
+            req_y_io: req_y_io,
+            pool: pool.as_mut_ptr(),
+            pool_top: 0,
+            pool_cap: 2048,
+            xz_seed: xz_seed,
+            bands: fs_d.read_at(14usize).to_ptr<u32>(),
+            has_clay: has_clay != 0,
+            clay_offset: clay_offset,
+            bio_temp: fs_d.read_at(15usize).to_ptr<f32>(),
+            bio_frozen: fs_d.read_at(16usize).to_ptr<u8>(),
+            snow_y: i32.wrap(fs_d.read_at(17usize)),
+            has_temp_v: has_temp_v != 0,
+            col_temp_v: col_temp_v,
+            has_frozen: has_frozen != 0,
+            col_frozen_warm: col_frozen_warm,
+            uniq_biomes: [0; 8],
+            n_uniq: 0,
+            bio_covers_all: bio_covers_all,
+            ore_ptrs: fs_d.read_at(18usize).to_ptr<usize>(),
+            ore_meta: fs_d.read_at(19usize).to_ptr<i32>(),
+            nv_meta: fs_d.read_at(20usize).to_ptr<i32>(),
+        }
+        if bio_lo <= bio_hi {
+            let bp = col_biomes.add(usize.wrap(bio_lo - base))
+            let bcnt = usize.wrap(bio_hi - bio_lo + 1)
+            var last_b = bp.read_at(0usize)
+            sc.uniq_biomes[0usize] = last_b
+            var nu = 1
+            for i in 1..bcnt {
+                let b = bp.read_at(i)
+                if b == last_b { continue }
+                last_b = b
+                var found = false
+                for k in 0..usize.wrap(nu) {
+                    if sc.uniq_biomes[k] == b { found = true; break }
+                }
+                if not found {
+                    if nu >= 8 { nu = -1; break }
+                    sc.uniq_biomes[usize.wrap(nu)] = b
+                    nu += 1
+                }
+            }
+            sc.n_uniq = nu
+        }
+        var ns = n_runs
+        return surf_apply_rec(mut sc, root_r, spans.as_mut_ptr(), mut ns)
+    }
+}
+
+@inline
+fn surf_add_uniq(uniq: mut [i32; 8], nu: mut i32, last_b: mut i32, b: i32) {
+    if nu < 0 { return }
+    if nu > 0 and b == last_b { return }
+    last_b = b
+    for k in 0..usize.wrap(nu) {
+        if uniq[k] == b { return }
+    }
+    if nu >= 8 { nu = -1; return }
+    uniq[usize.wrap(nu)] = b
+    nu += 1
+}
+
+@inline
+unsafe fn surf_biome_at_sec(
+    bits: i32, val: i32, longs_addr: usize, pal_addr: usize,
+    lx: i32, ly: i32, lz: i32
+) -> i32 {
+    if bits == 0 { return val }
+    unsafe {
+        let idx = usize.wrap((((ly << 4) | lz) << 4) | lx)
+        let longs = longs_addr.to_ptr<u64>()
+        let mask = if bits >= 32 { 0xFFFFFFFFu32 } else { (1u32 << u32.wrap(bits)) - 1u32 }
+        var cell = 0usize
+        var shift = 0u64
+        if bits == 1 { cell = idx >> 6usize; shift = u64(idx & 63usize) }
+        else if bits == 2 { cell = idx >> 5usize; shift = u64((idx & 31usize) << 1usize) }
+        else if bits == 4 { cell = idx >> 4usize; shift = u64((idx & 15usize) << 2usize) }
+        else if bits == 8 { cell = idx >> 3usize; shift = u64((idx & 7usize) << 3usize) }
+        else {
+            let per = usize.wrap(64 / bits)
+            cell = idx / per
+            shift = u64((idx - cell * per) * usize.wrap(bits))
+        }
+        let id = u32.wrap((longs.read_at(cell) >> shift) & u64(mask))
+        if val != 0 { return i32.wrap(id) }
+        return i32.wrap(pal_addr.to_ptr<u32>().read_at(usize(id)))
+    }
+}
+
+unsafe fn surf_fill_biomes(
+    b_bits: *const i32, b_val: *const i32,
+    b_longs: *const usize, b_pal: *const usize,
+    b_nsec: i32, b_min_y: i32, b_height: i32,
+    lx: i32, lz: i32, base: i32, lo_y: i32, hi_y: i32,
+    out: *i32, uniq: mut [i32; 8], nu: mut i32
+) {
+    unsafe {
+        let max_y = b_min_y + b_height - 1
+        var last_b = if nu > 0 { uniq[usize.wrap(nu - 1)] } else { -1 }
+        var y = lo_y
+        while y <= hi_y {
+            if y < b_min_y {
+                let b = surf_biome_at_sec(b_bits.read_at(0usize), b_val.read_at(0usize), b_longs.read_at(0usize), b_pal.read_at(0usize), lx, 0, lz)
+                let lim = if b_min_y - 1 < hi_y { b_min_y - 1 } else { hi_y }
+                surf_add_uniq(mut uniq, mut nu, mut last_b, b)
+                let op = out.add(usize.wrap(y - base))
+                let cnt = usize.wrap(lim - y + 1)
+                for k in 0..cnt { op.write_at(k, b) }
+                y = lim + 1
+            } else if y > max_y {
+                let ls = usize.wrap(b_nsec - 1)
+                let b = surf_biome_at_sec(b_bits.read_at(ls), b_val.read_at(ls), b_longs.read_at(ls), b_pal.read_at(ls), lx, 15, lz)
+                surf_add_uniq(mut uniq, mut nu, mut last_b, b)
+                let op = out.add(usize.wrap(y - base))
+                let cnt = usize.wrap(hi_y - y + 1)
+                for k in 0..cnt { op.write_at(k, b) }
+                y = hi_y + 1
+            } else {
+                let s = (y - b_min_y) >> 4
+                let su = usize.wrap(s)
+                var sec_hi = b_min_y + (s << 4) + 15
+                if hi_y < sec_hi { sec_hi = hi_y }
+                if max_y < sec_hi { sec_hi = max_y }
+                let ly0 = (y - b_min_y) & 15
+                let ly1 = (sec_hi - b_min_y) & 15
+                let bits = b_bits.read_at(su)
+                let val = b_val.read_at(su)
+                let op = out.add(usize.wrap(y - base))
+                let cnt = usize.wrap(ly1 - ly0 + 1)
+                if bits == 0 {
+                    surf_add_uniq(mut uniq, mut nu, mut last_b, val)
+                    for k in 0..cnt { op.write_at(k, val) }
+                } else if bits == 4 and val == 0 {
+                    let longs = b_longs.read_at(su).to_ptr<u64>()
+                    let pal = b_pal.read_at(su).to_ptr<u32>()
+                    let shift = u64.wrap(lx << 2)
+                    let z_off = usize.wrap(lz)
+                    for k in 0..cnt {
+                        let cell = (usize.wrap(ly0 + i32.wrap(k)) << 4usize) | z_off
+                        let bv = i32.wrap(pal.read_at(usize.wrap((longs.read_at(cell) >> shift) & 15u64)))
+                        op.write_at(k, bv)
+                        surf_add_uniq(mut uniq, mut nu, mut last_b, bv)
+                    }
+                } else if bits == 2 and val == 0 {
+                    let longs = b_longs.read_at(su).to_ptr<u64>()
+                    let pal = b_pal.read_at(su).to_ptr<u32>()
+                    let shift = u64.wrap((((lz & 1) << 4) | lx) << 1)
+                    let z_off = usize.wrap(lz >> 1)
+                    for k in 0..cnt {
+                        let cell = (usize.wrap(ly0 + i32.wrap(k)) << 3usize) | z_off
+                        let bv = i32.wrap(pal.read_at(usize.wrap((longs.read_at(cell) >> shift) & 3u64)))
+                        op.write_at(k, bv)
+                        surf_add_uniq(mut uniq, mut nu, mut last_b, bv)
+                    }
+                } else if bits == 1 and val == 0 {
+                    let longs = b_longs.read_at(su).to_ptr<u64>()
+                    let pal = b_pal.read_at(su).to_ptr<u32>()
+                    let shift = u64.wrap(((lz & 3) << 4) | lx)
+                    let z_off = usize.wrap(lz >> 2)
+                    for k in 0..cnt {
+                        let cell = (usize.wrap(ly0 + i32.wrap(k)) << 2usize) | z_off
+                        let bv = i32.wrap(pal.read_at(usize.wrap((longs.read_at(cell) >> shift) & 1u64)))
+                        op.write_at(k, bv)
+                        surf_add_uniq(mut uniq, mut nu, mut last_b, bv)
+                    }
+                } else if bits == 8 and val == 0 {
+                    let longs = b_longs.read_at(su).to_ptr<u64>()
+                    let pal = b_pal.read_at(su).to_ptr<u32>()
+                    let shift = u64.wrap((lx & 7) << 3)
+                    let xz_off = (usize.wrap(lz) << 1usize) | usize.wrap(lx >> 3)
+                    for k in 0..cnt {
+                        let cell = (usize.wrap(ly0 + i32.wrap(k)) << 5usize) | xz_off
+                        let bv = i32.wrap(pal.read_at(usize.wrap((longs.read_at(cell) >> shift) & 255u64)))
+                        op.write_at(k, bv)
+                        surf_add_uniq(mut uniq, mut nu, mut last_b, bv)
+                    }
+                } else {
+                    let lp = b_longs.read_at(su)
+                    let pp = b_pal.read_at(su)
+                    for k in 0..cnt {
+                        let bv = surf_biome_at_sec(bits, val, lp, pp, lx, ly0 + i32.wrap(k), lz)
+                        op.write_at(k, bv)
+                        surf_add_uniq(mut uniq, mut nu, mut last_b, bv)
+                    }
+                }
+                y = sec_hi + 1
+            }
+        }
+    }
+}
+
+@inline
+unsafe fn surf_push_mark(out_marks: *u32, om_len: mut i32, level_min: i32, level_height: i32, x: i32, z: i32, y: i32) {
+    if y < level_min or y >= level_min + level_height { return }
+    let sec = u32.wrap((y - level_min) >> 4)
+    let packed = u32.wrap(x | ((y & 15) << 4) | (z << 8))
+    unsafe {
+        out_marks.write_at(usize.wrap(om_len), (sec << 16u32) | packed)
+    }
+    om_len += 1
+}
+
+pub unsafe fn build_surface_chunk(
+    fs_d: *const usize,
+    b_bits: *const i32, b_val: *const i32, b_longs: *const usize, b_pal: *const usize,
+    b_nsec: i32, b_min_y: i32, b_height: i32,
+    c_ptrs: *const usize, c_ints: *const i32,
+    io_state: *i32, col_temp_v: f32
+) -> i32 {
+    unsafe {
+        let states = c_ptrs.read_at(0usize).to_ptr<u16>()
+        let made = c_ptrs.read_at(1usize).to_ptr<u32>()
+        let entries = c_ptrs.read_at(2usize).to_ptr<u32>()
+        let state_blocks = c_ptrs.read_at(3usize).to_ptr<u32>()
+        let col_head = c_ptrs.read_at(4usize).to_ptr<i32>()
+        let surface_spans = c_ptrs.read_at(5usize).to_ptr<i32>()
+        let col_max_y = c_ptrs.read_at(6usize).to_ptr<i32>()
+        let col_depth = c_ptrs.read_at(7usize).to_ptr<i32>()
+        let fluid_marks = c_ptrs.read_at(8usize).to_ptr<u64>()
+        let col_biomes = c_ptrs.read_at(9usize).to_ptr<i32>()
+        let col_rule_marks = c_ptrs.read_at(10usize).to_ptr<i32>()
+        let out_marks = c_ptrs.read_at(11usize).to_ptr<u32>()
+        let sec_addr = c_ptrs.read_at(12usize)
+        let prelim_addr = c_ptrs.read_at(13usize)
+        let clay_addr = c_ptrs.read_at(14usize)
+        let carve_bits = c_ptrs.read_at(15usize).to_ptr<u64>()
+        let uncarvable = c_ptrs.read_at(16usize).to_ptr<u32>()
+        let band_state = c_ptrs.read_at(17usize).to_ptr<u8>()
+        let band_level = c_ptrs.read_at(18usize).to_ptr<i32>()
+        let band_fluid = c_ptrs.read_at(19usize).to_ptr<u32>()
+        let temp_addr = c_ptrs.read_at(20usize)
+        let frozen_addr = c_ptrs.read_at(21usize)
+        let sec_grid = sec_addr.to_ptr<f32>()
+        let prelim_grid = prelim_addr.to_ptr<f32>()
+        let clay_grid = clay_addr.to_ptr<f32>()
+        let temp_grid = temp_addr.to_ptr<f32>()
+        let frozen_grid = frozen_addr.to_ptr<u8>()
+
+        let cx = c_ints.read_at(0usize)
+        let cz = c_ints.read_at(1usize)
+        let level_min = c_ints.read_at(2usize)
+        let level_height = c_ints.read_at(3usize)
+        let noise_low = c_ints.read_at(4usize)
+        let noise_height = c_ints.read_at(5usize)
+        let w_low = c_ints.read_at(6usize)
+        let w_high = c_ints.read_at(7usize)
+        let root_r = u32.wrap(c_ints.read_at(8usize))
+        let uses_biomes = c_ints.read_at(9usize) != 0
+        let tree_has_fluid = c_ints.read_at(10usize)
+        let fluid_flag = u32.wrap(c_ints.read_at(11usize))
+        let air16 = u16.wrap(c_ints.read_at(12usize))
+        let skip_st = u32.wrap(c_ints.read_at(13usize))
+        let nm_len = c_ints.read_at(14usize)
+        let out_marks_cap = c_ints.read_at(15usize)
+        let carve_any = c_ints.read_at(16usize) != 0
+        let carve_min_y = c_ints.read_at(17usize)
+        let carve_max_y = c_ints.read_at(18usize)
+        let carve_words_per_col = c_ints.read_at(19usize)
+        let n_uncarvable = usize.wrap(c_ints.read_at(20usize))
+        let dirt_block = u32.wrap(c_ints.read_at(21usize))
+        let has_aq_fast = c_ints.read_at(22usize)
+        let aq_enabled = c_ints.read_at(23usize)
+        let aq_skip_above = c_ints.read_at(24usize)
+        let aq_pure = c_ints.read_at(25usize)
+        let c_sea = c_ints.read_at(26usize)
+        let c_lava = u32.wrap(c_ints.read_at(27usize))
+        let c_df = u32.wrap(c_ints.read_at(28usize))
+        let c_fw = c_ints.read_at(29usize)
+        let c_lg = c_ints.read_at(30usize)
+        let aq_mgx = c_ints.read_at(31usize)
+        let aq_mgy = c_ints.read_at(32usize)
+        let aq_mgz = c_ints.read_at(33usize)
+        let aq_sx = c_ints.read_at(34usize)
+        let aq_sy = c_ints.read_at(35usize)
+        let aq_sz = c_ints.read_at(36usize)
+
+        var run_top: [i32; 128] = uninit()
+        var run_bot: [i32; 128] = uninit()
+        var run_ceil: [i32; 128] = uninit()
+        var run_above: [i32; 128] = uninit()
+        var run_water: [i32; 128] = uninit()
+        var spans: [SurfSpan; 128] = uninit()
+        var pool: [SurfSpan; 2048] = uninit()
+        var req_y = [0, 0]
+
+        var sc = SurfCtx {
+            r_op: fs_d.read_at(0usize).to_ptr<u8>(),
+            r_a: fs_d.read_at(1usize).to_ptr<u32>(),
+            r_b: fs_d.read_at(2usize).to_ptr<u32>(),
+            seq_kids: fs_d.read_at(3usize).to_ptr<u32>(),
+            c_op: fs_d.read_at(4usize).to_ptr<u8>(),
+            c_a: fs_d.read_at(5usize).to_ptr<u32>(),
+            c_i0: fs_d.read_at(6usize).to_ptr<i32>(),
+            c_i1: fs_d.read_at(7usize).to_ptr<i32>(),
+            c_l0: fs_d.read_at(8usize).to_ptr<i64>(),
+            c_l1: fs_d.read_at(9usize).to_ptr<i64>(),
+            c_d0: fs_d.read_at(10usize).to_ptr<f64>(),
+            c_d1: fs_d.read_at(11usize).to_ptr<f64>(),
+            biome_sets: fs_d.read_at(12usize).to_ptr<u8>(),
+            run_top: run_top.as_ptr(),
+            run_ceil: run_ceil.as_ptr(),
+            run_above: run_above.as_ptr(),
+            run_water: run_water.as_ptr(),
+            made: made,
+            sec_grid: sec_grid,
+            prelim_grid: prelim_grid,
+            t2d_ptrs: fs_d.read_at(13usize).to_ptr<usize>(),
+            col_biomes: col_biomes,
+            bx: 0,
+            bz: 0,
+            depth: 0,
+            gx: 0,
+            gz: 0,
+            col_xz_idx: 0,
+            prelim_idx: 0,
+            base: level_min,
+            has_sec: sec_addr != 0usize,
+            has_prelim: prelim_addr != 0usize,
+            bio_lo: i32.MAX,
+            bio_hi: i32.MIN,
+            req_y_io: req_y.as_mut_ptr(),
+            pool: pool.as_mut_ptr(),
+            pool_top: 0,
+            pool_cap: 2048,
+            xz_seed: 0u64,
+            bands: fs_d.read_at(14usize).to_ptr<u32>(),
+            has_clay: clay_addr != 0usize,
+            clay_offset: 0,
+            bio_temp: fs_d.read_at(15usize).to_ptr<f32>(),
+            bio_frozen: fs_d.read_at(16usize).to_ptr<u8>(),
+            snow_y: i32.wrap(fs_d.read_at(17usize)),
+            has_temp_v: false,
+            col_temp_v: 0.0f32,
+            has_frozen: false,
+            col_frozen_warm: 0,
+            uniq_biomes: [0; 8],
+            n_uniq: 0,
+            bio_covers_all: false,
+            ore_ptrs: fs_d.read_at(18usize).to_ptr<usize>(),
+            ore_meta: fs_d.read_at(19usize).to_ptr<i32>(),
+            nv_meta: fs_d.read_at(20usize).to_ptr<i32>(),
+        }
+
+        var col_idx = io_state.read_at(0usize)
+        var nm_idx = io_state.read_at(1usize)
+        var om_len = io_state.read_at(2usize)
+        var has_temp_v = io_state.read_at(3usize)
+        var has_frozen = io_state.read_at(4usize)
+        var col_frozen_warm = io_state.read_at(5usize)
+        var resume_carve = io_state.read_at(6usize)
+
+        while col_idx < 256 {
+            if resume_carve == 0 and om_len + 512 > out_marks_cap {
+                io_state.write_at(0usize, col_idx); io_state.write_at(1usize, nm_idx); io_state.write_at(2usize, om_len)
+                io_state.write_at(3usize, has_temp_v); io_state.write_at(4usize, has_frozen); io_state.write_at(5usize, col_frozen_warm)
+                io_state.write_at(6usize, 0)
+                return -8
+            }
+            let x = col_idx >> 4
+            let z = col_idx & 15
+            let bx = (cx << 4) + x
+            let bz = (cz << 4) + z
+            let column = x + (z << 4)
+            let mark_col = u64.wrap(col_idx)
+            if resume_carve == 0 {
+                while nm_idx < nm_len and (fluid_marks.read_at(usize.wrap(nm_idx)) >> 32u64) < mark_col { nm_idx += 1 }
+            }
+            var n_runs = 0
+            var ri = col_head.read_at(usize.wrap(column))
+            while ri >= 0 {
+                if n_runs >= SURF_MAX_SPANS {
+                    io_state.write_at(0usize, col_idx); io_state.write_at(1usize, nm_idx); io_state.write_at(2usize, om_len)
+                    io_state.write_at(3usize, 0); io_state.write_at(4usize, 0); io_state.write_at(5usize, 0); io_state.write_at(6usize, 0)
+                    return -4
+                }
+                let sp = surface_spans.add(usize.wrap(ri) * 6usize)
+                let ru = usize.wrap(n_runs)
+                run_top[ru] = sp.read_at(0usize)
+                run_bot[ru] = sp.read_at(1usize)
+                run_ceil[ru] = sp.read_at(2usize)
+                run_above[ru] = sp.read_at(3usize)
+                run_water[ru] = sp.read_at(4usize)
+                ri = sp.read_at(5usize)
+                n_runs += 1
+            }
+
+            if resume_carve == 0 and n_runs > 0 {
+                let xp1 = if x < 15 { x + 1 } else { 15 }
+                let xm1 = if x > 0 { x - 1 } else { 0 }
+                let zp1 = if z < 15 { z + 1 } else { 15 }
+                let zm1 = if z > 0 { z - 1 } else { 0 }
+                let gx = col_max_y.read_at(usize.wrap(xp1 + (z << 4))) - col_max_y.read_at(usize.wrap(xm1 + (z << 4)))
+                let gz = col_max_y.read_at(usize.wrap(x + (zp1 << 4))) - col_max_y.read_at(usize.wrap(x + (zm1 << 4)))
+                let d = col_depth.read_at(usize.wrap(col_idx))
+                var col_min_bot = run_bot[0usize]
+                var col_max_top = run_top[0usize]
+                for i in 0..usize.wrap(n_runs) {
+                    let rt = run_top[i]
+                    let rb = run_bot[i]
+                    spans[i] = SurfSpan { run: i32.wrap(i), top: rt, bot: rb }
+                    if rb < col_min_bot { col_min_bot = rb }
+                    if rt > col_max_top { col_max_top = rt }
+                }
+                sc.bx = bx; sc.bz = bz; sc.depth = d; sc.gx = gx; sc.gz = gz
+                sc.col_xz_idx = col_idx; sc.prelim_idx = column
+                sc.xz_seed = u64.wrap(i64(i32.wrap(u32.wrap(bx).wrapping_mul(3129871u32)))) ^ u64.wrap(i64(bz)).wrapping_mul(116129781u64)
+                sc.clay_offset = if sc.has_clay { i32.saturate((clay_grid.read_at(usize.wrap(col_idx)) * 4.0f32 + 0.5f32).floor()) } else { 0 }
+                if temp_addr != 0usize {
+                    sc.has_temp_v = true; sc.col_temp_v = temp_grid.read_at(usize.wrap(col_idx))
+                } else {
+                    sc.has_temp_v = has_temp_v != 0; sc.col_temp_v = col_temp_v
+                }
+                if frozen_addr != 0usize {
+                    sc.has_frozen = true; sc.col_frozen_warm = i32(frozen_grid.read_at(usize.wrap(col_idx)))
+                } else {
+                    sc.has_frozen = has_frozen != 0; sc.col_frozen_warm = col_frozen_warm
+                }
+                var bio_lo = i32.MAX
+                var bio_hi = i32.MIN
+                var nu = 0
+                if uses_biomes {
+                    let c_hi = run_top[0usize]
+                    let c_lo = if run_bot[0usize] > c_hi - 15 { run_bot[0usize] } else { c_hi - 15 }
+                    surf_fill_biomes(b_bits, b_val, b_longs, b_pal, b_nsec, b_min_y, b_height, x, z, level_min, c_lo, c_hi, col_biomes, mut sc.uniq_biomes, mut nu)
+                    bio_lo = c_lo; bio_hi = c_hi
+                }
+                loop {
+                    sc.bio_lo = bio_lo; sc.bio_hi = bio_hi; sc.n_uniq = nu
+                    sc.bio_covers_all = bio_lo <= bio_hi and bio_lo <= col_min_bot and bio_hi >= col_max_top
+                    sc.pool_top = 0
+                    var ns = n_runs
+                    let st = surf_apply_rec(mut sc, root_r, spans.as_mut_ptr(), mut ns)
+                    if st == 0 { break }
+                    for r in 0..usize.wrap(n_runs) {
+                        let b_at = usize.wrap(run_bot[r] - level_min)
+                        let cnt = usize.wrap(run_top[r] - run_bot[r] + 1)
+                        fill_none_u32(made.add(b_at), cnt)
+                    }
+                    if st == -3 {
+                        let want_lo = req_y[0usize]
+                        let want_hi = req_y[1usize]
+                        if bio_lo > bio_hi {
+                            nu = 0
+                            surf_fill_biomes(b_bits, b_val, b_longs, b_pal, b_nsec, b_min_y, b_height, x, z, level_min, want_lo, want_hi, col_biomes, mut sc.uniq_biomes, mut nu)
+                        } else {
+                            if want_lo < bio_lo {
+                                surf_fill_biomes(b_bits, b_val, b_longs, b_pal, b_nsec, b_min_y, b_height, x, z, level_min, want_lo, bio_lo - 1, col_biomes, mut sc.uniq_biomes, mut nu)
+                            }
+                            if want_hi > bio_hi {
+                                surf_fill_biomes(b_bits, b_val, b_longs, b_pal, b_nsec, b_min_y, b_height, x, z, level_min, bio_hi + 1, want_hi, col_biomes, mut sc.uniq_biomes, mut nu)
+                            }
+                        }
+                        bio_lo = want_lo; bio_hi = want_hi
+                        for i in 0..usize.wrap(n_runs) {
+                            spans[i] = SurfSpan { run: i32.wrap(i), top: run_top[i], bot: run_bot[i] }
+                        }
+                        continue
+                    }
+                    io_state.write_at(0usize, col_idx); io_state.write_at(1usize, nm_idx); io_state.write_at(2usize, om_len)
+                    io_state.write_at(3usize, has_temp_v); io_state.write_at(4usize, has_frozen); io_state.write_at(5usize, col_frozen_warm)
+                    io_state.write_at(6usize, 0)
+                    return st
+                }
+            }
+
+            var has_carve = false
+            let carve_base = usize.wrap(col_idx) * usize.wrap(carve_words_per_col)
+            if carve_any {
+                if resume_carve != 0 {
+                    has_carve = true
+                } else {
+                    for w in 0..usize.wrap(carve_words_per_col) {
+                        if carve_bits.read_at(carve_base + w) != 0u64 { has_carve = true; break }
+                    }
+                }
+            }
+            let col_xz = usize.wrap(column)
+            if not has_carve {
+                var rm_len = 0
+                if n_runs > 0 {
+                    rm_len = flush_surface_col(
+                        states, made, entries, fluid_flag,
+                        run_top.as_ptr(), run_bot.as_ptr(), usize.wrap(n_runs),
+                        level_min, w_low, w_high, col_xz,
+                        air16, skip_st, tree_has_fluid, col_rule_marks
+                    )
+                }
+                var rmi = 0
+                while rmi < rm_len or (nm_idx < nm_len and (fluid_marks.read_at(usize.wrap(nm_idx)) >> 32u64) == mark_col) {
+                    let has_nm = nm_idx < nm_len and (fluid_marks.read_at(usize.wrap(nm_idx)) >> 32u64) == mark_col
+                    let nm_y = if has_nm { noise_low + noise_height - 1 - i32.wrap((fluid_marks.read_at(usize.wrap(nm_idx)) >> 16u64) & 0xFFFFu64) } else { i32.MIN }
+                    let rm_y = if rmi < rm_len { col_rule_marks.read_at(usize.wrap(rmi)) } else { i32.MIN }
+                    if has_nm and (rmi >= rm_len or nm_y >= rm_y) {
+                        if nm_y >= w_low and nm_y <= w_high {
+                            surf_push_mark(out_marks, mut om_len, level_min, level_height, x, z, nm_y)
+                        }
+                        nm_idx += 1
+                    } else {
+                        surf_push_mark(out_marks, mut om_len, level_min, level_height, x, z, rm_y)
+                        rmi += 1
+                    }
+                }
+            } else {
+                let r_start = if resume_carve != 0 { io_state.read_at(7usize) } else { 0 }
+                var carved_top = if resume_carve != 0 { io_state.read_at(9usize) } else { 0 }
+                var rm_len = if resume_carve != 0 { io_state.read_at(11usize) } else { 0 }
+                var prev_bot = i32.MIN
+                var resuming_r = resume_carve != 0
+                resume_carve = 0
+                var r = r_start
+                while r < n_runs {
+                    let ru = usize.wrap(r)
+                    let run_t = run_top[ru]
+                    let run_b = run_bot[ru]
+                    let fast_lo = if run_b > w_low { run_b } else { w_low }
+                    let fast_hi = if run_t < w_high { run_t } else { w_high }
+                    let solid_base = run_above[ru] + run_t
+                    var at_y = 0
+                    if resuming_r {
+                        resuming_r = false
+                        prev_bot = run_b
+                        at_y = io_state.read_at(8usize)
+                    } else {
+                        if carved_top != 0 and prev_bot != i32.MIN {
+                            var gy = prev_bot - 1
+                            while gy > run_t {
+                                if gy < carve_min_y or gy > carve_max_y { carved_top = 0; break }
+                                let gr = usize.wrap(gy - carve_min_y)
+                                if (carve_bits.read_at(carve_base + (gr >> 6usize)) & (1u64 << u64(gr & 63usize))) == 0u64 {
+                                    carved_top = 0
+                                    break
+                                }
+                                gy -= 1
+                            }
+                        }
+                        prev_bot = run_b
+                        at_y = run_t
+                        if at_y > fast_hi and at_y >= run_b {
+                            let clr_lo = if fast_hi + 1 > run_b { fast_hi + 1 } else { run_b }
+                            fill_none_u32(made.add(usize.wrap(clr_lo - level_min)), usize.wrap(at_y - clr_lo + 1))
+                            at_y = clr_lo - 1
+                        }
+                    }
+                    while at_y >= fast_lo {
+                        let in_carve_range = at_y >= carve_min_y and at_y <= carve_max_y
+                        var word = 0u64
+                        var chunk_lo = fast_lo
+                        if in_carve_range {
+                            let rb = usize.wrap(at_y - carve_min_y)
+                            let wi = rb >> 6usize
+                            word = carve_bits.read_at(carve_base + wi)
+                            let word_min_y = carve_min_y + i32.wrap(wi << 6usize)
+                            if word_min_y > chunk_lo { chunk_lo = word_min_y }
+                        } else if at_y > carve_max_y {
+                            let above_carve_lo = carve_max_y + 1
+                            if above_carve_lo > chunk_lo { chunk_lo = above_carve_lo }
+                        }
+                        if word == 0u64 and carved_top == 0 {
+                            var rm_io = [rm_len]
+                            flush_surface_span_no_carve(
+                                states, made, entries, fluid_flag,
+                                level_min, at_y, chunk_lo, col_xz,
+                                air16, skip_st, tree_has_fluid, col_rule_marks, rm_io.as_mut_ptr()
+                            )
+                            rm_len = rm_io[0usize]
+                            at_y = chunk_lo - 1
+                        } else {
+                            var rm_io = [rm_len]
+                            var ct_io = [carved_top]
+                            var pblock_out = [0xFFFFFFFFu32]
+                            let pause_y = flush_surface_span_carved(
+                                states, made, entries, state_blocks, fluid_flag,
+                                level_min, at_y, chunk_lo, col_xz,
+                                air16, skip_st, tree_has_fluid,
+                                word, carve_min_y,
+                                uncarvable, n_uncarvable,
+                                dirt_block, 1, solid_base, ct_io.as_mut_ptr(),
+                                col_rule_marks, rm_io.as_mut_ptr(), pblock_out.as_mut_ptr(),
+                                has_aq_fast, bx, bz,
+                                aq_enabled, aq_skip_above, aq_pure,
+                                c_sea, c_lava, c_df, c_fw, c_lg,
+                                aq_mgx, aq_mgy, aq_mgz, aq_sx, aq_sy, aq_sz,
+                                band_state, band_level, band_fluid
+                            )
+                            rm_len = rm_io[0usize]
+                            carved_top = ct_io[0usize]
+                            if pause_y >= chunk_lo {
+                                var is_carved = 0
+                                if word != 0u64 {
+                                    let rb = pause_y - carve_min_y
+                                    is_carved = if ((word >> u64.wrap(rb & 63)) & 1u64) != 0u64 { 1 } else { 0 }
+                                }
+                                io_state.write_at(0usize, col_idx); io_state.write_at(1usize, nm_idx); io_state.write_at(2usize, om_len)
+                                io_state.write_at(3usize, has_temp_v); io_state.write_at(4usize, has_frozen); io_state.write_at(5usize, col_frozen_warm)
+                                io_state.write_at(6usize, 1); io_state.write_at(7usize, r); io_state.write_at(8usize, pause_y)
+                                io_state.write_at(9usize, carved_top); io_state.write_at(10usize, i32.wrap(pblock_out[0usize]))
+                                io_state.write_at(11usize, rm_len); io_state.write_at(12usize, solid_base)
+                                io_state.write_at(13usize, run_ceil[ru]); io_state.write_at(14usize, run_water[ru])
+                                io_state.write_at(15usize, is_carved)
+                                return -200
+                            }
+                            at_y = chunk_lo - 1
+                        }
+                    }
+                    if at_y >= run_b {
+                        fill_none_u32(made.add(usize.wrap(run_b - level_min)), usize.wrap(at_y - run_b + 1))
+                    }
+                    r += 1
+                }
+                let max_col_y = noise_low + col_max_y.read_at(usize.wrap(column))
+                var rmi = 0
+                while rmi < rm_len or (nm_idx < nm_len and (fluid_marks.read_at(usize.wrap(nm_idx)) >> 32u64) == mark_col) {
+                    let has_nm = nm_idx < nm_len and (fluid_marks.read_at(usize.wrap(nm_idx)) >> 32u64) == mark_col
+                    let nm_y = if has_nm { noise_low + noise_height - 1 - i32.wrap((fluid_marks.read_at(usize.wrap(nm_idx)) >> 16u64) & 0xFFFFu64) } else { i32.MIN }
+                    let rm_y = if rmi < rm_len { col_rule_marks.read_at(usize.wrap(rmi)) } else { i32.MIN }
+                    if has_nm and (rmi >= rm_len or nm_y >= rm_y) {
+                        if nm_y <= max_col_y and nm_y >= w_low and nm_y <= w_high {
+                            let nm_at = usize.wrap(nm_y - level_min)
+                            let nm_st = u32(states.read_at((nm_at << 8usize) | col_xz))
+                            if (entries.read_at(usize(nm_st)) & fluid_flag) != 0u32 {
+                                surf_push_mark(out_marks, mut om_len, level_min, level_height, x, z, nm_y)
+                            }
+                        }
+                        nm_idx += 1
+                    } else {
+                        surf_push_mark(out_marks, mut om_len, level_min, level_height, x, z, rm_y)
+                        rmi += 1
+                    }
+                }
+            }
+            has_temp_v = 0
+            has_frozen = 0
+            col_frozen_warm = 0
+            col_idx += 1
+        }
+        io_state.write_at(0usize, 256); io_state.write_at(1usize, nm_idx); io_state.write_at(2usize, om_len)
+        io_state.write_at(6usize, 0)
+        return 0
+    }
+}

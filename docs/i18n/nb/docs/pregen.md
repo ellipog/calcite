@@ -1,0 +1,60 @@
+# Forhåndsgenerering av chunker
+
+Calcite kan generere chunkene i et område på forhånd, slik Chunky-modden gjør, så spillere som utforsker der, aldri må vente på verdensgenerering. Det er innebygd, så du trenger ikke installere noe. Kommandoen er `/pregen`, med de samme underkommandoene som i Chunky, så det du kan fra før, gjelder fortsatt. Bare konsollen og operatører på nivå 4 kan bruke den, fordi den kan holde alle generatortrådene opptatt i timevis.
+
+## Kom raskt i gang {#quick-start}
+
+```
+pregen radius 5000
+pregen start
+```
+
+Det genererer alle chunker innenfor 5 000 blokker fra 0, 0 i et kvadrat, i dimensjonen du er i, eller i Oververdenen hvis du bruker konsollen. Konsollen forteller hvordan det går hvert 5. sekund, og dashboardet viser hvor langt det har kommet, og hvor fort det går:
+
+```
+Forhåndsgenerering i minecraft:overworld: 36 466 av 62 500 chunker (58,35 %), 2 071 i sekundet, 19 s brukt, 13 s igjen, ved 63, 30
+Forhåndsgenerering i minecraft:overworld er ferdig: 62 500 chunker på 31 s, 1 956 i sekundet
+```
+
+## Velg hva som skal genereres {#choosing-what-to-generate}
+
+Hver spiller, og konsollen, har sitt eget utvalg. Det starter som standardvalget i Chunky: et kvadrat på 500 blokker rundt 0, 0, region for region. Disse kommandoene endrer utvalget, og neste `pregen start` bruker det:
+
+| Kommando | Hva den gjør |
+| --- | --- |
+| `pregen dimension <dimension>` | Dimensjonen, for eksempel `minecraft:the_nether`. `pregen world <dimension>` fra Chunky virker også. Før den er satt, er det dimensjonen du er i. |
+| `pregen center [<x> <z>]` | Midtpunktet, i blokker. Uten `x` og `z` er det der du står. |
+| `pregen spawn` | Midtpunktet på spawn i verdenen. |
+| `pregen radius <radius> [<radius_z>]` | Radiusen, i blokker. Et rektangel eller en ellipse kan ha en annen radius langs `z`. |
+| `pregen shape <shape>` | `square`, `rectangle`, `circle`, `ellipse`, `diamond`, `triangle`, `pentagon`, `hexagon` eller `star`. Den første spissen på en trekant, femkant, sekskant eller stjerne peker mot nord. |
+| `pregen pattern <pattern>` | Rekkefølgen chunkene genereres i: `region`, 32 × 32 chunker fra én regionfil om gangen, som skriver hver fil i én omgang og er raskest; `concentric`, kvadratiske ringer utover fra midtpunktet; `spiral`, én spiral utover fra det; eller `loop`, rad for rad. |
+| `pregen worldborder` | Et kvadrat på størrelse med world border, 29 999 984 blokker rundt 0, 0. |
+| `pregen selection` | Viser hva utvalget er nå, og hvor mange chunker det inneholder. |
+
+En chunk er med i området når midten av den ligger innenfor formen.
+
+## Kjør oppgaver {#running-tasks}
+
+| Kommando | Hva den gjør |
+| --- | --- |
+| `pregen start` | Begynner å generere utvalget. Hver dimensjon kan ha én oppgave om gangen. |
+| `pregen pause` | Setter alle oppgaver på pause. Chunkene som er under arbeid, blir ferdige først. |
+| `pregen continue` | Fortsetter alle oppgaver som står på pause. |
+| `pregen cancel` | Avbryter alle oppgaver. |
+| `pregen progress` | Viser hvordan det går med hver oppgave. |
+| `pregen quiet <seconds>` | Hvor ofte konsollen får vite hvordan det går med oppgavene: hvert 5. sekund til du endrer det. |
+| `pregen silent` | Slår av disse fremdriftslinjene, eller slår dem på igjen. Start, fullføring, pause og avbrudd meldes fortsatt. |
+
+Spilleren som startet en oppgave, får beskjed i chatten hver gang en ny tidel er ferdig, og når den er fullført. Operatører får beskjed når en oppgave starter, settes på pause, fortsetter eller avbrytes, slik vanilla varsler dem om andre kommandoer.
+
+## Slik virker det {#how-it-works}
+
+En oppgave holder opptil 1 024 chunker samtidig. Den laster hver chunk med sin egen ticket og slipper den når chunken er ferdig generert og har fått lys. Deretter lagres chunken og lastes ut, slik at minnebruken holder seg flat uansett hvor stort området er. En chunk som allerede er lagret ferdig generert, blir lest, ikke generert på nytt.
+
+Oppgavene overlever omstarter og krasj. Hvor langt hver oppgave har kommet, lagres i `data/calcite/pregen.dat` i verdenen: når den starter, settes på pause, fortsetter, avbrytes eller blir ferdig, hvert 30. sekund mens den kjører, og hver gang verdenen lagres. Når serveren starter, fortsetter hver oppgave der den var, og den står på pause hvis den sto på pause. Chunkene den holdt på med da den stoppet, blir generert på nytt eller lest.
+
+Spillerne går først. Mens chunkene til en spiller lastes i dimensjonen, for eksempel når spilleren kobler til eller reiser inn i nytt terreng, starter ikke oppgaven på nye chunker, og fremdriftslinjen viser `viker for spillerne`. Den fortsetter når chunkene til spilleren er på plass. På testmaskinen vår hadde en ekte klient som koblet til med render distance 32, fått 90 % av chunkene sine etter 2,8 s uten forhåndsgenerering, og etter 3,5 til 3,7 s med en forhåndsgenerering i gang.
+
+En forhåndsgenerert chunk er den samme chunken som en spiller som gikk dit, ville ha generert.
+
+På testmaskinen vår, med 32 tråder, forhåndsgenereres Oververdenen i en ny verden med omtrent 2 000 chunker i sekundet: en radius på 2 000 blokker, 62 500 chunker, tar 31 sekunder, og serveren bruker høyst 764 MB. Det går like fort som Calcite genererer chunker, så det går raskere med flere kjerner. `chunk-workers` i calcite.properties bestemmer hvor mange tråder som genererer chunker.

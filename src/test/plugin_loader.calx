@@ -3,7 +3,7 @@
 /// `trusted-plugins`, the dependency order with its ties, soft dependencies, missing ones,
 /// versions and cycles, `.calcite` bundles and discovery, the fault window and its reports, the
 /// core host functions through the native memory, quarantine attribution of a plugin's frame, the
-/// notices in all five languages, and source builds' hashes. Then, end to end with a calx that
+/// notices in all six languages, and source builds' hashes. Then, end to end with a calx that
 /// builds `--plugin` libraries: source plugins built and cached, a bundle and a loose library
 /// loaded in parallel and in dependency order, calls through the real host table, a runaway loop
 /// and recursion stopped by fuel, a panic contained with its heap freed, auto-disable after 5 faults with
@@ -33,7 +33,8 @@ import plugin.abi_v1.{
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
-import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MODERATION, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, FN_EVENT_SUBSCRIBE, FN_TRY_BREAK_AS_PLAYER, PRIORITY_NORMAL, PRIORITY_OBSERVE}
+import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import std.bytes.{u64_le}
@@ -123,12 +124,18 @@ maps = "*"
     check(m.api_major == 1 and m.api_minor == 0 and m.api_problem() == none, "api_version 1.0 loads here")
     check(m.mc_version == "26.3" and m.protocol == [775i64, 776] and m.main == "homes.calx", "the pins and main file")
     check(m.capabilities == [String("commands"), String("persistence")], "capabilities without the repeat")
+    check(m.reloadable, "plugins allow live reload by default")
+    let base = "id = 'example'\nversion = '1.0.0'\napi_version = '1.0'\n"
+    check(not Manifest.parse("{base}reloadable = false\n")!.reloadable, "a plugin can require a restart")
+    check(Manifest.parse("{base}reloadable = true\n")!.reloadable, "a plugin can explicitly allow reload")
     check(m.depends.len() == 2 and m.depends[0].id == "economy" and not m.depends[0].soft and m.depends[1].soft, "a hard and a soft dependency")
     let newer = Manifest.parse("id = \"x\"\nversion = \"1\"\napi_version = \"{ABI_MAJOR}.{ABI_MINOR + 1}\"\n")!
     check(newer.api_problem() == none, "a newer minor version uses the available host slots")
     let other = Manifest.parse("id = \"x\"\nversion = \"1\"\napi_version = \"{ABI_MAJOR + 1}\"\n")!
     check(other.api_problem() != none, "another major version is refused")
     for (text, want) in [
+        ("id = 'a'\nversion = '1.0.0'\napi_version = '1.0'\nreloadable = 'false'", "`reloadable` must be true or false"),
+        ("id = 'a'\nversion = '1.0.0'\napi_version = '1.0'\nreloadable = 0", "`reloadable` must be true or false"),
         ("version = \"1.0.0\"\napi_version = \"1.0\"", "`id` is missing"),
         ("id = \"Bad\"\nversion = \"1.0.0\"\napi_version = \"1.0\"", "starts with a lowercase letter"),
         ("id = \"a\"\nversion = \"one\"\napi_version = \"1.0\"", "isn't a version"),
@@ -194,11 +201,16 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 21, "the session and management RPC capability bits")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 23, "the session and management RPC capability bits")
     check(capability_bit(String("moderation")) == some(CAP_MODERATION), "the moderation capability bit")
     let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {})!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
     check(policy.decide("staff", ["session_op"]).granted == 1u64 << u64(CAP_SESSION_OP), "explicit session authority")
+    let mining = Policy.parse("[plugins.dig]\ngrant = [\"mine_as_player\"]\n[plugins.watch]\ngrant = [\"protect_mining\"]\n[plugins.both]\ngrant = [\"protect_mining\", \"mine_as_player\"]\ndeny = [\"protect_mining\", \"mine_as_player\"]", ["trusted", "both"], Budgets {})!
+    let asked_mining: List<String> = [String("mine_as_player"), String("protect_mining")]
+    check(mining.decide("trusted", asked_mining).granted == 0 and mining.decide("both", asked_mining).granted == 0, "mine and protect require explicit grants even when trusted")
+    check(mining.decide("dig", asked_mining).granted == 1u64 << u64(CAP_MINE_AS_PLAYER), "mining does not grant veto authority")
+    check(mining.decide("watch", asked_mining).granted == 1u64 << u64(CAP_PROTECT_MINING), "protection cannot mine")
     // Management RPC is the operator's to grant, in `capabilities.toml` or by trusting the plugin,
     // never on request (CAL-2090).
     let rpc = 1u64 << u64(CAP_MANAGEMENT_RPC)
@@ -207,6 +219,7 @@ fn capabilities() {
     let moderation = policy.decide("asker", ["moderation"])
     check(moderation.granted == 0 and moderation.denied == [String("moderation")], "moderation isn't granted on request")
     check(policy.decide("staff", ["management_rpc"]).granted == rpc and policy.decide("trusted", ["management_rpc"]).granted == rpc, "management RPC granted by the operator")
+    mining_grants()
     player_effects()
     inventory_effects()
     player_lookups()
@@ -691,6 +704,36 @@ fn short_descriptor() {
             let refused = match read_descriptor(p) { ok(_) => false, err(_) => true }
             check(protect(base.add(offset), page, 3) == 0 and refused, "reject a guarded header")
             libc.close()
+        }
+    }
+}
+
+fn mining_grants() {
+    let out: List<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let ptr = bytes_at(out)
+    let bindings = Bindings.empty(none)
+    let pre = u64(EVENT_PLAYER_BREAK_CHECK)
+    let normal = u64(PRIORITY_NORMAL)
+    for (extra, controls, mines) in [(0u64, false, false), (1u64 << u64(CAP_MINE_AS_PLAYER), false, true), (1u64 << u64(CAP_PROTECT_MINING), true, false)] {
+        var h = HostBox.new("probe", CAPS_GRANTED | extra, FEATURES_ALL)
+        let state = h.attach(bindings)
+        let load = h.begin(SCOPE_GLOBAL, true, [])
+        let veto = if controls { STATUS_OK } else { STATUS_MISSING_CAPABILITY }
+        let after = if mines { STATUS_OK } else { STATUS_MISSING_CAPABILITY }
+        check(h.dispatch(FN_EVENT_SUBSCRIBE, load, [pre, normal, ptr]) == veto, "only protect_mining can veto a break")
+        check(h.dispatch(FN_EVENT_SUBSCRIBE, load, [pre, u64(PRIORITY_OBSERVE), ptr]) == STATUS_OK, "events can observe the check")
+        for event in [EVENT_PLAYER_MINED, EVENT_PLAYER_BREAK_RESULT] {
+            check(h.dispatch(FN_EVENT_SUBSCRIBE, load, [u64(event), normal, ptr]) == after, "only mine_as_player can receive operation outcomes")
+        }
+        let registered = collect_effects(state, true).load else panic("expected subscriptions")
+        let mask = if controls { 1u32 << PRIORITY_NORMAL } else { 0u32 }
+        check(registered.events.get(EVENT_PLAYER_BREAK_CHECK) == some(mask | (1u32 << PRIORITY_OBSERVE)), "no denied listener")
+        h.end()
+        if not mines {
+            let token = h.begin(SCOPE_REGION, false, [])
+            check(h.dispatch(FN_TRY_BREAK_AS_PLAYER, token, [0, 0, 0, 0, 0, 0, ptr]) == STATUS_MISSING_CAPABILITY, "protection alone cannot queue work")
+            check(collect_effects(state, true).mines.is_empty(), "no denied mining request")
+            h.end()
         }
     }
 }
@@ -1707,6 +1750,11 @@ fn notice_texts() {
         for p in problems {
             check(not why(p.copy(), loc).is_empty(), "{loc.code()}: why")
         }
+        let blocked = Notice.MiningBlocked(String("guard"))
+        let warning = ops_chat(blocked.copy(), loc, 60)!
+        check(warning.contains("guard") and warning.contains("player_break_check"), "{loc.code()}: missing protection alert: {warning}")
+        let report = entries(blocked, loc, 5, 60)
+        check(report.len() == 1 and report[0].message.contains("player_break_check"), "{loc.code()}: missing protection log")
         let chat = ops_chat(Notice.Faulted(f.copy()), loc, 60)!
         check(chat.contains("demo") and chat.contains("5"), "{loc.code()}: the operators' alert: {chat}")
     }
