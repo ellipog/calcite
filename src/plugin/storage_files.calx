@@ -10,22 +10,7 @@ import std.path.{join, parent_dir}
 pub struct StorageFiles {
     pub handle: u64
     pub root: String
-}
-
-fn regular(path: String, required: bool) -> i32 {
-    return match kind(path) {
-        ok(some(Kind.File)) => STATUS_OK,
-        ok(none) => if required { STATUS_NOT_FOUND } else { STATUS_OK },
-        ok(_) => STATUS_BAD_ARGUMENT,
-        err(_) => STATUS_IO_ERROR,
-    }
-}
-
-fn file_status(error: FsError) -> i32 {
-    return match error {
-        FsError.NotFound => STATUS_NOT_FOUND,
-        _ => STATUS_IO_ERROR,
-    }
+    pub failure: String? = none
 }
 
 fn valid_range(offset: u64, len: usize) -> bool {
@@ -54,29 +39,51 @@ fn discard(path: String) {
     if let err(_) = remove_file(path) {}
 }
 
-fn sync_folder(folder: String) -> i32 {
-    match kind(folder) {
-        ok(some(Kind.Dir)) => {},
-        _ => return STATUS_IO_ERROR,
-    }
-    let from = temp_name(folder)
-    let to = temp_name(folder)
-    if let err(e) = write_temp(from, []) { return file_status(e) }
-    let status = match rename_synced(from, to) {
-        ok => STATUS_OK,
-        err(e) => {
-            discard(from)
-            file_status(e)
-        },
-    }
-    discard(to)
-    return status
-}
-
 impl StorageFiles {
-    pub fn read(self, name: String, out: mut List<u8>) -> i32 {
+    fn file_status(mut self, operation: String, error: FsError) -> i32 {
+        if error == FsError.NotFound { return STATUS_NOT_FOUND }
+        self.failure = some("{operation}: {error}")
+        return STATUS_IO_ERROR
+    }
+
+    fn regular(mut self, path: String, required: bool) -> i32 {
+        return match kind(path) {
+            ok(some(Kind.File)) => STATUS_OK,
+            ok(none) => if required { STATUS_NOT_FOUND } else { STATUS_OK },
+            ok(_) => STATUS_BAD_ARGUMENT,
+            err(e) => {
+                self.failure = some("checking file kind: {e}")
+                STATUS_IO_ERROR
+            },
+        }
+    }
+
+    fn sync_folder(mut self, folder: String) -> i32 {
+        match kind(folder) {
+            ok(some(Kind.Dir)) => {},
+            err(e) => {
+                self.failure = some("checking directory kind: {e}")
+                return STATUS_IO_ERROR
+            },
+            _ => return STATUS_IO_ERROR,
+        }
+        let from = temp_name(folder)
+        let to = temp_name(folder)
+        if let err(e) = write_temp(from, []) { return self.file_status("writing directory sync marker", e) }
+        let status = match rename_synced(from, to) {
+            ok => STATUS_OK,
+            err(e) => {
+                discard(from)
+                self.file_status("renaming directory sync marker", e)
+            },
+        }
+        discard(to)
+        return status
+    }
+
+    pub fn read(mut self, name: String, out: mut List<u8>) -> i32 {
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = regular(path, true)
+        let status = self.regular(path, true)
         if status != STATUS_OK { return status }
         match read_part(path, 0, MAX_BYTES + 1) {
             ok(bytes) => {
@@ -84,42 +91,42 @@ impl StorageFiles {
                 out.extend(bytes)
                 return STATUS_OK
             },
-            err(e) => return file_status(e),
+            err(e) => return self.file_status("reading file", e),
         }
     }
 
-    pub fn replace(self, name: String, bytes: List<u8>) -> i32 {
+    pub fn replace(mut self, name: String, bytes: List<u8>) -> i32 {
         if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = regular(path, false)
+        let status = self.regular(path, false)
         if status != STATUS_OK { return status }
         let parent = parent_dir(path) ?? self.root.copy()
-        if let err(e) = make_dir_all(parent) { return file_status(e) }
+        if let err(e) = make_dir_all(parent) { return self.file_status("creating parent directory", e) }
         let temporary = temp_name(parent)
-        if let err(e) = write_temp(temporary, bytes) { return file_status(e) }
+        if let err(e) = write_temp(temporary, bytes) { return self.file_status("writing replacement file", e) }
         if let err(e) = rename_synced(temporary, path) {
             discard(temporary)
-            return file_status(e)
+            return self.file_status("renaming replacement file", e)
         }
         return STATUS_OK
     }
 
-    pub fn read_at(self, name: String, offset: u64, len: usize, out: mut List<u8>) -> i32 {
+    pub fn read_at(mut self, name: String, offset: u64, len: usize, out: mut List<u8>) -> i32 {
         if len > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
         if not valid_range(offset, len) { return STATUS_BAD_ARGUMENT }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = regular(path, true)
+        let status = self.regular(path, true)
         if status != STATUS_OK { return status }
         match read_part(path, offset, len) {
             ok(bytes) => {
                 out.extend(bytes)
                 return STATUS_OK
             },
-            err(e) => return file_status(e),
+            err(e) => return self.file_status("reading at offset {offset}", e),
         }
     }
 
-    pub fn write_at(self, name: String, offset: u64, bytes: List<u8>) -> i32 {
+    pub fn write_at(mut self, name: String, offset: u64, bytes: List<u8>) -> i32 {
         if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
         if not valid_range(offset, bytes.len()) { return STATUS_BAD_ARGUMENT }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
@@ -127,79 +134,86 @@ impl StorageFiles {
             ok(none) => true,
             ok(some(Kind.File)) => false,
             ok(_) => return STATUS_BAD_ARGUMENT,
-            err(_) => return STATUS_IO_ERROR,
+            err(e) => {
+                self.failure = some("checking file kind: {e}")
+                return STATUS_IO_ERROR
+            },
         }
         let parent = parent_dir(path) ?? self.root.copy()
-        if let err(e) = make_dir_all(parent) { return file_status(e) }
+        if let err(e) = make_dir_all(parent) { return self.file_status("creating parent directory", e) }
         if missing {
             match create_new(path, 0o600) {
                 ok(file) => {
                     if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
                         if let err(_) = file.close() {}
-                        return file_status(e)
+                        return self.file_status("writing new file at offset {offset}", e)
                     }
-                    if let err(e) = file.close() { return file_status(e) }
+                    if let err(e) = file.close() { return self.file_status("closing new file", e) }
                     return STATUS_OK
                 },
                 err(FsError.Exists) => {
-                    let status = regular(path, true)
+                    let status = self.regular(path, true)
                     if status != STATUS_OK { return status }
                 },
-                err(e) => return file_status(e),
+                err(e) => return self.file_status("creating new file", e),
             }
         }
-        if let err(e) = write_parts(path, [(offset, bytes.copy())], false) { return file_status(e) }
+        if let err(e) = write_parts(path, [(offset, bytes.copy())], false) { return self.file_status("writing existing file at offset {offset}", e) }
         return STATUS_OK
     }
 
-    pub fn size(self, name: String, out: mut u64) -> i32 {
+    pub fn size(mut self, name: String, out: mut u64) -> i32 {
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = regular(path, true)
+        let status = self.regular(path, true)
         if status != STATUS_OK { return status }
         match metadata(path) {
             ok(info) => {
                 out = info.size
                 return STATUS_OK
             },
-            err(e) => return file_status(e),
+            err(e) => return self.file_status("reading file size", e),
         }
     }
 
-    pub fn rename(self, from: String, to: String) -> i32 {
+    pub fn rename(mut self, from: String, to: String) -> i32 {
         let source = sandboxed(self.root, from) else return STATUS_BAD_ARGUMENT
         let destination = sandboxed(self.root, to) else return STATUS_BAD_ARGUMENT
-        let status = regular(source, true)
+        let status = self.regular(source, true)
         if status != STATUS_OK { return status }
-        let target_status = regular(destination, false)
+        let target_status = self.regular(destination, false)
         if target_status != STATUS_OK { return target_status }
         if source == destination { return STATUS_OK }
-        if let err(e) = rename_synced(source, destination) { return file_status(e) }
+        if let err(e) = rename_synced(source, destination) { return self.file_status("renaming file", e) }
         let parent = parent_dir(source) ?? self.root.copy()
-        return if parent == (parent_dir(destination) ?? self.root.copy()) { STATUS_OK } else { sync_folder(parent) }
+        return if parent == (parent_dir(destination) ?? self.root.copy()) { STATUS_OK } else { self.sync_folder(parent) }
     }
 
-    pub fn remove(self, name: String) -> i32 {
+    pub fn remove(mut self, name: String) -> i32 {
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = regular(path, true)
+        let status = self.regular(path, true)
         if status != STATUS_OK { return status }
-        if let err(e) = remove_file(path) { return file_status(e) }
-        return sync_folder(parent_dir(path) ?? self.root.copy())
+        if let err(e) = remove_file(path) { return self.file_status("removing file", e) }
+        let parent = parent_dir(path) ?? self.root.copy()
+        return self.sync_folder(parent)
     }
 
-    pub fn sync(self, name: String) -> i32 {
-        if name.is_empty() { return sync_folder(self.root) }
+    pub fn sync(mut self, name: String) -> i32 {
+        if name.is_empty() {
+            let folder = self.root.copy()
+            return self.sync_folder(folder)
+        }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = regular(path, true)
+        let status = self.regular(path, true)
         if status != STATUS_OK { return status }
         let file = match open(path) {
             ok(f) => f,
-            err(e) => return file_status(e),
+            err(e) => return self.file_status("opening file to sync", e),
         }
         if let err(e) = file.sync() {
             if let err(_) = file.close() {}
-            return file_status(e)
+            return self.file_status("syncing file", e)
         }
-        if let err(e) = file.close() { return file_status(e) }
+        if let err(e) = file.close() { return self.file_status("closing synced file", e) }
         return STATUS_OK
     }
 }
