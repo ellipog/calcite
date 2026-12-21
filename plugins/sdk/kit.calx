@@ -20,9 +20,10 @@ import calcite.{
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
     NetCtx, Player, RegionCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
-    STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
+    STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
+import std.bytes.{put_u32_le}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.toml.{Toml, parse as toml_parse, write as toml_write}
 
@@ -1428,6 +1429,82 @@ pub fn fire_event<C: TickCtx>(c: C, event: u32, payload: List<u8>) -> (bool, Tag
         err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
     }
     return (out[0] != 0, fields)
+}
+
+/// One target in an ordered batch of survival breaks.
+pub struct BreakTarget {
+    pub pos: BlockPos
+    /// The exact runtime block state at this position.
+    pub expected: u32
+    /// Zero for an independent target, otherwise the one-based index of an earlier
+    /// target touching this one by face, edge or corner.
+    pub parent: u32 = 0
+}
+
+/// One settled target. Its index in the submission is the page offset plus its index here.
+pub struct BreakOutcome {
+    pub pos: BlockPos
+    /// Zero if rejected before the break check.
+    pub op: i64
+    /// Only "mined" confirms a harvest.
+    pub reason: String
+}
+
+/// A page of up to 64 outcomes in submission order.
+pub struct BreakBatch {
+    pub origin: i64
+    /// Number of targets submitted, including any still waiting.
+    pub count: i32
+    /// Zero-based index of the first requested target, even if the page is empty.
+    pub offset: i32
+    pub results: List<BreakOutcome>
+}
+
+impl BreakBatch {
+    /// Whether this page reaches the end of the submitted list.
+    pub fn complete(self) -> bool {
+        return i64(self.offset) + i64.wrap(self.results.len()) == i64(self.count)
+    }
+}
+
+/// Queue up to 1024 targets after a direct harvest. The reserve is the minimum
+/// durability to keep, or zero for normal wear. Save the ticket for poll_breaks.
+pub fn queue_breaks(c: RegionCtx, player: Player, world: World, origin: i64, targets: List<BreakTarget>, reserve: i32) -> i64 ! AbiError {
+    if targets.is_empty() or targets.len() > 1024 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var data = List<u8>()
+    for target in targets {
+        target.pos.put(mut data)
+        put_u32_le(mut data, target.expected)
+        put_u32_le(mut data, target.parent)
+    }
+    return try c.break_blocks_as_player(player, world, origin, data, reserve)
+}
+
+/// Poll from the next tick in the region or globally. Start at zero and advance
+/// only by the number of outcomes returned. Retry an empty, incomplete page next tick.
+/// A completed ticket remains readable for 200 ticks in the same plugin instance.
+pub fn poll_breaks<C: TickCtx>(c: C, ticket: i64, offset: i32 = 0) -> BreakBatch ! AbiError {
+    var data = List<u8>()
+    _ = try checked(abi.break_batch_result(c.tick_token(), ticket, offset, mut data))
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(m) = try one_tag(data) else fail bad
+    let Tag.Long(origin) = m.find("origin") else fail bad
+    let Tag.Int(count) = m.find("count") else fail bad
+    let Tag.Int(start) = m.find("offset") else fail bad
+    let Tag.List(rows) = m.find("results") else fail bad
+    if count < 1 or count > 1024 or start != offset or start < 0 or start > count { fail bad }
+    if rows.len() > 64 or rows.len() > usize.wrap(count - start) { fail bad }
+    var results = List<BreakOutcome>()
+    for row in rows {
+        let Tag.Compound(fields) = row else fail bad
+        let Tag.IntArray(coords) = fields.find("pos") else fail bad
+        if coords.len() != 3 { fail bad }
+        let Tag.Long(op) = fields.find("op") else fail bad
+        let Tag.String(reason) = fields.find("reason") else fail bad
+        let pos = BlockPos { x: coords[0], y: coords[1], z: coords[2] }
+        results.push(BreakOutcome { pos: pos, op: op, reason: reason.copy() })
+    }
+    return BreakBatch { origin: origin, count: count, offset: start, results: results }
 }
 
 /// Whether `p` has the permission `node`, asking the permission provider if one is claimed.
