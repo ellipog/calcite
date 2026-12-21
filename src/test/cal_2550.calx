@@ -1,0 +1,194 @@
+module test.cal_2550
+
+// CAL-2550: an end gateway set and taken away while two players' raw play packets are kept sends
+// the same bytes run after run. Light handed back the sections a run reached in the order of a
+// hash set that keeps its table when cleared, so the order followed the most sections any run
+// before had reached, which follows how light's thread batched the chunks it lit at the join, and
+// the light updates of the gateway's chunks (3, 2) and (2, 3) went out one way or the other.
+// CAL-2305's phases with the gateway set in its phase and taken away after it, a first run and
+// then 20 more at 1 and 4 workers, with the split's owners sealed and with every cut copy kept,
+// as CALCITE_FREEZE_ALL keeps them, each the same as the first on both players' raw play packet
+// bytes. The gateway's light updates and those of its removal go to its chunks in section key
+// order, so one run catches a light update order that follows anything else.
+
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundLightUpdate}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, one_player, stopped}
+
+// Runs compared with the first.
+const RUNS: usize = 20
+
+// The gateway phase and the one after its removal, by their places among the phases.
+const GATEWAY: usize = 9
+const PEARL: usize = 10
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    // The phases' names, and West's and East's packet counts at the end of each.
+    names: List<String>
+    west_ends: List<usize>
+    east_ends: List<usize>
+}
+
+struct Seen {
+    west_at: usize
+    east_at: usize
+    names: List<String> = List<String>()
+    west_ends: List<usize> = List<usize>()
+    east_ends: List<usize> = List<usize>()
+}
+
+fn sent(rig: Rig, at: usize) -> usize {
+    if let bytes = rig.clients[at].play_bytes {
+        return bytes.len()
+    }
+    return 0
+}
+
+// Runs `commands` at once, then `ticks` ticks; then kills what it tagged "p" and lets them go.
+fn phase(rig: mut Rig, seen: mut Seen, name: str, commands: List<String>, ticks: i32) {
+    for c in commands {
+        rig.console(c.copy())
+    }
+    rig.tick_n(ticks)
+    seen.names.push(String(name))
+    rig.console(String("kill @e[tag=p]"))
+    rig.tick_n(25)
+    seen.west_ends.push(sent(rig, seen.west_at))
+    seen.east_ends.push(sent(rig, seen.east_at))
+}
+
+// Two creative players 720 blocks apart at night, each with quiet mobs around them, then
+// CAL-2305's phases with the gateway set in its own and taken away after it.
+fn run(v: Vanilla, rsa: RsaKey, threads: usize, freeze_all: bool, at: usize) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2550-{at}", "West", true, some(100))
+    var rig = made
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    rig.server.set_mob_skips(freeze_all, false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    var seen = Seen { west_at: west_at, east_at: east_at }
+
+    let base: List<String> = ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6 \{Tags:[\"w_cow\"]\}", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6 \{Tags:[\"e_cow\"]\}", "summon sheep 726 -60 2"]
+    phase(mut rig, mut seen, "quiet", base, 6)
+    phase(mut rig, mut seen, "refs", ["summon pig 728 -60 10 \{UUID:[I;0,1,0,2],Tags:[\"e_named\",\"p\"]\}", "summon wolf 10 -60 10 \{anger_end_time:100000L,angry_at:[I;0,1,0,2],Tags:[\"p\"]\}", "summon arrow 3 -58 12 \{Motion:[0.4,0.0,0.0],Owner:[I;0,1,0,2],Tags:[\"p\"]\}"], 6)
+    phase(mut rig, mut seen, "leash", ["summon cow 14 -60 14 \{UUID:[I;0,3,0,4],Tags:[\"p\"]\}", "summon pig 730 -60 14 \{leash:\{UUID:[I;0,3,0,4]\},Tags:[\"p\"]\}"], 4)
+    let cow_back = String("tp @e[tag=e_cow] 712 -60 6")
+    phase(mut rig, mut seen, "follow", [cow_back.copy(), "summon iron_golem 10 -60 -10 \{attributes:[\{id:\"minecraft:follow_range\",base:2048.0\}],Tags:[\"p\"]\}"], 20)
+    phase(mut rig, mut seen, "creeper", [cow_back.copy(), "summon creeper 10 -60 -6 \{ExplosionRadius:127b,Tags:[\"p\"]\}"], 4)
+    phase(mut rig, mut seen, "fireball", [cow_back.copy(), "summon fireball 34 -59 2 \{acceleration_power:800.0d,Motion:[0.5,0.0,0.0],Tags:[\"p\"]\}"], 4)
+    phase(mut rig, mut seen, "knockback", [cow_back.copy(), "summon zombie 20 -60 -4 \{equipment:\{mainhand:\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:knockback\":255\}\}\}\},Tags:[\"p\"]\}"], 4)
+    phase(mut rig, mut seen, "speed", [cow_back.copy(), "summon pig 8 -60 -8 \{attributes:[\{id:\"minecraft:movement_speed\",base:100.0\}],Tags:[\"p\"]\}"], 4)
+    phase(mut rig, mut seen, "cart", ["summon command_block_minecart 8 -60 -12 \{Tags:[\"p\"]\}"], 4)
+    phase(mut rig, mut seen, "gateway", ["setblock 36 -55 36 minecraft:end_gateway", "summon arrow 34 -58 40 \{Motion:[0.5,0.0,0.0],Tags:[\"p\"]\}"], 4)
+    rig.console(String("setblock 36 -55 36 minecraft:air"))
+    phase(mut rig, mut seen, "pearl", ["summon pig 12 -60 -16 \{UUID:[I;0,5,0,6],Tags:[\"p\"]\}", "summon ender_pearl 12 -55 -14 \{Owner:[I;0,5,0,6],Tags:[\"p\"]\}"], 4)
+
+    let west = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let east = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { west: west, east: east, names: seen.names, west_ends: seen.west_ends, east_ends: seen.east_ends }
+}
+
+fn light_update_id() -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for i in 0..names.len() {
+        if names[i] == "light_update" {
+            return i32.wrap(i)
+        }
+    }
+    panic("no light_update packet")
+}
+
+// A packet as the failure shows it: its ID and size, and a light update's chunk.
+fn shown(packets: List<(i32, List<u8>)>, i: usize) -> String {
+    if i >= packets.len() {
+        return String("none")
+    }
+    let (id, bytes) = packets[i]
+    if id == light_update_id() {
+        var r = Reader.new(bytes.copy())
+        match ClientboundLightUpdate.read(mut r) {
+            ok(p) => return "light_update of chunk {p.x} {p.z}, {bytes.len()} bytes",
+            err(_) => {},
+        }
+    }
+    return "ID {id}, {bytes.len()} bytes"
+}
+
+// Where two players' play packets first differ: the packet, each side's, and the phase it was sent
+// in, by the packet counts `ends` gives at each phase's end.
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>, ends: List<usize>, names: List<String>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    var during = String("after the phases")
+    for p in 0..ends.len() {
+        if i < ends[p] {
+            during = names[p].copy()
+            break
+        }
+    }
+    return "first at packet {i} ({shown(a, i)} vs {shown(b, i)}) in phase {during}"
+}
+
+// The chunks of the light updates West was sent in phase `at`.
+fn lit_in(r: Run, at: usize) -> List<(i32, i32)> {
+    var out = List<(i32, i32)>()
+    let from = if at == 0 { 0usize } else { r.west_ends[at - 1] }
+    for i in from..r.west_ends[at] {
+        let (id, bytes) = r.west[i]
+        if id == light_update_id() {
+            var reader = Reader.new(bytes.copy())
+            let p = ClientboundLightUpdate.read(mut reader)!
+            out.push((p.x, p.z))
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let first = run(v, rsa, 1usize, false, 0usize)
+    check(first.names[GATEWAY] == "gateway" and first.names[PEARL] == "pearl", "the phases are {first.names}")
+    // West has the gateway's chunk (2, 2) inside its view and (2, 3) and (3, 2) on its edge, whose
+    // sections' keys put (2, 3) first.
+    let lit = lit_in(first, GATEWAY)
+    let want: List<(i32, i32)> = [(2, 3), (3, 2)]
+    check(lit == want, "the gateway's light updates went to chunks {lit}, not {want}")
+    let gone = lit_in(first, PEARL)
+    check(gone == want, "the gateway's removal's light updates went to chunks {gone}, not {want}")
+    for k in 0..RUNS {
+        let threads = if k % 2 == 0 { 4usize } else { 1usize }
+        let freeze_all = (k / 2) % 2 == 1
+        let what = "run {k + 1} ({if threads == 1 { "1 worker" } else { "4 workers" }}{if freeze_all { ", every cut copy kept" } else { "" }})"
+        let r = run(v, rsa, threads, freeze_all, k + 1)
+        check(r.west == first.west, "{what} differed from the first on West's raw play packet bytes ({r.west.len()} vs {first.west.len()} packets), {first_diff(first.west, r.west, first.west_ends, first.names)}")
+        check(r.east == first.east, "{what} differed from the first on East's raw play packet bytes ({r.east.len()} vs {first.east.len()} packets), {first_diff(first.east, r.east, first.east_ends, first.names)}")
+    }
+    set_workers(original)
+    println("cal_2550: {RUNS + 1} runs at 1 and 4 workers, sealed and with every cut copy kept, sent West's {first.west.len()} and East's {first.east.len()} play packets the same, the gateway's light updates and its removal's to {want}")
+    println("ok")
+}
