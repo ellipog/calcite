@@ -398,7 +398,7 @@ int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_
 
 ## terrain_request
 
-呼び出しが成功したら、移動先チャンク1つに一時的な読み込みチケットを予約します。処理は後続のティックで行われ、プレイヤーは移動しません。準備状況は `terrain_top_y` または `terrain_block_get` で確認できます。サーバー全体で保留中と有効なチケットが16件に達すると `budget_exceeded` を返します。
+呼び出しが成功したら、移動先チャンク1つに一時的な読み込みチケットを予約します。処理は後続のティックで行われ、プレイヤーは移動しません。準備状況は `terrain_top_y` または `terrain_block_get` で確認できます。サーバー全体で保留中と有効なチケットの合計が `plugin-terrain-tickets` の上限に達すると `budget_exceeded` を返します。既定の上限は 16 件です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
