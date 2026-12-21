@@ -65,7 +65,7 @@ import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
@@ -1232,6 +1232,7 @@ const RPC_CLIENT: u64 = CLIENT_ADDRESS | (1u64 << 62)
 // Taking a stack out and putting an identical one back changes the hand epoch.
 struct MiningOrigin {
     op: i64
+    anchor: BlockPos
     retired: bool = false
     world: u64
     tick: u64
@@ -1242,8 +1243,20 @@ struct MiningOrigin {
     tool: Shared<Tag>
 }
 
+// Compare block centers. Bound each difference before squaring, even for
+// coordinates at opposite ends of the signed range.
+fn within_mining_origin(anchor: BlockPos, pos: PluginBlockPos) -> bool {
+    let dx = i64(pos.x) - i64(anchor.x)
+    let dy = i64(pos.y) - i64(anchor.y)
+    let dz = i64(pos.z) - i64(anchor.z)
+    if dx.abs() > 16 or dy.abs() > 16 or dz.abs() > 16 { return false }
+    return dx * dx + dy * dy + dz * dz <= 16 * 16
+}
+
 struct MiningAttempt {
     origin: i64 = 0
+    from_origin: bool = false
+    check_failed: bool = false
     op: i64 = 0
     harvested: bool = false
 }
@@ -34230,16 +34243,16 @@ impl Network {
 
     // Only the actor's name and UUID are queryable. No other players,
     // inventories, entity lists or world data have to be collected.
-    fn audit_record(mut self, con: Connection, d: usize, event: u32, operation: i64, record: own JavaHashMap<String, Tag>) -> bool {
-        if operation <= 0 { return false }
+    fn audit_record(mut self, con: Connection, d: usize, event: u32, operation: i64, record: own JavaHashMap<String, Tag>) -> EventOutcome {
+        if operation <= 0 { return EventOutcome { cancelled: true, check_failed: true } }
         let check = event == EVENT_BLOCK_BREAK_CHECK
         var body = record
         if not check {
-            if self.action_sequence == i64.MAX { return false }
+            if self.action_sequence == i64.MAX { return EventOutcome { cancelled: true, check_failed: true } }
             self.action_sequence += 1
             body.insert(String("sequence"), Tag.Long(self.action_sequence))
         }
-        let actor = con.profile else return false
+        let actor = con.profile else return EventOutcome { cancelled: true, check_failed: true }
         let info = DirectoryInfo {
             player: plugin_player(con), world: self.plugin_world_handle(d),
             uuid_most: u64.wrap(actor.id.most), uuid_least: u64.wrap(actor.id.least),
@@ -34254,9 +34267,9 @@ impl Network {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(info.player)))
         fields.insert(String("record"), Tag.Compound(body))
-        let ok(input) = frame_event(fields) else return false
+        let ok(input) = frame_event(fields) else return EventOutcome { cancelled: true, check_failed: true }
         let region = self.entity_region(d, con.player.entity_id) ?? 0
-        let dr = mut self.driver.value else return false
+        let dr = mut self.driver.value else return EventOutcome { cancelled: true, check_failed: true }
         let online = dr.host.bindings.online.take()
         let prior = (dr.host.client, dr.host.bindings.region_player, dr.host.bindings.region_world, dr.host.bindings.region)
         dr.host.bindings.region_player = info.player
@@ -34270,7 +34283,7 @@ impl Network {
         dr.host.bindings.region_player = prior.1
         dr.host.bindings.region_world = prior.2
         dr.host.bindings.region = prior.3
-        return not out.cancelled
+        return out
     }
 
     fn pickup_record(mut self, con: Connection, d: usize, record: own JavaHashMap<String, Tag>) {
@@ -34298,7 +34311,7 @@ impl Network {
 
     fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0) -> EventOutcome {
         let lent = self.lend_player(con)
-        if not lent { return EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK } }
+        if not lent { return EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK } }
         let slots = self.by_joining()
         var joined = List<usize>()
         let (directory, snapshot) = self.player_directory(slots, false, mut joined, true)
@@ -34308,7 +34321,7 @@ impl Network {
         let draws = self.lend_draws()
         var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
-        var outcome = EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK }
+        var outcome = EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK }
         let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             for p in directory.value {
@@ -101448,12 +101461,15 @@ impl Network {
 
     // Save the post-wear stack. A broken or replaced tool cannot pass its
     // authority on to another stack, even in the same hotbar slot.
-    fn remember_break(self, con: mut Connection, attempt: MiningAttempt, selected: i32, epoch: u64, teleport: i32) {
+    fn remember_break(self, con: mut Connection, attempt: MiningAttempt, pos: BlockPos, selected: i32, epoch: u64, teleport: i32) {
         let previous = con.mining_origin.take()
-        let started = if attempt.origin == 0 { self.driver.value!.host.permission_tick } else {
+        // A child may update the tool after wear, never the center or lifetime.
+        let (started, anchor) = if attempt.origin == 0 {
+            (self.driver.value!.host.permission_tick, pos)
+        } else {
             let base = previous else return
             if base.retired or base.op != attempt.origin { return }
-            base.tick
+            (base.tick, base.anchor)
         }
         if con.player.selected != selected or con.player.inventory.hand_epoch != epoch or con.player.teleport_id != teleport { return }
         if con.player.mode != GameType.Survival or not player_alive(con) or con.player.awaiting { return }
@@ -101462,7 +101478,7 @@ impl Network {
         if items.component(held.copy(), String("minecraft:tool")) == none { return }
         con.mining_origin = some(MiningOrigin {
             op: if attempt.origin == 0 { attempt.op } else { attempt.origin },
-            world: self.plugin_world_handle(con.player.dim), tick: started, entity_id: con.player.entity_id,
+            world: self.plugin_world_handle(con.player.dim), tick: started, anchor: anchor, entity_id: con.player.entity_id,
             teleport: teleport, selected: selected, hand: epoch, tool: Shared(held),
         })
     }
@@ -101519,7 +101535,9 @@ impl Network {
         } else { return }
         for (owner, epoch, req) in pending {
             if self.plugin_epoch(owner) != some(epoch) { continue }
-            var attempt = MiningAttempt { origin: req.origin }
+            let grants = self.driver.value!.host.plugins[owner].granted
+            let both = (1u64 << CAP_MINE_AS_PLAYER) | (1u64 << CAP_MINE_FROM_ORIGIN)
+            var attempt = MiningAttempt { origin: req.origin, from_origin: grants & both == both }
             let reason = self.requested_break(req, mut attempt)
             if self.plugin_epoch(owner) != some(epoch) { continue }
             var fields = JavaHashMap<String, Tag>()
@@ -101527,6 +101545,7 @@ impl Network {
             fields.insert(String("origin"), Tag.Long(req.origin))
             fields.insert(String("op"), Tag.Long(attempt.op))
             fields.insert(String("pos"), Tag.IntArray([req.pos.x, req.pos.y, req.pos.z]))
+            if attempt.check_failed { fields.insert(String("check_failed"), Tag.Byte(1)) }
             fields.insert(String("reason"), Tag.Str(reason))
             if let ok(input) = frame_event(fields) {
                 let slots = self.by_joining()
@@ -101619,7 +101638,8 @@ impl Network {
         if not held.java_equals(base.tool.value) { return String("tool_changed") }
         let d = con.player.dim
         let (x, y, z) = (req.pos.x, req.pos.y, req.pos.z)
-        if not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
+        if not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) and
+            not (attempt.from_origin and within_mining_origin(base.anchor, req.pos)) {
             return String("out_of_reach")
         }
         if let (grant, _) = con.player.session_level {
@@ -102486,6 +102506,7 @@ impl Network {
             if gate {
                 let result = self.break_event(EVENT_PLAYER_BREAK_CHECK, mut con, x, y, z, state, BreakRewards(), true, op: attempt.op, origin: attempt.origin)
                 if result.cancelled {
+                    attempt.check_failed = result.check_failed
                     cancelled = true
                     if attempt.origin == 0 { self.reject_break(mut con, f, x, y, z, delayed) }
                     return false
@@ -102493,7 +102514,9 @@ impl Network {
             }
             if audit_gate {
                 let fields = break_snapshot(f, BlockPos { x: x, y: y, z: z }, state, self.levels[d].block_entity_tag(x, y, z), attempt.op, attempt.origin)
-                if not self.audit_record(con, d, EVENT_BLOCK_BREAK_CHECK, attempt.op, fields) {
+                let result = self.audit_record(con, d, EVENT_BLOCK_BREAK_CHECK, attempt.op, fields)
+                if result.cancelled {
+                    attempt.check_failed = result.check_failed
                     cancelled = true
                     if attempt.origin == 0 { self.reject_break(mut con, f, x, y, z, delayed) }
                     return false
@@ -102546,7 +102569,7 @@ impl Network {
         let mined = self.break_body(mut con, target, shared, false, edits, late, checked, mut dispatched, mut attempt.harvested, reward_op)
         self.levels[d].done_mined()
         if mined and attempt.harvested and observe and attempt.op > 0 and con.player.dim == d {
-            self.remember_break(mut con, attempt, selected, epoch, teleport)
+            self.remember_break(mut con, attempt, target.pos, selected, epoch, teleport)
             dispatched = true
             let who = plugin_player(con)
             let amount = self.levels[d].pending_mining_xp(attempt.op)

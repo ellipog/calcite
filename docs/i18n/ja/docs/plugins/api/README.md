@@ -7,7 +7,7 @@ description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した c
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.5。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.6。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -171,6 +171,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `mine_as_player` | 21 | いいえ | プレイヤーがブロックを採掘した後、サバイバルモードでの追加の採掘を要求します。 |
 | `protect_mining` | 22 | いいえ | ブロックが除去される前にプレイヤーの採掘を拒否します。信頼済みのプラグインでも管理者による明示的な付与が必要です。 |
 | `action_audit` | 23 | いいえ | 操作記録からブロックエンティティとインベントリのデータを読み、シミュレーションの前に採掘を拒否できます。信頼済みのプラグインにも明示的な許可が必要です。 |
+| `mine_from_origin` | 24 | いいえ | `try_break_as_player` で通常のリーチ外でも最初に採掘したブロックから 16 ブロック以内を対象にできます。信頼済みのプラグインでも、管理者が `mine_as_player` と `mine_from_origin` の両方を明示的に許可する必要があります。 |
 
 ### 権限別インポート {#imports-by-capability}
 

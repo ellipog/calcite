@@ -118,7 +118,7 @@ Com o servidor parado, copie apenas `package.calcite` para `plugins/hello.calcit
 
 Inicie o servidor. Por padrão, um pacote fora da lista prefere `plugin.wasm`. Com `require-trusted-plugins=true`, adicione o ID do manifesto a `trusted-plugins` para rodar a biblioteca nativa ou selecione WASM com `wasm-plugins`. `trusted-source-plugins` só autoriza builds locais a partir do código-fonte.
 
-O código nativo pode ser executado assim que a biblioteca é aberta. `trusted-plugins` concede todas as capacidades solicitadas exceto `session_op`, `mine_as_player` e `protect_mining` e confia no ID, não em um arquivo específico. Só adicione o ID à lista separada por vírgulas se confiar no binário (`trusted-plugins=hello` se a lista estiver vazia). Verifique cada substituição antes de reiniciar. Confira no log de inicialização se `hello` foi carregado no ambiente de execução nativo.
+O código nativo pode ser executado assim que a biblioteca é aberta. `trusted-plugins` concede todas as capacidades solicitadas exceto `session_op`, `action_audit`, `mine_from_origin`, `mine_as_player` e `protect_mining` e confia no ID, não em um arquivo específico. Só adicione o ID à lista separada por vírgulas se confiar no binário (`trusted-plugins=hello` se a lista estiver vazia). Verifique cada substituição antes de reiniciar. Confira no log de inicialização se `hello` foi carregado no ambiente de execução nativo.
 
 ## Cargos dos jogadores
 

@@ -233,7 +233,7 @@ Returnerer 0 når kallet lykkes.
 
 ## try_break_as_player
 
-Legger én blokk i kø til et senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i overlevelsesmodus, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken.
+Legger én blokk i kø til et senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i overlevelsesmodus, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken. Med `mine_from_origin` godtas også mål utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken målt i tre dimensjoner. Flere brudd flytter ikke sentrum eller forlenger fristen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

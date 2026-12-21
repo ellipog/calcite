@@ -233,7 +233,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## try_break_as_player
 
-Pone un bloque en cola para un tick posterior. Suscríbete primero a `player_mined` y `player_break_result`. La última rotura directa con éxito en supervivencia autoriza solicitudes durante un máximo de 200 ticks. Antes de minar, el servidor vuelve a comprobar el jugador conectado, el mundo, la región, el alcance, el bloque y la herramienta. Si rechaza la solicitud, el bloque queda intacto.
+Pone un bloque en cola para un tick posterior. Suscríbete primero a `player_mined` y `player_break_result`. La última rotura directa con éxito en supervivencia autoriza solicitudes durante un máximo de 200 ticks. Antes de minar, el servidor vuelve a comprobar el jugador conectado, el mundo, la región, el alcance, el bloque y la herramienta. Si rechaza la solicitud, el bloque queda intacto. Con `mine_from_origin`, también se admiten objetivos fuera del alcance normal a un máximo de 16 bloques de la extracción original en tres dimensiones. Las roturas adicionales no desplazan el centro ni renuevan el plazo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

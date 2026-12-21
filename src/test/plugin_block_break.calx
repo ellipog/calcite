@@ -29,6 +29,7 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.time.{Timestamp}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
 import storage.level.{LevelData, REDSTONE_EXPERIMENTS}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
@@ -2865,6 +2866,16 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         try ctx.log(LOG_LEVEL_INFO, "direct {op}")
         return
     }
+    if pos[2] == 3 and pos[0] == -1 {
+        // Request the boundary, two near misses and two guarded targets.
+        for (tx, ty, tz) in [(15, -60, 3), (15, -60, 4), (14, -54, 3), (3, -52, 3), (-4, -52, 3)] {
+            let target = BlockPos { x: tx, y: ty, z: tz }
+            let expected = try ctx.block_get(world, target)
+            let ticket = try ctx.try_break_as_player(actor, world, target, expected, origin)
+            try ctx.log(LOG_LEVEL_INFO, "root {pos[0]} {op} {ticket} {tick}")
+        }
+        return
+    }
     let x = if pos[2] == 3 { 12 } else if pos[0] == 2 { 3 } else if pos[0] == -2 { -3 } else { 0 }
     let other = BlockPos { x: x, y: pos[1], z: pos[2] }
     let state = try ctx.block_get(world, other)
@@ -2963,6 +2974,9 @@ pub fn outcome(ctx: GlobalCtx, e: Event) ! AbiError {
     _ = try ctx.world_by_name(String("minecraft:overworld"))
     if (try ctx.server_players()).is_empty() { fail AbiError { code: -1 } }
     if ticket <= 0 or origin <= 0 or (op != 0 and op <= origin) { fail AbiError { code: -1 } }
+    if pos[0] == -4 {
+        if reason != "denied" or e.fields["check_failed"] != Tag.Byte(1) { fail AbiError { code: -1 } }
+    } else if e.fields.contains("check_failed") { fail AbiError { code: -1 } }
     try ctx.log(LOG_LEVEL_INFO, "result {reason} {pos[0]} {op} {origin} {ticket} {tick}")
 }
 "#
@@ -3481,8 +3495,89 @@ fn quarry_scene(rig: mut Rig) {
     assert(answer(mut rig, "data get entity Steve SelectedItem") == before)
 }
 
-fn quarry_test(dir: String) {
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\"]\n")!
+fn quarry_reach(rig: mut Rig) {
+    let steve = steady_join(mut rig, "Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.tick()
+    _ = notices(mut rig)
+
+    // The same far side as the ordinary out_of_reach case. Only a linked
+    // request may use the grant. Walking away is different from teleporting.
+    quarry_set(mut rig, 1, 12, z: 3)
+    dig(mut rig, steve, 12, START_DESTROY_BLOCK, 10, 3)
+    assert(notices(mut rig).is_empty())
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:diamond_ore")
+    let direct = quarry_begin(mut rig, steve, 1, 11, 3)
+    rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(steve, packet(ServerboundMovePlayerPos { x: -5.5, y: -60.0, z: 0.5, flags: 1 }, State.Play))
+    rig.tick()
+    quarry_result(notices(mut rig), direct, "mined", 12)
+    quarry_pass(mut rig, "if entity @a[name=Steve,x=-5.5,y=-60,z=0.5,distance=..0.2] if block 12 -60 3 minecraft:air")
+    quarry_pick(mut rig, "Steve", 2)
+    let xp = ore_xp(mut rig)
+    assert(xp >= 3 and xp <= 7, "linked ore XP {xp}")
+    quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:diamond",count:1}}]"#)
+
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    quarry_set(mut rig, 1, 12, z: 3)
+    let stale = quarry_begin(mut rig, steve, 1, 12, 3)
+    rig.console("setblock 12 -60 3 minecraft:gold_ore")
+    rig.tick()
+    quarry_result(notices(mut rig), stale, "stale", 12)
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:gold_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    quarry_set(mut rig, 1, 12, z: 3)
+    let interrupted = quarry_begin(mut rig, steve, 1, 13, 3)
+    rig.console("tp Steve 0.5 -60 -0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+    quarry_result(notices(mut rig), interrupted, "interrupted", 12)
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    // The first child lies exactly 16 blocks from the root. The next is only
+    // one block from that child, but its squared distance from the root is 257.
+    quarry_set(mut rig, -1, 15, z: 3)
+    for pos in ["15 -60 4", "14 -54 3", "3 -52 3", "-4 -52 3"] {
+        rig.console("setblock {pos} minecraft:diamond_ore")
+    }
+    dig(mut rig, steve, -1, START_DESTROY_BLOCK, 14, 3)
+    let roots = notices(mut rig)
+    assert(roots.len() == 5, "linked requests: {roots}")
+    for row in roots { assert(row.starts_with("root -1 "), "linked requests: {roots}") }
+    quarry_pass(mut rig, "if block -1 -60 3 minecraft:air if block 15 -60 3 minecraft:diamond_ore")
+    rig.tick()
+    let replies = notices(mut rig)
+    assert(replies.len() == 8, "linked results: {replies}")
+    quarry_result([replies[0].copy(), replies[1].copy()], roots[0].copy(), "mined", 15)
+    quarry_result([replies[2].copy()], roots[1].copy(), "out_of_reach", 15)
+    quarry_result([replies[3].copy()], roots[2].copy(), "out_of_reach", 14)
+    quarry_result([replies[4].copy(), replies[5].copy()], roots[3].copy(), "denied", 3)
+    assert(replies[6] == "fault quarry", "missing guard failure: {replies}")
+    quarry_result([replies[7].copy()], roots[4].copy(), "denied", -4)
+    quarry_pass(mut rig, "if block 15 -60 3 minecraft:air")
+    for pos in ["15 -60 4", "14 -54 3", "3 -52 3", "-4 -52 3"] {
+        quarry_pass(mut rig, "if block {pos} minecraft:diamond_ore")
+    }
+    quarry_pick(mut rig, "Steve", 2)
+    let earned = ore_xp(mut rig)
+    assert(earned >= 3 and earned <= 7, "wrong XP after refusals: {earned}")
+}
+
+fn quarry_test(dir: String, extended: bool = false) {
+    if extended {
+        write_text(join(dir.copy(), "plugins/quarry.toml"), "id = \"quarry\"\nversion = \"1.0.0\"\napi_version = \"1.6\"\ncapabilities = [\"events\", \"mine_as_player\", \"protect_mining\", \"mine_from_origin\"]\n")!
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\", \"mine_from_origin\"]\n")!
+    } else {
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\"]\n")!
+    }
     let net = Net.new()!
     var server = open_server_on(quarry_data(), Link.record(net), "{dir}/record", true)
     server.install_plugins(mining_host(dir, false))
@@ -3490,14 +3585,15 @@ fn quarry_test(dir: String) {
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let runtime = rig.server.driver.value!.host.plugins[0].runtime.copy()
-    quarry_scene(mut rig)
+    if extended { quarry_reach(mut rig) } else { quarry_scene(mut rig) }
     stopped(mut rig)
     _ = rig.server.take_logs()
     write("{dir}/quarry.log", rig.server.take_log())!
     for workers in [1usize, 4usize] {
         run_child_on("plugin_block_break", "CALCITE_QUARRY_REPLAY", dir.copy(), workers, true)
     }
-    println("{runtime} player mining checked with 1 and 4 worker replay")
+    if extended { println("{runtime} origin reach checked with 1 and 4 worker replay") }
+    else { println("{runtime} player mining checked with 1 and 4 worker replay") }
 }
 
 fn quarry_fixtures() {
@@ -3892,7 +3988,14 @@ pub fn main() {
         if let d = mut server.driver.value { d.host.shutdown() }
         return
     }
+    if let dir = variable("CALCITE_QUARRY_REACH") {
+        quarry_test(dir, true)
+        return
+    }
     if let dir = variable("CALCITE_QUARRY_DIR") {
+        let linked = temp_dir()!
+        copy_dir_all(join(dir.copy(), "plugins"), join(linked.copy(), "plugins"))!
+        run_child("plugin_block_break", "CALCITE_QUARRY_REACH", linked)
         quarry_test(dir)
         return
     }

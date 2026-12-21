@@ -118,7 +118,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 启动服务端。默认优先为未列入信任列表的包运行 `plugin.wasm`。启用 `require-trusted-plugins=true` 时，若要运行原生库，请将清单中的 ID 加入 `trusted-plugins`，或通过 `wasm-plugins` 选择 WASM。`trusted-source-plugins` 只允许在本地从源码构建。
 
-打开库文件时就可能执行原生代码。`trusted-plugins` 会授予插件请求的除 `session_op`、`mine_as_player` 和 `protect_mining` 外的全部能力，且信任的是 ID，而非特定文件。只有确认该二进制文件可信时，才将其 ID 加入以逗号分隔的列表（列表为空时写作 `trusted-plugins=hello`）。每次替换文件后，请先验证新文件再重启。查看启动日志，确认 `hello` 使用原生运行时加载。
+打开库文件时就可能执行原生代码。`trusted-plugins` 会授予插件请求的除 `session_op`、`action_audit`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 外的全部能力，且信任的是 ID，而非特定文件。只有确认该二进制文件可信时，才将其 ID 加入以逗号分隔的列表（列表为空时写作 `trusted-plugins=hello`）。每次替换文件后，请先验证新文件再重启。查看启动日志，确认 `hello` 使用原生运行时加载。
 
 ## 玩家头衔
 

@@ -878,6 +878,7 @@ The result of `try_break_as_player`, delivered only to the requesting plugin whi
 | `op` | `i64` | no | The attempted break's operation number, or zero if rejected before the break check. |
 | `pos` | `block_pos` | no | The requested block. |
 | `reason` | `str` | no | `mined` on success. Otherwise `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` or `not_harvestable`. |
+| `check_failed` | `bool` | no | True only if a required mining check failed or could not run. The reason stays `denied`. A veto alone does not set this field. Optional. |
 
 ## virtual_menu
 

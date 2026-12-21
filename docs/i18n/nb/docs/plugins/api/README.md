@@ -7,7 +7,7 @@ description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i pl
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.5 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.6 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -171,6 +171,7 @@ En plugin ber om rettigheter i `plugin.toml`. Noen innvilges automatisk. Resten 
 | `mine_as_player` | 21 | nei | Be om mer gruvedrift i overlevelsesmodus etter at en spiller har utvunnet en blokk. |
 | `protect_mining` | 22 | nei | Stopp spillerens utvinning før blokken fjernes. Operatøren må gi denne rettigheten eksplisitt, også til klarerte pluginer. |
 | `action_audit` | 23 | nei | Les data om blokkenheter og inventar i handlingslogger og stans utvinning før simulering. Også klarerte pluginer må få eksplisitt tillatelse. |
+| `mine_from_origin` | 24 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken. Operatøren må gi både `mine_as_player` og `mine_from_origin` uttrykkelig, også til betrodde programtillegg. |
 
 ### Importer etter rettighet {#imports-by-capability}
 

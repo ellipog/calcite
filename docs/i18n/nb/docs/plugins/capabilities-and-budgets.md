@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En plugin med ID i `trusted-plugins` får alle rettighetene den ber om, unntatt `session_op`, `mine_as_player`, `protect_mining` og `action_audit`, som bare kan gis med `grant`. Automatisk innlasting av en native plugin som ikke står på listen, gir ingen ekstra rettigheter i host-API-et. Rettighetene fungerer likevel ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel.
+En plugin med ID i `trusted-plugins` får alle rettighetene den ber om, unntatt `session_op`, `mine_from_origin`, `mine_as_player`, `protect_mining` og `action_audit`, som bare kan gis med `grant`. Automatisk innlasting av en native plugin som ikke står på listen, gir ingen ekstra rettigheter i host-API-et. Rettighetene fungerer likevel ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
 

@@ -7,7 +7,7 @@ description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.t
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.5，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.6，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -171,6 +171,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `mine_as_player` | 21 | 否 | 玩家挖掘方块后，请求以该玩家的身份在生存模式下继续挖掘。 |
 | `protect_mining` | 22 | 否 | 在移除方块前否决玩家的挖掘。即使是受信任的插件，也需要管理员显式授予此能力。 |
 | `action_audit` | 23 | 否 | 读取操作记录中的方块实体和物品栏数据，并在模拟前否决挖掘。即使是受信任的插件也需要显式授权。 |
+| `mine_from_origin` | 24 | 否 | 允许 `try_break_as_player` 在正常触及范围外开采距最初采掘位置不超过 16 格的方块。即使是受信任的插件，管理员也必须显式授予 `mine_as_player` 和 `mine_from_origin`。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 

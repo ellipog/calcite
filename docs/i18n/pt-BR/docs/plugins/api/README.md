@@ -7,7 +7,7 @@ description: A ABI de plugins calcite_v1, gerada a partir de sua única definiç
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.5, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.6, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -171,6 +171,7 @@ O plugin solicita capacidades em `plugin.toml`. As concedidas mediante solicita�
 | `mine_as_player` | 21 | não | Solicita outras ações de mineração no modo sobrevivência depois que o jogador minera um bloco. |
 | `protect_mining` | 22 | não | Veta a mineração antes da remoção do bloco. Requer concessão explícita do operador, mesmo para plugins de confiança. |
 | `action_audit` | 23 | não | Consultar os dados das entidades de bloco e dos inventários nos registros de ações e vetar a mineração antes da simulação. Até plugins confiáveis precisam de uma concessão explícita. |
+| `mine_from_origin` | 24 | não | Permite que `try_break_as_player` atinja blocos fora do alcance normal a até 16 blocos da extração original. O operador deve conceder explicitamente `mine_as_player` e `mine_from_origin`, mesmo a plugins confiáveis. |
 
 ### Importações por capacidade {#imports-by-capability}
 

@@ -878,6 +878,7 @@ El resultado de `try_break_as_player`. Solo lo recibe el plugin que lo solicitó
 | `op` | `i64` | no | El número de operación del intento o cero si se rechazó antes de comprobar la rotura. |
 | `pos` | `block_pos` | no | El bloque solicitado. |
 | `reason` | `str` | no | `mined` si se extrajo el bloque. En caso contrario, `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` o `not_harvestable`. |
+| `check_failed` | `bool` | no | Verdadero solo si una comprobación obligatoria de minería falló o no se pudo ejecutar. El motivo sigue siendo `denied`. Un veto por sí solo no activa este campo. Opcional. |
 
 ## virtual_menu
 

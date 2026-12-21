@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-ID が `trusted-plugins` にあるプラグインには、要求した権限のうち `session_op`、`mine_as_player`、`protect_mining` と `action_audit` 以外がすべて付与されます。`session_op`、`mine_as_player`、`protect_mining` と `action_audit` を与えるのは `grant` だけです。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
+ID が `trusted-plugins` にあるプラグインには、要求した権限のうち `session_op`、`mine_from_origin`、`mine_as_player`、`protect_mining` と `action_audit` 以外がすべて付与されます。`session_op`、`mine_from_origin`、`mine_as_player`、`protect_mining` と `action_audit` を与えるのは `grant` だけです。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
 
 リストにないネイティブプラグインを自動で読み込んでも、サーバーの権限が追加で付与されることはありません。これらの権限はネイティブコードをサンドボックスに隔離するものではありません。
 

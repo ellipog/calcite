@@ -108,7 +108,7 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 サーバーを起動します。デフォルトでは、信頼リストにないバンドルは `plugin.wasm` を優先します。`require-trusted-plugins=true` の場合は、ネイティブで実行するにはマニフェスト ID を `trusted-plugins` に追加するか、`wasm-plugins` で WASM を選びます。`trusted-source-plugins` はローカルのソースビルド専用です。
 
-ライブラリを開いた時点でネイティブコードが実行されることがあります。`trusted-plugins` は `session_op`、`mine_as_player` と `protect_mining` 以外の要求された権限を付与し、特定のファイルではなく ID を信頼します。バイナリを信頼できる場合に限り、カンマ区切りのリストに ID を追加します（空の場合は `trusted-plugins=hello`）。差し替えるたびに新しいファイルを検証してから再起動し、起動ログで `hello` がネイティブランタイムで読み込まれたことを確認します。
+ライブラリを開いた時点でネイティブコードが実行されることがあります。`trusted-plugins` は `session_op`、`action_audit`、`mine_from_origin`、`mine_as_player` と `protect_mining` 以外の要求された権限を付与し、特定のファイルではなく ID を信頼します。バイナリを信頼できる場合に限り、カンマ区切りのリストに ID を追加します（空の場合は `trusted-plugins=hello`）。差し替えるたびに新しいファイルを検証してから再起動し、起動ログで `hello` がネイティブランタイムで読み込まれたことを確認します。
 
 ## プレイヤーのランク
 

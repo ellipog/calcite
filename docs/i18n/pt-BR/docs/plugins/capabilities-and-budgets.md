@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `mine_as_player`, `protect_mining` e `action_audit`, que só `grant` dá. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
+Um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `mine_from_origin`, `mine_as_player`, `protect_mining` e `action_audit`, que só `grant` dá. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
 
 Carregar automaticamente um plugin nativo que não está na lista não concede capacidades extras do servidor. Essas concessões não isolam o código nativo.
 

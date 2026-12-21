@@ -878,6 +878,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `op` | `i64` | いいえ | 破壊を試みた操作の番号。破壊のチェック前に拒否された場合はゼロです。 |
 | `pos` | `block_pos` | いいえ | 要求の対象ブロック。 |
 | `reason` | `str` | いいえ | 成功時は `mined`。それ以外は `denied`、`offline`、`interrupted`、`wrong_world`、`wrong_region`、`out_of_reach`、`unloaded`、`stale`、`tool_changed`、`not_harvestable` のいずれかです。 |
+| `check_failed` | `bool` | いいえ | 必須の採掘チェックに失敗したか、実行できなかった場合のみ真になります。理由は `denied` のままです。拒否しただけではこのフィールドは設定されません。 省略できます。 |
 
 ## virtual_menu
 
