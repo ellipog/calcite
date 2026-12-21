@@ -1,0 +1,233 @@
+/// Lazy background allocator trimmer with request coalescing, cooldown, and adaptive backoff
+/// (CAL-2598). Spawns zero threads until the first trim request and never blocks the tick thread.
+module server.alloc_trim
+
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+
+extern "C" fn cx_alloc_idle()
+
+/// Minimum interval between periodic background allocator trims (30 seconds).
+pub const PERIODIC_COOLDOWN_NS: u64 = 30_000_000_000u64
+
+/// Minimum interval between packet-driven background allocator trims (5 seconds).
+pub const PACKETS_COOLDOWN_NS: u64 = 5_000_000_000u64
+
+/// Trim duration at or above which adaptive backoff engages and doubles (50 ms).
+pub const SLOW_TRIM_NS: u64 = 50_000_000u64
+
+/// Trim duration below which adaptive backoff resets (20 ms).
+pub const FAST_TRIM_NS: u64 = 20_000_000u64
+
+/// Initial adaptive backoff interval after a slow trim (60 seconds).
+pub const BACKOFF_BASE_NS: u64 = 60_000_000_000u64
+
+/// Maximum adaptive backoff interval for persistently slow trims (5 minutes).
+pub const BACKOFF_MAX_NS: u64 = 300_000_000_000u64
+
+fn next_backoff_after_trim(current_backoff_ns: u64, duration_ns: u64) -> u64 {
+    if duration_ns >= SLOW_TRIM_NS {
+        if current_backoff_ns == 0u64 {
+            return BACKOFF_BASE_NS
+        }
+        let doubled = if current_backoff_ns > BACKOFF_MAX_NS / 2u64 { BACKOFF_MAX_NS } else { current_backoff_ns * 2u64 }
+        return if doubled > BACKOFF_MAX_NS { BACKOFF_MAX_NS } else { doubled }
+    }
+    if duration_ns < FAST_TRIM_NS {
+        return 0u64
+    }
+    return current_backoff_ns
+}
+
+fn effective_cooldown_ns(backoff_ns: u64, reason_packets: bool) -> u64 {
+    let base = if reason_packets { PACKETS_COOLDOWN_NS } else { PERIODIC_COOLDOWN_NS }
+    return if backoff_ns > base { backoff_ns } else { base }
+}
+
+struct TrimWorker {
+    rx: Receiver<bool>
+    done: Sender<u64>
+}
+
+impl Task for TrimWorker {
+    fn run(own self) {
+        thread.set_name("Alloc trim")
+        var rx = self.rx
+        var done = self.done
+        while let req = rx.wait() {
+            var keep = req
+            while let more = rx.next() {
+                if not more {
+                    keep = false
+                }
+            }
+            if not keep {
+                break
+            }
+            let began = unsafe { Instant.now() }
+            unsafe { cx_alloc_idle() }
+            let elapsed = unsafe { Instant.now() }.nanos_since(began)
+            done.send(elapsed)
+        }
+    }
+}
+
+/// Lazy-spawned background `cx_alloc_idle()` runner with cooldown and adaptive backoff.
+pub struct BgTrim {
+    tx: Sender<bool>? = none
+    thread: Thread? = none
+    done_rx: Receiver<u64>? = none
+    in_flight: bool = false
+    has_requested: bool = false
+    last_request_ns: u64 = 0u64
+    backoff_ns: u64 = 0u64
+    last_duration_ns: u64 = 0u64
+}
+
+impl BgTrim {
+    /// Creates an idle trimmer that spawns no background thread until `request` dispatches work.
+    pub fn new() -> BgTrim {
+        return BgTrim()
+    }
+
+    fn record_trim_duration(mut self, duration_ns: u64) {
+        self.in_flight = false
+        self.last_duration_ns = duration_ns
+        self.backoff_ns = next_backoff_after_trim(self.backoff_ns, duration_ns)
+    }
+
+    fn poll_done(mut self) {
+        if let rx = self.done_rx.take() {
+            var r = rx
+            while let elapsed = r.next() {
+                self.record_trim_duration(elapsed)
+            }
+            self.done_rx = some(r)
+        }
+    }
+
+    /// Requests one coalesced background `cx_alloc_idle()` at monotonic timestamp `now_ns`.
+    /// Returns `true` if a trim was dispatched, or `false` if coalesced or inside cooldown.
+    pub fn request(mut self, now_ns: u64, reason_packets: bool) -> bool {
+        self.poll_done()
+        if self.in_flight {
+            return false
+        }
+        let cooldown = effective_cooldown_ns(self.backoff_ns, reason_packets)
+        if not self.has_requested and not reason_packets {
+            self.has_requested = true
+            self.last_request_ns = now_ns
+            return false
+        }
+        if self.has_requested and (now_ns < self.last_request_ns or now_ns - self.last_request_ns < cooldown) {
+            return false
+        }
+        if self.tx == none {
+            let inbox = Receiver<bool>()
+            let done = Receiver<u64>()
+            let done_tx = done.sender()
+            self.tx = some(inbox.sender())
+            self.done_rx = some(done)
+            self.thread = some(unsafe { Thread.spawn(TrimWorker { rx: inbox, done: done_tx }) })
+        }
+        if let tx = self.tx.take() {
+            var s = tx
+            s.send(true)
+            self.tx = some(s)
+        }
+        self.in_flight = true
+        self.has_requested = true
+        self.last_request_ns = now_ns
+        return true
+    }
+
+    /// Signals the background worker to exit and joins it if it was started.
+    pub fn stop(mut self) {
+        if let tx = self.tx.take() {
+            var s = tx
+            s.send(false)
+        }
+        if let worker = self.thread.take() {
+            worker.join()
+        }
+        self.done_rx = none
+        self.in_flight = false
+    }
+}
+
+@test
+fn cooldown_and_lazy_stop() {
+    var trimmer = BgTrim.new()
+    assert(trimmer.thread == none)
+    trimmer.stop()
+
+    // Simulate a completed fast trim without spawning a thread to verify cooldown boundaries.
+    trimmer.has_requested = true
+    trimmer.last_request_ns = 100_000_000_000u64
+    assert(not trimmer.request(104_999_999_999u64, true))
+    assert(not trimmer.request(129_999_999_999u64, false))
+    assert(not trimmer.request(99_000_000_000u64, true))
+    assert(effective_cooldown_ns(trimmer.backoff_ns, true) == PACKETS_COOLDOWN_NS)
+    assert(effective_cooldown_ns(trimmer.backoff_ns, false) == PERIODIC_COOLDOWN_NS)
+    trimmer.stop()
+}
+
+@test
+fn adaptive_backoff_progression_and_reset() {
+    var trimmer = BgTrim.new()
+    trimmer.record_trim_duration(SLOW_TRIM_NS)
+    assert(trimmer.backoff_ns == BACKOFF_BASE_NS)
+    assert(effective_cooldown_ns(trimmer.backoff_ns, true) == BACKOFF_BASE_NS)
+    assert(effective_cooldown_ns(trimmer.backoff_ns, false) == BACKOFF_BASE_NS)
+
+    trimmer.record_trim_duration(SLOW_TRIM_NS)
+    assert(trimmer.backoff_ns == 120_000_000_000u64)
+
+    trimmer.record_trim_duration(SLOW_TRIM_NS)
+    assert(trimmer.backoff_ns == 240_000_000_000u64)
+
+    trimmer.record_trim_duration(SLOW_TRIM_NS)
+    assert(trimmer.backoff_ns == BACKOFF_MAX_NS)
+
+    trimmer.record_trim_duration(SLOW_TRIM_NS)
+    assert(trimmer.backoff_ns == BACKOFF_MAX_NS)
+
+    // Mid-range durations (20 ms <= d < 50 ms) keep current backoff without flapping.
+    trimmer.record_trim_duration(FAST_TRIM_NS)
+    assert(trimmer.backoff_ns == BACKOFF_MAX_NS)
+
+    // Fast durations (< 20 ms) reset backoff back to baseline cooldowns.
+    trimmer.record_trim_duration(FAST_TRIM_NS - 1u64)
+    assert(trimmer.backoff_ns == 0u64)
+    assert(effective_cooldown_ns(trimmer.backoff_ns, true) == PACKETS_COOLDOWN_NS)
+    assert(effective_cooldown_ns(trimmer.backoff_ns, false) == PERIODIC_COOLDOWN_NS)
+    trimmer.stop()
+}
+
+@test
+fn request_coalesce_and_clean_join() {
+    var trimmer = BgTrim.new()
+    // First periodic request arms the cooldown without spawning a worker thread.
+    assert(not trimmer.request(0u64, false))
+    assert(trimmer.thread == none)
+    assert(not trimmer.request(PERIODIC_COOLDOWN_NS - 1u64, false))
+    assert(trimmer.thread == none)
+    assert(trimmer.request(PERIODIC_COOLDOWN_NS, false))
+    assert(trimmer.thread != none)
+    // Immediate repeat requests coalesce instead of queueing duplicate trims.
+    assert(not trimmer.request(PERIODIC_COOLDOWN_NS + 1u64, true))
+    assert(not trimmer.request(PERIODIC_COOLDOWN_NS * 2u64, false))
+    trimmer.stop()
+    assert(trimmer.thread == none)
+    assert(not trimmer.in_flight)
+
+    // Packet-driven requests dispatch immediately even on the first call.
+    var pkt_trimmer = BgTrim.new()
+    assert(pkt_trimmer.request(0u64, true))
+    assert(pkt_trimmer.thread != none)
+    assert(not pkt_trimmer.request(1u64, true))
+    pkt_trimmer.stop()
+    assert(pkt_trimmer.thread == none)
+    assert(not pkt_trimmer.in_flight)
+}

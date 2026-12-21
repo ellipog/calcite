@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type PointerEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { ApiError } from '@/lib/store/admin';
-import { bannerOf, FOCUS_MAX, objectPosition } from '@/lib/store/listing';
+import { FOCUS_MAX, objectPosition } from '@/lib/store/listing';
 import {
 	ALT_MAX,
 	cropAxis,
@@ -36,7 +36,7 @@ import {
 } from '@/lib/store/studio';
 import { directoryText } from '@/lib/store/safe';
 import { Requirement } from '../admin/shell';
-import { Backdrop } from '../art';
+import { Crystal } from '../art';
 import { Avatar } from '../avatar';
 import { useStore } from '../context';
 import { Icon } from '../icons';
@@ -154,7 +154,7 @@ function AddMedia({ id, kind, disabled, replacing = false, onDone }: { id: strin
 			)}
 			<div className="form-actions">
 				<button className="action" disabled={busy || disabled || !file || (kind === 'gallery' && !alt.trim())}>
-					{replacing ? s.replace : s.upload} <Icon name="arrow" />
+					{replacing ? s.replace : s.upload}
 				</button>
 			</div>
 		</form>
@@ -244,7 +244,7 @@ function AddGallery({ id, remaining, onDone }: { id: string; remaining: number; 
 			<p role="status">{progress ? fill(s.uploadProgress, progress) : notice}</p>
 			{queue.length > 0 && (
 				<div className="form-actions">
-					<button className="action" disabled={disabled || queue.length > remaining || queue.some((item) => !item.alt.trim())}>{s.upload} <Icon name="arrow" /></button>
+					<button className="action" disabled={disabled || queue.length > remaining || queue.some((item) => !item.alt.trim())}>{s.upload}</button>
 				</div>
 			)}
 		</form>
@@ -302,9 +302,9 @@ function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () =>
 					</button>
 				)}
 			</div>
-			<span className="banner" data-crop={axis ?? undefined} onPointerDown={drag}>
+			<span className="picture" data-crop={axis ?? undefined} onPointerDown={drag}>
 				{/* eslint-disable-next-line @next/next/no-img-element */}
-				{src ? <img className="scene" alt="" src={src} draggable={false} style={{ objectPosition: objectPosition(focus) }} /> : <span className="no-picture" />}
+				{src ? <img alt="" src={src} draggable={false} style={{ objectPosition: objectPosition(focus) }} /> : <span className="no-picture" />}
 			</span>
 			{axis && (
 				<label className="crop">
@@ -316,11 +316,16 @@ function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () =>
 	);
 }
 
-export function MediaEditor({ id }: { id: string }) {
+/** The listing's media, to add to, order and remove. `onEdit` is stable: the crop saves again when it changes. */
+export function MediaEditor({ id, onEdit }: { id: string; onEdit: () => void }) {
 	const { d } = useStore();
 	const s = d.studio;
 	const { token, run, busy } = useStudio();
-	const [media, closed, load] = useMedia(id, true);
+	const [media, closed, read] = useMedia(id, true);
+	const load = useCallback(async () => {
+		await read();
+		onEdit();
+	}, [read, onEdit]);
 	const [playing, setPlaying] = useState(false);
 	const dragging = useRef<number | null>(null);
 	if (closed) return <p className="empty">{closed}</p>;
@@ -342,7 +347,7 @@ export function MediaEditor({ id }: { id: string }) {
 			return s.mediaRemoved;
 		});
 	return (
-		<div className="admin-columns media-editor">
+		<div className="work-columns media-editor">
 			<div>
 				<section>
 				<h2>{s.icon}</h2>
@@ -467,16 +472,16 @@ export function Preview({ p, card = false }: { p: StudioProject; card?: boolean 
 	const tags = p.draft?.tags ?? [];
 	return (
 		<article className={card ? 'preview card-preview' : 'preview'}>
-			<span className={sceneSrc ? 'banner' : 'banner built-in'}>
+			<span className="picture">
 				{/* eslint-disable-next-line @next/next/no-img-element */}
-				{sceneSrc ? <img className="scene" alt="" src={sceneSrc} style={{ objectPosition: objectPosition(gallery[0]?.focus) }} /> : <Backdrop name={bannerOf(p.id)} />}
-				{/* eslint-disable-next-line @next/next/no-img-element */}
-				{iconSrc && <img className="emblem" alt="" src={iconSrc} />}
+				{sceneSrc ? <img alt="" src={sceneSrc} style={{ objectPosition: objectPosition(gallery[0]?.focus) }} /> : <Crystal seed={p.id} />}
 			</span>
+			{/* eslint-disable-next-line @next/next/no-img-element */}
+			{iconSrc ? <img className="emblem" alt="" src={iconSrc} /> : <Crystal icon seed={p.id} className="emblem" />}
 			<div className="preview-text">
 				<h3>{directoryText(p.name)}</h3>
 				{p.draft?.summary && <p>{p.draft.summary}</p>}
-				{tags.length > 0 && <small>{tags.join(' · ')}</small>}
+				{tags.length > 0 && <small>{tags.join(', ')}</small>}
 				<span className="creator">
 					<Avatar account={account} />
 					<span>{profile.name || fill(d.admin.account, { provider: d.admin.providers[account.provider], id: account.account_id })}</span>

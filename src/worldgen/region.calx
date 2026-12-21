@@ -417,8 +417,57 @@ pub struct RegionChunk {
     pub pending_log: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
     /// Live light data for a chunk of the running level (CAL-1456); none during worldgen.
     pub light: LightData? = none
+    /// The status a chunk saved part-way was saved at, 0 for one made here, and the light it was
+    /// saved with, none where it had none: it's saved again at no status before that one, and with
+    /// that light, as vanilla's `ProtoChunk` keeps its persisted status and its light engine the
+    /// layers `read` queued (CAL-2649).
+    pub saved_status: u32 = 0
+    pub saved_light: Shared<SavedLight>? = none
     /// Per-block 16 × 16 × 16 biomes upscaled at `ChunkStatus.BIOMES` via `CachedChunkBiomeResolver`.
     pub upscaled_biomes: List<BiomeContainer> = List<BiomeContainer>()
+}
+
+/// The sky and block light a chunk was saved with, a layer a section from the one below the world
+/// to the one above it, none where it has none (CAL-2649).
+pub struct SavedLight {
+    sky: List<List<i8>?>
+    block: List<List<i8>?>
+}
+
+impl SavedLight {
+    // None yet, for a world of `count` sections.
+    fn none_of(count: usize) -> SavedLight {
+        var sky = List<List<i8>?>()
+        var block = List<List<i8>?>()
+        for _ in 0..count + 2 {
+            sky.push(none)
+            block.push(none)
+        }
+        return SavedLight { sky: sky, block: block }
+    }
+
+    /// Puts it in `data`, the chunk's save, each layer in its section, as `copyOf` saves them.
+    pub fn add_to(self, data: mut ChunkData) {
+        data.add_light(light_bytes(self.sky), light_bytes(self.block))
+    }
+}
+
+// Each of `layers` as the server holds light, unsigned.
+fn light_bytes(layers: List<List<i8>?>) -> List<List<u8>?> {
+    var out = List<List<u8>?>()
+    for layer in layers {
+        let given = layer else {
+            out.push(none)
+            continue
+        }
+        var bytes = List<u8>()
+        bytes.reserve(given.len())
+        for b in given {
+            bytes.push(u8.wrap(b))
+        }
+        out.push(some(bytes))
+    }
+    return out
 }
 
 fn be_pos_fits(x: i32, y: i32, z: i32) -> bool {
@@ -1016,11 +1065,13 @@ impl RegionChunk {
     /// same height, and air in each one not saved; its heightmaps as they were saved, and each
     /// one that wasn't, or is another size, made from the blocks, the `_WG` ones now and the
     /// final ones the first time they're asked for; the blocks it marked for post-processing;
-    /// its ticks, due now, as `ProtoChunkTicks` keeps them; its entities; and its block entities,
+    /// its ticks, due now, as `ProtoChunkTicks` keeps them; its entities; its block entities,
     /// each a marker where a marker was saved, and where the block entity was, the block entity,
-    /// loaded from what was saved, as `WorldGenRegion.getBlockEntity` loads it.
+    /// loaded from what was saved, as `WorldGenRegion.getBlockEntity` loads it; and its status and
+    /// the light saved for each section, the one just below the world and the one just above it
+    /// too, a later one over an earlier, as `read` queues them for the light engine (CAL-2649).
     pub fn saved(facts: Facts, given: own ChunkData, min_y: i32, height: i32) -> RegionChunk {
-        let ChunkData { sections: saved_sections, heightmaps: saved_maps, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, entities: entities, block_entities: block_entities, provider_biomes: provider_biomes, .. } = given
+        let ChunkData { status: saved_status, sections: saved_sections, heightmaps: saved_maps, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, entities: entities, block_entities: block_entities, provider_biomes: provider_biomes, .. } = given
         var sections = saved_sections
         var maps = saved_maps
         let count = usize.wrap(height) / 16
@@ -1031,10 +1082,22 @@ impl RegionChunk {
         for _ in 0..count {
             saved_biomes.push(none)
         }
+        var light: SavedLight? = none
         // From the last saved back, so the first found at a height is the one that's kept.
         while let popped = sections.pop() {
             var section = popped
             let i = section.y - min_section
+            if i >= -1 and i <= i32.wrap(count) and (section.sky_light != none or section.block_light != none) {
+                let l = usize.wrap(i + 1)
+                var kept = light.take() ?? SavedLight.none_of(count)
+                if kept.sky[l] == none {
+                    kept.sky[l] = section.sky_light.take()
+                }
+                if kept.block[l] == none {
+                    kept.block[l] = section.block_light.take()
+                }
+                light = some(kept)
+            }
             if i < 0 or usize.wrap(i) >= count or placed[usize.wrap(i)] {
                 continue
             }
@@ -1062,6 +1125,10 @@ impl RegionChunk {
         }
         filled.marked = marked
         var c = RegionChunk.of(facts, filled)
+        c.saved_status = saved_status
+        if let kept = light {
+            c.saved_light = some(Shared(kept))
+        }
         if let palettes = provider_biomes {
             var quarts = List<i32>()
             for section in palettes.value {
@@ -1139,8 +1206,9 @@ impl RegionChunk {
 
     /// A full chunk as its save holds it, read-only, `ImposterProtoChunk(levelChunk, false)`
     /// (CAL-1185): its blocks and block entities as `saved` reads them; its `_WG` heightmaps read
-    /// as the final ones, `fixType`, which a full chunk saves; and no ticks or entities, as its
-    /// ticks are `BlackholeTickAccess` and what's written into it is dropped.
+    /// as the final ones, `fixType`, which a full chunk saves; no ticks or entities, as its
+    /// ticks are `BlackholeTickAccess` and what's written into it is dropped; and not its status
+    /// or light, as it's never saved from here.
     pub fn imposter_of(facts: Facts, given: own ChunkData, min_y: i32, height: i32) -> RegionChunk {
         var c = RegionChunk.saved(facts, given, min_y, height)
         c.into_imposter(facts)
@@ -1159,6 +1227,8 @@ impl RegionChunk {
         for s in 0..self.filled.marked.len() {
             self.filled.marked[s] = List<u16>()
         }
+        self.saved_status = 0
+        self.saved_light = none
         self.imposter = true
     }
 

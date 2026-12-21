@@ -7,7 +7,7 @@
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
 import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX, translationsOf, type Translations } from './listing';
-import { httpsUrl, imageSrc } from './safe';
+import { directoryText, httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
 export interface Upload {
@@ -253,6 +253,12 @@ export function projectsOf(list: Upload[], drafts: Draft[]): StudioProject[] {
 		out.push({ id: d.id, name: d.name || d.id, port: d.port, status: 'draft', releases: [], live: null, draft: d, touched: Math.floor(d.updated / 1000) });
 	}
 	return out.sort((a, b) => b.touched - a.touched || a.id.localeCompare(b.id));
+}
+
+/** What to call project `id` among its owner's: its name, and its ID as well when another has the same name. */
+export function labelOf(id: string, projects: StudioProject[]): string {
+	const name = directoryText(projects.find((p) => p.id === id)?.name ?? id);
+	return projects.some((p) => p.id !== id && directoryText(p.name) === name) ? `${name} (${id})` : name;
 }
 
 // Draft listings.

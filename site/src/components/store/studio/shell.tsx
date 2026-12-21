@@ -8,8 +8,8 @@ import { usePathname } from 'next/navigation';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { stripLocale } from '@/lib/i18n/config';
 import type { StoreDict } from '@/lib/i18n/store-en';
-import { ApiError, session as loadSession, signInTo, type Account, type Session } from '@/lib/store/admin';
-import { ADMIN, STORE_BASE, STUDIO } from '@/lib/store/config';
+import { ApiError, session as loadSession, type Account, type Session } from '@/lib/store/admin';
+import { ADMIN, STUDIO } from '@/lib/store/config';
 import {
 	drafts as loadDrafts,
 	emptyProfile,
@@ -26,7 +26,7 @@ import {
 } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Problems } from '../admin/shell';
-import { Icon } from '../icons';
+import { Gate, Workspace, WorkNav } from '../workspace';
 
 function errorLines(d: StoreDict, e: unknown): string[] {
 	if (e instanceof Problems) return e.lines;
@@ -167,77 +167,45 @@ export function StudioShell({ children }: { children: ReactNode }) {
 
 	const current = path.startsWith(`${STUDIO}/project`) || path === `${STUDIO}/new` ? STUDIO : path;
 
+	if (state.kind === 'loading') return <div className="workspace" aria-busy />;
+	if (state.kind === 'out') return <Gate title={s.publishFirst} next={href(path || STUDIO)} />;
+	if (state.kind === 'error') return <Gate title={s.title} lines={state.lines} />;
 	return (
-		<div className="admin studio" aria-busy={busy || undefined}>
-			<div className="admin-nav">
-				<Link className="back" href={href(STORE_BASE)}>
-					<Icon name="back" /> {d.meta.title}
-				</Link>
-			</div>
-			<div className="admin-heading">
-				<h1>{s.title}</h1>
-				{signedIn && (
-					<button
-						type="button"
-						className="link"
-						onClick={() => {
-							setStatus(null);
-							setVersion((v) => v + 1);
-						}}
-					>
-						{d.admin.refresh}
-					</button>
-				)}
-			</div>
-			{state.kind === 'out' && (
-				<div className="creator-entry">
-					<h2>{s.publishFirst}</h2>
-					<a className="action" href={signInTo(href(path || STUDIO))}>
-						{s.signIn} <Icon name="arrow" />
-					</a>
-				</div>
-			)}
-			{state.kind === 'error' && (
-				<div role="status" className="status">
-					{state.lines.map((l) => (
-						<p key={l}>{l}</p>
-					))}
-				</div>
-			)}
-			{state.kind === 'in' && (
-				<>
-					<StudioNav current={current} admin={state.session.admin === true} />
-					<div role="status" className="status" ref={statusRef} data-success={status?.ok || undefined}>
-						{status?.lines.map((l, n) => (
-							<p key={n}>{l}</p>
-						))}
-					</div>
-					<StudioContext.Provider
-						value={{ token, account: state.session.account, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
-					>
-						{children}
-					</StudioContext.Provider>
-				</>
-			)}
-		</div>
+		<Workspace
+			title={s.title}
+			nav={<StudioNav current={current} admin={state.session.admin === true} />}
+			busy={busy}
+			onRefresh={() => {
+				setStatus(null);
+				setVersion((v) => v + 1);
+			}}
+			outcome={status}
+			outcomeRef={statusRef}
+		>
+			<StudioContext.Provider
+				value={{ token, account: state.session.account, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
+			>
+				{children}
+			</StudioContext.Provider>
+		</Workspace>
 	);
 }
 
 export function StudioNav({ current, admin }: { current: string; admin: boolean }) {
 	const { d, href } = useStore();
 	const s = d.studio;
-	const tabs = [
-		[STUDIO, s.projects],
-		[`${STUDIO}/performance`, s.performance],
-		[`${STUDIO}/profile`, s.profile],
-		[`${STUDIO}/publishing`, s.publishing],
-	];
 	return (
-		<nav className="tabs" aria-label={s.nav}>
-			{tabs.map(([to, label]) => (
-				<Link key={to} href={href(to)} aria-current={current === to ? 'page' : undefined}>{label}</Link>
-			))}
-			{admin && <Link href={href(ADMIN)}>{d.admin.title}</Link>}
-		</nav>
+		<WorkNav
+			label={s.nav}
+			current={current}
+			pages={[
+				[STUDIO, s.projects],
+				[`${STUDIO}/performance`, s.performance],
+				[`${STUDIO}/profile`, s.profile],
+				[`${STUDIO}/publishing`, s.publishing],
+			]}
+		>
+			{admin && <Link className="over" href={href(ADMIN)}>{d.admin.title}</Link>}
+		</WorkNav>
 	);
 }
