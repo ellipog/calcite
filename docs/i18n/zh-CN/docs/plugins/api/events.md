@@ -435,14 +435,14 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 状态效果。 |
-| `duration` | `i32` | 是 | 经游戏缩放后的持续时间。可设为正整数游戏刻或代表无限的 -1。瞬间效果的该字段为只读。 |
+| `duration` | `i32` | 是 | 经游戏缩放后的持续时间。可设为正整数游戏刻或代表无限的 -1。当 `instant` 为 true 时只读。 |
 | `amplifier` | `i32` | 是 | 等级减一，范围为 0 到 255。 |
 | `cause` | `str` | 否 | 效果的施加方式，取值为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。 |
-| `instant` | `bool` | 否 | 效果的类型是否为瞬间效果。 |
+| `instant` | `bool` | 否 | 本次剂量是否立即生效而非作为持续效果加入列表。为 true 时，`duration` 和 `flags` 为只读。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 接受效果的玩家。目标为生物时省略。 可选。 |
 | `potion` | `str` | 否 | 基础药水的命名空间 ID，保留 `long_` 或 `strong_` 前缀。没有基础药水时省略。 可选。 |
 | `source_uuid` | `str` | 否 | 使用者、投掷者、区域效果云所有者或射手的 UUID。未知时省略。 可选。 |
-| `flags` | `u32` | 是 | 与 entity_add_effect 的标志位相同。环境效果为 1，粒子为 2，图标为 4，可相加。瞬间效果的标志位只读。 |
+| `flags` | `u32` | 是 | 与 entity_add_effect 的标志位相同。环境效果为 1，粒子为 2，图标为 4，可相加。当 `instant` 为 true 时只读。 |
 | `current_duration` | `i32` | 否 | 发送事件时同类生效效果的剩余刻数。-1 表示无限。目标没有该效果时省略。 可选。 |
 | `current_amplifier` | `i32` | 否 | 该生效效果的放大倍数，不含隐藏效果。 可选。 |
 | `current_flags` | `u32` | 否 | 该生效效果的显示标记，与 flags 使用相同的位。 可选。 |

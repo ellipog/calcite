@@ -435,14 +435,14 @@ Før en effekt fra en eliksir eller en forbruksgjenstand gis til én mottaker. A
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | nei | Mob-effekten. |
-| `duration` | `i32` | ja | Antall tick etter spillets skalering, eller -1 for ubegrenset varighet. Angi et positivt tall eller -1. Kan bare leses for øyeblikkelige effekter. |
+| `duration` | `i32` | ja | Antall tick etter spillets skalering, eller -1 for ubegrenset varighet. Angi et positivt tall eller -1. Skrivebeskyttet når `instant` er true. |
 | `amplifier` | `i32` | ja | Nivået minus én, fra 0 til 255. |
 | `cause` | `str` | nei | Hvordan effekten ble gitt. Verdien er `drink`, `consume`, `splash`, `cloud` eller `arrow`. |
-| `instant` | `bool` | nei | Om effekten er av en type som virker øyeblikkelig. |
+| `instant` | `bool` | nei | Om denne dosen virker umiddelbart i stedet for å bli lagt til som en aktiv effekt. Når true, er `duration` og `flags` skrivebeskyttet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som får effekten. Utelates for skapninger. Valgfritt. |
 | `potion` | `str` | nei | ID-en til grunneliksiren med navnerom og eventuelt prefikset `long_` eller `strong_`. Utelates hvis effekten ikke har en grunneliksir. Valgfritt. |
 | `source_uuid` | `str` | nei | UUID-en til den som brukte gjenstanden, kastet eliksiren eller skjøt pilen, eller til eieren av skyen, hvis kjent. Valgfritt. |
-| `flags` | `u32` | ja | Samme biter som i entity_add_effect. Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikon. Skrivebeskyttet for øyeblikkelige effekter. |
+| `flags` | `u32` | ja | Samme biter som i entity_add_effect. Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikon. Skrivebeskyttet når `instant` er true. |
 | `current_duration` | `i32` | nei | Ticks igjen av den aktive effekten av denne typen når hendelsen sendes, eller -1 for uendelig. Utelates hvis målet ikke har effekten. Valgfritt. |
 | `current_amplifier` | `i32` | nei | Forsterkeren til den aktive effekten. Skjulte effekter er utelatt. Valgfritt. |
 | `current_flags` | `u32` | nei | Visningsflagg for den aktive effekten, med samme biter som flags. Valgfritt. |

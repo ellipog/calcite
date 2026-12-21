@@ -435,14 +435,14 @@ Antes de aplicar um efeito de poção ou consumível a um alvo. Cancelar ignora 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito de status. |
-| `duration` | `i32` | sim | Duração em ticks após o ajuste do jogo, ou -1 para duração infinita. Aceita valores positivos ou -1. Somente leitura para efeitos instantâneos. |
+| `duration` | `i32` | sim | Duração em ticks após o ajuste do jogo, ou -1 para duração infinita. Aceita valores positivos ou -1. Somente leitura quando `instant` é true. |
 | `amplifier` | `i32` | sim | O nível menos um, de 0 a 255. |
 | `cause` | `str` | não | Como o efeito foi aplicado. Pode ser `drink`, `consume`, `splash`, `cloud` ou `arrow`. |
-| `instant` | `bool` | não | Indica se o tipo de efeito é instantâneo. |
+| `instant` | `bool` | não | Indica se esta dose é aplicada imediatamente em vez de ser adicionada como efeito ativo. Quando true, `duration` e `flags` são somente leitura. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que recebe o efeito. Omitido para criaturas. Opcional. |
 | `potion` | `str` | não | ID da poção base com o namespace e o prefixo `long_` ou `strong_`, se houver. Omitido quando não há poção base. Opcional. |
 | `source_uuid` | `str` | não | UUID de quem consumiu o item, arremessou a poção ou disparou a flecha, ou do dono da nuvem, se conhecido. Opcional. |
-| `flags` | `u32` | sim | Os mesmos bits de entity_add_effect. Some 1 para ambiente, 2 para partículas e 4 para o ícone. Somente leitura para efeitos instantâneos. |
+| `flags` | `u32` | sim | Os mesmos bits de entity_add_effect. Some 1 para ambiente, 2 para partículas e 4 para o ícone. Somente leitura quando `instant` é true. |
 | `current_duration` | `i32` | não | Ticks restantes do efeito ativo deste tipo no envio do evento, ou -1 se for infinito. Ausente se não houver esse efeito. Opcional. |
 | `current_amplifier` | `i32` | não | Amplificador do efeito ativo. Exclui efeitos ocultos. Opcional. |
 | `current_flags` | `u32` | não | Opções de exibição do efeito ativo, com os mesmos bits de flags. Opcional. |

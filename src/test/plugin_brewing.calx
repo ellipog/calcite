@@ -14,6 +14,7 @@ import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
+import std.time.{Instant}
 import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
 import storage.symlinks.{AllowList}
 import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
@@ -59,7 +60,7 @@ pub fn heat(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Compound(recipes) = e.fields["recipes"] else fail AbiError { code: -1 }
     if let Tag.String(recipe) = recipes.find("0") {
         if recipe == "kettle:infusion" {
-            assert(pos[0] == 6 and ticks == 1 and recipes.len() == 1)
+            assert((pos[0] == 6 or pos[0] == 14) and ticks == 1 and recipes.len() == 1)
             try ctx.log(LOG_LEVEL_INFO, "restart kettle:infusion")
             return
         }
@@ -101,6 +102,11 @@ pub fn batch(ctx: RegionCtx, e: Event) ! AbiError {
                     var edits = results.copy()
                     edits.insert(String("0"), bottle("strong_healing"))
                     try ctx.event_set_field("results", to_bytes(Tag.Compound(edits)))
+                } else if pos[0] == 14 {
+                    let cfg = try ctx.config_read()
+                    if not cfg.contains("allow_reload_brew = true") {
+                        try Event.cancel(ctx, true)
+                    }
                 } else {
                     assert(pos[0] == 6)
                     try Event.cancel(ctx, true)
@@ -359,15 +365,41 @@ fn infusion_done(rig: mut Rig, x: i32, charges: i32, name: str) {
     for i in 1usize..5 { assert(slots[i] == none) }
 }
 
+fn reload_kettle(rig: mut Rig) {
+    let reply = answer(mut rig, "calcite plugin reload kettle")
+    assert(reply.contains("kettle"), "kettle plugin reload: {reply}")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "kettle plugin reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    var done = false
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            match n {
+                Notice.Reloaded(id, _, _, _, _) => {
+                    if id == "kettle" { done = true }
+                },
+                Notice.NotReloaded(id, _, _) => panic("kettle reload refused for {id}"),
+                Notice.Faulted(f) => panic("brewing listener {f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+    }
+    assert(done, "kettle plugin reload did not swap")
+}
+
 fn plugin_pack(dir: String) {
     let workers = case_workers()
     set_workers(workers)
     let plugins = join(dir.copy(), "plugins")
     let recipes = "{plugins}/kettle/data/kettle/recipe"
     make_dir_all(recipes.copy())!
+    write_text("{plugins}/kettle/config.toml", "allow_reload_brew = false\n")!
     let file = "{recipes}/infusion.json"
     write_infusion(file.copy(), "healing")
-    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["kettle"], wasm: some(WasmConfig { allow_download: true }) }
+    var settings = Settings { dir: plugins.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["kettle"], wasm: some(WasmConfig { allow_download: true }) }
     settings.budgets.tick_ms = 500
     let (loaded, host) = load_vanilla_data_for(PluginHost.start(settings, []))
     let packs = find_packs(host)
@@ -405,6 +437,25 @@ fn plugin_pack(dir: String) {
     let paused = saved(mut rig, 6, 0, 9)
     stack(paused, 0, "potion", 1, "water")
     stack(paused, 3, "amethyst_shard")
+
+    // Reloading the plugin without touching the data pack clears refused state
+    // so a stand paused by the old cancel policy unpauses immediately.
+    infuse(mut rig, 14, 1)
+    rig.tick_n(4)
+    watch(mut rig, true, mut trace, ["infusion 14 minecraft:healing", "stand 14 outputs 1"])
+    let paused_plugin = saved(mut rig, 14, 0, 9)
+    stack(paused_plugin, 0, "potion", 1, "water")
+    stack(paused_plugin, 3, "amethyst_shard")
+    write_text("{plugins}/kettle/config.toml", "allow_reload_brew = true\n")!
+    reload_kettle(mut rig)
+    rig.tick_n(4)
+    if let driver = mut rig.server.driver.value { _ = notices(mut driver.host) }
+    infusion_done(mut rig, 14, 8, "healing")
+    // Stand 6 still refuses healing under the reloaded plugin, so it re-pauses after trying once.
+    let still_paused = saved(mut rig, 6, 0, 8)
+    stack(still_paused, 0, "potion", 1, "water")
+    stack(still_paused, 3, "amethyst_shard")
+
     infuse(mut rig, 8, 2)
     rig.tick()
     _ = saved(mut rig, 8, 1, 9)
@@ -416,11 +467,11 @@ fn plugin_pack(dir: String) {
     load_infusion(mut rig)
     rig.tick()
     watch(mut rig, true, mut trace, ["restart kettle:infusion", "infusion 8 minecraft:swiftness", "stand 8 outputs 1"])
-    stack(saved(mut rig, 6, 1, 8), 3, "amethyst_shard")
+    stack(saved(mut rig, 6, 1, 7), 3, "amethyst_shard")
     infusion_done(mut rig, 8, 9, "swiftness")
     rig.tick_n(4)
     watch(mut rig, true, mut trace, ["infusion 6 minecraft:swiftness", "stand 6 outputs 1"])
-    infusion_done(mut rig, 6, 8, "swiftness")
+    infusion_done(mut rig, 6, 7, "swiftness")
     infusion_done(mut rig, 4, 9, "strong_healing")
     check(mut rig, "unless entity @e[type=minecraft:item]")
     stopped(mut rig)

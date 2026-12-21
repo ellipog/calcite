@@ -1145,11 +1145,16 @@ fn next_container_state(state: i32, virtual_menu: bool, latest: mut i32) -> i32 
 
 // Session-local cosmetics never replace the account profile. Keep the original
 // property shared across player directory snapshots, even under an override.
+const SKIN_SYNC_INTERVAL: i64 = 20
+const SKIN_SYNC_BURST: i64 = 3
+
 struct SkinLayers {
     original: Shared<ProfileProperty>? = none
     local: Shared<ProfileProperty>? = none
     layers: List<(usize, u64, Shared<ProfileProperty>)> = []
     pending: bool = false
+    sync_tokens: i64 = SKIN_SYNC_BURST
+    refill_tick: i64? = none
 }
 
 impl SkinLayers {
@@ -1181,10 +1186,30 @@ impl SkinLayers {
         if self.differs(before) { self.pending = true }
     }
 
-    fn take_refresh(mut self) -> bool {
-        let refresh = self.pending
+    fn can_refresh(self, tick: i64) -> bool {
+        if not self.pending { return false }
+        if self.sync_tokens > 0 { return true }
+        let last = self.refill_tick else return true
+        return tick > last and (tick - last) >= SKIN_SYNC_INTERVAL
+    }
+
+    fn take_refresh(mut self, tick: i64) -> bool {
+        if not self.pending { return false }
+        if let last = self.refill_tick {
+            if tick > last {
+                let gained = (tick - last) / SKIN_SYNC_INTERVAL
+                if gained > 0 {
+                    let total = self.sync_tokens + gained
+                    self.sync_tokens = if total >= SKIN_SYNC_BURST { SKIN_SYNC_BURST } else { total }
+                    self.refill_tick = if self.sync_tokens >= SKIN_SYNC_BURST { none } else { some(last + gained * SKIN_SYNC_INTERVAL) }
+                }
+            }
+        }
+        if self.sync_tokens == 0 { return false }
+        if self.refill_tick == none { self.refill_tick = some(tick) }
+        self.sync_tokens -= 1
         self.pending = false
-        return refresh
+        return true
     }
 
     fn update_local(mut self) -> bool {
@@ -1193,6 +1218,12 @@ impl SkinLayers {
         self.local = next
         return true
     }
+}
+
+struct DeferredEffectWrites {
+    players: List<(usize, PlayerChange)> = []
+    inventory: List<InventoryChange> = []
+    menus: List<VirtualInventoryOpen> = []
 }
 
 fn original_skin(c: Connection) -> Shared<ProfileProperty>? {
@@ -1210,11 +1241,20 @@ fn visible_skin(c: mut Connection) -> Shared<ProfileProperty>? {
     return some(original)
 }
 
-fn needs_display_sync(c: Connection) -> bool {
+fn needs_display_sync(c: Connection, tick: i64) -> bool {
     if not in_world(c) { return false }
     if c.player.rank != none { return true }
     let state = c.skins else return false
-    return state.value.pending
+    return state.value.can_refresh(tick)
+}
+
+// Creative slot packets, /item and /clear can change a grid without a
+// click. Keep the recipe found by that edit so a later craft click or
+// hot-reloaded craft listener sees the current 2x2 grid recipe.
+fn remember_grid_recipe(con: mut Connection, found: own UsedRecipe?, changed_grid: bool = true) {
+    if changed_grid {
+        con.player.menu.used = found
+    }
 }
 
 struct Rank {
@@ -8899,6 +8939,7 @@ pub struct Network {
     tick_followers_any_riding: bool = false
     tick_followers_active: bool = false
     ticking_entities: bool = false
+    deferred_effect_writes: DeferredEffectWrites = DeferredEffectWrites()
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
     // base it's seeded from, and the levels whose have been (D316); and the levels seeded again
     // from another time, by their dimensions' names (CAL-167).
@@ -11007,14 +11048,6 @@ impl Network {
         }
         self.menu_effects(mut con, fx)
         if sync { self.send_container(mut con) }
-    }
-
-    // Creative slot packets, /item and /clear can change a grid without a
-    // click. Keep the recipe found by that edit for the next craft callback.
-    fn remember_grid_recipe(self, con: mut Connection, found: own UsedRecipe?) {
-        if found != none and self.watches_crafts() {
-            con.player.menu.used = found
-        }
     }
 
     fn refresh_station_loot(mut self) {
@@ -19533,6 +19566,7 @@ impl Network {
             let watch_brews = self.dry == none and self.plugins_listen(EVENT_BREW)
             let watch_starts = self.dry == none and self.plugins_listen(EVENT_BREW_START)
             self.levels[d].watch_brews = watch_brews
+            self.levels[d].brew_policy_epoch = if let dr = self.driver.value { dr.host.brew_policy_epoch } else { 0 }
             self.levels[d].watch_brew_starts = watch_starts
             self.levels[d].begin_block_entities(runs)
             loop {
@@ -34809,8 +34843,14 @@ impl Network {
         self.bind_player_inventories(directory.value)
         var outcome = missed_player_event(event)
         var pending = List<(usize, PlayerChange)>()
+        var effect_players = List<(usize, PlayerChange)>()
+        var effect_inventory = List<InventoryChange>()
+        var effect_menus = List<VirtualInventoryOpen>()
         let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
+            let base_players = d.host.player_changes.len()
+            let base_inventory = d.host.inventory_changes.len()
+            let base_menus = d.host.virtual_inventory_opens.len()
             for p in directory.value {
                 if p.info.player != raw { continue }
                 d.host.bindings.worlds = some(worlds.copy())
@@ -34863,9 +34903,23 @@ impl Network {
             }
             d.host.bindings.inventories = none
             // A potion is partway through consuming its stack or distributing
-            // a dose. Let the normal callback drain apply player and inventory
-            // writes after that operation, never between its individual effects.
-            if event != EVENT_EFFECT_APPLY {
+            // a dose. Move effect-apply writes into a dedicated deferred buffer
+            // so a nested event (such as container_close on lethal harm) cannot
+            // steal or flush them mid-operation.
+            if event == EVENT_EFFECT_APPLY {
+                for i in base_players..d.host.player_changes.len() {
+                    effect_players.push(d.host.player_changes[i].copy())
+                }
+                while d.host.player_changes.len() > base_players { _ = d.host.player_changes.pop() }
+                for i in base_inventory..d.host.inventory_changes.len() {
+                    effect_inventory.push(d.host.inventory_changes[i].copy())
+                }
+                while d.host.inventory_changes.len() > base_inventory { _ = d.host.inventory_changes.pop() }
+                for i in base_menus..d.host.virtual_inventory_opens.len() {
+                    effect_menus.push(d.host.virtual_inventory_opens[i].copy())
+                }
+                while d.host.virtual_inventory_opens.len() > base_menus { _ = d.host.virtual_inventory_opens.pop() }
+            } else {
                 pending = d.host.player_changes.copy()
                 d.host.player_changes.clear()
             }
@@ -34873,7 +34927,13 @@ impl Network {
         // Set as the packet or command it came in ends (CAL-2200, D2372).
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
-        if event != EVENT_EFFECT_APPLY { self.apply_player_changes(pending, slots) }
+        if event == EVENT_EFFECT_APPLY {
+            self.deferred_effect_writes.players.extend(effect_players)
+            self.deferred_effect_writes.inventory.extend(effect_inventory)
+            self.deferred_effect_writes.menus.extend(effect_menus)
+        } else {
+            self.apply_player_changes(pending, slots)
+        }
         return outcome
     }
 
@@ -35219,8 +35279,14 @@ impl Network {
         var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
+        var effect_players = List<(usize, PlayerChange)>()
+        var effect_inventory = List<InventoryChange>()
+        var effect_menus = List<VirtualInventoryOpen>()
         let conn_snaps = Shared(self.all_conn_snapshots())
         if let driver = mut self.driver.value {
+            let base_players = driver.host.player_changes.len()
+            let base_inventory = driver.host.inventory_changes.len()
+            let base_menus = driver.host.virtual_inventory_opens.len()
             driver.host.bindings.region = if let o = owners { o.value.of(d, x >> 4, z >> 4) } else { GLOBAL }
             driver.host.bindings.region_world = worlds.value[d].0
             driver.host.bindings.worlds = some(worlds)
@@ -35248,10 +35314,70 @@ impl Network {
             driver.host.bindings.owners = none
             driver.host.bindings.worlds = none
             driver.host.bindings.levels = none
+            if event == EVENT_EFFECT_APPLY {
+                for i in base_players..driver.host.player_changes.len() {
+                    effect_players.push(driver.host.player_changes[i].copy())
+                }
+                while driver.host.player_changes.len() > base_players { _ = driver.host.player_changes.pop() }
+                for i in base_inventory..driver.host.inventory_changes.len() {
+                    effect_inventory.push(driver.host.inventory_changes[i].copy())
+                }
+                while driver.host.inventory_changes.len() > base_inventory { _ = driver.host.inventory_changes.pop() }
+                for i in base_menus..driver.host.virtual_inventory_opens.len() {
+                    effect_menus.push(driver.host.virtual_inventory_opens[i].copy())
+                }
+                while driver.host.virtual_inventory_opens.len() > base_menus { _ = driver.host.virtual_inventory_opens.pop() }
+            }
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
+        if event == EVENT_EFFECT_APPLY {
+            self.deferred_effect_writes.players.extend(effect_players)
+            self.deferred_effect_writes.inventory.extend(effect_inventory)
+            self.deferred_effect_writes.menus.extend(effect_menus)
+        }
         return outcome
+    }
+
+    fn has_effect_writes(self) -> bool {
+        return not self.deferred_effect_writes.players.is_empty() or
+            not self.deferred_effect_writes.inventory.is_empty() or
+            not self.deferred_effect_writes.menus.is_empty()
+    }
+
+    fn flush_effect_writes(mut self) {
+        if not self.has_effect_writes() { return }
+        let players = self.deferred_effect_writes.players.copy()
+        let inventory = self.deferred_effect_writes.inventory.copy()
+        let menus = self.deferred_effect_writes.menus.copy()
+        self.deferred_effect_writes = DeferredEffectWrites()
+        var saved_inventory = List<InventoryChange>()
+        var saved_menus = List<VirtualInventoryOpen>()
+        if let d = mut self.driver.value {
+            saved_inventory = d.host.inventory_changes.copy()
+            d.host.inventory_changes = inventory
+            saved_menus = d.host.virtual_inventory_opens.copy()
+            d.host.virtual_inventory_opens = menus
+        }
+        let slots = self.by_joining()
+        self.apply_player_changes(players, slots)
+        if let d = mut self.driver.value {
+            if not saved_inventory.is_empty() {
+                saved_inventory.extend(d.host.inventory_changes)
+                d.host.inventory_changes = saved_inventory
+            }
+            if not saved_menus.is_empty() {
+                saved_menus.extend(d.host.virtual_inventory_opens)
+                d.host.virtual_inventory_opens = saved_menus
+            }
+        }
+    }
+
+    fn flush_effect_writes_with(mut self, con: mut Connection) {
+        if not self.has_effect_writes() { return }
+        let lent = self.lend_player(con)
+        self.flush_effect_writes()
+        self.take_lent(mut con, lent)
     }
 
     // `player_death` for `con`, about to drop `stacks` and `xp` as they die, in the region holding
@@ -36282,6 +36408,7 @@ impl Network {
     }
 
     fn plugin_barrier(mut self, finish_reloads: bool = false) {
+        self.flush_effect_writes()
         self.notify_effect_removals()
         if finish_reloads { self.finish_plugin_reloads() }
         // Whatever a step left queued is drained before the barrier's work (CAL-2200).
@@ -37361,7 +37488,8 @@ impl Network {
                 let epoch = self.plugin_epoch(owner) else return
                 var c = self.take_conn(slot) else return
                 let visible = visible_skin(mut c)
-                if visible != none or c.profile!.properties.len() < 16 {
+                let room = if let p = c.profile { p.properties.len() < 16 } else { false }
+                if visible != none or room {
                     if c.skins == none and property != none { c.skins = some(Box(SkinLayers {})) }
                     if let state = mut c.skins { state.value.update(owner, epoch, property) }
                 }
@@ -37620,10 +37748,13 @@ impl Network {
     // Refresh only existing pairings, without changing tracker membership.
     fn sync_skin(mut self, c: mut Connection) {
         if c.phase != Phase.Play or c.registry_configuring or c.closing or c.gone { return }
-        let d = c.player.dim
-        let changed = if let state = mut c.skins { state.value.take_refresh() } else { false }
-        if not changed { return }
+        let tick = i64(self.ticks)
+        let ready = if let state = c.skins { state.value.can_refresh(tick) } else { false }
+        if not ready { return }
         let entry = self.tab_entry(c) else return
+        let changed = if let state = mut c.skins { state.value.take_refresh(tick) } else { false }
+        if not changed { return }
+        let d = c.player.dim
         let id = c.player.entity_id
         // The target is out of its slot. Do not reset its local player, open
         // menu, camera or movement state to force a cosmetic refresh.
@@ -37654,9 +37785,9 @@ impl Network {
         if c.skins == none or c.player.mode == GameType.Spectator { return }
         if c.phase != Phase.Play or c.registry_configuring or c.closing or c.gone { return }
         self.expire_skin_layers(mut c)
+        let entry = self.tab_entry(c) else return
         let changed = if let state = mut c.skins { state.value.update_local() } else { false }
         if not changed { return }
-        let entry = self.tab_entry(c) else return
         self.send(mut c, ClientboundPlayerInfoRemove { profile_ids: [entry.id] }, State.Play)
         self.send(mut c, ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing([entry]) }, State.Play)
     }
@@ -37791,7 +37922,7 @@ impl Network {
             self.expire_player_changes(slots)
         }
         for slot in 0..self.connections.len() {
-            let needed = if let view = self.connections[slot] { let member = view.value else continue; needs_display_sync(member) } else { false }
+            let needed = if let view = self.connections[slot] { let member = view.value else continue; needs_display_sync(member, i64(self.ticks)) } else { false }
             if not needed { continue }
             var c = self.take_conn(slot) else continue
             if c.skins != none { self.sync_skin(mut c) }
@@ -47634,7 +47765,7 @@ impl Network {
             let codecs = self.items.take() else return true
             let book = self.crafting_book(con)
             let grid_recipe = put_by_player(mut con.player.inventory, self.world.recipes.copy(), book, n, stack, codecs, mut fx)
-            self.remember_grid_recipe(mut con, grid_recipe)
+            remember_grid_recipe(mut con, grid_recipe, n >= 1 and n <= 4)
             self.items = some(codecs)
             self.menu_effects(mut con, fx)
             // An equip sound goes out as `onEquipItem` plays it, before what `broadcastChanges`
@@ -60004,6 +60135,11 @@ impl Network {
                     if not reviewed.is_empty() {
                         all = self.arrow_effects(all, d, h, reviewed, from, context.attacker)
                     }
+                    if self.has_effect_writes() {
+                        self.put_entities(d, all)
+                        self.flush_effect_writes()
+                        all = self.take_entities(d)
+                    }
                 } else {
                     all = self.arrow_effects(all, d, h, effects, from, context.attacker)
                 }
@@ -64734,6 +64870,12 @@ impl Network {
     // captured on that hit, including its duration scale, and the owner
     // the hit actually resolved. A spectral arrow's glow is separate.
     fn tipped_doses(mut self, list: Entities, d: usize, hit: ArrowHit, item: Tag, effects: List<ActiveEffect>, owner: (i64, i64)?) -> List<ActiveEffect> {
+        if self.living_facts == none { return effects.copy() }
+        if hit.player {
+            if self.slot_of_entity(hit.target) == none { return effects.copy() }
+        } else if list.mob_sight(hit.target) == none {
+            return effects.copy()
+        }
         let potion = if let contents = self.stack_component(item.copy(), String("minecraft:potion_contents")) {
             potion_recipe(contents)
         } else {
@@ -64741,23 +64883,19 @@ impl Network {
         }
         var offered = List<ActiveEffect>()
         for effect in effects {
-            let instant = if let facts = self.living_facts {
-                facts.effects[usize.wrap(effect.id)].instantaneous()
-            } else {
-                return effects.copy()
-            }
+            if self.living_facts == none { return offered }
             if hit.player {
-                let slot = self.slot_of_entity(hit.target) else return effects.copy()
-                if let result = self.player_potion(slot, effect, instant, "arrow", potion, owner) {
+                let slot = self.slot_of_entity(hit.target) else return offered
+                if let result = self.player_potion(slot, effect, false, "arrow", potion, owner) {
                     offered.push(result)
                 }
             } else {
-                let sight = list.mob_sight(hit.target) else return effects.copy()
+                let sight = list.mob_sight(hit.target) else return offered
                 let target = mob_snapshot(sight, entry_handle(REGISTRY_ENTITY_TYPE, sight.kind).raw)
                 let current = list.mob_effect_details(hit.target, effect.id)
-                let fields = potion_fields(target.entity, effect, instant, "arrow", potion, owner, current)
+                let fields = potion_fields(target.entity, effect, false, "arrow", potion, owner, current)
                 let outcome = self.entity_region_event(d, EVENT_EFFECT_APPLY, fields, target)
-                if let result = potion_result(effect, instant, outcome) { offered.push(result) }
+                if let result = potion_result(effect, false, outcome) { offered.push(result) }
             }
         }
         return offered
@@ -68105,6 +68243,11 @@ impl Network {
                 all = self.splash_mob(all, d, by, id, e, scale, splashed_duration(e, scale, duration_scale))
             }
         }
+        if self.has_effect_writes() {
+            self.put_entities(d, all)
+            self.flush_effect_writes()
+            all = self.take_entities(d)
+        }
         return all
     }
 
@@ -69246,6 +69389,11 @@ impl Network {
                     all = self.splash_mob(all, d, dose.by, target, e, 0.5, some(e.copy()))
                 }
             }
+        }
+        if self.has_effect_writes() {
+            self.put_entities(d, all)
+            self.flush_effect_writes()
+            all = self.take_entities(d)
         }
         return all
     }
@@ -121087,7 +121235,7 @@ impl Network {
                 let recipes = self.world.recipes.copy()
                 let book = self.crafting_book(con)
                 let grid_recipe = put_by_player(mut con.player.inventory, recipes, book, usize.wrap(id - 499), stack, items, mut fx)
-                self.remember_grid_recipe(mut con, grid_recipe)
+                remember_grid_recipe(mut con, grid_recipe)
                 self.items = some(items)
             }
             // The grid's `setItem` tells the menu, then `SlotAccess.set` tells it again,
@@ -129869,7 +130017,7 @@ impl Network {
                             let recipes = self.world.recipes.copy()
                             let book = self.crafting_book(con)
                             let grid_recipe = inventory_slots_changed(mut con.player.inventory, recipes, book, items, mut fx)
-                            self.remember_grid_recipe(mut con, grid_recipe)
+                            remember_grid_recipe(mut con, grid_recipe)
                             self.items = some(items)
                         }
                         self.menu_effects(mut con, fx)
@@ -129899,7 +130047,7 @@ impl Network {
                     let recipes = self.world.recipes.copy()
                     let book = self.crafting_book(con)
                     let grid_recipe = inventory_slots_changed(mut con.player.inventory, recipes, book, items, mut fx)
-                    self.remember_grid_recipe(mut con, grid_recipe)
+                    remember_grid_recipe(mut con, grid_recipe)
                     self.items = some(items)
                 }
                 self.menu_effects(mut con, fx)
@@ -140526,8 +140674,7 @@ impl Network {
                         // leaves its siblings and the next draw alone.
                         for each in list {
                             if let contents = watched {
-                                let instant = lf.effects[usize.wrap(each.id)].instantaneous()
-                                let changed = self.consumed_effect(mut con, contents, each, instant, "consume") else continue
+                                let changed = self.consumed_effect(mut con, contents, each, false, "consume") else continue
                                 _ = self.give_effect(mut con, lf, changed, none)
                             } else {
                                 _ = self.give_effect(mut con, lf, each.copy(), none)
@@ -140774,6 +140921,7 @@ impl Network {
         self.living_facts = some(lf)
         set_held(mut con, hand, left)
         self.send_inventory(mut con)
+        self.flush_effect_writes_with(mut con)
         return true
     }
 
@@ -147963,6 +148111,7 @@ impl Network {
             con.player.use_item = none
         }
         self.stop_using(mut con)
+        self.flush_effect_writes_with(mut con)
     }
 
     fn allow_item_consumed(mut self, con: mut Connection, hand: i32, stack: Tag) -> bool {
@@ -148237,12 +148386,11 @@ impl Network {
             none
         }
         if name == "minecraft:suspicious_stew_effects" {
-            // Stew adds even an instant effect to the active list. Its duration
-            // matters because it acts on each tick, unlike a potion's instant dose.
+            // Stew adds even an instant effect type to the active list via give_effect.
+            // Its duration and flags matter on each tick, so it is not a one-shot instant dose.
             for e in stew_effects(value) {
                 if let contents = watched {
-                    let instant = lf.effects[usize.wrap(e.id)].instantaneous()
-                    let changed = self.consumed_effect(mut con, contents, e, instant, "consume") else continue
+                    let changed = self.consumed_effect(mut con, contents, e, false, "consume") else continue
                     _ = self.give_effect(mut con, lf, changed, none)
                 } else {
                     _ = self.give_effect(mut con, lf, e, none)

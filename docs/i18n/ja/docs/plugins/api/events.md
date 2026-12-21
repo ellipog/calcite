@@ -435,14 +435,14 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | ステータス効果。 |
-| `duration` | `i32` | はい | ゲームによる補正後の持続時間。正のティック数または無限を表す -1 を指定します。即時効果では読み取り専用です。 |
+| `duration` | `i32` | はい | ゲームによる補正後の持続時間。正のティック数または無限を表す -1 を指定します。`instant` が true の場合は読み取り専用です。 |
 | `amplifier` | `i32` | はい | レベルから 1 を引いた値。範囲は 0 ～ 255 です。 |
 | `cause` | `str` | いいえ | 効果の適用経路。`drink`、`consume`、`splash`、`cloud`、`arrow` のいずれかです。 |
-| `instant` | `bool` | いいえ | 即時効果の種類に該当するかどうか。 |
+| `instant` | `bool` | いいえ | この効果が有効なステータス効果として追加されるのではなく即座に適用されるかどうか。true の場合、`duration` と `flags` は読み取り専用です。 |
 | `player` | [`handle:player`](README.md#handles) | いいえ | 効果を受けるプレイヤー。Mob の場合は省略されます。 省略できます。 |
 | `potion` | `str` | いいえ | 元のポーションの名前空間付き ID。`long_` や `strong_` の接頭辞も含みます。元のポーションがない場合は省略されます。 省略できます。 |
 | `source_uuid` | `str` | いいえ | 消費者、投げたエンティティ、効果の雲の所有者、または矢の射手の UUID。不明な場合は省略されます。 省略できます。 |
-| `flags` | `u32` | はい | entity_add_effect と同じビットです。環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。即時効果の場合は読み取り専用です。 |
+| `flags` | `u32` | はい | entity_add_effect と同じビットです。環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。`instant` が true の場合は読み取り専用です。 |
 | `current_duration` | `i32` | いいえ | イベント送信時に有効な同じ種類の効果の残りティック数。無限は -1。効果がなければ省略されます。 省略できます。 |
 | `current_amplifier` | `i32` | いいえ | 現在有効な効果の増幅値。隠れた効果は含みません。 省略できます。 |
 | `current_flags` | `u32` | いいえ | 現在有効な効果の表示フラグ。flags と同じビットを使います。 省略できます。 |

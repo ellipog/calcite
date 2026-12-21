@@ -14,7 +14,7 @@ import plugin.abi_v1.{
     STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
     CtxToken, check_call,
 }
-import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MemoryTape, host_port, http_result, read_request, sandboxed}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MAX_PEERS, MAX_PLUGIN_LISTENERS, MemoryTape, PEER_BATCH_MESSAGES, UdpInbox, host_port, http_result, read_request, sandboxed}
 import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
@@ -1273,6 +1273,76 @@ fn listener_bind(host: mut ServiceHost, tape: mut Link, g: CtxToken, address: St
     panic("listener never bound")
 }
 
+fn udp_inbox_hardening() {
+    var inbox = UdpInbox.new(1)
+    var next = 0u64
+    let legit = Address { ip: Ip.V4([10, 0, 0, 1]), port: 40000 }
+    inbox.accept(legit, [1u8], mut next)
+    let legit_route = next
+    let first_batch = inbox.collect() else panic("missing initial legit batch")
+    assert(not first_batch.is_empty())
+    // Mark the legitimate peer as replied so unsolicited spoofed sources cannot evict it.
+    var reply = Writer.new()
+    reply.i64(i64.wrap(legit_route))
+    reply.u8(9u8)
+    assert(inbox.destination(reply.into_bytes()) == some(legit))
+    // Flood more than MAX_PEERS distinct spoofed source addresses across cuts.
+    for i in 0..(MAX_PEERS + 128) {
+        let a = u8.wrap((i >> 8) & 255)
+        let b = u8.wrap(i & 255)
+        let spoof = Address { ip: Ip.V4([198, 18, a, b]), port: u16.wrap(20000 + (i % 1000)) }
+        inbox.accept(spoof, [2u8], mut next)
+        if i % 64 == 63 { _ = inbox.collect() }
+    }
+    _ = inbox.collect()
+    assert(inbox.peer_count() == MAX_PEERS)
+    // The replied legitimate peer is still routed after 1024+ spoofed peers.
+    var check_legit = Writer.new()
+    check_legit.i64(i64.wrap(legit_route))
+    check_legit.u8(7u8)
+    assert(inbox.destination(check_legit.into_bytes()) == some(legit))
+    // A brand new legitimate peer evicts an unsolicited spoofed peer and gets through.
+    let newcomer = Address { ip: Ip.V4([10, 0, 0, 2]), port: 40001 }
+    inbox.accept(newcomer, [42u8], mut next)
+    let newcomer_route = next
+    let admitted = inbox.collect() else panic("newcomer dropped when table was full")
+    var rd = Reader.new(admitted)
+    assert(u64.wrap(rd.i64()!) == newcomer_route and rd.u16()! == 1 and rd.u8()! == 42 and rd.left() == 0)
+    assert(inbox.peer_count() == MAX_PEERS)
+
+    // Single-peer flood fairness: peer 1 flooding past PEER_BATCH_MESSAGES cannot starve peer 2.
+    let flooder = Address { ip: Ip.V4([10, 0, 1, 1]), port: 41000 }
+    let quiet = Address { ip: Ip.V4([10, 0, 1, 2]), port: 41001 }
+    for i in 0..(PEER_BATCH_MESSAGES + 40) {
+        inbox.accept(flooder, [u8.wrap(i & 255)], mut next)
+    }
+    for i in 0..4 {
+        inbox.accept(quiet, [u8.wrap(200 + i)], mut next)
+    }
+    let fair = inbox.collect() else panic("missing fair batch")
+    var fr = Reader.new(fair)
+    var flood_count = 0usize
+    var quiet_count = 0usize
+    var flood_route = 0u64
+    var quiet_route = 0u64
+    while fr.left() != 0 {
+        let route = u64.wrap(fr.i64()!)
+        let len = usize(fr.u16()!)
+        assert(len == 1)
+        let payload = fr.u8()!
+        if payload >= 200 {
+            if quiet_route == 0 { quiet_route = route }
+            assert(route == quiet_route)
+            quiet_count += 1
+        } else {
+            if flood_route == 0 { flood_route = route }
+            assert(route == flood_route)
+            flood_count += 1
+        }
+    }
+    assert(flood_count == PEER_BATCH_MESSAGES and quiet_count == 4, "fairness: flood={flood_count} quiet={quiet_count}")
+}
+
 fn listener_test(dir: String) {
     let net = Net.new()!
     let reserved = net.bind_udp("127.0.0.1", 0)!
@@ -1315,6 +1385,18 @@ fn listener_test(dir: String) {
     same(host.async_send(g, op, [1u8]), STATUS_BAD_ARGUMENT, "short reply")
     let long: List<u8> = [0; 4105]
     same(host.async_send(g, op, long), STATUS_BAD_ARGUMENT, "oversized reply")
+    // Staged UDP listener handles validate reply length before commit too.
+    let guarded = host.begin("listen", SCOPE_GLOBAL, none, false, [], some(0))
+    let staged_sock = net.bind_udp("127.0.0.1", 0)!
+    let staged_addr = "127.0.0.1:{staged_sock.port()}"
+    var staged_op = AbiHandle { raw: 0 }
+    same(host.async_udp_listen(guarded, staged_addr, 92, mut staged_op), STATUS_OK, "stage listener")
+    same(host.async_send(guarded, staged_op, [1u8]), STATUS_BAD_ARGUMENT, "short staged listener reply")
+    same(host.async_send(guarded, staged_op, long), STATUS_BAD_ARGUMENT, "oversized staged listener reply")
+    let valid_staged: List<u8> = [0; 9]
+    same(host.async_send(guarded, staged_op, valid_staged), STATUS_OK, "valid staged listener reply")
+    host.abort(guarded)
+    staged_sock.close()
     a.send_to(long, target)!
     a.send_to([1], target)!
     a.send_to([3], target)!
@@ -1375,6 +1457,68 @@ fn listener_test(dir: String) {
         if got_a and got_b { break }
     }
     assert(got_a and got_b)
+    // Live single-peer flood fairness: peer A flooding > PEER_BATCH_MESSAGES cannot starve peer B.
+    for _ in 0..(PEER_BATCH_MESSAGES + 32) {
+        a.send_to([99u8], target)!
+    }
+    for j in 0..4 {
+        b.send_to([u8.wrap(210 + j)], target)!
+    }
+    var got_flood_b = 0usize
+    var got_flood_a = 0usize
+    for _ in 0..2000 {
+        for c in host.cut(mut tape) {
+            host.deliver(c)
+            assert(host.async_result(g, op, mut result) > 0)
+            var offset = 0usize
+            let Tag.Compound(fields) = decode_any(result, mut offset)! else panic("bad flood result")
+            let Tag.ByteArray(raw) = fields.find("data") else continue
+            var bytes = List<u8>()
+            for x in raw { bytes.push(u8.wrap(x)) }
+            var rd = Reader.new(bytes)
+            var cut_a = 0usize
+            while rd.left() != 0 {
+                let peer = rd.i64()!
+                let len = usize(rd.u16()!)
+                assert(len == 1)
+                let val = rd.u8()!
+                if peer == first and val == 99 {
+                    cut_a += 1
+                    got_flood_a += 1
+                } else if peer == second and val >= 210 {
+                    got_flood_b += 1
+                }
+            }
+            assert(cut_a <= PEER_BATCH_MESSAGES, "per-peer cut cap exceeded: {cut_a}")
+        }
+        if got_flood_b >= 4 { break }
+        unsafe { sleep(1000000) }
+    }
+    assert(got_flood_b == 4 and got_flood_a > 0, "live flood fairness: a={got_flood_a} b={got_flood_b}")
+
+    // Per-plugin listener cap: one plugin cannot exhaust all global listener slots.
+    var extra_ops = List<AbiHandle>()
+    for _ in 1..MAX_PLUGIN_LISTENERS {
+        let s = net.bind_udp("127.0.0.1", 0)!
+        let extra_addr = "127.0.0.1:{s.port()}"
+        s.close()
+        extra_ops.push(listener_bind(mut host, mut tape, g, extra_addr))
+    }
+    let blocked_s = net.bind_udp("127.0.0.1", 0)!
+    let blocked_addr = "127.0.0.1:{blocked_s.port()}"
+    blocked_s.close()
+    same(host.async_udp_listen(g, blocked_addr, 93, mut unused), STATUS_DENIED, "per-plugin listener cap")
+    let other_ctx = host.begin("other", SCOPE_GLOBAL, none, false, [])
+    let other_s = net.bind_udp("127.0.0.1", 0)!
+    let other_addr = "127.0.0.1:{other_s.port()}"
+    other_s.close()
+    var other_op = AbiHandle { raw: 0 }
+    same(host.async_udp_listen(other_ctx, other_addr, 94, mut other_op), STATUS_OK, "other plugin still gets listener slot")
+    same(host.async_cancel(other_ctx, other_op), STATUS_OK, "close other listener")
+    _ = host.end(other_ctx)
+    for extra in extra_ops {
+        same(host.async_cancel(g, extra), STATUS_OK, "close extra listener")
+    }
     a.send_to([1], target)!
     same(host.async_cancel(g, op), STATUS_OK, "close a listener")
     same(host.async_send(g, op, []), STATUS_STALE_HANDLE, "closed listener")
@@ -1484,6 +1628,7 @@ fn task_clock(dir: String) {
 
 pub fn main() {
     let dir = temp_dir()!
+    udp_inbox_hardening()
     probation(dir)
     listener_test(dir)
     probation_sends(dir)

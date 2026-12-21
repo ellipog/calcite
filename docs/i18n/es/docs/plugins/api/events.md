@@ -435,14 +435,14 @@ Antes de aplicar un efecto de poción o de un objeto consumible a un objetivo. C
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto de estado. |
-| `duration` | `i32` | sí | Duración en ticks tras el ajuste del juego, o -1 para una duración infinita. Admite valores positivos o -1. Solo lectura para los efectos instantáneos. |
+| `duration` | `i32` | sí | Duración en ticks tras el ajuste del juego, o -1 para una duración infinita. Admite valores positivos o -1. Solo lectura cuando `instant` es true. |
 | `amplifier` | `i32` | sí | El nivel menos uno, de 0 a 255. |
 | `cause` | `str` | no | Cómo se aplicó. Puede ser `drink`, `consume`, `splash`, `cloud` o `arrow`. |
-| `instant` | `bool` | no | Indica si el tipo de efecto es instantáneo. |
+| `instant` | `bool` | no | Indica si esta dosis se aplica de inmediato en lugar de añadirse como efecto activo. Cuando es true, `duration` y `flags` son de solo lectura. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que recibe el efecto. Se omite para las criaturas. Opcional. |
 | `potion` | `str` | no | ID de la poción base con su espacio de nombres y el prefijo `long_` o `strong_`, si lo lleva. Se omite si no hay poción base. Opcional. |
 | `source_uuid` | `str` | no | UUID de quien consumió el objeto, lanzó la poción o disparó la flecha, o del dueño de la nube, si se conoce. Opcional. |
-| `flags` | `u32` | sí | Los mismos bits que en entity_add_effect. Suma 1 para ambiente, 2 para partículas y 4 para el icono. Solo lectura para efectos instantáneos. |
+| `flags` | `u32` | sí | Los mismos bits que en entity_add_effect. Suma 1 para ambiente, 2 para partículas y 4 para el icono. Solo lectura cuando `instant` es true. |
 | `current_duration` | `i32` | no | Ticks restantes del efecto activo de este tipo al enviar el evento, o -1 si es infinito. Se omite si no hay ninguno. Opcional. |
 | `current_amplifier` | `i32` | no | Amplificador del efecto activo. No incluye efectos ocultos. Opcional. |
 | `current_flags` | `u32` | no | Indicadores de presentación del efecto activo, con los mismos bits que flags. Opcional. |

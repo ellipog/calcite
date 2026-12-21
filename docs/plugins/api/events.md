@@ -435,14 +435,14 @@ Before a potion or consumable effect reaches one target. Cancelling skips this d
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | no | The mob effect. |
-| `duration` | `i32` | yes | Ticks after vanilla scaling, or -1 for infinite. Set a positive value or -1. Read-only for instant effects. |
+| `duration` | `i32` | yes | Ticks after vanilla scaling, or -1 for infinite. Set a positive value or -1. Read-only when `instant` is true. |
 | `amplifier` | `i32` | yes | Level minus one, from 0 to 255. |
 | `cause` | `str` | no | How it was delivered. One of `drink`, `consume`, `splash`, `cloud` or `arrow`. |
-| `instant` | `bool` | no | Whether this is an instantaneous effect type. |
+| `instant` | `bool` | no | Whether this dose applies immediately instead of being added as an active effect. When true, `duration` and `flags` are read-only. |
 | `player` | [`handle:player`](README.md#handles) | no | The player receiving the effect, omitted for mobs. Optional. |
 | `potion` | `str` | no | The namespaced base potion ID, including any `long_` or `strong_` prefix. Absent for custom effects with no base potion. Optional. |
 | `source_uuid` | `str` | no | The UUID of the consumer, thrower, cloud owner or resolved shooter, if known. Optional. |
-| `flags` | `u32` | yes | The same bits as entity_add_effect. Add 1 for ambient, 2 for particles and 4 for the icon. Read-only for instant effects. |
+| `flags` | `u32` | yes | The same bits as entity_add_effect. Add 1 for ambient, 2 for particles and 4 for the icon. Read-only when `instant` is true. |
 | `current_duration` | `i32` | no | Ticks left on the active effect of this type at dispatch, or -1 for infinite. Absent if the target has none. Optional. |
 | `current_amplifier` | `i32` | no | Amplifier of that active effect. Hidden effects are excluded. Optional. |
 | `current_flags` | `u32` | no | Display flags of that active effect, using the same bits as flags. Optional. |
