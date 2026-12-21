@@ -3323,10 +3323,7 @@ impl ChunkData {
         }
         var retrogen: Retrogen? = none
         if tags.contains("retrogen") {
-            match read_retrogen(format, tags["retrogen"]) {
-                ok(r) => retrogen = some(r),
-                err(message) => lines.push(Entry.error(field_error("retrogen", tags["retrogen"], message))),
-            }
+            retrogen = read_retrogen(format, tags["retrogen"], mut lines)
         }
         var heightmaps = List<List<i64>?>()
         match tags.remove("Heightmaps") {
@@ -4621,38 +4618,78 @@ fn blending_tag(blending: Blending) -> Tag {
     return Tag.Compound(fields)
 }
 
-// Generalized retrogen as `RetroGen.CODEC` reads it, or why it can't be.
-fn read_retrogen(format: ChunkFormat, tag: Tag) -> Retrogen ! String {
+// Generalized retrogen as `RetroGen.CODEC` reads it, or why it can't be. A bad list element or
+// optional flag keeps the rest of the record and logs every problem, newest first; a missing or
+// wrong required field drops it.
+fn read_retrogen(format: ChunkFormat, tag: Tag, lines: mut List<Entry>) -> Retrogen? {
     match tag {
         Tag.Compound(fields) => {
+            var errors = List<String>()
+            var status: u32? = none
             if not fields.contains("target_status") {
-                fail no_key("target_status", tag)
-            }
-            let status = try format.statuses.decode(fields["target_status"])
-            if status == format.empty_status {
-                fail "target_status cannot be empty"
-            }
-            if not fields.contains("statuses_to_rerun") {
-                fail no_key("statuses_to_rerun", tag)
+                errors.push(no_key("target_status", tag))
+            } else {
+                match format.statuses.decode(fields["target_status"]) {
+                    ok(s) => {
+                        if s == format.empty_status {
+                            errors.push("target_status cannot be empty")
+                        } else {
+                            status = some(s)
+                        }
+                    },
+                    err(message) => errors.push(message),
+                }
             }
             var rerun = List<u32>()
-            match fields["statuses_to_rerun"] {
-                Tag.List(items) => {
-                    for item in items {
-                        let s = try format.statuses.decode(item)
-                        if s == format.empty_status {
-                            fail "target_status cannot be empty"
+            var statuses_ok = true
+            if not fields.contains("statuses_to_rerun") {
+                errors.push(no_key("statuses_to_rerun", tag))
+                statuses_ok = false
+            } else {
+                match fields["statuses_to_rerun"] {
+                    Tag.List(items) => {
+                        for item in items {
+                            match format.statuses.decode(item) {
+                                ok(s) => {
+                                    if s == format.empty_status {
+                                        errors.push("target_status cannot be empty")
+                                    } else {
+                                        rerun.push(s)
+                                    }
+                                },
+                                err(message) => errors.push(message),
+                            }
                         }
-                        rerun.push(s)
-                    }
-                },
-                _ => fail "Not a list: {fields["statuses_to_rerun"].to_snbt()}",
+                    },
+                    // A stream codec reads arrays as collections of their numbers, each failing as a
+                    // status that isn't a string.
+                    Tag.ByteArray(values) => {
+                        for _ in 0..values.len() {
+                            errors.push("Not a string")
+                        }
+                    },
+                    Tag.IntArray(values) => {
+                        for _ in 0..values.len() {
+                            errors.push("Not a string")
+                        }
+                    },
+                    Tag.LongArray(values) => {
+                        for _ in 0..values.len() {
+                            errors.push("Not a string")
+                        }
+                    },
+                    _ => {
+                        errors.push("Not a list: {fields["statuses_to_rerun"].to_snbt()}")
+                        statuses_ok = false
+                    },
+                }
             }
             var has_below_zero = false
             if fields.contains("has_below_zero_retrogen") {
-                match fields["has_below_zero_retrogen"] {
-                    Tag.Byte(b) => has_below_zero = b != 0,
-                    _ => fail "Not a boolean: {fields["has_below_zero_retrogen"].to_snbt()}",
+                if let b = fields["has_below_zero_retrogen"].number_bool() {
+                    has_below_zero = b
+                } else {
+                    errors.push("Not a number")
                 }
             }
             // Missing bedrock that isn't a list of numbers is left out, as if it weren't there.
@@ -4665,9 +4702,20 @@ fn read_retrogen(format: ChunkFormat, tag: Tag) -> Retrogen ! String {
             while bedrock.len() > 0 and bedrock[bedrock.len() - 1] == 0 {
                 _ = bedrock.pop()
             }
-            return Retrogen { target_status: status, statuses_to_rerun: rerun, has_below_zero_retrogen: has_below_zero, missing_bedrock: bedrock }
+            if not errors.is_empty() {
+                lines.push(Entry.error(field_error("retrogen", tag, newest_first(errors))))
+            }
+            if let s = status {
+                if statuses_ok {
+                    return some(Retrogen { target_status: s, statuses_to_rerun: rerun, has_below_zero_retrogen: has_below_zero, missing_bedrock: bedrock })
+                }
+            }
+            return none
         },
-        _ => fail "Not a map: {tag.to_snbt()}",
+        _ => {
+            lines.push(Entry.error(field_error("retrogen", tag, "Not a map: {tag.to_snbt()}")))
+            return none
+        },
     }
 }
 
