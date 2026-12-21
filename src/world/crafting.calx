@@ -15,7 +15,7 @@ module world.crafting
 import nbt.tag.{HIDDEN, Tag, is_calcite_mark}
 import registry.components.{ItemCodecs}
 import world.strict_stack.{template_made}
-import world.recipes.{Crafting, Ingredient, Recipes}
+import world.recipes.{Crafting, Recipes}
 
 /// A crafting grid's stacks, as `CraftingInput.ofPositioned` makes them: trimmed to the rows and
 /// columns with something in them, `width` by `height`, with where that is in the grid.
@@ -88,11 +88,13 @@ impl Input {
 /// the grid's empty. Each template a recipe's `matches` makes that isn't valid is warned of in
 /// `warned`, `ItemStackTemplate.validate` (CAL-1201), as each one makes the result here (here and
 /// below).
-pub fn find(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> usize? {
+pub fn find(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool = false) -> usize? {
     if input.count() == 0 {
         return none
     }
     for i in 0..recipes.crafting.len() {
+        // An ineligible recipe must not hide the next valid match.
+        if automated and recipes.crafting[i].player_only { continue }
         if matches(recipes.crafting[i], recipes.all[recipes.crafting[i].at].tag(), input, items, mut warned) {
             return some(i)
         }
@@ -134,7 +136,7 @@ impl RecipeCache {
                 return found
             }
         }
-        let found = find(recipes, input, items, mut warned)
+        let found = find(recipes, input, items, mut warned, automated: true)
         var key = List<Tag?>()
         for stack in input.items {
             key.push(with_count(stack, 1))
@@ -168,8 +170,8 @@ fn cached_holds(entry: CachedRecipe, input: Input) -> bool {
 
 /// What the grid `input` makes, `slotChangedCraftingGrid`'s result: its first recipe's
 /// `assemble`, or nothing.
-pub fn result(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> Tag? {
-    let i = find(recipes, input, items, mut warned) else return none
+pub fn result(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool = false) -> Tag? {
+    let i = find(recipes, input, items, mut warned, automated: automated) else return none
     return made_by(recipes, i, input, items, mut warned)
 }
 
@@ -234,10 +236,10 @@ pub fn crafting_remainder(stack: Tag?) -> Tag? {
 fn matches(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mut List<String>) -> bool {
     let kind = c.kind.copy()
     if kind == "minecraft:crafting_shaped" {
-        return shaped(c, input)
+        return shaped(c, input, items)
     }
     if kind == "minecraft:crafting_shapeless" {
-        return shapeless(c, input)
+        return shapeless(c, input, items)
     }
     if kind == "minecraft:crafting_transmute" {
         return transmutes(c, value, input, items, mut warned)
@@ -292,9 +294,25 @@ fn matches(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mut
     return false
 }
 
+// Match against the effective value, including defaults and explicit removals.
+// A check belongs to an ingredient, not a fixed grid position. It must move
+// with a mirrored shape and with a reassigned shapeless ingredient.
+fn accepts(c: Crafting, i: usize, candidate: Tag?, items: ItemCodecs) -> bool {
+    if not c.ingredients[i].test(candidate) { return false }
+    let required = c.required else return true
+    let check = required.value.find(i) else return true
+    let Tag.Compound(parts) = check else return false
+    let stack = candidate else return false
+    for (key, expected) in parts {
+        let actual = items.component(stack, key.copy()) else return false
+        if not actual.java_equals(expected) { return false }
+    }
+    return true
+}
+
 // `ShapedRecipePattern.matches`: as many stacks as the pattern has symbols, in a grid its size,
 // each its cell's, mirrored or not.
-fn shaped(c: Crafting, input: Input) -> bool {
+fn shaped(c: Crafting, input: Input, items: ItemCodecs) -> bool {
     var symbols: usize = 0
     for cell in c.cells {
         if cell >= 0 {
@@ -304,10 +322,10 @@ fn shaped(c: Crafting, input: Input) -> bool {
     if input.count() != symbols or input.width != c.width or input.height != c.height {
         return false
     }
-    return shaped_as(c, input, true) or shaped_as(c, input, false)
+    return shaped_as(c, input, true, items) or shaped_as(c, input, false, items)
 }
 
-fn shaped_as(c: Crafting, input: Input, flipped: bool) -> bool {
+fn shaped_as(c: Crafting, input: Input, flipped: bool, items: ItemCodecs) -> bool {
     for y in 0..c.height {
         for x in 0..c.width {
             let cell = if flipped { c.cells[c.width - x - 1 + y * c.width] } else { c.cells[x + y * c.width] }
@@ -316,7 +334,7 @@ fn shaped_as(c: Crafting, input: Input, flipped: bool) -> bool {
                 if actual != none {
                     return false
                 }
-            } else if not c.ingredients[usize.wrap(cell)].test(actual) {
+            } else if not accepts(c, usize.wrap(cell), actual, items) {
                 return false
             }
         }
@@ -327,12 +345,12 @@ fn shaped_as(c: Crafting, input: Input, flipped: bool) -> bool {
 // `ShapelessRecipe.matches`: as many stacks as ingredients, and each ingredient to a stack of its
 // own, as `StackedItemContents.canCraft` finds one where there is, a stack of one alone tested
 // by the one ingredient. An ingredient of no items can't be placed, so it never matches.
-fn shapeless(c: Crafting, input: Input) -> bool {
+fn shapeless(c: Crafting, input: Input, items: ItemCodecs) -> bool {
     if input.count() != c.ingredients.len() {
         return false
     }
     if input.items.len() == 1 and c.ingredients.len() == 1 {
-        return c.ingredients[0].test(input.items[0])
+        return accepts(c, 0, input.items[0], items)
     }
     for ingredient in c.ingredients {
         if ingredient.is_empty() {
@@ -356,7 +374,7 @@ fn shapeless(c: Crafting, input: Input) -> bool {
         for _ in stacks {
             seen.push(false)
         }
-        if not assign(c.ingredients, stacks, i, mut owner, mut seen) {
+        if not assign(c, stacks, i, mut owner, mut seen, items) {
             return false
         }
     }
@@ -364,14 +382,14 @@ fn shapeless(c: Crafting, input: Input) -> bool {
 }
 
 // Ingredient `i` given a stack, moving others' where they can go elsewhere.
-fn assign(ingredients: List<Ingredient>, stacks: List<Tag?>, i: usize, owner: mut List<i32>, seen: mut List<bool>) -> bool {
+fn assign(c: Crafting, stacks: List<Tag?>, i: usize, owner: mut List<i32>, seen: mut List<bool>, items: ItemCodecs) -> bool {
     for s in 0..stacks.len() {
-        if seen[s] or not ingredients[i].test(stacks[s]) {
+        if seen[s] or not accepts(c, i, stacks[s], items) {
             continue
         }
         seen[s] = true
         let held = owner[s]
-        if held < 0 or assign(ingredients, stacks, usize.wrap(held), mut owner, mut seen) {
+        if held < 0 or assign(c, stacks, usize.wrap(held), mut owner, mut seen, items) {
             owner[s] = i32.wrap(i)
             return true
         }

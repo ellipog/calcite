@@ -190,4 +190,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 `custom_data` 中的 `"calcite:item"` 归服务器所有：`registry_register` 拒绝组件中设置了它的物品定义，`item_make` 拒绝设置了它的组件。
 
+## 注册配方
+
+加载插件时调用 `recipe_register`。如果数据包中有同名配方，优先使用数据包的配方。修改插件配方后需重启服务器。若只允许玩家使用某个合成网格配方，请将 `player_only` 设为 `true`。
+
 参考文档（英文）：[registry](../../../../../docs/plugins/api/registry.md)。

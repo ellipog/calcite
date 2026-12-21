@@ -821,3 +821,58 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | `player_ban_read` 返回的 `entry` 字符串。 |
 
 成功时返回 0。
+
+## player_skin
+
+从最近的快照读取在线玩家可见的纹理属性。不包括排队中的更改。使用 `kit.player_head` 生成一个带有此外观的头颅。如果没有该属性，则返回普通头颅。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 234 | 1.6 | global, region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含字符串 value 和可选字符串 signature。默认外观对应空复合标签。
+
+## player_set_skin
+
+为此插件排队添加临时纹理层。新层优先，更新时保留原位置。其他客户端可能拒绝纹理或签名。不会更改账号，也不会强制本地玩家重生。 玩家自己的客户端会在非旁观模式下正常重生或切换维度时收到更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `skin` | `bytes` | 未命名的 NBT 复合标签，包含 Base64 编码的 value 和可选的 Base64 编码的 signature。请使用包含 Minecraft 纹理网址的标准纹理属性。 |
+
+成功时返回 0。
+
+## player_reset_skin
+
+仅移除此插件的纹理层。断开连接、卸载或成功重载时，纹理层也会失效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+
+成功时返回 0。

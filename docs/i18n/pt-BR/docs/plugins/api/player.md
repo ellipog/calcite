@@ -821,3 +821,58 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | A string `entry` retornada por `player_ban_read`. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_skin
+
+Lê a propriedade de texturas visível de um jogador conectado no último instantâneo. Não inclui alterações pendentes. Use `kit.player_head` para obter uma cabeça com essa aparência ou uma cabeça comum se a propriedade estiver ausente.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 234 | 1.6 | global, region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador conectado. |
+
+Resultado: `bytes`. Composto NBT sem nome com a string value e a string opcional signature, ou um composto vazio para a aparência padrão.
+
+## player_set_skin
+
+Enfileira uma camada de textura temporária para este plugin. Novas camadas têm prioridade. Atualizações mantêm a posição. Outros clientes podem rejeitar a textura ou a assinatura. Não altera a conta nem força o renascimento local. O cliente do jogador recebe a alteração ao renascer ou mudar de dimensão normalmente fora do modo espectador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador conectado. |
+| `skin` | `bytes` | Composto NBT sem nome com value em Base64 e signature opcional em Base64. Use uma propriedade de texturas normal com URLs de texturas do Minecraft. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_reset_skin
+
+Remove apenas a camada de textura deste plugin. As camadas também expiram ao desconectar, descarregar ou recarregar com êxito.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador conectado. |
+
+Retorna 0 se a operação for bem-sucedida.

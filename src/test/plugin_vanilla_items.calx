@@ -12,12 +12,14 @@ import auth.profile.{GameProfile}
 import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag}
+import pack.repository.{Setup}
 import plugin.bundle.{native_ext, target}
+import plugin.datapacks.{find_packs}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientboundResourcePackPop, ClientboundResourcePackPush}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundInteract, ServerboundPlaceRecipe, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -32,7 +34,7 @@ import server.plugin_resource_pack.{pack_id, settings as pack_settings}
 import std.bytes.{hex}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha1}
 import std.http.{Header, fetch, request}
 import std.net.{Net}
@@ -42,8 +44,10 @@ import std.process.{Command, current_exe}
 import std.time.{Instant}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.entities.{EntityChunk}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
 import storage.players.{PlayerFiles}
 import storage.regions.{RegionStorage, unpack_root}
+import storage.symlinks.{AllowList}
 import storage.world.{read_gzipped}
 import test.cal_1580.{before_delivery, player_owner, tagged as tagged_entity}
 import test.support.hostile.{Rig, Vanilla as VanillaData, answer, click_slot, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, use_on, with_registries}
@@ -51,16 +55,18 @@ import test.support.plugin_fixture.{build_plugin, closed as close_client, fixtur
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.digging.{DROP_ALL_ITEMS, DROP_ITEM}
 import world.dragon.{BODY as DRAGON_BODY}
+import world.modes.{Difficulty, GameType}
+import world.recipes.{Recipes}
 import world.states.{StateCodec}
 import world.pos.{BlockPos, ChunkPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
+import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
 import calcite.attrs.{Priority, command, on, plugin}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
-@plugin(id: "gems")
+@plugin(id: "gems", api: "1.6")
 pub struct Gems {
     content: Content
     join: Join
@@ -83,6 +89,7 @@ pub struct Gems {
     food: Food
     drop_item: DropItem
     crafted: Crafted
+    after_craft: AfterCraft
     closing: Closing
     menu_quit: MenuQuit
 }
@@ -105,9 +112,111 @@ fn status(ctx: GlobalCtx, name: str, definition: str) -> String {
     }
 }
 
+fn declare_recipes(ctx: GlobalCtx) ! AbiError {
+    try ctx.recipe_register("stamp", "\{\"type\":\"minecraft:crafting_shapeless\",\"player_only\":true,\"ingredients\":[\"minecraft:echo_shard\",\"minecraft:flint\"],\"result\":\{\"id\":\"minecraft:amethyst_shard\",\"count\":2\}\}")
+    try ctx.recipe_register("upgrade", "\{\"type\":\"minecraft:crafting_transmute\",\"input\":\"minecraft:iron_sword\",\"material\":\"minecraft:diamond\",\"result\":\"minecraft:diamond_sword\"\}")
+    try ctx.recipe_register("pressed", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:lapis_lazuli\",\"minecraft:milk_bucket\"],\"result\":\{\"id\":\"minecraft:diamond\",\"count\":2\}\}")
+    try ctx.recipe_register("gems:bar", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"ABA\"],\"key\":\{\"A\":\"minecraft:prismarine_crystals\",\"B\":\"minecraft:rabbit_foot\"\},\"result\":\{\"id\":\"minecraft:emerald\",\"count\":2,\"components\":\{\"minecraft:custom_name\":\"Pressed\"\}\}\}")
+    try ctx.recipe_register("later", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:oak_log\"],\"result\":\"minecraft:dirt\"\}")
+    let err(refused0) = ctx.recipe_register("gems:pressed", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:lapis_lazuli\",\"minecraft:milk_bucket\"],\"result\":\{\"id\":\"minecraft:diamond\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if refused0.code != STATUS_CONFLICT { fail refused0 }
+    let err(refused1) = ctx.recipe_register("minecraft:other", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:lapis_lazuli\",\"minecraft:milk_bucket\"],\"result\":\{\"id\":\"minecraft:diamond\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if refused1.code != STATUS_BAD_ARGUMENT { fail refused1 }
+    let err(refused2) = ctx.recipe_register("missing", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:no_such_item\"],\"result\":\{\"id\":\"minecraft:diamond\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if refused2.code != STATUS_BAD_ARGUMENT { fail refused2 }
+    let err(refused3) = ctx.recipe_register("wrong_type", "\{\"type\":\"minecraft:smelting\",\"ingredients\":[\"minecraft:lapis_lazuli\",\"minecraft:milk_bucket\"],\"result\":\{\"id\":\"minecraft:diamond\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if refused3.code != STATUS_BAD_ARGUMENT { fail refused3 }
+    let err(refused4) = ctx.recipe_register("broken", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"ABC\"],\"key\":\{\"A\":\"minecraft:prismarine_crystals\",\"B\":\"minecraft:rabbit_foot\"\},\"result\":\{\"id\":\"minecraft:emerald\",\"count\":2,\"components\":\{\"minecraft:custom_name\":\"Pressed\"\}\}\}") else fail AbiError { code: -1 }
+    if refused4.code != STATUS_BAD_ARGUMENT { fail refused4 }
+    let err(refused5) = ctx.recipe_register("overstack", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:lapis_lazuli\",\"minecraft:milk_bucket\"],\"result\":\{\"id\":\"minecraft:diamond_sword\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if refused5.code != STATUS_BAD_ARGUMENT { fail refused5 }
+    let err(refused6) = ctx.recipe_register("hidden", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:lapis_lazuli\",\"minecraft:milk_bucket\"],\"result\":\{\"id\":\"minecraft:diamond\",\"components\":\{\"minecraft:custom_data\":\{\"calcite:item\":\"gems:ruby\"\}\}\}\}") else fail AbiError { code: -1 }
+    if refused6.code != STATUS_BAD_ARGUMENT { fail refused6 }
+}
+
+fn vial_recipes(ctx: GlobalCtx) ! AbiError {
+    try ctx.recipe_register("spark", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:glass_bottle\",\"minecraft:amethyst_shard\"],\"result\":\{\"id\":\"minecraft:potion\",\"count\":1,\"components\":\{\"minecraft:potion_contents\":\"minecraft:water\",\"minecraft:potion_duration_scale\":1.5\}\}\}")
+    try ctx.recipe_register("tonic", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"AB\"],\"key\":\{\"A\":\"minecraft:glass_bottle\",\"B\":\"minecraft:glow_berries\"\},\"result\":\{\"id\":\"minecraft:potion\",\"count\":1,\"components\":\{\"minecraft:potion_contents\":\{\"potion\":\"minecraft:water\",\"custom_color\":530100,\"custom_effects\":[\{\"id\":\"minecraft:speed\",\"duration\":100,\"amplifier\":1\}]\},\"minecraft:potion_duration_scale\":2.0\}\}\}")
+    let err(bad_dose0) = ctx.recipe_register("bad_dose0", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:glass_bottle\",\"minecraft:amethyst_shard\"],\"result\":\{\"id\":\"minecraft:potion\",\"count\":1,\"components\":\{\"minecraft:potion_contents\":\"minecraft:missing_potion\",\"minecraft:potion_duration_scale\":1\}\}\}") else fail AbiError { code: -1 }
+    if bad_dose0.code != STATUS_BAD_ARGUMENT { fail bad_dose0 }
+    let err(bad_dose1) = ctx.recipe_register("bad_dose1", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:glass_bottle\",\"minecraft:amethyst_shard\"],\"result\":\{\"id\":\"minecraft:potion\",\"count\":1,\"components\":\{\"minecraft:potion_contents\":\{\"custom_effects\":[\{\"id\":\"minecraft:speed\",\"duration\":20,\"amplifier\":256\}]\},\"minecraft:potion_duration_scale\":1\}\}\}") else fail AbiError { code: -1 }
+    if bad_dose1.code != STATUS_BAD_ARGUMENT { fail bad_dose1 }
+    let err(bad_dose2) = ctx.recipe_register("bad_dose2", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:glass_bottle\",\"minecraft:amethyst_shard\"],\"result\":\{\"id\":\"minecraft:potion\",\"count\":1,\"components\":\{\"minecraft:potion_contents\":\{\"custom_effects\":[\{\"id\":\"minecraft:speed\",\"duration\":20,\"bad_name\":true\}]\},\"minecraft:potion_duration_scale\":1\}\}\}") else fail AbiError { code: -1 }
+    if bad_dose2.code != STATUS_BAD_ARGUMENT { fail bad_dose2 }
+    let err(bad_dose3) = ctx.recipe_register("bad_dose3", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:glass_bottle\",\"minecraft:amethyst_shard\"],\"result\":\{\"id\":\"minecraft:potion\",\"count\":1,\"components\":\{\"minecraft:potion_contents\":\"minecraft:water\",\"minecraft:potion_duration_scale\":-1\}\}\}") else fail AbiError { code: -1 }
+    if bad_dose3.code != STATUS_BAD_ARGUMENT { fail bad_dose3 }
+}
+
+fn dose_ingredients(ctx: GlobalCtx) ! AbiError {
+    try ctx.recipe_register("dose_water", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:potion\",\"components\":\{\"potion_contents\":\"water\"\}\},\"minecraft:brick\"],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
+    try ctx.recipe_register("dose_speed", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"AB\"],\"key\":\{\"A\":\{\"item\":\"minecraft:potion\",\"components\":\{\"potion_contents\":\{\"potion\":\"water\",\"custom_effects\":[\{\"id\":\"speed\",\"duration\":100,\"amplifier\":1\}]\},\"potion_duration_scale\":2\}\},\"B\":\"minecraft:sugar\"\},\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
+    try ctx.recipe_register("dose_scale", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:potion\",\"components\":\{\"potion_duration_scale\":1\}\},\"minecraft:clay_ball\"],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
+    try ctx.recipe_register("dose_arrow", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:tipped_arrow\",\"components\":\{\"potion_contents\":\{\},\"potion_duration_scale\":0.125\}\},\"minecraft:flint\"],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
+    try ctx.recipe_register("dose_plain", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:potion\",\"minecraft:stick\"],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
+    let err(invalid0) = ctx.recipe_register("bad_input0", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:potion\",\"components\":\{\"potion_contents\":\"gems:missing\"\}\},\"minecraft:brick\"],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if invalid0.code != STATUS_BAD_ARGUMENT { fail invalid0 }
+    let err(invalid1) = ctx.recipe_register("bad_input1", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"AB\"],\"key\":\{\"A\":\{\"item\":\"minecraft:potion\",\"components\":\{\"potion_contents\":\{\"custom_effects\":[\{\"id\":\"speed\",\"duration\":10,\"amplifier\":256\}]\}\}\},\"B\":\"minecraft:sugar\"\},\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if invalid1.code != STATUS_BAD_ARGUMENT { fail invalid1 }
+    let err(invalid2) = ctx.recipe_register("bad_input2", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:potion\",\"components\":\{\"potion_duration_scale\":65\}\},\"minecraft:clay_ball\"],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if invalid2.code != STATUS_BAD_ARGUMENT { fail invalid2 }
+    let err(invalid3) = ctx.recipe_register("bad_input3", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:potion\",\"components\":\{\"potion_contents\":\"healing\",\"potion_contents\":\"water\"\}\},\"minecraft:brick\"],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if invalid3.code != STATUS_BAD_ARGUMENT { fail invalid3 }
+}
+
+fn ruby_recipes(ctx: GlobalCtx) ! AbiError {
+    try ctx.recipe_register("cut", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:quartz\",\"minecraft:flint\"],\"result\":\{\"id\":\"gems:ruby\",\"count\":2\}\}")
+    try ctx.recipe_register("mount", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"AB\"],\"key\":\{\"A\":\"gems:ruby\",\"B\":\"minecraft:prismarine_shard\"\},\"result\":\{\"id\":\"minecraft:amethyst_shard\",\"count\":3\}\}")
+    let err(over) = ctx.recipe_register("over", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:quartz\",\"minecraft:flint\"],\"result\":\{\"id\":\"gems:ruby\",\"count\":17\}\}") else fail AbiError { code: -1 }
+    if over.code != STATUS_BAD_ARGUMENT { fail over }
+    let err(foreign) = ctx.recipe_register("foreign", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"other:ruby\",\"minecraft:flint\"],\"result\":\{\"id\":\"gems:ruby\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if foreign.code != STATUS_BAD_ARGUMENT { fail foreign }
+}
+
+fn component_recipes(ctx: GlobalCtx) ! AbiError {
+    try ctx.recipe_register("pair", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"AB\",\" C\"],\"key\":\{\"B\":\"minecraft:paper\",\"C\":\"minecraft:flint\",\"A\":\{\"item\":\"minecraft:paper\",\"components\":\{\"minecraft:custom_name\":\"Folded\"\}\}\},\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
+    try ctx.recipe_register("frame", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A B\",\" C \",\"B A\"],\"key\":\{\"B\":\"minecraft:paper\",\"C\":\"minecraft:flint\",\"A\":\{\"item\":\"minecraft:paper\",\"components\":\{\"minecraft:custom_name\":\"Folded\"\}\}\},\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
+    try ctx.recipe_register("seal", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:paper\",\{\"item\":\"minecraft:paper\",\"components\":\{\"minecraft:custom_name\":\"Folded\"\}\},\{\"item\":\"minecraft:paper\",\"components\":\{\"minecraft:custom_name\":\"Folded\"\}\}],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
+    let err(bad0) = ctx.recipe_register("empty_parts", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:paper\",\"components\":\{\}\}],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if bad0.code != STATUS_BAD_ARGUMENT { fail bad0 }
+    let err(bad1) = ctx.recipe_register("hidden_data", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:paper\",\"components\":\{\"minecraft:custom_data\":\{\"calcite:item\":\"gems:ruby\"\}\}\}],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if bad1.code != STATUS_BAD_ARGUMENT { fail bad1 }
+    let err(bad2) = ctx.recipe_register("item_count", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\{\"item\":\"minecraft:paper\",\"components\":\{\"minecraft:custom_name\":\"Folded\"\},\"count\":2\}],\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}") else fail AbiError { code: -1 }
+    if bad2.code != STATUS_BAD_ARGUMENT { fail bad2 }
+}
+
 impl Part for Content {
     fn part_load(ctx: GlobalCtx) ! AbiError {
+        let options = try ctx.config_read()
+        if options.contains("recipe_reload") {
+            if options.contains("recipe_reload = 1") {
+                try ctx.recipe_register("single", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:lapis_lazuli\",\"minecraft:milk_bucket\"],\"result\":\{\"id\":\"minecraft:diamond\",\"count\":2\}\}")
+            } else if options.contains("recipe_reload = 2") {
+                try ctx.recipe_register("single", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"ABA\"],\"key\":\{\"A\":\"minecraft:prismarine_crystals\",\"B\":\"minecraft:rabbit_foot\"\},\"result\":\{\"id\":\"minecraft:emerald\",\"count\":2,\"components\":\{\"minecraft:custom_name\":\"Pressed\"\}\}\}")
+            }
+            return
+        }
+        if options.contains("test_recipes") { try declare_recipes(ctx) }
+        if options.contains("test_stations") {
+            try ctx.recipe_register("infusion", "\{\"type\":\"minecraft:brewing\",\"input\":\{\"item\":\"minecraft:potion\",\"potion_contents\":\{\"potions\":\"minecraft:water\"\}\},\"reagent\":\{\"item\":\"minecraft:lapis_lazuli\"\},\"output\":\{\"id\":\"minecraft:potion\",\"components\":\{\"minecraft:potion_contents\":\{\"potion\":\"minecraft:healing\"\}\}\}\}")
+            try ctx.recipe_register("choice_a", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:ghast_tear\"],\"result\":\{\"id\":\"minecraft:prismarine_shard\"\}\}")
+            try ctx.recipe_register("choice_b", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:ghast_tear\"],\"result\":\{\"id\":\"minecraft:echo_shard\"\}\}")
+            try ctx.recipe_register("facet", "\{\"type\":\"minecraft:stonecutting\",\"ingredient\":\"minecraft:flint\",\"result\":\{\"id\":\"minecraft:prismarine_shard\",\"count\":2\}\}")
+            try ctx.recipe_register("reforge", "\{\"type\":\"minecraft:smithing_transform\",\"template\":\"minecraft:flint\",\"base\":\"minecraft:iron_sword\",\"addition\":\"minecraft:amethyst_shard\",\"result\":\{\"id\":\"minecraft:diamond_sword\"\}\}")
+            try ctx.recipe_register("unresolved", "\{\"type\":\"minecraft:smithing_trim\",\"template\":\"minecraft:nautilus_shell\",\"base\":\"minecraft:iron_chestplate\",\"addition\":\"minecraft:gold_ingot\",\"pattern\":\"gems:absent\"\}")
+            try ctx.recipe_register("coastline", "\{\"type\":\"minecraft:smithing_trim\",\"template\":\"minecraft:nautilus_shell\",\"base\":\"minecraft:iron_chestplate\",\"addition\":[\"minecraft:diamond\",\"minecraft:stick\"],\"pattern\":\"minecraft:coast\"\}")
+            try ctx.recipe_register("kiln", "\{\"type\":\"minecraft:smelting\",\"ingredient\":\"minecraft:lapis_lazuli\",\"result\":\{\"id\":\"minecraft:diamond\"\},\"cookingtime\":4,\"experience\":1.0\}")
+            try ctx.recipe_register("smoke", "\{\"type\":\"minecraft:smoking\",\"ingredient\":\"minecraft:lapis_lazuli\",\"result\":\{\"id\":\"minecraft:emerald\"\},\"cookingtime\":5,\"experience\":0.0\}")
+            try ctx.recipe_register("blast", "\{\"type\":\"minecraft:blasting\",\"ingredient\":\"minecraft:lapis_lazuli\",\"result\":\{\"id\":\"minecraft:amethyst_shard\"\},\"cookingtime\":6,\"experience\":0.0\}")
+            try ctx.recipe_register("roast", "\{\"type\":\"minecraft:campfire_cooking\",\"ingredient\":\"minecraft:lapis_lazuli\",\"result\":\{\"id\":\"minecraft:prismarine_crystals\"\},\"cookingtime\":7,\"experience\":0.0\}")
+            try ctx.recipe_register("swift_sight", "\{\"type\":\"minecraft:brewing\",\"input\":\{\"item\":\"minecraft:potion\",\"potion_contents\":\{\"effects\":\{\"contains\":[\{\"minecraft:speed\":\{\"duration\":\{\"min\":3000\}\}\}]\}\}\},\"reagent\":\{\"item\":\"minecraft:feather\"\},\"output\":\{\"id\":\"minecraft:potion\",\"components\":\{\"minecraft:potion_contents\":\{\"potion\":\"minecraft:night_vision\"\}\}\}\}")
+        }
         _ = try ctx.registry_register(REGISTRY_ITEM, String("ruby"), nbt("\{base: 'minecraft:emerald', max_stack: 16, components: \{'minecraft:rarity': 'epic'\}\}"))
+        if options.contains("test_recipes") {
+            try vial_recipes(ctx)
+            try dose_ingredients(ctx)
+            try ruby_recipes(ctx)
+            try component_recipes(ctx)
+        }
         _ = try ctx.registry_register(REGISTRY_ITEM, String("cursed"), nbt("\{base: 'minecraft:coal', creative: false\}"))
         _ = try ctx.registry_register(REGISTRY_ITEM, String("tagged"), nbt("\{base: 'minecraft:stone', components: \{'minecraft:custom_data': \"\{kind: 'ruby'\}\"\}\}"))
         let plain = status(ctx, "plain", "\{\}")
@@ -481,18 +590,141 @@ pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "inventory click {size} {slot} {button} {action} {not item.is_empty()} {read_only}")
 }
 
+// Both callbacks see the same pre-take grid, including its order. Only
+// player_crafted may see the approved sword in the live hotbar.
+fn sword_upgrade(ctx: RegionCtx, e: Event, player: Player, committed: bool) ! AbiError {
+    if e.fields["width"] != Tag.Int(2) or e.fields["button"] != Tag.Int(0) or e.fields["batch"] != Tag.Int(1) { fail AbiError { code: -60 } }
+    let Tag.Compound(grid) = e.fields["grid"] else fail AbiError { code: -61 }
+    let Tag.Compound(first) = grid.find("0") else fail AbiError { code: -62 }
+    let left = first["id"] == Tag.String("minecraft:iron_sword")
+    let key = if left { String("0") } else { String("1") }
+    let other = if left { String("1") } else { String("0") }
+    let Tag.Compound(sword) = grid.find(key) else fail AbiError { code: -63 }
+    let Tag.Compound(gem) = grid.find(other) else fail AbiError { code: -64 }
+    if grid.len() != 2 or gem["id"] != Tag.String("minecraft:diamond") or gem["count"] != Tag.Int(1) { fail AbiError { code: -65 } }
+    if sword["id"] != Tag.String("minecraft:iron_sword") or sword["count"] != Tag.Int(1) { fail AbiError { code: -66 } }
+    let Tag.Compound(parts) = sword.find("components") else fail AbiError { code: -67 }
+    if parts["minecraft:custom_name"] != Tag.String("Old Steel") or parts["minecraft:damage"] != Tag.Int(7) { fail AbiError { code: -68 } }
+    let Tag.Compound(product) = e.fields["result"] else fail AbiError { code: -69 }
+    if product["id"] != Tag.String("minecraft:diamond_sword") or product["count"] != Tag.Int(1) { fail AbiError { code: -70 } }
+    let approved = product.find("components") else fail AbiError { code: -71 }
+    if approved != sword["components"] { fail AbiError { code: -71 } }
+    if committed {
+        if e.fields["action"] != Tag.Int(2) or e.fields["batches"] != Tag.Int(1) { fail AbiError { code: -72 } }
+        let bag = try ctx.player_inventory(player)
+        let Tag.Compound(live) = try from_bytes(try ctx.inventory_get(bag, 0)) else fail AbiError { code: -73 }
+        let delivered = live.find("components") else fail AbiError { code: -74 }
+        if live["id"] != product["id"] or live["count"] != Tag.Int(1) or delivered != approved { fail AbiError { code: -74 } }
+        try ctx.log(LOG_LEVEL_INFO, "upgrade committed {key}")
+    } else if e.fields["action"] == Tag.Int(0) {
+        try Event.cancel(ctx, true)
+        try ctx.log(LOG_LEVEL_INFO, "upgrade veto {key}")
+    } else {
+        if e.fields["action"] != Tag.Int(2) { fail AbiError { code: -75 } }
+        try ctx.log(LOG_LEVEL_INFO, "upgrade approved {key}")
+    }
+}
+
 @on("craft_item")
 pub fn crafted(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
+    if e.fields["recipe"] == Tag.String("gems:stamp") {
+        let name = try ctx.player_name(player)
+        if name != "Steve" { try Event.cancel(ctx, true) }
+        try ctx.log(LOG_LEVEL_INFO, "stamp {name}")
+        return
+    }
     let where = try ctx.player_location(player)
     if where.x != 2.5 or where.z != 1.5 { return }
     let Tag.String(recipe) = e.fields["recipe"] else fail AbiError { code: -1 }
+    if recipe == "gems:upgrade" {
+        try sword_upgrade(ctx, e, player, false)
+        return
+    }
     let Tag.Compound(stack) = e.fields["result"] else fail AbiError { code: -1 }
     let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
     let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
-    if recipe != id or count != 4 or e.fields.len() != 3 { fail AbiError { code: -1 } }
+    let Tag.Int(batch) = e.fields["batch"] else fail AbiError { code: -10 }
+    let Tag.Int(width) = e.fields["width"] else fail AbiError { code: -11 }
+    let Tag.Compound(inputs) = e.fields["grid"] else fail AbiError { code: -12 }
+    if batch < 1 or (width != 2 and width != 3) or inputs.is_empty() { fail AbiError { code: -13 } }
+    if recipe == "gems:choice_a" or recipe == "gems:choice_b" {
+        try ctx.log(LOG_LEVEL_INFO, "chosen {recipe} {id}")
+        return
+    }
+    if recipe == "gems:bar" {
+        if width != 3 or inputs.len() != 3 or batch > 3 or e.fields["action"] != Tag.Int(1) or e.fields["button"] != Tag.Int(0) { fail AbiError { code: -14 } }
+        for (slot, name) in [("0", "minecraft:prismarine_crystals"), ("1", "minecraft:rabbit_foot"), ("2", "minecraft:prismarine_crystals")] {
+            let Tag.Compound(part) = inputs[slot] else fail AbiError { code: -15 }
+            if part["id"] != Tag.String(String(name)) or part["count"] != Tag.Int(4 - batch) { fail AbiError { code: -16 } }
+        }
+        let err(read_only) = ctx.event_set_field("grid", to_bytes(e.fields["grid"].copy())) else fail AbiError { code: -17 }
+        if read_only.code != STATUS_DENIED { fail read_only }
+    }
+    if recipe == "gems:pressed" {
+        if width != 2 or batch != 1 or inputs.len() != 2 or e.fields["action"] != Tag.Int(0) { fail AbiError { code: -18 } }
+        let Tag.Compound(first) = inputs["0"] else fail AbiError { code: -19 }
+        if first["id"] != Tag.String("minecraft:milk_bucket") { fail AbiError { code: -20 } }
+    }
+    if recipe == "gems:pair" or recipe == "gems:frame" or recipe == "gems:seal" {
+        if id != "minecraft:gold_nugget" or count != 2 { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "manual {recipe}")
+        return
+    }
+    if recipe.starts_with("gems:dose_") {
+        if count != 2 or id != "minecraft:gold_nugget" or batch != 1 or inputs.len() != 2 { fail AbiError { code: -1 } }
+        if e.fields["action"] == Tag.Int(0) {
+            try Event.cancel(ctx, true)
+            try ctx.log(LOG_LEVEL_INFO, "veto {recipe}")
+        } else {
+            if e.fields["action"] != Tag.Int(2) { fail AbiError { code: -1 } }
+            try ctx.log(LOG_LEVEL_INFO, "allow {recipe}")
+        }
+        return
+    }
+    if recipe == "gems:spark" or recipe == "gems:tonic" {
+        if id != "minecraft:potion" or count != 1 { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "bottle {recipe}")
+        return
+    }
+    if recipe == "gems:cut" or recipe == "gems:mount" {
+        if recipe == "gems:cut" and (id != "gems:ruby" or count != 2) { fail AbiError { code: -1 } }
+        if recipe == "gems:mount" and (id != "minecraft:amethyst_shard" or count != 3) { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "registered {recipe} {count}")
+        return
+    }
+    if recipe == "gems:pressed" or recipe == "gems:bar" {
+        if count != 2 or (recipe == "gems:pressed" and id != "minecraft:diamond") or (recipe == "gems:bar" and id != "minecraft:emerald") { fail AbiError { code: -1 } }
+        if recipe == "gems:pressed" {
+            let old = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "DeclinedOnce")
+            if old.is_empty() {
+                try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "DeclinedOnce", nbt("\{once:1\}"))
+                try Event.cancel(ctx, true)
+            }
+        }
+        try ctx.log(LOG_LEVEL_INFO, "registered {recipe} {count}")
+        return
+    }
+    if recipe != id or count != 4 or e.fields.len() != 8 { fail AbiError { code: -1 } }
     let err(immutable) = ctx.event_set_field("recipe", to_bytes(Tag.String("minecraft:stick"))) else fail AbiError { code: -1 }
     if immutable.code != STATUS_DENIED { fail immutable }
+    if recipe == "minecraft:cherry_planks" {
+        let Tag.Int(action) = e.fields["action"] else fail AbiError { code: -21 }
+        let Tag.Int(button) = e.fields["button"] else fail AbiError { code: -22 }
+        let key = if width == 2 { String("2") } else { String("7") }
+        let Tag.Compound(part) = inputs.find(key) else fail AbiError { code: -23 }
+        let Tag.Int(left) = part["count"] else fail AbiError { code: -24 }
+        if inputs.len() != 1 or part["id"] != Tag.String("minecraft:cherry_log") { fail AbiError { code: -25 } }
+        if action == 1 and batch == 2 {
+            for field_name in ["width", "batch", "action", "button"] {
+                let err(locked) = ctx.event_set_field(field_name, to_bytes(Tag.Int(0))) else fail AbiError { code: -26 }
+                if locked.code != STATUS_DENIED { fail locked }
+            }
+            try Event.cancel(ctx, true)
+        }
+        try ctx.log(LOG_LEVEL_INFO, "cherry {width} {action}/{button} batch {batch} left {left}")
+        return
+    }
     if recipe == "minecraft:birch_planks" {
         try Event.cancel(ctx, true)
     } else if recipe == "minecraft:spruce_planks" {
@@ -513,6 +745,57 @@ pub fn crafted(ctx: RegionCtx, e: Event) ! AbiError {
         }
     }
     try ctx.log(LOG_LEVEL_INFO, "craft {recipe} {count}")
+}
+
+// Keep the offer and completion logs separate. A veto, stale packet or
+// discarded plan must never reach this handler, even for an earlier batch.
+@on("player_crafted")
+pub fn after_craft(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -30 }
+    if e.fields["recipe"] == Tag.String("gems:stamp") {
+        let name = try ctx.player_name(player)
+        try ctx.log(LOG_LEVEL_INFO, "made stamp {name}")
+        return
+    }
+    let where = try ctx.player_location(player)
+    if where.x != 2.5 or where.z != 1.5 { return }
+    let Tag.String(recipe) = e.fields["recipe"] else fail AbiError { code: -31 }
+    if recipe == "gems:upgrade" {
+        try sword_upgrade(ctx, e, player, true)
+        return
+    }
+    if recipe != "gems:pressed" and recipe != "gems:bar" and recipe != "gems:cut" and not recipe.ends_with("_planks") { return }
+    let Tag.Int(batch) = e.fields["batch"] else fail AbiError { code: -32 }
+    let Tag.Int(batches) = e.fields["batches"] else fail AbiError { code: -33 }
+    let Tag.Int(width) = e.fields["width"] else fail AbiError { code: -34 }
+    let Tag.Int(action) = e.fields["action"] else fail AbiError { code: -35 }
+    let Tag.Int(button) = e.fields["button"] else fail AbiError { code: -36 }
+    let Tag.Compound(stack) = e.fields["result"] else fail AbiError { code: -37 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -38 }
+    let Tag.Int(count) = stack["count"] else fail AbiError { code: -39 }
+    let Tag.Compound(inputs) = e.fields["grid"] else fail AbiError { code: -40 }
+    let key = if recipe == "minecraft:cherry_planks" { if width == 2 { String("2") } else { String("7") } } else { String("0") }
+    let Tag.Compound(part) = inputs.find(key) else fail AbiError { code: -41 }
+    let Tag.Int(left) = part["count"] else fail AbiError { code: -42 }
+    if recipe == "gems:pressed" {
+        let err(denied) = Event.cancel(ctx, true) else fail AbiError { code: -43 }
+        if denied.code != STATUS_DENIED { fail denied }
+        for field_name in ["player", "recipe", "result", "grid", "width", "batch", "batches", "action", "button"] {
+            let err(locked) = ctx.event_set_field(field_name, to_bytes(e.fields[field_name].copy())) else fail AbiError { code: -44 }
+            if locked.code != STATUS_DENIED { fail locked }
+        }
+        if part["id"] != Tag.String("minecraft:milk_bucket") or inputs.len() != 2 { fail AbiError { code: -45 } }
+    }
+    if recipe == "gems:bar" {
+        // Each notification carries its own old grid, while all three
+        // results must already be in the player's last hotbar slot.
+        let Tag.Compound(parts) = stack["components"] else fail AbiError { code: -46 }
+        if parts["minecraft:custom_name"] != Tag.String("Pressed") or inputs.len() != 3 { fail AbiError { code: -47 } }
+        let bag = try ctx.player_inventory(player)
+        let Tag.Compound(total) = try from_bytes(try ctx.inventory_get(bag, 8)) else fail AbiError { code: -48 }
+        if total["id"] != Tag.String("minecraft:emerald") or total["count"] != Tag.Int(6) { fail AbiError { code: -49 } }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "made {recipe} {width} {action}/{button} {batch}/{batches} left {left} {id} {count}")
 }
 
 @on("item_drop")
@@ -1962,7 +2245,7 @@ fn drop_cases(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
 }
 
 // Place logs in an actual crafting grid with ordinary survival clicks.
-fn fill_grid(rig: mut Rig, at: usize, wood: str, count: i32, table: bool = false) -> i32 {
+fn fill_grid(rig: mut Rig, at: usize, wood: str, count: i32, table: bool = false, cell: i16 = 1i16) -> i32 {
     send_close(mut rig, at, 0)
     rig.console("kill @e[type=minecraft:item]")
     rig.console("clear Steve")
@@ -1977,7 +2260,7 @@ fn fill_grid(rig: mut Rig, at: usize, wood: str, count: i32, table: bool = false
     assert(not table or menu != 0, "table did not open")
     drop_click(mut rig, at, menu, if table { 37i16 } else { 36i16 }, 0i8, 0)
     rig.tick()
-    drop_click(mut rig, at, menu, 1i16, 0i8, 0)
+    drop_click(mut rig, at, menu, cell, 0i8, 0)
     rig.tick()
     let calls = lines(mut rig)
     assert(calls.is_empty(), "preview fired a callback for {wood}: {calls}")
@@ -2000,10 +2283,1220 @@ fn check_grid(c: mut Vanilla, rig: Rig, at: usize, before: usize, wood: str, cou
     assert(correction.cursor == none)
 }
 
+// Move an actual hotbar stack into the grid. The table has 9 input slots,
+// compared with the player's 4, and no armor slots.
+fn ingredient_click(rig: mut Rig, at: usize, menu: i32, index: i16) {
+    let first = if menu == 0 { 36i16 } else { 37i16 }
+    drop_click(mut rig, at, menu, first + index, 0i8, 0)
+    rig.tick()
+    drop_click(mut rig, at, menu, 1i16 + index, 0i8, 0)
+    rig.tick()
+}
+
+fn book_packet(rig: Rig, at: usize, from: usize, expected: str) -> bool {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes else panic("no packets kept")
+    for i in from..raw.len() {
+        let (id, _) = raw[i]
+        if names[usize.wrap(id)] == expected { return true }
+    }
+    return false
+}
+
+// Each cell gets two items. A successful shift must craft twice and leave
+// no ingredients. A rejected grid must keep every item and issue no offer.
+fn close_recipe_grid(rig: mut Rig, at: usize, menu: i32) {
+    let pending = lines(mut rig)
+    assert(pending.is_empty(), "menu {menu} before close: {pending}")
+    send_close(mut rig, at, menu)
+    let closed = lines(mut rig)
+    if menu == 0 {
+        assert(closed.is_empty(), "inventory grid close: {closed}")
+    } else {
+        assert(closed == ["closed 10 empty denied"], "crafting table {menu} close: {closed}")
+    }
+}
+
+fn component_grid(client: mut Vanilla, rig: mut Rig, at: usize, cells: List<(i16, str)>, table: bool, expected: str) {
+    send_close(mut rig, at, 0)
+    rig.console("clear Steve")
+    for i in 0..cells.len() {
+        let item = cells[i].1
+        rig.console("item replace entity Steve hotbar.{i} with minecraft:{item} 2")
+    }
+    if table { rig.console("setblock 3 -60 2 minecraft:crafting_table") }
+    rig.tick()
+    if table {
+        rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 1))
+        rig.tick()
+    }
+    let menu = if table { rig.clients[at].container } else { 0 }
+    assert(not table or menu != 0)
+    let setup = lines(mut rig)
+    assert(setup.is_empty(), "manual {expected} menu {menu} before ingredients: {setup}")
+    let from = kept_count(rig, at)
+    let hotbar = if table { 37i16 } else { 36i16 }
+    for i in 0..cells.len() {
+        drop_click(mut rig, at, menu, hotbar + i16.wrap(i), 0i8, 0)
+        rig.tick()
+        let picked = lines(mut rig)
+        assert(picked.is_empty(), "manual {expected} menu {menu} pickup {i}: {picked}")
+        let cell = cells[i].0
+        drop_click(mut rig, at, menu, cell, 0i8, 0)
+        rig.tick()
+        let placed_calls = lines(mut rig)
+        assert(placed_calls.is_empty(), "manual {expected} menu {menu} deposit {cell}: {placed_calls}")
+    }
+    let grid = seen(mut client, rig, at, from, "manual ingredients", menu)
+    for (n, item) in cells {
+        let placed = grid.slots[i32(n)] else panic("ingredient {n} missing: {grid.slots}")
+        assert(field(placed, "count") == some(Tag.Int(2)))
+        if item == "paper[minecraft:custom_name='Folded']" {
+            assert(component(placed, "minecraft:custom_name") == some(Tag.Str(String("Folded"))), "{placed}")
+        }
+    }
+    if expected == "" {
+        assert(not grid.slots.contains(0) or grid.slots[0] == none, "unexpected output: {grid.slots}")
+        _ = result_click(mut rig, at, 0i8, 1, [], menu)
+        close_recipe_grid(mut rig, at, menu)
+        return
+    }
+    let nuggets = some(parse(#"{id:"minecraft:gold_nugget",count:2}"#)!)
+    assert(grid.slots[0] == nuggets, "manual recipe {expected}: {grid.slots}")
+    let log = "manual gems:{expected}"
+    _ = result_click(mut rig, at, 0i8, 1, [log.copy(), log], menu)
+    _ = result_click(mut rig, at, 0i8, 1, [], menu)
+    let result = saved(mut rig, 8)
+    assert(result.contains("minecraft:gold_nugget") and result.contains("count: 4"), "{expected}: {result}")
+    close_recipe_grid(mut rig, at, menu)
+    let left = answer(mut rig, "data get entity Steve Inventory")
+    assert(not left.contains("minecraft:paper") and not left.contains("minecraft:flint"), "{expected}: {left}")
+}
+
+fn transmute_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    // Two damaged swords can match vanilla repair. Use flint for the
+    // negative control and move the sword across the two valid grids.
+    for (slot, material) in [(1, "flint"), (1, "diamond"), (0, "diamond")] {
+        let other = 1 - slot
+        rig.console("clear Steve")
+        rig.console(#"item replace entity Steve hotbar.#{slot} with minecraft:iron_sword[custom_name="Old Steel",damage=7]"#)
+        rig.console("item replace entity Steve hotbar.{other} with minecraft:{material}")
+        rig.tick()
+        let start_grid = kept_count(rig, at)
+        ingredient_click(mut rig, at, 0, 0i16)
+        ingredient_click(mut rig, at, 0, 1i16)
+        let grid = seen(mut client, rig, at, start_grid, "upgrade grid")
+        let sword = grid.slots[1 + slot] else panic("missing sword: {grid.slots}")
+        let part = grid.slots[1 + other] else panic("missing {material}: {grid.slots}")
+        assert(field(sword, "id") == some(Tag.Str("minecraft:iron_sword")) and field(part, "id") == some(Tag.Str("minecraft:{material}")))
+        assert(component(sword, "minecraft:custom_name") == some(Tag.Str("Old Steel")) and component(sword, "minecraft:damage") == some(Tag.Int(7)))
+        assert(lines(mut rig).is_empty(), "preview fired an upgrade callback")
+        if material == "flint" {
+            assert(not grid.slots.contains(0) or grid.slots[0] == none, "wrong material offered an upgrade")
+            _ = result_click(mut rig, at, 0i8, 2, [])
+            close_recipe_grid(mut rig, at, 0)
+            let kept = answer(mut rig, "data get entity Steve Inventory")
+            assert(kept.contains("Old Steel") and kept.contains("minecraft:iron_sword") and kept.contains("minecraft:flint") and not kept.contains("minecraft:diamond_sword"), "{kept}")
+            continue
+        }
+        let preview = grid.slots[0] else panic("missing upgrade: {grid.slots}")
+        assert(field(preview, "id") == some(Tag.Str("minecraft:diamond_sword")) and field(preview, "count") == some(Tag.Int(1)))
+        assert(field(preview, "components") == field(sword, "components"), "changed sword: {sword} -> {preview}")
+
+        let denied = result_click(mut rig, at, 0i8, 0, ["upgrade veto {slot}"])
+        let corrected = seen(mut client, rig, at, denied, "upgrade veto")
+        assert(corrected.packets.contains("container_set_content") and corrected.cursor == none)
+        for i in 0..3 { assert(corrected.slots[i] == grid.slots[i], "changed slot {i} after veto") }
+        for i in 3..46 { assert(corrected.slots[i] == none, "extra item after veto: {corrected.slots[i]}") }
+        assert(not book_packet(rig, at, denied, "recipe_book_add"))
+
+        let accepted = result_click(mut rig, at, 0i8, 2, ["upgrade approved {slot}", "upgrade committed {slot}"])
+        let taken = seen(mut client, rig, at, accepted, "upgrade take")
+        assert(taken.slots[36] == some(preview.copy()) and taken.cursor == none, "changed result: {taken}")
+        assert(taken.slots[0] == none and taken.slots[1] == none and taken.slots[2] == none)
+        _ = result_click(mut rig, at, 0i8, 2, [])
+        close_recipe_grid(mut rig, at, 0)
+        let output = saved(mut rig, 0)
+        assert(output.contains("Old Steel") and output.contains("minecraft:diamond_sword") and output.contains("count: 1"), "lost name or extra result: {output}")
+        assert(answer(mut rig, "execute if items entity Steve hotbar.0 minecraft:diamond_sword[minecraft:damage=7]").contains("Test passed"))
+        assert(answer(mut rig, "execute unless data entity Steve Inventory[1] unless entity @e[type=minecraft:item]").contains("Test passed"))
+    }
+    println("{runtime} crafting transmutation: both slot orders, preserved name and damage, veto and one committed take")
+}
+
+fn component_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String, registries: Registries) {
+    let declarations = rig.server.driver.value!.host.bindings.custom.value.crafting.entries.copy()
+    var notes = List<Entry>()
+    let recipes = Recipes.with_registered(registries, Streams.new(), mut notes, declarations)
+    for name in ["gems:pair", "gems:frame", "gems:seal", "gems:dose_water", "gems:dose_speed", "gems:dose_scale", "gems:dose_arrow"] {
+        let index = recipes.find(String(name))!
+        assert(recipes.displays(index) == 0 and recipes.placings[index].slots.is_empty(), "unsafe book placement: {name}")
+    }
+    let upgrade = recipes.find("gems:upgrade")!
+    assert(recipes.displays(upgrade) == 1 and recipes.placings[upgrade].slots.len() == 2)
+    transmute_crafts(mut client, mut rig, at, runtime.copy())
+    let normal = recipes.find("gems:bar")!
+    assert(recipes.displays(normal) == 1 and not recipes.placings[normal].slots.is_empty())
+    let folded = "paper[minecraft:custom_name='Folded']"
+    // The flint fixes the orientation of the pattern. Only the required
+    // symbol must be named, including in the mirrored shape.
+    component_grid(mut client, mut rig, at, [(1i16, folded), (2i16, "paper"), (3i16, "flint")], false, "")
+    component_grid(mut client, mut rig, at, [(1i16, "paper"), (2i16, folded), (3i16, "flint")], false, "pair")
+    component_grid(mut client, mut rig, at, [(1i16, folded), (2i16, "paper"), (4i16, "flint")], false, "pair")
+    component_grid(mut client, mut rig, at, [(1i16, folded), (3i16, "paper"), (5i16, "flint"), (7i16, "paper"), (9i16, folded)], true, "frame")
+    component_grid(mut client, mut rig, at, [(1i16, "paper"), (3i16, folded), (5i16, "flint"), (7i16, folded), (9i16, "paper")], true, "frame")
+    // Two named stacks are required, even when one stack has count two.
+    // Giving the first stack to the ordinary paper requirement must be
+    // reversible, otherwise only one of these orderings works.
+    component_grid(mut client, mut rig, at, [(1i16, folded), (2i16, "paper"), (3i16, "paper")], false, "")
+    component_grid(mut client, mut rig, at, [(1i16, folded), (2i16, folded), (3i16, "paper")], false, "seal")
+    component_grid(mut client, mut rig, at, [(1i16, "paper"), (2i16, folded), (3i16, folded)], false, "seal")
+    println("{runtime} registered recipes: component filters, both orientations, exact shapeless assignment and safe book control")
+}
+
+// A player's unmodified client sees an emerald but the server keeps the ruby
+// ID on the take, the hotbar swap and the next craft.
+fn ruby_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    send_close(mut rig, at, 0)
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:quartz")
+    rig.console("item replace entity Steve hotbar.1 with minecraft:flint")
+    rig.tick()
+    let from = kept_count(rig, at)
+    ingredient_click(mut rig, at, 0, 0i16)
+    ingredient_click(mut rig, at, 0, 1i16)
+    let offer = seen(mut client, rig, at, from, "ruby output")
+    check_ruby(offer.slots[0], 2, false, "registered result")
+    let ruby_preview = lines(mut rig)
+    assert(ruby_preview.is_empty(), "preview fired a take: {ruby_preview}")
+    let swap = result_click(mut rig, at, 0i8, 2, [
+        "registered gems:cut 2",
+        "made gems:cut 2 2/0 1/1 left 1 gems:ruby 2",
+    ])
+    let sent = seen(mut client, rig, at, swap, "ruby swap")
+    check_ruby(sent.slots[36], 2, false, "registered swap")
+    assert(sent.slots[0] == none and sent.slots[1] == none and sent.slots[2] == none and sent.cursor == none)
+    let kept = saved(mut rig, 0)
+    assert(kept.contains("gems:ruby") and kept.contains("count: 2") and not kept.contains("minecraft:emerald") and not kept.contains("calcite:item"), "{runtime} ruby output: {kept}")
+
+    // Try the base item first. Its real ID cannot satisfy a ruby ingredient.
+    rig.console("item replace entity Steve hotbar.1 with minecraft:emerald 2")
+    rig.console("item replace entity Steve hotbar.2 with minecraft:prismarine_shard 2")
+    rig.tick()
+    let before = kept_count(rig, at)
+    for i in 0..2 {
+        drop_click(mut rig, at, 0, 37i16 + i16.wrap(i), 0i8, 0)
+        rig.tick()
+        drop_click(mut rig, at, 0, 1i16 + i16.wrap(i), 0i8, 0)
+        rig.tick()
+    }
+    let wrong = seen(mut client, rig, at, before, "ordinary emerald")
+    assert(not wrong.slots.contains(0) or wrong.slots[0] == none)
+    _ = result_click(mut rig, at, 0i8, 1, [])
+    // Put the real rubies in place of the emeralds, returning the latter to
+    // slot 1. No fresh supply of the second ingredient is needed.
+    let replaced = kept_count(rig, at)
+    for n in [36i16, 1i16, 37i16] {
+        drop_click(mut rig, at, 0, n, 0i8, 0)
+        rig.tick()
+    }
+    let ready = seen(mut client, rig, at, replaced, "real ruby")
+    assert(ready.slots[0] == some(parse(#"{id:"minecraft:amethyst_shard",count:3}"#)!), "{runtime}: {ready.slots}")
+    check_ruby(ready.slots[1], 2, false, "registered ingredient")
+    _ = result_click(mut rig, at, 0i8, 1, ["registered gems:mount 3", "registered gems:mount 3"])
+    _ = result_click(mut rig, at, 0i8, 1, [])
+    send_close(mut rig, at, 0)
+    let plain = saved(mut rig, 1)
+    let output = saved(mut rig, 8)
+    assert(plain.contains("minecraft:emerald") and plain.contains("count: 2"), "{runtime} ordinary emerald lost: {plain}")
+    assert(output.contains("minecraft:amethyst_shard") and output.contains("count: 6"), "{runtime} ruby shift: {output}")
+    let all = answer(mut rig, "data get entity Steve Inventory")
+    assert(not all.contains("gems:ruby") and not all.contains("minecraft:prismarine_shard"), "{runtime} residual ingredients: {all}")
+    println("{runtime} registered recipes: real ruby preview and swap, base item rejected, two ruby shift takes")
+}
+
+fn bottle_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    send_close(mut rig, at, 0)
+    for (ingredient, recipe) in [("amethyst_shard", "spark"), ("glow_berries", "tonic")] {
+        rig.console("clear Steve")
+        rig.console("item replace entity Steve hotbar.0 with minecraft:glass_bottle")
+        rig.console("item replace entity Steve hotbar.1 with minecraft:{ingredient}")
+        rig.tick()
+        let begin_dose = kept_count(rig, at)
+        ingredient_click(mut rig, at, 0, 0i16)
+        ingredient_click(mut rig, at, 0, 1i16)
+        let preview = seen(mut client, rig, at, begin_dose, "potion preview")
+        let offered = preview.slots[0] else panic("no {recipe} preview")
+        let Tag.Compound(payload) = offered else panic("invalid bottle: {offered}")
+        let Tag.Compound(parts) = payload.find("components") else panic("missing potion components: {offered}")
+        let Tag.Float(scale) = parts.find("minecraft:potion_duration_scale") else panic("missing scale: {parts}")
+        assert(scale == (if recipe == "spark" { 1.5f32 } else { 2.0f32 }), "wrong potion scale: {scale}")
+        assert(lines(mut rig).is_empty(), "potion preview ran the take handler")
+        let start_take = result_click(mut rig, at, 0i8, 2, ["bottle gems:{recipe}"])
+        let delivered = seen(mut client, rig, at, start_take, "potion take")
+        assert(delivered.slots[36] == some(offered.copy()) and delivered.cursor == none, "potion differs: {delivered}")
+        assert(delivered.slots[0] == none and delivered.slots[1] == none and delivered.slots[2] == none)
+        _ = result_click(mut rig, at, 0i8, 0, [])
+        let saved_dose = saved(mut rig, 0)
+        assert(saved_dose.contains("minecraft:potion_contents") and saved_dose.contains("minecraft:water") and saved_dose.contains("minecraft:potion_duration_scale"), "{runtime} {recipe}: {saved_dose}")
+        if recipe == "tonic" {
+            assert(saved_dose.contains("minecraft:speed") and saved_dose.contains("duration: 100") and saved_dose.contains("530100"), "wrong tonic: {saved_dose}")
+        }
+        let count = answer(mut rig, "execute if items entity Steve hotbar.* minecraft:potion")
+        assert(count == "Test passed. Count: 1", "duplicated result: {count}")
+    }
+    send_close(mut rig, at, 0)
+    println("{runtime} shaped and shapeless potion recipes preserve components across preview, take and save")
+}
+
+// Only the listed top-level components are required. Their values must
+// match in full. For a tipped arrow the item supplies {} and 0.125. An
+// ordinary potion has no scale component, even though drinking uses 1.
+fn dose_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    let cases: List<(str, str, str)> = [
+        (#"potion"#, "brick", ""),
+        (#"potion[minecraft:potion_contents="minecraft:healing"]"#, "brick", ""),
+        (#"potion[minecraft:potion_contents={potion:"minecraft:water",custom_color:25}]"#, "brick", ""),
+        (#"potion[minecraft:potion_contents="minecraft:water",minecraft:potion_duration_scale=2.0f]"#, "brick", "dose_water"),
+        (#"potion[minecraft:potion_contents="minecraft:water",minecraft:potion_duration_scale=2.0f]"#, "sugar", ""),
+        (#"potion[minecraft:potion_contents={potion:"minecraft:water",custom_effects:[{id:"minecraft:speed",duration:99,amplifier:1}]},minecraft:potion_duration_scale=2.0f]"#, "sugar", ""),
+        (#"potion[minecraft:potion_contents={potion:"minecraft:water",custom_effects:[{id:"minecraft:speed",duration:100,amplifier:1}]},minecraft:potion_duration_scale=1.5f]"#, "sugar", ""),
+        (#"potion[minecraft:potion_contents={potion:"minecraft:water",custom_effects:[{id:"minecraft:speed",duration:100,amplifier:1}]},minecraft:potion_duration_scale=2.0f]"#, "sugar", "dose_speed"),
+        (#"potion"#, "clay_ball", ""),
+        (#"potion[minecraft:potion_duration_scale=1.0f]"#, "clay_ball", "dose_scale"),
+        (#"tipped_arrow[!minecraft:potion_contents]"#, "flint", ""),
+        (#"tipped_arrow[!minecraft:potion_duration_scale]"#, "flint", ""),
+        (#"tipped_arrow"#, "flint", "dose_arrow"),
+        (#"potion[minecraft:potion_contents="minecraft:healing"]"#, "stick", "dose_plain"),
+    ]
+    for (item, material, expected) in cases {
+        rig.console("clear Steve")
+        rig.console("item replace entity Steve hotbar.0 with minecraft:{item}")
+        rig.console("item replace entity Steve hotbar.1 with minecraft:{material}")
+        rig.tick()
+        let start_grid = kept_count(rig, at)
+        ingredient_click(mut rig, at, 0, 0i16)
+        ingredient_click(mut rig, at, 0, 1i16)
+        let grid = seen(mut client, rig, at, start_grid, "dose ingredients")
+        let first = grid.slots[1] else panic("missing {item}: {grid.slots}")
+        let second = grid.slots[2] else panic("missing {material}: {grid.slots}")
+        let base = if material == "flint" { "minecraft:tipped_arrow" } else { "minecraft:potion" }
+        assert(field(first, "id") == some(Tag.Str(String(base))) and field(second, "id") == some(Tag.Str("minecraft:{material}")))
+        assert(lines(mut rig).is_empty(), "dose preview ran a handler")
+        if expected == "" {
+            assert(not grid.slots.contains(0) or grid.slots[0] == none, "unexpected dose for {item} + {material}: {grid.slots}")
+            _ = result_click(mut rig, at, 0i8, 2, [])
+            close_recipe_grid(mut rig, at, 0)
+            let left = answer(mut rig, "data get entity Steve Inventory")
+            assert(left.contains(base) and left.contains("minecraft:{material}") and not left.contains("minecraft:gold_nugget"), "{item}: {left}")
+            continue
+        }
+        let result = some(parse(#"{id:"minecraft:gold_nugget",count:2}"#)!)
+        assert(grid.slots[0] == result, "missing {expected} for {item}: {grid.slots}")
+        let denied = result_click(mut rig, at, 0i8, 0, ["veto gems:{expected}"])
+        let correction = seen(mut client, rig, at, denied, "dose veto")
+        assert(correction.packets.contains("container_set_content") and correction.cursor == none)
+        assert(correction.slots[0] == result and correction.slots[1] == some(first.copy()) and correction.slots[2] == some(second.copy()))
+        assert(not book_packet(rig, at, denied, "recipe_book_add"))
+        let accepted = result_click(mut rig, at, 0i8, 2, ["allow gems:{expected}"])
+        let taken = seen(mut client, rig, at, accepted, "dose take")
+        assert(taken.slots[36] == result and taken.slots[0] == none and taken.slots[1] == none and taken.slots[2] == none)
+        _ = result_click(mut rig, at, 0i8, 2, [])
+        close_recipe_grid(mut rig, at, 0)
+        assert(answer(mut rig, "execute if items entity Steve hotbar.* minecraft:gold_nugget") == "Test passed. Count: 2")
+    }
+    println("{runtime} potion ingredients: exact effects, effective defaults, removals, veto and single take")
+}
+
+fn registered_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    send_close(mut rig, at, 0)
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:milk_bucket")
+    rig.console("item replace entity Steve hotbar.1 with minecraft:lapis_lazuli")
+    rig.tick()
+    let from = kept_count(rig, at)
+    ingredient_click(mut rig, at, 0, 0i16)
+    ingredient_click(mut rig, at, 0, 1i16)
+    let preview = seen(mut client, rig, at, from, "2x2 registered preview")
+    let diamonds = some(parse(#"{id:"minecraft:diamond",count:2}"#)!)
+    // Each deposit correctly predicts an empty cursor. The client receives
+    // no correction for it, so the last cursor packet here is from a pickup.
+    assert(preview.slots[0] == diamonds, "{runtime} 2x2: {preview.slots}")
+    let milk_preview = lines(mut rig)
+    assert(milk_preview.is_empty(), "preview ran a take handler: {milk_preview}")
+
+    let pressed = "registered gems:pressed 2"
+    let refused = result_click(mut rig, at, 0i8, 0, [String(pressed)])
+    let kept = seen(mut client, rig, at, refused, "cancelled registered recipe")
+    // The veto sends a full window, including the authoritative cursor.
+    assert(kept.packets.contains("container_set_content") and kept.slots[0] == diamonds and kept.cursor == none, "{runtime}: {kept}")
+    assert(kept.slots[1] == some(parse(#"{id:"minecraft:milk_bucket",count:1}"#)!))
+    assert(kept.slots[2] == some(parse(#"{id:"minecraft:lapis_lazuli",count:1}"#)!))
+    assert(not book_packet(rig, at, refused, "recipe_book_add"), "cancelled take awarded a recipe")
+    let accepted = result_click(mut rig, at, 0i8, 0, [
+        String(pressed),
+        "made gems:pressed 2 0/0 1/1 left 1 minecraft:diamond 2",
+    ])
+    let taken = seen(mut client, rig, at, accepted, "bucket remainder")
+    assert(taken.cursor == diamonds and taken.slots[0] == none and taken.slots[2] == none)
+    assert(taken.slots[1] == some(parse(#"{id:"minecraft:bucket",count:1}"#)!))
+    assert(book_packet(rig, at, accepted, "recipe_book_add"), "no recipe display after taking")
+    // Taking from an empty result cannot create another output or another bucket.
+    _ = result_click(mut rig, at, 0i8, 0, [])
+    drop_click(mut rig, at, 0, 36i16, 0i8, 0)
+    rig.tick()
+    send_close(mut rig, at, 0)
+    let given = saved(mut rig, 0)
+    assert(given.contains("minecraft:diamond") and given.contains("count: 2"), "{runtime}: {given}")
+    let before_take = kept_count(rig, at)
+    rig.console("recipe take Steve gems:pressed")
+    rig.tick()
+    assert(book_packet(rig, at, before_take, "recipe_book_remove"), "did not learn gems:pressed")
+
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:prismarine_crystals 3")
+    rig.console("item replace entity Steve hotbar.1 with minecraft:rabbit_foot 3")
+    rig.console("item replace entity Steve hotbar.2 with minecraft:prismarine_crystals 3")
+    rig.console("setblock 3 -60 2 minecraft:crafting_table")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 1))
+    rig.tick()
+    let table = rig.clients[at].container
+    assert(table != 0, "no crafting table")
+    let before_table = kept_count(rig, at)
+    for i in 0..3 { ingredient_click(mut rig, at, table, i16.wrap(i)) }
+    let ready = seen(mut client, rig, at, before_table, "3x3 registered preview", table)
+    let shown = ready.slots[0] else panic("no shaped result")
+    assert(field(shown, "id") == some(Tag.Str(String("minecraft:emerald"))) and field(shown, "count") == some(Tag.Int(2)))
+    assert(component(shown, "minecraft:custom_name") == some(Tag.Str(String("Pressed"))), "{runtime} custom result: {shown}")
+    let bar_preview = lines(mut rig)
+    assert(bar_preview.is_empty(), "table preview ran a take handler: {bar_preview}")
+
+    for n in 0..8 { rig.console("item replace entity Steve hotbar.{n} with minecraft:cobblestone 64") }
+    rig.console("item replace entity Steve hotbar.8 with minecraft:andesite 64")
+    for n in 0..27 { rig.console("item replace entity Steve inventory.{n} with minecraft:cobblestone 64") }
+    rig.tick()
+    _ = result_click(mut rig, at, 0i8, 1, [], table)
+    rig.console("clear Steve minecraft:andesite")
+    rig.tick()
+    let bar_call = "registered gems:bar 2"
+    _ = result_click(mut rig, at, 0i8, 1, [
+        String(bar_call),
+        String(bar_call),
+        String(bar_call),
+        "made gems:bar 3 1/0 1/3 left 3 minecraft:emerald 2",
+        "made gems:bar 3 1/0 2/3 left 2 minecraft:emerald 2",
+        "made gems:bar 3 1/0 3/3 left 1 minecraft:emerald 2",
+    ], table)
+    _ = result_click(mut rig, at, 0i8, 1, [], table)
+    let made = saved(mut rig, 8)
+    assert(made.contains("minecraft:emerald") and made.contains("count: 6") and made.contains("Pressed"), "{runtime}: {made}")
+    close_recipe_grid(mut rig, at, table)
+    println("{runtime} registered recipes: 2x2 veto, bucket, book, 3x3 named result, full inventory and three shift takes")
+}
+
+// Reloading a plugin is separate from replaying recorded player input.
+fn recipe_reload(dir: String, runtime: String) {
+    let scene = join(dir.copy(), "recipe-reload")
+    copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
+    make_dir_all(join(scene.copy(), "plugins/gems"))!
+    let path = join(scene.copy(), "plugins/gems/config.toml")
+    write_text(path.copy(), "recipe_reload = 1\n")!
+    let (started, registries, _) = start(scene, runtime.copy())
+    var rig = started
+    let owner = rig.server.driver.value!.host.find("gems")!
+    let original = rig.server.driver.value!.host.bindings.custom.value.crafting.entries.copy()
+    assert(original.len() == 1 and original[0].0.to_string() == "gems:single")
+    let epoch = rig.server.driver.value!.host.plugins[owner].reload_epoch
+    let same = reload_plugin(mut rig, "gems")
+    assert(same.any(reloaded) and texts(same).is_empty(), "{runtime} identical recipes: {same}")
+    for mode in [2, 3] {
+        write_text(path.copy(), "recipe_reload = {mode}\n")!
+        let refused = reload_plugin(mut rig, "gems")
+        assert(refused.any(|n| match n {
+            Notice.NotReloaded(name, _, Problem.ReloadRegistries) => name == "gems",
+            _ => false,
+        }) and not refused.any(reloaded), "{runtime} recipe change {mode}: {refused}")
+        assert(rig.server.driver.value!.host.plugins[owner].reload_epoch == epoch + 1)
+        assert(rig.server.driver.value!.host.bindings.custom.value.crafting.entries == original)
+    }
+    stopped(mut rig)
+
+    // Give the pack and plugin the very same ID, with different definitions.
+    // Only the pack's definition may reach the book or the grid.
+    var packed = registries.value.copy()
+    let at = packed.find_reloadable("recipe")!
+    let oak = usize.wrap(packed.reloadable[at].id_named("minecraft:oak_planks")!)
+    let raw = packed.reloadable[at].contents[oak].copy()
+    assert(raw != original[0].1)
+    packed.reloadable[at].add(original[0].0.copy(), none)
+    packed.reloadable[at].contents.push(raw)
+    var logs = List<Entry>()
+    let pack_first = Recipes.with_registered(packed, Streams.new(), mut logs, original)
+    let first = pack_first.find("minecraft:oak_planks")!
+    let single = pack_first.find("gems:single")!
+    assert(pack_first.all[single].tag() == pack_first.all[first].tag())
+    assert(pack_first.displays(single) == 1)
+    var found = 0
+    for entry in pack_first.all {
+        if entry.id.to_string() == "gems:single" { found += 1 }
+    }
+    assert(found == 1)
+    println("{runtime} registered recipes: identical reload, refused change and omission, data pack priority")
+}
+
+// Live file changes aren't in a packet recording. Reuse the crafting guest
+// and its stack codecs, with a real plugin pack and a client in survival.
+fn reload_preview(rig: mut Rig, client: mut Vanilla, at: usize, menu: i32, check_trim: bool = false) -> Seen {
+    let before = kept_count(rig, at)
+    _ = rig.server.take_logs()
+    rig.console("reload")
+    let logs = rig.server.take_logs()
+    assert(not logs.any(|e| e.message.contains("Failed to execute reload")), "recipe reload failed")
+    if check_trim {
+        assert(logs.any(|e| e.message.contains("gems:unresolved") and e.message.contains("gems:absent")), "missing trim warning")
+    }
+    rig.tick()
+    let calls = lines(mut rig)
+    assert(calls.is_empty(), "reloading a preview offered a take: {calls}")
+    assert(menu == 0 or rig.clients[at].container == menu, "reload closed the crafting table")
+    return seen(mut client, rig, at, before, "recipe reload", menu)
+}
+
+fn live_recipe_previews(dir: String, runtime: String) {
+    let scene = join(dir.copy(), "recipe-previews")
+    copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
+    let data = join(scene.copy(), "plugins/gems/data/gems/recipe")
+    make_dir_all(data.copy())!
+    let facet = join(data.copy(), "facet.json")
+    let reforge = join(data.copy(), "reforge.json")
+    let coastline = join(data.copy(), "coastline.json")
+    let kiln_pack = join(data.copy(), "kiln.json")
+    write_text(join(scene.copy(), "plugins/gems/config.toml"), "test_recipes = true\ntest_stations = true\n")!
+    let other = String(#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:clay_ball","minecraft:bowl"],"result":{"id":"minecraft:stick"}}"#)
+    let file = join(data, "cut.json")
+    write_text(file.copy(), other.copy())!
+    let (host, base, _, _) = gems_boot(scene.copy(), runtime.copy())
+    let packs = find_packs(host)
+    assert(packs.problems.is_empty() and packs.packs.len() == 1, "recipe packs: {packs.problems}")
+    let config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    var vanilla = base
+    vanilla.world.packs_setup = some(Setup {
+        datapacks: join(scene.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES,
+        config: config.copy(), plugins: packs.packs,
+    })
+    vanilla.world.allow = some(AllowList.nothing())
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(scene, "world"), true)
+    let level = LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)
+    server.set_level(some(level), String("world"), String("calcite"))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    var client = vanilla_client()
+    let at = rig.join("Steve")
+    rig.clients[at].play_bytes = some([])
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 2.5 -60 1.5")
+    rig.accept_pending(at)
+    rig.tick_n(3)
+    _ = lines(mut rig)
+
+    // Grid edits outside a container click must remember the recipe too.
+    // Replace a different preview, then try a real number-key take.
+    for via in ["command", "clear", "creative"] {
+        send_close(mut rig, at, 0)
+        rig.console("clear Steve")
+        rig.console("item replace entity Steve player.crafting.0 with minecraft:oak_log")
+        if via == "creative" {
+            rig.console("gamemode creative Steve")
+            rig.tick()
+            rig.send(at, creative_slot(client, 1i16, parse(#"{id:"minecraft:birch_log",count:3}"#)!))
+            rig.tick()
+            rig.console("gamemode survival Steve")
+        } else {
+            if via == "clear" { rig.console("item replace entity Steve player.crafting.1 with minecraft:quartz") }
+            rig.console("item replace entity Steve player.crafting.0 with minecraft:birch_log 3")
+            if via == "clear" { rig.console("clear Steve minecraft:quartz") }
+        }
+        rig.tick()
+        let preview_calls = lines(mut rig)
+        assert(preview_calls.is_empty(), "{via} preview offered a take: {preview_calls}")
+        let refused = result_click(mut rig, at, 0i8, 2, ["craft minecraft:birch_planks 4"])
+        check_grid(mut client, rig, at, refused, "birch", 3)
+        assert(not saved(mut rig, 0).contains("planks"), "{via} transferred the refused result")
+    }
+
+    // An unrelated vanilla preview keeps its normal reload behavior.
+    _ = fill_grid(mut rig, at, "oak", 1)
+    let oak = reload_preview(mut rig, mut client, at, 0)
+    assert(not oak.slots.contains(0), "unrelated preview replaced: {oak.packets}")
+    _ = result_click(mut rig, at, 0i8, 2, [
+        "craft minecraft:oak_planks 4",
+        "made minecraft:oak_planks 2 2/0 1/1 left 1 minecraft:oak_planks 4",
+    ])
+    assert(saved(mut rig, 0).contains("minecraft:oak_planks"))
+
+    // A command can set the inputs without going through the menu click
+    // path. Losing the pack recipe must clear that preview as well.
+    let pack_from = kept_count(rig, at)
+    rig.console("item replace entity Steve player.crafting.0 with minecraft:clay_ball 3")
+    rig.console("item replace entity Steve player.crafting.1 with minecraft:bowl 3")
+    rig.tick()
+    let packed = seen(mut client, rig, at, pack_from, "pack result")
+    assert(packed.slots[0] == some(parse(#"{id:"minecraft:stick",count:1}"#)!), "pack preview: {packed.slots}")
+    remove_file(file.copy())!
+    let cleared = reload_preview(mut rig, mut client, at, 0)
+    assert(cleared.slots.contains(0) and cleared.slots[0] == none, "stale pack result: {cleared.packets}")
+
+    for table in [false, true] {
+        send_close(mut rig, at, 0)
+        rig.console("clear Steve")
+        rig.console("item replace entity Steve hotbar.0 with minecraft:quartz 3")
+        rig.console("item replace entity Steve hotbar.1 with minecraft:flint 3")
+        if table { rig.console("setblock 3 -60 2 minecraft:crafting_table") }
+        rig.tick()
+        if table {
+            rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 1))
+            rig.tick()
+        }
+        let menu = if table { rig.clients[at].container } else { 0 }
+        assert(not table or menu != 0)
+        let from = kept_count(rig, at)
+        ingredient_click(mut rig, at, menu, 0i16)
+        ingredient_click(mut rig, at, menu, 1i16)
+        let offer = seen(mut client, rig, at, from, "ruby preview", menu)
+        check_ruby(offer.slots[0], 2, false, "before shadow")
+
+        // Keep the old ID, change which ingredients it accepts, then let
+        // a click already in flight arrive with the old state ID.
+        write_text(file.copy(), other.copy())!
+        let empty = reload_preview(mut rig, mut client, at, menu)
+        let stale = kept_count(rig, at)
+        rig.send(at, click_slot(menu, offer.state_id!, 0i16, 0i8, 2))
+        rig.tick()
+        let calls = lines(mut rig)
+        let after = seen(mut client, rig, at, stale, "stale result", menu)
+        assert(calls.is_empty(), "took a stale result: {calls}, slots {after.slots}")
+        assert(empty.slots.contains(0) and empty.slots[0] == none and empty.state_id != offer.state_id, "stale preview: {empty.packets}")
+        let first = if table { 37 } else { 36 }
+        assert(after.slots[0] == none and after.cursor == none and after.slots[first] == none)
+        assert(after.slots[1] == some(parse(#"{id:"minecraft:quartz",count:3}"#)!) and after.slots[2] == some(parse(#"{id:"minecraft:flint",count:3}"#)!), "stale ingredients: {after.slots}")
+        assert(not saved(mut rig, 0).contains("gems:ruby"))
+
+        // Removing the shadow restores the declared recipe without a new
+        // input click. Three takes consume precisely the original six items.
+        remove_file(file.copy())!
+        let back = reload_preview(mut rig, mut client, at, menu)
+        check_ruby(back.slots[0], 2, false, "after shadow")
+        // An old take must not claim a result which just appeared.
+        let before_retry = kept_count(rig, at)
+        rig.send(at, click_slot(menu, empty.state_id!, 0i16, 0i8, 1))
+        rig.tick()
+        let correction = seen(mut client, rig, at, before_retry, "new result", menu)
+        assert(lines(mut rig).is_empty() and correction.cursor == none, "consumed a new offer with an old click")
+        check_ruby(correction.slots[0], 2, false, "stale retry")
+        assert(correction.slots[1] == after.slots[1] and correction.slots[2] == after.slots[2])
+        rig.clients[at].state_id = correction.state_id!
+        let log = "registered gems:cut 2"
+        let width = if table { 3 } else { 2 }
+        _ = result_click(mut rig, at, 0i8, 1, [
+            String(log),
+            String(log),
+            String(log),
+            "made gems:cut {width} 1/0 1/3 left 3 gems:ruby 2",
+            "made gems:cut {width} 1/0 2/3 left 2 gems:ruby 2",
+            "made gems:cut {width} 1/0 3/3 left 1 gems:ruby 2",
+        ], menu)
+        let output = saved(mut rig, 8)
+        assert(output.contains("gems:ruby") and output.contains("count: 6"), "restored recipe: {output}")
+        close_recipe_grid(mut rig, at, menu)
+        let all = answer(mut rig, "data get entity Steve Inventory")
+        assert(not all.contains("minecraft:quartz") and not all.contains("minecraft:flint"), "leftover ingredients: {all}")
+    }
+    selected_recipe(mut rig, mut client, at)
+    station_menus(mut rig, mut client, at, facet, reforge)
+    trim_station(mut rig, mut client, at, coastline)
+    infusion_stand(mut rig)
+    effect_brewing(mut rig)
+    cooking_stations(mut rig, at, kiln_pack)
+    stopped(mut rig)
+    println("{runtime} registered recipes: 2x2 and 3x3 pack shadow, stale click and restored results")
+    println("{runtime} registered stations: stonecutting and smithing, pack priority and stale takes")
+    println("{runtime} smithing trim: preserved armor, material and pattern checks, pack reload and single take")
+    println("{runtime} registered cooking: furnace, smoker, blast furnace, campfire, blocked output, XP and pack priority")
+}
+
+// One charge for two matching bottles. The middle bottle is a potion,
+// but not the potion the registered recipe takes.
+fn infusion_stand(rig: mut Rig) {
+    rig.console(#"setblock 6 -60 2 brewing_stand{Fuel:8,speed_multiplier:200.0f,Items:[{Slot:0b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water"}}},{Slot:1b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:awkward"}}},{Slot:2b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water"}}},{Slot:3b,id:"minecraft:lapis_lazuli",count:2}]}"#)
+    rig.tick()
+    station_check(mut rig, #"if data block 6 -60 2 {BrewTime:2,Fuel:7,Items:[{Slot:3b,id:"minecraft:lapis_lazuli",count:2}]}"#)
+    rig.tick_n(2)
+    for (slot, id) in [(0, "healing"), (1, "awkward"), (2, "healing")] {
+        station_check(mut rig, #"if data block 6 -60 2 {Items:[{Slot:#{slot}b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:#{id}"}}}]}"#)
+    }
+    rig.tick_n(3)
+    station_check(mut rig, #"if data block 6 -60 2 {BrewTime:0,Fuel:7,Items:[{Slot:3b,id:"minecraft:lapis_lazuli",count:1}]}"#)
+}
+
+// None of the bottles has a base potion. Only the middle bottle has
+// both the requested effect and a duration at the inclusive lower bound.
+fn effect_brewing(rig: mut Rig) {
+    let short = #"{Slot:0b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{custom_effects:[{id:"minecraft:speed",duration:2999}]}}}"#
+    let exact = #"{Slot:1b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{custom_effects:[{id:"minecraft:speed",duration:3000}]}}}"#
+    let other = #"{Slot:2b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{custom_effects:[{id:"minecraft:slowness",duration:3000}]}}}"#
+    rig.console(#"setblock 7 -60 2 brewing_stand{Fuel:8,speed_multiplier:200.0f,Items:[#{short},#{exact},#{other},{Slot:3b,id:"minecraft:feather",count:2}]}"#)
+    rig.tick()
+    station_check(mut rig, #"if data block 7 -60 2 {BrewTime:2,Fuel:7,Items:[#{short},#{exact},#{other},{Slot:3b,id:"minecraft:feather",count:2}]}"#)
+    station_check(mut rig, #"unless data block 7 -60 2 Items[{Slot:1b}].components."minecraft:potion_contents".potion"#)
+    let first = answer(mut rig, #"data get block 7 -60 2 Items[{Slot:0b}]"#)
+    let last = answer(mut rig, #"data get block 7 -60 2 Items[{Slot:2b}]"#)
+    assert(first.contains("minecraft:speed") and last.contains("minecraft:slowness"), "missing controls: {first}, {last}")
+    rig.tick_n(2)
+    let finished = String(#"if data block 7 -60 2 {BrewTime:0,Fuel:7,Items:[{Slot:1b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:night_vision"}}},{Slot:3b,id:"minecraft:feather",count:1}]}"#)
+    station_check(mut rig, finished.copy())
+    rig.tick_n(3)
+    station_check(mut rig, finished)
+    assert(answer(mut rig, #"data get block 7 -60 2 Items[{Slot:0b}]"#) == first, "short Speed bottle changed")
+    assert(answer(mut rig, #"data get block 7 -60 2 Items[{Slot:2b}]"#) == last, "Slowness bottle changed")
+}
+
+// Two recipes have identical inputs. The second one is explicitly
+// selected in the book. A reload must not silently select the first.
+fn selected_recipe(rig: mut Rig, client: mut Vanilla, at: usize) {
+    rig.console("clear Steve")
+    let before = kept_count(rig, at)
+    rig.console("recipe give Steve gems:choice_b")
+    rig.tick()
+    var display: i32? = none
+    {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        let raw = rig.clients[at].play_bytes else panic("book packets not kept")
+        for i in before..raw.len() {
+            let (id, payload) = raw[i].copy()
+            if names[usize.wrap(id)] == "recipe_book_add" {
+                var rd = Reader.new(payload)
+                assert(rd.varint()! == 1, "single recipe grant")
+                display = some(rd.varint()!)
+            }
+        }
+    }
+    let number = display else panic("missing recipe grant")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:ghast_tear")
+    rig.console("setblock 3 -60 2 minecraft:crafting_table")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 1))
+    rig.tick()
+    let window = rig.clients[at].container
+    assert(window != 0)
+    let from = kept_count(rig, at)
+    rig.send(at, packet(ServerboundPlaceRecipe { container_id: window, recipe: number, use_max: false }, State.Play))
+    rig.tick()
+    let preview = seen(mut client, rig, at, from, "book choice", window)
+    let wanted = some(parse(#"{id:"minecraft:echo_shard",count:1}"#)!)
+    assert(preview.slots.contains(0) and preview.slots[0] == wanted, "selected second recipe: {preview.slots}")
+    _ = lines(mut rig)
+    let live = reload_preview(mut rig, mut client, at, window)
+    assert(not live.slots.contains(0) or live.slots[0] == wanted, "reload replaced choice: {live.slots}")
+    let state = live.state_id ?? preview.state_id!
+    rig.send(at, click_slot(window, state, 0i16, 0i8, 2))
+    rig.tick()
+    let calls = lines(mut rig)
+    assert(calls == ["chosen gems:choice_b minecraft:echo_shard"], "took wrong recipe: {calls}")
+    close_recipe_grid(mut rig, at, window)
+    let output = saved(mut rig, 0)
+    let inventory = answer(mut rig, "data get entity Steve Inventory")
+    assert(output.contains("minecraft:echo_shard") and output.contains("count: 1") and not inventory.contains("minecraft:ghast_tear"), "book take: {inventory}")
+}
+
+fn choose_cut(rig: mut Rig, client: mut Vanilla, at: usize, window: i32) -> Seen {
+    let since = kept_count(rig, at)
+    rig.send(at, packet(ServerboundContainerButtonClick { container_id: window, button_id: 0 }, State.Play))
+    rig.tick()
+    return seen(mut client, rig, at, since, "cut selection", window)
+}
+
+fn station_menus(rig: mut Rig, client: mut Vanilla, at: usize, facet: String, reforge: String) {
+    for smith in [false, true] {
+        rig.console("clear Steve")
+        rig.console("item replace entity Steve hotbar.0 with minecraft:flint")
+        if smith {
+            rig.console(#"item replace entity Steve hotbar.1 with minecraft:iron_sword[custom_name="Old Steel"]"#)
+            rig.console("item replace entity Steve hotbar.2 with minecraft:amethyst_shard")
+            rig.console("setblock 3 -60 2 minecraft:smithing_table")
+        } else {
+            rig.console("setblock 3 -60 2 minecraft:stonecutter")
+        }
+        rig.tick()
+        rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 1))
+        rig.tick()
+        let window = rig.clients[at].container
+        assert(window != 0, "workstation did not open")
+        let hotbar = if smith { 31 } else { 29 }
+        let result = if smith { 3 } else { 1 }
+        let since = kept_count(rig, at)
+        for index in 0..result {
+            drop_click(mut rig, at, window, i16.wrap(hotbar + index), 0i8, 0)
+            rig.tick()
+            drop_click(mut rig, at, window, i16.wrap(index), 0i8, 0)
+            rig.tick()
+        }
+        let preview = if smith { seen(mut client, rig, at, since, "smithing", window) } else { choose_cut(mut rig, mut client, at, window) }
+        let want = if smith { "minecraft:diamond_sword" } else { "minecraft:prismarine_shard" }
+        assert(preview.slots.contains(result), "no station result: {preview.slots}")
+        let first = preview.slots[result].copy() else panic("missing {want}: {preview.slots}")
+        assert(field(first, "id") == some(Tag.Str(String(want))), "station result: {first}")
+        if smith {
+            write_text(reforge.copy(), #"{"type":"minecraft:smithing_transform","template":"minecraft:flint","base":"minecraft:iron_sword","addition":"minecraft:amethyst_shard","result":{"id":"minecraft:golden_sword"}}"#)!
+        } else {
+            write_text(facet.copy(), #"{"type":"minecraft:stonecutting","ingredient":"minecraft:flint","result":{"id":"minecraft:quartz","count":3}}"#)!
+        }
+        _ = lines(mut rig)
+        let swapped = reload_preview(mut rig, mut client, at, window)
+        assert(swapped.state_id != preview.state_id and swapped.slots.contains(result), "missing pack correction: {swapped.packets}")
+        if smith {
+            assert(field(swapped.slots[result]!, "id") == some(Tag.Str(String("minecraft:golden_sword"))))
+        } else {
+            assert(swapped.slots[result] == none, "old stonecutter selection carried over")
+        }
+        let stale = kept_count(rig, at)
+        rig.send(at, click_slot(window, preview.state_id!, i16.wrap(result), 0i8, 2))
+        rig.tick()
+        let rejected = seen(mut client, rig, at, stale, "stale station take", window)
+        assert(rejected.cursor == none and rejected.slots[hotbar] == none and rejected.slots[result] == swapped.slots[result])
+        for index in 0..result {
+            assert(rejected.slots[index] != none and rejected.slots[index] == swapped.slots[index], "spent station input {index}")
+        }
+        if smith {
+            remove_file(reforge.copy())!
+        } else {
+            let alternate = choose_cut(mut rig, mut client, at, window)
+            assert(alternate.slots[result] == some(parse(#"{id:"minecraft:quartz",count:3}"#)!))
+            remove_file(facet.copy())!
+        }
+        let restored = reload_preview(mut rig, mut client, at, window)
+        let current = if smith { restored } else { choose_cut(mut rig, mut client, at, window) }
+        assert(current.slots[result] == some(first), "restored station result: {current.slots}")
+        rig.send(at, click_slot(window, current.state_id!, i16.wrap(result), 0i8, 2))
+        rig.tick()
+        rig.send(at, click_slot(window, current.state_id!, i16.wrap(result), 0i8, 2))
+        rig.tick()
+        send_close(mut rig, at, window)
+        let output = saved(mut rig, 0)
+        let inventory = answer(mut rig, "data get entity Steve Inventory")
+        assert(output.contains(want), "station take: {output}")
+        assert(not inventory.contains("minecraft:flint") and not inventory.contains("minecraft:amethyst_shard") and not inventory.contains("minecraft:iron_sword"), "unspent station inputs: {inventory}")
+        assert(if smith { output.contains("Old Steel") and output.contains("count: 1") } else { output.contains("count: 2") }, "wrong station count or lost base name: {output}")
+        _ = lines(mut rig)
+    }
+    rig.console("clear Steve")
+}
+
+// A nautilus shell can't match a vanilla template. Gold is a real trim
+// material, but only the unresolved recipe takes it. A stick is accepted
+// by the live recipe and has no material to apply.
+fn trim_station(rig: mut Rig, client: mut Vanilla, at: usize, file: String) {
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:nautilus_shell 2")
+    rig.console(#"item replace entity Steve hotbar.1 with minecraft:iron_chestplate[custom_name="Wave",damage=7,custom_data={serial:73}]"#)
+    rig.console("item replace entity Steve hotbar.2 with minecraft:gold_ingot")
+    rig.console("item replace entity Steve hotbar.3 with minecraft:stick")
+    rig.console("item replace entity Steve hotbar.4 with minecraft:diamond 2")
+    rig.console("setblock 3 -60 2 minecraft:smithing_table")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 1))
+    rig.tick()
+    let window = rig.clients[at].container
+    assert(window != 0, "trim table did not open")
+    let since = kept_count(rig, at)
+    for (slot, key) in [(0i16, 0i8), (1i16, 1i8)] {
+        drop_click(mut rig, at, window, slot, key, 2)
+        rig.tick()
+    }
+    for (key, item) in [(2i8, "gold_ingot"), (3i8, "stick")] {
+        drop_click(mut rig, at, window, 2i16, key, 2)
+        rig.tick()
+        drop_click(mut rig, at, window, 3i16, 0i8, 2)
+        rig.tick()
+        let blocked = seen(mut client, rig, at, since, "rejected trim", window)
+        assert(blocked.slots[2] == some(parse(#"{id:"minecraft:#{item}",count:1}"#)!), "addition not in slot: {blocked.slots}")
+        assert(not blocked.slots.contains(3) or blocked.slots[3] == none, "offered a trim for {item}")
+        assert(blocked.cursor == none and blocked.slots[31] == none, "took a trim for {item}")
+    }
+    drop_click(mut rig, at, window, 2i16, 4i8, 2)
+    rig.tick()
+    let live = seen(mut client, rig, at, since, "coast trim", window)
+    let shells = some(parse(#"{id:"minecraft:nautilus_shell",count:2}"#)!)
+    let gems = some(parse(#"{id:"minecraft:diamond",count:2}"#)!)
+    let armor = some(parse(#"{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:custom_name":"Wave","minecraft:damage":7,"minecraft:custom_data":{serial:73}}}"#)!)
+    assert(live.slots[0] == shells and live.slots[1] == armor and live.slots[2] == gems, "trim inputs: {live.slots}")
+    let coast = trim_result("coast")
+    assert(live.slots[3] == coast, "wrong trim or lost components: {live.slots}")
+
+    // Swap the same key while this window is open. An old take must
+    // consume nothing, even though both recipes take identical items.
+    write_text(file.copy(), #"{"type":"minecraft:smithing_trim","template":"minecraft:nautilus_shell","base":"minecraft:iron_chestplate","addition":"minecraft:diamond","pattern":"minecraft:sentry"}"#)!
+    _ = lines(mut rig)
+    let packed = reload_preview(mut rig, mut client, at, window, true)
+    assert(packed.slots[3] == trim_result("sentry") and packed.state_id != live.state_id, "trim override: {packed.slots}")
+    let stale = kept_count(rig, at)
+    rig.send(at, click_slot(window, live.state_id!, 3i16, 0i8, 2))
+    rig.tick()
+    let refused = seen(mut client, rig, at, stale, "stale trim", window)
+    assert(refused.cursor == none and refused.slots[31] == none and refused.slots[3] == packed.slots[3])
+    for i in 0..3 { assert(refused.slots[i] == live.slots[i], "stale trim spent input {i}") }
+    remove_file(file)!
+    let restored = reload_preview(mut rig, mut client, at, window, true)
+    assert(restored.slots[3] == coast, "trim not restored: {restored.slots}")
+
+    let take = kept_count(rig, at)
+    rig.send(at, click_slot(window, restored.state_id!, 3i16, 0i8, 2))
+    rig.tick()
+    let done = seen(mut client, rig, at, take, "trim take", window)
+    assert(done.cursor == none and done.slots[31] == coast and done.slots[1] == none and done.slots[3] == none, "trim take: {done.slots}")
+    assert(done.slots[0] == some(parse(#"{id:"minecraft:nautilus_shell",count:1}"#)!) and done.slots[2] == some(parse(#"{id:"minecraft:diamond",count:1}"#)!))
+
+    // Put the finished armor back between the two remaining ingredients.
+    // An identical trim must not offer or consume a second set.
+    let again = kept_count(rig, at)
+    drop_click(mut rig, at, window, 1i16, 0i8, 2)
+    rig.tick()
+    drop_click(mut rig, at, window, 3i16, 0i8, 2)
+    rig.tick()
+    let same = seen(mut client, rig, at, again, "identical trim", window)
+    assert(same.slots[1] == coast and same.slots[31] == none and same.cursor == none, "repeat trim: {same.slots}")
+    assert(not same.slots.contains(3) or same.slots[3] == none, "offered the same trim twice")
+    send_close(mut rig, at, window)
+    station_check(mut rig, #"if data entity Steve {Inventory:[{id:"minecraft:nautilus_shell",count:1},{id:"minecraft:diamond",count:1},{id:"minecraft:gold_ingot",count:1},{id:"minecraft:stick",count:1},{id:"minecraft:iron_chestplate",count:1}]} unless data entity Steve Inventory[5] unless entity @e[type=minecraft:item]"#)
+    rig.console("clear Steve")
+    _ = lines(mut rig)
+}
+
+fn trim_result(pattern: str) -> Tag? {
+    return some(parse(#"{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:custom_name":"Wave","minecraft:damage":7,"minecraft:custom_data":{serial:73},"minecraft:trim":{material:"minecraft:diamond",pattern:"minecraft:#{pattern}"}}}"#)!)
+}
+
+fn station_check(rig: mut Rig, condition: String) {
+    let got = answer(mut rig, "execute {condition}")
+    if not got.contains("Test passed") {
+        for x in [4, 6, 7, 8, 9, 10, 11, 12, 13] {
+            let data = answer(mut rig, "data get block {x} -60 2")
+            println("{x} {data}")
+        }
+        panic("{condition}: {got}")
+    }
+}
+
+// Seed the normal saved timer, never the recipe's duration. Igniting the coal
+// must find the right recipe for the station and recompute the timer itself.
+fn station_turn(rig: mut Rig, x: i32, kind: str, recipe_id: str, ticks: i32, product: str) {
+    rig.console(#"setblock #{x} -60 2 minecraft:#{kind}{cooking_total_time:200,Items:[{Slot:0b,id:"minecraft:lapis_lazuli",count:2},{Slot:1b,id:"minecraft:coal",count:1}]}"#)
+    rig.tick_n(ticks - 1)
+    let elapsed = ticks - 1
+    station_check(mut rig, #"if data block #{x} -60 2 {cooking_time_spent:#{elapsed},cooking_total_time:#{ticks},Items:[{Slot:0b,id:"minecraft:lapis_lazuli",count:2}]}"#)
+    station_check(mut rig, "unless data block {x} -60 2 Items[\{Slot:2b\}]")
+    station_check(mut rig, "unless data block {x} -60 2 Items[\{Slot:1b\}]")
+    rig.tick()
+    station_check(mut rig, #"if data block #{x} -60 2 {cooking_time_spent:0,RecipesUsed:{"gems:#{recipe_id}":1},Items:[{Slot:0b,id:"minecraft:lapis_lazuli",count:1},{Slot:2b,id:"minecraft:#{product}",count:1}]}"#)
+}
+
+fn station_reload(rig: mut Rig) {
+    _ = rig.server.take_logs()
+    rig.console("reload")
+    let logs = rig.server.take_logs()
+    assert(not logs.any(|e| e.message.contains("Failed to execute reload")), "cooking reload failed")
+    rig.tick()
+}
+
+fn cooking_stations(rig: mut Rig, at: usize, kiln_pack: String) {
+    rig.console("clear Steve")
+    rig.console("tp Steve 4.5 -60 5.5")
+    rig.tick()
+    rig.accept_pending(at)
+
+    // One input has four different outputs. A list matching solely by item
+    // would pick the furnace recipe everywhere.
+    station_turn(mut rig, 13, "furnace", "kiln", 4, "diamond")
+    station_check(mut rig, "unless entity @e[type=minecraft:experience_orb]")
+    rig.console("setblock 13 -60 2 air destroy")
+    rig.tick()
+    let xp = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb,x=13,y=-60,z=2,distance=..2,nbt=\{Value:1s,Count:1\}]")
+    assert(xp == "Test passed. Count: 1", "kiln XP: {xp}")
+
+    let orbs = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb]")
+    assert(orbs == "Test passed. Count: 1", "extra kiln XP: {orbs}")
+    station_turn(mut rig, 8, "smoker", "smoke", 3, "emerald")
+    rig.tick_n(3)
+    station_check(mut rig, #"if data block 8 -60 2 {RecipesUsed:{"gems:smoke":2},Items:[{Slot:2b,id:"minecraft:emerald",count:2}]}"#)
+    station_check(mut rig, "unless data block 8 -60 2 Items[\{Slot:0b\}]")
+    station_turn(mut rig, 9, "blast_furnace", "blast", 3, "amethyst_shard")
+
+    // No free room for the product. Keep both fuel and input, and do not
+    // credit the recipe just because the input matched it.
+    rig.console(#"setblock 10 -60 2 furnace{cooking_total_time:200,Items:[{Slot:0b,id:"minecraft:lapis_lazuli",count:1},{Slot:1b,id:"minecraft:coal",count:1},{Slot:2b,id:"minecraft:diamond",count:64}]}"#)
+    rig.tick_n(5)
+    station_check(mut rig, #"if data block 10 -60 2 {lit_time_remaining:0,cooking_time_spent:0,Items:[{Slot:0b,id:"minecraft:lapis_lazuli",count:1},{Slot:1b,id:"minecraft:coal",count:1},{Slot:2b,id:"minecraft:diamond",count:64}]}"#)
+    station_check(mut rig, #"unless data block 10 -60 2 RecipesUsed."gems:kiln""#)
+
+    // Use the player's hand, not a seeded cooking slot. The hopper catches
+    // the item on the same tick that the campfire finishes cooking.
+    rig.console("setblock 4 -60 2 minecraft:campfire")
+    rig.console("setblock 4 -61 2 minecraft:hopper")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:lapis_lazuli 2")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 4, y: -60, z: 2 }, 44))
+    rig.tick()
+    let hand = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(hand.contains("minecraft:lapis_lazuli") and hand.contains("count: 1"), "campfire hand: {hand}")
+    station_check(mut rig, #"if data block 4 -60 2 {CookingTotalTimes:[I;7,0,0,0],CookingTimes:[I;1,0,0,0],Items:[{Slot:0b,id:"minecraft:lapis_lazuli",count:1}]}"#)
+    rig.tick_n(5)
+    station_check(mut rig, "if data block 4 -60 2 \{CookingTimes:[I;6,0,0,0]\}")
+    station_check(mut rig, "unless data block 4 -61 2 Items[0]")
+    rig.tick()
+    station_check(mut rig, "unless data block 4 -60 2 Items[0]")
+    station_check(mut rig, #"if data block 4 -61 2 {Items:[{Slot:0b,id:"minecraft:prismarine_crystals",count:1}]}"#)
+
+    // Same key and input, but different duration and result. Check the actual
+    // block ticker after both changes, independently of the client's book.
+    write_text(kiln_pack.copy(), #"{"type":"minecraft:smelting","ingredient":"minecraft:lapis_lazuli","result":{"id":"minecraft:gold_ingot"},"cookingtime":3,"experience":0.0}"#)!
+    station_reload(mut rig)
+    station_turn(mut rig, 11, "furnace", "kiln", 3, "gold_ingot")
+    remove_file(kiln_pack)!
+    station_reload(mut rig)
+    station_turn(mut rig, 12, "furnace", "kiln", 4, "diamond")
+    // The warm furnace still holds its one gold ingot. After the reload it
+    // cannot add a diamond there, even using its cached recipe ID.
+    station_check(mut rig, #"if data block 11 -60 2 {cooking_time_spent:0,RecipesUsed:{"gems:kiln":1},Items:[{Slot:0b,id:"minecraft:lapis_lazuli",count:1},{Slot:2b,id:"minecraft:gold_ingot",count:1}]}"#)
+    station_check(mut rig, #"if data block 4 -61 2 {Items:[{Slot:0b,id:"minecraft:prismarine_crystals",count:1}]}"#)
+}
+
+// Put the logs off the diagonal, so a transposed or trimmed grid fails.
+// The same three logs survive a veto and then supply exactly twelve planks.
+fn craft_inputs(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    for table in [false, true] {
+        let width = if table { 3 } else { 2 }
+        let cell = if table { 8i16 } else { 3i16 }
+        let menu = fill_grid(mut rig, at, "cherry", 3, table, cell)
+        let step = result_click(mut rig, at, 0i8, 1, ["cherry {width} 1/0 batch 1 left 3", "cherry {width} 1/0 batch 2 left 2"], menu)
+        let kept = seen(mut client, rig, at, step, "second batch refused", menu)
+        assert(kept.packets.contains("container_set_content") and kept.cursor == none, "missing correction: {kept}")
+        assert(kept.slots[0] == some(parse(#"{id:"minecraft:cherry_planks",count:4}"#)!))
+        assert(kept.slots[i32(cell)] == some(parse(#"{id:"minecraft:cherry_log",count:3}"#)!))
+        // Both menus have 46 slots including the result and player slots.
+        for i in 1..46 {
+            if i != i32(cell) { assert(kept.slots[i] == none, "extra item after veto: {kept.slots[i]}") }
+        }
+        assert(answer(mut rig, "execute unless entity @e[type=minecraft:item] unless items entity Steve weapon.offhand *").contains("Test passed"))
+
+        // F takes one batch. A second press has no valid destination.
+        _ = result_click(mut rig, at, 40i8, 2, [
+            "cherry {width} 2/40 batch 1 left 3",
+            "made minecraft:cherry_planks {width} 2/40 1/1 left 3 minecraft:cherry_planks 4",
+        ], menu)
+        let hand = answer(mut rig, "data get entity Steve equipment.offhand")
+        assert(hand.contains("minecraft:cherry_planks") and hand.contains("count: 4"), "offhand result: {hand}")
+        _ = result_click(mut rig, at, 40i8, 2, [], menu)
+
+        // Ctrl+Q starts at batch one again. Both offers must precede drops.
+        let drop = "drop minecraft:cherry_planks 4"
+        _ = result_click(mut rig, at, 1i8, 4, [
+            "cherry {width} 4/1 batch 1 left 2",
+            "cherry {width} 4/1 batch 2 left 1",
+            String(drop),
+            String(drop),
+            "made minecraft:cherry_planks {width} 4/1 1/2 left 2 minecraft:cherry_planks 4",
+            "made minecraft:cherry_planks {width} 4/1 2/2 left 1 minecraft:cherry_planks 4",
+        ], menu)
+        _ = result_click(mut rig, at, 1i8, 4, [], menu)
+        close_recipe_grid(mut rig, at, menu)
+        assert(answer(mut rig, "data get entity Steve equipment.offhand") == hand)
+        assert(answer(mut rig, "execute unless data entity Steve Inventory[0]").contains("Test passed"))
+        // Accept either two fresh drops or one stack after vanilla merging.
+        let ground = answer(mut rig, "execute if entity @e[type=minecraft:item]")
+        let amount = if ground.ends_with(": 2") { 4 } else { 8 }
+        let matched = answer(mut rig, #"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:cherry_planks",count:#{amount}}}]"#)
+        assert((ground.ends_with(": 2") or ground.ends_with(": 1")) and matched == ground, "{runtime} {width}x{width}: dropped {ground}, matched {matched}")
+    }
+    println("{runtime} crafting: 2x2 and 3x3 second-batch veto, offhand, Ctrl+Q and item counts")
+}
+
+// This inner template weighs 1/64, leaving room for the result. It cannot
+// become an item because it is both damageable and stackable. Writing the
+// bundle back fails after the private take has already consumed the log.
+fn failed_bundle_craft(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    for table in [false, true] {
+        let menu = fill_grid(mut rig, at, "oak", 1, table)
+        let width = if table { 3 } else { 2 }
+        let before = kept_count(rig, at)
+        rig.console(#"item replace entity Steve player.cursor with minecraft:bundle[minecraft:bundle_contents=[{id:"minecraft:stone",count:1,components:{"minecraft:max_damage":4}}]]"#)
+        rig.tick()
+        let original = seen(mut client, rig, at, before, "invalid bundle on cursor", menu)
+        let bundle = original.cursor else panic("missing bundle on menu {menu}")
+        let Tag.List(contents) = component(bundle, "minecraft:bundle_contents") ?? Tag.End else panic("missing bundle contents")
+        assert(contents.len() == 1 and component(contents[0], "minecraft:max_damage") == some(Tag.Int(4)))
+
+        let from = result_click(mut rig, at, 0i8, 0, [], menu)
+        let kept = seen(mut client, rig, at, from, "failed bundle craft", menu)
+        assert(kept.packets.contains("container_set_content") and kept.cursor == some(bundle.copy()), "lost cursor: {kept}")
+        assert(kept.slots[0] == some(parse(#"{id:"minecraft:oak_planks",count:4}"#)!))
+        assert(kept.slots[1] == some(parse(#"{id:"minecraft:oak_log",count:1}"#)!))
+        for i in 2..46 { assert(kept.slots[i] == none, "extra item in {i} after failed take") }
+        assert(answer(mut rig, "execute unless entity @e[type=minecraft:item] unless items entity Steve weapon.offhand *").contains("Test passed"))
+
+        // Retry the same click without touching the grid.
+        rig.console("item replace entity Steve player.cursor with minecraft:bundle")
+        rig.tick()
+        _ = result_click(mut rig, at, 0i8, 0, [
+            "craft minecraft:oak_planks 4",
+            "made minecraft:oak_planks {width} 0/0 1/1 left 1 minecraft:oak_planks 4",
+        ], menu)
+        close_recipe_grid(mut rig, at, menu)
+        let inventory = answer(mut rig, "data get entity Steve Inventory")
+        assert(inventory.contains("minecraft:bundle_contents") and inventory.contains("minecraft:oak_planks") and inventory.contains("count: 4") and not inventory.contains("minecraft:oak_log"), "retry: {inventory}")
+    }
+    println("{runtime} failed bundle craft: 2x2 and 3x3 correction, no callbacks and one clean retry")
+}
+
+// The first batch fills the last free slot. Further batches only fit as
+// emeralds, so testing the displayed planks again would stop the shift early.
+fn edited_shift_one_slot(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    for table in [false, true] {
+        let width = if table { 3 } else { 2 }
+        let menu = fill_grid(mut rig, at, "spruce", 3, table)
+        for n in 0..8 { rig.console("item replace entity Steve hotbar.{n} with minecraft:cobblestone 64") }
+        for n in 0..27 { rig.console("item replace entity Steve inventory.{n} with minecraft:cobblestone 64") }
+        rig.console("item replace entity Steve hotbar.8 with minecraft:andesite 64")
+        rig.tick()
+        _ = result_click(mut rig, at, 0i8, 1, [], menu)
+        rig.console("clear Steve minecraft:andesite")
+        rig.tick()
+
+        let offer = "craft minecraft:spruce_planks 4"
+        let from = result_click(mut rig, at, 0i8, 1, [
+            String(offer),
+            String(offer),
+            String(offer),
+            "made minecraft:spruce_planks {width} 1/0 1/3 left 3 minecraft:emerald 3",
+            "made minecraft:spruce_planks {width} 1/0 2/3 left 2 minecraft:emerald 3",
+            "made minecraft:spruce_planks {width} 1/0 3/3 left 1 minecraft:emerald 3",
+        ], menu)
+        let after = seen(mut client, rig, at, from, "edited shift with one slot", menu)
+        assert(after.cursor == none and after.slots.len() == 46, "{runtime} width {width}: {after}")
+        let first = if table { 10 } else { 9 }
+        let last = first + 35
+        let filled = some(parse(#"{id:"minecraft:cobblestone",count:64}"#)!)
+        for slot in 0..first { assert(after.slots[slot] == none, "left in slot {slot}: {after.slots[slot]}") }
+        for slot in first..last { assert(after.slots[slot] == filled, "changed slot {slot}: {after.slots[slot]}") }
+        assert(after.slots[last] == some(parse(#"{id:"minecraft:emerald",count:9}"#)!))
+        close_recipe_grid(mut rig, at, menu)
+        let hotbar = saved(mut rig, 8)
+        assert(hotbar.contains("minecraft:emerald") and hotbar.contains("count: 9"), "{runtime} width {width}: {hotbar}")
+        assert(answer(mut rig, "execute unless entity @e[type=minecraft:item] unless items entity Steve weapon.offhand *").contains("Test passed"))
+    }
+    println("{runtime} edited shift: 2x2 and 3x3, three batches into one free slot")
+}
+
+// Player checks run on a real take. An unattended crafter must skip this
+// recipe in both its preview and its powered operation.
+fn player_only_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    let peer = rig.configure(String("Alex"))
+    rig.clients[peer].play_bytes = some([])
+    rig.finish_join(peer)
+    rig.console("tp Alex 12.5 -60 0.5")
+    rig.console("gamemode survival Alex")
+    rig.tick()
+    rig.accept_pending(peer)
+    _ = lines(mut rig)
+    let product = some(parse(#"{id:"minecraft:amethyst_shard",count:2}"#)!)
+    for (who, name) in [(peer, "Alex"), (at, "Steve")] {
+        rig.console("clear {name}")
+        rig.console("item replace entity {name} hotbar.0 with minecraft:echo_shard")
+        rig.console("item replace entity {name} hotbar.1 with minecraft:flint")
+        rig.tick()
+        let from = kept_count(rig, who)
+        ingredient_click(mut rig, who, 0, 0i16)
+        ingredient_click(mut rig, who, 0, 1i16)
+        let grid = seen(mut client, rig, who, from, "player-only preview")
+        assert(grid.slots[0] == product and lines(mut rig).is_empty())
+        if who == peer {
+            let denied = result_click(mut rig, who, 0i8, 2, ["stamp Alex"])
+            let kept = seen(mut client, rig, who, denied, "player-only veto")
+            assert(kept.cursor == none and kept.slots[36] == none)
+            for i in 0..3 { assert(kept.slots[i] == grid.slots[i], "changed slot {i} on denial") }
+        } else {
+            let take = result_click(mut rig, who, 0i8, 2, ["stamp Steve", "made stamp Steve"])
+            let after = seen(mut client, rig, who, take, "player-only take")
+            assert(after.cursor == none and after.slots[36] == product)
+            for i in 0..3 { assert(after.slots[i] == none, "unspent slot {i}") }
+            _ = result_click(mut rig, who, 0i8, 2, [])
+        }
+        close_recipe_grid(mut rig, who, 0)
+    }
+    station_check(mut rig, #"if data entity Alex {Inventory:[{id:"minecraft:echo_shard",count:1},{id:"minecraft:flint",count:1}]} unless data entity Alex Inventory[2]"#)
+    station_check(mut rig, #"if data entity Steve {Inventory:[{Slot:0b,id:"minecraft:amethyst_shard",count:2}]} unless data entity Steve Inventory[1] unless entity @e[type=minecraft:item]"#)
+
+    // Feed the same chest twice, first with the restricted inputs and then
+    // with gems:bar, an ordinary plugin recipe with a named output.
+    rig.console("clear Steve")
+    rig.console("setblock 3 -60 2 minecraft:air")
+    rig.console("setblock 3 -60 3 minecraft:crafter[orientation=south_up]")
+    rig.console("setblock 3 -60 4 minecraft:chest")
+    for restricted in [true, false] {
+        if restricted {
+            rig.console("item replace block 3 -60 3 container.0 with minecraft:echo_shard")
+            rig.console("item replace block 3 -60 3 container.1 with minecraft:flint")
+        } else {
+            rig.console("setblock 3 -59 3 minecraft:air")
+            rig.tick()
+            rig.console("item replace block 3 -60 3 container.0 with minecraft:prismarine_crystals")
+            rig.console("item replace block 3 -60 3 container.1 with minecraft:rabbit_foot")
+            rig.console("item replace block 3 -60 3 container.2 with minecraft:prismarine_crystals")
+        }
+        rig.tick()
+        let inputs = answer(mut rig, "data get block 3 -60 3 Items")
+        rig.console("setblock 3 -59 3 minecraft:redstone_block")
+        rig.tick()
+        let before = kept_count(rig, at)
+        rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 3 }, 4))
+        rig.tick()
+        let id = rig.clients[at].container
+        assert(id != 0, "crafter did not open")
+        let shown = seen(mut client, rig, at, before, "powered crafter", id)
+        assert(shown.slots.len() == 46 and shown.cursor == none)
+        if restricted {
+            assert(shown.slots[45] == none, "player-only crafter preview: {shown.slots[45]}")
+            assert(shown.slots[0] == some(parse(#"{id:"minecraft:echo_shard",count:1}"#)!))
+            assert(shown.slots[1] == some(parse(#"{id:"minecraft:flint",count:1}"#)!))
+        } else {
+            let made = shown.slots[45] else panic("missing gems:bar preview")
+            assert(field(made, "id") == some(Tag.Str("minecraft:emerald")) and component(made, "minecraft:custom_name") == some(Tag.Str("Pressed")))
+        }
+        send_close(mut rig, at, id)
+        rig.tick_n(5)
+        let calls = lines(mut rig)
+        assert(calls.len() == 1 and calls[0].starts_with("closed 9 "), "crafter invoked player hooks: {calls}")
+        station_check(mut rig, "if block 3 -60 3 minecraft:crafter[triggered=true] unless entity @e[type=minecraft:item]")
+        if restricted {
+            assert(answer(mut rig, "data get block 3 -60 3 Items") == inputs, "crafter consumed player-only ingredients")
+            station_check(mut rig, "unless data block 3 -60 4 Items[0]")
+        } else {
+            station_check(mut rig, #"unless data block 3 -60 3 Items[0] if data block 3 -60 4 {Items:[{Slot:0b,id:"minecraft:emerald",count:2}]} unless data block 3 -60 4 Items[1]"#)
+        }
+    }
+    println("{runtime} player-only recipe: veto, one take, blocked crafter preview and pulse, ordinary plugin craft")
+}
+
 fn exercise_crafting(dir: String, runtime: String) {
+    recipe_reload(dir.copy(), runtime.copy())
+    live_recipe_previews(dir.copy(), runtime.copy())
     let scene = join(dir.copy(), "crafts")
     copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
-    let (started, _, _) = start(scene.copy(), runtime.copy(), true)
+    make_dir_all(join(scene.copy(), "plugins/gems"))!
+    write_text(join(scene.copy(), "plugins/gems/config.toml"), "test_recipes = true\n")!
+    let (started, recipe_registries, _) = start(scene.copy(), runtime.copy(), true)
     var rig = started
     _ = rig.server.take_logs()
     var client = vanilla_client()
@@ -2016,11 +3509,23 @@ fn exercise_crafting(dir: String, runtime: String) {
     rig.accept_pending(at)
     _ = lines(mut rig)
 
+    component_crafts(mut client, mut rig, at, runtime.copy(), recipe_registries.value)
+    ruby_crafts(mut client, mut rig, at, runtime.copy())
+    bottle_crafts(mut client, mut rig, at, runtime.copy())
+    dose_crafts(mut client, mut rig, at, runtime.copy())
+    registered_crafts(mut client, mut rig, at, runtime.copy())
+    craft_inputs(mut client, mut rig, at, runtime.copy())
+    failed_bundle_craft(mut client, mut rig, at, runtime.copy())
+    edited_shift_one_slot(mut client, mut rig, at, runtime.copy())
+
     // inventory_click wins before craft_item. A subsequent number key takes it once.
     _ = fill_grid(mut rig, at, "oak", 1)
     let earlier = result_click(mut rig, at, 3i8, 2, ["before craft"])
     check_grid(mut client, rig, at, earlier, "oak", 1)
-    _ = result_click(mut rig, at, 2i8, 2, ["craft minecraft:oak_planks 4"])
+    _ = result_click(mut rig, at, 2i8, 2, [
+        "craft minecraft:oak_planks 4",
+        "made minecraft:oak_planks 2 2/2 1/1 left 1 minecraft:oak_planks 4",
+    ])
     let swapped = saved(mut rig, 2)
     assert(swapped.contains("minecraft:oak_planks") and swapped.contains("count: 4"), "{runtime}: swap: {swapped}")
 
@@ -2046,13 +3551,23 @@ fn exercise_crafting(dir: String, runtime: String) {
         drop_click(mut rig, at, 0, 37i16, 0i8, 0)
         rig.tick()
     }
-    let changed = result_click(mut rig, at, 1i8, 0, ["craft minecraft:spruce_planks 4"])
+    let changed = result_click(mut rig, at, 1i8, 0, [
+        "craft minecraft:spruce_planks 4",
+        "made minecraft:spruce_planks 2 0/1 1/1 left 1 minecraft:emerald 3",
+    ])
     let out = seen(mut client, rig, at, changed, "replaced craft")
     assert(out.cursor == some(parse(#"{id:"minecraft:emerald",count:3}"#)!) and out.slots[1] == none and out.slots[0] == none)
 
     _ = fill_grid(mut rig, at, "spruce", 3)
     let repeated = "craft minecraft:spruce_planks 4"
-    _ = result_click(mut rig, at, 0i8, 1, [String(repeated), String(repeated), String(repeated)])
+    _ = result_click(mut rig, at, 0i8, 1, [
+        String(repeated),
+        String(repeated),
+        String(repeated),
+        "made minecraft:spruce_planks 2 1/0 1/3 left 3 minecraft:emerald 3",
+        "made minecraft:spruce_planks 2 1/0 2/3 left 2 minecraft:emerald 3",
+        "made minecraft:spruce_planks 2 1/0 3/3 left 1 minecraft:emerald 3",
+    ])
     let moved = saved(mut rig, 8)
     assert(moved.contains("minecraft:emerald") and moved.contains("count: 9"), "{runtime}: edited shift: {moved}")
 
@@ -2075,7 +3590,14 @@ fn exercise_crafting(dir: String, runtime: String) {
     check_grid(mut client, rig, at, denied, "dark_oak", 2)
     assert(not answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item").contains("minecraft:stone"))
     _ = fill_grid(mut rig, at, "oak", 2)
-    _ = result_click(mut rig, at, 1i8, 4, ["craft minecraft:oak_planks 4", "craft minecraft:oak_planks 4", "drop minecraft:oak_planks 4", "drop minecraft:oak_planks 4"])
+    _ = result_click(mut rig, at, 1i8, 4, [
+        "craft minecraft:oak_planks 4",
+        "craft minecraft:oak_planks 4",
+        "drop minecraft:oak_planks 4",
+        "drop minecraft:oak_planks 4",
+        "made minecraft:oak_planks 2 4/1 1/2 left 2 minecraft:oak_planks 4",
+        "made minecraft:oak_planks 2 4/1 2/2 left 1 minecraft:oak_planks 4",
+    ])
 
     // No transfer at all with a full inventory. One place then accepts one
     // plank and vanilla discards the overflow as a single three-plank entity.
@@ -2086,16 +3608,26 @@ fn exercise_crafting(dir: String, runtime: String) {
     _ = result_click(mut rig, at, 0i8, 1, [])
     rig.console("item replace entity Steve hotbar.8 with minecraft:oak_planks 63")
     rig.tick()
-    _ = result_click(mut rig, at, 0i8, 1, ["craft minecraft:oak_planks 4"])
+    _ = result_click(mut rig, at, 0i8, 1, [
+        "craft minecraft:oak_planks 4",
+        "made minecraft:oak_planks 2 1/0 1/1 left 1 minecraft:oak_planks 4",
+    ])
     assert(saved(mut rig, 8).contains("count: 64"))
     let rest = answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item")
     assert(rest.contains("minecraft:oak_planks") and rest.contains("count: 3"), "{runtime}: partial shift: {rest}")
 
     let table = fill_grid(mut rig, at, "spruce", 2, true)
-    _ = result_click(mut rig, at, 0i8, 1, [String(repeated), String(repeated)], table)
+    _ = result_click(mut rig, at, 0i8, 1, [
+        String(repeated),
+        String(repeated),
+        "made minecraft:spruce_planks 3 1/0 1/2 left 2 minecraft:emerald 3",
+        "made minecraft:spruce_planks 3 1/0 2/2 left 1 minecraft:emerald 3",
+    ], table)
     let crafted = saved(mut rig, 8)
     assert(crafted.contains("minecraft:emerald") and crafted.contains("count: 6"), "{runtime}: table: {crafted}")
     send_close(mut rig, at, table)
+    println("{runtime} player_crafted: committed batches, edited results, immutable fields, no callbacks on veto or stale take")
+    player_only_crafts(mut client, mut rig, at, runtime.copy())
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(scene.copy(), "menus.inputs"), rig.server.take_log())!
@@ -2122,7 +3654,7 @@ import calcite.attrs.{Priority, command, on, plugin}
 import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "panel")
+@plugin(id: "panel", api: "1.6")
 pub struct Panel {
     show: ShowPanel
     stale: OldPanel
@@ -2148,7 +3680,7 @@ fn icon(enabled: bool) -> List<u8> {
 }
 
 fn present(ctx: RegionCtx, player: Player, which: i32) ! AbiError {
-    let name = if which == 1 { "minecraft:generic_9x2" } else if which == 6 { "minecraft:generic_9x4" } else { "minecraft:generic_9x3" }
+    let name = if which == 1 { "minecraft:generic_9x2" } else if which == 6 { "minecraft:generic_9x4" } else if which == 7 { "minecraft:generic_9x5" } else { "minecraft:generic_9x3" }
     let menu = try ctx.id_resolve(REGISTRY_MENU, String(name))
     let top = try ctx.inventory_open_virtual(player, menu, to_bytes(Tag.String(String("Controls"))))
     if which == 4 {
@@ -2158,6 +3690,8 @@ fn present(ctx: RegionCtx, player: Player, which: i32) ! AbiError {
     let key = if which == 0 or which == 6 { 0i64 } else if which == 3 { 73i64 } else if which == 5 { 74i64 } else if which < 0 { 4294967297i64 - i64(which) } else { 4294967297i64 }
     let view = try ctx.inventory_track_virtual(top, key)
     if view <= 0 { fail AbiError { code: -1 } }
+    let err(pending) = ctx.inventory_set_virtual_title(top, to_bytes(Tag.String(String("Pending")))) else fail AbiError { code: -1 }
+    if pending.code != STATUS_DENIED { fail pending }
     let err(again) = ctx.inventory_track_virtual(top, 7) else fail AbiError { code: -1 }
     if again.code != STATUS_CONFLICT { fail again }
     try ctx.inventory_set(top, 13, icon(false))
@@ -2232,9 +3766,11 @@ pub fn menu_changed(ctx: RegionCtx, event: Event) ! AbiError {
     }
     let Tag.Long(raw) = event.fields["inventory"] else fail AbiError { code: -1 }
     let snapshot = Inventory { raw: u64.wrap(raw) }
-    if (try ctx.inventory_size(snapshot)) != 63 or (try stack_id(ctx, snapshot, 54)) != "minecraft:diamond" {
+    if (try ctx.inventory_size(snapshot)) != size + 36 or (try stack_id(ctx, snapshot, u32.wrap(size + 27))) != "minecraft:diamond" {
         fail AbiError { code: -1 }
     }
+    let err(rename) = ctx.inventory_set_virtual_title(snapshot, to_bytes(Tag.String(String("Snapshot")))) else fail AbiError { code: -1 }
+    if rename.code != STATUS_DENIED { fail rename }
     let err(read_only) = ctx.inventory_set(snapshot, 13, []) else fail AbiError { code: -1 }
     if read_only.code != STATUS_DENIED { fail read_only }
     try ctx.log(LOG_LEVEL_INFO, "click {view} {key} {size} {uuid} {slot} {button} {action}")
@@ -2250,15 +3786,27 @@ pub fn menu_changed(ctx: RegionCtx, event: Event) ! AbiError {
         if (try stack_id(ctx, top, 13)) != updated or (try stack_id(ctx, snapshot, 13)) != before {
             fail AbiError { code: -1 }
         }
+    } else if (slot == 12 or (slot == 33 and size == 45)) and action == 0 {
+        let top = try ctx.inventory_edit_virtual(player, view)
+        try ctx.inventory_set(top, 13, icon(button == 0))
+        let name = if button == 0 { "Settings" } else { "Controls" }
+        try ctx.inventory_set_virtual_title(top, to_bytes(Tag.String(String(name))))
+    } else if slot == 14 and action == 0 {
+        let top = try ctx.inventory_edit_virtual(player, view)
+        try ctx.inventory_set(top, 13, icon(true))
+        let err(_) = ctx.inventory_set_virtual_title(top, [1u8]) else fail AbiError { code: -1 }
+        try ctx.inventory_set_virtual_title(top, to_bytes(Tag.String(String("Discard"))))
     } else if slot == 10 and action == 0 {
         let top = try ctx.inventory_edit_virtual(player, view)
         try ctx.inventory_set(top, 13, icon(false))
         if (try stack_id(ctx, top, 13)) != "minecraft:lever" { fail AbiError { code: -1 } }
+        try ctx.inventory_set_virtual_title(top, to_bytes(Tag.String(String("Discard"))))
         try ctx.log(LOG_LEVEL_INFO, "staged edit before fault")
         fail AbiError { code: -1 }
     } else if slot == 11 and action == 0 {
         let top = try ctx.inventory_edit_virtual(player, view)
         try ctx.inventory_set(top, 13, icon(false))
+        try ctx.inventory_set_virtual_title(top, to_bytes(Tag.String(String("Discard"))))
         // Handle the failure and return normally. The first write must also
         // roll back, both for a bottom slot and for invalid item data.
         if button == 0 {
@@ -2311,7 +3859,7 @@ import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Source, Text, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "turnstile")
+@plugin(id: "turnstile", api: "1.6")
 pub struct Turnstile {
     opening: CheckOpen
     clicking: CheckClick
@@ -2382,8 +3930,8 @@ pub fn panel_probe(ctx: RegionCtx, src: Source, token: String) ! Text {
 fn build_panels(dir: String, wasm: bool) {
     let fixture = temp_dir()!
     let caps = "\"commands\", \"events\", \"world_write\", \"virtual\""
-    assert(build_plugin(fixture.copy(), "panel", String(PANEL), caps, wasm, "1.4"))
-    assert(build_plugin(fixture.copy(), "turnstile", String(TURNSTILE), caps, wasm, "1.4"))
+    assert(build_plugin(fixture.copy(), "panel", String(PANEL), caps, wasm, "1.6"))
+    assert(build_plugin(fixture.copy(), "turnstile", String(TURNSTILE), caps, wasm, "1.6"))
     copy_dir_all(join(fixture.copy(), "plugins"), join(dir, "plugins/tracked-fixture/plugins"))!
     remove_dir_all(fixture)!
 }
@@ -2416,7 +3964,7 @@ fn panel_phase(phase: i32, view: i64, key: i64, size: i32, live: bool, peer: boo
 
 // Read the last authoritative refresh. A stale duplicate can trigger a second
 // refresh, but it must never dispatch the action twice.
-fn panel_contents(c: mut Vanilla, rig: Rig, at: usize, from: usize, enabled: bool, cursor_saved: bool = false, before_clear: bool = false, until: usize? = none) {
+fn panel_contents(c: mut Vanilla, rig: Rig, at: usize, from: usize, enabled: bool, cursor_saved: bool = false, before_clear: bool = false, until: usize? = none, size: i32 = 27) {
     let id = rig.clients[at].container
     let names = packet_names(State.Play, Bound.Clientbound)
     let packets = rig.clients[at].play_bytes.copy()!
@@ -2428,10 +3976,10 @@ fn panel_contents(c: mut Vanilla, rig: Rig, at: usize, from: usize, enabled: boo
         if header.varint()! == id { last = some(bytes) }
     }
     var rd = Reader.new(last ?? panic("missing virtual contents for {id}"))
-    assert(rd.varint()! == id and rd.varint()! == rig.clients[at].state_id and rd.varint()! == 63)
+    assert(rd.varint()! == id and rd.varint()! == rig.clients[at].state_id and rd.varint()! == size + 36)
     let stone = if before_clear { parse(#"{id:"minecraft:stone",count:5}"#)! } else if rig.clients[at].name == "Alex" { parse(#"{id:"minecraft:stone",count:3}"#)! } else { parse(#"{id:"minecraft:stone",count:4}"#)! }
     var restored = false
-    for slot in 0..63 {
+    for slot in 0..(size + 36) {
         let held = read_sent(mut c, mut rd, "tracked slot {slot}")
         if slot == 13 {
             let item = held else panic("missing toggle")
@@ -2442,9 +3990,9 @@ fn panel_contents(c: mut Vanilla, rig: Rig, at: usize, from: usize, enabled: boo
             assert(field(title, "text") == some(Tag.Str("Feedback - {value}")), title.to_snbt())
         } else if slot == 22 {
             assert(field(held!, "id") == some(Tag.Str(String("minecraft:barrier"))))
-        } else if slot == 54 {
+        } else if slot == size + 27 {
             assert(held == some(parse(#"{id:"minecraft:diamond",count:2}"#)!), "hotbar was changed")
-        } else if cursor_saved and slot >= 27 and held != none {
+        } else if cursor_saved and slot >= size and held != none {
             assert(not restored and held == some(stone.copy()), "wrong restored stack at {slot}")
             restored = true
         } else {
@@ -2470,7 +4018,7 @@ fn panel_open(rig: mut Rig, at: usize, which: i32, trace: mut List<String>, solo
     let issued = line(got, "pending")
     let view = i64.parse(issued.split(" ")[0]) ?? panic(issued)
     let key = if which == 0 { 0i64 } else if which == 3 { 73i64 } else if which == 5 { 74i64 } else if which < 0 { 4294967297i64 - i64(which) } else { 4294967297i64 }
-    let size = if which == 1 { 18 } else { 27 }
+    let size = if which == 1 { 18 } else if which == 7 { 45 } else { 27 }
     let phase = if which == 1 { 3 } else { 0 }
     let result = panel_phase(phase, view, key, size, true, rig.clients[at].name == "Alex")
     assert(view > 0 and got[0] == "pending {view} {key}", "missing view: {got}")
@@ -2488,14 +4036,14 @@ fn panel_open(rig: mut Rig, at: usize, which: i32, trace: mut List<String>, solo
         let (kind, bytes) = raw[i].copy()
         if names[usize.wrap(kind)] != "open_screen" { continue }
         var rd = Reader.new(bytes)
-        assert(rd.varint()! == rig.clients[at].container and rd.varint()! == 2, "wrong tracked screen")
+        assert(rd.varint()! == rig.clients[at].container and rd.varint()! == size / 9 - 1, "wrong tracked screen")
         screens += 1
     }
     assert(screens == (if which == 1 { 0 } else { 1 }), "unexpected screen count {screens}")
     return view
 }
 
-fn panel_input(rig: mut Rig, at: usize, view: i64, key: i64, slot: i16, button: i8, action: i32, trace: mut List<String>, solo: bool, twice: bool = false) -> usize {
+fn panel_input(rig: mut Rig, at: usize, view: i64, key: i64, slot: i16, button: i8, action: i32, trace: mut List<String>, solo: bool, twice: bool = false, size: i32 = 27) -> usize {
     let from = kept_count(rig, at)
     let frame = click_slot(rig.clients[at].container, rig.clients[at].state_id, slot, button, action)
     if twice { rig.send(at, frame.copy()) }
@@ -2508,7 +4056,7 @@ fn panel_input(rig: mut Rig, at: usize, view: i64, key: i64, slot: i16, button: 
     var expected = List<String>()
     if not solo { expected.push("checked {slot} {button} {action}") }
     if solo or action != 1 {
-        expected.push("click {view} {key} 27 {uuid} {slot} {button} {action}")
+        expected.push("click {view} {key} {size} {uuid} {slot} {button} {action}")
         if action == 0 and (slot == 13 or (slot == 22 and button == 0)) {
             expected.push("conflict {view} {slot}")
         }
@@ -2650,6 +4198,57 @@ fn panel_cursor_revision(rig: mut Rig, at: usize, c: mut Vanilla, trace: mut Lis
     trace.extend(closed)
 }
 
+fn panel_titles(rig: mut Rig, at: usize, peer: usize, first: i64, trace: mut List<String>, c: mut Vanilla, solo: bool, size: i32 = 27, key: i64 = 0) {
+    let id = rig.clients[at].container
+    let peer_id = rig.clients[peer].container
+    let peer_state = rig.clients[peer].state_id
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let windows = if solo { 0usize } else { kept_count(rig, peer) }
+    // First discard a malformed title and its valid slot write. A repeated
+    // title in either direction needs only the normal contents response.
+    for (action_slot, button, refresh) in [(14i16, 0i8, false), (12i16, 0i8, true), (12i16, 0i8, false), (12i16, 1i8, true),
+        (12i16, 0i8, true), (12i16, 1i8, true)] {
+        let slot = if action_slot == 12 and size == 45 { 33i16 } else { action_slot }
+        let state = rig.clients[at].state_id
+        let from = panel_input(mut rig, at, first, key, slot, button, 0, mut trace, solo, true, size)
+        assert(rig.clients[at].container == id and rig.clients[at].state_id == ((state + 1) & 32767), "retitle changed the window or advanced twice")
+        let enabled = button == 0 and action_slot == 12
+        let title = if enabled { "Settings" } else { "Controls" }
+        let raw = rig.clients[at].play_bytes.copy()!
+        var screens = 0
+        var full = false
+        for i in from..raw.len() {
+            let (kind, body) = raw[i].copy()
+            let name = names[usize.wrap(kind)].copy()
+            assert(name != "container_close", "retitle closed the menu")
+            if name == "open_screen" {
+                assert(not full, "sent the contents before the title")
+                var rd = Reader.new(body)
+                assert(rd.varint()! == id and rd.varint()! == size / 9 - 1, "retitle changed type or id")
+                let label = rd.nbt(Accounter.unlimited())!
+                assert(label == Tag.Str(String(title)), "unexpected title {label.to_snbt()}")
+                screens += 1
+            } else if name == "container_set_content" {
+                var rd = Reader.new(body)
+                if rd.varint()! == id {
+                    assert(rd.varint()! == rig.clients[at].state_id, "wrong retitle state")
+                    full = true
+                }
+            }
+        }
+        assert(full and screens == (if refresh { 1 } else { 0 }), "retitle refresh count {screens}")
+        panel_contents(mut c, rig, at, from, enabled, size: size)
+    }
+    if not solo {
+        assert(rig.clients[peer].container == peer_id and rig.clients[peer].state_id == peer_state)
+        let packets = rig.clients[peer].play_bytes.copy()!
+        for i in windows..packets.len() {
+            let name = names[usize.wrap(packets[i].0)].copy()
+            assert(name != "open_screen" and name != "container_close", "peer title changed")
+        }
+    }
+}
+
 fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
     let at = rig.configure(String("Steve"))
     rig.clients[at].play_bytes = some([])
@@ -2772,6 +4371,7 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
         let peer_turn = panel_input(mut rig, other, peer_view, 0, 13i16, 0i8, 0, mut trace, false, true)
         panel_contents(mut c, rig, other, peer_turn, true)
     }
+    panel_titles(mut rig, at, other, first, mut trace, mut c, solo)
     let twice = panel_input(mut rig, at, first, 0, 13i16, 0i8, 0, mut trace, solo, true)
     panel_contents(mut c, rig, at, twice, true)
     let kept = rig.clients[at].container
@@ -2830,9 +4430,11 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
     }
     assert(panel_command(mut rig, at, "oldpanel {active}", mut trace) == ["stale {active}"])
     let next_open = kept_count(rig, at)
-    let final_view = panel_open(mut rig, at, 2, mut trace, solo)
+    let last_size = if solo { 45 } else { 27 }
+    let final_view = panel_open(mut rig, at, if solo { 7 } else { 2 }, mut trace, solo)
     assert(final_view != active and final_view != refused and final_view != first)
-    panel_contents(mut c, rig, at, next_open, false)
+    panel_contents(mut c, rig, at, next_open, false, size: last_size)
+    if solo { panel_titles(mut rig, at, other, final_view, mut trace, mut c, true, last_size, 4294967297i64) }
     assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "earlier drop")
     let conn = rig.clients[at].conn
     rig.net.close(conn)
@@ -2840,7 +4442,7 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
     rig.settle()
     rig.tick_n(2)
     let goodbye = lines(mut rig)
-    assert(goodbye == [panel_phase(2, final_view, 4294967297i64, 27, false)], "disconnect: {goodbye}")
+    assert(goodbye == [panel_phase(2, final_view, 4294967297i64, last_size, false)], "disconnect: {goodbye}")
     trace.extend(goodbye)
     rig.server.rcon(#"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:stone",count:4}}]"#)
     panel_drops(rig.server)
@@ -3617,7 +5219,7 @@ fn exercise(dir: String, runtime: String) {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"world_write\", \"registries\", \"persistence\", \"console\", \"virtual\"", wasm), "gems: building the fixture needs calx")
+    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"world_write\", \"registries\", \"persistence\", \"console\", \"virtual\"", wasm, api: "1.6"), "gems: building the fixture needs calx")
 }
 
 const ASSET_PLUGIN: str = #"
@@ -3882,6 +5484,11 @@ fn player_hud(dir: String, runtime: String, step: String) {
 }
 
 pub fn main() {
+    run_items(false)
+}
+
+// The view tests get a fresh copy of the same plugins and their own replay directory.
+pub fn run_items(views: bool) {
     if let dir = variable("CALCITE_VANILLA_ITEMS_DIR") {
         let runtime = variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native")
         if let step = variable("CALCITE_TRACKED_MENUS") {
@@ -3933,9 +5540,14 @@ pub fn main() {
         }
         // Native libraries stay mapped till the process that loaded them exits, which on Windows
         // keeps their files.
-        let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
-        assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
-        print(child.text())
+        if not views {
+            let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+            remove_dir_all(dir)!
+            println("{runtime} ok")
+            continue
+        }
         for step in ["record", "1", "4", "solo", "solo1", "solo4", "reload"] {
             let menus = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_TRACKED_MENUS", String(step)).output()!
             assert(menus.status.success(), "{runtime} tracked menus {step}: {menus.text()}{menus.error_text()}")

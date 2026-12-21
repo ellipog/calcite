@@ -363,7 +363,15 @@ pub struct LevelTicks {
     next_tick: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     due_heap: PriorityQueue<DueChunk> = PriorityQueue<DueChunk>()
     stalled_set: OpenHashSet<i64> = OpenHashSet<i64>()
-    next_tick_stale: bool = false
+    // The earliest time a key can be due before any first tick under it: one told for a tick that
+    // another chunk's container holds, as a relocated save's are (D1930), the key of a container
+    // whose new first went there, or one whose chunk came back with none. Before then every key due
+    // has its chunk's first tick due too, so a drain looks only at the chunks that tick; from then
+    // on it goes over the whole table, as vanilla's does, ticking or not.
+    loose_at: i64 = i64.MAX
+    // The time `due_fast` was asked at from `loose_at` on, until the drain then, or the next change
+    // after it, does to the table what `sortContainersToTick` did then, drained or not.
+    sweep_at: i64? = none
     min_next: i64 = i64.MAX
     sort_keys: List<i64> = List<i64>()
     sort_marks: List<bool> = List<bool>()
@@ -432,14 +440,42 @@ impl LevelTicks {
         }
     }
 
-    // Records a tick's due time under its own position's chunk, as `updateContainerScheduling`
-    // does. The chunk need not have a container, so mark the fast collector stale when it doesn't.
-    fn note_tick_next(mut self, tick: ScheduledTick) {
+    fn loosen(mut self, at: i64) {
+        if at < self.loose_at {
+            self.loose_at = at
+        }
+    }
+
+    // Records `tick`, the new first tick of the container of `container`, under its own position's
+    // chunk, as `updateContainerScheduling` does. A saved tick can be in another chunk than its
+    // container (D1930), whose key then need not have a first tick under it when it's due, and the
+    // container's own key, if it has one, can then be due before its first.
+    fn note_tick_next(mut self, container: i64, tick: ScheduledTick) {
         let chunk = ChunkPos { x: tick.x >> 4, z: tick.z >> 4 }.pack()
         self.note_next(chunk, tick.trigger)
-        if self.ct_slot(chunk) == none {
-            self.next_tick_stale = true
+        if chunk != container {
+            self.loosen(tick.trigger)
+            if let old = self.next_tick.get(container) {
+                self.loosen(old)
+            }
         }
+    }
+
+    /// Does to the table what `sortContainersToTick` did at the time `due_fast` was last asked at,
+    /// if no drain then did. Each change calls it first, so it sees the chunks as they were.
+    pub fn settle(mut self) {
+        self.settle_before(none, |_k| none)
+    }
+
+    // `settle`, unless a drain at `time` is next, which goes over the table itself.
+    fn settle_before(mut self, time: i64?, held: Fn(i64) -> i64?) {
+        let at = self.sweep_at else return
+        if time == some(at) {
+            return
+        }
+        self.sweep_at = none
+        var queue = PriorityQueue<Due>()
+        self.sort_due(at, OpenHashSet<i64>(), mut queue, false, held)
     }
 
     fn compact_heap(mut self) {
@@ -452,11 +488,12 @@ impl LevelTicks {
         self.due_heap = rebuilt
     }
 
-    // Whether the chunk at `chunk` has a container with a first tick, as `peek` sees it: its saved
-    // ticks count only once they're unpacked.
-    fn has_queued(self, chunk: i64) -> bool {
-        let slot = self.ct_slot(chunk) else return false
-        return self.ct_list[slot].peek() != none
+    // The time the chunk at `chunk`'s first tick is due, if it has a container here with one, as
+    // `peek` sees it: its saved ticks count only once they're unpacked.
+    fn first_due(self, chunk: i64) -> i64? {
+        let slot = self.ct_slot(chunk) else return none
+        let first = self.ct_list[slot].peek() else return none
+        return some(first.trigger)
     }
 
     fn put_raw(mut self, chunk: i64, ticks: own ChunkTicks) {
@@ -502,17 +539,19 @@ impl LevelTicks {
     /// Takes in the ticks of the chunk at `chunk`, packed, as it comes to be full,
     /// `addContainer`.
     pub fn add_container(mut self, chunk: i64, ticks: own ChunkTicks) {
+        self.settle()
         let first = ticks.peek()
         self.put_raw(chunk, ticks)
         if let t = first {
             self.note_next(chunk, t.trigger)
-        } else if self.next_tick.contains(chunk) {
-            self.next_tick_stale = true
+        } else if let at = self.next_tick.get(chunk) {
+            self.loosen(at)
         }
     }
 
     /// Takes out the ticks of the chunk at `chunk`, packed, as it unloads, `removeContainer`.
     pub fn remove_container(mut self, chunk: i64) -> ChunkTicks? {
+        self.settle()
         let gone = self.take_raw(chunk)
         _ = self.next_tick.remove(chunk)
         self.unstall(chunk)
@@ -561,16 +600,24 @@ impl LevelTicks {
     }
 
     pub fn schedule_in_chunk(mut self, chunk: i64, tick: ScheduledTick) -> bool {
-        let slot = self.ct_slot(chunk) else return false
+        return self.schedule_first(chunk, tick) != none
+    }
+
+    /// Like `schedule_in_chunk`, and whether `tick` is its chunk's first tick now, as the level's
+    /// table is told; `none` if its chunk isn't full.
+    pub fn schedule_first(mut self, chunk: i64, tick: ScheduledTick) -> bool? {
+        self.settle()
+        let slot = self.ct_slot(chunk) else return none
         let became_first = self.ct_list[slot].schedule(tick)
         if became_first {
             self.note_next(chunk, tick.trigger)
         }
-        return true
+        return some(became_first)
     }
 
     /// Schedules up to `count` ticks belonging to the same chunk `chunk` with a single container lookup.
     pub fn schedule_same_chunk(mut self, chunk: i64, ticks: [ScheduledTick; 7], count: usize) -> bool {
+        self.settle()
         let slot = self.ct_slot(chunk) else return false
         var first_trigger: i64? = none
         for i in 0..count {
@@ -589,8 +636,28 @@ impl LevelTicks {
 
     /// Schedules the ticks the chunk at `chunk` was saved with, as it comes to tick, at
     /// `game_time`, `unpack`: each due in as many ticks as it had left, its order -n up for its
-    /// n ticks, as they were saved.
+    /// n ticks, as they were saved. Each that's its first as it's scheduled is told under its own
+    /// position's chunk, as `scheduleUnchecked` tells `updateContainerScheduling`: a relocated
+    /// save's are in the chunk it was saved as (D1930), and wait in its container until another
+    /// tick of the container's own is due before them.
     pub fn unpack(mut self, chunk: i64, game_time: i64) {
+        self.settle()
+        var kept = List<ScheduledTick>()
+        self.unpack_firsts(chunk, game_time, false, mut kept)
+    }
+
+    /// `unpack` for a region's own queues, which tell each first under the container, so it's
+    /// lent whenever its first is due. Gives each first, to tell the level's table.
+    pub fn unpack_owned(mut self, chunk: i64, game_time: i64) -> List<ScheduledTick> {
+        self.settle()
+        var firsts = List<ScheduledTick>()
+        self.unpack_firsts(chunk, game_time, true, mut firsts)
+        return firsts
+    }
+
+    // Schedules the chunk at `chunk`'s saved ticks, telling each that's its first as it's
+    // scheduled: under the container and kept in `firsts` if `owned`, else under its own chunk.
+    fn unpack_firsts(mut self, chunk: i64, game_time: i64, owned: bool, firsts: mut List<ScheduledTick>) {
         let slot = self.ct_slot(chunk) else return
         let saved = self.ct_list[slot].pending.take() else return
         let need_index = not self.ct_list[slot].places_indexed
@@ -603,8 +670,14 @@ impl LevelTicks {
             let tick = ScheduledTick { kind: s.kind, x: s.x, y: s.y, z: s.z, trigger: game_time + i64(s.delay), priority: s.priority, sub: sub }
             sub += 1
             self.ct_list[slot].queue.push(tick)
-            if self.ct_list[slot].peek() == some(tick) {
+            if self.ct_list[slot].peek() != some(tick) {
+                continue
+            }
+            if owned {
                 self.note_next(chunk, tick.trigger)
+                firsts.push(tick)
+            } else {
+                self.note_tick_next(chunk, tick)
             }
         }
     }
@@ -636,7 +709,8 @@ impl LevelTicks {
 
     /// Takes out the ticks scheduled inside the box from `min` to `max`, `clearArea` (CAL-365):
     /// from each chunk it reaches, as `removeIf` takes them out of its queue, the time its first
-    /// is due told again where its first changed.
+    /// is due told again where its first changed, under the first's own chunk, or the chunk's key
+    /// taken out if it has none left.
     pub fn clear_area(mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
         let (x0, _, z0) = min
         let (x1, _, z1) = max
@@ -649,7 +723,41 @@ impl LevelTicks {
     }
 
     pub fn clear_area_in_chunk(mut self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32)) {
-        let slot = self.ct_slot(k) else return
+        self.settle()
+        let (changed, top) = self.clear_in(k, min, max)
+        if not changed {
+            return
+        }
+        match top {
+            some(t) => self.note_tick_next(k, t),
+            none => {
+                _ = self.next_tick.remove(k)
+                self.unstall(k)
+            },
+        }
+    }
+
+    /// `clear_area_in_chunk` for a region's own queues, which tell a new first under the
+    /// container. Gives whether its first changed, and its first then, to tell the level's table.
+    pub fn clear_owned(mut self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32)) -> (bool, ScheduledTick?) {
+        self.settle()
+        let (changed, top) = self.clear_in(k, min, max)
+        if changed {
+            match top {
+                some(t) => self.note_next(k, t.trigger),
+                none => {
+                    _ = self.next_tick.remove(k)
+                    self.unstall(k)
+                },
+            }
+        }
+        return (changed, top)
+    }
+
+    // Takes the ticks inside the box out of the chunk at `k`'s queue, giving whether its first
+    // changed and its first then.
+    fn clear_in(mut self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32)) -> (bool, ScheduledTick?) {
+        let slot = self.ct_slot(k) else return (false, none)
         let before = self.ct_list[slot].queue.peek()
         var marks = List<bool>()
         var gone = List<ScheduledTick>()
@@ -661,7 +769,7 @@ impl LevelTicks {
             }
         }
         if gone.is_empty() {
-            return
+            return (false, before)
         }
         self.ct_list[slot].queue.remove_marked(marks)
         for t in gone {
@@ -672,15 +780,7 @@ impl LevelTicks {
             }
         }
         let after = self.ct_list[slot].queue.peek()
-        if after != before {
-            match after {
-                some(t) => self.note_next(k, t.trigger),
-                none => {
-                    _ = self.next_tick.remove(k)
-                    self.unstall(k)
-                },
-            }
-        }
+        return (after != before, after)
     }
 
     /// `ticks`, as `ticks_in` gathered them, scheduled here moved by `dx`, `dy`, `dz`, each due
@@ -718,7 +818,7 @@ impl LevelTicks {
     }
 
     /// The time each chunk's first tick is due at, as last told, in the table's order, for the
-    /// rig's `ticks` probe.
+    /// rig's `ticks` probe. After `due_fast`, `settle` first, or the table is as it was before.
     pub fn next_ticks(self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         for (k, at) in self.next_tick {
@@ -748,6 +848,7 @@ impl LevelTicks {
     /// The chunks `collect` at `time` asks whether they tick, in no set order: those whose first
     /// tick is due by then.
     pub fn due(mut self, time: i64) -> List<i64> {
+        self.settle()
         var out = List<i64>()
         if self.next_tick.is_empty() or time < self.min_next {
             return out
@@ -777,9 +878,13 @@ impl LevelTicks {
     /// ticks avoid scanning `next_tick`. Non-ticking due chunks can be deferred via `defer_stalled`
     /// and re-checked only when chunk ticking membership changes (`recheck_stalled`).
     pub fn due_fast(mut self, time: i64, recheck_stalled: bool) -> List<i64> {
+        self.settle_before(some(time), |_k| none)
         var out = List<i64>()
         if self.next_tick.is_empty() {
             return out
+        }
+        if time >= self.loose_at {
+            self.sweep_at = some(time)
         }
         var seen = OpenHashSet<i64>()
         while let top = self.due_heap.peek() {
@@ -843,24 +948,27 @@ impl LevelTicks {
     /// `collectTicks` takes them, from the chunks of `ticking`, as vanilla's `tickCheck` has them
     /// tick. The rest wait.
     pub fn collect(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<ScheduledTick> {
-        return self.collect_with(time, max, ticking, false, |_k| false, |_k, tick| tick)
+        return self.collect_with(time, max, ticking, false, |_k| none, |_k, tick| tick)
     }
 
     /// Like `collect`, avoiding full `next_tick` scans when no due ticking chunks tie on
     /// `(priority, sub)`.
     pub fn collect_fast(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<ScheduledTick> {
-        return self.collect_with(time, max, ticking, true, |_k| false, |_k, tick| tick)
+        return self.collect_with(time, max, ticking, true, |_k| none, |_k, tick| tick)
     }
 
     /// Like `collect_fast`, each tick with the key of the chunk whose container held it. A saved
     /// tick's position can be in another chunk than its container (D1930).
     pub fn collect_fast_with_owner(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(i64, ScheduledTick)> {
-        return self.collect_with(time, max, ticking, true, |_k| false, |k, tick| (k, tick))
+        return self.collect_with(time, max, ticking, true, |_k| none, |k, tick| (k, tick))
     }
 
-    // `held` says whether a chunk with no container here has one elsewhere with a first tick: a
-    // `TickOrder`'s drain has only the containers lent to it, and the rest are their owners'.
-    fn collect_with<T>(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>, fast: bool, held: Fn(i64) -> bool, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
+    // `held` gives the time the first tick is due of a chunk with no container here and one
+    // elsewhere: a `TickOrder`'s drain has only the containers lent to it, and the rest are their
+    // owners'.
+    fn collect_with<T>(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>, fast: bool, held: Fn(i64) -> i64?, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
+        self.settle_before(some(time), held)
+        self.sweep_at = none
         var queue = PriorityQueue<Due>()
         self.sort_due(time, ticking, mut queue, fast, held)
         var run = List<T>()
@@ -894,7 +1002,7 @@ impl LevelTicks {
                 if next.trigger <= time and run.len() < max {
                     queue.push(Due { priority: next.priority, sub: next.sub, chunk: k })
                 } else {
-                    self.note_tick_next(next)
+                    self.note_tick_next(k, next)
                 }
             }
         }
@@ -902,7 +1010,7 @@ impl LevelTicks {
         for due in queue {
             if let slot = self.ct_slot(due.chunk) {
                 if let first = self.ct_list[slot].peek() {
-                    self.note_tick_next(first)
+                    self.note_tick_next(due.chunk, first)
                 }
             }
         }
@@ -912,12 +1020,18 @@ impl LevelTicks {
     // `sortContainersToTick`: each chunk whose first tick was due by `time` as last told is
     // taken out of the table if it has none, or if it's due and its chunk ticks, which puts it
     // in `queue`, in the order fastutil's iterator meets them as it takes them out; one whose
-    // first tick is later now is told so. One `held` elsewhere doesn't tick now, so it stays.
-    fn sort_due(mut self, time: i64, ticking: OpenHashSet<i64>, queue: mut PriorityQueue<Due>, fast: bool, held: Fn(i64) -> bool) {
+    // first tick is later now is told so, one `held` elsewhere too. One held whose first is due
+    // doesn't tick now, so it stays. Before `loose_at`, every key due has its chunk's first tick
+    // due too, so only those that tick change.
+    fn sort_due(mut self, time: i64, ticking: OpenHashSet<i64>, queue: mut PriorityQueue<Due>, fast: bool, held: Fn(i64) -> i64?) {
         if self.next_tick.is_empty() {
             return
         }
-        if fast and not self.next_tick_stale and not ticking.is_empty() {
+        let sweeping = time >= self.loose_at
+        if not sweeping and ticking.is_empty() {
+            return
+        }
+        if fast and not sweeping {
             var due_items = List<(i32, i64, i64)>()
             for k in ticking {
                 let at = self.next_tick.get(k) else continue
@@ -967,13 +1081,13 @@ impl LevelTicks {
         self.sort_queued.clear()
         self.sort_later.clear()
         var any_marked = false
-        var dead_remains = false
+        var loose = i64.MAX
         for (k, at) in self.next_tick {
             self.sort_keys.push(k)
             var mark = false
             var goes = false
             if at <= time {
-                if not self.next_tick_stale and not ticking.contains(k) {
+                if not sweeping and not ticking.contains(k) {
                     // Live non-ticking entries stay untouched in `next_tick`.
                 } else if let slot = self.ct_slot(k) {
                     if let first = self.ct_list[slot].peek() {
@@ -988,17 +1102,25 @@ impl LevelTicks {
                         mark = true
                         any_marked = true
                     }
-                } else if not held(k) {
+                } else if let first = held(k) {
+                    if first > time {
+                        self.sort_later.push((k, first))
+                    }
+                } else {
                     mark = true
                     any_marked = true
                 }
-            } else if self.ct_slot(k) == none and not held(k) {
-                dead_remains = true
+            } else if sweeping and at < loose and self.loose_key(k, at, held) {
+                loose = at
             }
             self.sort_marks.push(mark)
             self.sort_queued.push(goes)
         }
-        self.next_tick_stale = dead_remains
+        // A key due no earlier than its chunk's first now comes to be due before it only as a
+        // change loosens it.
+        if sweeping {
+            self.loose_at = loose
+        }
         // `setValue` moves no key, so it's the same done before the keys come out.
         for i in 0..self.sort_later.len() {
             let (k, at) = self.sort_later[i]
@@ -1018,6 +1140,22 @@ impl LevelTicks {
                 }
             }
         }
+    }
+
+    // Whether the key of `chunk`, told `at`, is due before any first tick under it: its container
+    // here, or `held` elsewhere, has none or a later one. `sortContainersToTick` then takes it out
+    // or tells it later, whether or not the chunk ticks.
+    fn loose_key(self, chunk: i64, at: i64, held: Fn(i64) -> i64?) -> bool {
+        var first: i64? = none
+        if let slot = self.ct_slot(chunk) {
+            if let t = self.ct_list[slot].peek() {
+                first = some(t.trigger)
+            }
+        } else {
+            first = held(chunk)
+        }
+        let due = first else return true
+        return due > at
     }
 }
 
@@ -1047,6 +1185,7 @@ pub struct TickTransfer {
 
 impl LevelTicks {
     pub fn separate(mut self) -> List<TickTransfer> {
+        self.settle()
         var transfers = List<TickTransfer>()
         while let ticks = self.ct_list.pop() {
             let chunk = self.ct_keys.pop()!
@@ -1113,6 +1252,11 @@ impl TickShard {
 /// The level-wide `nextTickForContainer` order survives ownership changes. Only ticking,
 /// due containers are lent to the level for the capped drain. In particular, rebuilding
 /// this table from the regions each tick would change ties between unpacked ticks.
+///
+/// The table is told what vanilla's is, in the level's order: `added`, `noted` and `forget`.
+/// Each owner's own table keys a container's first tick under the container, a relocated save's
+/// too (D1930), so the owner lends it whenever its first is due; the drain queues it only if its
+/// key here is due, as vanilla does, and gives it back otherwise.
 pub struct TickOrder {
     drain: LevelTicks
 }
@@ -1122,21 +1266,61 @@ impl TickOrder {
         return TickOrder { drain: LevelTicks.new() }
     }
 
-    /// Record a chunk after loading, scheduling or unpacking, in level input order.
-    pub fn track(mut self, chunk: i64, owner: LevelTicks) {
-        if let at = owner.next_tick.get(chunk) {
-            self.drain.next_tick.insert(chunk, at)
-        } else {
-            self.forget(chunk)
+    /// The container of `chunk` comes in with `first` its first tick, `addContainer`: the key of
+    /// the container for it, if it has one.
+    pub fn added(mut self, chunk: i64, first: ScheduledTick?) {
+        if let t = first {
+            self.drain.next_tick.insert(chunk, t.trigger)
+        } else if let at = self.drain.next_tick.get(chunk) {
+            self.drain.loosen(at)
         }
     }
 
+    /// `tick` is the container of `container`'s first tick now, as `updateContainerScheduling` is
+    /// told: under its own position's chunk, which for a relocated save's is another (D1930), and
+    /// the container's own key, if it has one, can then be due before its first.
+    pub fn noted(mut self, container: i64, tick: ScheduledTick) {
+        let chunk = ChunkPos { x: tick.x >> 4, z: tick.z >> 4 }.pack()
+        self.drain.next_tick.insert(chunk, tick.trigger)
+        if chunk != container {
+            self.drain.loosen(tick.trigger)
+            if let old = self.drain.next_tick.get(container) {
+                self.drain.loosen(old)
+            }
+        }
+    }
+
+    /// The key of `chunk` comes out, as `removeContainer` and `clearArea` take one out.
     pub fn forget(mut self, chunk: i64) {
         _ = self.drain.next_tick.remove(chunk)
     }
 
     pub fn from_level(ticks: own LevelTicks) -> TickOrder {
         return TickOrder { drain: ticks }
+    }
+
+    /// The owners were asked which chunks are due at `time`: from `loose_at` on, the drain then,
+    /// or the next change, goes over the whole table, chunks lent or not.
+    pub fn asked(mut self, time: i64) {
+        if time >= self.drain.loose_at and not self.drain.next_tick.is_empty() {
+            self.drain.sweep_at = some(time)
+        }
+    }
+
+    /// Does to the table what `sortContainersToTick` did at the time last `asked`, unless a drain
+    /// at `time` is next. `shards`, `chunks` and `slots` are as `collect` takes them.
+    pub fn settle(mut self, time: i64?, shards: List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>) {
+        if self.drain.sweep_at == none {
+            return
+        }
+        self.drain.settle_before(time, |k| held_first(shards, chunks, slots, k))
+        // Only the owners use due_fast.
+        self.drain.due_heap = PriorityQueue<DueChunk>()
+    }
+
+    /// The level's table, in its order: each chunk and the time last told for it.
+    pub fn next_ticks(self) -> List<(i64, i64)> {
+        return self.drain.next_ticks()
     }
 
     /// `chunks` has the owner of every chunk with a container, and `slots` each owner's place in
@@ -1164,12 +1348,14 @@ impl TickOrder {
                 active.insert(k)
             }
         }
+        // With none lent, what `sortContainersToTick` does to the table now is done at the next
+        // change or ask, `settle`.
         if active.is_empty() {
             return List<T>()
         }
         // A relocated save's tick position need not be in its container (D1930). A chunk not lent
         // keeps its place in the table, due or not, while its owner holds a tick in its queue.
-        let run = self.drain.collect_with(time, max, active, true, |k| holds_queued(shards, chunks, slots, k), emit)
+        let run = self.drain.collect_with(time, max, active, true, |k| held_first(shards, chunks, slots, k), emit)
         // Only the owners use due_fast. Their heaps get the new heads on return.
         self.drain.due_heap = PriorityQueue<DueChunk>()
         for i in 0..shards.len() {
@@ -1185,10 +1371,10 @@ impl TickOrder {
     }
 }
 
-// Whether the owner of the chunk at `chunk` holds it with a first tick.
-fn holds_queued(shards: List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, chunk: i64) -> bool {
-    let id = chunks.get(chunk) else return false
-    return shards[slots[id]].ticks.has_queued(chunk)
+// The time the first tick is due of the chunk at `chunk`, if its owner holds it with one.
+fn held_first(shards: List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, chunk: i64) -> i64? {
+    let id = chunks.get(chunk) else return none
+    return shards[slots[id]].ticks.first_due(chunk)
 }
 
 // A chunk due while it doesn't tick keeps its key in the drain's table through slow drains of
@@ -1209,8 +1395,10 @@ fn drain_keeps_held_chunks() {
             saved.push(SavedTick { kind: 1, x: cx * 16, y: 64, z: 0, delay: 5, priority: 0 })
         }
         shards[0].ticks.add_container(k, ChunkTicks.saved(saved))
-        shards[0].ticks.unpack(k, 0)
-        order.track(k, shards[0].ticks)
+        order.added(k, none)
+        for t in shards[0].ticks.unpack_owned(k, 0) {
+            order.noted(k, t)
+        }
         chunks.insert(k, 0)
         if cx != 2 {
             ticking.insert(k)
@@ -1219,16 +1407,18 @@ fn drain_keeps_held_chunks() {
     let stalled = ChunkPos { x: 2, z: 0 }.pack()
     let water = ScheduledTick { kind: 2, x: 32, y: 64, z: 0, trigger: 5, priority: 0, sub: 1 }
     for t in [water, ScheduledTick { kind: 2, x: 48, y: 64, z: 0, trigger: 50, priority: 0, sub: 2 }] {
-        assert(shards[0].ticks.schedule(t))
-        order.track(ChunkPos { x: t.x >> 4, z: 0 }.pack(), shards[0].ticks)
+        let k = ChunkPos { x: t.x >> 4, z: 0 }.pack()
+        assert(shards[0].ticks.schedule_first(k, t) == some(true))
+        order.noted(k, t)
     }
     // Tied saved ticks take the slow path with the later chunk's container at its owner.
     shards[0].prepare(5, false)
     assert(order.collect(mut shards, chunks, slots, 5, 10, ticking).len() == 2)
-    assert(not order.drain.next_tick_stale, "an owner's container counted as gone")
+    assert(order.drain.loose_at == i64.MAX, "an owner's container counted as gone")
     let next = ScheduledTick { kind: 1, x: 0, y: 65, z: 0, trigger: 6, priority: 0, sub: 3 }
-    assert(shards[0].ticks.schedule(next))
-    order.track(ChunkPos { x: 0, z: 0 }.pack(), shards[0].ticks)
+    let home = ChunkPos { x: 0, z: 0 }.pack()
+    assert(shards[0].ticks.schedule_first(home, next) == some(true))
+    order.noted(home, next)
     shards[0].prepare(6, false)
     assert(order.collect(mut shards, chunks, slots, 6, 10, ticking) == [(0u32, next)])
     assert(order.drain.next_tick.get(stalled) == some(5i64), "dropped the stalled chunk's key")
@@ -1261,22 +1451,23 @@ fn drain_drops_held_chunks_with_no_tick() {
     let tick = ScheduledTick { kind: 1, x: 0, y: 64, z: 0, trigger: 5, priority: 0, sub: 1 }
     let water = ScheduledTick { kind: 2, x: 16, y: 64, z: 0, trigger: 5, priority: 0, sub: 2 }
     for t in [tick, water] {
-        assert(shards[0].ticks.schedule(t))
-        order.track(ChunkPos { x: t.x >> 4, z: 0 }.pack(), shards[0].ticks)
+        let k = ChunkPos { x: t.x >> 4, z: 0 }.pack()
+        assert(shards[0].ticks.schedule_first(k, t) == some(true))
+        order.noted(k, t)
     }
     ticking.insert(ChunkPos { x: 0, z: 0 }.pack())
-    // As relocated ticks leave them (D1930): due keys of chunks with no first tick, the table stale.
+    // As relocated ticks leave them (D1930): due keys of chunks with no first tick, the table loose.
     for cx in [2, 3] {
         order.drain.next_tick.insert(ChunkPos { x: cx, z: 0 }.pack(), 4)
     }
-    order.drain.next_tick_stale = true
+    order.drain.loosen(4)
     shards[0].prepare(5, false)
     assert(order.collect(mut shards, chunks, slots, 5, 10, ticking) == [(0u32, tick)])
     assert(order.drain.next_tick.get(ChunkPos { x: 1, z: 0 }.pack()) == some(5i64), "dropped the stalled chunk's key")
     for cx in [2, 3] {
         assert(order.drain.next_tick.get(ChunkPos { x: cx, z: 0 }.pack()) == none, "kept a key with no first tick")
     }
-    assert(not order.drain.next_tick_stale, "stale with no dead key left")
+    assert(order.drain.loose_at == i64.MAX, "loose with no dead key left")
 }
 
 // A stalled chunk's heap entry, left out when the heap is compacted and when it moves to another

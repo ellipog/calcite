@@ -190,4 +190,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 `custom_data` の `"calcite:item"` はサーバーのものです：`registry_register` はコンポーネントでこれを設定するアイテムの定義を拒否し、`item_make` はこれを設定するコンポーネントを拒否します。
 
+## レシピの登録
+
+プラグインの読み込み時に `recipe_register` を呼び出します。同じキーのレシピがデータパックにもある場合はそちらが優先されます。プラグインのレシピを変更したらサーバーを再起動します。作業グリッドのレシピをプレイヤー専用にするには `player_only` を `true` にします。
+
 リファレンス（英語）：[レジストリ](../../../../../docs/plugins/api/registry.md)。

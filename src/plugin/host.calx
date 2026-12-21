@@ -13,16 +13,19 @@ import chat.component.{Component}
 import command.block_state.{parse_for_block}
 import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
+import java.base64.{decode as decode_texture}
+import plugin.directory_canonical.{parse_strict as parse_texture_json}
+import std.json.{Json}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{PROVIDER_TRADES}
@@ -52,14 +55,17 @@ import plugin.permissions.{Answer, PermissionProvider, valid_node}
 import plugin.abi_v1.{SCOPE_STORAGE}
 import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, field_fits, valid_console_line}
+import plugin.crafting.{RecipeReader}
 import plugin.registries.{Def, PluginRegistries, decode_fallback, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.wire.{Reader as WireReader}
+import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
+import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.chunk.{Chunk}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
-import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
+import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
@@ -72,11 +78,13 @@ import server.regions.{Owners}
 import server.users.{Profiles}
 import server.world_opens.{OpenRequest, WorldOpens}
 import storage.world_templates.{DELETE, ROLLBACK, SNAPSHOT, template_name}
-import std.bytes.{i32_le, u32_le, u64_le}
+import std.bytes.{i32_le, put_u32_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
 import std.thread.{sleep}
 import world.attributes.{broken}
+import world.inventory.{Inventory}
+import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
@@ -84,6 +92,7 @@ import world.strict_stack.{strict_error}
 import world.modes.{GameType}
 import world.brain.{BrainEdit}
 import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, brain_driven, goal_driven, queue_order, species_named}
+import worldgen.facts.{Facts}
 import world.states.{ExtraBlock, StateCodec}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
@@ -249,6 +258,7 @@ pub struct Registration {
     pub auth_claimed: bool = false
     pub local_identity_claimed: bool = false
     pub events: Map<u32, u32> = Map<u32, u32>()
+    recipe_reader: Box<RecipeReader>? = none
     pub custom: PluginRegistries
     pub hooks: Declarations
     next_subscription: u32 = 0
@@ -553,6 +563,10 @@ pub interface LentWorlds {
     }
     /// How many block states there are in world `dim`, vanilla's and any custom blocks'.
     fn states(self, dim: usize) -> u32
+    /// The block-state tables of the caller's live world, including custom states.
+    fn state_facts(self, dim: usize) -> Facts? {
+        return none
+    }
     fn loot_container(self, dim: usize, state: u32) -> bool
     fn block_entity(self, dim: usize, pos: BlockPos) -> Tag? {
         return none
@@ -628,6 +642,7 @@ pub enum PlayerChange {
     Membership(u64, String)
     Prefix(u64, String)
     PrefixLayer(u64, String)
+    Skin(u64, ProfileProperty?)
     Level(u64, i32?)
     Abilities(u64, Abilities)
     Heal(u64, f32)
@@ -693,6 +708,92 @@ pub struct InventoryChange {
     pub stack: Tag?
 }
 
+/// One inventory addition that the command's sender can acknowledge on the
+/// next command. Keep the existing immutable snapshot until the call commits.
+pub struct InventoryGrant {
+    pub player: u64
+    pub sequence: i64
+    pub before: Shared<List<PlayerItems>>
+    pub index: usize
+    pub changes: List<(usize, Tag)>
+    bytes: usize
+}
+
+// Never fall back to read_stack's registry-free bootstrap path for a reward.
+// Validate the entire list before considering space for any stack.
+fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32, all: Shared<List<PlayerItems>>, codecs: Shared<ItemCodecs>) -> InventoryGrant ! i32 {
+    if payload.is_empty() or payload.len() > 262144 { fail STATUS_BAD_ARGUMENT }
+    let ok(tag) = component_tag(payload) else fail STATUS_BAD_LAYOUT
+    let Tag.List(stacks) = tag else fail STATUS_BAD_ARGUMENT
+    if stacks.is_empty() or stacks.len() > 36 { fail STATUS_BAD_ARGUMENT }
+    var ready = List<Tag>()
+    var decoded = 0usize
+    for raw in stacks {
+        let Tag.Compound(fields) = raw else fail STATUS_BAD_ARGUMENT
+        if let count = fields.find("count") {
+            let Tag.Int(n) = count else fail STATUS_BAD_ARGUMENT
+            if n <= 0 { fail STATUS_BAD_ARGUMENT }
+        }
+        for (key, _) in fields {
+            if key != "id" and key != "count" and key != "components" { fail STATUS_BAD_ARGUMENT }
+        }
+        if let patch = fields.find("components") {
+            let Tag.Compound(parts) = patch else fail STATUS_BAD_ARGUMENT
+            for (key, _) in parts {
+                if codecs.value.wire_only(key) { fail STATUS_BAD_ARGUMENT }
+            }
+        }
+        var encoded = List<u8>()
+        if let err(_) = raw.write_any(mut encoded) { fail STATUS_BAD_ARGUMENT }
+        let (status, made) = read_stack(encoded, some(codecs.copy()))
+        if status != STATUS_OK { fail status }
+        let stack = made else fail STATUS_BAD_ARGUMENT
+        if strict_error(codecs.value, stack) != none { fail STATUS_BAD_ARGUMENT }
+        if let data = codecs.value.component(stack.copy(), String(CUSTOM_DATA)) {
+            if has_marker(data) { fail STATUS_BAD_ARGUMENT }
+        }
+        var normalized = List<u8>()
+        if let err(_) = stack.write_any(mut normalized) { fail STATUS_BAD_ARGUMENT }
+        decoded += normalized.len()
+        if decoded > EFFECT_BYTES { fail STATUS_BUDGET_EXCEEDED }
+        var at = 0usize
+        var quota = Accounter.new(2097152, MAX_DEPTH)
+        if let err(_) = read_any(normalized, mut at, mut quota) { fail STATUS_BAD_ARGUMENT }
+        ready.push(stack)
+    }
+    let index = all.value.position(|p| p.player == player) else fail STATUS_STALE_HANDLE
+    if all.value[index].slots.len() < 36 or selected >= 9 { fail STATUS_STALE_HANDLE }
+    // Use the real selected-slot and merge order. An empty equipment array
+    // rules out merging into the offhand, and creative overflow must fail too.
+    var bag = Inventory.empty()
+    for n in 0usize..36 {
+        bag.set_item_raw(n, all.value[index].slots[n].copy())
+    }
+    let who = Clicker { selected: i32.wrap(selected), infinite: false }
+    for stack in ready {
+        if add_item(mut bag, stack, codecs.value, who) != none { fail STATUS_DENIED }
+    }
+    var cost = payload.len()
+    var changes = List<(usize, Tag)>()
+    for n in 0usize..36 {
+        let now = bag.items[n] else continue
+        if let old = all.value[index].slots[n] {
+            if now.java_equals(old) { continue }
+            if not same_held_components(now, old) or count_of(some(now.copy())) <= count_of(some(old.copy())) {
+                fail STATUS_CONFLICT
+            }
+        }
+        if strict_error(codecs.value, now) != none { fail STATUS_BAD_ARGUMENT }
+        var bytes = List<u8>()
+        if let err(_) = now.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
+        cost += EFFECT_OVERHEAD + bytes.len()
+        if cost > EFFECT_BYTES { fail STATUS_BUDGET_EXCEEDED }
+        changes.push((n, now.copy()))
+    }
+    if changes.is_empty() { fail STATUS_DENIED }
+    return InventoryGrant { player: player, sequence: sequence, before: all.copy(), index: index, changes: changes, bytes: cost }
+}
+
 /// A menu is bound to one session and one loaded instance. Only display
 /// slots are editable. Neither the cursor nor the player's bag is part of it.
 pub struct VirtualMenu {
@@ -721,7 +822,15 @@ pub struct VirtualInventoryOpen {
     pub player: u64
     pub menu: String
     pub title: Component
+    pub retitle: bool = false
     pub slots: List<Tag?>
+}
+
+fn virtual_title(title: List<u8>, codecs: Shared<ItemCodecs>?) -> (Component, usize) ! i32 {
+    let (wire, bytes) = try checked_wire(title, codecs)
+    var reader = WireReader.new(wire)
+    let ok(component) = Component.read(mut reader) else fail STATUS_BAD_ARGUMENT
+    return (component, bytes)
 }
 
 // The stack `item` holds, as a plugin passes one: none for no bytes, else a compound in network
@@ -913,6 +1022,51 @@ pub fn parse_login_profile(bytes: List<u8>) -> (GameProfile, bool) ! i32 {
     return (GameProfile { id: uuid, name: name.copy(), properties: properties }, enter_config)
 }
 
+// Accept a profile texture property, never a URL for the server to fetch.
+// Preserve its exact bytes. Signature policy belongs to the receiving client.
+fn texture_property(bytes: List<u8>) -> ProfileProperty ! i32 {
+    if bytes.is_empty() or bytes.len() > 9216 { fail STATUS_BAD_ARGUMENT }
+    let ok(Tag.Compound(fields)) = component_tag(bytes) else fail STATUS_BAD_ARGUMENT
+    let Tag.Str(value) = fields.find("value") else fail STATUS_BAD_ARGUMENT
+    if value.is_empty() or value.len() > 8192 { fail STATUS_BAD_ARGUMENT }
+    var signature: String? = none
+    if let given = fields.find("signature") {
+        let Tag.Str(text) = given else fail STATUS_BAD_ARGUMENT
+        if text.is_empty() or text.len() > 1024 or decode_texture(text) == none { fail STATUS_BAD_ARGUMENT }
+        signature = some(text.copy())
+    }
+    if fields.len() != (if signature == none { 1usize } else { 2usize }) { fail STATUS_BAD_ARGUMENT }
+    let raw = decode_texture(value) else fail STATUS_BAD_ARGUMENT
+    let json_text = String.from_utf8(raw) else fail STATUS_BAD_ARGUMENT
+    let ok(Json.Object(payload)) = parse_texture_json(json_text) else fail STATUS_BAD_ARGUMENT
+    let Json.Object(textures) = payload.find(String("textures")) else fail STATUS_BAD_ARGUMENT
+    if not textures.contains(String("SKIN")) { fail STATUS_BAD_ARGUMENT }
+    for (kind, part) in textures {
+        if kind != "SKIN" and kind != "CAPE" and kind != "ELYTRA" { fail STATUS_BAD_ARGUMENT }
+        let url = (part.get(String("url")) ?? Json.Null).as_str() else fail STATUS_BAD_ARGUMENT
+        if not texture_url(url) { fail STATUS_BAD_ARGUMENT }
+        if let raw_metadata = part.get(String("metadata")) {
+            let Json.Object(metadata) = raw_metadata else fail STATUS_BAD_ARGUMENT
+            for (_, item) in metadata {
+                let Json.Str(_) = item else fail STATUS_BAD_ARGUMENT
+            }
+        }
+    }
+    return ProfileProperty { name: "textures", value: value.copy(), signature: signature }
+}
+
+fn texture_url(url: String) -> bool {
+    let https = "https://textures.minecraft.net/texture/"
+    let http = "http://textures.minecraft.net/texture/"
+    let start = if url.starts_with(https) { https.len() } else if url.starts_with(http) { http.len() } else { return false }
+    if url.len() < start + 40 or url.len() > start + 64 { return false }
+    for i in start..url.len() {
+        let b = url.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)) { return false }
+    }
+    return true
+}
+
 pub enum WorldChange {
     Size(f64, i32)
     Center(f64, f64)
@@ -969,6 +1123,7 @@ pub struct Effects {
     /// service made it: where among `players` it came, its plugin's load-order slot, the change.
     pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
+    pub grant: InventoryGrant? = none
     pub container_slots: List<(usize, Tag?)> = []
     pub virtual_inventories: List<VirtualInventoryOpen> = []
     pub invalidate: bool = false
@@ -1000,6 +1155,8 @@ pub struct Effects {
     pub blocks: List<BlockWrite> = List<BlockWrite>()
     pub terrain_requests: List<TerrainRequest> = []
     pub mines: List<MineRequest> = []
+    /// The restores the call queued, in call order (CAL-2537).
+    pub restores: List<RestoreRequest> = []
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -1016,6 +1173,44 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
         drops.push(stack)
     }
     return Tag.List(drops)
+}
+
+fn checked_result(tag: Tag, bindings: Bindings, depth: i32) -> Tag ! i32 {
+    let codecs = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
+    let Tag.Compound(raw) = tag else fail STATUS_BAD_ARGUMENT
+    if let Tag.Compound(patch) = raw.find("components") {
+        for (key, _) in patch {
+            if codecs.value.wire_only(key) { fail STATUS_BAD_ARGUMENT }
+        }
+    }
+    let stack = codecs.value.stack(tag, false) else fail STATUS_BAD_ARGUMENT
+    if strict_error(codecs.value, stack.copy()) != none or not stack.fits_depth(MAX_DEPTH - depth) or not codecs.value.fits_in_save(stack, depth) {
+        fail STATUS_BAD_ARGUMENT
+    }
+    if let data = codecs.value.component(stack.copy(), String(CUSTOM_DATA)) {
+        if has_marker(data) { fail STATUS_BAD_ARGUMENT }
+    }
+    return stack
+}
+
+// A single result edit covers every recipe output. Keep unmatched and
+// empty slots outside the editable set, even when several plugins run.
+fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
+    let Tag.Compound(original) = before else fail STATUS_BAD_LAYOUT
+    let Tag.Compound(edits) = tag else fail STATUS_BAD_ARGUMENT
+    if edits.len() != original.len() { fail STATUS_BAD_ARGUMENT }
+    var results = JavaHashMap<String, Tag>()
+    for (slot, previous) in original {
+        let proposed = edits.find(slot) else fail STATUS_BAD_ARGUMENT
+        if proposed.java_equals(previous) {
+            results.insert(slot.copy(), previous.copy())
+            continue
+        }
+        let stack = try checked_result(proposed, bindings, CONTAINER_STACK_DEPTH)
+        if count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
+        results.insert(slot.copy(), stack)
+    }
+    return Tag.Compound(results)
 }
 
 fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
@@ -1066,21 +1261,14 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
             // A no-op keeps the original. A changed craft can end up on the
             // ground, including a partial shift-click's overflow.
             if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
-            let codecs = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
-            let Tag.Compound(raw) = tag else fail STATUS_BAD_ARGUMENT
-            if let Tag.Compound(patch) = raw.find("components") {
-                for (key, _) in patch {
-                    if codecs.value.wire_only(key) { fail STATUS_BAD_ARGUMENT }
-                }
-            }
-            let stack = codecs.value.stack(tag, false) else fail STATUS_BAD_ARGUMENT
-            if strict_error(codecs.value, stack.copy()) != none or not stack.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) or not codecs.value.fits_in_save(stack, ENTITY_ITEM_DEPTH) {
-                fail STATUS_BAD_ARGUMENT
-            }
-            if let data = codecs.value.component(stack.copy(), String(CUSTOM_DATA)) {
-                if has_marker(data) { fail STATUS_BAD_ARGUMENT }
-            }
+            let stack = try checked_result(tag, bindings, ENTITY_ITEM_DEPTH)
             fields.insert(name.copy(), stack)
+        } else if call.event == EVENT_BREW and name == "results" {
+            let results = {
+                let before = fields.find(name) else fail STATUS_BAD_LAYOUT
+                try checked_brew(before, tag, bindings)
+            }
+            fields.insert(name.copy(), results)
         } else if info.ty == "list:item" {
             // An unchanged spill keeps its own spawn semantics, even when it
             // contains a broken tool that cannot be spawned as a replacement.
@@ -1088,6 +1276,31 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
             fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
         } else {
             if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
+            if call.event == EVENT_PLAYER_USE_ITEM {
+                if name == "cooldown_ticks" {
+                    let Tag.Int(n) = tag else fail STATUS_BAD_ARGUMENT
+                    if n < 0 or n > 72000 { fail STATUS_BAD_ARGUMENT }
+                } else if name == "handled" {
+                    let Tag.Byte(flag) = tag else fail STATUS_BAD_ARGUMENT
+                    if flag != 0 and flag != 1 { fail STATUS_BAD_ARGUMENT }
+                }
+            }
+            if call.event == EVENT_BREW_START {
+                // A brewing stand sends both clocks in signed shorts.
+                let Tag.Int(ticks) = tag else fail STATUS_BAD_ARGUMENT
+                if ticks < 1 or ticks > 32767 { fail STATUS_BAD_ARGUMENT }
+            }
+            if call.event == EVENT_EFFECT_APPLY {
+                let Tag.Int(number) = tag else fail STATUS_BAD_ARGUMENT
+                if name == "duration" or name == "flags" {
+                    if let Tag.Byte(instant) = fields.find("instant") {
+                        if instant != 0 { fail STATUS_DENIED }
+                    }
+                }
+                if name == "duration" and number != -1 and number < 1 { fail STATUS_BAD_ARGUMENT }
+                if name == "flags" and (number < 0 or number > 7) { fail STATUS_BAD_ARGUMENT }
+                if name == "amplifier" and (number < 0 or number > 255) { fail STATUS_BAD_ARGUMENT }
+            }
             if call.event == EVENT_PLAYER_RESPAWN {
                 if name == "world" {
                     let Tag.Long(raw) = tag else fail STATUS_BAD_ARGUMENT
@@ -1168,6 +1381,8 @@ pub struct OnlinePlayer {
     pub name: String
     pub locale: String = String()
     pub prefix: Tag? = none
+    pub skin: Shared<ProfileProperty>? = none
+    pub skin_full: bool = false
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
     // Only the quit callback sees this session. It can still change saved state.
@@ -1305,6 +1520,9 @@ pub struct Bindings {
     pub pending_views: Set<i64> = Set<i64>()
     // Only the plugin owning this top-level call can spend its queue budget.
     pub mining: (String, usize)? = none
+    // How many more restores the plugin owning this top-level call may queue, none where it may
+    // queue none (CAL-2537).
+    pub restoring: (String, usize)? = none
     pub secondary_break: bool = false
     pub bans: BanFrame? = none
     pub world_borders: Shared<Map<u64, WorldBorderState>>? = none
@@ -1395,6 +1613,7 @@ pub struct Bindings {
     pub event: EventCall? = none
     /// The online players' own inventories, in a call that may read and change them.
     pub inventories: Shared<List<PlayerItems>>? = none
+    pub grant_command: (u32, i64)? = none
     /// The item codecs, once the world has its registries.
     pub items: Shared<ItemCodecs>? = none
     /// The address of the loader's `ServiceHost`, which serves data, config, permissions,
@@ -1599,6 +1818,7 @@ impl Bindings {
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
     last_mine_request: i64 = 0
+    last_restore_request: i64 = 0
     id: String = String()
     bindings: Bindings? = none
     storage: (u64, StorageFiles)? = none
@@ -2622,6 +2842,26 @@ impl CoreHost {
         return if inventory == handle { some(slots) } else { none }
     }
 
+    // Only the player's region command can issue a grant. Suggestions, services,
+    // event handlers and other players sharing the region have no such context.
+    fn grant_access(self, player: AbiHandle) -> (i64, u32) ! i32 {
+        let p = try self.local_player(player, true)
+        if p.departing { fail STATUS_STALE_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        var last: i64? = none
+        if let b = s.value.bindings {
+            if let (owner, sequence) = b.grant_command {
+                if b.plugin == owner and b.region_player == player.raw and not b.lent and not b.serving and
+                    b.subject == none and b.mob == none and b.event == none {
+                    last = some(sequence)
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let number = last else fail STATUS_DENIED
+        return (number, p.selected_slot)
+    }
+
     fn menu_grant(self) -> (u32, u64, i64)? {
         let s = unsafe { state_at(self.state) }
         var grant: (u32, u64, i64)? = none
@@ -3532,15 +3772,50 @@ fn terrain_destination(b: Bindings, world: AbiHandle, x: i32, z: i32) -> (dyn Le
     return (levels, dim)
 }
 
+// Promote before subtracting. Check each side before multiplying so even a
+// box spanning the entire signed coordinate range cannot overflow.
+fn block_dimensions(box: BlockBox) -> (i32, i32, i32)? {
+    let dx = i64(box.max_x) - i64(box.min_x) + 1
+    let dy = i64(box.max_y) - i64(box.min_y) + 1
+    let dz = i64(box.max_z) - i64(box.min_z) + 1
+    if dx <= 0 or dy <= 0 or dz <= 0 or dx > MAX_BLOCKS_READ or dy > MAX_BLOCKS_READ or dz > MAX_BLOCKS_READ { return none }
+    if dx * dy * dz > MAX_BLOCKS_READ { return none }
+    return some((i32.wrap(dx), i32.wrap(dy), i32.wrap(dz)))
+}
+
+fn clipboard_facts(b: Bindings) -> Facts? {
+    if b.subject != none or b.region == 0 { return none }
+    let worlds = b.worlds else return none
+    let dim = world_slot(worlds.value, AbiHandle { raw: b.region_world }) else return none
+    let levels = b.levels else return none
+    return levels.state_facts(dim)
+}
+
+// The state `text` names as `block_state_resolve` reads it, all of it, none where it doesn't read
+// (CAL-2537).
+fn state_of(codec: StateCodec, text: String) -> u32? {
+    var r = Reader.new(text)
+    if r.can_read() and r.peek() == '#' { return none }
+    let ok(parsed) = parse_for_block(mut r, codec, false) else return none
+    if r.can_read() { return none }
+    return some(parsed.state)
+}
+
+// A restore plan's stack as `ItemStack.CODEC` writes it back, none where it doesn't read whole or
+// wouldn't fit in a dropped item (CAL-2537).
+fn plan_stack(codecs: ItemCodecs, stack: Tag) -> Tag? {
+    let normal = codecs.stack(stack, false) else return none
+    if not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
+    return some(normal)
+}
+
 fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if b.subject != none { return STATUS_WRONG_PHASE }
     if b.blocks == none and b.levels == none { return STATUS_UNSUPPORTED }
     let worlds = b.worlds.copy() else return STATUS_WRONG_PHASE
     let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
     if b.region == 0 or world.raw != b.region_world { return STATUS_OUT_OF_REGION }
-    if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return STATUS_BAD_ARGUMENT }
-    let (dx, dy, dz) = (i64(box.max_x) - i64(box.min_x) + 1, i64(box.max_y) - i64(box.min_y) + 1, i64(box.max_z) - i64(box.min_z) + 1)
-    if dx > MAX_BLOCKS_READ or dy > MAX_BLOCKS_READ or dz > MAX_BLOCKS_READ or dx * dy * dz > MAX_BLOCKS_READ { return STATUS_BAD_ARGUMENT }
+    if block_dimensions(box) == none { return STATUS_BAD_ARGUMENT }
     let owners = b.owners.copy() else return STATUS_WRONG_PHASE
     for cx in box.min_x >> 4..=box.max_x >> 4 {
         for cz in box.min_z >> 4..=box.max_z >> 4 {
@@ -3870,8 +4145,10 @@ impl HostV1 for CoreHost {
             unsafe { _ = s.into_ptr() }
             return read
         }
-        if not s.value.reserve(item.len()) { return exhausted(s) }
         var e = s.value.changes()
+        let conflict = if let pending = e.value.grant { pending.player == player } else { false }
+        if conflict { return leave(s, e, STATUS_CONFLICT) }
+        if not s.value.reserve(item.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
         return leave(s, e, STATUS_OK)
     }
@@ -3891,9 +4168,7 @@ impl HostV1 for CoreHost {
             "minecraft:hopper" => 5,
             _ => return STATUS_UNSUPPORTED,
         }
-        let (wire, bytes) = match checked_wire(title, self.item_codecs()) { ok(v) => v, err(e) => return e }
-        var reader = WireReader.new(wire)
-        let ok(component) = Component.read(mut reader) else return STATUS_BAD_ARGUMENT
+        let (component, bytes) = match virtual_title(title, self.item_codecs()) { ok(v) => v, err(e) => return e }
         var s = unsafe { state_at(self.state) }
         if let event = s.value.event() {
             if event.event == EVENT_CONTAINER_OPEN or event.event == EVENT_CONTAINER_CLOSE {
@@ -3910,6 +4185,32 @@ impl HostV1 for CoreHost {
         let creator = if let b = s.value.bindings { b.menu_owner } else { none }
         let uuid = ProfileId { most: i64.wrap(p.info.uuid_most), least: i64.wrap(p.info.uuid_least) }
         e.value.virtual_inventories.push(VirtualInventoryOpen { handle: out, player: player.raw, menu: name, title: component, slots: slots, creator: creator, uuid: uuid })
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn player_grant_sequence(mut self, ctx: CtxToken, player: AbiHandle, out: mut i64) -> i32 {
+        let current = match self.grant_access(player) { ok(pair) => pair.0, err(e) => return e }
+        out = current
+        return STATUS_OK
+    }
+
+    fn player_grant_items(mut self, ctx: CtxToken, player: AbiHandle, sequence: i64, items: List<u8>) -> i32 {
+        let (last, selected) = match self.grant_access(player) { ok(pair) => pair, err(e) => return e }
+        if sequence <= 0 { return STATUS_BAD_ARGUMENT }
+        if sequence - 1 != last { return STATUS_CONFLICT }
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
+            return leave(s, e, STATUS_CONFLICT)
+        }
+        let bound: (Shared<List<PlayerItems>>?, Shared<ItemCodecs>?) = if let b = s.value.bindings { (b.inventories.copy(), b.items.copy()) } else { (none, none) }
+        let (some(all), some(codecs)) = bound else return leave(s, e, STATUS_WRONG_PHASE)
+        let plan = match inventory_grant(player.raw, sequence, items, selected, all, codecs) {
+            ok(g) => g,
+            err(status) => return leave(s, e, status),
+        }
+        if not s.value.reserve(plan.bytes) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.grant = some(plan)
         return leave(s, e, STATUS_OK)
     }
 
@@ -3937,6 +4238,37 @@ impl HostV1 for CoreHost {
 
     fn inventory_edit_virtual(mut self, ctx: CtxToken, player: AbiHandle, view: i64, out: mut AbiHandle) -> i32 {
         return self.queue_menu_change(player, view, VirtualMenuOp.Edit, mut out)
+    }
+
+    fn inventory_set_virtual_title(mut self, ctx: CtxToken, inventory: AbiHandle, title: List<u8>) -> i32 {
+        let (owner, epoch, _) = self.menu_grant() else return STATUS_DENIED
+        if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
+        let (index, _, _) = self.virtual_inventory(inventory) else return STATUS_STALE_HANDLE
+        let codecs = self.item_codecs()
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        if e.value.virtual_inventories[index].op != VirtualMenuOp.Edit { return leave(s, e, STATUS_DENIED) }
+        let view = e.value.virtual_inventories[index].tracked else return leave(s, e, STATUS_STALE_HANDLE)
+        if view.owner != owner or view.epoch != epoch { return leave(s, e, STATUS_DENIED) }
+        // Only generic chests have rows of nine. Recreating an anvil can discard text.
+        var status = STATUS_OK
+        if view.size < 9 or view.size > 54 or view.size % 9 != 0 {
+            status = STATUS_UNSUPPORTED
+        } else {
+            match virtual_title(title, codecs) {
+                err(code) => status = code,
+                ok((component, bytes)) => {
+                    if s.value.reserve(bytes) {
+                        e.value.virtual_inventories[index].title = component
+                        e.value.virtual_inventories[index].retitle = true
+                    } else {
+                        status = STATUS_BUDGET_EXCEEDED
+                    }
+                },
+            }
+        }
+        if status != STATUS_OK { e.value.virtual_inventories[index].failed = true }
+        return leave(s, e, status)
     }
 
     fn inventory_close_virtual(mut self, ctx: CtxToken, player: AbiHandle, view: i64) -> i32 {
@@ -4192,6 +4524,29 @@ impl HostV1 for CoreHost {
         let prefix = p.prefix ?? Tag.Str(String())
         if let err(_) = prefix.write_any(mut out) { return STATUS_INTERNAL }
         return STATUS_OK
+    }
+
+    fn player_skin(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        var fields = JavaHashMap<String, Tag>()
+        if let skin = p.skin {
+            fields.insert(String("value"), Tag.Str(skin.value.value.copy()))
+            if let signature = skin.value.signature { fields.insert(String("signature"), Tag.Str(signature.copy())) }
+        }
+        if let err(_) = Tag.Compound(fields).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn player_set_skin(mut self, ctx: CtxToken, player: AbiHandle, skin: List<u8>) -> i32 {
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        if p.skin_full { return STATUS_BAD_ARGUMENT }
+        let ok(property) = texture_property(skin) else return STATUS_BAD_ARGUMENT
+        return self.queue_player(PlayerChange.Skin(player.raw, some(property)), skin.len(), some(player))
+    }
+
+    fn player_reset_skin(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        return self.queue_player(PlayerChange.Skin(player.raw, none), 0, some(player))
     }
 
     fn player_set_prefix_layer(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
@@ -4915,6 +5270,64 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    // A region call's plan to put blocks, dropped items and player slots back (CAL-2537), read and
+    // checked here, kept until the call returns and queued then if it succeeded. Its blocks must
+    // be ones the call could set. The network compares the plan with the world as the next tick
+    // starts and tells only this plugin how it went.
+    fn world_restore(mut self, ctx: CtxToken, world: AbiHandle, plan: List<u8>, out: mut i64) -> i32 {
+        if self.has_capability(ctx, CAP_ACTION_AUDIT) == 0 { return STATUS_MISSING_CAPABILITY }
+        if plan.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let fields = match generation_nbt(plan.copy()) {
+            ok(v) => v,
+            err(status) => return status,
+        }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        var st = unsafe { state_at(self.state) }
+        let (states, _) = st.value.block_states(ctx)
+        unsafe { _ = st.into_ptr() }
+        let parsed = match read_plan(fields, |text: String| state_of(states, text), |stack: Tag| plan_stack(codecs.value, stack)) {
+            ok(p) => p,
+            err(status) => return status,
+        }
+        if creates_items(parsed) { return STATUS_CONFLICT }
+        var s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_UNSUPPORTED
+        }
+        var status = STATUS_OK
+        if b.mob != none or b.subject != none { status = STATUS_WRONG_PHASE }
+        else if let worlds = b.worlds {
+            if world_slot(worlds.value, world) == none { status = STATUS_STALE_HANDLE }
+            else if b.region == 0 or world.raw != b.region_world { status = STATUS_OUT_OF_REGION }
+        } else { status = STATUS_WRONG_PHASE }
+        for block in parsed.blocks {
+            if status != STATUS_OK { break }
+            let at = BlockBox { min_x: block.pos.x, min_y: block.pos.y, min_z: block.pos.z, max_x: block.pos.x, max_y: block.pos.y, max_z: block.pos.z }
+            // A chunk that isn't full now may be by the time it runs, which then finds it or not.
+            let found = write_status(b, world, at, [block.expect, block.state])
+            if found != STATUS_NOT_FOUND { status = found }
+        }
+        // Only the plugin whose top-level call this is spends its queue.
+        var left = 0usize
+        if let (owner, room) = b.restoring {
+            if owner == s.value.id and not b.lent and not b.serving { left = room }
+            else if status == STATUS_OK { status = STATUS_WRONG_PHASE }
+        } else if status == STATUS_OK { status = STATUS_WRONG_PHASE }
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        var e = s.value.changes()
+        if e.value.restores.len() >= left or s.value.last_restore_request == 9223372036854775807 or not s.value.reserve(plan.len() + 64) {
+            return leave(s, e, STATUS_BUDGET_EXCEEDED)
+        }
+        s.value.last_restore_request += 1
+        out = s.value.last_restore_request
+        e.value.restores.push(RestoreRequest { world: world.raw, request: out, plan: parsed })
+        return leave(s, e, STATUS_OK)
+    }
+
     // Region calls read blocks in their own region, from the level as it is while the call runs:
     // a `mob_ai` call its mob's, another its world's (CAL-1832, CAL-2200). Not what the call set,
     // which waits until it returns. A chunk that isn't full reads as `not_found`.
@@ -5043,12 +5456,47 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    // The coordinates describe the input shape only. Walk the output in
+    // blocks_write order and undo the turn and reflection to find the input.
+    // Transform the state in the forward order used by StructureTemplate.
+    fn blocks_transform(mut self, ctx: CtxToken, box: BlockBox, states: List<u8>, mirror: u32, rotation: u32, out: mut List<u8>) -> i32 {
+        let (dx, dy, dz) = block_dimensions(box) else return STATUS_BAD_ARGUMENT
+        if states.len() != usize.wrap(dx * dy * dz) * 4 or mirror > 2 or rotation > 3 { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let facts = if let b = s.value.bindings { clipboard_facts(b) } else { none }
+        unsafe { _ = s.into_ptr() }
+        let f = facts else return STATUS_WRONG_PHASE
+        let known = f.codec.total()
+        let count = states.len() / 4
+        for i in 0..count {
+            if u32_le(states, 4 * i) >= known { return STATUS_BAD_ARGUMENT }
+        }
+        let (width, depth) = if rotation % 2 == 0 { (dx, dz) } else { (dz, dx) }
+        out.clear()
+        out.reserve(states.len())
+        for y in 0..dy {
+            for z in 0..depth {
+                for x in 0..width {
+                    let (mx, mz) = match rotation {
+                        BLOCK_ROTATION_CLOCKWISE_90 => (z, dz - 1 - x),
+                        BLOCK_ROTATION_CLOCKWISE_180 => (dx - 1 - x, dz - 1 - z),
+                        BLOCK_ROTATION_COUNTERCLOCKWISE_90 => (dx - 1 - z, x),
+                        _ => (x, z),
+                    }
+                    let sx = if mirror == BLOCK_MIRROR_FRONT_BACK { dx - 1 - mx } else { mx }
+                    let sz = if mirror == BLOCK_MIRROR_LEFT_RIGHT { dz - 1 - mz } else { mz }
+                    let state = u32_le(states, usize.wrap((y * dz + sz) * dx + sx) * 4)
+                    put_u32_le(mut out, f.rotate(f.mirror(state, i32.wrap(mirror)), i32.wrap(rotation)))
+                }
+            }
+        }
+        return STATUS_OK
+    }
+
     // A box's blocks are set as `block_set` sets each, in Y, then Z, then X order.
     fn blocks_write(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, states: List<u8>, flags: u32) -> i32 {
-        if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return STATUS_BAD_ARGUMENT }
-        let (dx, dy, dz) = (i64(box.max_x) - i64(box.min_x) + 1, i64(box.max_y) - i64(box.min_y) + 1, i64(box.max_z) - i64(box.min_z) + 1)
-        if dx > MAX_BLOCKS_READ or dy > MAX_BLOCKS_READ or dz > MAX_BLOCKS_READ or dx * dy * dz > MAX_BLOCKS_READ { return STATUS_BAD_ARGUMENT }
-        if i64.wrap(states.len()) != dx * dy * dz * 4 { return STATUS_BAD_ARGUMENT }
+        let (dx, dy, dz) = block_dimensions(box) else return STATUS_BAD_ARGUMENT
+        if states.len() != usize.wrap(dx * dy * dz) * 4 { return STATUS_BAD_ARGUMENT }
         var each = List<u32>()
         each.reserve(states.len() / 4)
         var at: usize = 0
@@ -5618,6 +6066,23 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn recipe_register(mut self, ctx: CtxToken, name: String, definition: String) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let need = s.value.id.len() + name.len() * 2 + definition.len() + 8192
+        if not s.value.reserve(need) { return exhausted(s) }
+        var e = s.value.registration()
+        let plugin = s.value.bindings!.plugin
+        let checking = s.value.bindings!.check_reload
+        let status = if let reg = mut e.value.load {
+            var reader = reg.recipe_reader.take() ?? Box(RecipeReader.new())
+            reg.custom.bind_recipe_items(mut reader.value, plugin)
+            let registered = reg.custom.crafting.add(reader.value, plugin, s.value.id, name, definition, checking)
+            reg.recipe_reader = some(reader)
+            registered
+        } else { panic("no load") }
+        return leave_registration(s, e, status)
+    }
+
     fn registry_register(mut self, ctx: CtxToken, registry: u32, name: String, definition: List<u8>, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
         let need = s.value.id.len() + name.len() * 2 + definition.len()
@@ -5675,7 +6140,8 @@ impl HostV1 for CoreHost {
         if event == EVENT_PLAYER_BREAK_CHECK and priority < PRIORITY_OBSERVE and self.has_capability(ctx, CAP_PROTECT_MINING) == 0 {
             return STATUS_MISSING_CAPABILITY
         }
-        if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED {
+        if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED or
+            event == EVENT_WORLD_RESTORE_RESULT {
             // Observers also receive the full record.
             if self.has_capability(ctx, CAP_ACTION_AUDIT) == 0 { return STATUS_MISSING_CAPABILITY }
         }
@@ -5918,6 +6384,20 @@ impl HostV1 for CoreHost {
             status = if net.kind == CALL_KIND_PACKET { STATUS_WRONG_PHASE } else { e.value.actions.remap_with(s.value.bindings!.custom.value.server_remap, registry, mapping) }
         }
         return leave(s, e, status)
+    }
+
+    fn custom_payload_channel(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        var found: String? = none
+        if let b = s.value.bindings {
+            if ctx.scope() == SCOPE_NET and b.net.connection != 0 and b.net.kind == CALL_KIND_MESSAGE and not b.lent and not b.serving {
+                found = b.hooks.value.message_channel(b.plugin, b.net.state, b.net.target)
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let name = found else return STATUS_WRONG_PHASE
+        out.push_str(name)
+        return STATUS_OK
     }
 
     fn custom_payload_send(mut self, ctx: CtxToken, connection: AbiHandle, channel: String, payload: List<u8>) -> i32 {
@@ -6953,6 +7433,15 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_sql(token, sql, params, callback, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_udp_listen(mut self, ctx: CtxToken, address: String, callback: u32, out: mut AbiHandle) -> i32 {
+        if self.sensing() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_udp_listen(token, address, callback, mut out)
         unsafe { _ = h.into_ptr() }
         return status
     }

@@ -161,6 +161,8 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 
 ## Events
 
+A client can send `"player_use_item"` for either hand, including after a block or entity interaction passes. It does not guarantee the player aimed at air. Check `hand`, `item` and `sneaking`. For a custom action set `handled` to true and optionally set `cooldown_ticks` (0 to 72000). This keeps the stack and uses its normal cooldown group. Cancellation takes priority and starts no cooldown. An empty hand, a spectator or a stack already on cooldown sends no event.
+
 `"player_swing"` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. `"player_slot_change"` can reject a different hotbar slot; the server resends the old slot and keeps any item use running.
 
 `"falling_block_land"` reports placement or an item drop at landing. Read the falling entity during the handler. `"resource_pack_status"` reports the pack UUID and the client-reported action. In configuration it supplies a connection in net scope; in play it supplies a player in region scope. A plugin that handles both can use a raw `u64` context token and branch on the field present.
@@ -204,6 +206,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"command_preprocess"` | yes | `player`, `command`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | yes | `player`, `entity`, `hand` |
+| `"player_use_item"` | yes | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 
 A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"player_join"`, never both. `how` says whether they were kept in play, sent through configuration again, or sent away by a transfer and came back. Nobody is told they joined, so there's no message.
 
@@ -240,14 +243,18 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 | `"block_break_check"` | yes | `player`, `record` |
 | `"block_break_committed"` | no | `player`, `record` |
 | `"item_pickup_committed"` | no | `player`, `record` |
+| `"world_restore_result"` | no | `request`, `world`, `record` |
 | `"item_consumed"` | yes | `player`, `item` |
 | `"inventory_click"` | yes | `player`, `inventory`, `slot`, `button`, `action` |
 | `"virtual_menu"` | no | `uuid`, `view`, `key`, `phase`, `size`, `player`, `slot`, `button`, `action`, `carried`, `inventory` |
 | `"container_open"` | yes | `player`, `pos`, `inventory` |
 | `"container_close"` | no | `player`, `inventory` |
-| `"craft_item"` | yes | `player`, `recipe`, `result`* |
+| `"craft_item"` | yes | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
+| `"player_crafted"` | no | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 
-`"craft_item"` runs after `"inventory_click"` when a player can take a result from the inventory grid or a crafting table. A preview or a click that takes nothing fires no event. A shift-click or Ctrl+Q offers each batch in order. `recipe` holds the recipe ID. Editing `result` changes what the player receives without changing the ingredients or their remainders. Explicit throws then go through `"item_drop"`. Cancelling any batch or throw, replacing the menu, or writing to the player's inventory discards the whole staged click. The handler's own writes stand.
+`"craft_item"` runs after `"inventory_click"` when a player can take a result from the inventory grid or a crafting table. A preview or a click that takes nothing fires no event. A shift-click or Ctrl+Q offers each batch in order. `recipe` holds the recipe ID. Editing `result` changes what the player receives without changing the ingredients or their remainders. Explicit throws then go through `"item_drop"`. Cancelling any batch or throw, replacing the menu, or writing to the player's inventory discards the whole staged click. The handler's own writes stand. During a shift-click the server checks whether the last approved output would still fit when the displayed stack no longer fits. Each batch still requires a separate decision.
+
+Use `"player_crafted"` to count successful crafts. It reports each batch in order after the full click commits, including any drop checks. If the second batch is vetoed, neither batch is reported. Fields are read-only. `batch` starts at 1 and `batches` is the total for this click. `result` includes edits from `"craft_item"` and precedes map processing and drop edits. It does not guarantee that the stack reached the inventory.
 
 `"item_pickup"` runs when a player can collect at least one item. `item` is the full stack offered. Cancelling leaves it on the ground for another attempt. Inventory edits apply before the transfer, so even an allowed attempt can move fewer items or none. If a handler queues removal of the entity, it should cancel the pickup too.
 
@@ -260,6 +267,8 @@ All three events have a `player` and an immutable NBT compound `record`. Handler
 * Each record contains `schema` (Int 1), session-local `op` (Long), `actor` (UUID string), `name`, `world` (dimension ID), `tick` and `time` (Unix milliseconds). Only committed records have `sequence`, a session-local counter shared by removals and pickups. A skipped or oversized notification can leave a gap. A sequence alone cannot prove complete history.
 * Break records share `op`, `origin` and `secondary` with the ordinary mining check. They include `pos` (three integers), `before` (block state) and, if present, `before_entity`. A check sees the block before loot is unpacked. `"block_break_committed"` describes the removal, including `after` and optional `after_entity`. Its `spills` list links a container `slot` to a spawned item’s `uuid` and `stack`. `complete` covers only the traced container contents at spawn. It excludes the block’s own drop, neighboring blocks and later merges.
 * `"item_pickup_committed"` fires only when the inventory gains items. It includes the dropped entity’s `uuid`, offered `stack`, actual `gained` count, `remaining` count on the ground and changed `slots`. Each row has the player menu `slot`, optional `before` and `after`. Creative overflow can remove a drop without adding anything.
+
+API 1.5 adds `"world_restore_result"`, the outcome of a `world_restore` call. It fires in the global instance of the plugin that made the call, and only there, with the call's `request` number, the `world` handle and an NBT compound `record`. Subscribing needs `action_audit`. [Restoring changes](worlds-and-blocks.md#restoring-changes) describes the plan and the record.
 
 Use `"player_break_check"` to protect a block before removal, including a break requested by a plugin. The initial hit may already have triggered a block effect. A handler can query, log or cancel. Once a handler vetoes removal, a later handler cannot undo that veto.
 
@@ -302,11 +311,24 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"entity_damage"` | yes | `entity`, `source`, `attacker`, `amount`*, `knockback`* |
 | `"entity_death"` | no | `entity`, `killer`, `weapon`, `drops`*, `xp`* |
 | `"entity_heal"` | yes | `entity`, `amount`*, `reason` |
-| `"effect_apply"` | yes | `entity`, `effect`, `duration`*, `amplifier`* |
+| `"effect_apply"` | yes | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`, `potion`, `source_uuid`, `flags`*, `current_duration`, `current_amplifier`, `current_flags`, `cloud_uuid` |
+| `"player_effect_removed"` | no | `player`, `effect`, `active_again` |
 | `"projectile_hit"` | yes | `projectile`, `entity`, `pos` |
 | `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | yes | `entity`, `target`* |
 | `"portal_use"` | yes | `entity`, `from`, `to`* |
+
+`"effect_apply"` runs once per effect and target for consumed items, splash potions, area effect clouds (including lingering potions) and tipped arrows hitting players or mobs. `cause` is `drink`, `consume`, `splash`, `cloud` or `arrow`. `potion` distinguishes `minecraft:swiftness`, `minecraft:long_swiftness` and `minecraft:strong_swiftness` even though all give speed. A custom mixture may have no base potion. For `cloud` doses, `cloud_uuid` identifies the cloud and `source_uuid` identifies its owner when known. If a bonus should apply only once per cloud, track the cloud, target and effect together. Two clouds can have the same owner.
+
+`"player_effect_removed"` A player receives a removal when the last layer expires, a command clears the effect, or an item removes it. The next plugin barrier delivers this read-only notification in packet order. A promoted hidden layer remains active. Silent death resets and disconnects do not send a removal. Check `active_again` before stopping a timer if the same type could have been applied again.
+
+`flags` — The same bits as `entity_add_effect`. Add 1 for ambient, 2 for particles and 4 for the icon. Read-only for instant effects.
+
+`drink` identifies effects from `minecraft:potion_contents`. `consume` identifies `minecraft:apply_effects` entries in `minecraft:consumable.on_consume_effects` after the group passes its probability check. A single item can trigger both. Cancelling one effect leaves the rest of the group alone. Totem effects are separate. `consume` also covers suspicious stew and ominous bottles. Cancelling an effect still consumes the item.
+
+Before extending a dose, read `current_duration`, `current_amplifier` and `current_flags`. These three read-only fields describe the active effect of the same type, without hidden layers. All three are absent when the target has none. A duration of -1 is infinite. All doses of one tipped arrow see the same starting effects.
+
+Set `duration` after vanilla scaling, in positive ticks or `-1` for infinite. For `instant` effects, only `amplifier` can change. A veto skips just this dose. It leaves the bottle, cloud and other targets to vanilla. To stop the whole drink, cancel `"item_consumed"` first. Normal effect merging and immunity still apply. For arrows, cancelling leaves hit damage and knockback intact. Commands and spectral arrows do not fire this event.
 
 ### World
 
@@ -314,10 +336,34 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | --- | --- | --- |
 | `"chunk_load"` | no | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | no | `world`, `chunk` |
+| `"brew_start"` | no | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
+| `"brew"` | yes | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
 | `"block_physics"` | yes | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | no | `world`, `pos`, `old_power`, `new_power`* |
-| `"piston_move"` | yes | `world`, `pos`, `extending`, `blocks` |
+| `"piston_move"` | yes | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
 | `"weather_change"` | yes | `world`, `raining`*, `thundering`* |
+
+`"brew_start"` fires once when a stand uses a fuel charge for a new batch. The initial `ticks` reflects fuel speed. Set it to a whole number from 1 to 32767 to update the cook and the progress bar together. A saved cook resumes without another start. The stand checks the actual recipes again before `"brew"`.
+
+`"brew"` runs once in the stand’s region when a batch is ready. Look up the same slot in `bottles`, `recipes` and `results`. Set the whole `results` compound in one call. Empty slots and bottles without a result cannot gain outputs. A rejected edit leaves the last valid results intact.
+
+Cancelling preserves all bottles and the ingredient and produces no remainder. The original cook already used its fuel. Further starts and refills wait for a changed bottle or ingredient, a recipe reload, the stand to reload, or the last listener to leave. Changing fuel alone does not restart the batch.
+
+For an enabled native or Wasm plugin named `kettle`, put this file at `plugins/kettle/data/kettle/recipe/infusion.json` before starting the server. The recipe takes any `minecraft:potion` and one amethyst shard. A matching bottle in slot 0 gives `recipes["0"]` the ID `kettle:infusion`.
+
+```json
+{
+  "type": "minecraft:brewing",
+  "input": { "item": "minecraft:potion" },
+  "reagent": { "item": "minecraft:amethyst_shard" },
+  "output": {
+    "id": "minecraft:potion",
+    "components": { "minecraft:potion_contents": { "potion": "minecraft:healing" } }
+  }
+}
+```
+
+Run `/reload` after editing the file. On a successful reload, a brew in progress keeps its timer and checks the current recipe at completion. A paused stand can start a new batch if its inputs still match and it has fuel. Reloading does not rewrite finished bottles.
 
 `"block_physics"` runs on the tick budget in the reacting block’s region, before its neighbor-change handler. `source` is the position that started the notification, even when it was relayed. Cancellation skips that reaction, not the source change or separate shape updates.
 
@@ -327,7 +373,7 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `/weather` changes shared weather and reports the Overworld. Cancelling it fails the command without a success message, and `execute store success` stores `0`. If a handler changes a timed clear to rain or thunder, the new weather uses the requested duration.
 
-The `"piston_move"` event runs in the piston's region before an extension or retraction. `blocks` lists the original positions of the blocks the piston would push or pull, not blocks it would break. Cancelling stops the movement.
+The `"piston_move"` event runs in the piston's region before an extension or retraction. `blocks` lists the original positions of the blocks the piston would push or pull, not blocks it would break. API 1.5 adds `destroyed`, the blocks the move would break, and `affected`, every position the move would change: the piston, its head, where each moved block starts and ends, and each destroyed block, listed once. When a sticky piston retracts while a block two in front of it is still being pushed out the same way, by it or another piston, `affected` also has that position, where the block stops. If what the piston would pull changes between the event and the move, so the move would change a position `affected` doesn't list, only the head goes back in. Blocks the move's block updates change afterwards, such as a torch it leaves without support, aren't listed. A protection plugin checks `affected`, so a piston outside a claim can't push a block into it. Cancelling stops the movement.
 
 ### Server
 
@@ -360,6 +406,6 @@ A plugin hears `"plugin_enabled"` for other plugins that finish loading after it
 
 A committed reload sends `"plugin_disabled"` with `reason` set to `reload`, then `"plugin_enabled"`. A refused load or replacement produces no enable or reload notification. When a failure disables a plugin, observers hear `budget` for a time or fuel limit and `faults` for a panic or failed status. The host delivers these outside the failed call, at the next tick or before a reload or shutdown. A listener failure waits until the current notification finishes. Final shutdown runs in reverse order and reports `unload` only to listeners still running. A reversible handoff sends no unload notifications.
 
-Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` handle is valid only during that handler. Use `inventory_size` and `inventory_get` to read it. For block containers, ender chests, and container vehicles, non-observing handlers can also use `inventory_set` when the player is not a spectator. Later handlers see staged writes, but they are applied only if the open succeeds. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.

@@ -52,6 +52,7 @@ import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_S
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
@@ -63,6 +64,7 @@ import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, MineRequest, WorldChange}
+import plugin.restore.{RestoreRequest}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.brain.{BrainEdit, BrainTable}
@@ -3084,6 +3086,8 @@ pub struct EventOutcome {
     /// Whether an enabled plugin's handler didn't run, the budget it was to run on spent. Where it
     /// was for what a client did and could have cancelled it, the event ends cancelled.
     pub skipped: bool = false
+    /// The priorities whose skipped handlers those were, one bit each, `1 << priority`.
+    pub skipped_priorities: u32 = 0
     pub suggestion_plugin: String? = none
     pub container_slots: List<(usize, Tag?)> = []
 }
@@ -3248,6 +3252,7 @@ pub struct PluginHost {
     pub inventory_changes: List<InventoryChange> = []
     pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
     pub permission_tick: u64 = 0
+    pub brew_policy_epoch: u64 = 0
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
@@ -3320,6 +3325,14 @@ pub struct PluginHost {
     pub terrain_tickets: List<(TerrainRequest, u64)> = []
     mines: List<(usize, u64, MineRequest)> = []
     pub ready_mines: List<(usize, u64, MineRequest)> = []
+    // The restores the region calls queued, each with its plugin and reload epoch, those the next
+    // tick runs, and the results of those run that a plugin's budget left no time to tell it, with
+    // the priorities whose handlers didn't have it, none for all (CAL-2537). Those the network has
+    // taken to run or tell, and not yet finished, still count as waiting.
+    restores: List<(usize, u64, RestoreRequest)> = []
+    pub ready_restores: List<(usize, u64, RestoreRequest)> = []
+    pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
+    pub restores_in_hand: usize = 0
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
@@ -3954,6 +3967,7 @@ impl PluginHost {
             }
             self.posts.extend(out.effects.posts)
             p.enabled = true
+            self.brew_policy_epoch += 1
             let total = p.ready_micros + p.load_micros
             if runtime == "native" and not c.trusted and prebuilt_native(c.artifact) {
                 self.notices.push(Notice.AutoNative(id.copy()))
@@ -5165,6 +5179,16 @@ impl PluginHost {
             self.subscribed_to(i, EVENT_PLAYER_MINED) and self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) {
                 self.bindings.mining = some((id.copy(), 256usize - self.mines.len()))
             }
+        // A restore needs its result event to say how it went (CAL-2537). With 256 waiting, those
+        // this tick runs and results not yet told among them, a call has no room, and fails with
+        // `budget_exceeded`.
+        let restorer = (1u64 << CAP_ACTION_AUDIT) | (1u64 << CAP_WORLD_WRITE)
+        if scope == SCOPE_REGION and self.plugins[i].granted & restorer == restorer and kind != CALL_KIND_PROVIDER and
+            self.subscribed_to(i, EVENT_WORLD_RESTORE_RESULT) {
+            let waiting = self.restores.len() + self.ready_restores.len() + self.restore_results.len() + self.restores_in_hand
+            let room = if waiting < 256 { 256usize - waiting } else { 0usize }
+            self.bindings.restoring = some((id.copy(), room))
+        }
         // A service or permission provider called by the owner cannot act on its views.
         if scope == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
             (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)) and
@@ -5182,6 +5206,7 @@ impl PluginHost {
         self.bindings.menu_owner = none
         self.bindings.menu_serial = 0
         self.bindings.mining = none
+        self.bindings.restoring = none
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -5217,6 +5242,9 @@ impl PluginHost {
             self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
             for request in out.effects.mines {
                 self.mines.push((i, self.plugins[i].reload_epoch, request))
+            }
+            for request in out.effects.restores {
+                self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
             }
             if let answer = out.effects.auth_completion {
                 self.remove_auth_token(answer.token)
@@ -5437,6 +5465,7 @@ impl PluginHost {
         let id = self.plugins[i].manifest.id.copy()
         self.drop_services(id)
         self.plugins[i].enabled = false
+        self.brew_policy_epoch += 1
         // Its lanes' heaps and stores go with it (CAL-1801).
         self.plugins[i].ahead.clear()
         if self.plugins[i].assets != none { self.assets_changed = true }
@@ -5598,9 +5627,11 @@ impl PluginHost {
         _ = self.dispatch(event, SCOPE_REGION, input, none, false, none, mut tape, some((world.copy(), x, z)))
     }
 
-    pub fn dispatch_owned_event(mut self, event: u32, scope: u32, input: List<u8>, owner: String) -> EventOutcome {
+    /// The event to the plugin `owner` alone; where `retry`, only to its handlers at the priorities
+    /// it sets, those an earlier dispatch of it skipped.
+    pub fn dispatch_owned_event(mut self, event: u32, scope: u32, input: List<u8>, owner: String, retry: u32? = none) -> EventOutcome {
         let plugin = self.find(owner) else return EventOutcome()
-        return self.dispatch_without_tape(event, scope, input, none, false, none, only: some(plugin))
+        return self.dispatch_without_tape(event, scope, input, none, false, none, only: some(plugin), retry: retry)
     }
 
     pub fn virtual_interaction_owner(self, id: u64, who: Uuid) -> String? {
@@ -5625,12 +5656,12 @@ impl PluginHost {
         return self.dispatch_without_tape(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch_without_tape(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
+    fn dispatch_without_tape(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none) -> EventOutcome {
         var tape = LiveInputs {}
-        return self.dispatch(event, scope, input, original, cancellable, inventory, mut tape, none, fixed, cancelled, only, entity, notice, live_inventory)
+        return self.dispatch(event, scope, input, original, cancellable, inventory, mut tape, none, fixed, cancelled, only, entity, notice, live_inventory, retry)
     }
 
-    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
+    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -5650,6 +5681,7 @@ impl PluginHost {
         var unjudged = false
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
+            if let r = retry { if r & bit == 0 { continue } }
             for i in 0..self.events[at].len() {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
@@ -5698,6 +5730,7 @@ impl PluginHost {
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skipped = true
+                    outcome.skipped_priorities = outcome.skipped_priorities | bit
                     if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
@@ -5861,6 +5894,10 @@ impl PluginHost {
             // Limit work independently of queue space. A break may set off more callbacks.
             let count = self.mines.len().min(16)
             for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
+        }
+        if self.ready_restores.is_empty() and not self.restores.is_empty() {
+            let count = self.restores.len().min(16)
+            for _ in 0..count { self.ready_restores.push(self.restores.remove(0)) }
         }
         self.permission_tick += 1
         self.waiting_clients.clear()
@@ -8273,6 +8310,7 @@ impl PluginHost {
         }
 
         // The new version took over.
+        self.brew_policy_epoch += 1
         if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
         let to = "{fresh.manifest.version}"
