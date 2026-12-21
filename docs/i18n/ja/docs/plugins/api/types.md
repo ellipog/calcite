@@ -304,6 +304,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `own_login` | 1 | Calcite の 26.4.1 X25519 ログイン処理の代わりにプラグインがログイン通信全体を制御します。ログイン中の全受信フレームが `frame` 呼び出しに渡され、`connection_login_complete` または `connection_disconnect` を待ちます。 |
 | `connection_heap` | 2 | ネイティブ Calx SDK 専用。`calcite.abi.connection_frame` は接続ごとに専用ヒープで状態を保持します（サーバー全体で最大 256 接続ヒープまで）。上限はプラグインのヒープと同じで、切断、障害、アンロード時に解放します。他のランタイムでは unsupported を返します。 |
 | `notify_accepted` | 4 | `own_login` が必要です。重複接続の待機を含むすべての検査の後に `accepted` 通知を一度受け取ります。拒否時は通知されません。 |
+| `legacy_login` | 8 | 1.8 から 26.3 までの正式版クライアントを、Calcite が各プロトコルの鍵交換で認証します。`own_login` とは併用できません。 |
 
 ### BlockCallback
 
