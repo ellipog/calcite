@@ -1,0 +1,131 @@
+module test.cal_2623
+
+// CAL-2623: a warden the West owner holds hears a game event that a cow the East owner still
+// holds posts in its turn, having crossed beside it, as a single owner's run has it hear it: kept
+// as its candidate that tick, on its way the next, and received as it arrives, whether the cow
+// ticks before or after it there. A listener another owner holds stays among the level's
+// listeners, where it's registered, as that owner's turn follows them, and is registered where it
+// is in its own owner's turn. Each split run gives the same, its random too, with 1 and 4 workers,
+// and with or without the cut copies CAL-2305 skips.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.cal_1580.{before_delivery, split_players, tagged}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.event_source.{EventSource}
+import world.living.{Shown}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn made(v: Vanilla, rsa: RsaKey, folder: String, split: bool, mode: str) -> Rig {
+    var rig = if split { split_players(v, rsa, folder).0 } else { one_player(v, rsa, folder, "West", true).0 }
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    return rig
+}
+
+// What the warden's `path` is, the game time `t` written as T and the cow's UUID, `cow`, as S.
+fn warden(rig: mut Rig, path: str, t: i64, cow: String) -> String {
+    return answer(mut rig, "data get entity @e[tag=w,limit=1] {path}").replace("{t}L", "TL").replace(cow, "S")
+}
+
+// What the warden heard and did of it, as text, and its random after. With `cow_first`, the cows
+// tick before the warden in a single owner's run.
+fn heard(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str, cow_first: bool) -> (String, i64) {
+    set_workers(threads)
+    var rig = made(v, rsa, "cal2623-heard-{threads}-{split}-{mode}-{cow_first}", split, mode)
+    // Neither player is a warden's target, so it only listens.
+    rig.console("gamemode creative @a")
+    // The cow starts where the East player is, then crosses beside the warden, though out of
+    // its sight and reach, so its turn still runs on the East owner. The second stays there.
+    let far = if split { 1030 } else { 30 }
+    let cows = ["summon cow {far}.5 -60 40.5 \{NoAI:1b,Tags:[\"s\"]\}", "summon cow {far}.5 -60 60.5 \{NoAI:1b,Tags:[\"e\"]\}"]
+    if cow_first {
+        for summon in cows {
+            rig.console(summon)
+        }
+    }
+    rig.console(#"summon warden 6.5 -60 2.5 {Tags:["w"],Brain:{memories:{"minecraft:dig_cooldown":{value:{},ttl:1200L}}}}"#)
+    rig.console("attribute @e[tag=w,limit=1] minecraft:movement_speed base set 0")
+    if not cow_first {
+        for summon in cows {
+            rig.console(summon)
+        }
+    }
+    rig.tick()
+    rig.console("tp @e[tag=s] 6.5 -60 30.5")
+    let ward = tagged(rig, "w").id
+    let cow = tagged(rig, "s")
+    let east = tagged(rig, "e").id
+    for other in [cow.id, east] {
+        check((rig.server.entity_region(0, ward) != rig.server.entity_region(0, other)) == split, "split={split}: wrong owners for {ward} and {other}")
+    }
+    let by = EventSource { id: cow.id, uuid: some(cow.uuid), living: true }
+    rig.server.stage_mob_callback(0, cow.id, Shown.GameEvent((String("minecraft:entity_damage"), (6.5, -59.0, 10.5), none, by, false)))
+    before_delivery(mut rig)
+    // "The game time is N tick(s)".
+    let time = answer(mut rig, "time query gametime")
+    let words = time.split(" ")
+    let t = i64.parse(words[words.len() - 2]) ?? panic("time: {time}")
+    let named = answer(mut rig, "data get entity @e[tag=s,limit=1] UUID")
+    let uuid = named[(named.find(": ") ?? panic("cow: {named}")) + 2..]
+    var said = List<String>()
+    // Kept as its candidate in the tick it was heard, before the barrier.
+    let kept = warden(mut rig, "listener", t, uuid)
+    check(kept.contains("minecraft:entity_damage") and kept.contains("tick: TL"), "{threads} {mode} split={split} not heard: {kept}")
+    said.push(kept)
+    rig.server.barrier()
+    said.push(warden(mut rig, "listener", t, uuid))
+    // A skipping run kept no cut copy of the cow the tick it crossed.
+    let (skips, sealed) = rig.server.mob_skips(0)
+    check((skips > 0u64) == (split and mode == "skip") and sealed == 0usize, "{threads} {mode} split={split}: {skips} skips, {sealed} sealed")
+    // On its way the next tick, then received as it arrives.
+    rig.tick()
+    let going = warden(mut rig, "listener", t, uuid)
+    check(going.contains("event_delay: 7"), "{threads} {mode} split={split} not on its way: {going}")
+    said.push(going)
+    rig.tick_n(10)
+    let cooling = warden(mut rig, "Brain.memories.\"minecraft:vibration_cooldown\"", t, uuid)
+    let angry = warden(mut rig, "anger", t, uuid)
+    check(not cooling.contains("Found no elements") and angry.contains("suspects"), "{threads} {mode} split={split} not received: {cooling} {angry}")
+    said.push(warden(mut rig, "listener", t, uuid))
+    said.push(cooling)
+    said.push(angry)
+    if split {
+        // The East owner's turn can't move the warden's listener, so it stays where it's
+        // registered; the West owner's registers it where it is.
+        let foreign = rig.server.follow_listeners_in_turn(0, ward, (9, 9, 9), east) else panic("{threads} {mode}: the East owner's turn dropped the warden's listener")
+        check(foreign.section == some((9, 9, 9)), "{threads} {mode}: the East owner's turn moved the warden's listener: {foreign.section}")
+        let home = rig.server.follow_listeners_in_turn(0, ward, (9, 9, 9), ward) else panic("{threads} {mode}: the West owner's turn dropped the warden's listener")
+        check(home.section == some((0, -4, 0)), "{threads} {mode}: the West owner's turn left the warden's listener: {home.section}")
+    }
+    let seed = rig.server.living_turn(0, ward)!.0
+    stopped(mut rig)
+    return (said.join("\n"), seed)
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    for cow_first in [false, true] {
+        let (whole, _) = heard(v, rsa, 1usize, false, "skip", cow_first)
+        // The second player's join leaves the warden another seed than a single owner's run.
+        var seeds = List<i64>()
+        for threads in [1usize, 4usize] {
+            for mode in ["skip", "freeze_all"] {
+                let (split, seed) = heard(v, rsa, threads, true, mode, cow_first)
+                check(split == whole, "{threads} {mode} cow_first={cow_first} split:\n{split}\nvs single owner:\n{whole}")
+                seeds.push(seed)
+            }
+        }
+        for seed in seeds {
+            check(seed == seeds[0], "cow_first={cow_first}: split warden randoms {seeds}")
+        }
+    }
+    set_workers(original)
+    println("ok")
+}

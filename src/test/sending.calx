@@ -10,7 +10,7 @@ import protocol.codec.{Codec, Encoder, preframe_plain, preframe_plain_into}
 import protocol.compression.{compress}
 import protocol.frame.{MAX_FRAME}
 import server.link.{Link}
-import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, PHASE, Records, THRESHOLD}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, INFO, PHASE, PROFILE, Records, THRESHOLD, record}
 import server.sending.{INLINE_BYTES, Outbox, SMALL_BATCH, Sending, THREAD_BYTES}
 import std.net.{Net, Event, Conn}
 
@@ -174,6 +174,7 @@ pub fn main() {
     test_preframe_plain_differential()
     test_preframed_fallback_order_and_raw(net, port, secret)
     test_codec_thread_cap(net, port)
+    test_gated_push_plain(net, port, secret)
     println("ok")
 }
 
@@ -1184,4 +1185,364 @@ fn test_codec_thread_cap(net: Net, port: u16) {
     decp.start_encryption(key.copy(), key.copy(), key.copy(), key.copy())
     check("{decp.next()!! == p6}", "true")
     check("{decp.next()! == none}", "true")
+}
+
+// The gate's records in `wire`, each its kind and body.
+fn gate_records(wire: List<u8>) -> List<(u8, List<u8>)> {
+    var recs = Records.new()
+    recs.push(wire)
+    var out = List<(u8, List<u8>)>()
+    while let rec = recs.next()! {
+        out.push(rec)
+    }
+    return out
+}
+
+// The kinds of the records in `recs`, and the bodies of the `Data` ones.
+fn kinds_and_data(recs: List<(u8, List<u8>)>) -> (List<u8>, List<List<u8>>) {
+    var kinds = List<u8>()
+    var data = List<List<u8>>()
+    for (kind, body) in recs {
+        kinds.push(kind)
+        if kind == DATA {
+            data.push(body.copy())
+        }
+    }
+    return (kinds, data)
+}
+
+// `p` queued as a packet where `encoded`, and otherwise through `push_plain`, which takes it.
+fn gated_push(out: mut Outbox, encoded: bool, p: List<u8>) {
+    if encoded {
+        out.packet(p.copy())
+    } else {
+        check("{out.push_plain(p)}", "true")
+    }
+}
+
+// What a gated connection's client is sent of `head`, then `mids` packets each `mid`, then
+// `tail` where it isn't empty, each through `push_plain`, or queued as a packet where `encoded`,
+// as `--contain-test codec` has it; after a packet of `first` bytes where that isn't 0, which
+// hands the batch to a codec thread.
+fn gated_split_wire(net: Net, port: u16, encoded: bool, first: usize, head: List<u8>, mid: List<u8>, mids: usize, tail: List<u8>) -> List<u8> {
+    let link = Link.live(net)
+    var problems = List<String>()
+    let (conn, client) = accept_pair(net, port)
+    var sending = Sending.new()
+    sending.contain_test = encoded
+    var out = Outbox.through_gate()
+    if first > 0 {
+        out.packet(packet(39, first))
+    }
+    gated_push(mut out, encoded, head)
+    for _ in 0..mids {
+        gated_push(mut out, encoded, mid)
+    }
+    if not tail.is_empty() {
+        gated_push(mut out, encoded, tail)
+    }
+    out.end()
+    sending.dispatch(conn, mut out, mut problems, link)
+    if first > 0 {
+        check("{sending.away()}", "1")
+    } else if not encoded {
+        // Only what `push_plain` took: written as it is, with no codec thread.
+        check("{sending.threads()} {sending.away()}", "0 0")
+    }
+    let wire = drain_gated_closed(net, client, conn, mut sending, mut out, mut problems, link)
+    check("{problems.len()}", "0")
+    return wire
+}
+
+// What a gated connection's client is sent of a packet that goes to a codec thread, then two
+// small packets with a `Phase` record between them, queued while the encoder's away: through
+// `push_plain`, or as packets where `encoded`.
+fn gated_away_wire(net: Net, port: u16, encoded: bool) -> List<u8> {
+    let link = Link.live(net)
+    let (conn, client) = accept_pair(net, port)
+    var sending = Sending.new()
+    sending.contain_test = encoded
+    var out = Outbox.through_gate()
+    var problems = List<String>()
+    out.packet(packet(90, INLINE_BYTES + 400))
+    sending.dispatch(conn, mut out, mut problems, link)
+    check("{sending.away()}", "1")
+    gated_push(mut out, encoded, packet(91, 10))
+    out.record(PHASE, [4u8])
+    gated_push(mut out, encoded, packet(92, 11))
+    out.end()
+    sending.dispatch(conn, mut out, mut problems, link)
+    let wire = drain_gated_closed(net, client, conn, mut sending, mut out, mut problems, link)
+    check("{problems.len()}", "0")
+    return wire
+}
+
+// What a gated connection's client is sent through an outbox carried on from `handed`, which
+// compresses from 64: a packet under the threshold, one as long as it, a `Phase` record and a
+// small packet, those under it through `push_plain`, or as packets where `encoded`.
+fn gated_handed_wire(net: Net, port: u16, encoded: bool, handed: List<u8>) -> List<u8> {
+    let link = Link.live(net)
+    let (conn, client) = accept_pair(net, port)
+    var sending = Sending.new()
+    sending.contain_test = encoded
+    var out = Outbox.from_handed(handed.copy())!
+    out.set_gated(true)
+    var problems = List<String>()
+    gated_push(mut out, encoded, packet(70, 63))
+    if not encoded {
+        check("{out.push_plain(packet(71, 64))}", "false")
+    }
+    out.packet(packet(71, 64))
+    out.record(PHASE, [4u8])
+    gated_push(mut out, encoded, packet(72, 10))
+    out.end()
+    sending.dispatch(conn, mut out, mut problems, link)
+    let wire = drain_gated_closed(net, client, conn, mut sending, mut out, mut problems, link)
+    check("{problems.len()}", "0")
+    return wire
+}
+
+// `Outbox.push_plain` on a gated connection (CAL-1874): what it takes goes in the same `Data`
+// records, split at the same frames, with the gate's other records in the same places, as where
+// every packet's encoded as a batch (`contain_test`), across compression and encryption
+// starting, `DATA_SPLIT`, a batch on a codec thread and an outbox carried on with
+// `Outbox.from_handed`; and one it refuses leaves nothing behind.
+fn test_gated_push_plain(net: Net, port: u16, secret: List<u8>) {
+    let link = Link.live(net)
+    var problems = List<String>()
+
+    // 1. The records a login's end, a phase change and the client's information queue, among
+    // plain packets, with compression and then encryption starting.
+    let q1 = packet(61, 12)
+    let q2 = packet(62, 40)
+    let q3 = packet(63, 20)
+    let q4 = packet(64, 64)
+    let q5 = packet(65, 30)
+    let q6 = packet(66, 18)
+    let q7 = packet(67, 300)
+    let profile: List<u8> = [9, 8, 7]
+    let info: List<u8> = [1, 2, 3]
+    let (c_fast, cl_fast) = accept_pair(net, port)
+    var s_fast = Sending.new()
+    var o_fast = Outbox.through_gate()
+    check("{o_fast.push_plain(q1)}", "true")
+    o_fast.record(PROFILE, profile.copy())
+    o_fast.record(PHASE, [3u8])
+    check("{o_fast.push_preframed(preframe_plain(q2, -1)!, q2.len(), -1)}", "true")
+    check("{o_fast.push_plain(q7)}", "true")
+    o_fast.record(INFO, info.copy())
+    o_fast.start_compression(64)
+    check("{o_fast.push_plain(q3)}", "true")
+    // As long as the threshold: compressed on a codec thread, never here.
+    check("{o_fast.push_plain(q4)}", "false")
+    o_fast.packet(q4.copy())
+    o_fast.record(PHASE, [4u8])
+    check("{o_fast.push_plain(q5)}", "true")
+    o_fast.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    check("{o_fast.push_plain(q6)}", "false")
+    o_fast.packet(q6.copy())
+    o_fast.end()
+    check("{o_fast.push_plain(q1)}", "false")
+    s_fast.dispatch(c_fast, mut o_fast, mut problems, link)
+    let w_fast = drain_gated_closed(net, cl_fast, c_fast, mut s_fast, mut o_fast, mut problems, link)
+
+    let (c_ref, cl_ref) = accept_pair(net, port)
+    var s_ref = Sending.new()
+    s_ref.contain_test = true
+    var o_ref = Outbox.through_gate()
+    o_ref.packet(q1.copy())
+    o_ref.record(PROFILE, profile.copy())
+    o_ref.record(PHASE, [3u8])
+    o_ref.packet(q2.copy())
+    o_ref.packet(q7.copy())
+    o_ref.record(INFO, info.copy())
+    o_ref.start_compression(64)
+    o_ref.packet(q3.copy())
+    o_ref.packet(q4.copy())
+    o_ref.record(PHASE, [4u8])
+    o_ref.packet(q5.copy())
+    o_ref.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    o_ref.packet(q6.copy())
+    o_ref.end()
+    s_ref.dispatch(c_ref, mut o_ref, mut problems, link)
+    let w_ref = drain_gated_closed(net, cl_ref, c_ref, mut s_ref, mut o_ref, mut problems, link)
+    check("{problems.len()}", "0")
+    check("{w_fast == w_ref}", "true")
+    let recs = gate_records(w_fast)
+    let (kinds, data) = kinds_and_data(recs)
+    check("{kinds}", "[{DATA}, {PROFILE}, {PHASE}, {DATA}, {INFO}, {THRESHOLD}, {DATA}, {PHASE}, {DATA}, {CIPHER}, {DATA}, {CLOSE}]")
+    check("{recs[1].1} {recs[2].1} {recs[4].1} {recs[7].1} {recs[11].1}", "[9, 8, 7] [3] [1, 2, 3] [4] [0]")
+    var dec = Codec.new()
+    dec.push(data[0])
+    dec.push(data[1])
+    var got = List<String>()
+    for _ in 0..3 {
+        got.push(shown(dec.next()!!))
+    }
+    check("{dec.next()!}", "none")
+    dec.start_compression(64)
+    dec.push(data[2])
+    dec.push(data[3])
+    for _ in 0..3 {
+        got.push(shown(dec.next()!!))
+    }
+    check("{dec.next()!}", "none")
+    dec.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    dec.push(data[4])
+    got.push(shown(dec.next()!!))
+    check("{dec.next()!}", "none")
+    check("{got}", "[61x12, 62x40, 67x300, 63x20, 64x64, 65x30, 66x18]")
+
+    // 2. `DATA_SPLIT`: a `Data` record ends at the first frame's end at or past it, written
+    // straight from what `push_plain` took, and from a codec thread's batch.
+    // 5 + 59 + 1040 * 252 = 262144, the split exactly at a frame's end, and a 2-byte frame after.
+    let head = packet(40, 58)
+    let mid = packet(41, 250)
+    let tail = packet(42, 1)
+    let exact = gated_split_wire(net, port, false, 0, head, mid, 1040, tail)
+    check("{exact == gated_split_wire(net, port, true, 0, head, mid, 1040, tail)}", "true")
+    var lens = List<usize>()
+    for (kind, body) in gate_records(exact) {
+        lens.push(if kind == DATA { body.len() } else { 0 })
+    }
+    check("{lens}", "[262139, 2, 0]")
+    // The same with nothing after: one record, and no empty one after it.
+    let no_tail = List<u8>()
+    let bare = gated_split_wire(net, port, false, 0, head, mid, 1040, no_tail)
+    check("{bare == gated_split_wire(net, port, true, 0, head, mid, 1040, no_tail)}", "true")
+    lens.clear()
+    for (kind, body) in gate_records(bare) {
+        lens.push(if kind == DATA { body.len() } else { 0 })
+    }
+    check("{lens}", "[262139, 0]")
+    // 5 + 59 + 1039 * 252 + 251 = 262143, one byte short: one record.
+    let short_tail = packet(43, 249)
+    let short = gated_split_wire(net, port, false, 0, head, mid, 1039, short_tail)
+    check("{short == gated_split_wire(net, port, true, 0, head, mid, 1039, short_tail)}", "true")
+    lens.clear()
+    for (kind, body) in gate_records(short) {
+        lens.push(if kind == DATA { body.len() } else { 0 })
+    }
+    check("{lens}", "[262138, 0]")
+    // 5 + 60 + 1040 * 252 = 262145: the frame that crosses it stays in the record it crosses.
+    let long_head = packet(44, 59)
+    let over = gated_split_wire(net, port, false, 0, long_head, mid, 1040, tail)
+    check("{over == gated_split_wire(net, port, true, 0, long_head, mid, 1040, tail)}", "true")
+    lens.clear()
+    for (kind, body) in gate_records(over) {
+        lens.push(if kind == DATA { body.len() } else { 0 })
+    }
+    check("{lens}", "[262140, 2, 0]")
+    // After a packet too big to encode here, the lot on a codec thread.
+    let away = gated_split_wire(net, port, false, INLINE_BYTES + 400, head, mid, 1040, tail)
+    check("{away == gated_split_wire(net, port, true, INLINE_BYTES + 400, head, mid, 1040, tail)}", "true")
+    var away_bytes = List<u8>()
+    var away_data = 0
+    for (kind, body) in gate_records(away) {
+        if kind == DATA {
+            away_data += 1
+            away_bytes.extend(body)
+        }
+    }
+    check("{away_data}", "2")
+    var dec_away = Codec.new()
+    dec_away.push(away_bytes)
+    check(shown(dec_away.next()!!), "39x{INLINE_BYTES + 400}")
+    check(shown(dec_away.next()!!), "40x58")
+    for _ in 0..1040 {
+        check(shown(dec_away.next()!!), "41x250")
+    }
+    check(shown(dec_away.next()!!), "42x1")
+    check("{dec_away.next()!}", "none")
+
+    // 3. Taken while the connection's encoder is on a codec thread, with a record between.
+    let while_away = gated_away_wire(net, port, false)
+    check("{while_away == gated_away_wire(net, port, true)}", "true")
+    let (away_kinds, _) = kinds_and_data(gate_records(while_away))
+    check("{away_kinds}", "[{DATA}, {DATA}, {PHASE}, {DATA}, {CLOSE}]")
+
+    // 4. An outbox carried on with `Outbox.from_handed`, compressing from 64, then gated.
+    var enc = Encoder.new()
+    enc.start_compression(64)
+    let handed = enc.handed()
+    let handed_wire = gated_handed_wire(net, port, false, handed)
+    check("{handed_wire == gated_handed_wire(net, port, true, handed)}", "true")
+    let (handed_kinds, handed_data) = kinds_and_data(gate_records(handed_wire))
+    check("{handed_kinds}", "[{DATA}, {PHASE}, {DATA}, {CLOSE}]")
+    var dec_handed = Codec.new()
+    dec_handed.start_compression(64)
+    dec_handed.push(handed_data[0])
+    dec_handed.push(handed_data[1])
+    check(shown(dec_handed.next()!!), "70x63")
+    check(shown(dec_handed.next()!!), "71x64")
+    check(shown(dec_handed.next()!!), "72x10")
+    check("{dec_handed.next()!}", "none")
+    // Carried on encrypted: refused, with nothing left queued.
+    var enc_c = Encoder.new()
+    enc_c.start_compression(64)
+    enc_c.start_encryption(secret.copy(), secret.copy())
+    var handed_c = Outbox.from_handed(enc_c.handed())!
+    handed_c.set_gated(true)
+    check("{handed_c.push_plain(packet(73, 10))}", "false")
+    check("{handed_c.waiting()} {handed_c.settled()}", "false true")
+
+    // 5. A packet too long to frame is refused on an empty gated outbox, which queues nothing for
+    // it: no empty `Data` record goes before the close.
+    let (c_no, cl_no) = accept_pair(net, port)
+    var s_no = Sending.new()
+    var o_no = Outbox.through_gate()
+    check("{o_no.push_plain(packet(80, MAX_FRAME + 1))}", "false")
+    check("{o_no.waiting()} {o_no.settled()}", "false true")
+    o_no.end()
+    s_no.dispatch(c_no, mut o_no, mut problems, link)
+    let w_no = drain_gated_closed(net, cl_no, c_no, mut s_no, mut o_no, mut problems, link)
+    check("{w_no == record(CLOSE, [0u8])}", "true")
+    check("{problems.len()}", "0")
+
+    // 6. What `push_plain` took after a queued packet, sent inline before the connection ends,
+    // then records among packets it took and queued ones.
+    let inline_wire = gated_inline_wire(net, port, false)
+    check("{inline_wire == gated_inline_wire(net, port, true)}", "true")
+    let (inline_kinds, inline_data) = kinds_and_data(gate_records(inline_wire))
+    check("{inline_kinds}", "[{DATA}, {PHASE}, {DATA}, {PHASE}, {CLOSE}]")
+    var dec_inline = Codec.new()
+    var inline_got = List<String>()
+    for body in inline_data {
+        dec_inline.push(body)
+        while let p = dec_inline.next()! {
+            inline_got.push(shown(p))
+        }
+    }
+    check("{inline_got}", "[100x20, 101x12, 102x14, 103x16, 104x8]")
+}
+
+// What a gated connection's client is sent of a queued packet and a packet after it, then of a
+// `Phase` record, a packet, a queued packet, a packet and another `Phase` record, each lot
+// dispatched before the connection ends: the packets not queued go through `push_plain`, or are
+// queued as well where `encoded`.
+fn gated_inline_wire(net: Net, port: u16, encoded: bool) -> List<u8> {
+    let link = Link.live(net)
+    let (conn, client) = accept_pair(net, port)
+    var sending = Sending.new()
+    sending.contain_test = encoded
+    var out = Outbox.through_gate()
+    var problems = List<String>()
+    out.packet(packet(100, 20))
+    gated_push(mut out, encoded, packet(101, 12))
+    sending.dispatch(conn, mut out, mut problems, link)
+    if not encoded {
+        // Both inline, in one record, with no codec thread.
+        check("{sending.threads()} {sending.away()} {out.waiting()}", "0 0 false")
+    }
+    out.record(PHASE, [4u8])
+    gated_push(mut out, encoded, packet(102, 14))
+    out.packet(packet(103, 16))
+    gated_push(mut out, encoded, packet(104, 8))
+    out.record(PHASE, [3u8])
+    sending.dispatch(conn, mut out, mut problems, link)
+    out.end()
+    sending.dispatch(conn, mut out, mut problems, link)
+    let wire = drain_gated_closed(net, client, conn, mut sending, mut out, mut problems, link)
+    check("{problems.len()}", "0")
+    return wire
 }

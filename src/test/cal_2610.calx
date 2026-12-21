@@ -1,0 +1,472 @@
+/// Checks CAL-2610: huge, infinite and NaN numbers in a dispenser's `minecraft:shoot_projectile`
+/// behavior and in an entity's saved `Motion` and `Rotation`, as vanilla 26.4.1 takes them.
+///
+/// - `ShootProjectileDispenseBehavior.MAP_CODEC` reads `offset` with `Vec3.CODEC` and `scale` with
+///   `Codec.DOUBLE`, unchecked, from a pack's JSON, where `1e400` overflows to Infinity and a bare
+///   `NaN` isn't JSON to `StrictJsonParser`, and from NBT, where any double reads. `uncertainty`
+///   and `power`, `ExtraCodecs.floatRange(0, 128)`, refuse NaN, Infinity and a JSON -0.0, as
+///   `Float.compareTo` orders them; a float tag holds no -0.0, `FloatTag.valueOf` making it 0.0.
+/// - `DispenserBlock.getDispensePosition` is the block's centre plus `scale * step + offset` on
+///   each axis, summed in that order and never checked, so the projectile is shot from whatever
+///   that gives, its stack shrinks and the dispenser sounds as for any shot.
+/// - `Entity.load` zeroes a `Motion` axis past 10, which keeps a NaN, and `setDeltaMovement` then
+///   keeps the motion the entity had on every axis, as `Vec3.isFinite` fails. `setYRot` and
+///   `setXRot` discard an angle that isn't finite, logging it, and keep the one it had; the
+///   entity still loads. A `Pos` that isn't finite after `Math.clamp` still fails the load.
+module test.cal_2610
+
+import json.strict.{parse_strict}
+import json.tree.{Json}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
+import registry.codec.{Codecs, Read, Refs}
+import registry.codecs.{dispense_behavior_list}
+import registry.registries.{Registries, builtin_registries}
+import rig.registries.{Loaded, load_vanilla}
+import server.chunk_jobs.{ChunkContext, Loaded as ChunkLoaded}
+import server.level.{Dropped, Heard, Level, SPAWN_RADIUS, Shot}
+import server.log.{Entry, Level as LogLevel}
+import storage.chunk.{ChunkFormat}
+import world.body.{Body}
+import world.chunk.{BlockStates}
+import world.dispenser.{dispense_from, dispense_position}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.loot.{Loot}
+import world.placing.{PlaceFacts}
+import world.pos.{ChunkPos}
+import worldgen.facts.{DOWN, EAST, Facts, SOUTH, UP, WEST}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Whether `a` and `b` are the same double, NaN being itself, as the bits show.
+fn same(a: f64, b: f64) -> bool {
+    if a != a {
+        return b != b
+    }
+    return a.to_bits() == b.to_bits()
+}
+
+fn check_at(got: (f64, f64, f64), want: (f64, f64, f64), what: str) {
+    let (gx, gy, gz) = got
+    let (wx, wy, wz) = want
+    check(same(gx, wx) and same(gy, wy) and same(gz, wz), "{what}: got ({gx}, {gy}, {gz}), want ({wx}, {wy}, {wz})")
+}
+
+// --- The codec -----------------------------------------------------------------------------
+
+// The behaviors `value` reads as with `DispenseBehavior.LIST_CODEC`, as NBT where `nbt`.
+fn read_list(value: Json, nbt: bool) -> Read {
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    var c = Codecs.new()
+    c.nbt = nbt
+    let at = dispense_behavior_list(mut c)
+    var refs = Refs.new()
+    return c.read(at, value, r, mut refs)
+}
+
+// The first behavior of what reads from the JSON `text`, which must read.
+fn json_behavior(text: str) -> JavaHashMap<String, Tag> {
+    let value = match parse_strict(String(text).to_bytes()) {
+        ok(v) => v,
+        err(_) => panic("not JSON: {text}"),
+    }
+    var got = read_list(value, false)
+    if let e = got.error.take() {
+        panic("{text} didn't read: {e}")
+    }
+    return first_of(got.value.take() ?? Tag.End, text)
+}
+
+// The error the JSON `text` reads with, which it must.
+fn json_error(text: str) -> String {
+    let value = match parse_strict(String(text).to_bytes()) {
+        ok(v) => v,
+        err(_) => panic("not JSON: {text}"),
+    }
+    var got = read_list(value, false)
+    return got.error.take() ?? panic("{text} read")
+}
+
+fn first_of(list: Tag, what: str) -> JavaHashMap<String, Tag> {
+    let Tag.List(items) = list else panic("{what}: not a list")
+    check(items.len() == 1, "{what}: {items.len()} behaviors")
+    let Tag.Compound(m) = items[0] else panic("{what}: not a compound")
+    return m.copy()
+}
+
+fn offset_of(m: JavaHashMap<String, Tag>) -> (f64, f64, f64) {
+    let Tag.List(v) = m["offset"] else panic("no offset")
+    return (v[0].number_double() ?? panic("x"), v[1].number_double() ?? panic("y"), v[2].number_double() ?? panic("z"))
+}
+
+fn scale_of(m: JavaHashMap<String, Tag>) -> f64 {
+    return m["scale"].number_double() ?? panic("no scale")
+}
+
+// A `shoot_projectile` behavior with these numbers, as binary NBT has them.
+fn shoot(offset: (f64, f64, f64), scale: f64, uncertainty: f32, power: f32) -> Tag {
+    let (ox, oy, oz) = offset
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("type"), Tag.Str(String("minecraft:shoot_projectile")))
+    m.insert(String("offset"), Tag.List([Tag.Double(ox), Tag.Double(oy), Tag.Double(oz)]))
+    m.insert(String("scale"), Tag.Double(scale))
+    m.insert(String("uncertainty"), Tag.Float(uncertainty))
+    m.insert(String("power"), Tag.Float(power))
+    return Tag.Compound(m)
+}
+
+fn nbt_read(behavior: own Tag) -> Read {
+    return read_list(Tag.List([behavior]).to_typed_json(), true)
+}
+
+fn check_codec() {
+    let nan = f64.NAN
+    let inf = f64.INFINITY
+    // JSON: a huge offset reads as it is; `1e400` overflows to Infinity either way, as Gson's
+    // `LazilyParsedNumber.doubleValue` gives it.
+    let huge = json_behavior(#"[{"type":"minecraft:shoot_projectile","offset":[1.0e20,0.0,0.0],"scale":1.0,"uncertainty":0.0,"power":1.0}]"#)
+    check_at(offset_of(huge), (1.0e20, 0.0, 0.0), "a huge JSON offset")
+    let infinite = json_behavior(#"[{"type":"minecraft:shoot_projectile","offset":[1e400,-1e400,0.1],"scale":1e400,"uncertainty":6.0,"power":1.1}]"#)
+    check_at(offset_of(infinite), (inf, -inf, 0.1), "an infinite JSON offset")
+    check(same(scale_of(infinite), inf), "an infinite JSON scale")
+    let below = json_behavior(#"[{"type":"minecraft:shoot_projectile","offset":[0.0,0.0,0.0],"scale":-1e400,"uncertainty":0.0,"power":0.0}]"#)
+    check(same(scale_of(below), -inf), "a scale of -Infinity")
+    // `StrictJsonParser` takes no `NaN` or `Infinity` words.
+    for word in ["NaN", "Infinity", "-Infinity"] {
+        let text = "[\{\"type\":\"minecraft:shoot_projectile\",\"offset\":[0.0,0.0,0.0],\"scale\":{word},\"uncertainty\":0.0,\"power\":0.0\}]"
+        if let ok(_) = parse_strict(text.to_bytes()) {
+            panic("{word} read as JSON")
+        }
+    }
+    // `ExtraCodecs.floatRange(0, 128)` refuses what overflows a float.
+    check(json_error(#"[{"type":"minecraft:shoot_projectile","offset":[0.0,0.0,0.0],"scale":1.0,"uncertainty":1e400,"power":1.0}]"#).contains("Value must be within range [0.0;128.0]: Infinity"), "an infinite uncertainty read")
+    check(json_error(#"[{"type":"minecraft:shoot_projectile","offset":[0.0,0.0,0.0],"scale":1.0,"uncertainty":0.0,"power":1e39}]"#).contains("Value must be within range [0.0;128.0]: Infinity"), "a power past a float's reach read")
+    // ...and -0.0, which `Float.compareTo` has below 0.0.
+    check(json_error(#"[{"type":"minecraft:shoot_projectile","offset":[0.0,0.0,0.0],"scale":1.0,"uncertainty":-0.0,"power":1.0}]"#).contains("Value must be within range [0.0;128.0]: -0.0"), "an uncertainty of -0.0 read")
+
+    // NBT: any double reads for `offset` and `scale`, NaN too.
+    var whole = nbt_read(shoot((nan, inf, -inf), nan, 0.0f32, 128.0f32))
+    if let e = whole.error.take() {
+        panic("NaN and Infinity in NBT didn't read: {e}")
+    }
+    let read = first_of(whole.value.take() ?? Tag.End, "NBT")
+    check_at(offset_of(read), (nan, inf, -inf), "an NBT offset of NaN and Infinity")
+    check(same(scale_of(read), nan), "an NBT scale of NaN")
+    var huge_nbt = nbt_read(shoot((1.0e20, -1.0e20, 0.0), 1.0e20, 6.0f32, 1.1f32))
+    check(huge_nbt.error.take() == none, "huge numbers in NBT didn't read")
+    // ...and `uncertainty` and `power` refuse NaN and Infinity, as `Float.compareTo` has them,
+    // NaN above everything.
+    let bad: List<(f32, f32, str)> = [
+        (f32.NAN, 1.0f32, "Value must be within range [0.0;128.0]: NaN"),
+        (0.0f32, f32.INFINITY, "Value must be within range [0.0;128.0]: Infinity"),
+        (f32.NEG_INFINITY, 1.0f32, "Value must be within range [0.0;128.0]: -Infinity"),
+        (0.0f32, f32.from_bits(0xffc00000u32), "Value must be within range [0.0;128.0]: NaN"),
+    ]
+    for (u, p, want) in bad {
+        var got = nbt_read(shoot((0.0, 0.1, 0.0), 0.7, u, p))
+        let e = got.error.take() ?? panic("uncertainty {u} and power {p} read")
+        check(e.contains(want), "uncertainty {u} and power {p}: {e}")
+    }
+    // A float tag holds no -0.0, `FloatTag.valueOf` making it `ZERO`, so one reads as 0.0.
+    var unsigned = nbt_read(shoot((0.0, 0.1, 0.0), 0.7, -0.0f32, 1.0f32))
+    if let e = unsigned.error.take() {
+        panic("an NBT uncertainty of -0.0 didn't read: {e}")
+    }
+    let unsigned_read = first_of(unsigned.value.take() ?? Tag.End, "NBT -0.0")
+    let Tag.Float(zero) = unsigned_read["uncertainty"] else panic("no uncertainty")
+    check(zero.to_bits() == 0u32, "an NBT uncertainty of -0.0 read as {zero}")
+    println("cal_2610: the codec takes huge, infinite and NaN offsets and scales, from JSON and NBT, and refuses non-finite uncertainty and power")
+}
+
+// --- Where the dispenser shoots from -------------------------------------------------------
+
+fn check_position() {
+    let nan = f64.NAN
+    let inf = f64.INFINITY
+    let scale = 0.699999988079071
+    // The default projectile's, summed as vanilla sums it: up from y -17, `(y + 0.5) + (scale +
+    // 0.1)` is a bit off what `(y + 0.5 + 0.1) + scale` gives.
+    check_at(dispense_position(3, -17, 4, UP, scale, (0.0, 0.1, 0.0)), (3.5, -16.5 + (scale + 0.1), 4.5), "up from y -17")
+    let (_, up_y, _) = dispense_position(3, -17, 4, UP, scale, (0.0, 0.1, 0.0))
+    check(up_y.to_bits() != (-16.5 + 0.1 + scale).to_bits(), "up from y -17 summed in Calcite's old order")
+    check_at(dispense_position(-8, 70, 12, SOUTH, scale, (0.0, 0.1, 0.0)), (-7.5, 70.5 + 0.1, 12.5 + scale), "south, the default")
+    // A huge scale and offset that cancel: vanilla adds them first, so the centre stays.
+    check_at(dispense_position(5, -60, 7, EAST, 1.0e20, (-1.0e20, 0.0, 0.0)), (5.5, -59.5, 7.5), "a huge scale and offset that cancel")
+    check_at(dispense_position(5, -60, 7, WEST, 1.0e20, (0.0, 0.0, 0.0)), (-1.0e20, -59.5, 7.5), "a huge scale")
+    check_at(dispense_position(5, -60, 7, EAST, 1.0, (1.0e20, 0.0, 0.0)), (1.0e20, -59.5, 7.5), "a huge offset")
+    // An infinite scale is NaN on the axes it doesn't face, `Infinity * 0`.
+    check_at(dispense_position(5, -60, 7, EAST, inf, (0.0, 0.1, 0.0)), (inf, nan, nan), "an infinite scale, east")
+    check_at(dispense_position(5, -60, 7, DOWN, inf, (0.0, 0.1, 0.0)), (nan, -inf, nan), "an infinite scale, down")
+    check_at(dispense_position(5, -60, 7, SOUTH, -inf, (0.0, 0.1, 0.0)), (nan, nan, -inf), "a scale of -Infinity, south")
+    // An infinite offset against an infinite scale the other way is NaN too, as is any offset
+    // where an infinite scale is.
+    check_at(dispense_position(5, -60, 7, EAST, inf, (-inf, 5.0, -inf)), (nan, nan, nan), "Infinity less Infinity")
+    // An infinite or NaN offset is that on its own axis only.
+    check_at(dispense_position(5, -60, 7, EAST, 0.7, (nan, 0.0, -inf)), (nan, -59.5, -inf), "NaN and -Infinity offsets")
+    check_at(dispense_position(5, -60, 7, UP, 0.7, (inf, -inf, 1.0e20)), (inf, -inf, 1.0e20), "infinite and huge offsets, up")
+    println("cal_2610: the dispense position sums as vanilla's, huge, infinite and NaN alike")
+}
+
+// --- Dispensing ----------------------------------------------------------------------------
+
+fn vanilla_context(regs: Registries) -> ChunkContext {
+    let made = ChunkFormat.new(regs.copy())!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("no flat chunk")
+    return made
+}
+
+fn vanilla_facts(regs: Registries) -> Facts {
+    let blocks = regs.find_builtin(String("minecraft:block")) else panic("no block registry")
+    let fluids = regs.find_builtin(String("minecraft:fluid")) else panic("no fluid registry")
+    return Facts.new(regs.builtin[blocks].copy(), regs.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn make_env(f: Facts) -> Env {
+    return Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+}
+
+fn make_level(loaded: Loaded, f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, vanilla_context(loaded.registries), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], ChunkLoaded.Generate, []), String("spawn chunk unread"))
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), String("spawn not full"))
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(make_env(f))
+    level.shared_items = some(loaded.items.copy())
+    level.items = some(loaded.items.value.copy())
+    level.loot = some(Shared(Loot.new(Shared(loaded.registries.copy()))))
+    level.place_facts = some(PlaceFacts.with_sound_sets(loaded.items.value))
+    return level
+}
+
+fn heard_sound(heard: List<Heard>, name: str) -> bool {
+    for h in heard {
+        if let Heard.Sound(s) = h {
+            if s.sound == name or s.sound == "minecraft:{name}" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn heard_event(heard: List<Heard>, kind: i32) -> bool {
+    for h in heard {
+        if let Heard.Event(e) = h {
+            if e.kind == kind {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A stack of two of `item` with its own dispense behaviors `behavior`.
+fn with_behavior(item: str, behavior: own Tag) -> Tag {
+    let Tag.Compound(m) = parse("\{id:\"minecraft:{item}\",count:2\}")! else panic("not a compound")
+    var stack = m.copy()
+    var components = JavaHashMap<String, Tag>()
+    components.insert(String("minecraft:dispense_behavior"), Tag.List([behavior]))
+    stack.insert(String("components"), Tag.Compound(components))
+    return Tag.Compound(stack)
+}
+
+// What a dispenser facing `facing` at x, y, z shoots with `stack` in it: the one shot, as it
+// does it, with its sound, its smoke and one of the stack gone.
+fn dispensed(e: Env, level: mut Level, f: Facts, x: i32, y: i32, z: i32, facing: str, stack: own Tag, sound: str, what: str) -> Shot {
+    let block = f.with_name(f.default_state(f.named_block(String("dispenser"))!), String("facing"), String(facing))!
+    check(level.set_block(x, y, z, block, UPDATE_ALL), "{what}: no dispenser")
+    check(level.set_container_slot_at(x, y, z, 0usize, some(stack)), "{what}: no stack")
+    _ = level.take_heard()
+    _ = level.take_dropped()
+    dispense_from(e, mut level, block, x, y, z, false)!
+    let heard = level.take_heard()
+    check(heard_sound(heard, sound), "{what}: no {sound}")
+    check(heard_event(heard, 2000), "{what}: no smoke")
+    check(not heard_event(heard, 1001), "{what}: it failed")
+    let left = level.container_slot_at(x, y, z, 0usize)! ?? panic("{what}: none left")
+    let Tag.Compound(lm) = left else panic("{what}: not a stack")
+    check(lm["count"].number_int() == some(1), "{what}: not one used")
+    let dropped = level.take_dropped()
+    check(dropped.len() == 1, "{what}: {dropped.len()} dropped")
+    let Dropped.Shot(shot) = dropped[0].copy() else panic("{what}: not a shot")
+    return shot
+}
+
+fn check_dispensing(loaded: Loaded) {
+    let f = vanilla_facts(loaded.registries)
+    let e = make_env(f)
+    var level = make_level(loaded, f)
+    let nan = f64.NAN
+    let inf = f64.INFINITY
+    let launch = "block.dispenser.launch"
+    // A huge offset, from JSON or NBT: shot from there, `1.0e20` across.
+    let a = dispensed(e, mut level, f, 0, -60, 0, "east", with_behavior("arrow", shoot((1.0e20, 0.0, 0.0), 1.0, 0.0f32, 1.0f32)), launch, "a huge offset")
+    check_at((a.x, a.y, a.z), (1.0e20, -59.5, 0.5), "a huge offset")
+    check(a.dx == 1 and a.dy == 0 and a.dz == 0 and a.power == 1.0f32 and a.uncertainty == 0.0f32, "a huge offset: not shot east")
+    // A NaN offset, from NBT.
+    let b = dispensed(e, mut level, f, 2, -60, 0, "south", with_behavior("arrow", shoot((nan, 0.1, 0.0), 0.7, 6.0f32, 1.1f32)), launch, "a NaN offset")
+    check_at((b.x, b.y, b.z), (nan, -59.5 + 0.1, 0.5 + 0.7), "a NaN offset")
+    // An infinite scale: Infinity ahead, NaN across.
+    let c = dispensed(e, mut level, f, 4, -60, 0, "up", with_behavior("snowball", shoot((0.0, 0.1, 0.0), inf, 6.0f32, 1.1f32)), launch, "an infinite scale")
+    check_at((c.x, c.y, c.z), (nan, inf, nan), "an infinite scale")
+    // A wind charge, aimed, at -Infinity, with its own sound.
+    let wind = parse(String(#"{type:"minecraft:shoot_projectile",offset:[0.0d,0.0d,0.0d],scale:1.0d,uncertainty:0.0f,power:1.5f,sound:{sound:"minecraft:entity.wind_charge.throw",volume:0.5f,pitch:1.0f}}"#))!
+    let Tag.Compound(wm) = wind else panic("no wind behavior")
+    var wind_inf = wm.copy()
+    wind_inf.insert(String("offset"), Tag.List([Tag.Double(-inf), Tag.Double(0.0), Tag.Double(0.0)]))
+    let d = dispensed(e, mut level, f, 6, -60, 0, "west", with_behavior("wind_charge", Tag.Compound(wind_inf)), "entity.wind_charge.throw", "a wind charge at -Infinity")
+    check_at((d.x, d.y, d.z), (-inf, -59.5, 0.5), "a wind charge at -Infinity")
+    check(d.aim != none, "a wind charge at -Infinity: not aimed")
+    // A huge scale and offset that cancel shoot from the dispenser's centre.
+    let g = dispensed(e, mut level, f, 8, -60, 0, "east", with_behavior("arrow", shoot((-1.0e20, 0.0, 0.0), 1.0e20, 0.0f32, 1.0f32)), launch, "a huge scale and offset")
+    check_at((g.x, g.y, g.z), (8.5, -59.5, 0.5), "a huge scale and offset")
+    // Vanilla's own default projectile, facing down, summed in vanilla's order.
+    let h = dispensed(e, mut level, f, 10, -60, 0, "down", parse(String(#"{id:"minecraft:arrow",count:2}"#))!, launch, "the default arrow, down")
+    let scale = f64(0.7f32)
+    check_at((h.x, h.y, h.z), (10.5, -59.5 + (scale * -1.0 + 0.1), 0.5), "the default arrow, down")
+    // And facing up from y -17, where Calcite's old order, `(y + 0.5 + 0.1) + scale`, rounds
+    // otherwise, as the rig's `nonfinite` session shows vanilla's arrow at y -15.70000001192093.
+    let i = dispensed(e, mut level, f, 12, -17, 0, "up", parse(String(#"{id:"minecraft:arrow",count:2}"#))!, launch, "the default arrow, up")
+    check_at((i.x, i.y, i.z), (12.5, -15.70000001192093, 0.5), "the default arrow, up")
+    check(i.y.to_bits() != (-16.5 + 0.1 + scale).to_bits(), "the default arrow, up, summed in Calcite's old order")
+    println("cal_2610: dispensers shoot from huge, infinite and NaN places as vanilla's do")
+}
+
+// --- Entity load ---------------------------------------------------------------------------
+
+fn body() -> Body {
+    return Body { id: 1, uuid: (0i64, 0i64), x: 0.0, y: 0.0, z: 0.0, width: 0.6f32, height: 1.8f32, eyes: 1.62f32, gravity: 0.08, random: LegacyRandom.new(0) }
+}
+
+fn saved(motion: List<f64>, rotation: List<f32>) -> JavaHashMap<String, Tag> {
+    var t = JavaHashMap<String, Tag>()
+    t.insert(String("Pos"), Tag.List([Tag.Double(1.5), Tag.Double(64.0), Tag.Double(-2.5)]))
+    var m = List<Tag>()
+    for v in motion {
+        m.push(Tag.Double(v))
+    }
+    t.insert(String("Motion"), Tag.List(m))
+    var r = List<Tag>()
+    for v in rotation {
+        r.push(Tag.Float(v))
+    }
+    t.insert(String("Rotation"), Tag.List(r))
+    return t
+}
+
+fn errors_of(lines: List<Entry>) -> List<String> {
+    var out = List<String>()
+    for l in lines {
+        let tag = match l.level {
+            LogLevel.Info => "info",
+            LogLevel.Warn => "warn",
+            LogLevel.Error => "error",
+        }
+        out.push("{tag}: {l.message}")
+    }
+    return out
+}
+
+fn check_motion(had: (f64, f64, f64), motion: List<f64>, want: (f64, f64, f64), what: str) {
+    var b = body()
+    let (hx, hy, hz) = had
+    b.vx = hx
+    b.vy = hy
+    b.vz = hz
+    var lines = List<Entry>()
+    check(b.load_from(saved(motion, [0.0f32, 0.0f32]), mut lines), "{what}: didn't load")
+    check(lines.is_empty(), "{what}: logged {errors_of(lines)}")
+    check_at((b.vx, b.vy, b.vz), want, what)
+}
+
+fn check_rotation(had: (f32, f32), rotation: List<f32>, want: (f32, f32), logged: List<String>, what: str) {
+    var b = body()
+    let (hy, hx) = had
+    b.y_rot = hy
+    b.x_rot = hx
+    var lines = List<Entry>()
+    check(b.load_from(saved([0.0, 0.0, 0.0], rotation), mut lines), "{what}: didn't load")
+    let (wy, wx) = want
+    check(b.y_rot.to_bits() == wy.to_bits() and b.x_rot.to_bits() == wx.to_bits(), "{what}: turned {b.y_rot}, {b.x_rot}, want {wy}, {wx}")
+    check(errors_of(lines) == logged, "{what}: logged {errors_of(lines)}, want {logged}")
+}
+
+fn check_load() {
+    let nan = f64.NAN
+    let inf = f64.INFINITY
+    // Past 10 either way is none on that axis; 10 itself stays.
+    check_motion((0.0, 0.0, 0.0), [1.0e20, 0.25, -10.0], (0.0, 0.25, -10.0), "a huge motion")
+    check_motion((0.0, 0.0, 0.0), [inf, -inf, 0.5], (0.0, 0.0, 0.5), "an infinite motion")
+    // A NaN anywhere keeps the motion it had, on every axis.
+    check_motion((0.0, 0.0, 0.0), [nan, 0.5, 0.25], (0.0, 0.0, 0.0), "a NaN motion, new")
+    check_motion((0.1, -0.2, 0.3), [0.5, nan, 0.25], (0.1, -0.2, 0.3), "a NaN motion onto one moving")
+    check_motion((0.1, -0.2, 0.3), [nan, nan, nan], (0.1, -0.2, 0.3), "all NaN")
+    check_motion((0.1, -0.2, 0.3), [1.0e20, 0.5, -0.25], (0.0, 0.5, -0.25), "a huge motion onto one moving")
+    // A NaN in a still body's, a shulker's: none, as ever.
+    var still = body()
+    still.still = true
+    var still_lines = List<Entry>()
+    check(still.load_from(saved([nan, 0.5, 0.0], [0.0f32, 0.0f32]), mut still_lines), "a still body didn't load")
+    check_at((still.vx, still.vy, still.vz), (0.0, 0.0, 0.0), "a still body")
+
+    // An angle that isn't finite is discarded and logged; the other is read; it loads.
+    check_rotation((33.0f32, 10.0f32), [f32.NAN, 45.0f32], (33.0f32, 45.0f32), [String("error: Invalid entity rotation: NaN, discarding.")], "a NaN yaw")
+    check_rotation((33.0f32, 10.0f32), [400.0f32, f32.NAN], (40.0f32, 10.0f32), [String("error: Invalid entity rotation: NaN, discarding.")], "a NaN pitch")
+    check_rotation((-12.0f32, -5.0f32), [f32.INFINITY, f32.NEG_INFINITY], (-12.0f32, -5.0f32), [String("error: Invalid entity rotation: Infinity, discarding."), String("error: Invalid entity rotation: -Infinity, discarding.")], "infinite angles")
+    check_rotation((0.0f32, 0.0f32), [1.0e30f32, 1.0e30f32], (1.0e30f32 % 360.0f32, 90.0f32), List<String>(), "huge angles")
+
+    // A place that isn't finite fails the load, as `Entity has invalid position` does; an
+    // infinite one is clamped to the world's reach and loads.
+    var lost = body()
+    var t = saved([0.0, 0.0, 0.0], [0.0f32, 0.0f32])
+    t.insert(String("Pos"), Tag.List([Tag.Double(nan), Tag.Double(64.0), Tag.Double(0.0)]))
+    var lost_lines = List<Entry>()
+    check(not lost.load_from(t, mut lost_lines), "a NaN place loaded")
+    check(errors_of(lost_lines) == [String("warn: Exception loading entity: net.minecraft.ReportedException: Loading entity NBT")], "a NaN place: logged {errors_of(lost_lines)}")
+    var far = body()
+    var ft = saved([0.0, 0.0, 0.0], [f32.NAN, 0.0f32])
+    ft.insert(String("Pos"), Tag.List([Tag.Double(inf), Tag.Double(-1.0e20), Tag.Double(-inf)]))
+    var far_lines = List<Entry>()
+    check(far.load_from(ft, mut far_lines), "an infinite place didn't load")
+    check_at((far.x, far.y, far.z), (3.0000512e7, -2.0e7, -3.0000512e7), "an infinite place")
+    check(errors_of(far_lines) == [String("error: Invalid entity rotation: NaN, discarding.")], "an infinite place: logged {errors_of(far_lines)}")
+    // The angle's discarded before the place fails, as vanilla logs them.
+    var both = body()
+    var bt = saved([0.0, 0.0, 0.0], [f32.NAN, 0.0f32])
+    bt.insert(String("Pos"), Tag.List([Tag.Double(0.0), Tag.Double(nan), Tag.Double(0.0)]))
+    var both_lines = List<Entry>()
+    check(not both.load_from(bt, mut both_lines), "a NaN place and angle loaded")
+    check(errors_of(both_lines) == [String("error: Invalid entity rotation: NaN, discarding."), String("warn: Exception loading entity: net.minecraft.ReportedException: Loading entity NBT")], "a NaN place and angle: logged {errors_of(both_lines)}")
+    println("cal_2610: entities load NaN, infinite and huge motion and angles as vanilla's do")
+}
+
+pub fn main() {
+    check_codec()
+    check_position()
+    check_load()
+    check_dispensing(load_vanilla()!)
+    println("ok")
+}

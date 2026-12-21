@@ -245,7 +245,7 @@ Sustituye las líneas descriptivas de este plugin en el inventario y el contened
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.7 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 246 | 1.7 | region | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);

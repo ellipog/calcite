@@ -99,22 +99,34 @@ fn str_of(m: LinkedMap<String, Tag>, key: str) -> String? {
     }
 }
 
-fn num_of(m: LinkedMap<String, Tag>, key: str) -> f64? {
-    return match tag_at(m, key) {
-        some(Tag.Byte(v)) => some(f64(v)),
-        some(Tag.Short(v)) => some(f64(v)),
-        some(Tag.Int(v)) => some(f64(v)),
-        some(Tag.Long(v)) => some(f64.nearest(v)),
-        some(Tag.Float(v)) => some(f64(v)),
-        some(Tag.Double(v)) => some(v),
-        _ => none,
+// A whole-number bound's exact value, or why the tag isn't one.
+fn whole_of(tag: Tag, key: str) -> i64 ! String {
+    return match tag {
+        Tag.Byte(v) => i64(v),
+        Tag.Short(v) => i64(v),
+        Tag.Int(v) => i64(v),
+        Tag.Long(v) => v,
+        _ => fail "`{key}` isn't a whole number",
     }
 }
 
-fn flag_of(m: LinkedMap<String, Tag>, key: str) -> bool {
-    return match tag_at(m, key) {
-        some(Tag.Byte(v)) => v != 0,
-        _ => false,
+// A real-number bound's value, or why the tag isn't one.
+fn real_of(tag: Tag, key: str) -> f64 ! String {
+    return match tag {
+        Tag.Byte(v) => f64(v),
+        Tag.Short(v) => f64(v),
+        Tag.Int(v) => f64(v),
+        Tag.Long(v) => f64.nearest(v),
+        Tag.Float(v) => f64(v),
+        Tag.Double(v) => v,
+        _ => fail "`{key}` isn't a number",
+    }
+}
+
+fn flag_of(tag: Tag, key: str) -> bool ! String {
+    return match tag {
+        Tag.Byte(v) => v != 0,
+        _ => fail "`{key}` isn't a bool",
     }
 }
 
@@ -126,13 +138,42 @@ fn put_be(out: mut List<u8>, v: u64, bytes: usize) {
     }
 }
 
+fn put_whole(out: mut List<u8>, key: str, v: i64, parser: String) ! String {
+    if parser == "integer" {
+        if v < i64(i32.MIN) or v > i64(i32.MAX) {
+            fail "`{key}` {v} doesn't fit an integer"
+        }
+        put_be(mut out, u64(u32.wrap(i32.wrap(v))), 4)
+    } else {
+        put_be(mut out, u64.wrap(v), 8)
+    }
+}
+
+fn put_real(out: mut List<u8>, key: str, v: f64, parser: String) ! String {
+    if parser == "float" {
+        let f = f32.nearest(v)
+        if not f.is_finite() {
+            fail "`{key}` doesn't fit a float"
+        }
+        put_be(mut out, u64(f.to_bits()), 4)
+    } else {
+        put_be(mut out, v.to_bits(), 8)
+    }
+}
+
 // An argument's properties as the commands packet sends them, from its spec's `props`, or why they
 // don't fit its parser.
 fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! String {
     var out = List<u8>()
-    if parser == "integer" or parser == "long" or parser == "float" or parser == "double" {
-        let min = num_of(props, "min")
-        let max = num_of(props, "max")
+    if parser == "integer" or parser == "long" {
+        var min: i64? = none
+        var max: i64? = none
+        if let tag = tag_at(props, "min") {
+            min = some(try whole_of(tag, "min"))
+        }
+        if let tag = tag_at(props, "max") {
+            max = some(try whole_of(tag, "max"))
+        }
         var flags: u8 = 0
         if min != none {
             flags |= 1
@@ -141,17 +182,49 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
             flags |= 2
         }
         out.push(flags)
-        for bound in [min, max] {
-            let v = bound else continue
-            if parser == "integer" {
-                put_be(mut out, u64(u32.wrap(i32.saturate(v))), 4)
-            } else if parser == "long" {
-                put_be(mut out, u64.wrap(i64.saturate(v)), 8)
-            } else if parser == "float" {
-                put_be(mut out, u64(f32.nearest(v).to_bits()), 4)
-            } else {
-                put_be(mut out, v.to_bits(), 8)
+        if let lo = min {
+            try put_whole(mut out, "min", lo, parser)
+        }
+        if let hi = max {
+            try put_whole(mut out, "max", hi, parser)
+        }
+        if let lo = min {
+            if let hi = max {
+                if lo > hi {
+                    fail "its min {lo} is above its max {hi}"
+                }
             }
+        }
+    } else if parser == "float" or parser == "double" {
+        var min: f64? = none
+        var max: f64? = none
+        if let tag = tag_at(props, "min") {
+            let v = try real_of(tag, "min")
+            if not v.is_finite() {
+                fail "`min` isn't a finite number"
+            }
+            min = some(v)
+        }
+        if let tag = tag_at(props, "max") {
+            let v = try real_of(tag, "max")
+            if not v.is_finite() {
+                fail "`max` isn't a finite number"
+            }
+            max = some(v)
+        }
+        var flags: u8 = 0
+        if min != none {
+            flags |= 1
+        }
+        if max != none {
+            flags |= 2
+        }
+        out.push(flags)
+        if let lo = min {
+            try put_real(mut out, "min", lo, parser)
+        }
+        if let hi = max {
+            try put_real(mut out, "max", hi, parser)
         }
         if let lo = min {
             if let hi = max {
@@ -162,11 +235,15 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
         }
     } else if parser == "entity" {
         var flags: u8 = 0
-        if flag_of(props, "single") {
-            flags |= 1
+        if let tag = tag_at(props, "single") {
+            if try flag_of(tag, "single") {
+                flags |= 1
+            }
         }
-        if flag_of(props, "players") {
-            flags |= 2
+        if let tag = tag_at(props, "players") {
+            if try flag_of(tag, "players") {
+                flags |= 2
+            }
         }
         out.push(flags)
     } else if parser == "vec2" or parser == "vec3" {

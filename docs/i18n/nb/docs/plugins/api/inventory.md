@@ -245,7 +245,7 @@ Erstatter beskrivelsene fra dette tillegget i inventaret og den åpne beholderen
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.7 | region | ingen | `core` | versjonsuavhengig |
+| 246 | 1.7 | region | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);

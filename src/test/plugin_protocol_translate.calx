@@ -15,14 +15,16 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag, read_any}
+import plugin.isolation.{FaultKind, MAX_CONNECTION_HEAPS, connection_heap_count}
 import plugin.abi_v1.{
     AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CAP_EVENTS, CAP_NET_HTTP,
     CAP_RAW_PACKETS, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, FEATURE_CORE,
-    FEATURE_RAW_PACKETS, FRAME_DIRECTION_CLOSED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION,
+    FEATURE_RAW_PACKETS, FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLOSED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION,
     PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE,
     PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_ITEM,
     SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_OK,
-    STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN,
+    STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP,
+    TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN,
 }
 import plugin.block_views.{BlockView}
 import plugin.bundle.{native_ext}
@@ -46,6 +48,7 @@ import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
+import server.access.{Access, Ban}
 import server.client_ids.{client_packet, mapped, shares_view, view_only}
 import server.configuration.{Configuration}
 import server.i18n.{Locale}
@@ -58,7 +61,7 @@ import server.status.{ServerStatus}
 import std.bytes.{put_u32_le}
 import std.crypto.{X25519Key}
 import std.env.{variable}
-import std.fs.{current_dir, make_dir_all, temp_dir, write_text}
+import std.fs.{current_dir, make_dir_all, read_text, temp_dir, write_text}
 import std.net.{Conn, Event, Net}
 import std.path.{join}
 import std.process.{Command, which}
@@ -100,11 +103,24 @@ fn nbt_text(text: str) -> List<u8> {
     return out
 }
 
-fn profile_nbt(name: str, uuid: str?, enter_config: bool?) -> List<u8> {
+fn profile_nbt_with_props(name: str, uuid: str?, enter_config: bool?, props: List<(str, str, str?)>) -> List<u8> {
     var m = JavaHashMap<String, Tag>()
     m.insert(String("name"), Tag.Str(String(name)))
     if let u = uuid {
         m.insert(String("uuid"), Tag.Str(String(u)))
+    }
+    if not props.is_empty() {
+        var plist = List<Tag>()
+        for (pname, pvalue, psig) in props {
+            var pm = JavaHashMap<String, Tag>()
+            pm.insert(String("name"), Tag.Str(String(pname)))
+            pm.insert(String("value"), Tag.Str(String(pvalue)))
+            if let sig = psig {
+                pm.insert(String("signature"), Tag.Str(String(sig)))
+            }
+            plist.push(Tag.Compound(pm))
+        }
+        m.insert(String("properties"), Tag.List(plist))
     }
     if let ec = enter_config {
         m.insert(String("enter_configuration"), Tag.Byte(if ec { 1i8 } else { 0i8 }))
@@ -112,6 +128,10 @@ fn profile_nbt(name: str, uuid: str?, enter_config: bool?) -> List<u8> {
     var out = List<u8>()
     Tag.Compound(m).write_any(mut out)!
     return out
+}
+
+fn profile_nbt(name: str, uuid: str?, enter_config: bool?) -> List<u8> {
+    return profile_nbt_with_props(name, uuid, enter_config, [])
 }
 
 fn read_nbt_compound(bytes: List<u8>) -> JavaHashMap<String, Tag> {
@@ -299,8 +319,10 @@ fn host_v1_calls() {
     yes(not info_bytes.is_empty(), "connection_info wrote bytes")
     yes(read_nbt_compound(info_bytes)["protocol"] == Tag.Int(778i32), "connection_info protocol")
 
+    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_CONNECTION_HEAP)}", "{STATUS_UNSUPPORTED}", "no native SDK heap on an ordinary host")
     check("{host.connection_translate(tok, current, 777, 0x80u32)}", "{STATUS_BAD_ARGUMENT}", "unknown translate flag")
-    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_OWN_LOGIN)}", "{STATUS_OK}", "connection_translate in handshake")
+    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_NOTIFY_ACCEPTED)}", "{STATUS_BAD_ARGUMENT}", "accepted requires login ownership")
+    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_NOTIFY_ACCEPTED)}", "{STATUS_OK}", "connection_translate in handshake")
     check("{host.connection_state_write(tok, current, [1u8, 2, 3])}", "{STATUS_OK}", "state write")
     var rdata = List<u8>()
     let rs = host.connection_state_read(tok, current, mut rdata)
@@ -336,6 +358,10 @@ fn host_v1_calls() {
     check("{host.connection_login_complete(ftok, current, profile_nbt("Steve", none, none))}", "{STATUS_OK}", "login_complete")
     check("{host.connection_login_complete(ftok, current, profile_nbt("Steve", none, none))}", "{STATUS_WRONG_PHASE}", "duplicate login_complete in same invocation rejected")
     check("{host.connection_disconnect(ftok, current, nbt_text("bye"))}", "{STATUS_OK}", "connection_disconnect")
+    var login_async = AbiHandle { raw: 0 }
+    let sql_probe = String("SELECT 1")
+    check("{host.async_http(ftok, [], 1, mut login_async)}", "{STATUS_UNSUPPORTED}", "async_http passes phase check in active login frame")
+    check("{host.async_sql(ftok, sql_probe.copy(), [], 1, mut login_async)}", "{STATUS_UNSUPPORTED}", "async_sql passes phase check in active login frame")
     var unused_buf = List<u8>()
     check("{host.connection_info(ftok, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), mut unused_buf)}", "{STATUS_BAD_HANDLE}", "non-connection handle")
     check("{host.connection_info(ftok, connection_handle(1, 2), mut unused_buf)}", "{STATUS_STALE_HANDLE}", "other connection in net call")
@@ -384,6 +410,51 @@ fn host_v1_calls() {
     check("{host.connection_set_compression(ctok, current, 256)}", "{STATUS_WRONG_PHASE}", "connection_set_compression rejected in closed notification")
     check("{host.connection_login_complete(ctok, current, profile_nbt("Steve", none, none))}", "{STATUS_WRONG_PHASE}", "connection_login_complete rejected in closed notification")
     check("{host.registry_remap_fallback(ctok, current, REGISTRY_BLOCK, [])}", "{STATUS_WRONG_PHASE}", "registry_remap_fallback rejected in closed notification")
+    _ = collect_effects(state_addr, true)
+    h.end()
+
+    // FRAME_DIRECTION_ACCEPTED allows reading the resolved profile and emitting clientbound
+    // frames, state updates, encryption, compression and disconnect, while rejecting packet
+    // mutation, serverbound frame_emit, protocol/remap updates, login completion and async calls.
+    let acc_input = profile_nbt_with_props(
+        "AccUnit",
+        some("069a79f4-44e9-4726-a5be-fca90e38aaf5"),
+        none,
+        [("textures", "val1", some("sig1")), ("plain", "val2", none)],
+    )
+    var b_acc = Bindings.empty(none)
+    b_acc.plugin = 1
+    b_acc.net = NetCall {
+        connection: live.raw,
+        state: PROTOCOL_STATE_LOGIN,
+        kind: CALL_KIND_FRAME,
+        target: frame_target(PROTOCOL_STATE_LOGIN, FRAME_DIRECTION_ACCEPTED, 0),
+    }
+    b_acc.net_info = some(snap.copy())
+    _ = h.attach(b_acc)
+    let atok = h.begin(SCOPE_NET, false, acc_input.copy())
+    var abuf = List<u8>()
+    check("{host.packet_read(atok, mut abuf)}", "{STATUS_OK}", "packet_read allowed in accepted notification")
+    yes(abuf == acc_input, "packet_read returns accepted profile bytes")
+    check("{host.connection_info(atok, current, mut abuf)}", "{STATUS_OK}", "connection_info allowed in accepted notification")
+    check("{host.connection_state_write(atok, current, [4u8, 5])}", "{STATUS_OK}", "connection_state_write allowed in accepted notification")
+    var astate = List<u8>()
+    check("{host.connection_state_read(atok, current, mut astate)}", "{STATUS_OK}", "connection_state_read allowed in accepted notification")
+    yes(astate == [4u8, 5], "connection_state_read sees same-call write in accepted notification")
+    check("{host.frame_emit(atok, current, DIRECTION_CLIENTBOUND, 0x7A, [9u8])}", "{STATUS_OK}", "frame_emit clientbound allowed in accepted notification")
+    check("{host.connection_set_encryption(atok, current, [1u8; 16])}", "{STATUS_OK}", "connection_set_encryption allowed in accepted notification")
+    check("{host.connection_set_compression(atok, current, 256)}", "{STATUS_OK}", "connection_set_compression allowed in accepted notification")
+    check("{host.connection_disconnect(atok, current, nbt_text("stop"))}", "{STATUS_OK}", "connection_disconnect allowed in accepted notification")
+    check("{host.packet_cancel(atok)}", "{STATUS_WRONG_PHASE}", "packet_cancel rejected in accepted notification")
+    check("{host.packet_replace(atok, [1u8, 2])}", "{STATUS_WRONG_PHASE}", "packet_replace rejected in accepted notification")
+    check("{host.frame_replace(atok, 3, [4u8, 5])}", "{STATUS_WRONG_PHASE}", "frame_replace rejected in accepted notification")
+    check("{host.frame_emit(atok, current, DIRECTION_SERVERBOUND, 0x10, [7u8])}", "{STATUS_WRONG_PHASE}", "frame_emit serverbound rejected in accepted notification")
+    check("{host.connection_protocol_set(atok, current, 778)}", "{STATUS_WRONG_PHASE}", "connection_protocol_set rejected in accepted notification")
+    check("{host.registry_remap_fallback(atok, current, REGISTRY_BLOCK, [])}", "{STATUS_WRONG_PHASE}", "registry_remap_fallback rejected in accepted notification")
+    check("{host.connection_login_complete(atok, current, profile_nbt("Steve", none, none))}", "{STATUS_WRONG_PHASE}", "connection_login_complete rejected in accepted notification")
+    var acc_async = AbiHandle { raw: 0 }
+    check("{host.async_http(atok, [], 1, mut acc_async)}", "{STATUS_WRONG_PHASE}", "async_http rejected in accepted notification")
+    check("{host.async_sql(atok, sql_probe, [], 1, mut acc_async)}", "{STATUS_WRONG_PHASE}", "async_sql rejected in accepted notification")
     _ = collect_effects(state_addr, true)
     h.end()
 
@@ -1093,7 +1164,10 @@ fn tcp_own_login_encryption_and_compression() {
 // 6b. Live TCP: TRANSLATE_FLAG_OWN_LOGIN with enter_configuration = 0 & hot_restart_refused
 // ---------------------------------------------------------------------------
 
-struct OwnLoginAckTranslator {}
+struct OwnLoginAckTranslator {
+    notify: bool = false
+    enter: bool = false
+}
 
 impl NetPlugins for OwnLoginAckTranslator {
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
@@ -1105,19 +1179,241 @@ impl NetPlugins for OwnLoginAckTranslator {
             var p = ClientIntention.read(mut r)!
             p.protocol_version = PROTOCOL_VERSION
             _ = out.replace(body(p))
-            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN))
+            let flags = if self.notify { TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_NOTIFY_ACCEPTED } else { TRANSLATE_FLAG_OWN_LOGIN }
+            out.translate_claim = some((777, flags))
             return out
         }
         if kind != CALL_KIND_FRAME { return out }
         let state = u32.wrap(target & 0xFFu64)
         let dir = u32.wrap((target >> 8) & 0xFFu64)
         let pid = u32.wrap(target >> 16)
-        if state == PROTOCOL_STATE_LOGIN and dir == DIRECTION_SERVERBOUND and pid == 0x55 {
+        if dir == FRAME_DIRECTION_ACCEPTED {
+            yes(self.notify and state == PROTOCOL_STATE_LOGIN and pid == 0, "opted in, still in login")
+            let (p, _) = parse_login_profile(input)!
+            yes(p.name == "AckPlayer" and p.id.to_string() == "069a79f4-44e9-4726-a5be-fca90e38aaf5", "resolved non-offline UUID")
             _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x7A, [9u8])
-            out.frame_ops.push(FrameOp.CompleteLogin(profile_nbt("AckPlayer", none, some(false))))
+        }
+        if state == PROTOCOL_STATE_LOGIN and dir == DIRECTION_SERVERBOUND and pid == 0x55 {
+            if not self.notify { _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x7A, [9u8]) }
+            let uuid: str? = if self.notify { some("069a79f4-44e9-4726-a5be-fca90e38aaf5") } else { none }
+            out.frame_ops.push(FrameOp.CompleteLogin(profile_nbt("AckPlayer", uuid, some(self.enter))))
         }
         return out
     }
+}
+
+fn tcp_login_accepted(enter: bool) {
+    var h = NetHooks()
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    h.plugins = OwnLoginAckTranslator { notify: true, enter: enter }
+    h.freeze()
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
+    let hello = packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake)
+    rig.send(hello.copy())
+    rig.send(packet_bytes(0x55, []))
+    rig.tick(50)
+    var first = Reader.new(rig.clients[0].frame() ?? panic("missing acceptance reply"))
+    yes(first.varint()! == 0x7A and first.rest() == [9u8], "accepted before any configuration traffic")
+    if not enter { rig.send(packet(ServerboundLoginAcknowledged {}, State.Login)) }
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig.tick(50)
+    while let frame = rig.clients[0].frame() {
+        var rd = Reader.new(frame)
+        yes(rd.varint()! != 0x7A, "only one acceptance")
+    }
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    yes(rig.took(0, ClientboundLogin.id(State.Play)), "accepted login reaches play")
+    let second = rig.connect()
+    rig.send(hello, second)
+    rig.send(packet_bytes(0x55, []), second)
+    yes(not rig.took(second, 0x7A), "no success while the first player is still in the world")
+    rig.tick(50)
+    rig.tick(50)
+    yes(rig.took(second, 0x7A), "success after duplicate leaves")
+}
+
+struct AcceptedEdgeTranslator {
+    // 0: verify properties & emit 0x7A, 1: fault (actions.failed), 2: connection_disconnect
+    mode: i32
+    enter: bool = true
+    player_name: str = "PropPlayer"
+    uuid: str? = some("069a79f4-44e9-4726-a5be-fca90e38aaf5")
+    props: List<(str, str, str?)> = []
+    accepted: Sender<u64>
+    closed_states: Sender<u32>
+}
+
+impl NetPlugins for AcceptedEdgeTranslator {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = plugin
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            var r = Reader.new(input.copy())
+            var p = ClientIntention.read(mut r)!
+            p.protocol_version = PROTOCOL_VERSION
+            _ = out.replace(body(p))
+            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_NOTIFY_ACCEPTED))
+            return out
+        }
+        if kind != CALL_KIND_FRAME { return out }
+        let state = u32.wrap(target & 0xFFu64)
+        let dir = u32.wrap((target >> 8) & 0xFFu64)
+        let pid = u32.wrap(target >> 16)
+        if dir == FRAME_DIRECTION_CLOSED {
+            self.closed_states.send(state)
+            return out
+        }
+        if dir == FRAME_DIRECTION_ACCEPTED {
+            yes(state == PROTOCOL_STATE_LOGIN and pid == 0, "accepted fires in login with packet ID 0")
+            self.accepted.send(connection)
+            if self.mode == 0 {
+                let raw = read_nbt_compound(input.copy())
+                yes(raw["name"] == Tag.Str(String(self.player_name)), "accepted NBT name matches")
+                let Tag.IntArray(ints) = raw["uuid"] else panic("accepted uuid must be IntArray")
+                yes(ints.len() == 4, "accepted uuid has 4 ints")
+                let Tag.List(plist) = raw["properties"] else panic("accepted properties must be List")
+                yes(plist.len() == 2, "accepted properties list has 2 entries")
+                let Tag.Compound(p0) = plist[0] else panic("property 0 compound")
+                yes(p0["name"] == Tag.Str(String("textures")) and p0["value"] == Tag.Str(String("eyJ0ZXh0dXJlcyI6e319")) and p0["signature"] == Tag.Str(String("sig-abc-123")), "signed property preserved")
+                let Tag.Compound(p1) = plist[1] else panic("property 1 compound")
+                yes(p1["name"] == Tag.Str(String("plain_prop")) and p1["value"] == Tag.Str(String("no-sig-value")) and not p1.contains("signature"), "unsigned property omits signature")
+                let (parsed, _) = parse_login_profile(input)!
+                yes(parsed.properties.len() == 2 and parsed.properties[0].signature == some(String("sig-abc-123")) and parsed.properties[1].signature == none, "parse_login_profile round-trips properties")
+                _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x7A, [0x5Au8])
+            } else if self.mode == 1 {
+                _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x7A, [0x5Au8])
+                out.failed = true
+            } else if self.mode == 2 {
+                out.frame_ops.push(FrameOp.Disconnect(nbt_text("rejected in accepted")))
+            }
+            return out
+        }
+        if state == PROTOCOL_STATE_LOGIN and dir == DIRECTION_SERVERBOUND and pid == 0x55 {
+            out.frame_ops.push(FrameOp.CompleteLogin(profile_nbt_with_props(self.player_name, self.uuid, some(self.enter), self.props.copy())))
+        }
+        return out
+    }
+}
+
+fn tcp_login_accepted_properties_refusals_and_failures() {
+    let hello = packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake)
+
+    // 1. Profile properties (with and without signature) round-trip in FRAME_DIRECTION_ACCEPTED.
+    var acc_prop = Receiver<u64>()
+    var cls_prop = Receiver<u32>()
+    var hp = NetHooks()
+    check("{hp.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    hp.plugins = AcceptedEdgeTranslator {
+        mode: 0,
+        enter: true,
+        props: [("textures", "eyJ0ZXh0dXJlcyI6e319", some("sig-abc-123")), ("plain_prop", "no-sig-value", none)],
+        accepted: acc_prop.sender(),
+        closed_states: cls_prop.sender(),
+    }
+    hp.freeze()
+    var rig_p = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(hp), none)
+    rig_p.send(hello.copy())
+    rig_p.send(packet_bytes(0x55, []))
+    rig_p.tick(50)
+    yes(acc_prop.next() != none and acc_prop.next() == none, "properties accepted fired once")
+    var f0 = Reader.new(rig_p.clients[0].frame() ?? panic("missing 0x7A reply for properties test"))
+    yes(f0.varint()! == 0x7A and f0.rest() == [0x5Au8], "0x7A preceded configuration")
+    rig_p.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig_p.tick(50)
+    rig_p.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig_p.tick(50)
+    yes(rig_p.took(0, ClientboundLogin.id(State.Play)), "properties player reached Play")
+    rig_p.close(0)
+    rig_p.settle()
+    rig_p.tick(50)
+    yes(cls_prop.next() == some(PROTOCOL_STATE_PLAY), "closed fired in Play for properties test")
+    no_error_logs(mut rig_p.server, "accepted properties")
+
+    // 2. Admission refusal (whitelist and UUID ban) suppresses FRAME_DIRECTION_ACCEPTED.
+    var acc_wl = Receiver<u64>()
+    var cls_wl = Receiver<u32>()
+    var hwl = NetHooks()
+    check("{hwl.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    hwl.plugins = AcceptedEdgeTranslator { mode: 0, enter: true, accepted: acc_wl.sender(), closed_states: cls_wl.sender() }
+    hwl.freeze()
+    var rig_wl = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(hwl), none)
+    rig_wl.server.set_access(Access.empty(true))
+    rig_wl.send(hello.copy())
+    rig_wl.send(packet_bytes(0x55, []))
+    rig_wl.tick(50)
+    yes(acc_wl.next() == none, "whitelist refusal suppressed FRAME_DIRECTION_ACCEPTED")
+    let wl_raw = rig_wl.clients[0].frame() ?? panic("expected whitelist disconnect")
+    var wlr = Reader.new(wl_raw)
+    check("{wlr.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "whitelist login disconnect ID")
+    let wl_disc = ClientboundLoginDisconnect.read(mut wlr)!
+    yes(wl_disc.reason_json.contains("not_whitelisted"), "whitelist disconnect reason: {wl_disc.reason_json}")
+    yes(rig_wl.clients[0].closed and rig_wl.clients[0].frame() == none, "whitelist refused client closed without configuration")
+    yes(cls_wl.next() == some(PROTOCOL_STATE_LOGIN), "closed fired in Login after whitelist refusal")
+    no_error_logs(mut rig_wl.server, "whitelist refusal")
+
+    var acc_ban = Receiver<u64>()
+    var cls_ban = Receiver<u32>()
+    var hban = NetHooks()
+    check("{hban.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    hban.plugins = AcceptedEdgeTranslator { mode: 0, enter: true, accepted: acc_ban.sender(), closed_states: cls_ban.sender() }
+    hban.freeze()
+    var rig_ban = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(hban), none)
+    var ban_access = Access.empty(false)
+    let banned_id = Uuid.parse("069a79f4-44e9-4726-a5be-fca90e38aaf5")!
+    ban_access.ban(banned_id, Ban { name: String("PropPlayer"), created: 0, source: String("test"), expires: none, reason: some(String("banned in test")) })
+    rig_ban.server.set_access(ban_access)
+    rig_ban.send(hello.copy())
+    rig_ban.send(packet_bytes(0x55, []))
+    rig_ban.tick(50)
+    yes(acc_ban.next() == none, "ban refusal suppressed FRAME_DIRECTION_ACCEPTED")
+    let ban_raw = rig_ban.clients[0].frame() ?? panic("expected ban disconnect")
+    var banr = Reader.new(ban_raw)
+    check("{banr.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "ban login disconnect ID")
+    let ban_disc = ClientboundLoginDisconnect.read(mut banr)!
+    yes(ban_disc.reason_json.contains("banned in test"), "ban disconnect reason: {ban_disc.reason_json}")
+    yes(rig_ban.clients[0].closed and rig_ban.clients[0].frame() == none, "banned client closed without configuration")
+    yes(cls_ban.next() == some(PROTOCOL_STATE_LOGIN), "closed fired in Login after ban refusal")
+    no_error_logs(mut rig_ban.server, "ban refusal")
+
+    // 3. Translator fault (actions.failed) during FRAME_DIRECTION_ACCEPTED closes cleanly without configure().
+    for enter_cfg in [true, false] {
+        var acc_f = Receiver<u64>()
+        var cls_f = Receiver<u32>()
+        var hf = NetHooks()
+        check("{hf.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+        hf.plugins = AcceptedEdgeTranslator { mode: 1, enter: enter_cfg, accepted: acc_f.sender(), closed_states: cls_f.sender() }
+        hf.freeze()
+        var rig_f = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(hf), none)
+        rig_f.send(hello.copy())
+        rig_f.send(packet_bytes(0x55, []))
+        rig_f.tick(50)
+        yes(acc_f.next() != none and acc_f.next() == none, "fault test called accepted once (enter={enter_cfg})")
+        yes(rig_f.clients[0].closed and rig_f.clients[0].frame() == none, "failed accepted closed with zero frames and no configure() (enter={enter_cfg})")
+        yes(cls_f.next() == some(PROTOCOL_STATE_LOGIN), "closed fired in Login after accepted fault (enter={enter_cfg})")
+        no_error_logs(mut rig_f.server, "accepted fault")
+    }
+
+    // 4. Translator connection_disconnect during FRAME_DIRECTION_ACCEPTED closes cleanly without configure().
+    var acc_d = Receiver<u64>()
+    var cls_d = Receiver<u32>()
+    var hd = NetHooks()
+    check("{hd.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    hd.plugins = AcceptedEdgeTranslator { mode: 2, enter: true, accepted: acc_d.sender(), closed_states: cls_d.sender() }
+    hd.freeze()
+    var rig_d = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(hd), none)
+    rig_d.send(hello)
+    rig_d.send(packet_bytes(0x55, []))
+    rig_d.tick(50)
+    yes(acc_d.next() != none and acc_d.next() == none, "disconnect test called accepted once")
+    let d_raw = rig_d.clients[0].frame() ?? panic("expected login disconnect from accepted")
+    var dr = Reader.new(d_raw)
+    check("{dr.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "accepted disconnect ID")
+    let d_disc = ClientboundLoginDisconnect.read(mut dr)!
+    yes(d_disc.reason_json.contains("rejected in accepted"), "accepted disconnect text: {d_disc.reason_json}")
+    yes(rig_d.clients[0].closed and rig_d.clients[0].frame() == none, "accepted disconnect closed cleanly without entering configure()")
+    yes(cls_d.next() == some(PROTOCOL_STATE_LOGIN), "closed fired in Login after accepted disconnect")
+    no_error_logs(mut rig_d.server, "accepted disconnect")
 }
 
 fn tcp_own_login_ack_and_hot_restart_refused() {
@@ -1271,6 +1567,7 @@ fn tcp_own_login_ack_waits_until_max_login_ticks() {
 // ---------------------------------------------------------------------------
 
 struct OwnLoginCloseTracker {
+    accepted: Sender<u64>
     closed_states: Sender<u32>
 }
 
@@ -1284,13 +1581,14 @@ impl NetPlugins for OwnLoginCloseTracker {
             var p = ClientIntention.read(mut r)!
             p.protocol_version = PROTOCOL_VERSION
             _ = out.replace(body(p))
-            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN))
+            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_NOTIFY_ACCEPTED))
             return out
         }
         if kind != CALL_KIND_FRAME { return out }
         let state = u32.wrap(target & 0xFFu64)
         let dir = u32.wrap((target >> 8) & 0xFFu64)
         let pid = u32.wrap(target >> 16)
+        if dir == FRAME_DIRECTION_ACCEPTED { self.accepted.send(connection) }
         if dir == FRAME_DIRECTION_CLOSED {
             self.closed_states.send(state)
             return out
@@ -1307,7 +1605,8 @@ fn tcp_own_login_disconnect_mid_wait() {
     var closed_rx = Receiver<u32>()
     var h = NetHooks()
     check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
-    h.plugins = OwnLoginCloseTracker { closed_states: closed_rx.sender() }
+    var accepted = Receiver<u64>()
+    h.plugins = OwnLoginCloseTracker { accepted: accepted.sender(), closed_states: closed_rx.sender() }
     h.freeze()
     var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
 
@@ -1340,6 +1639,7 @@ fn tcp_own_login_disconnect_mid_wait() {
             saw_login_closed = true
         }
     }
+    yes(accepted.next() != none and accepted.next() == none, "only the first login was accepted")
     yes(saw_login_closed, "translator received FRAME_DIRECTION_CLOSED in Login when client dropped mid-wait")
     no_error_logs(mut rig.server, "disconnect mid WaitingForDupe wait")
 
@@ -1368,10 +1668,13 @@ fn tcp_own_login_disconnect_mid_wait() {
 const NATIVE_TRANSLATOR_SRC: str = #"
 import calcite.{
     AbiError, CALL_KIND_FRAME, CALL_KIND_PACKET, Connection, DIRECTION_CLIENTBOUND,
-    DIRECTION_SERVERBOUND, FRAME_DIRECTION_CLOSED, GlobalCtx, LOG_LEVEL_INFO, NetCtx,
-    PRIORITY_NORMAL, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, Player, REGISTRY_BLOCK,
-    RegionCtx, TRANSLATE_FLAG_OWN_LOGIN,
+    DIRECTION_SERVERBOUND, FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLOSED, GlobalCtx,
+    LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN,
+    Player, REGISTRY_BLOCK, RegionCtx, STATUS_WRONG_PHASE, TRANSLATE_FLAG_NOTIFY_ACCEPTED,
+    TRANSLATE_FLAG_OWN_LOGIN,
 }
+import calcite.abi.{ConnectionFrames, connection_frame}
+import calcite.{TRANSLATE_FLAG_CONNECTION_HEAP}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, Text, from_bytes, to_bytes}
 import std.bytes.{put_u32_le}
@@ -1412,9 +1715,19 @@ fn event_text(e: Event, name: str) -> String {
     }
 }
 
-fn own_profile(name: own String, enter_config: bool) -> List<u8> {
+fn own_profile(name: own String, enter_config: bool, with_props: bool = false) -> List<u8> {
     var m = LinkedMap<String, Tag>()
     m.insert(String("name"), Tag.String(name))
+    if with_props {
+        var p0 = LinkedMap<String, Tag>()
+        p0.insert(String("name"), Tag.String(String("textures")))
+        p0.insert(String("value"), Tag.String(String("sdk_tex")))
+        p0.insert(String("signature"), Tag.String(String("sdk_sig")))
+        var p1 = LinkedMap<String, Tag>()
+        p1.insert(String("name"), Tag.String(String("note")))
+        p1.insert(String("value"), Tag.String(String("plain")))
+        m.insert(String("properties"), Tag.List([Tag.Compound(p0), Tag.Compound(p1)]))
+    }
     m.insert(String("enter_configuration"), Tag.Byte(if enter_config { 1i8 } else { 0i8 }))
     return to_bytes(Tag.Compound(m))
 }
@@ -1454,6 +1767,10 @@ pub fn on_player_login(ctx: NetCtx, e: Event) ! AbiError {
     let name = try ctx.player_name(Player { raw: raw })
     let transferred: bool = e.get("transferred") ?? false
     try ctx.log(LOG_LEVEL_INFO, "player_login {name} {transferred}")
+    if name == "RefuseLogin" {
+        try ctx.event_cancel(true)
+        try ctx.event_set_field("reason", try Text.plain("player_login denied").component(ctx))
+    }
 }
 
 @on("player_join")
@@ -1484,12 +1801,21 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
             try net.connection_disconnect(CURRENT, bytes)
             return
         }
+        if proto == 776 {
+            var rewritten = List<u8>()
+            write_varint(mut rewritten, 779)
+            rewritten.extend(rest)
+            try net.packet_replace(rewritten)
+            try net.connection_translate(CURRENT, 776, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_CONNECTION_HEAP | TRANSLATE_FLAG_NOTIFY_ACCEPTED)
+            try net.connection_state_write(CURRENT, [0x76u8])
+            return
+        }
         if proto == 777 {
             var rewritten = List<u8>()
             write_varint(mut rewritten, 779)
             rewritten.extend(rest)
             try net.packet_replace(rewritten)
-            try net.connection_translate(CURRENT, 777, TRANSLATE_FLAG_OWN_LOGIN)
+            try net.connection_translate(CURRENT, 777, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_CONNECTION_HEAP)
             return
         }
         if proto == 778 {
@@ -1513,7 +1839,7 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
             write_varint(mut rewritten, 779)
             rewritten.extend(rest)
             try net.packet_replace(rewritten)
-            try net.connection_translate(CURRENT, 778, 0)
+            try net.connection_translate(CURRENT, 778, TRANSLATE_FLAG_CONNECTION_HEAP)
             try net.connection_state_write(CURRENT, [7u8, 8, 9])
             var fb = List<u8>()
             put_u32_le(mut fb, 10)
@@ -1528,11 +1854,48 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
         let state = u32.wrap(target & 0xFFu64)
         let dir = u32.wrap((target >> 8) & 0xFFu64)
         let pid = u32.wrap(target >> 16)
+        if dir == FRAME_DIRECTION_ACCEPTED {
+            let prof = try net.packet_read()
+            let ok(Tag.Compound(pm)) = from_bytes(prof) else fail AbiError { code: STATUS_WRONG_PHASE }
+            let pname = if let Tag.String(s) = pm.find(String("name")) { s.copy() } else { String() }
+            try net.log(LOG_LEVEL_INFO, "accepted {pname}")
+            if pname == "AcceptFail" {
+                fail AbiError { code: STATUS_WRONG_PHASE }
+            }
+            if pname == "AcceptDisc" {
+                try net.connection_disconnect(CURRENT, to_bytes(Tag.String(String("sdk accepted disconnect"))))
+                return
+            }
+            let r_cancel = match net.packet_cancel() { err(e) => e.code, ok => 0 }
+            let r_replace = match net.packet_replace([1u8]) { err(e) => e.code, ok => 0 }
+            let r_freplace = match net.frame_replace(1, [1u8]) { err(e) => e.code, ok => 0 }
+            let r_emit_in = match net.frame_emit(CURRENT, DIRECTION_SERVERBOUND, 0x10, [1u8]) { err(e) => e.code, ok => 0 }
+            let r_proto = match net.connection_protocol_set(CURRENT, 776) { err(e) => e.code, ok => 0 }
+            let r_remap = match net.registry_remap_fallback(CURRENT, REGISTRY_BLOCK, []) { err(e) => e.code, ok => 0 }
+            if r_cancel != STATUS_WRONG_PHASE or r_replace != STATUS_WRONG_PHASE or r_freplace != STATUS_WRONG_PHASE or r_emit_in != STATUS_WRONG_PHASE or r_proto != STATUS_WRONG_PHASE or r_remap != STATUS_WRONG_PHASE {
+                try net.connection_disconnect(CURRENT, to_bytes(Tag.String(String("phase checks failed"))))
+                return
+            }
+            if let Tag.List(props) = pm.find(String("properties")) {
+                if props.len() == 2 {
+                    try net.frame_emit(CURRENT, DIRECTION_CLIENTBOUND, 0x7A, [0x42u8])
+                    return
+                }
+            }
+            try net.connection_disconnect(CURRENT, to_bytes(Tag.String(String("missing properties"))))
+            return
+        }
         if dir == DIRECTION_SERVERBOUND and state == PROTOCOL_STATE_LOGIN and pid == 0x55 {
             let raw_name = String.from_utf8(data.copy()) ?? String("OwnSdk")
             let pname = if raw_name.is_empty() { String("OwnSdk") } else { raw_name }
-            try net.frame_emit(CURRENT, DIRECTION_CLIENTBOUND, 0x7A, [9u8])
-            try net.connection_login_complete(CURRENT, own_profile(pname, false))
+            let st = try net.connection_state_read(CURRENT)
+            if st == [0x76u8] {
+                let with_props = pname == "AcceptSdk"
+                try net.connection_login_complete(CURRENT, own_profile(pname, true, with_props))
+            } else {
+                try net.frame_emit(CURRENT, DIRECTION_CLIENTBOUND, 0x7A, [9u8])
+                try net.connection_login_complete(CURRENT, own_profile(pname, false))
+            }
         }
         if dir == DIRECTION_CLIENTBOUND and state == PROTOCOL_STATE_LOGIN and pid == 5 {
             try net.log(LOG_LEVEL_INFO, String("login_cookie_request"))
@@ -1562,7 +1925,64 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
         // Verify FRAME_DIRECTION_CLOSED fires cleanly on shutdown without failing.
         if dir == FRAME_DIRECTION_CLOSED {
             _ = try net.connection_info(CURRENT)
+            try net.log(LOG_LEVEL_INFO, String("closed_frame_seen"))
         }
+    }
+}
+
+struct History {
+    states: List<u32> = []
+    tag: u8 = 0
+    pings: u8 = 0
+}
+
+fn history() -> dyn ConnectionFrames { return History() }
+
+impl ConnectionFrames for History {
+    fn frame(mut self, ctx: u64, target: u64, input_len: u32) -> i32 {
+        _ = input_len
+        let state = u32.wrap(target & 255)
+        let dir = u32.wrap((target >> 8) & 255)
+        let pid = u32.wrap(target >> 16)
+        if state == 4 and (self.states.is_empty() or self.states[0] != PROTOCOL_STATE_LOGIN) {
+            return -1
+        }
+        self.states.push(state)
+        let net = NetCtx { token: ctx }
+        if dir == FRAME_DIRECTION_CLOSED {
+            if let err(e) = net.log(LOG_LEVEL_INFO, String("history_closed")) { return e.code }
+            return 0
+        }
+        if dir == DIRECTION_SERVERBOUND and state == PROTOCOL_STATE_LOGIN {
+            if pid == 0x56 {
+                let body = match net.packet_read() {
+                    ok(b) => b,
+                    err(e) => return e.code,
+                }
+                if self.tag == 0 and not body.is_empty() {
+                    self.tag = body[0]
+                }
+                self.pings += 1
+                if let err(e) = net.frame_emit(CURRENT, DIRECTION_CLIENTBOUND, 0x79, [self.tag, self.pings]) {
+                    return e.code
+                }
+                if let err(e) = net.packet_cancel() {
+                    return e.code
+                }
+                return 0
+            }
+            if pid == 0x57 {
+                panic("connection frame boom")
+            }
+            if pid == 0x58 {
+                var spin: u64 = 0
+                loop {
+                    spin += 1
+                    if spin == 0 { break }
+                }
+            }
+        }
+        return 0
     }
 }
 
@@ -1577,11 +1997,80 @@ impl Part for WirePart {
         if kind != CALL_KIND_PACKET and kind != CALL_KIND_FRAME {
             return none
         }
+        if kind == CALL_KIND_FRAME {
+            let status = connection_frame(token, target, u32.wrap(data.len()), history)
+            if status < 0 { return some(status) }
+        }
         return match handle_net(token, kind, target, data) {
             ok => some(0),
             err(e) => some(e.code),
         }
     }
+}
+"#
+
+const C_NO_ROOT_PLUGIN_C: str = #"
+#include "calcite_v1.h"
+#include <stddef.h>
+#include <stdint.h>
+
+static const CalciteHostV1* g_host;
+
+CALCITE_V1_EXPORT uint32_t calcite_v1_bind(const CalciteHostV1* host) {
+    if (host == NULL || host->abi_major != CALCITE_V1_ABI_MAJOR) return 0u;
+    g_host = host;
+    return CALCITE_V1_ABI_VERSION;
+}
+
+int32_t c_no_root_load(uint64_t ctx) {
+    uint64_t sub = 0;
+    return g_host->packet_intercept(
+        g_host->host,
+        ctx,
+        CALCITE_V1_PROTOCOL_STATE_HANDSHAKE,
+        CALCITE_V1_DIRECTION_SERVERBOUND,
+        0u,
+        CALCITE_V1_PRIORITY_NORMAL,
+        &sub
+    );
+}
+
+int32_t c_no_root_call(uint64_t ctx, uint32_t kind) {
+    if (kind != CALCITE_V1_CALL_KIND_PACKET) return 0;
+    int32_t st = g_host->connection_translate(
+        g_host->host,
+        ctx,
+        0x0900000000000000ULL,
+        778,
+        CALCITE_V1_TRANSLATE_FLAG_CONNECTION_HEAP
+    );
+    const char* msg = (st == CALCITE_V1_STATUS_UNSUPPORTED) ? "c_translate_unsupported" : "c_translate_other";
+    size_t n = 0;
+    while (msg[n] != '\0') n++;
+    (void)g_host->log(g_host->host, ctx, CALCITE_V1_LOG_LEVEL_INFO, (const uint8_t*)msg, n);
+    return 0;
+}
+"#
+
+const C_NO_ROOT_PLUGIN_CALX: str = #"
+module c_no_root
+
+extern "C" fn c_no_root_load(ctx: u64) -> i32
+extern "C" fn c_no_root_call(ctx: u64, kind: u32) -> i32
+
+@export_c("calcite_v1_plugin_abi")
+fn plugin_abi() -> u32 {
+    return 0x10007
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    return unsafe { c_no_root_load(ctx) }
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, kind: u32, _target: u64, _input_len: u32) -> i32 {
+    return unsafe { c_no_root_call(ctx, kind) }
 }
 "#
 
@@ -1599,11 +2088,25 @@ fn native_plugin_sdk_e2e() {
     let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"refract_e2e\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
     write_text(join(src.copy(), "refract_e2e.calx"), NATIVE_TRANSLATOR_SRC)!
-    write_text(join(plugins.copy(), "refract_e2e.toml"), "id = \"refract_e2e\"\nversion = \"1.0.0\"\napi_version = \"1.3\"\nprotocol = [779]\ncapabilities = [\"events\", \"raw_packets\"]\n")!
+    write_text(join(plugins.copy(), "refract_e2e.toml"), "id = \"refract_e2e\"\nversion = \"1.0.0\"\napi_version = \"1.7\"\nprotocol = [779]\ncapabilities = [\"events\", \"raw_packets\"]\n")!
     write_text(join(cfg_dir, "config.toml"), "greeting = \"hello_net\"\n")!
     let ext = native_ext()
-    let built = Command.new(calx).args([String("build"), String("--plugin"), String("refract_e2e.calx"), String("-o"), join(plugins.copy(), "refract_e2e.{ext}")]).dir(src).env_remove(String("CALX_CC")).output()!
+    let built = Command.new(calx.copy()).args([String("build"), String("--plugin"), String("refract_e2e.calx"), String("-o"), join(plugins.copy(), "refract_e2e.{ext}")]).dir(src).env_remove(String("CALX_CC")).output()!
     assert(built.status.success(), "{built.text()}{built.error_text()}")
+
+    // Also build a native library using the C host table without `calcite_sdk_frame_root` to verify STATUS_UNSUPPORTED.
+    let c_src = join(dir.copy(), "c_no_root")
+    let c_plugins = join(dir.copy(), "c_plugins")
+    make_dir_all(c_src.copy())!
+    make_dir_all(c_plugins.copy())!
+    write_text(join(c_src.copy(), "calcite_v1.h"), read_text(join(current_dir()!, "plugins/sdk/include/calcite_v1.h"))!!)!
+    write_text(join(c_src.copy(), "calx.toml"), "[package]\nname = \"c_no_root\"\nversion = \"1.0.0\"\n\n[c]\nsources = [\"c_no_root.c\"]\n")!
+    write_text(join(c_src.copy(), "c_no_root.calx"), C_NO_ROOT_PLUGIN_CALX)!
+    write_text(join(c_src.copy(), "c_no_root.c"), C_NO_ROOT_PLUGIN_C)!
+    write_text(join(c_plugins.copy(), "c_no_root.toml"), "id = \"c_no_root\"\nversion = \"1.0.0\"\napi_version = \"1.7\"\nprotocol = [779]\ncapabilities = [\"raw_packets\"]\n")!
+    let c_built = Command.new(calx).args([String("build"), String("--plugin"), String("--allow-unsafe"), String("c_no_root.calx"), String("-o"), join(c_plugins, "c_no_root.{ext}")]).dir(c_src).env_remove(String("CALX_CC")).output()!
+    assert(c_built.status.success(), "{c_built.text()}{c_built.error_text()}")
+
     run_child("plugin_protocol_translate", "CALCITE_PROTOCOL_TRANSLATE_DIR", dir)
 }
 
@@ -1858,6 +2361,214 @@ fn exercise_native_translator(dir: String) {
     yes(not plugin_logs(mut rig).contains(String("player_login DropVerify false")), "disconnected DropVerify skipped on tick_login")
     no_error_logs(mut rig.server, "disconnect mid Verifying wait")
 
+    // 7h. Per-connection heap isolation, panic & fuel traps, no-frame close, and connection heap cap.
+    rig.clients = []
+    rig.tick(50)
+    _ = plugin_logs(mut rig)
+    _ = rig.server.take_logs()
+    yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "heap_used starts at 0 before connection heap tests")
+    yes(connection_heap_count() == 0, "connection_heap_count starts at 0")
+
+    // 7h1. FRAME_DIRECTION_CLOSED on a claimed connection that never ran a frame must NOT allocate a heap.
+    let c_never = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c_never)
+    yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "handshake claim alone allocates no connection heap")
+    yes(connection_heap_count() == 0, "handshake claim alone uses 0 connection heap slots")
+    rig.close(c_never)
+    rig.settle()
+    rig.tick(50)
+    let never_logs = plugin_logs(mut rig)
+    yes(never_logs.contains(String("closed_frame_seen")), "no-frame close still delivered FRAME_DIRECTION_CLOSED to handle_net: {never_logs}")
+    yes(not never_logs.contains(String("history_closed")), "no-frame close must not instantiate History: {never_logs}")
+    yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "no-frame close leaves heap_used == 0")
+    yes(connection_heap_count() == 0, "no-frame close leaves connection_heap_count == 0")
+    yes(rig.server.driver.value!.host.plugins[0].guard.faults == 0, "no-frame close causes 0 faults")
+
+    // 7h2. Two concurrent connections stay isolated; panic and OutOfFuel traps release only the faulted connection.
+    let c_iso_a = rig.connect()
+    let c_iso_b = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c_iso_a)
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c_iso_b)
+    rig.send(packet_bytes(0x56, [0xAAu8]), c_iso_a)
+    rig.send(packet_bytes(0x56, [0xBBu8]), c_iso_b)
+    rig.send(packet_bytes(0x56, [0x00u8]), c_iso_a)
+    let r_a1 = rig.clients[c_iso_a].frame() ?? panic("expected 0x79 reply 1 for c_iso_a")
+    var ra1 = Reader.new(r_a1)
+    check("{ra1.varint()!}", "{0x79}", "c_iso_a reply 1 id")
+    yes(ra1.rest() == [0xAAu8, 1u8], "c_iso_a reply 1 state")
+    let r_a2 = rig.clients[c_iso_a].frame() ?? panic("expected 0x79 reply 2 for c_iso_a")
+    var ra2 = Reader.new(r_a2)
+    check("{ra2.varint()!}", "{0x79}", "c_iso_a reply 2 id")
+    yes(ra2.rest() == [0xAAu8, 2u8], "c_iso_a reply 2 state")
+    let r_b1 = rig.clients[c_iso_b].frame() ?? panic("expected 0x79 reply 1 for c_iso_b")
+    var rb1 = Reader.new(r_b1)
+    check("{rb1.varint()!}", "{0x79}", "c_iso_b reply 1 id")
+    yes(rb1.rest() == [0xBBu8, 1u8], "c_iso_b reply 1 state")
+    yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() > 0, "two live connections report heap_used > 0")
+    yes(connection_heap_count() == 2, "two live connections hold 2 connection heap slots")
+
+    // Trigger panic inside ConnectionFrames.frame on c_iso_a: only c_iso_a closes and frees its heap.
+    rig.send(packet_bytes(0x57, []), c_iso_a)
+    yes(rig.clients[c_iso_a].closed, "panicking frame disconnects c_iso_a")
+    yes(not rig.clients[c_iso_b].closed, "sibling c_iso_b stays connected after c_iso_a panics")
+    yes(connection_heap_count() == 1, "only faulted c_iso_a released its connection heap")
+    var saw_panic = false
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n {
+                if f.kind == FaultKind.Panicked and f.message.contains("connection frame boom") { saw_panic = true }
+            }
+        }
+    }
+    yes(saw_panic, "panic in ConnectionFrames.frame recorded a Panicked fault")
+
+    // Verify c_iso_b still works cleanly (calcite_sdk_frame_root was cleared and c_iso_b's state is intact).
+    rig.send(packet_bytes(0x56, [0x00u8]), c_iso_b)
+    let r_b2 = rig.clients[c_iso_b].frame() ?? panic("expected 0x79 reply 2 for c_iso_b after c_iso_a panic")
+    var rb2 = Reader.new(r_b2)
+    check("{rb2.varint()!}", "{0x79}", "c_iso_b reply 2 id")
+    yes(rb2.rest() == [0xBBu8, 2u8], "c_iso_b state intact after sibling panic")
+
+    // Trigger fuel exhaustion (OutOfFuel) inside ConnectionFrames.frame on a 3rd connection with tick_ms = 2.
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.budgets.tick_ms = 2 }
+    let c_fuel = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c_fuel)
+    rig.send(packet_bytes(0x58, []), c_fuel)
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.budgets.tick_ms = 5000 }
+    yes(rig.clients[c_fuel].closed, "fuel trap disconnects c_fuel")
+    yes(not rig.clients[c_iso_b].closed, "sibling c_iso_b stays connected after c_fuel runs out of fuel")
+    yes(connection_heap_count() == 1, "only c_fuel released its connection heap after fuel trap")
+    var saw_fuel = false
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n {
+                if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { saw_fuel = true }
+            }
+        }
+    }
+    yes(saw_fuel, "fuel trap in ConnectionFrames.frame recorded a budget/fuel fault")
+
+    // c_iso_b still works (tick once to clear any per-address packet wait from c_fuel) and releases cleanly on close.
+    rig.tick(50)
+    rig.send(packet_bytes(0x56, [0x00u8]), c_iso_b)
+    let r_b3 = rig.clients[c_iso_b].frame() ?? panic("expected 0x79 reply 3 for c_iso_b after c_fuel trap")
+    var rb3 = Reader.new(r_b3)
+    check("{rb3.varint()!}", "{0x79}", "c_iso_b reply 3 id")
+    yes(rb3.rest() == [0xBBu8, 3u8], "c_iso_b state intact after sibling fuel trap")
+    rig.close(c_iso_b)
+    rig.settle()
+    rig.tick(50)
+    let b_logs = plugin_logs(mut rig)
+    yes(b_logs.contains(String("closed_frame_seen")), "active connection delivered FRAME_DIRECTION_CLOSED to handle_net: {b_logs}")
+    yes(b_logs.contains(String("history_closed")), "active connection received FRAME_DIRECTION_CLOSED in History: {b_logs}")
+    yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "heap_used == 0 after closing all connections")
+    yes(connection_heap_count() == 0, "connection_heap_count == 0 after closing all connections")
+
+    // 7h3. Connection heap cap rejects excess connections cleanly without faulting or disabling the plugin.
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.connection_heap_limit = 1 }
+    let faults_before_cap = rig.server.driver.value!.host.plugins[0].guard.faults
+    let c_cap1 = rig.connect()
+    let c_cap2 = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c_cap1)
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c_cap2)
+    rig.send(packet_bytes(0x56, [0xCCu8]), c_cap1)
+    let r_c1 = rig.clients[c_cap1].frame() ?? panic("expected 0x79 reply for c_cap1")
+    var rc1 = Reader.new(r_c1)
+    check("{rc1.varint()!}", "{0x79}", "c_cap1 reply id")
+    yes(rc1.rest() == [0xCCu8, 1u8], "c_cap1 succeeded within cap")
+    yes(connection_heap_count() == 1, "c_cap1 occupies the 1 allowed connection heap")
+
+    // Second connection hits the cap and fails closed with a warning log, without faulting or disabling.
+    rig.send(packet_bytes(0x56, [0xDDu8]), c_cap2)
+    yes(rig.clients[c_cap2].closed, "excess connection c_cap2 failed closed at cap")
+    yes(not rig.clients[c_cap1].closed, "existing connection c_cap1 unaffected by cap rejection")
+    yes(not rig.server.driver.value!.host.plugins[0].guard.disabled, "healthy plugin stays enabled after cap rejection")
+    yes(rig.server.driver.value!.host.plugins[0].guard.faults == faults_before_cap, "cap rejection does not increment plugin faults")
+    let cap_logs = plugin_logs(mut rig)
+    var saw_cap_warn = false
+    for line in cap_logs {
+        if line.contains("connection heap limit exceeded") { saw_cap_warn = true }
+    }
+    yes(saw_cap_warn, "cap rejection logged clear operator warning: {cap_logs}")
+
+    // Existing c_cap1 still runs, then closes cleanly.
+    rig.send(packet_bytes(0x56, [0x00u8]), c_cap1)
+    let r_c1b = rig.clients[c_cap1].frame() ?? panic("expected 0x79 reply 2 for c_cap1")
+    var rc1b = Reader.new(r_c1b)
+    check("{rc1b.varint()!}", "{0x79}", "c_cap1 reply 2 id")
+    yes(rc1b.rest() == [0xCCu8, 2u8], "c_cap1 still intact after cap rejection")
+    rig.close(c_cap1)
+    rig.settle()
+    rig.tick(50)
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.connection_heap_limit = MAX_CONNECTION_HEAPS }
+    yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "heap_used == 0 after closing c_cap1")
+    yes(connection_heap_count() == 0, "connection_heap_count == 0 after closing c_cap1")
+    _ = plugin_logs(mut rig)
+    _ = rig.server.take_logs()
+
+    // 7i. Native SDK 1.7 FRAME_DIRECTION_ACCEPTED: player_login refusal suppresses accepted,
+    //     negative status and connection_disconnect close cleanly without configure(), and
+    //     valid accepted enforces STATUS_WRONG_PHASE while forwarding properties to Play.
+    rig.clients = []
+    let acc_hello = packet(ClientIntention { protocol_version: 776, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake)
+
+    let ref_c = rig.connect()
+    rig.send(acc_hello.copy(), ref_c)
+    rig.send(packet_bytes(0x55, String("RefuseLogin").to_bytes()), ref_c)
+    rig.tick(50)
+    let ref_logs = plugin_logs(mut rig)
+    yes(ref_logs.contains(String("player_login RefuseLogin false")) and not ref_logs.contains(String("accepted RefuseLogin")), "player_login refusal suppressed FRAME_DIRECTION_ACCEPTED: {ref_logs}")
+    let ref_raw = rig.clients[ref_c].frame() ?? panic("expected player_login disconnect")
+    var refr = Reader.new(ref_raw)
+    check("{refr.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "player_login disconnect ID")
+    let ref_disc = ClientboundLoginDisconnect.read(mut refr)!
+    yes(ref_disc.reason_json.contains("player_login denied"), "player_login disconnect reason: {ref_disc.reason_json}")
+    yes(rig.clients[ref_c].closed and rig.clients[ref_c].frame() == none, "player_login refused client closed without configure()")
+    no_error_logs(mut rig.server, "sdk player_login refusal")
+
+    let fail_c = rig.connect()
+    rig.send(acc_hello.copy(), fail_c)
+    rig.send(packet_bytes(0x55, String("AcceptFail").to_bytes()), fail_c)
+    rig.tick(50)
+    let fail_logs = plugin_logs(mut rig)
+    yes(fail_logs.contains(String("accepted AcceptFail")), "AcceptFail ran FRAME_DIRECTION_ACCEPTED: {fail_logs}")
+    yes(rig.clients[fail_c].closed and rig.clients[fail_c].frame() == none, "negative status in accepted closed cleanly with zero frames and no configure()")
+    no_error_logs(mut rig.server, "sdk accepted negative status")
+
+    let disc_c = rig.connect()
+    rig.send(acc_hello.copy(), disc_c)
+    rig.send(packet_bytes(0x55, String("AcceptDisc").to_bytes()), disc_c)
+    rig.tick(50)
+    let disc_logs = plugin_logs(mut rig)
+    yes(disc_logs.contains(String("accepted AcceptDisc")), "AcceptDisc ran FRAME_DIRECTION_ACCEPTED: {disc_logs}")
+    let ad_raw = rig.clients[disc_c].frame() ?? panic("expected sdk accepted disconnect")
+    var adr = Reader.new(ad_raw)
+    check("{adr.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "sdk accepted disconnect ID")
+    let ad_disc = ClientboundLoginDisconnect.read(mut adr)!
+    yes(ad_disc.reason_json.contains("sdk accepted disconnect"), "sdk accepted disconnect reason: {ad_disc.reason_json}")
+    yes(rig.clients[disc_c].closed and rig.clients[disc_c].frame() == none, "sdk accepted connection_disconnect closed cleanly without configure()")
+    no_error_logs(mut rig.server, "sdk accepted disconnect")
+
+    let ok_c = rig.connect()
+    rig.send(acc_hello, ok_c)
+    rig.send(packet_bytes(0x55, String("AcceptSdk").to_bytes()), ok_c)
+    rig.tick(50)
+    let ok_logs = plugin_logs(mut rig)
+    yes(ok_logs.contains(String("accepted AcceptSdk")), "AcceptSdk ran FRAME_DIRECTION_ACCEPTED: {ok_logs}")
+    let sdk_f = rig.clients[ok_c].frame() ?? panic("expected 0x7A reply from AcceptSdk")
+    var sdfr = Reader.new(sdk_f)
+    yes(sdfr.varint()! == 0x7A and sdfr.rest() == [0x42u8], "AcceptSdk emitted 0x7A after all STATUS_WRONG_PHASE checks passed")
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), ok_c)
+    rig.tick(50)
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), ok_c)
+    rig.tick(50)
+    yes(rig.took(ok_c, ClientboundLogin.id(State.Play)), "AcceptSdk reached Play cleanly")
+    rig.close(ok_c)
+    rig.settle()
+    rig.tick(50)
+    yes(connection_heap_count() == 0, "connection_heap_count == 0 after sdk accepted")
+    no_error_logs(mut rig.server, "sdk accepted ok")
+
     // 7c. Handshake with protocol 778 -> plugin claims translation, verifies state + connection_info, emits 0x65!
     let c3 = rig.net.connect("127.0.0.1", port)!
     rig.clients = [Client { conn: c3, codec: Codec.new() }]
@@ -1900,6 +2611,46 @@ fn exercise_native_translator(dir: String) {
     var fr = Reader.new(farewell)
     check("{fr.varint()!}", "{0x7D}", "translated farewell disconnect ID on stop()")
     yes(fr.rest() == [0xBAu8, 0xBEu8], "translated farewell disconnect payload on stop()")
+    yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "heap_used == 0 after server halt/disable")
+    yes(connection_heap_count() == 0, "connection_heap_count == 0 after server halt/disable")
+
+    // 7i. Native C library without `calcite_sdk_frame_root` returns STATUS_UNSUPPORTED for TRANSLATE_FLAG_CONNECTION_HEAP.
+    var c_settings = Settings {
+        dir: join(dir.copy(), "c_plugins"),
+        cache: join(dir.copy(), "c_cache"),
+        reports: join(dir.copy(), "c_reports"),
+        universe: dir.copy(),
+        trusted: [String("c_no_root")],
+    }
+    c_settings.budgets.tick_ms = 5000
+    var c_host = PluginHost.start(c_settings, [])
+    for n in c_host.take_notices() {
+        if let Notice.Refused(id, problem) = n {
+            panic("c_no_root refused ({id}): {why(problem, Locale.En)}")
+        }
+    }
+    let c_net = Net.new()!
+    let c_status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("Default"), 20, none), motd: "Default" }
+    var c_server = Network.new(
+        Link.record(c_net),
+        c_status,
+        LoginSettings { online_mode: false, accepts_transfers: true, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none },
+        Language.empty(),
+        Services.offline(),
+        empty_config(),
+        World.defaults(),
+    )
+    c_server.install_plugins(c_host)
+    let c_port = c_server.listen("127.0.0.1", 0)!
+    let c_conn = c_net.connect("127.0.0.1", c_port)!
+    var c_rig = Rig { net: c_net, server: c_server, clients: [Client { conn: c_conn, codec: Codec.new() }], port: c_port }
+    c_rig.clients[0].server_conn = some(loopback.accept(c_rig.net, mut c_rig.server, c_rig.now, mut c_rig.clients))
+    c_rig.settle()
+    c_rig.send(packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    let c_logs = plugin_logs(mut c_rig)
+    yes(c_logs.contains(String("c_translate_unsupported")), "C plugin without calcite_sdk_frame_root got STATUS_UNSUPPORTED: {c_logs}")
+    c_rig.server.halt()
+    c_rig.settle()
 }
 
 pub fn main() {
@@ -1913,6 +2664,9 @@ pub fn main() {
     tcp_handshake_disconnect_and_online_778()
     tcp_raw_frame_translation()
     tcp_own_login_encryption_and_compression()
+    tcp_login_accepted(true)
+    tcp_login_accepted(false)
+    tcp_login_accepted_properties_refusals_and_failures()
     tcp_own_login_ack_and_hot_restart_refused()
     tcp_own_login_ack_waits_for_duplicate()
     tcp_own_login_ack_waits_until_max_login_ticks()

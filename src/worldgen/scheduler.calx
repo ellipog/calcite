@@ -57,7 +57,7 @@ import worldgen.generator.{BLOCK_SHIFT, CenterEvent, DecorateJob, FinishJob, Gen
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{LateStarts, Start, StartPatch, piece_changed, start_of_tag, with_late_pieces}
+import worldgen.pieces.{LateStarts, Start, StartPatch, load_start, piece_changed, with_late_pieces}
 import nbt.tag.{Tag}
 import worldgen.references.{Refs, StartMap, beardifier_for, chunk_key, create_references, read_back, references_read}
 import worldgen.region.{BlockEntity, PoiChange, RegionChunk}
@@ -134,6 +134,89 @@ fn explicit_decoration_read_overrides_quiet_carryover() {
     assert(sched.snapshots_due.pop_first() == some(k), "an explicit read must get the carried decoration")
 }
 
+// Takes in the starts of the block of the chunk x, z, out as a job, each chunk's none but a start
+// of `id` in the chunk x, z, as `Worker` makes them.
+fn starts_made(sched: mut Scheduler, x: i32, z: i32, id: str) {
+    let (bx, bz) = (x >> BLOCK_SHIFT, z >> BLOCK_SHIFT)
+    var lists = List<List<Start>>()
+    for cz in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
+        for cx in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
+            lists.push(if cx == x and cz == z { [Start { id: String(id), chunk_x: x, chunk_z: z, references: 0, pieces: [] }] } else { List<Start>() })
+        }
+    }
+    sched.take(Made.Starts(bx, bz, lists, List<Entry>(), []))
+}
+
+// The blocks whose starts go out once the looks they wait for are done, as `Job.Starts` names them.
+fn starts_out(sched: mut Scheduler) -> List<(i32, i32)> {
+    while let (px, pz) = sched.next_peek() {
+        sched.peeked(px, pz, Saved.Nothing)
+    }
+    var out = List<(i32, i32)>()
+    while let job = sched.next() {
+        match job {
+            Job.Starts(bx, bz, _, _, _) => out.push((bx, bz)),
+            _ => panic("a claim asked for a job other than its starts"),
+        }
+    }
+    return out
+}
+
+// The references of the first start kept in the chunk x, z.
+fn references_at(sched: Scheduler, x: i32, z: i32) -> i32 {
+    let k = chunk_key(x, z)
+    assert(sched.starts.chunks.contains(k), "the claimed chunk's starts aren't kept")
+    return sched.starts.chunks[k].value[0].references
+}
+
+@test
+fn renewal_keeps_claims_waiting_for_their_starts() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    // Two claims of one start and one in another block, none of whose starts are made, then the
+    // scheduler started again, as on leaving pregeneration's order (CAL-2620).
+    sched.claim(5, 6, String("minecraft:a"))
+    sched.claim(5, 6, String("minecraft:a"))
+    sched.claim(40, -9, String("minecraft:b"))
+    var fresh = sched.renewed()
+    assert(fresh.claims.len() == 3, "renewal dropped the claims waiting for their starts")
+    var out = starts_out(mut fresh)
+    out.sort()
+    assert(out == [(1, 1), (10, -3)], "renewal didn't ask for the claims' starts again")
+    starts_made(mut fresh, 5, 6, "minecraft:a")
+    assert(references_at(fresh, 5, 6) == 2, "the claims weren't taken as the starts were made")
+    assert(fresh.claims.len() == 1, "a claim of another block was taken early")
+    starts_made(mut fresh, 40, -9, "minecraft:b")
+    assert(fresh.claims.is_empty() and references_at(fresh, 40, -9) == 1, "the other block's claim wasn't taken")
+    // Taken claims are carried with their starts and not taken again, and one still waiting is.
+    fresh.claim(70, 70, String("minecraft:c"))
+    var again = fresh.renewed()
+    assert(references_at(again, 5, 6) == 2 and references_at(again, 40, -9) == 1, "a renewal took a taken claim again")
+    assert(again.claims.len() == 1 and starts_out(mut again) == [(17, 17)], "the waiting claim's starts weren't asked for again")
+    starts_made(mut again, 70, 70, "minecraft:c")
+    assert(again.claims.is_empty() and references_at(again, 70, 70) == 1, "the claim wasn't taken after a second renewal")
+}
+
+@test
+fn parked_starts_skips_pruned_finished_chunks() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    // Both starts still have a piece in a chunk waiting for decoration.
+    for x in 0..2 {
+        let k = chunk_key(x, 0)
+        sched.seeds.insert(k, SAVED_NOTHING)
+        sched.starts.chunks.insert(k, Shared(List<Start>()))
+        sched.watch_changed(k, true, [chunk_key(0, 1)])
+    }
+    sched.want(0, 0)
+    sched.complete(node(FINISH, 0, 0))
+    assert(sched.pruned_finished.contains(chunk_key(0, 0)))
+    let parked = sched.parked_starts()
+    assert(parked.len() == 1, "only the unfinished start should be parked")
+    let (x, z, _) = parked[0]
+    assert(x == 1 and z == 0, "parking a pruned start overwrites its full chunk")
+}
+
 @test
 fn forward_priority_is_between_urgent_and_background() {
     let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
@@ -149,6 +232,50 @@ fn forward_priority_is_between_urgent_and_background() {
     assert(sched.next_peek() == some((-40, -40)))
     assert(sched.next_peek() == some((0, 0)))
     assert(sched.next_peek() == none)
+}
+
+@test
+fn urgent_center_advances_under_save_pressure_without_waiting_for_background_centers() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.by_asking = true
+    sched.ticket_level(0, 0, 31)
+    sched.ticket_level(50, 0, 32)
+    sched.want(0, 0)
+    sched.want(50, 0)
+    for x in [0, 50] {
+        let k = chunk_key(x, 0)
+        sched.centers[k].layer = CENTER_TERRAIN
+        sched.centers[k].waiting = true
+        sched.center_waits.push_last((k, sched.centers[k].sequence))
+        sched.nodes.insert(node(CENTER_TERRAIN, x, 0), Node { missing: 0, state: WAITING, dependents: [] })
+    }
+    for x in 47..54 {
+        for z in -3..4 {
+            sched.seeds.insert(chunk_key(x, z), SAVED_NOTHING)
+        }
+    }
+    sched.prioritize_chunks([chunk_key(50, 0)])
+    sched.complete(node(CENTER_TERRAIN, 50, 0))
+    sched.advance_centers()
+    assert(sched.centers.contains(chunk_key(0, 0)) and sched.centers[chunk_key(0, 0)].waiting, "background center must stay waiting")
+    assert(sched.centers[chunk_key(0, 0)].layer == CENTER_TERRAIN, "background center must stay at CENTER_TERRAIN")
+    assert(sched.center_waits.len() >= 1 and sched.center_waits[0].0 == chunk_key(0, 0), "background center must stay at front of center_waits")
+    assert(not sched.centers.contains(chunk_key(50, 0)) or sched.centers[chunk_key(50, 0)].layer > CENTER_TERRAIN, "urgent center must advance past CENTER_TERRAIN")
+    assert(sched.next(urgent_only: true) != none, "advanced urgent center must yield urgent jobs under save pressure")
+
+    // Ready urgent center jumps ahead of lower ticket level, and clearing restores its ticket level.
+    var rank_sched = Scheduler.new(Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }, List<RingSearch>())
+    rank_sched.by_asking = true
+    rank_sched.ticket_level(1, 0, 31)
+    rank_sched.ticket_level(2, 0, 33)
+    rank_sched.want(1, 0)
+    rank_sched.want(2, 0)
+    assert(rank_sched.next_ready_center() == some((1, 0)))
+    rank_sched.add_urgent_chunk(2, 0)
+    assert(rank_sched.next_ready_center() == some((2, 0)), "urgent ready center must jump ahead in center_ready")
+    rank_sched.prioritize_chunks([])
+    assert(rank_sched.next_ready_center() == some((1, 0)), "clearing urgent chunks must restore ticket level in center_ready")
 }
 
 @test
@@ -680,7 +807,7 @@ impl Scheduler {
         self.next_center_sequence += 1
         let seq = self.next_center_sequence
         self.centers[k].sequence = seq
-        let level = self.ticket_levels.get(k) ?? i32.MAX
+        let level = if self.urgent_chunks.contains(k) { i32.MIN } else { self.ticket_levels.get(k) ?? i32.MAX }
         self.center_ready.push(CenterRank { key: (level, seq, x, z) })
         self.trace_center(CenterEvent.Enqueue((x, z), seq, self.centers[k].layer))
     }
@@ -750,6 +877,30 @@ impl Scheduler {
                     }
                 }
             }
+        } else if not self.urgent_chunks.is_empty() {
+            var remaining = Deque<(i64, u64)>()
+            while let head = self.center_waits.pop_first() {
+                let (k, seq) = head
+                var advanced = false
+                if self.urgent_chunks.contains(k) {
+                    if let active = self.centers.get(k) {
+                        let (x, z) = (i32.wrap(k), i32.wrap(k >> 32))
+                        let n = node(active.layer, x, z)
+                        if active.waiting and active.sequence == seq and self.nodes.contains(n) and self.nodes[n].state == DONE {
+                            _ = self.nodes.remove(n)
+                            self.trace_center(CenterEvent.Complete((x, z), active.layer))
+                            self.centers[k].layer += 1
+                            self.centers[k].waiting = false
+                            self.enqueue_center(x, z)
+                            advanced = true
+                        }
+                    }
+                }
+                if not advanced {
+                    remaining.push_last(head)
+                }
+            }
+            self.center_waits = remaining
         }
         while let (x, z) = self.next_ready_center() {
             let k = chunk_key(x, z)
@@ -803,14 +954,26 @@ impl Scheduler {
     }
 
     pub fn prioritize_chunks(mut self, keys: List<i64>) {
+        var old_keys = List<i64>()
+        if not self.urgent_chunks.is_empty() {
+            for k in self.urgent_chunks {
+                old_keys.push(k)
+            }
+        }
         self.urgent_chunks.clear()
         self.urgent_nodes.clear()
         self.urgent_ready.clear()
-        if keys.is_empty() {
-            return
-        }
         for k in keys {
             self.add_urgent_chunk(i32.wrap(k), i32.wrap(k >> 32))
+        }
+        for k in old_keys {
+            if not self.urgent_chunks.contains(k) {
+                if let center = self.centers.get(k) {
+                    if not center.waiting {
+                        self.enqueue_center(i32.wrap(k), i32.wrap(k >> 32))
+                    }
+                }
+            }
         }
     }
 
@@ -820,11 +983,16 @@ impl Scheduler {
                 self.urgent_ready.push(Deque<i64>())
             }
         }
-        self.urgent_chunks.insert(chunk_key(x, z))
+        let k = chunk_key(x, z)
+        let was_urgent = self.urgent_chunks.contains(k)
+        self.urgent_chunks.insert(k)
         self.prioritize_node(node(FINISH, x, z))
         self.prioritize_node(node(DECORATE, x, z))
-        if let center = self.centers.get(chunk_key(x, z)) {
+        if let center = self.centers.get(k) {
             self.prioritize_node(node(center.layer, x, z))
+            if not was_urgent and not center.waiting {
+                self.enqueue_center(x, z)
+            }
         }
     }
 
@@ -1311,9 +1479,7 @@ impl Scheduler {
         for k in keys {
             let x = i32.wrap(k)
             let z = i32.wrap(k >> 32)
-            let finish = node(FINISH, x, z)
-            let finished = self.nodes.contains(finish) and self.nodes[finish].state == DONE
-            if self.protos.contains(k) or finished or (self.seeds.get(k) ?? SAVED_NOTHING) != SAVED_NOTHING or not self.seeds.contains(k) {
+            if self.protos.contains(k) or self.is_finished_or_full(x, z) or (self.seeds.get(k) ?? SAVED_NOTHING) != SAVED_NOTHING or not self.seeds.contains(k) {
                 continue
             }
             if not self.starts.chunks.contains(k) {
@@ -2009,9 +2175,10 @@ impl Scheduler {
     /// again, as vanilla's start keeps what it's placed. As a chunk is a pure function of where it
     /// is, what it makes is what this one would have (D220); and each chunk it parked has what was
     /// put in and taken out of its maps back as its terrain's read again, so its block entities go
-    /// in the order they would have, `carried` (CAL-1322).
+    /// in the order they would have, `carried` (CAL-1322). The maps' claims still waiting for their
+    /// starts are claimed on it again, in their order (CAL-2620).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, parked_start_keys: parked_start_keys, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, late_out: late_out, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, parked_start_keys: parked_start_keys, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, late_out: late_out, claims: claims, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, watch) in changed {
@@ -2059,6 +2226,11 @@ impl Scheduler {
         // What's still to go to the saves (CAL-2554).
         fresh.late_out = late_out
         fresh.parked_start_keys = parked_start_keys
+        // A claim waits on the starts of its chunk, which this one makes again, so it's claimed
+        // again, its starts asked for again (CAL-2620).
+        for (x, z, id) in claims {
+            fresh.claim(x, z, id.copy())
+        }
         return fresh
     }
 
@@ -2467,7 +2639,7 @@ impl Scheduler {
     }
 
     /// `peeked`, with the starts the chunk saved, its `structures.starts`, where it was saved at
-    /// `minecraft:structure_starts` or after (CAL-271): read as `loadStaticStart` reads them,
+    /// `minecraft:structure_starts` or after (CAL-271): read as `StructureStart.load` reads them,
     /// they're its starts in place of those made fresh, as vanilla's chunk read back has what it
     /// saved, what its pieces placed among it. Where they can't be read that's a problem, and
     /// the fresh ones are its.
@@ -2518,13 +2690,12 @@ impl Scheduler {
     // The starts the chunk at `x`, `z` saved, `starts`, kept to be its own (CAL-271), each read on
     // its own as `unpackStructureStart` reads them (CAL-1161, CAL-1198): one under a key that's no
     // structure, `Identifier.tryParse`, left out and logged with the key as it's read, or `null`;
-    // one whose own ID's no structure, `loadStaticStart`, left out and logged with its ID as saved,
-    // `Unknown stucture id`, vanilla's spelling, before its pieces are read; then what reading its
-    // pieces logged, `start_of_tag` with `ElementChecks`, which leaves out what vanilla's loaders
-    // leave out without the templates; the rest kept with their references, by their structures'
+    // each other loaded by that structure, whatever `id` it saved, `load_start` with
+    // `ElementChecks`, which leaves out what vanilla's loaders leave out without the templates,
+    // with the lines that logs, and left out where it failed or no piece is left, as one 26.3 saved
+    // as `INVALID` has none (CAL-2584); the rest kept with their references, by their structures'
     // IDs, their jigsaw and template pieces' boxes given by the worker that makes their block's
-    // starts, `reloaded_starts` (CAL-1213). One without pieces places nothing and is referenced by
-    // none, as vanilla's start that isn't valid.
+    // starts, `reloaded_starts` (CAL-1213).
     /// The starts the chunk at `x`, `z` saved, `starts`, read now where nothing's known of it yet,
     /// as `peeked_with` reads them, for a replay's generator given a look the recording's read
     /// them in (CAL-1262).
@@ -2551,24 +2722,15 @@ impl Scheduler {
                 self.problems.push(Entry.error("Unknown structure start: {named ?? String("null")}"))
                 continue
             }
-            let key_id = named ?? String()
             var lines = List<Entry>()
             var checks = ElementChecks {}
-            let read = start_of_tag(v, mut checks, mut lines, key_id) else continue
-            var start = read
-            let full = match Identifier.parse(start.id.copy()) {
-                ok(i) => i.to_string(),
-                err(_) => String(),
-            }
-            if full.is_empty() or not self.structures.structure_ids.contains(full) {
-                self.problems.push(Entry.error("Unknown stucture id: {start.id}"))
-                continue
-            }
+            let read = load_start(v, named ?? String(), mut checks, mut lines)
             for l in lines {
                 self.problems.push(l.copy())
             }
-            start.id = full
-            list.push(start)
+            if let start = read {
+                list.push(start)
+            }
         }
         self.saved_starts.insert(chunk_key(x, z), list)
     }

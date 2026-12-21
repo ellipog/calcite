@@ -74,14 +74,19 @@ pub struct Enchanting {
     /// Whether any enchantment has an effect that may reach farther than vanilla's do, which the
     /// split tick's seal can't bound (CAL-2305): a function run, or an explosion, an impulse, a
     /// mob effect, a knockback, attributes or a trident's return acceleration in any component
-    /// but the one vanilla gives that enchantment, as vanilla ships it (CAL-2548).
+    /// but the one vanilla gives that enchantment, as vanilla ships it (CAL-2548). Or any sulfur
+    /// cube archetype vanilla doesn't ship, or whose modifiers, knockback, explosion, contact
+    /// damage or location-based effects aren't as vanilla ships them, or two archetypes sharing
+    /// an item (CAL-2586).
     pub far_effects: bool = false
 }
 
 /// The enchantments of `registries`' `enchantment` registry, as its entries' contents give them,
-/// with the item tags their items are named by; none where there's no such registry.
+/// with the item tags their items are named by; none where there's no such registry. Whether its
+/// sulfur cube archetypes may reach far is read whether or not it has one (CAL-2586).
 pub fn enchanting_of(registries: Registries) -> Enchanting {
     var out = Enchanting()
+    out.far_effects = far_archetypes(registries)
     let place = registries.find(String("minecraft:enchantment")) else return out
     let items = registries.find_builtin(String("item"))
     for tag in registries.synced[place].tags {
@@ -406,7 +411,8 @@ fn named_in(names: List<String>, name: String) -> bool {
 // vanilla's effects do (CAL-2305): a knockback, attributes or a trident's return acceleration, or
 // a function run, an explosion, an impulse, a mob effect or a location's attribute, unless it's
 // the component of that enchantment vanilla gives it, exactly as vanilla ships it, its magnitudes
-// with it, which `ENCHANT_REACH` bounds at level 255 (CAL-2548).
+// with it, which `ENCHANT_REACH`, `MOB_PUSH` and `ARROW_PUSH` bound at level 255 (CAL-2548); but
+// for wind burst's blast, which seals nothing where a mob or arrow carries it (CAL-2591).
 fn far_effect(name: String, key: String, v: Tag) -> bool {
     if let text = shipped(name, key.copy()) {
         match parse(String(text)) {
@@ -520,6 +526,132 @@ fn shipped(name: String, key: String) -> str? {
         return some(##"[{amount:{base:0.15f,per_level_above_first:0.15f,type:"minecraft:linear"},attribute:"minecraft:sneaking_speed",id:"minecraft:enchantment.swift_sneak",operation:"add_value"}]"##)
     }
     return none
+}
+
+// The fields of a sulfur cube archetype that may reach farther as a cube holds a block of it, by
+// their keys: its modifiers, its knockback, its explosion, its hurt of what it touches and its
+// location-based effects (CAL-2586). Its items, while no item is two archetypes', its floating
+// and its sounds don't: a cube holding a block of one of vanilla's archetypes acts no farther
+// than vanilla's cubes do.
+const ARCHETYPE_REACH: [str; 5] = ["attribute_modifiers", "knockback_modifiers", "explosion", "contact_damage", "location_based_effects"]
+
+// Whether any of `registries`' sulfur cube archetypes may reach farther than vanilla's do mid-tick,
+// as a cube swallows a block, is hit or touches something (CAL-2586): one vanilla 26.4.1 doesn't
+// ship, one whose contents don't read, or one whose `ARCHETYPE_REACH` fields aren't exactly as
+// vanilla ships that archetype; or an item of two of them, which gives a cube holding it the
+// modifiers of both at once, as none of vanilla's items does. None where there's no such registry
+// or its contents aren't whole, as a test's, whose cubes `archetypes_of` gives no archetypes.
+fn far_archetypes(registries: Registries) -> bool {
+    let place = registries.find(String("sulfur_cube_archetype")) else return false
+    if registries.synced[place].contents.len() != registries.synced[place].entries.len() {
+        return false
+    }
+    var seen = Set<String>()
+    for i in 0..registries.synced[place].entries.len() {
+        let read = registries.synced[place].server_tag(i) else return true
+        if far_archetype(registries.synced[place].entries[i].to_string(), read) {
+            return true
+        }
+        let items = archetype_items(registries, read)
+        for item in items {
+            if seen.contains(item) {
+                return true
+            }
+        }
+        for item in items {
+            seen.insert(item.copy())
+        }
+    }
+    return false
+}
+
+// The items of the archetype `t`, as `archetypes_of` reads them: those of the item tag its
+// `items` names, or those it names (CAL-2586).
+fn archetype_items(registries: Registries, t: Tag) -> Set<String> {
+    var out = Set<String>()
+    let Tag.Compound(m) = t else return out
+    if not m.contains("items") {
+        return out
+    }
+    match m["items"] {
+        Tag.Str(s) => {
+            if not s.starts_with("#") {
+                out.insert(whole(s.copy()))
+                return out
+            }
+            let at = registries.find_builtin(String("item")) else return out
+            let full = whole(s[1..])
+            let path = if full.starts_with("minecraft:") { full[10..] } else { full.copy() }
+            for id in registries.builtin[at].tag_values(path) {
+                out.insert(registries.builtin[at].entries[usize.wrap(id)].to_string())
+            }
+        },
+        Tag.List(named) => {
+            for item in named {
+                if let Tag.Str(s) = item {
+                    out.insert(whole(s.copy()))
+                }
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
+// Whether the archetype `name`, `t` as its codec writes it, isn't one vanilla 26.4.1 ships or has
+// a field of `ARCHETYPE_REACH` that isn't as vanilla ships it (CAL-2586).
+fn far_archetype(name: String, t: Tag) -> bool {
+    let Tag.Compound(have) = t else return true
+    let text = shipped_archetype(name) else return true
+    let parsed = match parse(String(text)) {
+        ok(p) => p,
+        err(_) => return true,
+    }
+    let Tag.Compound(want) = parsed else return true
+    for key in ARCHETYPE_REACH {
+        if not same_field(have, want, key) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether `have` and `want` hold the same field `key`: neither, or an empty list, as the codec
+// reads no location-based effects, or one equal as vanilla's `equals` finds tags (CAL-2586).
+fn same_field(have: JavaHashMap<String, Tag>, want: JavaHashMap<String, Tag>, key: str) -> bool {
+    let has = have.contains(key) and not empty_list(have[key])
+    let wants = want.contains(key) and not empty_list(want[key])
+    if not has or not wants {
+        return has == wants
+    }
+    return have[key].java_equals(want[key])
+}
+
+// Whether `t` is a list with nothing in it.
+fn empty_list(t: Tag) -> bool {
+    let Tag.List(l) = t else return false
+    return l.is_empty()
+}
+
+// The `ARCHETYPE_REACH` fields of the sulfur cube archetype `name` as vanilla 26.4.1 ships it, in
+// SNBT as Calcite reads them; none for any other (CAL-2586).
+fn shipped_archetype(name: String) -> str? {
+    return match name {
+        "minecraft:bouncy" => some(#"{attribute_modifiers:[{amount:-2.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:bouncy_add_knockback_resistance",operation:"add_value"},{amount:-2.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:bouncy_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.8999999761581421d,attribute:"minecraft:bounciness",id:"minecraft:bouncy_add_bounciness",operation:"add_value"},{amount:-0.699999988079071d,attribute:"minecraft:friction_modifier",id:"minecraft:bouncy_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.9900000002235174d,attribute:"minecraft:air_drag_modifier",id:"minecraft:bouncy_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.105f}}"#),
+        "minecraft:cold" => some(#"{attribute_modifiers:[{amount:0.5d,attribute:"minecraft:knockback_resistance",id:"minecraft:cold_add_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:cold_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.10000000149011612d,attribute:"minecraft:bounciness",id:"minecraft:cold_add_bounciness",operation:"add_value"},{amount:-0.9499999992549419d,attribute:"minecraft:friction_modifier",id:"minecraft:cold_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.9900000002235174d,attribute:"minecraft:air_drag_modifier",id:"minecraft:cold_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.6625f,vertical_power:0.09f},location_based_effects:[{effect:{block_state:{id:"minecraft:frosted_ice",properties:{age:"0"}},height:1.0f,offset:[I;0,-1,0],predicate:{predicates:[{offset:[I;0,1,0],tag:"minecraft:air",type:"minecraft:matching_block_tag"},{blocks:"minecraft:water",type:"minecraft:matching_blocks"},{fluids:"minecraft:water",state:{source:"true"},type:"minecraft:matching_fluids"},{type:"minecraft:unobstructed"}],type:"minecraft:all_of"},radius:3.0f,trigger_game_event:"minecraft:block_place",type:"minecraft:replace_disk"},requirements:{terms:[{entity:"this",predicate:{"minecraft:flags":{is_on_ground:1b}},type:"minecraft:entity_properties"},{term:{entity:"this",predicate:{"minecraft:vehicle":{}},type:"minecraft:entity_properties"},type:"minecraft:inverted"}],type:"minecraft:all_of"}}]}"#),
+        "minecraft:explosive" => some(#"{attribute_modifiers:[{amount:-1.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:explosive_add_knockback_resistance",operation:"add_value"},{amount:-1.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:explosive_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:bounciness",id:"minecraft:explosive_add_bounciness",operation:"add_value"},{amount:-0.699999988079071d,attribute:"minecraft:friction_modifier",id:"minecraft:explosive_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.699999988079071d,attribute:"minecraft:air_drag_modifier",id:"minecraft:explosive_mul_air_drag_modifier",operation:"add_multiplied_total"}],explosion:{causes_fire:0b,fuse:120,power:3},knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.09f}}"#),
+        "minecraft:fast_flat" => some(#"{attribute_modifiers:[{amount:-1.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:fast_flat_add_knockback_resistance",operation:"add_value"},{amount:-1.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:fast_flat_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:bounciness",id:"minecraft:fast_flat_add_bounciness",operation:"add_value"},{amount:-0.7999999970197678d,attribute:"minecraft:friction_modifier",id:"minecraft:fast_flat_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.9900000002235174d,attribute:"minecraft:air_drag_modifier",id:"minecraft:fast_flat_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.9125f,vertical_power:0.09f}}"#),
+        "minecraft:fast_sliding" => some(#"{attribute_modifiers:[{amount:0.5d,attribute:"minecraft:knockback_resistance",id:"minecraft:fast_sliding_add_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:fast_sliding_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.10000000149011612d,attribute:"minecraft:bounciness",id:"minecraft:fast_sliding_add_bounciness",operation:"add_value"},{amount:-0.9499999992549419d,attribute:"minecraft:friction_modifier",id:"minecraft:fast_sliding_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.9900000002235174d,attribute:"minecraft:air_drag_modifier",id:"minecraft:fast_sliding_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.6625f,vertical_power:0.09f}}"#),
+        "minecraft:high_resistance" => some(#"{attribute_modifiers:[{amount:0.699999988079071d,attribute:"minecraft:knockback_resistance",id:"minecraft:high_resistance_add_knockback_resistance",operation:"add_value"},{amount:0.699999988079071d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:high_resistance_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.20000000298023224d,attribute:"minecraft:bounciness",id:"minecraft:high_resistance_add_bounciness",operation:"add_value"},{amount:0.0d,attribute:"minecraft:friction_modifier",id:"minecraft:high_resistance_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.9900000002235174d,attribute:"minecraft:air_drag_modifier",id:"minecraft:high_resistance_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.09f}}"#),
+        "minecraft:hot" => some(#"{attribute_modifiers:[{amount:-1.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:hot_add_knockback_resistance",operation:"add_value"},{amount:-1.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:hot_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:bounciness",id:"minecraft:hot_add_bounciness",operation:"add_value"},{amount:-0.699999988079071d,attribute:"minecraft:friction_modifier",id:"minecraft:hot_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.8999999985098839d,attribute:"minecraft:air_drag_modifier",id:"minecraft:hot_mul_air_drag_modifier",operation:"add_multiplied_total"}],contact_damage:{amount:1.0f,attribute_to_source:0b,damage_type:"minecraft:sulfur_cube_hot"},knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.09f}}"#),
+        "minecraft:light" => some(#"{attribute_modifiers:[{amount:-1.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:light_add_knockback_resistance",operation:"add_value"},{amount:-1.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:light_add_explosion_knockback_resistance",operation:"add_value"},{amount:1.0d,attribute:"minecraft:bounciness",id:"minecraft:light_add_bounciness",operation:"add_value"},{amount:-0.699999988079071d,attribute:"minecraft:friction_modifier",id:"minecraft:light_mul_friction_modifier",operation:"add_multiplied_total"},{amount:0.7999999523162842d,attribute:"minecraft:air_drag_modifier",id:"minecraft:light_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.18f}}"#),
+        "minecraft:regular" => some(#"{attribute_modifiers:[{amount:-1.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:regular_add_knockback_resistance",operation:"add_value"},{amount:-1.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:regular_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:bounciness",id:"minecraft:regular_add_bounciness",operation:"add_value"},{amount:-0.699999988079071d,attribute:"minecraft:friction_modifier",id:"minecraft:regular_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.8999999985098839d,attribute:"minecraft:air_drag_modifier",id:"minecraft:regular_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.09f}}"#),
+        "minecraft:slow_bouncy" => some(#"{attribute_modifiers:[{amount:0.4000000059604645d,attribute:"minecraft:knockback_resistance",id:"minecraft:slow_bouncy_add_knockback_resistance",operation:"add_value"},{amount:0.4000000059604645d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:slow_bouncy_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.6000000238418579d,attribute:"minecraft:bounciness",id:"minecraft:slow_bouncy_add_bounciness",operation:"add_value"},{amount:-0.699999988079071d,attribute:"minecraft:friction_modifier",id:"minecraft:slow_bouncy_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.9499999992549419d,attribute:"minecraft:air_drag_modifier",id:"minecraft:slow_bouncy_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.24f}}"#),
+        "minecraft:slow_flat" => some(#"{attribute_modifiers:[{amount:0.5d,attribute:"minecraft:knockback_resistance",id:"minecraft:slow_flat_add_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:slow_flat_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.4000000059604645d,attribute:"minecraft:bounciness",id:"minecraft:slow_flat_add_bounciness",operation:"add_value"},{amount:-0.5999999940395355d,attribute:"minecraft:friction_modifier",id:"minecraft:slow_flat_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.8999999985098839d,attribute:"minecraft:air_drag_modifier",id:"minecraft:slow_flat_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.105f}}"#),
+        "minecraft:slow_sliding" => some(#"{attribute_modifiers:[{amount:0.800000011920929d,attribute:"minecraft:knockback_resistance",id:"minecraft:slow_sliding_add_knockback_resistance",operation:"add_value"},{amount:0.800000011920929d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:slow_sliding_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.10000000149011612d,attribute:"minecraft:bounciness",id:"minecraft:slow_sliding_add_bounciness",operation:"add_value"},{amount:-0.9499999992549419d,attribute:"minecraft:friction_modifier",id:"minecraft:slow_sliding_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.9900000002235174d,attribute:"minecraft:air_drag_modifier",id:"minecraft:slow_sliding_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.09f}}"#),
+        "minecraft:sticky" => some(#"{attribute_modifiers:[{amount:-2.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:sticky_add_knockback_resistance",operation:"add_value"},{amount:-2.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:sticky_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.0d,attribute:"minecraft:bounciness",id:"minecraft:sticky_add_bounciness",operation:"add_value"},{amount:1.0d,attribute:"minecraft:friction_modifier",id:"minecraft:sticky_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.9900000002235174d,attribute:"minecraft:air_drag_modifier",id:"minecraft:sticky_mul_air_drag_modifier",operation:"add_multiplied_total"}],knockback_modifiers:{horizontal_power:0.4125f,vertical_power:0.09f}}"#),
+        _ => none,
+    }
 }
 
 // The whole ID of `name`, `minecraft:` where it names no namespace.

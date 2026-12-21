@@ -165,6 +165,10 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_swing"` はサーバーが処理する前のスイング要求を通知します。メインハンド、空でなければそのアイテム、サーバー上のスニーク状態を示します。`"player_slot_change"` で変更を拒否すると、アイテム使用を中断せずに元のスロットを再送します。
 
+`"player_item_wear"` は、エンチャントや修繕などの同ティック内の回復を反映した正味の耐久値減少を、プレイヤーの次のティックで通知します。`changes` には消耗した各 `slot`（プレイヤーメニューの 0-45、または開いているメニューのカーソルを表す 46）につき 1 件だけが入り、正味の減少がないスロットは省かれます。`item` でそのティックの最初の耐久値変化前のスタックを確認し、`left` と `max` を比較すると、道具が壊れそうなときにプレイヤーに警告できます。
+
+`"player_break_check"`、`"block_break"`、`"player_mined"` には、破壊が実行されたティック（二次破壊を含む）にクライアントから最後に受信した移動入力を表す省略可能な `input_flags` が含まれます: 前進 1、後退 2、左 4、右 8、ジャンプ 16、スニーク 32、ダッシュ 64。未定義の上位ビットは 0 になります。
+
 `"falling_block_land"` は着地時の設置またはアイテムのドロップを通知します。ハンドラーの実行中に落下ブロックを参照できます。`"resource_pack_status"` はパックの UUID とクライアントが報告した状態を通知します。設定中はネットワークスコープの接続、プレイ中はリージョンスコープのプレイヤーを渡します。両方を扱うには `u64` トークンを受け取り、存在するフィールドで分岐します。
 
 各フィールドは NBT タグです。`player` などのハンドルは long、位置は要素数 3 の int 配列です。星印の付いたフィールドは変更できます。すべてのフィールドは[イベントリファレンス](../../../../../docs/plugins/api/events.md)（英語）にあります。
@@ -234,9 +238,9 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"player_break_check"` | はい | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
-| `"block_break"` | はい | `player`, `pos`, `state`, `drops`*, `xp`* |
-| `"player_mined"` | いいえ | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`* |
+| `"player_break_check"` | はい | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags` |
+| `"block_break"` | はい | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags` |
+| `"player_mined"` | いいえ | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags` |
 | `"block_place"` | はい | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | はい | `player`, `item`* |
 | `"item_pickup"` | はい | `player`, `entity`, `item` |
@@ -289,6 +293,18 @@ API 1.6 の `player_break_result` で `reason = "denied"` かつ `check_failed =
 直接の採掘イベント、リージョンコマンド、またはそのプレイヤーに対して予約したタスクから要求します。道具の破損、起点の期限切れ、対象ブロックの変化により、直ちに `STATUS_CONFLICT` が返ることがあります。キューに入った後で対象が変わると結果は `stale` です。サーバーは最大 256 件をキューに保持し、1 ティックに最大 16 件処理します。
 
 返された要求番号を記録します。結果は要求元のプラグインだけに届きます。`reason` が `mined` の場合だけ成功として数えます。追加の破壊には固有の `op` と元と同じ `origin` があります。新しい一連の要求を始めるときは `secondary = true` のイベントを無視してください。再読み込み時や無効化時には未処理の番号を破棄します。コールバックの実行予算を使い切ると結果が届かないことがあります。結果がなくてもブロックが残っているとは限りません。
+
+**順序付きの一括処理（API 1.6）。** `events` と `mine_as_player` を宣言し、同じ明示的な許可を得ます。リージョンで `player_mined` を購読します。一括処理では `player_break_result` は届きません。プレイヤーが直接採掘した後、`queue_breaks(ctx, player, world, origin, targets, reserve)` を `calcite.kit` から呼び出すか、`break_blocks_as_player` を直接呼び出します。返されたチケットを保存してください。
+
+重複のない 1～1024 個の `BreakTarget` に、位置 `pos` と実行時の正確な状態 `expected` を指定します。`parent` は独立した対象なら 0、依存する場合は面、辺、頂点のいずれかで接する先行ブロックの番号（1 始まり）です。そのブロックの採掘に失敗すると、子の結果は `blocked` になります。`reserve` はツールに残す耐久値の下限です。0 なら通常どおり消耗します。下限を保つために採掘が拒否されると `tool_reserve` になります。
+
+サーバー全体で一括処理の対象を 4096 個までキューに入れられます。不正なリストは全体が拒否されます。有効なリストでも完了までに数ティックかかることがあり、一部だけ成功する場合もあります。元の 200 ティックの期限、チャンクの読み込み状態、リージョン、リーチ、ツール、保護の確認は各対象に引き続き適用されます。
+
+キューは全プラグインで共有し、プレイヤーごとに最大 2048 個の対象を待機させられます。サーバーはプレイヤーを 1 ブロックずつ順番に処理し、各プレイヤーのチケットの順序を保ちます。チケットを分けても順番は増えません。キューが満杯の場合は、しばらく待ってから対象を減らして送信してください。拒否された要求はチケットなしで `budget_exceeded` を返します。待機しても元の期限は延長されません。
+
+サーバーは全プレイヤーの破壊要求を 1 ティックあたり最大 32 件処理します。このうち単発の要求は最大 16 件です。大きな処理は複数のチケットに分けてください。親のインデックスは同じチケット内でのみ有効です。別のチケットで同じ枝を続ける場合は、親の結果が `mined` であることを先に確認してください。要求を追加しても 200 ティックの期限は延長されません。どの隣接ブロックを含めるかはプラグインが決めます。
+
+次のティックからリージョンまたはグローバルで `poll_breaks(ctx, ticket, offset)` を呼び出すか、`break_batch_result` を直接読み取ります。`offset` は 0 から始めます。各ページの `results` には確定済みの結果が送信順に最大 64 件入ります。成功は `mined` のみですが、失敗も含めて `results.len()` 件分だけ進めます。空のページでは位置を変えず、次のティックまで待ちます。`complete()` が真になったら終了します。これはページの末尾が送信した対象の総数 `count` に達したことを示します。チケットはプラグインインスタンスごとに管理され、完了後 200 ティックで失効します。再読み込み後や期限切れの場合は `not_found` が返ることがあります。結果が見つからないという理由だけで再試行しないでください。
 
 これらの操作はクライアントの予算で実行されます。ブロックやエンティティの操作をキャンセルすると通常の処理を行いません。`"player_interact_entity"` はモブやプレイヤー以外の対象にもハンドルを渡しますが、このコールバック内の `entity_snapshot` ではそれらを読み取れません。`"inventory_click"` をキャンセルするとクリックを反映せず、メニューとカーソルのアイテムを再送します。インベントリはメニューのスロット順の読み取り専用スナップショットで、ハンドラ内でのみ有効です。
 
@@ -417,6 +433,6 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
 
 `"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。`inventory` ハンドルはそのハンドラー内だけで有効です。`inventory_size` と `inventory_get` で読み取れます。ブロックのコンテナ、エンダーチェスト、インベントリ付きの乗り物では、プレイヤーがスペクテイターでなければ観測専用でないハンドラーは `inventory_set` も使えます。後続のハンドラーは保留中の変更を参照できますが、変更はメニューが開いた場合にだけ適用されます。キャンセルするとプレイヤーのインベントリが再同期され、生成済みのアイテムはそのまま残ります。

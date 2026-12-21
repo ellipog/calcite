@@ -940,7 +940,7 @@ Substitui os bônus passivos deste plugin no retrato atual de player_equipment_c
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.7 | region | `world_write` | `core` | independente da versão do protocolo |
+| 247 | 1.7 | region | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);

@@ -229,6 +229,7 @@ Um jogador quebrou um bloco. Cancelar o restaura. Não é possível cancelar se 
 | `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
 | `drops` | `list:item` | sim | Os itens que caem. |
 | `xp` | `i32` | sim | A experiência que é liberada. |
+| `input_flags` | `i32` | não | Últimos controles de movimento do cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
 
 ## block_place
 
@@ -867,6 +868,7 @@ Um jogador está prestes a minerar um bloco. Cancelar impede a quebra antes de q
 | `op` | `i64` | não | O número da operação nesta sessão do servidor. |
 | `origin` | `i64` | não | O número da operação da quebra direta. É igual a `op` nas quebras diretas. |
 | `secondary` | `bool` | não | Indica se um plugin solicitou esta quebra. |
+| `input_flags` | `i32` | não | Últimos controles de movimento do cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
 
 ## player_mined
 
@@ -887,6 +889,7 @@ Um jogador no modo sobrevivência conseguiu minerar um bloco. Só uma quebra dir
 | `secondary` | `bool` | não | Indica se um plugin solicitou esta quebra. |
 | `xp` | `i32` | não | Experiência direta que permanece na fila após a edição das recompensas. Zero quando indisponível. |
 | `instant_xp` | `bool` | sim | Defina como true para solicitar a coleta imediata desta recompensa. O padrão é false. O servidor repara os equipamentos elegíveis e entrega o restante ao jogador. |
+| `input_flags` | `i32` | não | Últimos controles de movimento do cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
 
 ## player_break_result
 
@@ -1066,13 +1069,26 @@ Um efeito saiu da lista ativa de um jogador conectado. A notificação chega em 
 | `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito removido. |
 | `active_again` | `bool` | não | Indica se o mesmo tipo de efeito voltou a ficar ativo quando a notificação foi enviada. |
 
+## player_item_wear
+
+Perda líquida de durabilidade após encantamentos e reparos no mesmo tick, como Remendo, agrupada por jogador no próximo tick com uma entrada por espaço desgastado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 71 | 1.6 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `changes` | `nbt` | não | Lista de compostos com slot (índice 0-45 do menu do jogador, ou 46 para o cursor do menu aberto), item (pilha antes da primeira mudança de durabilidade desse item no tick), max e left (durabilidade restante, 0 quando quebrado). |
+
 ## player_equipment_changed
 
 Equipamento final do jogador na sincronização dos plugins. A primeira observação, o renascimento e o recarregamento do plugin geram um novo retrato. Depois, as mudanças são agrupadas, inclusive as de quantidade e componentes. Slots vazios são omitidos.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 71 | 1.7 | region | não | `core` |
+| 72 | 1.7 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

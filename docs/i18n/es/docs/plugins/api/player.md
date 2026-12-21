@@ -940,7 +940,7 @@ Sustituye las bonificaciones pasivas de este plugin para la instantánea actual 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.7 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 247 | 1.7 | region | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);

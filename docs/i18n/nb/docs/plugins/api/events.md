@@ -229,6 +229,7 @@ En spiller ødela en blokk. Avbryter du, settes blokken tilbake. Du kan ikke avb
 | `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
 | `drops` | `list:item` | ja | Hva blokken slipper. |
 | `xp` | `i32` | ja | Hvor mye erfaring blokken gir. |
+| `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte i tikket da blokkbruddet kjøres (også for sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
 
 ## block_place
 
@@ -867,6 +868,7 @@ En spiller er i ferd med å ødelegge en blokk. Hvis du avbryter, stoppes handli
 | `op` | `i64` | nei | Operasjonsnummeret i denne serverøkten. |
 | `origin` | `i64` | nei | Operasjonsnummeret fra blokkbruddet spilleren utførte selv. Det er lik `op` når spilleren selv ødelegger blokken. |
 | `secondary` | `bool` | nei | Om en plugin ba om å få ødelagt blokken. |
+| `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte i tikket da blokkbruddet kjøres (også for sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
 
 ## player_mined
 
@@ -887,6 +889,7 @@ En spiller i overlevelsesmodus har utvunnet en blokk. Bare en blokk spilleren ø
 | `secondary` | `bool` | nei | Om en plugin ba om å få ødelagt blokken. |
 | `xp` | `i32` | nei | Direkte erfaringspoeng som står i kø etter at belønningen er endret. Null hvis de er utilgjengelige. |
 | `instant_xp` | `bool` | ja | Sett til true for å be om å motta disse poengene med en gang. Standardverdien er false. Serveren reparerer egnet utstyr først og gir spilleren resten. |
+| `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte i tikket da blokkbruddet kjøres (også for sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
 
 ## player_break_result
 
@@ -1066,13 +1069,26 @@ En effekt ble fjernet fra en tilkoblet spiller. Varslene leveres i rekkefølge v
 | `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten som ble fjernet. |
 | `active_again` | `bool` | nei | Om samme type effekt er aktiv igjen når varselet leveres. |
 
+## player_item_wear
+
+Netto tap av holdbarhet etter fortryllelser og reparasjoner i samme tikk, som Mending, samlet per spiller i neste tikk med én oppføring per slitt plass.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 71 | 1.6 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `changes` | `nbt` | nei | Liste med sammensatte tagger med slot (plass 0-45 i spillerens meny, eller 46 for markøren i åpen meny), item (stabelen før itemets første holdbarhetsendring i tikket), max og left (gjenværende holdbarhet, 0 når ødelagt). |
+
 ## player_equipment_changed
 
 Spillerens endelige utstyr ved synkronisering av programtillegg. Første observasjon, gjenoppståelse og ny innlasting gir et nytt øyeblikksbilde. Senere endringer samles, også antall og komponenter. Tomme plasser utelates.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 71 | 1.7 | region | nei | `core` |
+| 72 | 1.7 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

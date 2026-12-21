@@ -940,7 +940,7 @@ Replace this plugin's passive bonuses for the current player_equipment_changed s
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.7 | region | `world_write` | `core` | version-resilient |
+| 247 | 1.7 | region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);

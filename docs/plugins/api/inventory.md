@@ -245,7 +245,7 @@ Replace this plugin's display lore for one viewer's inventory and open container
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.7 | region | none | `core` | version-resilient |
+| 246 | 1.7 | region | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);

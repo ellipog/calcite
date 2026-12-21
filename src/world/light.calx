@@ -1875,6 +1875,17 @@ impl Layer {
         return l
     }
 
+    /// A layer another light engine handed over, as `Light.handoff_data` gives it: no bytes for
+    /// a layer that's empty, which stays empty, `new DataLayer()`, or the 2048 bytes of one that
+    /// isn't, as `of` reads them (CAL-2583). Panics unless there are 0 or 2048.
+    @track_caller
+    pub fn handed(data: own List<u8>) -> Layer {
+        if data.is_empty() {
+            return Layer.filled(0)
+        }
+        return Layer.of(data)
+    }
+
     fn ensure_owned(mut self) {
         let replacement: List<u8>? = match self.kind {
             LayerKind.Owned(_) => none,
@@ -3785,18 +3796,19 @@ impl Engine {
     // that copy never reaches `onLightUpdate`, and a section touched here is noted as changed at
     // the next run. Touching them all had a chunk read lit, its sections above its sources 15
     // already, saved again when that next run was the one that lit it, as the order chunks came in
-    // decided (D258, CAL-2563).
-    fn set_light_enabled<C: LightChunks>(mut self, chunks: C, chunk_x: i32, chunk_z: i32, on: bool) {
+    // decided (D258, CAL-2563). Whether it filled any (CAL-2585).
+    fn set_light_enabled<C: LightChunks>(mut self, chunks: C, chunk_x: i32, chunk_z: i32, on: bool) -> bool {
         let column = column_node(chunk_x, chunk_z)
         self.storage.set_lit(column, on)
         if not self.sky or not on {
-            return
+            return false
         }
         // As vanilla, `i32.MIN - 1` wraps, so a chunk open to the void all over fills nothing.
         let highest_non_source = (chunks.highest_sky_source(chunk_x, chunk_z) ?? i32.MIN) - 1
         let lowest_fully_source = (highest_non_source >> 4) + 1
         let bottom = self.storage.lowest.max(lowest_fully_source)
         var y = self.storage.top(column) - 1
+        var filled = false
         while y >= bottom {
             let section = section_node(chunk_x, y, chunk_z)
             if let slot = self.storage.slots.get(section) {
@@ -3804,10 +3816,12 @@ impl Engine {
                 if self.storage.layers[s].is_empty() {
                     self.storage.touch(section)
                     self.storage.layer_fill(s, 15)
+                    filled = true
                 }
             }
             y -= 1
         }
+        return filled
     }
 
     // Returns whether a level-15 sky source at `(x, y, z)` can reach any stored neighbor below 14.
@@ -5128,10 +5142,17 @@ impl Light {
     /// Turns the chunk's light on or off, `setLightEnabled`: a block gives light only where it's
     /// on, and turning the sky's on fills the sections above its sources with 15.
     pub fn set_light_enabled<C: LightChunks>(mut self, chunks: C, chunk_x: i32, chunk_z: i32, on: bool) {
-        self.block.set_light_enabled(chunks, chunk_x, chunk_z, on)
+        _ = self.set_light_enabled_filled(chunks, chunk_x, chunk_z, on)
+    }
+
+    /// `set_light_enabled`, and whether turning the sky's on filled any section with 15, so the
+    /// chunk's light isn't the light it came with (CAL-2585).
+    pub fn set_light_enabled_filled<C: LightChunks>(mut self, chunks: C, chunk_x: i32, chunk_z: i32, on: bool) -> bool {
+        _ = self.block.set_light_enabled(chunks, chunk_x, chunk_z, on)
         if self.has_sky {
-            self.sky.set_light_enabled(chunks, chunk_x, chunk_z, on)
+            return self.sky.set_light_enabled(chunks, chunk_x, chunk_z, on)
         }
+        return false
     }
 
     /// Whether the chunk keeps its queued light when its sections stop being lit, `retainData`.
@@ -5419,18 +5440,46 @@ impl Light {
     /// The chunk's light as a packet sends it, vanilla's `ClientboundLightUpdatePacketData` for
     /// every section: from the one below the world to the one above.
     pub fn light_data(self, chunk_x: i32, chunk_z: i32) -> LightData {
+        return self.layers_data(chunk_x, chunk_z, false)
+    }
+
+    /// The chunk's light to hand to another light engine, which takes it as a save's,
+    /// `Layer.handed` (CAL-2583): `light_data`, but with each empty layer as a layer of no bytes
+    /// rather than in the empty mask. Those 2048 bytes of 0 would be a layer that isn't empty,
+    /// saved as it is, where this engine saves none. It's not a packet's or a save's light: a
+    /// layer of no bytes is neither sent nor saved.
+    pub fn handoff_data(self, chunk_x: i32, chunk_z: i32) -> LightData {
+        return self.layers_data(chunk_x, chunk_z, true)
+    }
+
+    // `light_data`, with each empty layer as a layer of no bytes if `handing`.
+    fn layers_data(self, chunk_x: i32, chunk_z: i32, handing: bool) -> LightData {
         var data = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
         for i in 0..self.sections + 2 {
             let section = section_node(chunk_x, self.min_section - 1 + i, chunk_z)
             if self.has_sky {
                 match self.sky.storage.send_layer(section, mut data.sky) {
-                    1 => set_bit(mut data.empty_sky_mask, i),
+                    1 => {
+                        if handing {
+                            data.sky.push(LightLayer { data: [] })
+                            set_bit(mut data.sky_mask, i)
+                        } else {
+                            set_bit(mut data.empty_sky_mask, i)
+                        }
+                    },
                     2 => set_bit(mut data.sky_mask, i),
                     _ => {}
                 }
             }
             match self.block.storage.send_layer(section, mut data.block) {
-                1 => set_bit(mut data.empty_block_mask, i),
+                1 => {
+                    if handing {
+                        data.block.push(LightLayer { data: [] })
+                        set_bit(mut data.block_mask, i)
+                    } else {
+                        set_bit(mut data.empty_block_mask, i)
+                    }
+                },
                 2 => set_bit(mut data.block_mask, i),
                 _ => {}
             }
