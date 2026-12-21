@@ -39,10 +39,12 @@ import registry.components.{bind_item_views}
 import registry.item_views.{CUSTOM_DATA, MARKER, has_marker}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
+import world.attributes.{attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
 import world.callbacks.{BLOCK_RANDOM_TICK, BLOCK_USE}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
+import world.effects.{SPEED, effect_id}
 import world.entity_facts.{entity_template as vanilla_entity_template}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
@@ -591,6 +593,9 @@ pub struct PluginRegistries {
     reload_entries: Set<(u32, u32)>? = none
     reload_states: Set<u32> = Set<u32>()
     reload_counts: List<u32> = List<u32>()
+    // Whether a custom item's defaults may widen a mob's reach mid-tick, `far_defaults`, set as
+    // it's added, as no entry is changed or taken out but by a restart (CAL-2588).
+    far_items: bool = false
 }
 
 impl PluginRegistries {
@@ -1114,6 +1119,11 @@ impl PluginRegistries {
             }
         }
         left = remaining
+        if let Def.Item(i) = def {
+            if far_defaults(i) {
+                self.far_items = true
+            }
+        }
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
         self.by_name[usize(registry)].insert(key.copy(), index)
@@ -1262,6 +1272,13 @@ impl PluginRegistries {
             }
         }
         return false
+    }
+
+    /// Whether a custom item's default components may widen a mob's reach in an entity's turn past
+    /// what the split tick's cut reads, `far_defaults`, as the cut reads only a stack's own
+    /// components (CAL-2588). A stack keeps its item's defaults whatever becomes of its plugin.
+    pub fn items_reach_far(self) -> bool {
+        return self.far_items
     }
 
     /// How many block states there are, vanilla's and every custom block's.
@@ -2533,4 +2550,190 @@ fn vanilla_item(id: String) -> bool {
     }
     let at = builtin_names().position(|n| n == "item") else return false
     return builtin_entries(at).contains(id[10..].copy())
+}
+
+// Whether the custom item `i`'s default components may widen a mob's reach in an entity's turn
+// past what the split tick's cut reads (CAL-2588). The cut reads only a stack's own components,
+// as it has no item codecs, and the world's code reads an item's defaults where a stack has none
+// of its own, unchecked by the codec: see `far_parts`. A stack nested in them, as a use remainder
+// becomes the held stack as it's used up, counts as its own components do.
+fn far_defaults(i: ItemDef) -> bool {
+    let c = i.components else return false
+    return far_parts(c) or holds_far(c)
+}
+
+// Whether the components `parts`, by ID, hold one that may widen a mob's reach past what the cut
+// reads (CAL-2305, CAL-2548): a death protection or consumable whose effects teleport at random,
+// whatever the diameter, or give Speed past Speed II; potion contents whose own effects give Speed
+// past Speed II, as a potion named gives at most vanilla's; attribute modifiers on movement speed,
+// flying speed or follow range, or that don't read as a list; enchantments; or an attack range
+// past what its codec lets a stack's own reach.
+fn far_parts(parts: Tag) -> bool {
+    let Tag.Compound(c) = parts else return false
+    for (key, v) in c {
+        let name = whole_id(key.copy())
+        let far = if name == "minecraft:death_protection" {
+            effects_far(v, "death_effects")
+        } else if name == "minecraft:consumable" {
+            effects_far(v, "on_consume_effects")
+        } else if name == "minecraft:potion_contents" {
+            contents_far(v)
+        } else if name == "minecraft:attribute_modifiers" {
+            modifiers_far(v)
+        } else if name == "minecraft:enchantments" {
+            enchanted(v)
+        } else if name == "minecraft:attack_range" {
+            range_far(v)
+        } else {
+            false
+        }
+        if far {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a stack anywhere in `t`, a compound with `components` of its own, holds what `far_parts`
+// looks for. How deep it nests is bounded by the NBT reader.
+fn holds_far(t: Tag) -> bool {
+    match t {
+        Tag.Compound(m) => {
+            if m.contains("components") and far_parts(m["components"]) {
+                return true
+            }
+            for (_, v) in m {
+                if holds_far(v) {
+                    return true
+                }
+            }
+            return false
+        },
+        Tag.List(l) => {
+            for v in l {
+                if holds_far(v) {
+                    return true
+                }
+            }
+            return false
+        },
+        _ => return false,
+    }
+}
+
+// `name` as a whole ID, as an item's components are keyed, or as it is where it isn't an ID.
+fn whole_id(name: own String) -> String {
+    return match Identifier.parse(name.copy()) {
+        ok(id) => id.to_string(),
+        err(_) => name,
+    }
+}
+
+// Whether the consume effects `list` of the component `component` teleport at random, whatever
+// the diameter, or give Speed past Speed II (CAL-2548).
+fn effects_far(component: Tag, list: str) -> bool {
+    let Tag.Compound(m) = component else return false
+    if not m.contains(list) {
+        return false
+    }
+    let Tag.List(effects) = m[list] else return false
+    for e in effects {
+        let Tag.Compound(effect) = e else continue
+        if effect.contains("effects") and any_speed_past(effect["effects"]) {
+            return true
+        }
+        if not effect.contains("type") {
+            continue
+        }
+        let Tag.Str(named) = effect["type"] else continue
+        if named == "minecraft:teleport_randomly" or named == "teleport_randomly" {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether any effect in `list`, as its codec writes effects, is Speed past Speed II.
+fn any_speed_past(list: Tag) -> bool {
+    let Tag.List(effects) = list else return false
+    for e in effects {
+        if speed_past(e) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the effect `t` is Speed past vanilla's strongest, Speed II, or hides one that is.
+fn speed_past(t: Tag) -> bool {
+    let Tag.Compound(m) = t else return false
+    if not m.contains("id") {
+        return false
+    }
+    let Tag.Str(named) = m["id"] else return false
+    let id = effect_id(named.copy()) else return false
+    return id == SPEED and amplified_past(t)
+}
+
+// Whether the effect details `t`, or any it hides, have an amplifier past Speed II's, read as the
+// unsigned byte the codec reads.
+fn amplified_past(t: Tag) -> bool {
+    let Tag.Compound(m) = t else return false
+    if m.contains("amplifier") {
+        if let n = m["amplifier"].number_int() {
+            if (i32(i8.wrap(n)) & 255) > 1 {
+                return true
+            }
+        }
+    }
+    return m.contains("hidden_effect") and amplified_past(m["hidden_effect"])
+}
+
+// Whether the potion contents `contents` give Speed past Speed II in their own effects.
+fn contents_far(contents: Tag) -> bool {
+    let Tag.Compound(m) = contents else return false
+    return m.contains("custom_effects") and any_speed_past(m["custom_effects"])
+}
+
+// Whether the attribute modifiers `modifiers` may change a mob's movement speed, flying speed or
+// follow range, as modifiers that don't read as a list may (CAL-2548).
+fn modifiers_far(modifiers: Tag) -> bool {
+    let Tag.List(entries) = modifiers else return true
+    for e in entries {
+        let Tag.Compound(m) = e else continue
+        if not m.contains("type") {
+            continue
+        }
+        let Tag.Str(named) = m["type"] else continue
+        let a = attribute_id(named.copy()) else continue
+        if some(a) == attribute_id_str("movement_speed") or some(a) == attribute_id_str("flying_speed") or some(a) == attribute_id_str("follow_range") {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the enchantments `levels` give a stack enchantments, which reach as far as
+// `ENCHANT_REACH` (CAL-2305).
+fn enchanted(levels: Tag) -> bool {
+    let Tag.Compound(m) = levels else return true
+    return not m.is_empty()
+}
+
+// Whether the attack range `range` reaches past what its codec lets a stack's own: a reach past
+// 64, a hitbox margin past 1 or a mob factor past 2, or any below 0 or NaN, which a mob's spear
+// stabs as far as (CAL-159). A value that isn't a number reads as its default, as `reach_of` has it.
+fn range_far(range: Tag) -> bool {
+    let Tag.Compound(m) = range else return false
+    let bounds: List<(str, f32)> = [("min_reach", 64.0f32), ("max_reach", 64.0f32), ("min_creative_reach", 64.0f32), ("max_creative_reach", 64.0f32), ("hitbox_margin", 1.0f32), ("mob_factor", 2.0f32)]
+    for (key, most) in bounds {
+        if not m.contains(key) {
+            continue
+        }
+        let v = m[key].number_float() else continue
+        if not (v >= 0.0f32 and v <= most) {
+            return true
+        }
+    }
+    return false
 }
