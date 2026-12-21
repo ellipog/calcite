@@ -1,0 +1,426 @@
+/// Hot regions cut for chunk ticking (CAL-2454). The barrier weighs each region of the layout
+/// every `HOT_PERIOD` ticks: its load is its chunks whose blocks tick and the entities in them, a
+/// count of what's in the world, never a time. A region whose load passes `HotLimits.split` is
+/// cut on a fixed grid of squares `HOT_CELL` chunks wide, starting at chunk 0, and stays cut while
+/// its load is at least `HotLimits.keep`, so a region near the mark doesn't cut and join again
+/// every second.
+///
+/// Each cell of a cut region owns the chunks of the region's footprints inside it, so cells abut
+/// but never share a chunk. A cell keeps its ID while its region stays cut and its footprints still
+/// reach it; new cells take IDs from a counter above any the layout gives, in region then grid
+/// order, so the same input log gives the same cells with the same IDs on any number of threads
+/// (D21, D22).
+///
+/// Only the random ticks and precipitation wave goes by the cells. Entities, spawning, scheduled
+/// ticks, plugins and commands keep the region as their owner.
+module server.hot_cuts
+
+import server.layout.{Layout, Placed}
+
+/// The side, in chunks, of the grid's squares: the owners' own squares, so each cell's chunks are
+/// in one of them.
+pub const HOT_CELL: i32 = 16
+
+/// How often the barrier weighs the regions, in ticks.
+pub const HOT_PERIOD: i32 = 20
+
+/// The first cell's ID. The layout's IDs count up from 1 and stay below it.
+pub const FIRST_CELL_ID: u32 = 2147483648
+
+/// Where a region is cut and where a cut one joins again.
+pub struct HotLimits {
+    /// A region is cut when its load passes this.
+    pub split: u64 = 2048
+    /// A cut region stays cut while its load is at least this.
+    pub keep: u64 = 1536
+}
+
+/// A rectangle of chunks, from `x0`, `z0` to `x1`, `z1`, inclusive.
+pub struct ChunkRect {
+    pub x0: i32
+    pub z0: i32
+    pub x1: i32
+    pub z1: i32
+}
+
+/// A square of the grid that a cut region's footprints reach: its place, its ID, and its chunks,
+/// as rectangles that share none, by `z0` then `x0`.
+pub struct CutCell {
+    pub gx: i32
+    pub gz: i32
+    pub id: u32
+    pub rects: List<ChunkRect> = []
+}
+
+/// A region cut into cells, by place on the grid, `gx` then `gz`.
+pub struct HotCut {
+    pub region: u32
+    pub dim: usize
+    pub cells: List<CutCell> = []
+}
+
+/// The cut regions, by region ID, ascending, and what decides them.
+pub struct HotCuts {
+    pub cuts: List<HotCut> = []
+    pub limits: HotLimits = HotLimits()
+    next_id: u32 = FIRST_CELL_ID
+    // The regions whose last load called for a cut, and the dimension each was in then, by ID,
+    // ascending.
+    hot: List<(u32, usize)> = []
+    peak_cells: usize = 0
+    made: u64 = 0
+    joined: u64 = 0
+}
+
+impl HotCuts {
+    /// Which regions are hot, from each region's ID, dimension and load, `loads`, by region ID,
+    /// ascending. One that's hot stays so while its load is at least `keep` in the same dimension;
+    /// any other is hot once its load passes `split`.
+    pub fn weigh(mut self, loads: List<(u32, usize, u64)>) {
+        var hot = List<(u32, usize)>()
+        var at = 0usize
+        for (id, dim, load) in loads {
+            while at < self.hot.len() and self.hot[at].0 < id {
+                at += 1
+            }
+            let was = at < self.hot.len() and self.hot[at] == (id, dim)
+            if (was and load >= self.limits.keep) or (not was and load > self.limits.split) {
+                hot.push((id, dim))
+            }
+        }
+        self.hot = hot
+    }
+
+    /// The hot regions of `layout`, whose players are `placed`, in any order, cut into cells. A
+    /// region that's moved to another dimension since it was weighed isn't cut till it's weighed
+    /// there. Gives whether any cell or its chunks changed.
+    pub fn cut(mut self, layout: Layout, placed: List<Placed>) -> bool {
+        if self.hot.is_empty() and self.cuts.is_empty() {
+            return false
+        }
+        var at = Map<i32, usize>()
+        for i in 0..placed.len() {
+            at.insert(placed[i].player, i)
+        }
+        var cuts = List<HotCut>()
+        var h = 0usize
+        var old = 0usize
+        for r in layout.regions {
+            while h < self.hot.len() and self.hot[h].0 < r.id {
+                h += 1
+            }
+            if h >= self.hot.len() or self.hot[h] != (r.id, r.dim) {
+                continue
+            }
+            var feet = List<ChunkRect>()
+            for player in r.players {
+                let i = at.get(player) else continue
+                let p = placed[i]
+                let sim = p.simulation.max(0)
+                feet.push(ChunkRect { x0: p.x - sim, z0: p.z - sim, x1: p.x + sim, z1: p.z + sim })
+            }
+            for t in r.tickets {
+                let rad = t.radius.max(0)
+                feet.push(ChunkRect { x0: t.x - rad, z0: t.z - rad, x1: t.x + rad, z1: t.z + rad })
+            }
+            var cells = cells_of(feet)
+            if cells.len() < 2 {
+                continue
+            }
+            while old < self.cuts.len() and self.cuts[old].region < r.id {
+                old += 1
+            }
+            if old < self.cuts.len() and self.cuts[old].region == r.id and self.cuts[old].dim == r.dim {
+                keep_ids(mut cells, self.cuts[old].cells)
+            }
+            for c in mut cells {
+                if c.id == 0 {
+                    c.id = self.next_id
+                    self.next_id += 1
+                }
+            }
+            cuts.push(HotCut { region: r.id, dim: r.dim, cells: cells })
+        }
+        let changed = not same_cuts(cuts, self.cuts)
+        if changed {
+            for c in cuts {
+                if not self.cuts.any(|o| o.region == c.region and o.dim == c.dim) {
+                    self.made += 1
+                }
+            }
+            for o in self.cuts {
+                if not cuts.any(|c| c.region == o.region and c.dim == o.dim) {
+                    self.joined += 1
+                }
+            }
+        }
+        var cells = 0usize
+        for c in cuts {
+            cells += c.cells.len()
+        }
+        self.peak_cells = self.peak_cells.max(cells)
+        self.cuts = cuts
+        return changed
+    }
+
+    /// The cells of the cut regions in the dimension `dim`, by ID, ascending.
+    pub fn cells_in(self, dim: usize) -> List<u32> {
+        var ids = List<u32>()
+        for c in self.cuts {
+            if c.dim == dim {
+                for cell in c.cells {
+                    ids.push(cell.id)
+                }
+            }
+        }
+        ids.sort()
+        return ids
+    }
+
+    /// Whether the region `id` is cut.
+    pub fn is_cut(self, id: u32) -> bool {
+        return self.cuts.any(|c| c.region == id)
+    }
+
+    /// The most cells cut at once, how many times a region was cut and how many times a cut one
+    /// joined again.
+    pub fn report(self) -> String {
+        return "peak-cut-cells={self.peak_cells}, cuts={self.made}, joins={self.joined}"
+    }
+}
+
+fn grid(v: i32) -> i32 {
+    return if v >= 0 { v / HOT_CELL } else { -((-v + HOT_CELL - 1) / HOT_CELL) }
+}
+
+// The grid's squares the footprints `feet` reach, by `gx` then `gz`, each with its chunks the
+// footprints cover and no ID yet.
+fn cells_of(feet: List<ChunkRect>) -> List<CutCell> {
+    var places = List<(i32, i32)>()
+    for f in feet {
+        for gx in grid(f.x0)..=grid(f.x1) {
+            for gz in grid(f.z0)..=grid(f.z1) {
+                places.push((gx, gz))
+            }
+        }
+    }
+    places.sort()
+    var cells = List<CutCell>()
+    for (gx, gz) in places {
+        let n = cells.len()
+        if n > 0 and cells[n - 1].gx == gx and cells[n - 1].gz == gz {
+            continue
+        }
+        let square = ChunkRect { x0: gx * HOT_CELL, z0: gz * HOT_CELL, x1: gx * HOT_CELL + HOT_CELL - 1, z1: gz * HOT_CELL + HOT_CELL - 1 }
+        cells.push(CutCell { gx: gx, gz: gz, id: 0, rects: cover(feet, square) })
+    }
+    return cells
+}
+
+// The chunks of `square` the footprints `feet` cover, as rectangles that share none, by `z0` then
+// `x0`: each row's runs of chunks, a run growing down while the rows below have the same runs.
+// A crowded square is one rectangle, and one at a crowd's edge a few, however many footprints
+// reach it.
+fn cover(feet: List<ChunkRect>, square: ChunkRect) -> List<ChunkRect> {
+    var inside = List<ChunkRect>()
+    for f in feet {
+        if f.x0 <= square.x1 and f.x1 >= square.x0 and f.z0 <= square.z1 and f.z1 >= square.z0 {
+            inside.push(ChunkRect { x0: f.x0.max(square.x0), z0: f.z0.max(square.z0), x1: f.x1.min(square.x1), z1: f.z1.min(square.z1) })
+        }
+    }
+    var rects = List<ChunkRect>()
+    // The rectangles the last row's runs grow, by their places in `rects`, and those runs.
+    var growing = List<usize>()
+    var last = List<(i32, i32)>()
+    for z in square.z0..=square.z1 {
+        var spans = List<(i32, i32)>()
+        for f in inside {
+            if f.z0 <= z and z <= f.z1 {
+                spans.push((f.x0, f.x1))
+            }
+        }
+        spans.sort()
+        var runs = List<(i32, i32)>()
+        var open = false
+        var a = 0
+        var b = 0
+        for (x0, x1) in spans {
+            if open and x0 <= b + 1 {
+                b = b.max(x1)
+            } else {
+                if open {
+                    runs.push((a, b))
+                }
+                a = x0
+                b = x1
+                open = true
+            }
+        }
+        if open {
+            runs.push((a, b))
+        }
+        if runs == last {
+            for i in growing {
+                rects[i].z1 = z
+            }
+            continue
+        }
+        growing.clear()
+        for (x0, x1) in runs {
+            growing.push(rects.len())
+            rects.push(ChunkRect { x0: x0, z0: z, x1: x1, z1: z })
+        }
+        last = runs
+    }
+    return rects
+}
+
+// Each cell of `cells` that was cut before, in `before`, keeps its ID.
+fn keep_ids(cells: mut List<CutCell>, before: List<CutCell>) {
+    var b = 0usize
+    for c in mut cells {
+        while b < before.len() and (before[b].gx < c.gx or (before[b].gx == c.gx and before[b].gz < c.gz)) {
+            b += 1
+        }
+        if b < before.len() and before[b].gx == c.gx and before[b].gz == c.gz {
+            c.id = before[b].id
+        }
+    }
+}
+
+fn same_cuts(a: List<HotCut>, b: List<HotCut>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].region != b[i].region or a[i].dim != b[i].dim or a[i].cells.len() != b[i].cells.len() {
+            return false
+        }
+        for j in 0..a[i].cells.len() {
+            if not same_cell(a[i].cells[j], b[i].cells[j]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn same_cell(x: CutCell, y: CutCell) -> bool {
+    if x.gx != y.gx or x.gz != y.gz or x.id != y.id or x.rects.len() != y.rects.len() {
+        return false
+    }
+    for k in 0..x.rects.len() {
+        let p = x.rects[k]
+        let q = y.rects[k]
+        if p.x0 != q.x0 or p.z0 != q.z0 or p.x1 != q.x1 or p.z1 != q.z1 {
+            return false
+        }
+    }
+    return true
+}
+
+@test
+fn a_hot_region_cuts_on_the_grid_and_keeps_its_cell_ids() {
+    // Four players near each other around the corner of four cells: one region, cut into those
+    // four cells.
+    var placed: List<Placed> = [
+        Placed { player: 1, dim: 0, x: 13, z: 13, simulation: 2 },
+        Placed { player: 2, dim: 0, x: 18, z: 13, simulation: 2 },
+        Placed { player: 3, dim: 0, x: 13, z: 18, simulation: 2 },
+        Placed { player: 4, dim: 0, x: 18, z: 18, simulation: 2 },
+    ]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    assert(layout.regions.len() == 1)
+    let region = layout.regions[0].id
+    var cuts = HotCuts { limits: HotLimits { split: 100, keep: 50 } }
+    cuts.weigh([(region, 0, 100u64)])
+    assert(not cuts.cut(layout, placed), "a load at the mark doesn't cut")
+    cuts.weigh([(region, 0, 101u64)])
+    assert(cuts.cut(layout, placed) and cuts.is_cut(region))
+    assert(cuts.cuts.len() == 1 and cuts.cuts[0].cells.len() == 4)
+    assert(cuts.cells_in(0) == [FIRST_CELL_ID, FIRST_CELL_ID + 1, FIRST_CELL_ID + 2, FIRST_CELL_ID + 3])
+    assert(cuts.cells_in(1).is_empty())
+    // By grid place: (0, 0), (0, 1), (1, 0), (1, 1).
+    let first = cuts.cuts[0].cells[0].copy()
+    assert(first.gx == 0 and first.gz == 0 and first.rects.len() == 1)
+    assert(first.rects[0].x0 == 11 and first.rects[0].x1 == 15 and first.rects[0].z0 == 11 and first.rects[0].z1 == 15)
+    assert(cuts.cuts[0].cells[1].gx == 0 and cuts.cuts[0].cells[1].gz == 1)
+    assert(cuts.cuts[0].cells[1].rects[0].z0 == 16 and cuts.cuts[0].cells[1].rects[0].z1 == 20)
+    // Weighed again under `split` but at `keep`: still cut, nothing changed.
+    cuts.weigh([(region, 0, 50u64)])
+    assert(not cuts.cut(layout, placed))
+    // A player walking into a new cell: the old cells keep their IDs, the new one takes the next.
+    placed[3].x = 30
+    _ = layout.update(placed.copy())
+    assert(layout.regions.len() == 1 and layout.regions[0].id == region)
+    assert(cuts.cut(layout, placed))
+    let cells = cuts.cuts[0].cells.copy()
+    assert(cells.len() == 5)
+    assert(cells[0].id == FIRST_CELL_ID and cells[1].id == FIRST_CELL_ID + 1 and cells[2].id == FIRST_CELL_ID + 2 and cells[3].id == FIRST_CELL_ID + 3)
+    assert(cells[3].rects.len() == 1 and cells[3].rects[0].x0 == 28 and cells[3].rects[0].x1 == 31)
+    assert(cells[4].gx == 2 and cells[4].gz == 1 and cells[4].id == FIRST_CELL_ID + 4)
+    // Below `keep`, it joins again; cut again later, its cells take new IDs.
+    cuts.weigh([(region, 0, 49u64)])
+    assert(cuts.cut(layout, placed) and cuts.cuts.is_empty() and not cuts.is_cut(region))
+    cuts.weigh([(region, 0, 101u64)])
+    assert(cuts.cut(layout, placed))
+    assert(cuts.cells_in(0)[0] == FIRST_CELL_ID + 5)
+    assert(cuts.report() == "peak-cut-cells=5, cuts=2, joins=1")
+}
+
+@test
+fn a_hot_region_in_one_cell_stays_whole() {
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 8, z: 8, simulation: 3 }]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    var cuts = HotCuts { limits: HotLimits { split: 1, keep: 1 } }
+    cuts.weigh([(layout.regions[0].id, 0, 500u64)])
+    assert(not cuts.cut(layout, placed) and cuts.cuts.is_empty())
+}
+
+@test
+fn a_cut_cell_covers_its_chunks_once() {
+    let feet: List<ChunkRect> = [
+        ChunkRect { x0: 0, z0: 0, x1: 6, z1: 6 },
+        ChunkRect { x0: 4, z0: 4, x1: 10, z1: 10 },
+        ChunkRect { x0: 1, z0: 1, x1: 2, z1: 2 },
+        ChunkRect { x0: 18, z0: -10, x1: 19, z1: -9 },
+        ChunkRect { x0: 16, z0: -20, x1: 40, z1: -1 },
+    ]
+    let cells = cells_of(feet)
+    assert(cells.len() == 5)
+    // (0, 0): the first two footprints' rows, the third inside the first.
+    assert(cells[0].gx == 0 and cells[0].gz == 0 and cells[0].rects.len() == 3)
+    let r = cells[0].rects.copy()
+    assert(r[0].x0 == 0 and r[0].z0 == 0 and r[0].x1 == 6 and r[0].z1 == 3)
+    assert(r[1].x0 == 0 and r[1].z0 == 4 and r[1].x1 == 10 and r[1].z1 == 6)
+    assert(r[2].x0 == 4 and r[2].z0 == 7 and r[2].x1 == 10 and r[2].z1 == 10)
+    // The last footprint's part of each square it reaches, and the whole of the one it covers.
+    assert(cells[1].gx == 1 and cells[1].gz == -2 and cells[1].rects.len() == 1)
+    assert(cells[1].rects[0].x0 == 16 and cells[1].rects[0].z0 == -20 and cells[1].rects[0].x1 == 31 and cells[1].rects[0].z1 == -17)
+    assert(cells[2].gx == 1 and cells[2].gz == -1 and cells[2].rects.len() == 1)
+    assert(cells[2].rects[0].x0 == 16 and cells[2].rects[0].z0 == -16 and cells[2].rects[0].x1 == 31 and cells[2].rects[0].z1 == -1)
+    assert(cells[4].gx == 2 and cells[4].gz == -1 and cells[4].rects[0].x0 == 32 and cells[4].rects[0].x1 == 40)
+    assert(grid(-1) == -1 and grid(-16) == -1 and grid(-17) == -2 and grid(15) == 0 and grid(16) == 1)
+}
+
+@test
+fn a_hot_mark_holds_only_in_its_dimension() {
+    // A region weighed hot in the Nether that's in the Overworld by the next barrier isn't cut till
+    // it's weighed there; once cut, moving to another dimension takes its cells away.
+    var placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    let region = layout.regions[0].id
+    var cuts = HotCuts { limits: HotLimits { split: 10, keep: 5 } }
+    cuts.weigh([(region, 1, 11u64)])
+    assert(not cuts.cut(layout, placed) and cuts.cuts.is_empty())
+    cuts.weigh([(region, 0, 11u64)])
+    assert(cuts.cut(layout, placed) and cuts.cells_in(0).len() == 4)
+    placed[0].dim = 1
+    _ = layout.update(placed.copy())
+    assert(layout.regions.len() == 1 and layout.regions[0].dim == 1)
+    assert(cuts.cut(layout, placed) and cuts.cuts.is_empty() and cuts.cells_in(1).is_empty())
+    assert(cuts.report() == "peak-cut-cells=4, cuts=1, joins=1")
+}

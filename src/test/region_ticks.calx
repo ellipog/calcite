@@ -2,7 +2,7 @@ module test.region_ticks
 
 import std.pool.{set_workers, workers}
 import server.layout.{Layout, Placed, TicketAnchor}
-import server.region_ticks.{RegionTicks}
+import server.region_ticks.{RegionTicks, TickQueues}
 import server.regions.{GLOBAL, Owners, WHOLE}
 import storage.chunk.{SavedTick}
 import world.pos.{ChunkPos}
@@ -138,19 +138,6 @@ fn ties_after_distinct() {
     assert(compare(mut q, mut reference, whole, 2, 32, ticking, false).len() == 4, "lost tied ticks")
 }
 
-// Relocated chunks keep the saved ticks' original positions (D1930).
-fn relocated_save() {
-    let whole = Owners.whole(WHOLE)
-    var q = RegionTicks.new(1, whole)
-    let k = ChunkPos { x: 1, z: 0 }.pack()
-    let t = ScheduledTick { kind: 1, x: 148, y: 64, z: 67, trigger: 5, priority: 0, sub: -1 }
-    q.add_container(whole, k, ChunkTicks.saved([t.saved(0)]))
-    q.unpack(k, 0)
-    var ticking = OpenHashSet<i64>()
-    ticking.insert(k)
-    assert(q.collect(5, 1, ticking, false) == [(WHOLE, t)], "lost relocated tick or container owner")
-}
-
 fn stalled_transfer() {
     var l = Layout.new()
     let split = layout(mut l, [-1, 20])
@@ -175,6 +162,298 @@ fn stalled_transfer() {
     assert(q.collect(8, 1, ticking, false) == [(GLOBAL, water)], "reload lost water")
 }
 
+// A chunk whose tick is due while it doesn't tick keeps its place in the level's table through
+// other chunks' drains, tied or not, and its tick runs on the first tick it ticks, as
+// `sortContainersToTick` keeps it (CAL-2558).
+fn stalled_keeps_its_place(owners: Owners, wake: bool) {
+    var q = RegionTicks.new(1, owners)
+    var reference = LevelTicks.new()
+    var ticking = OpenHashSet<i64>()
+    let stalled = key(0)
+    for x in [-1, 320] {
+        let s = SavedTick { kind: 1, x: x, y: 64, z: -1, delay: 5, priority: 0 }
+        q.add_container(owners, key(x), ChunkTicks.saved([s]))
+        reference.add_container(key(x), ChunkTicks.saved([s]))
+        q.unpack(key(x), 0)
+        reference.unpack(key(x), 0)
+        ticking.insert(key(x))
+    }
+    for x in [0, 336] {
+        q.add_container(owners, key(x), ChunkTicks.new())
+        reference.add_container(key(x), ChunkTicks.new())
+    }
+    ticking.insert(key(336))
+    let water = ScheduledTick { kind: 2, x: 0, y: 64, z: -1, trigger: 5, priority: 0, sub: 1 }
+    let later = ScheduledTick { kind: 2, x: 336, y: 64, z: -1, trigger: 50, priority: 0, sub: 2 }
+    assert(q.schedule(water) and reference.schedule(water) and q.schedule(later) and reference.schedule(later), "could not schedule")
+    // The tied saved ticks take the slow path, the later chunk's container with its owner.
+    assert(compare(mut q, mut reference, owners, 5, 10, ticking, false).len() == 2, "lost tied ticks")
+    let next = ScheduledTick { kind: 1, x: -1, y: 65, z: -1, trigger: 6, priority: 0, sub: 3 }
+    assert(q.schedule(next) and reference.schedule(next), "could not schedule")
+    assert(compare(mut q, mut reference, owners, 6, 10, ticking, false).len() == 1, "lost next tick")
+    ticking.insert(stalled)
+    if wake {
+        q.wake_stalled(stalled)
+    }
+    assert(compare(mut q, mut reference, owners, 7, 10, ticking, not wake) == [(owners.of(1, 0, -1), water)], "stalled water did not run once its chunk ticked")
+}
+
+// Where a chunk goes while its tick is due and it doesn't tick.
+enum Move {
+    // Stays, under one whole level's queue.
+    Level,
+    // Stays with its region.
+    Stay,
+    // From one whole level's queue to regions.
+    Regions,
+    // From the dimension's one region to one of several.
+    Split,
+    // Into the one region several merge into.
+    Merge,
+    // To another region as a ticket moves.
+    Handoff,
+    // To the dimension's one region.
+    Whole,
+    // To another region and back, its old heap entry still there.
+    Back,
+    // Unloaded, saved and read back.
+    Reload,
+}
+
+// The ticks `q` runs at `time` as the level's `take_block_ticks` takes them, checked against
+// `reference`, which checks every chunk in its table as `sortContainersToTick` does.
+fn take(q: mut TickQueues, reference: mut LevelTicks, time: i64, ticking: OpenHashSet<i64>, recheck: bool) -> List<ScheduledTick> {
+    let due = q.due_fast(time, recheck)
+    var now = OpenHashSet<i64>()
+    for k in due {
+        if ticking.contains(k) {
+            now.insert(k)
+        } else {
+            q.defer_stalled(k)
+        }
+    }
+    let run = if now.is_empty() { List<ScheduledTick>() } else { q.collect_fast(time, 65536, now) }
+    let want = reference.collect(time, 65536, ticking)
+    assert(run == want, "ran {run.len()} ticks at {time}, vanilla {want.len()}")
+    for x in [-1, 0, 16, 320, 336, 352] {
+        assert(q.pack(key(x), time) == reference.pack(key(x), time), "save differs at {time}, x={x}")
+    }
+    return run
+}
+
+// Schedules 100 ticks at `x`, each its chunk's new first, so its owner's heap is compacted.
+fn compact(q: mut TickQueues, reference: mut LevelTicks, x: i32, from: i32) {
+    for i in from..from + 100 {
+        let t = ScheduledTick { kind: 1, x: x, y: i, z: -1, trigger: i64(1000 - i), priority: 0, sub: i64(100 + i) }
+        assert(q.schedule(t) and reference.schedule(t), "could not schedule")
+    }
+}
+
+// A chunk whose tick is due while it doesn't tick, its owner's heap compacted, moved each way a
+// chunk can move, runs that tick on the first tick it ticks, in vanilla's order (CAL-2558).
+fn stalled_moves(m: Move, wake: bool, whole: Owners, split: Owners, shifted: Owners, merged: Owners) {
+    var q = TickQueues()
+    var reference = LevelTicks.new()
+    match m {
+        Move.Level => {},
+        Move.Regions => {},
+        Move.Split => q.reconcile(1, whole),
+        _ => q.reconcile(1, split),
+    }
+    let stalled = key(0)
+    var ticking = OpenHashSet<i64>()
+    // Saved ticks: two tied at 5, the stalled chunk's at 5, and one at 8 tied with it then.
+    for (x, delay) in [(-1, 5), (320, 5), (0, 5), (352, 8)] {
+        let s = SavedTick { kind: 2, x: x, y: 64, z: -1, delay: delay, priority: 0 }
+        q.add_container(key(x), ChunkTicks.saved([s]))
+        reference.add_container(key(x), ChunkTicks.saved([s]))
+        q.unpack(key(x), 0)
+        reference.unpack(key(x), 0)
+    }
+    for x in [16, 336] {
+        q.add_container(key(x), ChunkTicks.new())
+        reference.add_container(key(x), ChunkTicks.new())
+    }
+    for x in [-1, 16, 320, 336, 352] {
+        ticking.insert(key(x))
+    }
+    let later = ScheduledTick { kind: 1, x: 336, y: 64, z: -1, trigger: 50, priority: 0, sub: 1 }
+    assert(q.schedule(later) and reference.schedule(later), "could not schedule")
+    assert(take(mut q, mut reference, 5, ticking, false).len() == 2, "lost tied ticks")
+    let next = ScheduledTick { kind: 1, x: -1, y: 65, z: -1, trigger: 6, priority: 0, sub: 2 }
+    assert(q.schedule(next) and reference.schedule(next), "could not schedule")
+    assert(take(mut q, mut reference, 6, ticking, false) == [next], "lost next tick")
+    compact(mut q, mut reference, 16, 0)
+    match m {
+        Move.Level => {},
+        Move.Stay => {},
+        Move.Regions => q.reconcile(1, split),
+        Move.Split => q.reconcile(1, split),
+        Move.Merge => q.reconcile(1, merged),
+        Move.Handoff => q.reconcile(1, shifted),
+        Move.Whole => q.reconcile(1, whole),
+        Move.Back => {
+            q.reconcile(1, shifted)
+            q.reconcile(1, split)
+        },
+        Move.Reload => {
+            let gone = q.remove_container(stalled) else panic("lost container")
+            let vanilla = reference.remove_container(stalled) else panic("lost container")
+            let saved = gone.pack(6)
+            assert(vanilla.pack(6) == saved, "saved differently")
+            assert(not q.has_container(stalled), "kept an unloaded container")
+            q.add_container(stalled, ChunkTicks.saved(saved.copy()))
+            reference.add_container(stalled, ChunkTicks.saved(saved))
+        },
+    }
+    // The stalled chunk's owner after the move holds x=-1 in a merge and x=16 otherwise.
+    let at = match m {
+        Move.Merge => -1,
+        _ => 16,
+    }
+    compact(mut q, mut reference, at, 100)
+    assert(take(mut q, mut reference, 7, ticking, false).is_empty(), "ran a tick of a chunk that doesn't tick")
+    ticking.insert(stalled)
+    // A chunk read back schedules its saved ticks as it comes to tick. Any other wakes as it comes
+    // in range or its entities load, with nothing scheduled in it.
+    if let Move.Reload = m {
+        q.unpack(stalled, 8)
+        reference.unpack(stalled, 8)
+    }
+    if wake {
+        q.wake_stalled(stalled)
+    }
+    let run = take(mut q, mut reference, 8, ticking, not wake)
+    assert(run.len() == 2 and (run[0].x == 0 or run[1].x == 0), "stalled tick did not run once its chunk ticked")
+    assert(take(mut q, mut reference, 50, ticking, false) == [later], "lost later tick")
+    assert(take(mut q, mut reference, 1000, ticking, false).len() == 200, "lost compacting ticks")
+    assert(q.count() == 0 and reference.count() == 0, "ticks left")
+}
+
+// A level's table, stale from a tick saved in a chunk that isn't loaded, goes to regions as it is,
+// and a chunk due there while it doesn't tick keeps its key (CAL-2558).
+fn stale_level_to_regions(wake: bool) {
+    var level = LevelTicks.new()
+    var reference = LevelTicks.new()
+    let c = ChunkPos { x: 0, z: 0 }.pack()
+    let d = ChunkPos { x: 1, z: 0 }.pack()
+    let s = ChunkPos { x: 2, z: 0 }.pack()
+    var ticks = List<ScheduledTick>()
+    let saved = SavedTick { kind: 1, x: 160, y: 64, z: 0, delay: 10, priority: 0 }
+    level.add_container(c, ChunkTicks.saved([saved]))
+    reference.add_container(c, ChunkTicks.saved([saved]))
+    level.unpack(c, 0)
+    reference.unpack(c, 0)
+    for chunk in [d, s] {
+        level.add_container(chunk, ChunkTicks.new())
+        reference.add_container(chunk, ChunkTicks.new())
+    }
+    for (x, trigger, sub) in [(0, 5i64, 1i64), (16, 6i64, 2i64), (32, 6i64, 3i64)] {
+        let t = ScheduledTick { kind: 1, x: x, y: 64, z: 0, trigger: trigger, priority: 0, sub: sub }
+        assert(level.schedule(t) and reference.schedule(t), "could not schedule")
+        ticks.push(t)
+    }
+    var ticking = OpenHashSet<i64>()
+    ticking.insert(c)
+    assert(level.collect_fast(5, 10, ticking) == [ticks[0]] and reference.collect_fast(5, 10, ticking) == [ticks[0]], "lost first tick")
+    let whole = Owners.whole(WHOLE)
+    var q = RegionTicks.from_level(1, whole, level)
+    ticking.clear()
+    ticking.insert(d)
+    assert(q.collect(6, 10, ticking, false) == [(WHOLE, ticks[1])] and reference.collect_fast(6, 10, ticking) == [ticks[1]], "lost tick at 6")
+    ticking.insert(s)
+    if wake {
+        q.wake_stalled(s)
+    }
+    assert(q.collect(7, 10, ticking, not wake) == [(WHOLE, ticks[2])] and reference.collect_fast(7, 10, ticking) == [ticks[2]], "stalled tick did not run once its chunk ticked")
+    ticking.insert(c)
+    assert(q.collect(10, 10, ticking, false).is_empty() and reference.collect_fast(10, 10, ticking).is_empty(), "ran a saved tick vanilla left with its container")
+}
+
+// A level's table, stale from a tick saved in a chunk that isn't loaded, keeps that chunk's key as
+// it loads with no ticks and goes to regions. The first drain there takes the key out as vanilla
+// does, so a tick scheduled there later takes a new place in the table, and ties in vanilla's
+// order (CAL-2558).
+fn relocated_into_empty_chunk() {
+    var level = LevelTicks.new()
+    var reference = LevelTicks.new()
+    let c = ChunkPos { x: 0, z: 0 }.pack()
+    let d = ChunkPos { x: 1, z: 0 }.pack()
+    let k = ChunkPos { x: 10, z: 0 }.pack()
+    let saved = SavedTick { kind: 1, x: 160, y: 64, z: 0, delay: 6, priority: 0 }
+    level.add_container(c, ChunkTicks.saved([saved]))
+    reference.add_container(c, ChunkTicks.saved([saved]))
+    level.unpack(c, 0)
+    reference.unpack(c, 0)
+    level.add_container(d, ChunkTicks.new())
+    reference.add_container(d, ChunkTicks.new())
+    let first = ScheduledTick { kind: 1, x: 0, y: 64, z: 0, trigger: 5, priority: 0, sub: 1 }
+    let other = ScheduledTick { kind: 1, x: 16, y: 64, z: 0, trigger: 6, priority: 0, sub: 2 }
+    assert(level.schedule(first) and reference.schedule(first) and level.schedule(other) and reference.schedule(other), "could not schedule")
+    var ticking = OpenHashSet<i64>()
+    ticking.insert(c)
+    assert(level.collect_fast(5, 10, ticking) == [first] and reference.collect_fast(5, 10, ticking) == [first], "lost first tick")
+    level.add_container(k, ChunkTicks.new())
+    reference.add_container(k, ChunkTicks.new())
+    let whole = Owners.whole(WHOLE)
+    var q = RegionTicks.from_level(1, whole, level)
+    ticking.clear()
+    ticking.insert(d)
+    assert(q.collect(6, 10, ticking, false) == [(WHOLE, other)] and reference.collect_fast(6, 10, ticking) == [other], "lost tick at 6")
+    // Saved ticks that tie with one scheduled in k.
+    for i in 0..8 {
+        let m = ChunkPos { x: 200 + i, z: 0 }.pack()
+        let s = SavedTick { kind: 1, x: (200 + i) * 16, y: 64, z: 0, delay: 13, priority: 0 }
+        q.add_container(whole, m, ChunkTicks.saved([s]))
+        reference.add_container(m, ChunkTicks.saved([s]))
+        q.unpack(m, 7)
+        reference.unpack(m, 7)
+        ticking.insert(m)
+    }
+    let tied = ScheduledTick { kind: 1, x: 160, y: 65, z: 0, trigger: 20, priority: 0, sub: -1 }
+    assert(q.schedule(tied) and reference.schedule(tied), "could not schedule")
+    ticking.insert(k)
+    let want = reference.collect_fast(20, 100, ticking)
+    assert(want.len() == 9, "vanilla ran {want.len()} ticks at 20")
+    var run = List<ScheduledTick>()
+    for (_, t) in q.collect(20, 100, ticking, false) {
+        run.push(t)
+    }
+    assert(run == want, "tied ticks out of vanilla's order at 20")
+}
+
+// A drained chunk's next tick, saved in another chunk that's loaded with its own owner, is noted
+// under that chunk, which runs its own tick when vanilla does (CAL-2558).
+fn relocated_into_held_chunk() {
+    let whole = Owners.whole(WHOLE)
+    var q = RegionTicks.new(1, whole)
+    var reference = LevelTicks.new()
+    let c = ChunkPos { x: 0, z: 0 }.pack()
+    let k = ChunkPos { x: 10, z: 0 }.pack()
+    let d = ChunkPos { x: 1, z: 0 }.pack()
+    let saved = SavedTick { kind: 1, x: 160, y: 64, z: 0, delay: 6, priority: 0 }
+    q.add_container(whole, c, ChunkTicks.saved([saved]))
+    reference.add_container(c, ChunkTicks.saved([saved]))
+    q.unpack(c, 0)
+    reference.unpack(c, 0)
+    for chunk in [k, d] {
+        q.add_container(whole, chunk, ChunkTicks.new())
+        reference.add_container(chunk, ChunkTicks.new())
+    }
+    var ticks = List<ScheduledTick>()
+    for (x, y, trigger, sub) in [(0, 64, 5i64, 1i64), (160, 65, 20i64, 2i64), (16, 64, 6i64, 3i64)] {
+        let t = ScheduledTick { kind: 1, x: x, y: y, z: 0, trigger: trigger, priority: 0, sub: sub }
+        assert(q.schedule(t) and reference.schedule(t), "could not schedule")
+        ticks.push(t)
+    }
+    var ticking = OpenHashSet<i64>()
+    for (time, chunk, want) in [(5i64, c, 0usize), (6i64, d, 2usize), (20i64, k, 1usize)] {
+        ticking.clear()
+        ticking.insert(chunk)
+        assert(q.collect(time, 10, ticking, false) == [(WHOLE, ticks[want])] and reference.collect_fast(time, 10, ticking) == [ticks[want]], "wrong tick at {time}")
+    }
+}
+
 fn idle_shards() {
     var l = Layout.new()
     let split = layout(mut l, [-1, 20])
@@ -196,12 +475,702 @@ fn idle_shards() {
     assert(due == [left, right], "changed shard order")
 }
 
+// Vanilla's `LevelChunkTicks`: its queue, and the ticks it was saved with until it ticks. No test
+// here schedules a tick twice, so it keeps no places.
+struct VChunk {
+    queue: PriorityQueue<ScheduledTick> = PriorityQueue<ScheduledTick>()
+    pending: List<SavedTick>? = none
+}
+
+// A container in `containersToTick`, by its first tick, as `CONTAINER_DRAIN_ORDER` has it.
+struct VDue {
+    priority: i32
+    sub: i64
+    slot: usize
+}
+
+impl Order for VDue {
+    fn cmp(self, other: Self) -> Ordering {
+        if self.priority != other.priority {
+            return self.priority.cmp(other.priority)
+        }
+        return self.sub.cmp(other.sub)
+    }
+}
+
+// Vanilla's `LevelTicks` as 26.4 has it, with none of Calcite's shortcuts: its containers, and
+// `nextTickForContainer`, which each tick walks whole, as `sortContainersToTick` does.
+struct Vanilla {
+    chunks: List<VChunk> = List<VChunk>()
+    slots: Map<i64, usize> = Map<i64, usize>()
+    next: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
+}
+
+fn chunk_of(t: ScheduledTick) -> i64 {
+    return ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack()
+}
+
+impl Vanilla {
+    // `addContainer`, of a container read from a save, which has no first tick yet: a chunk's key
+    // stays as it was.
+    fn add(mut self, k: i64, saved: own List<SavedTick>) {
+        self.slots.insert(k, self.chunks.len())
+        self.chunks.push(VChunk { pending: if saved.is_empty() { none } else { some(saved) } })
+    }
+
+    // `removeContainer`, giving what the chunk saves at `time`.
+    fn remove(mut self, k: i64, time: i64) -> List<SavedTick>? {
+        let saved = self.pack(k, time)
+        _ = self.slots.remove(k)
+        _ = self.next.remove(k)
+        return saved
+    }
+
+    // `scheduleUnchecked`: a tick first in its container now is told under its own position's
+    // chunk, `updateContainerScheduling`.
+    fn push(mut self, i: usize, t: ScheduledTick) {
+        self.chunks[i].queue.push(t)
+        if self.chunks[i].queue.peek() == some(t) {
+            self.next.insert(chunk_of(t), t.trigger)
+        }
+    }
+
+    fn schedule(mut self, t: ScheduledTick) -> bool {
+        let i = self.slots.get(chunk_of(t)) else return false
+        self.push(i, t)
+        return true
+    }
+
+    fn unpack(mut self, k: i64, time: i64) {
+        let i = self.slots.get(k) else return
+        let saved = self.chunks[i].pending.take() else return
+        var sub = -i64.wrap(saved.len())
+        for s in saved {
+            self.push(i, ScheduledTick { kind: s.kind, x: s.x, y: s.y, z: s.z, trigger: time + i64(s.delay), priority: s.priority, sub: sub })
+            sub += 1
+        }
+    }
+
+    // `clearArea`.
+    fn clear(mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
+        for cx in (min.0 >> 4)..=(max.0 >> 4) {
+            for cz in (min.2 >> 4)..=(max.2 >> 4) {
+                let k = ChunkPos { x: cx, z: cz }.pack()
+                let i = self.slots.get(k) else continue
+                let before = self.chunks[i].queue.peek()
+                var marks = List<bool>()
+                for t in self.chunks[i].queue {
+                    marks.push(t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2)
+                }
+                self.chunks[i].queue.remove_marked(marks)
+                let after = self.chunks[i].queue.peek()
+                if after == before {
+                    continue
+                }
+                if let top = after {
+                    self.next.insert(chunk_of(top), top.trigger)
+                } else {
+                    _ = self.next.remove(k)
+                }
+            }
+        }
+    }
+
+    // `collectTicks`: `sortContainersToTick`, `drainContainers` and `rescheduleLeftoverContainers`,
+    // giving the ticks in the order they run.
+    fn tick(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<ScheduledTick> {
+        var keys = List<i64>()
+        var marks = List<bool>()
+        var goes = List<bool>()
+        var later = List<(i64, i64)>()
+        for (k, at) in self.next {
+            keys.push(k)
+            var mark = false
+            var queued = false
+            if at <= time {
+                if let i = self.slots.get(k) {
+                    if let first = self.chunks[i].queue.peek() {
+                        if first.trigger > time {
+                            later.push((k, first.trigger))
+                        } else if ticking.contains(k) {
+                            mark = true
+                            queued = true
+                        }
+                    } else {
+                        mark = true
+                    }
+                } else {
+                    mark = true
+                }
+            }
+            marks.push(mark)
+            goes.push(queued)
+        }
+        // `setValue` moves no key.
+        for (k, at) in later {
+            self.next.insert(k, at)
+        }
+        var queue = PriorityQueue<VDue>()
+        for j in self.next.remove_marked(marks) {
+            if goes[j] {
+                let i = self.slots[keys[j]]
+                let first = self.chunks[i].queue.peek()!
+                queue.push(VDue { priority: first.priority, sub: first.sub, slot: i })
+            }
+        }
+        var run = List<ScheduledTick>()
+        while run.len() < max {
+            let top = queue.pop() else break
+            run.push(self.chunks[top.slot].queue.pop()!)
+            // `drainFromCurrentContainer`
+            let other = queue.peek()
+            while run.len() < max {
+                let more = self.chunks[top.slot].queue.peek() else break
+                if more.trigger > time {
+                    break
+                }
+                if let o = other {
+                    if more.priority > o.priority or (more.priority == o.priority and more.sub > o.sub) {
+                        break
+                    }
+                }
+                run.push(self.chunks[top.slot].queue.pop()!)
+            }
+            if let next = self.chunks[top.slot].queue.peek() {
+                if next.trigger <= time and run.len() < max {
+                    queue.push(VDue { priority: next.priority, sub: next.sub, slot: top.slot })
+                } else {
+                    self.next.insert(chunk_of(next), next.trigger)
+                }
+            }
+        }
+        for left in queue {
+            let first = self.chunks[left.slot].queue.peek()!
+            self.next.insert(chunk_of(first), first.trigger)
+        }
+        return run
+    }
+
+    // `pack`: those it was saved with, then those scheduled, by their order.
+    fn pack(self, k: i64, time: i64) -> List<SavedTick>? {
+        let i = self.slots.get(k) else return none
+        var out = List<SavedTick>()
+        if let p = self.chunks[i].pending {
+            for s in p {
+                out.push(s)
+            }
+        }
+        var ticks = List<ScheduledTick>()
+        var order = List<(i64, usize)>()
+        for t in self.chunks[i].queue {
+            order.push((t.sub, ticks.len()))
+            ticks.push(t)
+        }
+        order.sort()
+        for (_, j) in order {
+            out.push(ticks[j].saved(time))
+        }
+        return some(out)
+    }
+
+    fn entries(self) -> List<(i64, i64)> {
+        var out = List<(i64, i64)>()
+        for (k, at) in self.next {
+            out.push((k, at))
+        }
+        return out
+    }
+}
+
+fn packed(ticks: ChunkTicks?, time: i64) -> List<SavedTick>? {
+    let c = ticks else return none
+    return some(c.pack(time))
+}
+
+// The ticks `q` runs at `time` as the level's `take_block_ticks` takes them.
+fn take_level(q: mut TickQueues, time: i64, max: usize, ticking: OpenHashSet<i64>, recheck: bool) -> List<ScheduledTick> {
+    let due = q.due_fast(time, recheck)
+    if due.is_empty() {
+        return List<ScheduledTick>()
+    }
+    var now = OpenHashSet<i64>()
+    for k in due {
+        if ticking.contains(k) {
+            now.insert(k)
+        } else {
+            q.defer_stalled(k)
+        }
+    }
+    if now.is_empty() {
+        return List<ScheduledTick>()
+    }
+    return q.collect_fast(time, max, now)
+}
+
+// Each change and tick goes to vanilla's model and to each way Calcite holds a level's ticks: one
+// whole level's queues, queues split into regions before any chunk loads, queues split at
+// `split_late`, and a `LevelTicks` drained as the rig's ticks probe drains it. Each must run and
+// save what vanilla does.
+struct Sides {
+    vanilla: Vanilla = Vanilla {}
+    whole: TickQueues = TickQueues()
+    split: TickQueues = TickQueues()
+    late: TickQueues = TickQueues()
+    rig: LevelTicks = LevelTicks()
+    late_owners: Owners = Owners()
+    ticking: OpenHashSet<i64> = OpenHashSet<i64>()
+    loaded: List<i64> = List<i64>()
+    changed: bool = false
+    // Whether each tick compares the tables, which settles them first, or only `done` does.
+    tables: bool = true
+    // The most ticks each tick runs.
+    max: usize = 65536
+    time: i64 = 0
+    log: List<(i64, ScheduledTick)> = List<(i64, ScheduledTick)>()
+}
+
+impl Sides {
+    fn add(mut self, k: i64, saved: List<SavedTick>) {
+        self.vanilla.add(k, saved.copy())
+        self.whole.add_container(k, ChunkTicks.saved(saved.copy()))
+        self.split.add_container(k, ChunkTicks.saved(saved.copy()))
+        self.late.add_container(k, ChunkTicks.saved(saved.copy()))
+        self.rig.add_container(k, ChunkTicks.saved(saved.copy()))
+        if not self.loaded.contains(k) {
+            self.loaded.push(k)
+        }
+    }
+
+    fn remove(mut self, k: i64) -> List<SavedTick>? {
+        let want = self.vanilla.remove(k, self.time)
+        assert(packed(self.whole.remove_container(k), self.time) == want, "whole saved {k} otherwise")
+        assert(packed(self.split.remove_container(k), self.time) == want, "split saved {k} otherwise")
+        assert(packed(self.late.remove_container(k), self.time) == want, "late split saved {k} otherwise")
+        assert(packed(self.rig.remove_container(k), self.time) == want, "rig saved {k} otherwise")
+        return want
+    }
+
+    fn schedule(mut self, t: ScheduledTick) {
+        let k = chunk_of(t)
+        let want = self.vanilla.schedule(t)
+        assert(self.whole.schedule_in_chunk(k, t) == want and self.split.schedule_in_chunk(k, t) == want and self.late.schedule_in_chunk(k, t) == want and self.rig.schedule(t) == want, "scheduled x={t.x} otherwise")
+    }
+
+    fn unpack(mut self, k: i64) {
+        self.vanilla.unpack(k, self.time)
+        self.whole.unpack(k, self.time)
+        self.split.unpack(k, self.time)
+        self.late.unpack(k, self.time)
+        self.rig.unpack(k, self.time)
+    }
+
+    fn clear(mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
+        self.vanilla.clear(min, max)
+        self.whole.clear_area(min, max)
+        self.split.clear_area(min, max)
+        self.late.clear_area(min, max)
+        self.rig.clear_area(min, max)
+    }
+
+    fn tick_in(mut self, k: i64) {
+        self.ticking.insert(k)
+        self.changed = true
+    }
+
+    fn tick_out(mut self, k: i64) {
+        self.ticking.remove(k)
+        self.changed = true
+    }
+
+    fn split_late(mut self) {
+        self.late.reconcile(1, self.late_owners)
+    }
+
+    // Runs each tick up to `end`: every side the ticks vanilla runs.
+    fn run_to(mut self, end: i64) {
+        while self.time < end {
+            self.time += 1
+            let now = self.time
+            let want = self.vanilla.tick(now, self.max, self.ticking)
+            let recheck = self.changed
+            self.changed = false
+            assert(take_level(mut self.whole, now, self.max, self.ticking, recheck) == want, "whole ran other ticks at {now}")
+            assert(take_level(mut self.split, now, self.max, self.ticking, recheck) == want, "split ran other ticks at {now}")
+            assert(take_level(mut self.late, now, self.max, self.ticking, recheck) == want, "late split ran other ticks at {now}")
+            assert(self.rig.collect(now, self.max, self.ticking) == want, "rig ran other ticks at {now}")
+            for k in self.loaded {
+                let saved = self.vanilla.pack(k, now)
+                assert(self.whole.pack(k, now) == saved and self.split.pack(k, now) == saved and self.late.pack(k, now) == saved and self.rig.pack(k, now) == saved, "saves differ at {now}")
+            }
+            if self.tables {
+                self.check_tables()
+            }
+            for t in want {
+                self.log.push((now, t))
+            }
+        }
+    }
+
+    fn check_tables(mut self) {
+        let want = self.vanilla.entries()
+        assert(self.whole.next_ticks() == want, "whole table differs at {self.time}")
+        assert(self.split.next_ticks() == want, "split table differs at {self.time}")
+        assert(self.late.next_ticks() == want, "late split table differs at {self.time}")
+        assert(self.rig.next_ticks() == want, "rig table differs at {self.time}")
+    }
+
+    // Checks the tables, and gives the ticks run, each with the time it ran at.
+    fn done(mut self) -> List<(i64, ScheduledTick)> {
+        self.check_tables()
+        return self.log.copy()
+    }
+}
+
+fn ck(x: i32, z: i32) -> i64 {
+    return ChunkPos { x: x, z: z }.pack()
+}
+
+fn saved_at(x: i32, z: i32, delay: i32) -> SavedTick {
+    return SavedTick { kind: 1, x: x, y: 64, z: z, delay: delay, priority: 0 }
+}
+
+fn tick_at(x: i32, z: i32, trigger: i64, sub: i64) -> ScheduledTick {
+    return ScheduledTick { kind: 1, x: x, y: 64, z: z, trigger: trigger, priority: 0, sub: sub }
+}
+
+fn owners_at(anchors: List<(i32, i32)>) -> Owners {
+    var l = Layout.new()
+    var tickets = List<TicketAnchor>()
+    for (x, z) in anchors {
+        tickets.push(TicketAnchor { dim: 1, x: x, z: z, radius: 0 })
+    }
+    _ = l.update_with_tickets(List<Placed>(), tickets)
+    return Owners.of_layout(l, List<Placed>())
+}
+
+// The chunks below: P, a relocated chunk (D1930), whose saved ticks are in K, (9, 4) or (2, 0); and
+// M and X, whose keys meet K's in a 32-slot table. K's and M's go in slot 14 and X's in 15, so
+// whether K's key is in the table as the others go in decides which of their tied saved ticks
+// runs first. Split early, P and X have regions of their own; split late, K does.
+fn pair(tables: bool) -> Sides {
+    let early = owners_at([(1, 0), (31, 0)])
+    let late = owners_at([(10, 0), (40, 40)])
+    assert(early.regions_in(1).len() == 2 and early.of(1, 1, 0) != GLOBAL and early.of(1, 31, 0) != GLOBAL and early.of(1, 10, 0) == GLOBAL and early.of(1, 9, 4) == GLOBAL, "P and X not in regions of their own")
+    assert(late.regions_in(1).len() == 2 and late.of(1, 10, 0) != GLOBAL and late.of(1, 11, 0) == GLOBAL and late.of(1, 1, 0) == GLOBAL, "K not in a region of its own")
+    var s = Sides { late_owners: late, tables: tables }
+    s.split.reconcile(1, early)
+    return s
+}
+
+// A saved tick in another chunk than its container is told under its own chunk. First in its
+// container, it waits there with every tick behind it until a tick of the container's own is due
+// before it, unloaded and loaded again too, as vanilla's do (`v` 0 to 3, and 4, with the tick's own
+// chunk loaded, ticking, with none).
+fn relocated_waits(v: usize, tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let p = ck(1, 0)
+    let away = ck(9, 4)
+    let saved: List<SavedTick> = match v {
+        1 => [saved_at(148, 67, 5), saved_at(20, 3, 10)],
+        2 => [saved_at(20, 3, 5), saved_at(148, 67, 10)],
+        3 => [saved_at(20, 3, 10), saved_at(148, 67, 10)],
+        _ => [saved_at(148, 67, 5)],
+    }
+    s.add(p, saved)
+    s.tick_in(p)
+    if v == 4 {
+        s.add(away, List<SavedTick>())
+        s.tick_in(away)
+    }
+    s.unpack(p)
+    s.run_to(2)
+    s.split_late()
+    s.run_to(12)
+    s.schedule(tick_at(24, 4, 15, 1))
+    s.run_to(16)
+    let back = s.remove(p) else panic("lost the relocated chunk's ticks")
+    s.add(p, back)
+    s.unpack(p)
+    s.run_to(24)
+    return s.done()
+}
+
+// A tick scheduled behind the first of a chunk whose key a relocated tick took is told nowhere, so
+// the chunk's first runs when that key is due, not at its own time.
+fn scheduled_behind(tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let p = ck(1, 0)
+    let q = ck(2, 0)
+    s.add(p, [saved_at(40, 5, 5)])
+    s.add(q, List<SavedTick>())
+    s.tick_in(p)
+    s.tick_in(q)
+    s.schedule(tick_at(33, 1, 3, 1))
+    s.unpack(p)
+    s.schedule(tick_at(34, 1, 4, 2))
+    s.run_to(1)
+    s.split_late()
+    s.run_to(8)
+    return s.done()
+}
+
+// A chunk that loads with only saved ticks keeps the key a relocated tick gave it, until it's due.
+fn added_keeps_key(tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let (p, k, m, x) = (ck(1, 0), ck(10, 0), ck(11, 0), ck(31, 0))
+    s.add(p, [saved_at(165, 3, 6)])
+    s.tick_in(p)
+    s.unpack(p)
+    s.run_to(1)
+    s.split_late()
+    s.add(x, [saved_at(500, 1, 4)])
+    s.unpack(x)
+    s.tick_in(x)
+    s.run_to(2)
+    s.add(k, [saved_at(166, 4, 10)])
+    s.run_to(3)
+    // K's key is in slot 14, so M's goes past X's.
+    s.add(m, [saved_at(180, 2, 2)])
+    s.unpack(m)
+    s.tick_in(m)
+    s.run_to(8)
+    return s.done()
+}
+
+// A key due with no first tick under it comes out at that tick, whether or not anything is drained
+// then (`lent`), its chunk not loaded (`kind` 0), loaded with no ticks (1), or with only saved ones
+// (2), as `sortContainersToTick` takes each out. M's key then takes its slot.
+fn dead_key(kind: usize, lent: bool, tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let (p, k, m, x) = (ck(1, 0), ck(10, 0), ck(11, 0), ck(31, 0))
+    if kind == 1 {
+        s.add(k, List<SavedTick>())
+    } else if kind == 2 {
+        s.add(k, [saved_at(166, 4, 30)])
+    }
+    s.add(p, [saved_at(165, 3, 2)])
+    if lent {
+        s.tick_in(p)
+    }
+    s.unpack(p)
+    // A key due first, at 1, whose sweep counts K's as the next that can be due with none under it.
+    s.add(ck(2, 0), [saved_at(148, 67, 1)])
+    s.unpack(ck(2, 0))
+    s.run_to(1)
+    s.split_late()
+    s.add(x, [saved_at(500, 1, 5)])
+    s.unpack(x)
+    s.tick_in(x)
+    s.run_to(2)
+    s.add(m, [saved_at(180, 2, 4)])
+    s.unpack(m)
+    s.tick_in(m)
+    s.run_to(8)
+    return s.done()
+}
+
+// A container drained empty, then told for another's relocated tick in its chunk in the same
+// drain, loses that key when it's due, ticking or not.
+fn drained_then_told(tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let (p, k, m, x) = (ck(1, 0), ck(10, 0), ck(11, 0), ck(31, 0))
+    s.add(k, List<SavedTick>())
+    s.tick_in(k)
+    s.schedule(tick_at(161, 1, 4, 1))
+    s.add(p, [saved_at(20, 3, 4), saved_at(165, 3, 8)])
+    s.tick_in(p)
+    s.unpack(p)
+    s.run_to(1)
+    s.split_late()
+    s.run_to(4)
+    s.tick_out(k)
+    s.add(x, [saved_at(500, 1, 6)])
+    s.unpack(x)
+    s.tick_in(x)
+    s.run_to(8)
+    s.add(m, [saved_at(180, 2, 2)])
+    s.unpack(m)
+    s.tick_in(m)
+    s.run_to(12)
+    return s.done()
+}
+
+// Clearing a container's first leaves a relocated tick first: `clearArea` tells it under its own
+// chunk, whose key has no first tick under it, and the container's own key stays, told the
+// relocated tick's time when it's due, whether or not the container ticks then (`ticking`).
+fn clear_relocated(ticking: bool, tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let (p, m, x) = (ck(1, 0), ck(11, 0), ck(31, 0))
+    s.add(p, [saved_at(20, 3, 5), saved_at(165, 3, 7)])
+    s.tick_in(p)
+    s.unpack(p)
+    s.add(x, [saved_at(500, 1, 4)])
+    s.unpack(x)
+    s.tick_in(x)
+    s.run_to(1)
+    s.clear((20, 64, 3), (20, 64, 3))
+    if not ticking {
+        s.tick_out(p)
+    }
+    s.split_late()
+    s.run_to(2)
+    // K's key is in slot 14, so M's goes past X's.
+    s.add(m, [saved_at(180, 2, 2)])
+    s.unpack(m)
+    s.tick_in(m)
+    s.run_to(9)
+    return s.done()
+}
+
+// `removeContainer` takes out only its own chunk's key: a relocated tick's key stays until it's
+// due, and the key of a chunk that never loaded comes out too, so X's key then takes slot 15
+// before M's takes 14.
+fn removed_keeps(tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let (p, k, m, x) = (ck(1, 0), ck(10, 0), ck(11, 0), ck(31, 0))
+    s.add(p, [saved_at(165, 3, 5)])
+    s.unpack(p)
+    s.add(x, [saved_at(500, 1, 4)])
+    s.unpack(x)
+    s.tick_in(x)
+    s.run_to(1)
+    _ = s.remove(p)
+    s.split_late()
+    s.run_to(2)
+    // K's key is in slot 14, so M's goes past X's.
+    s.add(m, [saved_at(180, 2, 2)])
+    s.unpack(m)
+    s.tick_in(m)
+    s.run_to(6)
+    s.add(p, [saved_at(165, 3, 10)])
+    s.unpack(p)
+    _ = s.remove(k)
+    s.run_to(7)
+    s.schedule(tick_at(500, 1, 12, 5))
+    s.schedule(tick_at(180, 2, 12, 5))
+    s.run_to(20)
+    return s.done()
+}
+
+// A relocated tick told under a loaded chunk before that chunk's own first leaves its key due
+// early: when it's due, `sortContainersToTick` tells it the chunk's first, whether or not the chunk
+// ticks (`ticking`), and that first runs at its own time.
+fn told_early(ticking: bool, tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let (p, k) = (ck(1, 0), ck(10, 0))
+    s.add(k, [saved_at(166, 4, 20)])
+    s.unpack(k)
+    if ticking {
+        s.tick_in(k)
+    }
+    s.add(p, [saved_at(165, 3, 5)])
+    s.tick_in(p)
+    s.unpack(p)
+    // A key due first, at 1, whose sweep counts K's as the next due before its first.
+    s.add(ck(2, 0), [saved_at(148, 67, 1)])
+    s.unpack(ck(2, 0))
+    s.run_to(1)
+    s.split_late()
+    s.run_to(24)
+    return s.done()
+}
+
+// A drain capped at two ticks leaves X in the queue with a relocated tick first:
+// `rescheduleLeftoverContainers` tells it under its own chunk, where it waits.
+fn capped(tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    s.max = 2
+    let (p, x) = (ck(1, 0), ck(31, 0))
+    s.add(x, [saved_at(500, 1, 3), SavedTick { kind: 1, x: 166, y: 64, z: 4, delay: 3, priority: 2 }])
+    s.add(p, [SavedTick { kind: 1, x: 20, y: 64, z: 3, delay: 3, priority: 1 }])
+    s.tick_in(x)
+    s.tick_in(p)
+    s.unpack(x)
+    s.unpack(p)
+    s.run_to(1)
+    s.split_late()
+    s.run_to(10)
+    return s.done()
+}
+
+// A container loaded over one with a first tick leaves that chunk's key, which comes out when due.
+fn replaced(tables: bool) -> List<(i64, ScheduledTick)> {
+    var s = pair(tables)
+    let (k, m, x) = (ck(10, 0), ck(11, 0), ck(31, 0))
+    s.add(k, List<SavedTick>())
+    s.schedule(tick_at(161, 1, 6, 1))
+    s.add(x, [saved_at(500, 1, 9)])
+    s.unpack(x)
+    s.tick_in(x)
+    s.run_to(1)
+    s.split_late()
+    s.add(k, [saved_at(166, 4, 20)])
+    s.run_to(6)
+    s.add(m, [saved_at(180, 2, 3)])
+    s.unpack(m)
+    s.tick_in(m)
+    s.run_to(10)
+    return s.done()
+}
+
+// Each scenario, with the tables compared each tick and only at its end, runs vanilla's ticks.
+fn relocated_parity() {
+    let m4 = tick_at(180, 2, 4, -1)
+    let x4 = tick_at(500, 1, 4, -1)
+    for tables in [true, false] {
+        let want: List<List<(i64, ScheduledTick)>> = [
+            List<(i64, ScheduledTick)>(),
+            List<(i64, ScheduledTick)>(),
+            [(5i64, tick_at(20, 3, 5, -2))],
+            [(10i64, tick_at(20, 3, 10, -2)), (10i64, tick_at(148, 67, 10, -1)), (15i64, tick_at(24, 4, 15, 1))],
+            List<(i64, ScheduledTick)>(),
+        ]
+        for v in 0usize..5 {
+            assert(relocated_waits(v, tables) == want[v], "relocated ticks ran otherwise, case {v}")
+        }
+        assert(scheduled_behind(tables) == [(5i64, tick_at(33, 1, 3, 1)), (5i64, tick_at(34, 1, 4, 2))], "ran a chunk's own ticks before its key was due")
+        assert(added_keeps_key(tables) == [(5i64, tick_at(180, 2, 5, -1)), (5i64, tick_at(500, 1, 5, -1))], "tied ticks out of vanilla's order after a load")
+        for kind in 0usize..3 {
+            for lent in [true, false] {
+                assert(dead_key(kind, lent, tables) == [(6i64, tick_at(500, 1, 6, -1)), (6i64, tick_at(180, 2, 6, -1))], "tied ticks out of vanilla's order after a dead key, case {kind}")
+            }
+        }
+        assert(drained_then_told(tables) == [(4i64, tick_at(20, 3, 4, -2)), (4i64, tick_at(161, 1, 4, 1)), (10i64, tick_at(500, 1, 10, -1)), (10i64, tick_at(180, 2, 10, -1))], "tied ticks out of vanilla's order after a drained key")
+        assert(clear_relocated(true, tables) == [(4i64, m4), (4i64, x4), (7i64, tick_at(165, 3, 7, -1))], "tied ticks out of vanilla's order after a clear")
+        assert(clear_relocated(false, tables) == [(4i64, m4), (4i64, x4)], "ran a cleared container that doesn't tick")
+        assert(removed_keeps(tables) == [(4i64, m4), (4i64, x4), (12i64, tick_at(500, 1, 12, 5)), (12i64, tick_at(180, 2, 12, 5))], "tied ticks out of vanilla's order after an unload")
+        assert(told_early(true, tables) == [(20i64, tick_at(166, 4, 20, -1))], "ran a chunk's own tick otherwise after a relocated one took its key")
+        assert(told_early(false, tables).is_empty(), "ran a chunk that doesn't tick")
+        assert(capped(tables) == [(3i64, tick_at(500, 1, 3, -2)), (3i64, ScheduledTick { kind: 1, x: 20, y: 64, z: 3, trigger: 3, priority: 1, sub: -1 })], "ran a capped drain's leftover relocated tick")
+        assert(replaced(tables) == [(9i64, tick_at(500, 1, 9, -1)), (9i64, tick_at(180, 2, 9, -1))], "tied ticks out of vanilla's order after a reload")
+    }
+}
+
 pub fn main() {
     let prior = unsafe { workers() }
     set_workers(1)
     ties_after_distinct()
-    relocated_save()
+    relocated_parity()
     stalled_transfer()
+    var l = Layout.new()
+    let whole = Owners.whole(WHOLE)
+    let split = layout(mut l, [-1, 20])
+    let shifted = layout(mut l, [0, 1, 20])
+    let merged = layout(mut l, [-1, 0])
+    assert(split.of(1, 0, -1) == GLOBAL and split.of(1, 1, -1) == GLOBAL, "chunks 0 and 1 not global when split")
+    assert(shifted.of(1, 0, -1) != GLOBAL and shifted.of(1, 1, -1) == shifted.of(1, 0, -1), "chunks 0 and 1 not handed off together")
+    assert(merged.sole(1) != none and merged.of(1, -1, -1) == merged.of(1, 0, -1), "chunks -1 and 0 not merged")
+    for wake in [true, false] {
+        for owners in [whole.copy(), split.copy()] {
+            stalled_keeps_its_place(owners, wake)
+        }
+        for m in [Move.Level, Move.Stay, Move.Regions, Move.Split, Move.Merge, Move.Handoff, Move.Whole, Move.Back, Move.Reload] {
+            stalled_moves(m, wake, whole, split, shifted, merged)
+        }
+        stale_level_to_regions(wake)
+    }
+    relocated_into_held_chunk()
+    relocated_into_empty_chunk()
     let repeater = boundary(1, 2, -1)
     let water = boundary(2, 5, 0)
     set_workers(3)

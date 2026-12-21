@@ -1,0 +1,610 @@
+/// Change the appearance other players see, leaving the account and entity
+/// alone. Reapply a saved texture on join and append heads to the normal drops.
+module test.plugin_skins
+
+import auth.profile.{GameProfile}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.play.{ADD_PLAYER, ClientboundAddEntity, ClientboundPlayerCombatKill, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundRespawn, ClientboundSetEquipment, ServerboundAttack, ServerboundClientTickEnd}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, leave_heard, load_vanilla_data, open_server, packet, stopped}
+import world.pos.{BlockPos}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
+
+const WARDROBE: str = #"
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, RegionCtx, REGISTRY_DAMAGE_TYPE, STATUS_BAD_ARGUMENT, STATUS_STALE_HANDLE}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text, from_bytes, player_head, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "wardrobe", api: "1.6")
+pub struct Wardrobe {
+    wear: Wear
+    alt: Alt
+    shown: Shown
+    reset: Reset
+    refused: Refused
+    remember: Remember
+    arrival: Arrival
+    mob_died: MobDied
+    player_died: PlayerDied
+}
+
+fn skin() -> Tag {
+    return parse_snbt("\{value:'eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==',signature:'AQIDBA=='\}")!
+}
+
+fn skin_alt() -> Tag {
+    return parse_snbt("\{value:'eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2JiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==',signature:'BQYHCA=='\}")!
+}
+
+@command("wardrobe-wear")
+pub fn wear(ctx: GlobalCtx) -> Text {
+    let p = ctx.player_by_name("Steve")!
+    ctx.player_set_skin(p, to_bytes(skin()))!
+    return Text.plain("applied")
+}
+
+@command("wardrobe-alt")
+pub fn alt(ctx: GlobalCtx) -> Text {
+    let p = ctx.player_by_name("Steve")!
+    ctx.player_set_skin(p, to_bytes(skin_alt()))!
+    return Text.plain("alt")
+}
+
+@command("wardrobe-shown")
+pub fn shown(ctx: GlobalCtx) -> Text {
+    let p = ctx.player_by_name("Steve")!
+    let tag = from_bytes(ctx.player_skin(p)!)!
+    if tag == skin() { return Text.plain("custom") }
+    if tag == skin_alt() { return Text.plain("custom2") }
+    if let Tag.Compound(fields) = tag {
+        if fields.is_empty() { return Text.plain("default") }
+    }
+    return Text.plain("unexpected appearance")
+}
+
+@command("wardrobe-reset")
+pub fn reset(ctx: GlobalCtx) -> Text {
+    ctx.player_reset_skin(ctx.player_by_name("Steve")!)!
+    return Text.plain("restored")
+}
+
+@command("wardrobe-refused")
+pub fn refused(ctx: GlobalCtx) -> Text {
+    let p = ctx.player_by_name("Steve")!
+    for bad in [String("\{value:'eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==',name:'Alex'\}"), String("\{value:'eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC5pbnZhbGlkL3RleHR1cmUvYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsIm1ldGFkYXRhIjp7Im1vZGVsIjoic2xpbSJ9fX19'\}"), String("\{value:'eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==',signature:'*'\}"), String("\{value:'!'\}"), String("\{\}")] {
+        let err(e) = ctx.player_set_skin(p, to_bytes(parse_snbt(bad)!)) else return Text.plain("bad edit accepted")
+        if e.code != STATUS_BAD_ARGUMENT { return Text.plain("unexpected status {e.code}") }
+    }
+    return Text.plain("all refused")
+}
+
+// The handle is retained only to check that the next connection rejects it.
+@command("wardrobe-remember")
+pub fn remember(ctx: GlobalCtx) -> Text {
+    let p = ctx.player_by_name("Steve")!
+    let texture = from_bytes(ctx.player_skin(p)!)!
+    if texture != skin() { return Text.plain("missing texture") }
+    var record = LinkedMap<String, Tag>()
+    record.insert(String("old"), Tag.Long(i64.wrap(p.raw)))
+    record.insert(String("texture"), texture)
+    ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Steve", to_bytes(Tag.Compound(record)))!
+    return Text.plain("remembered")
+}
+
+@on("player_join")
+pub fn arrival(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -15 }
+    let name = try ctx.player_name(player)
+    if name == "Steve" {
+        let bytes = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Steve")
+        if bytes.is_empty() { return }
+        let Tag.Compound(saved) = try from_bytes(bytes) else fail AbiError { code: -16 }
+        let Tag.Long(raw) = saved["old"] else fail AbiError { code: -17 }
+        let err(stale) = ctx.player_skin(Player { raw: u64.wrap(raw) }) else fail AbiError { code: -18 }
+        if stale.code != STATUS_STALE_HANDLE { fail AbiError { code: -19 } }
+        let original = try ctx.player_skin(player)
+        let Tag.Compound(fields) = try from_bytes(original) else fail AbiError { code: -20 }
+        if not fields.is_empty() { fail AbiError { code: -21 } }
+        try ctx.player_set_skin(player, to_bytes(saved["texture"].copy()))
+        try ctx.log(LOG_LEVEL_INFO, "restored on reconnect")
+        return
+    }
+    if name != "Rook" { return }
+    let target = try ctx.player_by_name("Steve")
+    try ctx.player_reset_skin(target)
+    try ctx.log(LOG_LEVEL_INFO, "restored on arrival")
+}
+
+fn credited(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("killer") else fail AbiError { code: -1 }
+    let actor = e.player("attacker") else fail AbiError { code: -2 }
+    if try ctx.player_name(player) != "Steve" or actor.raw != player.raw { fail AbiError { code: -3 } }
+    let Tag.Compound(stack) = e.fields["weapon"] else fail AbiError { code: -4 }
+    if stack["id"] != Tag.String("minecraft:diamond_sword") { fail AbiError { code: -5 } }
+    let kind = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:player_attack")
+    if e.get<u64>("source") != some(kind.raw) or e.fields["direct"] != Tag.Byte(1) {
+        fail AbiError { code: -6 }
+    }
+}
+
+fn append_head(ctx: RegionCtx, e: Event, subject: Player) ! AbiError {
+    let Tag.List(items) = e.fields["drops"] else fail AbiError { code: -7 }
+    var drops = items.copy()
+    drops.push(try player_head(ctx, subject))
+    try ctx.event_set_field("drops", to_bytes(Tag.List(drops)))
+}
+
+@on("entity_death")
+pub fn mob_died(ctx: RegionCtx, e: Event) ! AbiError {
+    if let killer = e.player("killer") {
+        if not e.fields.contains("attacker") {
+            let final_hit = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic_kill")
+            if e.get<u64>("source") != some(final_hit.raw) or e.fields.contains("direct") or
+                try ctx.player_name(killer) != "Steve" { fail AbiError { code: -13 } }
+            try ctx.log(LOG_LEVEL_INFO, "credit without lethal hit")
+            return
+        }
+        try credited(ctx, e)
+        try append_head(ctx, e, killer)
+        try ctx.log(LOG_LEVEL_INFO, "head awarded")
+    } else {
+        let kind = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic_kill")
+        if e.get<u64>("source") != some(kind.raw) or e.fields.contains("attacker") or
+            e.fields.contains("weapon") or e.fields.contains("direct") { fail AbiError { code: -8 } }
+        try ctx.log(LOG_LEVEL_INFO, "uncredited kill")
+    }
+}
+
+@on("player_death")
+pub fn player_died(ctx: RegionCtx, e: Event) ! AbiError {
+    let victim = e.player("player") else fail AbiError { code: -9 }
+    let name = try ctx.player_name(victim)
+    if name == "Steve" {
+        let kind = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic_kill")
+        if e.get<u64>("source") != some(kind.raw) or e.fields.contains("killer") or
+            e.fields.contains("attacker") or e.fields.contains("weapon") { fail AbiError { code: -11 } }
+        let bytes = try ctx.player_skin(victim)
+        if try from_bytes(bytes) != skin() { fail AbiError { code: -12 } }
+        try append_head(ctx, e, victim)
+        try ctx.log(LOG_LEVEL_INFO, "Steve respawning")
+        return
+    }
+    if name != "Alex" { fail AbiError { code: -10 } }
+    try credited(ctx, e)
+    try append_head(ctx, e, victim)
+    try ctx.log(LOG_LEVEL_INFO, "Steve killed Alex")
+}
+"#
+
+fn started(dir: String, runtime: String, loaded: bool) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var host: PluginHost? = none
+    if loaded {
+        var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("wardrobe")] }
+        settings.budgets.tick_ms = 5000
+        if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+        var active = PluginHost.start(settings, [])
+        for n in active.take_notices() {
+            if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+        }
+        assert(active.load_order == ["wardrobe"] and active.plugins[0].runtime == runtime)
+        active.bind_registries(vanilla.registries.copy())
+        host = some(active)
+    }
+    let net = Net.new()!
+    let folder = if loaded { "world" } else { "vanilla" }
+    let save = join(dir, String(folder))
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), save.copy(), true)
+    // open_server keeps the chunks. Use the real player files too, so the
+    // second login can distinguish saved items from the temporary skin.
+    let players = PlayerFiles { folder: "{save}/players/data" }
+    make_dir_all(players.folder.copy())!
+    srv.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(players.copy()))
+    srv.open_saving(players, save)
+    if let plugin = host.take() { srv.install_plugins(plugin) }
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn joined(rig: mut Rig, name: str) -> usize {
+    let at = rig.configure(String(name))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    return at
+}
+
+fn mark(rig: Rig, at: usize) -> usize {
+    return rig.clients[at].play_bytes.copy()!.len()
+}
+
+// Only packets about Steve. The new entity must have the old ID and UUID
+// and the same main hand. Leave joins and unrelated tab latency updates alone.
+fn trace(rig: Rig, at: usize, since: usize, entity: i32) -> List<String> {
+    let packets = rig.clients[at].play_bytes.copy()!
+    let uuid = GameProfile.offline("Steve").id
+    var out = List<String>()
+    for i in since..packets.len() {
+        let (id, body) = packets[i]
+        if id == ClientboundPlayerInfoRemove.id(State.Play) {
+            var r = Reader.new(body.copy())
+            for who in ClientboundPlayerInfoRemove.read(mut r)!.profile_ids {
+                if who == uuid { out.push("unlist") }
+            }
+        } else if id == ClientboundPlayerInfoUpdate.id(State.Play) {
+            var r = Reader.new(body.copy())
+            let info = ClientboundPlayerInfoUpdate.read(mut r)!.info
+            if info.actions & ADD_PLAYER == 0 { continue }
+            for entry in info.entries {
+                if entry.id != uuid { continue }
+                assert(entry.name == "Steve" and entry.listed and entry.chat_session == none)
+                if entry.properties.is_empty() {
+                    out.push("default")
+                } else {
+                    assert(entry.properties.len() == 1)
+                    let prop = entry.properties[0].copy()
+                    if prop.value == "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2JiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==" {
+                        assert(prop.name == "textures" and prop.signature == some(String("BQYHCA==")))
+                        out.push("custom2")
+                    } else {
+                        assert(prop.name == "textures" and prop.value == "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==")
+                        assert(prop.signature == some(String("AQIDBA==")))
+                        out.push("custom")
+                    }
+                }
+            }
+        } else if id == ClientboundRemoveEntities.id(State.Play) {
+            var r = Reader.new(body.copy())
+            for who in ClientboundRemoveEntities.read(mut r)!.entity_ids {
+                if who == entity { out.push("remove") }
+            }
+        } else if id == ClientboundAddEntity.id(State.Play) {
+            var r = Reader.new(body.copy())
+            let add = ClientboundAddEntity.read(mut r)!
+            if add.entity_id == entity {
+                var data = Reader.new(add.body)
+                assert(data.uuid()! == uuid)
+                out.push("add")
+            }
+        } else if id == ClientboundSetEquipment.id(State.Play) {
+            var r = Reader.new(body.copy())
+            if r.varint()! == entity { out.push("gear") }
+        } else if id == ClientboundRespawn.id(State.Play) {
+            out.push("respawn")
+        }
+    }
+    return out
+}
+
+fn expect(rig: Rig, at: usize, since: usize, entity: i32, expected: List<String>) {
+    let got = trace(rig, at, since, entity)
+    assert(got == expected, "Steve on client {at}: got {got}, expected {expected}")
+}
+
+fn run_command(rig: mut Rig, name: str, want: str) {
+    let reply = answer(mut rig, "wardrobe-{name}")
+    assert(reply.contains(String(want)), "wardrobe-{name}: {reply}")
+    rig.tick_n(2)
+}
+
+fn check_log(rig: mut Rig, want: str) {
+    var lines = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => lines.push(text.copy()),
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+    }
+    assert(lines == [String(want)], "death notices: got {lines}, expected {want}")
+}
+
+const TEXTURED_HEAD: str = #"{Item:{id:"minecraft:player_head",count:1,components:{"minecraft:profile":{properties:[{name:"textures",value:"eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==",signature:"AQIDBA=="}]}}}}"#
+
+// Each victim stands well away from the earlier drops.
+fn check_drop(rig: mut Rig, x: i32, stack: str, present: bool) {
+    let found = answer(mut rig, "execute if entity @e[type=minecraft:item,x={x},y=-60,z=0,distance=..3,nbt={stack}]")
+    let want = if present { "Test passed. Count: 1" } else { "Test failed" }
+    assert(found == want, "drop at x={x}: {stack}, got {found}, expected {want}")
+}
+
+fn deaths(rig: mut Rig, steve: usize, alex: usize, loaded: bool) {
+    if loaded { run_command(mut rig, "wear", "applied") }
+    rig.console("gamerule mob_drops true")
+    rig.console("gamerule keep_inventory true")
+    rig.console("difficulty normal")
+    rig.console("time set midnight")
+    rig.console("gamemode survival Alex")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.tick()
+    let seen = rig.clients[steve].seen.len()
+    rig.console("summon minecraft:zombie 0.5 -60 3.0 \{NoAI:1b,Health:1.0f,Tags:['melee']\}")
+    rig.tick()
+    assert(rig.clients[steve].seen.len() > seen, "no new zombie")
+    let zombie = rig.clients[steve].seen[seen]
+    rig.send(steve, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    if loaded { check_log(mut rig, "head awarded") }
+    let head = answer(mut rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:player_head\"\}\}]")
+    if loaded { assert(head == "Test passed. Count: 1", "one head: {head}") }
+    else { assert(head == "Test failed", "vanilla head: {head}") }
+    if loaded {
+        let textured = answer(mut rig, "execute if entity @e[type=minecraft:item,nbt={TEXTURED_HEAD}]")
+        assert(textured == "Test passed. Count: 1", "texture on spawned head: {textured}")
+    }
+    rig.console("summon minecraft:zombie 0.5 -60 2.2 \{NoAI:1b,Tags:['environment']\}")
+    rig.console("kill @e[tag=environment]")
+    rig.tick()
+    if loaded { check_log(mut rig, "uncredited kill") }
+    rig.console("summon minecraft:zombie 0.5 -60 3.5 \{NoAI:1b,Tags:['assist']\}")
+    rig.console("damage @e[tag=assist,limit=1] 1 minecraft:player_attack by Steve")
+    rig.console("kill @e[tag=assist]")
+    rig.tick()
+    if loaded { check_log(mut rig, "credit without lethal hit") }
+    rig.console("tp Alex 9.5 -60 0.5")
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:emerald 2")
+    rig.tick()
+    rig.accept_pending(alex)
+    let before = answer(mut rig, "data get entity Alex SelectedItem")
+    assert(before.contains("minecraft:emerald"), "missing marker: {before}")
+    let at = mark(rig, alex)
+    rig.console("damage Alex 1000 minecraft:player_attack by Steve")
+    rig.tick()
+    if loaded { check_log(mut rig, "Steve killed Alex") }
+    let packets = rig.clients[alex].play_bytes.copy()!
+    var killed = 0
+    for i in at..packets.len() {
+        let (id, body) = packets[i]
+        if id != ClientboundPlayerCombatKill.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        assert(ClientboundPlayerCombatKill.read(mut r)!.player_id == rig.clients[alex].id)
+        killed += 1
+    }
+    assert(killed == 1, "Alex received {killed} lethal hits")
+    check_drop(mut rig, 9, #"{Item:{id:"minecraft:player_head"}}"#, loaded)
+    check_drop(mut rig, 9, #"{Item:{id:"minecraft:player_head",count:1}}"#, loaded)
+    check_drop(mut rig, 9, #"{Item:{id:"minecraft:player_head",components:{"minecraft:profile":{}}}}"#, false)
+    check_drop(mut rig, 9, #"{Item:{id:"minecraft:emerald"}}"#, false)
+    rig.send(alex, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(alex)
+    rig.tick()
+    let kept = answer(mut rig, "data get entity Alex SelectedItem")
+    assert(kept == before, "kept emeralds: {kept}, expected {before}")
+}
+
+// The own profile follows the next real respawn, even across dimensions.
+// No separate respawn, teleport or entity replacement for the appearance.
+fn local_view(rig: mut Rig, steve: usize, entity: i32, loaded: bool) {
+    let start = mark(rig, steve)
+    if loaded { run_command(mut rig, "wear", "applied") }
+    expect(rig, steve, start, entity, [])
+    rig.console("kill Steve")
+    rig.tick()
+    if loaded { check_log(mut rig, "Steve respawning") }
+    let death = mark(rig, steve)
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.tick()
+    if loaded { expect(rig, steve, death, entity, ["unlist", "custom", "respawn"]) }
+    else { expect(rig, steve, death, entity, ["respawn"]) }
+    let reset_at = mark(rig, steve)
+    if loaded { run_command(mut rig, "reset", "restored") }
+    expect(rig, steve, reset_at, entity, [])
+    rig.console("execute in minecraft:the_end run tp Steve 100.5 80 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    assert(rig.clients[steve].at == (100.5, 80.0, 0.5))
+    if loaded { expect(rig, steve, reset_at, entity, ["unlist", "default", "respawn"]) }
+    else { expect(rig, steve, reset_at, entity, ["respawn"]) }
+    let same = mark(rig, steve)
+    rig.console("execute in minecraft:overworld run tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    expect(rig, steve, same, entity, ["respawn"])
+    assert(rig.clients[steve].at == (0.5, -60.0, 0.5))
+    assert(rig.clients[steve].id == entity and not rig.clients[steve].closed)
+    let held = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(held.contains("minecraft:diamond_sword"), "held after respawn: {held}")
+}
+
+// The initial player list is sent before player_join. Rook sees Steve with
+// a temporary texture, then her join handler removes it before tick end.
+fn same_tick_join(rig: mut Rig, steve: usize, entity: i32) {
+    let visitor = rig.configure("Rook")
+    rig.clients[visitor].play_bytes = some([])
+    let reply = answer(mut rig, "wardrobe-wear")
+    assert(reply.contains("applied"), "skin before join: {reply}")
+    rig.finish_join(visitor)
+    rig.tick_n(2)
+    check_log(mut rig, "restored on arrival")
+    let packets = trace(rig, visitor, 0, entity)
+    var seen = List<String>()
+    for value in packets {
+        if value == "custom" or value == "unlist" or value == "default" { seen.push(value.copy()) }
+    }
+    assert(seen == [String("custom"), String("unlist"), String("default")], "Rook's view: {packets}")
+    let same = mark(rig, visitor)
+    run_command(mut rig, "reset", "restored")
+    expect(rig, visitor, same, entity, [])
+    _ = leave_heard(mut rig, steve, visitor)
+}
+
+fn rapid_churn(rig: mut Rig, alex: usize, entity: i32) {
+    // Allow tokens to refill cleanly before testing sustained per-tick skin flips.
+    rig.tick_n(60)
+    let before = mark(rig, alex)
+    for i in 0..30 {
+        let cmd = if i % 2 == 0 { "wardrobe-wear" } else { "wardrobe-alt" }
+        let want = if i % 2 == 0 { "applied" } else { "alt" }
+        let reply = answer(mut rig, String(cmd))
+        assert(reply.contains(String(want)), "{cmd}: {reply}")
+        rig.tick()
+    }
+    let during = trace(rig, alex, before, entity)
+    var unlists = 0usize
+    for event in during {
+        if event == "unlist" { unlists += 1 }
+    }
+    assert(unlists >= 1 and unlists <= 5, "rapid skin churn was not rate-limited: {unlists} broadcasts in 30 ticks")
+    // State reads always reflect the latest edit immediately.
+    let shown = answer(mut rig, "wardrobe-shown")
+    assert(shown.contains("custom2"), "expected latest skin custom2, got {shown}")
+    // Wait out one cooldown window with no further edits so the final coalesced skin flushes.
+    rig.tick_n(22)
+    let all = trace(rig, alex, before, entity)
+    var last_skin = String()
+    for event in all {
+        if event == "custom" or event == "custom2" or event == "default" { last_skin = event.copy() }
+    }
+    assert(last_skin == "custom2", "coalesced final skin did not flush: {all}")
+    run_command(mut rig, "reset", "restored")
+    rig.tick_n(22)
+}
+
+fn reconnect(rig: mut Rig, steve: usize, alex: usize, loaded: bool) {
+    if loaded {
+        run_command(mut rig, "wear", "applied")
+        run_command(mut rig, "remember", "remembered")
+    }
+    _ = leave_heard(mut rig, alex, steve)
+    let at = mark(rig, alex)
+    let back = joined(mut rig, "Steve")
+    rig.tick_n(2)
+    if loaded {
+        check_log(mut rig, "restored on reconnect")
+        run_command(mut rig, "shown", "custom")
+    }
+    let entity = rig.clients[back].id
+    let packets = trace(rig, alex, at, entity)
+    var entries = List<String>()
+    for value in packets {
+        if value == "custom" or value == "unlist" or value == "default" { entries.push(value.copy()) }
+    }
+    let expected: List<String> = if loaded { ["default", "unlist", "custom"] } else { ["default"] }
+    assert(entries == expected, "Alex saw {packets} on reconnect")
+    assert(rig.clients[alex].seen.contains(entity), "not tracking Steve after reconnect")
+
+    // With ordinary item drops enabled, the plugin appends the head and
+    // preserves the sword the player brought back on reconnect.
+    rig.console("gamerule keep_inventory false")
+    rig.console("tp Steve -9.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(back)
+    let held = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(held.contains("minecraft:diamond_sword"), "held after reconnect: {held}")
+    rig.console("kill Steve")
+    rig.tick()
+    if loaded { check_log(mut rig, "Steve respawning") }
+    check_drop(mut rig, -10, #"{Item:{id:"minecraft:player_head"}}"#, loaded)
+    check_drop(mut rig, -10, TEXTURED_HEAD, loaded)
+    check_drop(mut rig, -10, #"{Item:{id:"minecraft:diamond_sword",count:1}}"#, true)
+}
+
+fn exercise(dir: String, runtime: String, loaded: bool) {
+    var rig = started(dir.copy(), runtime.copy(), loaded)
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    let entity = rig.clients[steve].id
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival Steve")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_sword")
+    rig.tick_n(3)
+    assert(rig.clients[alex].seen.contains(entity))
+    let start = mark(rig, alex)
+    let self_start = mark(rig, steve)
+    if loaded {
+        run_command(mut rig, "shown", "default")
+        run_command(mut rig, "refused", "all refused")
+        expect(rig, alex, start, entity, [])
+        run_command(mut rig, "wear", "applied")
+        run_command(mut rig, "shown", "custom")
+        let painted: List<String> = [String("unlist"), String("custom"), String("remove"), String("add"), String("gear")]
+        expect(rig, alex, start, entity, painted)
+        let before = mark(rig, alex)
+        run_command(mut rig, "wear", "applied")
+        run_command(mut rig, "refused", "all refused")
+        expect(rig, alex, before, entity, [])
+        let later = joined(mut rig, "Mira")
+        rig.tick_n(2)
+        expect(rig, later, 0, entity, ["custom", "add", "gear"])
+        let late = mark(rig, later)
+        let early = mark(rig, alex)
+        run_command(mut rig, "reset", "restored")
+        run_command(mut rig, "shown", "default")
+        let restored: List<String> = [String("unlist"), String("default"), String("remove"), String("add"), String("gear")]
+        expect(rig, alex, early, entity, restored)
+        expect(rig, later, late, entity, restored)
+        same_tick_join(mut rig, steve, entity)
+        rapid_churn(mut rig, alex, entity)
+    } else {
+        rig.tick_n(5)
+        expect(rig, alex, start, entity, [])
+    }
+    expect(rig, steve, self_start, entity, [])
+    assert(rig.clients[steve].id == entity and not rig.clients[steve].closed)
+    let held = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(held.contains("minecraft:diamond_sword"), "held: {held}")
+    deaths(mut rig, steve, alex, loaded)
+    local_view(mut rig, steve, entity, loaded)
+    reconnect(mut rig, steve, alex, loaded)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SKIN_DIR") {
+        let runtime = variable("CALCITE_SKIN_RUNTIME")!
+        let workers = case_workers()
+        set_workers(workers)
+        if workers == 1 and runtime == "native" { exercise(dir.copy(), runtime.copy(), false) }
+        exercise(dir, runtime.copy(), true)
+        println("{runtime} player textures and death sources, {workers} workers")
+        return
+    }
+    let prebuilt = variable("CALCITE_SKIN_FIXTURES")
+    let publish = "CALCITE_BUILD_SKIN_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["wardrobe"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "wardrobe", String(WARDROBE), "\"commands\", \"events\", \"persistence\", \"virtual\"", runtime == "wasm", "1.6"), "building wardrobe needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for workers in [1, 4] {
+                let child = Command.new(current_exe()).arg("plugin_skins").env("CALCITE_SKIN_DIR", dir.copy()).env("CALCITE_SKIN_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+                assert(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

@@ -496,3 +496,17 @@ int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, ui
 | `mapping` | `bytes` | Little-endian `u32` pairs: the server's ID (or block state ID for `block`), then the client's fallback ID. |
 
 Returns 0 on success.
+
+## custom_payload_channel
+
+Identifies the channel of the current custom payload. The numeric target and payload bytes stay unchanged. Returns `wrong_phase` outside a network `message` callback for a channel this plugin owns, including during a configuration task.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 240 | 1.6 | net | `modded_clients` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `str`. The full namespaced channel ID.

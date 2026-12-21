@@ -79,6 +79,27 @@ Vanilla's heightmap types.
 | `motion_blocking` | 4 | The highest block that blocks motion or holds a fluid. |
 | `motion_blocking_no_leaves` | 5 | As `motion_blocking`, leaving out leaves. |
 
+### BlockMirror
+
+Which way to reflect a block selection before turning it.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | Leave the selection as it is. |
+| `left_right` | 1 | Reverse Z, swapping north and south. |
+| `front_back` | 2 | Reverse X, swapping east and west. |
+
+### BlockRotation
+
+The turn about the Y axis, seen from above.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | No turn. |
+| `clockwise_90` | 1 | Turn 90° clockwise, from north to east. |
+| `clockwise_180` | 2 | Turn 180°. |
+| `counterclockwise_90` | 3 | Turn 90° counterclockwise, from north to west. |
+
 ### BlockUpdate
 
 How a block change is applied, as vanilla's `setBlock` flags. The usual value is `neighbors` plus `clients`. A bit set.
@@ -972,3 +993,13 @@ A player's food level and saturation. 8 bytes, aligned to 4.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Food level from 0 through 20. |
 | `saturation` | `f32` | 4 | Saturation from 0 through the food level. |
+
+### ExperienceStatus
+
+A player's experience at the start of the callback. 12 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | Current level. |
+| `progress` | `f32` | 4 | Fraction of the bar filled toward the next level. |
+| `total` | `i32` | 8 | The stored `XpTotal` counter, independent of the level and progress. |

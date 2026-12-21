@@ -16,8 +16,10 @@ import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
 import server.level.{DeferredWeatherHit, Level, SPAWN_RADIUS}
-import server.regions.{Owners}
-import server.terrain_loan.{TerrainLoan}
+import server.layout.{Layout, Placed}
+import server.regions.{GLOBAL, Owners}
+import server.terrain_loan.{BlockChange, TerrainDestination, TerrainLoan}
+import std.mail.{Mail}
 import std.palette.{PalettedContainer}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, LoadCache}
 import world.biome_palette.{BiomeContainer}
@@ -25,7 +27,7 @@ import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, Section}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.level_writer.{UPDATE_ALL, UPDATE_KNOWN_SHAPE, UPDATE_SKIP_ON_PLACE}
-import world.pos.{ChunkPos}
+import world.pos.{BlockPos, ChunkPos}
 import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks, TickPlace}
 import world.tickets.{TicketType}
@@ -809,6 +811,124 @@ fn deferred_weather_hit_keeps_cursor() {
     println("ok 5 weather loan hands off the first unsupported hit and its cursor")
 }
 
+fn border_chunk_writes_go_by_mail() {
+    let f = make_facts()
+    let table = motion_table()
+    var level = make_precip_level(f, table, 29)
+    // Chunk (0, 0) is the west region's whole claim, so chunk (1, 0) is in the global actor's
+    // ring and (0, 0) is a border chunk.
+    let placed: List<Placed> = [
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 0 },
+        Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 0 },
+    ]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    let owners = Owners.of_layout(layout, placed)
+    let west = owners.of(0, 0, 0)
+    assert(west != GLOBAL and owners.of(0, 1, 0) == GLOBAL)
+    var keys = OpenHashSet<i64>()
+    for x in -1..2 {
+        for z in -1..2 {
+            keys.insert(ChunkPos { x: x, z: z }.pack())
+        }
+    }
+    var worker = Level.new(0, 0)
+    level.refresh_weather_loan(mut worker, keys, true)
+    level.start_weather_loan(mut worker, Shared(owners.copy()), TerrainLoan.new(0, west), TapedRandom.new(29))
+    let dirt = named(f, "dirt")
+    let grass = named(f, "grass_block")
+    let mycelium = named(f, "mycelium")
+    let across = BlockPos { x: 16, y: -63, z: 5 }
+    let beside = BlockPos { x: 15, y: -63, z: 5 }
+    // A write into the ring goes as mail and leaves the view as the wave found it.
+    assert(worker.set_block(across.x, across.y, across.z, grass, UPDATE_ALL))
+    assert(worker.spawn_state(across.x, across.y, across.z) == dirt)
+    // A write of the west chunk beside it is staged, the ring neighbor just mailed read as found.
+    assert(worker.set_block(beside.x, beside.y, beside.z, grass, UPDATE_ALL))
+    assert(worker.spawn_state(beside.x, beside.y, beside.z) == grass)
+    assert(worker.terrain_trial_ok())
+    var loan = worker.take_terrain_trial()
+    assert(loan.staged_state(beside) == some(grass) and loan.staged_state(across) == none)
+    var mail = Mail<TerrainDestination, BlockChange>.new()
+    loan.collect(mut mail)
+    let sent = mail.next()!
+    assert(sent.from == west and sent.to.owner == GLOBAL and sent.message.pos == across and sent.message.expect == some(dirt))
+    let staged = mail.next()!
+    assert(staged.from == west and staged.to.owner == west and staged.message.pos == beside and staged.message.expect == none)
+    assert(mail.is_empty())
+    // The barrier makes the ring write only while the block is still what the worker read.
+    assert(level.terrain_change_applies(sent.message))
+    assert(level.set_block(across.x, across.y, across.z, mycelium, UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE))
+    assert(not level.terrain_change_applies(sent.message))
+    assert(level.terrain_change_applies(staged.message))
+    // A ring write of anything but dirt, grass and mycelium fails the trial.
+    var other = Level.new(0, 0)
+    level.refresh_weather_loan(mut other, keys, true)
+    level.start_weather_loan(mut other, Shared(owners), TerrainLoan.new(0, west), TapedRandom.new(29))
+    assert(not other.set_block(across.x, across.y, across.z, named(f, "stone"), UPDATE_ALL))
+    assert(not other.terrain_trial_ok())
+    println("ok 6 border chunk writes into the ring go by mail that applies only over what was read")
+}
+
+fn failed_weather_chunk_is_undone() {
+    let f = make_facts()
+    let table = motion_table()
+    var level = make_precip_level(f, table, 29)
+    let placed: List<Placed> = [
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 0 },
+        Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 0 },
+    ]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    let owners = Owners.of_layout(layout, placed)
+    let west = owners.of(0, 0, 0)
+    var keys = OpenHashSet<i64>()
+    for x in -1..2 {
+        for z in -1..2 {
+            keys.insert(ChunkPos { x: x, z: z }.pack())
+        }
+    }
+    var worker = Level.new(0, 0)
+    level.refresh_weather_loan(mut worker, keys, true)
+    level.start_weather_loan(mut worker, Shared(owners), TerrainLoan.new(0, west), TapedRandom.new(29))
+    let dirt = named(f, "dirt")
+    let grass = named(f, "grass_block")
+    let mycelium = named(f, "mycelium")
+    let kept = BlockPos { x: 15, y: -63, z: 5 }
+    let undone = BlockPos { x: 3, y: -63, z: 3 }
+    let across = BlockPos { x: 16, y: -63, z: 5 }
+    let later = BlockPos { x: 7, y: -63, z: 9 }
+    worker.begin_weather_chunk(TapedRandom.new(1))
+    assert(worker.set_block(kept.x, kept.y, kept.z, grass, UPDATE_ALL))
+    worker.commit_weather_chunk()
+    // A chunk that fails after staging writes, rewriting a kept one and mailing the ring.
+    worker.begin_weather_chunk(TapedRandom.new(2))
+    assert(worker.set_block(undone.x, undone.y, undone.z, grass, UPDATE_ALL))
+    assert(worker.set_block(kept.x, kept.y, kept.z, mycelium, UPDATE_ALL))
+    assert(worker.set_block(across.x, across.y, across.z, grass, UPDATE_ALL))
+    assert(not worker.set_block(later.x, later.y, later.z, named(f, "stone"), UPDATE_ALL))
+    assert(not worker.terrain_trial_ok())
+    worker.undo_weather_chunk()
+    assert(worker.terrain_trial_ok())
+    assert(worker.spawn_state(undone.x, undone.y, undone.z) == dirt)
+    assert(worker.spawn_state(kept.x, kept.y, kept.z) == grass)
+    assert(worker.spawn_state(later.x, later.y, later.z) == dirt)
+    // The next chunk goes on from what the kept chunks left.
+    worker.begin_weather_chunk(TapedRandom.new(3))
+    assert(worker.set_block(later.x, later.y, later.z, mycelium, UPDATE_ALL))
+    worker.commit_weather_chunk()
+    var loan = worker.take_terrain_trial()
+    assert(loan.staged_state(kept) == some(grass) and loan.staged_state(undone) == none and loan.staged_state(later) == some(mycelium))
+    var mail = Mail<TerrainDestination, BlockChange>.new()
+    loan.collect(mut mail)
+    let first = mail.next()!
+    assert(first.to.owner == west and first.message.pos == kept and first.message.state == grass)
+    let second = mail.next()!
+    assert(second.to.owner == west and second.message.pos == later and second.message.state == mycelium)
+    assert(mail.is_empty())
+    println("ok 7 a failed weather chunk is undone and the trial goes on with the next")
+}
+
 pub fn main() {
     block_random()
     scan_random_ticks_unmasked_parity()
@@ -816,5 +936,7 @@ pub fn main() {
     next_int_below_48_parity()
     precipitate_resolved_parity()
     deferred_weather_hit_keeps_cursor()
+    border_chunk_writes_go_by_mail()
+    failed_weather_chunk_is_undone()
     println("ok")
 }

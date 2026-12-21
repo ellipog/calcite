@@ -1,0 +1,398 @@
+module test.cal_2549
+
+// CAL-2549: a split tick keeps the CAL-2305 seal with plugins loaded whose code can't run in a
+// level's entity tick. The host's check passes a plugin that hears only chat, trusted or not, and
+// fails one that hears entity deaths, claims a mob's AI, or has a custom entity type or block with
+// callbacks, or where an entity order or block write waits. On a server split between two players
+// 720 blocks apart, the chat plugin, which reads the player's row as it hears them, leaves both
+// owners sealed, and the run sends the same raw play bytes and keeps the same entity state as one
+// with CALCITE_FREEZE_ALL set. With a plugin hearing entity deaths too, nothing is sealed until
+// a fault disables it; reloading that plugin to a version hearing only chat seals both again, and
+// back to one hearing deaths seals neither.
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE}
+import plugin.bundle.{native_ext}
+import plugin.host.{BlockWrite, EntityAction, EntityOrder}
+import plugin.loader.{Notice}
+import plugin.registries.{PluginRegistries}
+import protocol.chat.{LastSeenUpdate, ServerboundChat}
+import protocol.state.{State}
+import registry.registries.{Registries, builtin_registries}
+import server.regions.{Owners}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, make_dir_all, remove_dir_all, rename, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, new_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, plugin_host, run_child}
+import world.blocks.{STATE_COUNT}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Hears chat, reading the speaker's row as it does.
+const CHAT: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, str_field}
+
+@plugin(id: "sealchat")
+pub struct SealChat { heard: Heard }
+
+@on("player_chat")
+pub fn heard(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let ok(some(message)) = str_field(e.fields, ["message"]) else return
+    _ = try ctx.player_entity(p)
+    try ctx.log(LOG_LEVEL_INFO, "heard {message}")
+}
+"#
+
+// Hears chat, failing at "fault" and logging the rest; @FIELDS@ and @DEATHS@ make it hear entity
+// deaths too.
+const DEATH: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, str_field}
+
+@plugin(id: "sealdeath")
+pub struct SealDeath { chat: Chat@FIELDS@ }
+
+@on("player_chat")
+pub fn chat(ctx: RegionCtx, e: Event) ! AbiError {
+    let ok(some(message)) = str_field(e.fields, ["message"]) else return
+    if message == "fault" { fail AbiError { code: -9 } }
+    try ctx.log(LOG_LEVEL_INFO, "read {message}")
+}
+@DEATHS@
+"#
+
+const DEATHS: str = #"
+@on("entity_death")
+pub fn died(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "died")
+}
+"#
+
+// Claims the zombie's AI, answering nothing.
+const AI: str = #"
+import calcite.abi
+import calcite.{PROVIDER_MOB_AI, PROVIDER_MODE_WRAP}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, "minecraft:zombie", PROVIDER_MODE_WRAP, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return -1
+}
+"#
+
+fn death_source(deaths: bool) -> String {
+    let fields = if deaths { ", died: Died" } else { "" }
+    let handlers = if deaths { DEATHS } else { "" }
+    return String(DEATH).replace("@FIELDS@", fields).replace("@DEATHS@", handlers)
+}
+
+// Each case's folder under `fx`, holding the `plugins` folder it loads.
+fn build_fixtures(fx: String) {
+    let events = "\"events\""
+    check(build_plugin(join(fx.copy(), "chat"), "sealchat", String(CHAT), events), String("the CAL-2549 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "death"), "sealdeath", death_source(true), events), String("the CAL-2549 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "chat_only_death"), "sealdeath", death_source(false), events), String("the CAL-2549 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "ai"), "sealai", String(AI), "\"providers\""), String("the CAL-2549 fixtures need calx"))
+    write_text(join(fx, "ai/plugins/capabilities.toml"), "[plugins.sealai]\ngrant = [\"providers\"]\n")!
+}
+
+// A definition, from SNBT, in network form.
+fn def(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    parse(String(snbt))!.write_any(mut out)!
+    return out
+}
+
+fn registered(r: mut PluginRegistries, plugin: u32, registry: u32, name: str, snbt: str) {
+    let (status, _) = r.register(plugin, "sealtest", registry, String(name), def(snbt))
+    check(status == 0, "registering {name}: {r.last_error}")
+}
+
+fn custom_registries() -> PluginRegistries {
+    return PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, STATE_COUNT)
+}
+
+// Whether the server may call a custom entry back: an entity type's or a block's callbacks
+// count, as does a block entity type that ticks; entries without them don't.
+fn check_calls_back() {
+    var r = custom_registries()
+    registered(mut r, 2, REGISTRY_ENTITY_TYPE, "quiet", "\{width: 1.0f, height: 1.0f\}")
+    registered(mut r, 2, REGISTRY_BLOCK, "plain", "\{\}")
+    registered(mut r, 2, REGISTRY_BLOCK_ENTITY_TYPE, "still", "\{blocks: [\"sealtest:plain\"]\}")
+    check(not r.calls_back(), String("an entry without callbacks called back"))
+    var ticking = r.copy()
+    registered(mut ticking, 2, REGISTRY_BLOCK_ENTITY_TYPE, "spinner", "\{blocks: [\"sealtest:plain\"], ticks: 1b\}")
+    check(ticking.calls_back(), String("a block entity type that ticks didn't call back"))
+    var entity = r.copy()
+    registered(mut entity, 0, REGISTRY_ENTITY_TYPE, "ticker", "\{width: 1.0f, height: 1.0f, callbacks: [\"tick\"]\}")
+    check(entity.calls_back(), String("an entity type with a tick callback didn't call back"))
+    registered(mut r, 1, REGISTRY_BLOCK, "listener", "\{callbacks: [\"neighbor\"]\}")
+    check(r.calls_back(), String("a block with a neighbor callback didn't call back"))
+}
+
+// The host's own check, case by case.
+fn check_hosts(fx: String) {
+    var chat = plugin_host(join(fx.copy(), "chat"), [])
+    check(not chat.blocks_entity_seal(), String("a plugin hearing only chat kept the seal off"))
+    chat.block_writes.push(BlockWrite { world: 0, x: 0, y: -60, z: 0, state: 1, flags: 3 })
+    check(chat.blocks_entity_seal(), String("a block write waiting left the seal on"))
+    chat.block_writes.clear()
+    chat.entity_orders.push(EntityOrder { world: 0, region: 0, owners: Shared(Owners()), target: 1, action: EntityAction.Remove })
+    check(chat.blocks_entity_seal(), String("an entity order waiting left the seal on"))
+    chat.entity_orders.clear()
+    check(not chat.blocks_entity_seal(), String("the seal stayed off once nothing waited"))
+    // The chat plugin, number 0, with a custom entity type that ticks.
+    var custom = custom_registries()
+    registered(mut custom, 0, REGISTRY_ENTITY_TYPE, "quiet", "\{width: 1.0f, height: 1.0f\}")
+    chat.bindings.custom = Shared(custom.copy())
+    check(not chat.blocks_entity_seal(), String("a custom entity type without callbacks kept the seal off"))
+    var ticker = custom.copy()
+    registered(mut ticker, 0, REGISTRY_ENTITY_TYPE, "ticker", "\{width: 1.0f, height: 1.0f, callbacks: [\"tick\"]\}")
+    chat.bindings.custom = Shared(ticker)
+    check(chat.blocks_entity_seal(), String("a custom entity type with a tick callback left the seal on"))
+    // The server calls a custom block back whatever became of its plugin, here one not loaded.
+    registered(mut custom, 7, REGISTRY_BLOCK, "listener", "\{callbacks: [\"neighbor\"]\}")
+    chat.bindings.custom = Shared(custom)
+    check(chat.blocks_entity_seal(), String("a custom block with callbacks, its plugin gone, left the seal on"))
+
+    let death = plugin_host(join(fx.copy(), "death"), [])
+    check(death.blocks_entity_seal(), String("a plugin hearing entity deaths left the seal on"))
+    let only_chat = plugin_host(join(fx.copy(), "chat_only_death"), [])
+    check(not only_chat.blocks_entity_seal(), String("a plugin hearing only chat, failing at one word, kept the seal off"))
+    let ai = plugin_host(join(fx.copy(), "ai"), [])
+    check(ai.has_mob_ai() and ai.blocks_entity_seal(), String("a plugin claiming the zombie's AI left the seal on"))
+    // Trust lets a plugin's calls reach no further, nor its code reach the host outside them.
+    copy_dir_all(join(fx.copy(), "chat/plugins"), join(fx.copy(), "trusted/plugins"))!
+    let trusted = plugin_host(join(fx, "trusted"), ["sealchat"])
+    check(not trusted.blocks_entity_seal(), String("a trusted plugin hearing only chat kept the seal off"))
+}
+
+// The case folder `name` under `fx`, holding the plugins of the cases `from`.
+fn case_of(fx: String, name: str, from: List<str>) -> String {
+    let dir = join(fx.copy(), String(name))
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for f in from {
+        copy_dir_all(join(join(fx.copy(), String(f)), "plugins"), plugins.copy())!
+    }
+    return dir
+}
+
+struct Ids {
+    west_at: usize
+    east_at: usize
+    west: i32
+    east: i32
+}
+
+// Two creative players 720 blocks apart at night, each with quiet mobs by them, the plugins in
+// `dir` loaded, each disabled by one fault, as CAL-2305's quiet phase has them.
+fn split(v: Vanilla, rsa: RsaKey, dir: String, name: str, freeze_all: bool) -> (Rig, Ids) {
+    let host = plugin_host(dir, [], fault_limit: 1)
+    let net = Net.new()!
+    var server = new_server(v, net, rsa, "{WORLDS}/cal2549-{name}")
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    let west_at = rig.join("West", some(100))
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    let ids = Ids { west_at: west_at, east_at: east_at, west: rig.clients[west_at].id, east: rig.clients[east_at].id }
+    rig.server.set_mob_skips(freeze_all, false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    for c in ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6", "summon sheep 726 -60 2"] {
+        rig.console(String(c))
+    }
+    return (rig, ids)
+}
+
+// `n` ticks, each marked by whether the owners the West and East players are homed in were sealed:
+// "W" or "-", then "E" or "-".
+fn marks(rig: mut Rig, ids: Ids, n: i32) -> List<String> {
+    var out = List<String>()
+    for _ in 0..n {
+        rig.tick_n(1)
+        let w = if rig.server.mob_home_sealed(0, ids.west) { "W" } else { "-" }
+        let e = if rig.server.mob_home_sealed(0, ids.east) { "E" } else { "-" }
+        out.push("{w}{e}")
+    }
+    return out
+}
+
+fn every(got: List<String>, want: str, what: str) {
+    for m in got {
+        check(m == want, "{what}: {got}, want {want} each tick")
+    }
+}
+
+fn say(rig: mut Rig, client: usize, message: str) {
+    rig.send(client, packet(ServerboundChat { message: String(message), time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+}
+
+fn enabled(rig: Rig, id: str) -> bool {
+    for p in rig.server.driver.value!.host.plugins {
+        if p.manifest.id == id { return p.enabled }
+    }
+    panic("no plugin {id}")
+}
+
+// Whether a plugin logged `line` since the last look, as the host noted it.
+fn logged(rig: mut Rig, line: str) -> bool {
+    var found = false
+    if let d = mut rig.server.driver.value {
+        for notice in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = notice {
+                if text.contains(line) { found = true }
+            }
+        }
+    }
+    return found
+}
+
+struct Quiet {
+    marks: List<String>
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+}
+
+// The chat plugin loaded, West saying hello, eight ticks.
+fn quiet(v: Vanilla, rsa: RsaKey, dir: String, freeze_all: bool) -> Quiet {
+    let (made, ids) = split(v, rsa, dir, if freeze_all { "quiet-freeze" } else { "quiet" }, freeze_all)
+    var rig = made
+    say(mut rig, ids.west_at, "hello")
+    let got = marks(mut rig, ids, 8)
+    check(logged(mut rig, "heard hello"), String("the chat plugin never heard West"))
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2549 test never split into two mob waves"))
+    let state = "{answer(mut rig, String("data get entity @e[tag=w_pig,limit=1] Pos"))}\n{answer(mut rig, String("data get entity @e[tag=e_pig,limit=1] Pos"))}"
+    let skips = rig.server.mob_skips(0).0
+    let west = rig.clients[ids.west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let east = rig.clients[ids.east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Quiet { marks: got, west: west, east: east, state: state, skips: skips }
+}
+
+// The chat plugin and one hearing entity deaths, till West's "fault" disables the latter.
+fn faulted(v: Vanilla, rsa: RsaKey, dir: String) {
+    let (made, ids) = split(v, rsa, dir, "fault", false)
+    var rig = made
+    every(marks(mut rig, ids, 4), "--", "a plugin hearing entity deaths")
+    say(mut rig, ids.west_at, "fault")
+    rig.tick_n(2)
+    check(not enabled(rig, "sealdeath") and enabled(rig, "sealchat"), String("West's \"fault\" didn't disable only the plugin hearing deaths"))
+    every(marks(mut rig, ids, 4), "WE", "the plugin hearing deaths disabled")
+    stopped(mut rig)
+}
+
+// `stage`'s plugin `id` in place of the one in `plugins`, the old library kept aside as
+// `<library>.old<n>`, its manifest at `version`.
+fn put(stage: String, plugins: String, id: str, version: str, n: mut u32) {
+    let library = join(plugins.copy(), "{id}.{native_ext()}")
+    if exists(library.copy()) {
+        n += 1
+        rename(library.copy(), "{library}.old{n}")!
+    }
+    copy(join(join(stage, "plugins"), "{id}.{native_ext()}"), library)!
+    write_text(join(plugins, "{id}.toml"), "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.0\"\ncapabilities = [\"events\"]\n")!
+}
+
+fn reload(rig: mut Rig, id: str) {
+    let reply = answer(mut rig, "calcite plugin reload {id}")
+    check(reply.contains("ready to reload"), "reload {id}: {reply}")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload of {id} never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+}
+
+// The plugin hearing entity deaths, reloaded to a version hearing only chat, then back.
+fn reloaded(v: Vanilla, rsa: RsaKey, fx: String, dir: String) {
+    let (made, ids) = split(v, rsa, dir.copy(), "reload", false)
+    var rig = made
+    let plugins = join(dir, "plugins")
+    var n = 0u32
+    every(marks(mut rig, ids, 4), "--", "a plugin hearing entity deaths")
+    put(join(fx.copy(), "chat_only_death"), plugins.copy(), "sealdeath", "1.1.0", mut n)
+    reload(mut rig, "sealdeath")
+    check(enabled(rig, "sealdeath"), String("the reload to 1.1.0 left sealdeath disabled"))
+    every(marks(mut rig, ids, 4), "WE", "the plugin reloaded to hear only chat")
+    put(join(fx, "death"), plugins, "sealdeath", "1.2.0", mut n)
+    reload(mut rig, "sealdeath")
+    every(marks(mut rig, ids, 4), "--", "the plugin reloaded to hear entity deaths again")
+    stopped(mut rig)
+}
+
+fn suite(fx: String) {
+    check_calls_back()
+    check_hosts(fx.copy())
+    let v = load_vanilla_data()
+    let original = unsafe { workers() }
+    set_workers(1)
+    let rsa = RsaKey.generate(1024)
+    // A library maps once a path, so each server loads its own copy.
+    let sealed = quiet(v, rsa, case_of(fx.copy(), "quiet_case", ["chat"]), false)
+    let frozen = quiet(v, rsa, case_of(fx.copy(), "frozen_case", ["chat"]), true)
+    every(sealed.marks.copy(), "WE", "a plugin hearing only chat")
+    every(frozen.marks.copy(), "--", "CALCITE_FREEZE_ALL")
+    check(sealed.skips > 0u64 and frozen.skips == 0u64, "lent mobs keeping no cut copy: {sealed.skips} sealed, {frozen.skips} with CALCITE_FREEZE_ALL")
+    check(not sealed.west.is_empty() and not sealed.east.is_empty(), String("clients received no play packets"))
+    check(sealed.west == frozen.west, "the sealed run differed from CALCITE_FREEZE_ALL on West raw play packet bytes ({sealed.west.len()} vs {frozen.west.len()} packets)")
+    check(sealed.east == frozen.east, "the sealed run differed from CALCITE_FREEZE_ALL on East raw play packet bytes ({sealed.east.len()} vs {frozen.east.len()} packets)")
+    check(sealed.state == frozen.state, "the sealed run differed from CALCITE_FREEZE_ALL on entity state:\n{sealed.state}\n----\n{frozen.state}")
+    faulted(v, rsa, case_of(fx.copy(), "fault_case", ["chat", "death"]))
+    reloaded(v, rsa, fx.copy(), case_of(fx, "reload_case", ["death"]))
+    set_workers(original)
+    println("cal_2549: chat plugin kept both owners sealed ({sealed.skips} lent mobs kept no cut copy), West {sealed.west.len()} and East {sealed.east.len()} packets identical to CALCITE_FREEZE_ALL; entity deaths, mob AI, custom callbacks and waiting writes blocked the seal, trust didn't; fault and reload restored it")
+}
+
+pub fn main() {
+    if let fx = variable("CALCITE_SEAL_DIR") {
+        suite(fx)
+        return
+    }
+    let dir = temp_dir()!
+    if let root = variable("CALCITE_SEAL_FIXTURES") {
+        copy_dir_all(root, join(dir.copy(), "fx"))!
+    } else {
+        build_fixtures(join(dir.copy(), "fx"))
+        if let root = variable("CALCITE_BUILD_SEAL_FIXTURES") {
+            copy_dir_all(join(dir.copy(), "fx"), root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    run_child("cal_2549", "CALCITE_SEAL_DIR", join(dir.copy(), "fx"), keep: true)
+    remove_dir_all(dir)!
+    println("ok")
+}

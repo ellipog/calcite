@@ -68,6 +68,8 @@ A handle for a player who is offline but has been seen before works only with `p
 | `player_location(player)` | A `Location`: the world handle, `x`, `y`, `z`, `yaw` and `pitch`. | `out_of_region`, `stale_handle`. |
 | `player_game_mode(player)` | `GAME_MODE_SURVIVAL`, `GAME_MODE_CREATIVE`, `GAME_MODE_ADVENTURE` or `GAME_MODE_SPECTATOR`. | `out_of_region`, `stale_handle`. |
 | `player_abilities(player)` | An `Abilities`: `flags` (1 invulnerable, 2 flying, 4 may fly, 8 creative: breaks blocks at once and uses up no items), `fly_speed` and `walk_speed`. | `out_of_region`, `stale_handle`. |
+| `player_experience(player)` | An `ExperienceStatus` with the committed `level`, bar fraction `progress` and stored `total` (`XpTotal`) when the callback began. Pending changes from `player_give_experience` are excluded. | `wrong_phase` if the snapshot is unavailable. `out_of_region`, `stale_handle`. |
+| `player_advancement_done(player, id)` | Whether the player completed an advancement such as `minecraft:story/root`. Only a known, incomplete advancement returns `false`. | `bad_argument` for an invalid ID, `not_found` for an unknown advancement. `wrong_phase` if the snapshot is unavailable. `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | The player's `Entity`, for `entity_snapshot`. Respawning, changing worlds or leaving makes it stale. | `unsupported` before the player's entity exists. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | The player's inventory, for this call. See [Inventories](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | The player's selected hotbar slot index, `0` through `8` (matching the hotbar slots of `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -79,6 +81,7 @@ A handle for a player who is offline but has been seen before works only with `p
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Sends a system message, or a line over the hotbar when `overlay` is true. `text` is an NBT text component, which `Text.component` makes. `tell` wraps it. | `bad_layout` if `text` isn't NBT, `bad_argument` if it isn't a text component or is over 1 MiB. `stale_handle` for a player who is leaving. |
 | `player_teleport(player, to)` | Moves the player to a `Location`. Within the region it happens at once. Otherwise the player is handed over to the destination's region after its chunks load. Needs `world_write`. | `bad_argument` if a coordinate, the yaw or the pitch isn't finite, if X or Z isn't from -30,000,000 up to but not including 30,000,000, or if Y isn't from -20,000,000 up to but not including 20,000,000. `bad_handle` if `to.world` isn't a world. `stale_handle` for a world that isn't loaded. |
+| `player_teleport_cost(player, to, levels)` | Queues a move for `levels` experience levels. Requires `world_write`. Zero works like `player_teleport`. A paid move checks the balance again and charges only on arrival. Changing coordinates in the requested world is allowed. Cancellation, a world redirect, an unloaded destination chunk or insufficient levels at the move costs nothing. | The errors of `player_teleport`, plus `bad_argument` for a negative cost, `denied` for too few levels when requested and `wrong_phase` if the experience snapshot is unavailable. |
 | `player_set_game_mode(player, mode)` | Changes the game mode, as `/gamemode` does. Needs `player_admin`. | `bad_argument` for an unknown mode. |
 | `player_heal(player, amount)` | Heals a living player in this region after a successful call, up to their current maximum. Needs `world_write`. The normal health packet reports the change. It can be called from `item_consumed`. | `bad_argument` for a negative or non-finite amount. It does not revive a dead player. |
 | `player_give_experience(player, points)` | Gives a living player in this region experience points after a successful call, as `/xp add <player> <points> points` does: their level, bar and total update and the client is sent them again. A negative `points` takes points away, down to 0. Needs `world_write`. | `stale_handle` or `not_found` for a player who is not here or has no entity. |
@@ -119,5 +122,9 @@ With ABI 1.1, `player_send_title` sends the timings in ticks, then the subtitle 
 `player_food` returns the food level (0 to 20) and saturation (0 up to the food level), including changes staged by the current call. `player_set_food` requires `world_write`, synchronizes the client, and leaves exhaustion alone.
 
 With `virtual`, `player_open_book` opens a written book passed as an NBT item stack without changing the player's inventory. The client does not report page turns or closing the book. Use a [dialog](virtual-objects.md) if you need to confirm an action.
+
+## Temporary skins
+
+Read the last visible texture with `player_skin`. To try a different appearance, call `player_set_skin`. The player may need to respawn or change dimensions to see it. `player_reset_skin` removes only your plugin’s layer.
 
 Reference: [player](api/player.md).

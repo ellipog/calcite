@@ -14,10 +14,11 @@ module test.plugin_loader
 import java.uuid.{Uuid as ProfileId}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_entry, read_unnamed}
-import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
+import plugin.abi_v1.{EntitySnapshot, ExperienceStatus, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_EXPLOSION, EVENT_PLAYER_QUIT}
 import plugin.abi_v1.{EVENT_PLAYER_INTERACT_ENTITY}
-import plugin.host.{EventCall, EventEntity, mob_handle}
+import plugin.abi_v1.{BlockPos, FN_BREAK_BATCH_RESULT, FN_BREAK_BLOCKS_AS_PLAYER}
+import plugin.host.{EventCall, EventEntity, MineRequest, MineUpdate, mob_handle}
 import server.access.{Named}
 import server.layout.{Layout, Placed}
 import server.regions.{Owners}
@@ -32,10 +33,10 @@ import plugin.abi_v1.{
     FN_TAKE_RESULT, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT,
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_UDP_LISTEN, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, FN_EVENT_SUBSCRIBE, FN_TRY_BREAK_AS_PLAYER, PRIORITY_NORMAL, PRIORITY_OBSERVE}
-import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import std.bytes.{u64_le}
@@ -203,7 +204,7 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 24, "the session and management RPC capability bits")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 26, "the session and management RPC capability bits")
     check(capability_bit(String("moderation")) == some(CAP_MODERATION), "the moderation capability bit")
     let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {})!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
@@ -213,6 +214,21 @@ fn capabilities() {
     check(mining.decide("trusted", asked_mining).granted == 0 and mining.decide("both", asked_mining).granted == 0, "mine and protect require explicit grants even when trusted")
     check(mining.decide("dig", asked_mining).granted == 1u64 << u64(CAP_MINE_AS_PLAYER), "mining does not grant veto authority")
     check(mining.decide("watch", asked_mining).granted == 1u64 << u64(CAP_PROTECT_MINING), "protection cannot mine")
+    check(capability_bit(String("udp_listen")) == some(CAP_UDP_LISTEN), "UDP listener capability bit")
+    let listen = Policy.parse("[plugins.allow]\ngrant = [\"udp_listen\"]\n[plugins.block]\ngrant = [\"udp_listen\"]\ndeny = [\"udp_listen\"]", ["trusted", "block"], Budgets {})!
+    check(listen.decide("trusted", ["udp_listen"]).granted == 0, "a trusted plugin still needs a listener grant")
+    check(listen.decide("block", ["udp_listen"]).granted == 0, "denial overrides the listener grant")
+    check(listen.decide("allow", ["udp_listen"]).granted == 1u64 << u64(CAP_UDP_LISTEN), "explicit listener grant")
+    check(capability_bit(String("mine_from_origin")) == some(CAP_MINE_FROM_ORIGIN), "the origin reach capability bit")
+    let reach = Policy.parse("[plugins.dig]\ngrant = [\"mine_as_player\"]\n[plugins.far]\ngrant = [\"mine_from_origin\"]\n[plugins.both]\ngrant = [\"mine_as_player\", \"mine_from_origin\"]\n[plugins.block]\ngrant = [\"mine_from_origin\"]\ndeny = [\"mine_from_origin\"]", ["trusted", "block"], Budgets {})!
+    let asked_reach: List<String> = [String("mine_as_player"), String("mine_from_origin")]
+    let normal = 1u64 << u64(CAP_MINE_AS_PLAYER)
+    let extended = 1u64 << u64(CAP_MINE_FROM_ORIGIN)
+    check(reach.decide("trusted", asked_reach).granted == 0 and reach.decide("block", asked_reach).granted == 0, "trust cannot enable reach or override a denial")
+    check(reach.decide("dig", asked_reach).granted == normal, "ordinary mining keeps ordinary reach")
+    check(reach.decide("far", asked_reach).granted == extended, "reach grants no mining authority")
+    check(reach.decide("both", ["mine_as_player"]).granted == normal, "a plugin must request extended reach")
+    check(reach.decide("both", asked_reach).granted == (normal | extended), "both operator grants enable origin reach")
     check(capability_bit(String("action_audit")) == some(CAP_ACTION_AUDIT), "the action audit capability bit")
     let audit = Policy.parse("[plugins.allow]\ngrant = [\"action_audit\"]\n[plugins.block]\ngrant = [\"action_audit\"]\ndeny = [\"action_audit\"]", ["trusted", "block"], Budgets {})!
     check(audit.decide("trusted", ["action_audit"]).granted == 0, "even a trusted plugin needs an audit grant")
@@ -759,7 +775,74 @@ fn mining_grants() {
         if not mines {
             let token = h.begin(SCOPE_REGION, false, [])
             check(h.dispatch(FN_TRY_BREAK_AS_PLAYER, token, [0, 0, 0, 0, 0, 0, ptr]) == STATUS_MISSING_CAPABILITY, "protection alone cannot queue work")
-            check(collect_effects(state, true).mines.is_empty(), "no denied mining request")
+            check(h.dispatch(FN_BREAK_BLOCKS_AS_PLAYER, token, [0, 0, 0, 0, 0, 0, ptr]) == STATUS_MISSING_CAPABILITY, "protection alone cannot queue a batch")
+            check(h.dispatch(FN_BREAK_BATCH_RESULT, token, [1, 0, 0, 0]) == STATUS_MISSING_CAPABILITY, "protection alone cannot poll a batch")
+            let effects = collect_effects(state, true)
+            check(effects.mines.is_empty() and effects.batch_mines.is_empty(), "no denied mining request")
+            h.end()
+        } else {
+            // A retired native library keeps its host table, but no receipts.
+            for ticket in [1i64, 2i64] {
+                check(h.update_batch(ticket, MineUpdate.Start(3, usize.wrap(ticket))), "start a mining receipt")
+                check(h.update_batch(ticket, MineUpdate.Append(BlockPos {}, 4, String("mined"))), "record a harvest")
+            }
+            check(h.update_batch(3, MineUpdate.Start(3, 65)), "start a two-page receipt")
+            for i in 0..65 {
+                check(h.update_batch(3, MineUpdate.Append(BlockPos { x: i }, i64(i) + 4, String("mined"))), "append a page entry")
+            }
+            let token = h.begin(SCOPE_GLOBAL, false, [])
+            let single = h.dispatch(FN_BREAK_BATCH_RESULT, token, [1, 0, 0, 0])
+            check(single > 0 and h.dispatch(FN_BREAK_BATCH_RESULT, token, [2, 0, 0, 0]) > 0, "completed and partial receipts")
+            // All rows have the same encoded width. The first two pages overlap by 63 rows.
+            let first = h.dispatch(FN_BREAK_BATCH_RESULT, token, [3, 0, 0, 0])
+            check(first > single and first == h.dispatch(FN_BREAK_BATCH_RESULT, token, [3, 1, 0, 0]), "limit each read to 64 outcomes")
+            check(h.dispatch(FN_BREAK_BATCH_RESULT, token, [3, 64, 0, 0]) == single, "read the last outcome alone")
+            h.end()
+            var other = HostBox.new("peer", CAPS_GRANTED | extra, FEATURES_ALL)
+            _ = other.attach(bindings)
+            let peer = other.begin(SCOPE_GLOBAL, false, [])
+            check(other.dispatch(FN_BREAK_BATCH_RESULT, peer, [1, 0, 0, 0]) == STATUS_NOT_FOUND, "a peer with the same grants cannot read this ticket")
+            other.end()
+            check(h.update_batch(0, MineUpdate.Clear), "release the retiring host's receipts")
+            let next = h.begin(SCOPE_GLOBAL, false, [])
+            for ticket in [1u64, 2u64, 3u64] {
+                check(h.dispatch(FN_BREAK_BATCH_RESULT, next, [ticket, 0, 0, 0]) == STATUS_NOT_FOUND, "retained receipt {ticket}")
+            }
+            h.end()
+            // Phase and queue-capacity checks must reject before target parsing or block_get.
+            let miner = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+            let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+            var raw_targets = List<u8>()
+            for _ in 0..40 { raw_targets.push(0u8) }
+            let out_ticket = [0i64]
+            let t_ptr = unsafe { u64(raw_targets.as_ptr().addr()) }
+            let o_ptr = unsafe { u64(out_ticket.as_ptr().addr()) }
+            var phase_b = Bindings.empty(none)
+            phase_b.online = some(Shared([OnlinePlayer {
+                info: PlayerInfo { player: miner, world: world }, name: "Steve", region: 1, mining_origin: 7,
+            }]))
+            phase_b.region = 1
+            phase_b.region_world = world
+            phase_b.region_player = miner
+            _ = h.attach(phase_b)
+            let p_tok = h.begin(SCOPE_REGION, false, [])
+            check(h.dispatch(FN_BREAK_BLOCKS_AS_PLAYER, p_tok, [miner, world, 7, t_ptr, 40, 0, o_ptr]) == STATUS_WRONG_PHASE,
+                "wrong phase must short-circuit before parsing duplicate targets")
+            check(collect_effects(state, true).batch_mines.is_empty(), "wrong phase must not queue work")
+            h.end()
+            phase_b.batch_mining = some((String("probe"), 1usize, 100i64))
+            _ = h.attach(phase_b)
+            let c_tok = h.begin(SCOPE_REGION, false, [])
+            check(h.dispatch(FN_BREAK_BLOCKS_AS_PLAYER, c_tok, [miner, world, 7, t_ptr, 40, 0, o_ptr]) == STATUS_BUDGET_EXCEEDED,
+                "capacity check must short-circuit before parsing duplicate targets")
+            check(collect_effects(state, true).batch_mines.is_empty(), "over-capacity must not queue work")
+            h.end()
+            phase_b.batch_mining = some((String("probe"), 10usize, 100i64))
+            _ = h.attach(phase_b)
+            let b_tok = h.begin(SCOPE_REGION, false, [])
+            check(h.dispatch(FN_BREAK_BLOCKS_AS_PLAYER, b_tok, [miner, world, 7, t_ptr, 40, 0, o_ptr]) == STATUS_BAD_ARGUMENT,
+                "duplicate targets still fail with bad_argument when phase and capacity allow")
+            check(collect_effects(state, true).batch_mines.is_empty(), "invalid targets must not queue work")
             h.end()
         }
     }
@@ -1091,6 +1174,7 @@ fn player_teleports() {
     let other = AbiHandle.make(HANDLE_PLAYER, 3, 1)
     let foreign = AbiHandle.make(HANDLE_PLAYER, 4, 1)
     let removed = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    let dead = AbiHandle.make(HANDLE_PLAYER, 6, 1)
     let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 4 }, Placed { player: 3, dim: 0, x: 100, z: 0, simulation: 4 }]
     var layout = Layout.new()
     _ = layout.update(placed)
@@ -1100,10 +1184,11 @@ fn player_teleports() {
     bindings.region_world = overworld
     bindings.owners = some(Shared(Owners.of_layout(layout, placed)))
     bindings.online = some(Shared([
-        OnlinePlayer { info: PlayerInfo { player: player, world: overworld }, name: "Steve", region: 1 },
+        OnlinePlayer { info: PlayerInfo { player: player, world: overworld }, name: "Steve", region: 1, experience: some(ExperienceStatus { level: 5 }) },
         OnlinePlayer { info: PlayerInfo { player: other.raw, world: overworld, x: 1600.0 }, name: "Alex", region: 2 },
         OnlinePlayer { info: PlayerInfo { player: foreign.raw, world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw }, name: "Sam", region: 1 },
         OnlinePlayer { info: PlayerInfo { player: removed.raw, world: overworld }, name: "Pat", region: 1, removed: true },
+        OnlinePlayer { info: PlayerInfo { player: dead.raw, world: overworld }, name: "Dan", region: 1, waiting_for_respawn: true, experience: some(ExperienceStatus { level: 5 }) },
     ]))
     let spawn = Location { world: overworld, x: 0.5, y: 80.0, z: -3.5, yaw: 90.0f32, pitch: 0.0f32 }
     let place: List<u8> = [0u8; 40]
@@ -1126,6 +1211,8 @@ fn player_teleports() {
     check(host.player_teleport(ctx, other, spawn) == STATUS_OUT_OF_REGION, "target belongs to another region")
     check(host.player_teleport(ctx, removed, spawn) == STATUS_STALE_HANDLE, "removed player cannot move locally")
     check(host.player_teleport(ctx, removed, Location { world: overworld, x: 1600.0 }) == STATUS_STALE_HANDLE, "removed player cannot transfer")
+    check(host.player_teleport(ctx, dead, spawn) == STATUS_STALE_HANDLE, "dead player cannot move locally")
+    check(host.player_teleport_cost(ctx, dead, spawn, 2) == STATUS_STALE_HANDLE, "dead player cannot queue a paid teleport")
     check(host.player_location(ctx, removed, mut at_now) == STATUS_OK and at_now == Location { world: overworld }, "removed player remains online at the original location")
     check(host.player_teleport(ctx, foreign, spawn) == STATUS_OUT_OF_REGION, "same region number in a different source world")
     check(host.player_teleport(ctx, AbiHandle.make(HANDLE_PLAYER, 77, 1), spawn) == STATUS_STALE_HANDLE, "missing player")
@@ -1153,6 +1240,11 @@ fn player_teleports() {
     check(host.player_teleport(later, steve, far) == STATUS_OK and host.player_teleport(later, steve, nether) == STATUS_OK, "remote moves accepted")
     check(host.player_location(later, steve, mut at_now) == STATUS_OK and at_now == Location { world: overworld }, "neither faults nor pending transfers move the player")
     check(collect_effects(state, true).players == [PlayerChange.Handoff(player, far), PlayerChange.Handoff(player, nether)], "deferred transfers in order")
+    h.end()
+    let priced_state = h.attach(bindings, 7)
+    let priced = h.begin(SCOPE_REGION, false, [])
+    check(host.player_teleport_cost(priced, steve, spawn, 2) == STATUS_OK and host.player_teleport_cost(priced, steve, far, 2) == STATUS_OK, "paid moves accepted")
+    check(collect_effects(priced_state, true).players == [PlayerChange.TeleportCost(player, spawn, 7, 2), PlayerChange.HandoffCost(player, far, 7, 2)], "paid teleports capture reload epoch at enqueue time")
     h.end()
 }
 
@@ -3665,6 +3757,13 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     host.new_tick()
     let after_panic = host.call(demo, String("kind1"), SCOPE_REGION, Budget.Tick, 1, 1, [])
     check(after_panic.status == some(1), "it still answers after a panic: {after_panic.status} {after_panic.micros} {host.plugins[demo].enabled} {if let f = after_panic.fault { f.message.copy() } else { String() }}")
+    // A fault must not discard another plugin's work in the same tick.
+    let needs = host.find(String("needs_demo"))!
+    let extra = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
+    for owner in [demo, needs] {
+        let epoch = host.plugins[owner].reload_epoch
+        host.ready_mines.push((owner, epoch, extra))
+    }
     var disabled = false
     for _ in 0..3 {
         host.new_tick()
@@ -3674,6 +3773,8 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
         }
     }
     check(disabled and not host.plugins[demo].enabled, "the fifth fault in 60 s disables it")
+    check(host.ready_mines.len() == 1 and host.ready_mines[0].0 == needs, "only the disabled owner's work is discarded")
+    host.ready_mines.clear()
     check(host.call(demo, String("kind1"), SCOPE_REGION, Budget.Tick, 1, 1, []).status == none, "a disabled plugin isn't called")
     var alerts = 0
     for n in host.take_notices() {
@@ -3690,7 +3791,6 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
         }
     }
     check(reports == 2, "two reports, for the runaway and the panic: {reports}")
-    let needs = host.find(String("needs_demo"))!
     check(host.call(needs, String("x"), SCOPE_REGION, Budget.Tick, 0, 0, []).status == some(0), "another plugin goes on")
 
     // The same sources are cached: built again, nothing is.

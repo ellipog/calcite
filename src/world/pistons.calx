@@ -28,6 +28,65 @@ import worldgen.survive.{Env, facing_of}
 /// `PistonStructureResolver.MAX_PUSH_DEPTH`: the most blocks a piston moves.
 pub const MAX_PUSH: usize = 12
 
+/// What a piston's move would change, for the plugins' `piston_move` check before any of it is
+/// done (CAL-2537): the blocks it moves, those it breaks, and every position it writes, the
+/// piston's own and its head's included, once each in the order found.
+pub struct PistonPlan {
+    pub moved: List<BlockPos>
+    pub destroyed: List<BlockPos>
+    pub affected: List<BlockPos>
+}
+
+impl PistonPlan {
+    fn affects(self, p: BlockPos) -> bool {
+        for q in self.affected {
+            if same(q, p) { return true }
+        }
+        return false
+    }
+
+    fn affect(mut self, p: BlockPos) {
+        if not self.affects(p) { self.affected.push(p) }
+    }
+
+    // Whether every position `done` writes is one this plan names.
+    fn covers(self, done: PistonPlan) -> bool {
+        for p in done.affected {
+            if not self.affects(p) { return false }
+        }
+        return true
+    }
+}
+
+// Whether the block at `p` is one another piston is still pushing out, facing `facing`, which a
+// sticky piston going back in finishes in its place.
+fn pushed_out<L: BlockAccess + BlockLevel>(f: Facts, level: L, p: BlockPos, facing: i32) -> bool ! Thrown {
+    if f.block(try level.state(f, p.x, p.y, p.z)) != f.ids.moving_piston { return false }
+    let m = level.moving_piston(p.x, p.y, p.z) else return false
+    return m.facing == facing and m.extending
+}
+
+// The plan for the piston at `pos` facing `facing`: itself, its head's position, and what
+// `planned` moves, from and to, and breaks. A piston going back in with nothing to pull has only
+// the first two.
+fn piston_plan(pos: BlockPos, facing: i32, planned: Moves?) -> PistonPlan {
+    var plan = PistonPlan { moved: List<BlockPos>(), destroyed: List<BlockPos>(), affected: List<BlockPos>() }
+    plan.affect(pos)
+    plan.affect(offset(pos, facing, 1))
+    if let r = planned {
+        for p in r.to_push {
+            plan.moved.push(p)
+            plan.affect(p)
+            plan.affect(offset(p, r.push, 1))
+        }
+        for p in r.to_destroy {
+            plan.destroyed.push(p)
+            plan.affect(p)
+        }
+    }
+    return plan
+}
+
 /// `PistonBaseBlock.checkIfExtend`: the piston `state` at `x`, `y`, `z`, powered and in, keeps
 /// the block event to move out, 0, if what's in front can move; unpowered and out, it keeps the
 /// one to move back in: 1, or 2 where what's two in front is still being pushed out by another
@@ -74,7 +133,7 @@ pub fn check_if_extend<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, stat
 /// another's still going out, which it finishes instead; else the head's taken away, with flags
 /// 3; and its sound and `BLOCK_DEACTIVATE` of the moving piston. Each event is made by nothing,
 /// `Context.of(state)` (CAL-703).
-pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockPos, bool, List<BlockPos>) -> bool>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, b0: i32, b1: i32, listening: bool, cancel: F) -> bool ! Thrown {
+pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockPos, bool, PistonPlan) -> bool>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, b0: i32, b1: i32, listening: bool, cancel: F) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     let facing = try facing_of(f, state)
     let out = try f.with_bool(state, "extended", true)
@@ -89,6 +148,7 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
     let sticky = f.block(state) == f.ids.sticky_piston
     let pos = BlockPos { x: x, y: y, z: z }
     var planned: Moves? = none
+    var asked: PistonPlan? = none
     if listening and (b0 == 0 or b0 == 1 or b0 == 2) {
         if b0 == 0 {
             let found = try resolve(f, level, x, y, z, facing, true)
@@ -107,8 +167,13 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
                 planned = try resolve(f, level, x, y, z, facing, false, if removed { some(head) } else { none })
             }
         }
-        let blocks = if let r = planned { r.to_push.copy() } else { List<BlockPos>() }
-        if cancel(pos, b0 == 0, blocks) { return false }
+        var plan = piston_plan(pos, facing, planned)
+        // Going back in, a sticky piston finishes what another is still pushing out two in front,
+        // which sets it there.
+        let ahead = offset(pos, facing, 2)
+        if sticky and b0 != 0 and try pushed_out(f, level, ahead, facing) { plan.affect(ahead) }
+        if cancel(pos, b0 == 0, plan.copy()) { return false }
+        asked = some(plan)
     }
     if b0 == 0 {
         if not try move_blocks(e, mut level, x, y, z, facing, true, sticky, planned) {
@@ -152,7 +217,21 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
         }
         if not finished {
             if b0 == 1 and can_pull(f, level, there, BlockPos { x: tx, y: ty, z: tz }, facing) {
-                _ = try move_blocks(e, mut level, x, y, z, facing, false, sticky, none)
+                if let plan = asked {
+                    // What it pulls is found again, as the piston's own change and its neighbours'
+                    // may have moved it, its head taken as gone; where that would write a position
+                    // the check wasn't told of, only the head goes (CAL-2537).
+                    let head = BlockPos { x: hx, y: hy, z: hz }
+                    let pulled = if f.block(try level.state(f, hx, hy, hz)) == f.ids.piston_head { some(head) } else { none }
+                    let found = try resolve(f, level, x, y, z, facing, false, pulled)
+                    if plan.covers(piston_plan(pos, facing, found.copy())) {
+                        _ = try move_blocks(e, mut level, x, y, z, facing, false, sticky, found)
+                    } else {
+                        _ = try remove_block(f, mut level, hx, hy, hz)
+                    }
+                } else {
+                    _ = try move_blocks(e, mut level, x, y, z, facing, false, sticky, none)
+                }
             } else {
                 _ = try remove_block(f, mut level, hx, hy, hz)
             }

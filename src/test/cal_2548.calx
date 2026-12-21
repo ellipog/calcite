@@ -1,0 +1,267 @@
+module test.cal_2548
+
+// CAL-2548: what may change a mob's reach mid-tick past what vanilla can unseals the owners it
+// may reach (CAL-2305). Two regions 720 blocks apart stay sealed through vanilla's strongest
+// Speed potions and clouds, armour, a totem and Slowness VI. Phase by phase, each with nothing
+// but the quiet mobs left from the one before, a splash potion of Speed III, and a lingering
+// potion, a cloud and a tipped arrow of Speed 101, unseal the other owner; so do a zombie putting
+// on boots of movement speed 5000 or picking them up, from the tick its boots count; a zombie
+// holding a totem that gives Speed 101; a fox holding chorus fruit that teleports 1000; a pig with
+// Speed 101 hidden under Speed I; a pig of speed 150 slowed by Slowness VI; and a totem on the
+// ground that teleports whoever it saves 1000, as a mob may pick it up. An enchantment whose effects
+// aren't exactly as vanilla ships them, a knockback, explosion, impulse, movement speed or
+// trident acceleration of another size, seals nothing; one restated as vanilla ships it, or
+// changed where it can't reach, still does. The skipping run sends the same raw play bytes and
+// keeps the same entity state as a run with CALCITE_FREEZE_ALL and the 4-worker run, its
+// entities checked each tick.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped, with_enchantment_effect}
+import world.enchanting.{enchanting_of}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The knockback enchantment's knockback, as vanilla ships it.
+const KNOCKBACK: str = #"[{effect:{type:"minecraft:add",value:{base:1.0f,per_level_above_first:1.0f,type:"minecraft:linear"}}}]"#
+
+// Whether the enchantments of `v` with the effect component `key` of `name` set to `snbt` read
+// as reaching farther than vanilla's.
+fn far_with(v: Vanilla, name: str, key: str, snbt: str) -> bool {
+    let changed = with_enchantment_effect(v, name, key, snbt)
+    return enchanting_of(changed.registries.value).far_effects
+}
+
+fn check_enchanting(v: Vanilla) {
+    check(not enchanting_of(v.registries.value).far_effects, String("vanilla's enchantments read as reaching far"))
+    check(not far_with(v, "minecraft:knockback", "minecraft:knockback", KNOCKBACK), String("knockback restated as vanilla ships it read as reaching far"))
+    check(not far_with(v, "minecraft:sharpness", "minecraft:damage", #"[{effect:{type:"minecraft:add",value:{base:50.0f,per_level_above_first:50.0f,type:"minecraft:linear"}}}]"#), String("sharpness of damage 50 a level read as reaching far"))
+    let changed: List<(str, str, str, str)> = [
+        ("minecraft:knockback", "minecraft:knockback", #"[{effect:{type:"minecraft:add",value:{base:1.0f,per_level_above_first:1000.0f,type:"minecraft:linear"}}}]"#, "knockback 1000 a level"),
+        ("minecraft:punch", "minecraft:knockback", #"[{effect:{type:"minecraft:add",value:{base:50.0f,per_level_above_first:1.0f,type:"minecraft:linear"}}}]"#, "punch of knockback 50"),
+        ("minecraft:wind_burst", "minecraft:post_attack", ##"[{affected:"attacker",effect:{block_interaction:"trigger",immune_blocks:"#minecraft:blocks_wind_charge_explosions",knockback_multiplier:{fallback:{base:1.5f,per_level_above_first:0.35f,type:"minecraft:linear"},type:"minecraft:lookup",values:[1.2f,1.75f,2.2f]},large_particle:{type:"minecraft:gust_emitter_large"},radius:40.0f,small_particle:{type:"minecraft:gust_emitter_small"},sound:"minecraft:entity.wind_charge.wind_burst",type:"minecraft:explode"},enchanted:"attacker",requirements:{entity:"direct_attacker",predicate:{"minecraft:flags":{is_flying:0b},"minecraft:movement":{fall_distance:{min:1.5d}}},type:"minecraft:entity_properties"}}]"##, "wind burst of radius 40"),
+        ("minecraft:lunge", "minecraft:post_piercing_attack", #"[{effect:{coordinate_scale:[1.0d,0.0d,1.0d],direction:[0.0d,0.0d,1.0d],magnitude:{base:50.0f,per_level_above_first:50.0f,type:"minecraft:linear"},type:"minecraft:apply_impulse"}}]"#, "lunge of impulse 50 a level"),
+        ("minecraft:soul_speed", "minecraft:location_changed", #"[{effect:{amount:{base:0.0405f,per_level_above_first:1.0f,type:"minecraft:linear"},attribute:"minecraft:movement_speed",id:"minecraft:enchantment.soul_speed",operation:"add_value",type:"minecraft:attribute"}}]"#, "soul speed of movement speed 1 a level"),
+        ("minecraft:loyalty", "minecraft:trident_return_acceleration", #"[{effect:{type:"minecraft:add",value:{base:1.0f,per_level_above_first:100.0f,type:"minecraft:linear"}}}]"#, "loyalty of acceleration 100 a level"),
+        ("minecraft:swift_sneak", "minecraft:attributes", #"[{amount:{base:0.15f,per_level_above_first:0.15f,type:"minecraft:linear"},attribute:"minecraft:movement_speed",id:"minecraft:enchantment.swift_sneak",operation:"add_value"}]"#, "swift sneak of movement speed"),
+        ("minecraft:sharpness", "minecraft:knockback", KNOCKBACK, "sharpness with knockback"),
+    ]
+    for (name, key, snbt, what) in changed {
+        check(far_with(v, name, key, snbt), "{what} didn't read as reaching far")
+    }
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+    // Each phase's name, then for each of its ticks whether the owners the West and East players
+    // are homed in were sealed: "W" or "-", then "E" or "-".
+    marks: List<String>
+}
+
+// The players' IDs and what the phases saw so far.
+struct Seen {
+    west: i32
+    east: i32
+    marks: List<String> = List<String>()
+}
+
+// The phases, in the order `run_split` runs them, by their place in `Run.marks`.
+const QUIET: usize = 0
+const VANILLA: usize = 1
+const SPLASH: usize = 2
+const LINGERING: usize = 3
+const CLOUD: usize = 4
+const ARROW: usize = 5
+const WORN: usize = 6
+const PICKUP: usize = 7
+const HELD: usize = 8
+const TELEPORT: usize = 9
+const HIDDEN: usize = 10
+const SLOWED: usize = 11
+const DROPPED: usize = 12
+
+// Runs `commands` at once, then `ticks` ticks, marking after each which players' owners were
+// sealed; then kills what it tagged "p" and every cloud, and lets them go.
+fn phase(rig: mut Rig, seen: mut Seen, name: str, commands: List<String>, ticks: i32) {
+    for c in commands {
+        rig.console(c.copy())
+    }
+    var line = String(name)
+    for _ in 0..ticks {
+        rig.tick_n(1)
+        let w = if rig.server.mob_home_sealed(0, seen.west) { "W" } else { "-" }
+        let e = if rig.server.mob_home_sealed(0, seen.east) { "E" } else { "-" }
+        line = "{line} {w}{e}"
+    }
+    seen.marks.push(line)
+    rig.console(String("kill @e[tag=p]"))
+    rig.console(String("kill @e[type=minecraft:area_effect_cloud]"))
+    rig.tick_n(25)
+}
+
+// Two creative players 720 blocks apart at night, each with quiet mobs around them, then the
+// phases up to `upto`. "freeze_all" keeps every cut copy.
+fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2548-{mode}-{threads}-{upto}", "West", true, some(100))
+    var rig = made
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    let west = rig.clients[west_at].id
+    let east = rig.clients[east_at].id
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    var seen = Seen { west: west, east: east }
+
+    let base: List<String> = ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6 \{Tags:[\"w_cow\"]\}", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6 \{Tags:[\"e_cow\"]\}", "summon sheep 726 -60 2"]
+    phase(mut rig, mut seen, "quiet", base, 6)
+    // A Speed 101 effect, as potion contents and effect lists write it.
+    let speed = #"{id:"minecraft:speed",amplifier:100b,duration:200}"#
+    let boots = #"{id:"minecraft:leather_boots",count:1,components:{"minecraft:attribute_modifiers":[{type:"minecraft:movement_speed",id:"cal2548:boots",amount:5000.0d,operation:"add_value",slot:"feet"}]}}"#
+    if upto > QUIET {
+        phase(mut rig, mut seen, "vanilla", [
+            String(#"summon splash_potion 20 -59 -20 {Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:strong_swiftness",custom_effects:[{id:"minecraft:speed",amplifier:1b,duration:200}]}}},Tags:["p"]}"#),
+            String(#"summon area_effect_cloud 24 -60 -24 {potion_contents:{potion:"minecraft:strong_swiftness"},Radius:3.0f,Duration:200,Tags:["p"]}"#),
+            String(#"summon zombie 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{feet:{id:"minecraft:iron_boots",count:1},offhand:{id:"minecraft:totem_of_undying",count:1}},Tags:["p"]}"#),
+            String(#"summon pig 14 -60 -18 {NoAI:1b,Tags:["p","slow"]}"#),
+            String("effect give @e[tag=slow] minecraft:slowness 10 5 true"),
+        ], 4)
+    }
+    if upto > VANILLA {
+        phase(mut rig, mut seen, "splash", [String(#"summon splash_potion 20 -59 -20 {Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{custom_effects:[{id:"minecraft:speed",amplifier:2b,duration:200}]}}},Tags:["p"]}"#)], 4)
+    }
+    if upto > SPLASH {
+        phase(mut rig, mut seen, "lingering", [#"summon lingering_potion 20 -59 -20 {Item:{id:"minecraft:lingering_potion",count:1,components:{"minecraft:potion_contents":{custom_effects:[#{speed}]}}},Tags:["p"]}"#], 4)
+    }
+    if upto > LINGERING {
+        phase(mut rig, mut seen, "cloud", [#"summon area_effect_cloud 24 -60 -24 {potion_contents:{custom_effects:[#{speed}]},Radius:3.0f,Duration:200,Tags:["p"]}"#], 4)
+    }
+    if upto > CLOUD {
+        phase(mut rig, mut seen, "arrow", [#"summon arrow 20 -58 -24 {Motion:[0.5,0.0,0.0],item:{id:"minecraft:tipped_arrow",count:1,components:{"minecraft:potion_contents":{custom_effects:[#{speed}]}}},Tags:["p"]}"#], 4)
+    }
+    if upto > ARROW {
+        phase(mut rig, mut seen, "worn", [#"summon zombie 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{feet:#{boots}},Tags:["p"]}"#], 4)
+    }
+    if upto > WORN {
+        phase(mut rig, mut seen, "pickup", [String(#"summon zombie 14 -60 -18 {NoAI:1b,PersistenceRequired:1b,CanPickUpLoot:1b,Tags:["p"]}"#), #"summon item 14 -60 -18 {Item:#{boots},PickupDelay:0s,Tags:["p"]}"#], 4)
+    }
+    if upto > PICKUP {
+        phase(mut rig, mut seen, "held", [#"summon zombie 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{offhand:{id:"minecraft:totem_of_undying",count:1,components:{"minecraft:death_protection":{death_effects:[{type:"minecraft:apply_effects",effects:[#{speed}]}]}}}},Tags:["p"]}"#], 4)
+    }
+    if upto > HELD {
+        phase(mut rig, mut seen, "teleport", [String(#"summon fox 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:chorus_fruit",count:1,components:{"minecraft:consumable":{on_consume_effects:[{type:"minecraft:teleport_randomly",diameter:2000.0f}]}}}},Tags:["p"]}"#)], 4)
+    }
+    if upto > TELEPORT {
+        phase(mut rig, mut seen, "hidden", [String(#"summon pig 14 -60 -18 {NoAI:1b,active_effects:[{id:"minecraft:speed",amplifier:0b,duration:200,hidden_effect:{amplifier:100b,duration:400}}],Tags:["p"]}"#)], 4)
+    }
+    if upto > HIDDEN {
+        phase(mut rig, mut seen, "slowed", [String(#"summon pig 14 -60 -18 {NoAI:1b,attributes:[{id:"minecraft:movement_speed",base:150.0d}],Tags:["p","slow"]}"#), String("effect give @e[tag=slow] minecraft:slowness 10 5 true")], 4)
+    }
+    if upto > SLOWED {
+        phase(mut rig, mut seen, "dropped", [String(#"summon item 14 -60 -18 {Item:{id:"minecraft:totem_of_undying",count:1,components:{"minecraft:death_protection":{death_effects:[{type:"minecraft:teleport_randomly",diameter:2000.0f}]}}},PickupDelay:32767s,Tags:["p"]}"#)], 4)
+    }
+
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2548 test never split into two mob waves"))
+    let state = "{answer(mut rig, "data get entity @e[tag=w_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=w_cow,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_cow,limit=1] Pos")}"
+    let skips = rig.server.mob_skips(0).0
+    let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { west: w_bytes, east: e_bytes, state: state, skips: skips, marks: seen.marks }
+}
+
+// Phase `at`'s marks, without its name.
+fn ticks_of(r: Run, at: usize) -> List<String> {
+    var out = List<String>()
+    let parts = r.marks[at].split(" ")
+    for j in 1..parts.len() {
+        out.push(parts[j].copy())
+    }
+    return out
+}
+
+fn every_tick(r: Run, at: usize, want: str, what: str) {
+    for m in ticks_of(r, at) {
+        check(m == want, "{what}: {r.marks[at]}, want {want} each tick")
+    }
+}
+
+fn first_tick(r: Run, at: usize, want: str, what: str) {
+    let marks = ticks_of(r, at)
+    check(marks[0] == want, "{what}: {r.marks[at]}, want {want} first")
+}
+
+// Where two clients' play packets first differ: its place and each one's ID and size.
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    let left = if i < a.len() { "ID {a[i].0}, {a[i].1.len()} bytes" } else { String("none") }
+    let right = if i < b.len() { "ID {b[i].0}, {b[i].1.len()} bytes" } else { String("none") }
+    return "first at packet {i} ({left} vs {right})"
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west)}")
+    check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east)}")
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    check_enchanting(v)
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let all = DROPPED + 1
+    let skip1 = run_split(v, rsa, 1usize, "skip", all)
+    let skip4 = run_split(v, rsa, 4usize, "skip", all)
+    let full1 = run_split(v, rsa, 1usize, "freeze_all", all)
+    // A pack's knockback of 1000 a level, which no seal bounds.
+    let far = run_split(with_enchantment_effect(v, "minecraft:knockback", "minecraft:knockback", #"[{effect:{type:"minecraft:add",value:{base:1.0f,per_level_above_first:1000.0f,type:"minecraft:linear"}}}]"#), rsa, 1usize, "skip", QUIET + 1)
+    set_workers(original)
+
+    check(not skip1.west.is_empty() and not skip1.east.is_empty(), String("clients received no play packets"))
+    check(skip1.skips > 0u64 and skip4.skips == skip1.skips, "skipping runs kept every cut copy or differed: {skip1.skips} vs {skip4.skips}")
+    check(full1.skips == 0u64 and far.skips == 0u64, "CALCITE_FREEZE_ALL or a far knockback skipped: {full1.skips}, {far.skips}")
+    every_tick(skip1, QUIET, "WE", "the quiet regions weren't both sealed")
+    every_tick(skip1, VANILLA, "WE", "vanilla's Speed II potion and cloud, armour, totem and Slowness VI")
+    first_tick(skip1, SPLASH, "W-", "a West splash potion of Speed III")
+    first_tick(skip1, LINGERING, "W-", "a West lingering potion of Speed 101")
+    every_tick(skip1, CLOUD, "W-", "a West cloud of Speed 101")
+    first_tick(skip1, ARROW, "W-", "a West tipped arrow of Speed 101")
+    every_tick(skip1, WORN, "W-", "a West zombie putting on boots of movement speed 5000")
+    let picked = ticks_of(skip1, PICKUP)
+    for j in 0..picked.len() {
+        let want = if j == 0 { "WE" } else { "W-" }
+        check(picked[j] == want, "a West zombie picking up boots of movement speed 5000 unsealed East before or after they count: {skip1.marks[PICKUP]}")
+    }
+    every_tick(skip1, HELD, "W-", "a West zombie holding a totem of Speed 101")
+    every_tick(skip1, TELEPORT, "W-", "a West fox holding chorus fruit that teleports 1000")
+    every_tick(skip1, HIDDEN, "W-", "a West pig with Speed 101 hidden under Speed I")
+    every_tick(skip1, SLOWED, "W-", "a West pig of speed 150 slowed by Slowness VI")
+    every_tick(skip1, DROPPED, "W-", "a West totem on the ground that teleports whoever it saves 1000")
+    every_tick(far, QUIET, "--", "a pack's knockback of 1000 a level")
+    check(skip1.marks == skip4.marks, "1 and 4 workers sealed differently: {skip1.marks} vs {skip4.marks}")
+    for i in 0..full1.marks.len() {
+        every_tick(full1, i, "--", "CALCITE_FREEZE_ALL sealed an owner")
+    }
+    check_same(skip1, full1, "skip vs CALCITE_FREEZE_ALL (1 worker)")
+    check_same(skip1, skip4, "skip 1 worker vs 4 workers")
+    println("cal_2548: {skip1.skips} lent mobs kept no cut copy; marks {skip1.marks}; West {skip1.west.len()} and East {skip1.east.len()} packets identical (skip 1w vs 4w vs freeze-all); a far knockback sealed nothing")
+    println("ok")
+}

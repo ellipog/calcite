@@ -19,9 +19,11 @@ import server.play.{block_states}
 import storage.chunk.{ChunkFormat}
 import world.pos.{ChunkPos}
 import worldgen.facts.{NORTH}
-import worldgen.generator.{GenSetup, Worker}
+import worldgen.generator.{GenSetup, Made, Worker}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{PieceData, read_structures, start_of_tag}
+import worldgen.pieces.{Piece, PieceData, Start, read_structures, start_of_tag}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
 
 fn check(cond: bool, what: String) {
     if not cond {
@@ -144,6 +146,12 @@ fn chunk_starts(format: ChunkFormat) {
     }
     said.sort()
     check(said.join("|") == "Unknown structure piece id: minecraft:nope|Unknown stucture id: nope", "the starts said {said}")
+    let keyed = tag(#"{starts:{"minecraft:mineshaft":{ChunkX:3,ChunkZ:4,references:0,Children:[{id:"minecraft:msroom",BB:[I;48,10,64,55,14,71],GD:0,O:-1,MST:0,Entrances:[]}]}},References:{}}"#)
+    let roundtrip = read_structures(format, keyed, pos, mut checks, mut logs)!
+    let Tag.Compound(root) = roundtrip else panic("missing structures")
+    let Tag.Compound(by_id) = root["starts"] else panic("missing starts")
+    let Tag.Compound(start) = by_id["minecraft:mineshaft"] else panic("lost keyed start")
+    check(not start.contains("id"), "keyed start gained a redundant id")
     let broken = tag(#"{starts:{"minecraft:mineshaft":{id:"Bad Id",Children:[]}},References:{}}"#)
     let thrown = match read_structures(format, broken, pos, mut checks, mut logs) {
         ok(_) => String("read"),
@@ -194,6 +202,103 @@ fn with_templates(format: ChunkFormat, worker: mut Worker) {
     println("with templates: boxes from the elements and templates, a monument made again")
 }
 
+fn run_starts(s: mut Scheduler, worker: mut Worker, x: i32, z: i32, saved_at: Tag?) -> Tag {
+    s.want_starts(x, z)
+    while s.starts_tag(x, z, false) == none {
+        if let spot = s.next_peek() {
+            let (px, pz) = spot
+            if px == x and pz == z {
+                s.peeked_with(px, pz, Saved.Nothing, saved_at.copy())
+            } else {
+                s.peeked(px, pz, Saved.Nothing)
+            }
+            continue
+        }
+        let job = s.next() else panic("no job while waiting for starts at {x}, {z}")
+        s.take(worker.run(job))
+    }
+    return s.starts_tag(x, z, false) ?? panic("missing starts at {x}, {z}")
+}
+
+fn scheduler_jigsaw_boxes(data: Data, setup: GenSetup, worker: mut Worker) {
+    let x = 6
+    let z = 12
+    let key = chunk_key(x, z)
+    // 26.4 omitted-"id" format with an expanded jigsaw box, a template piece, and an empty start.
+    let saved_starts = text_tag("\{\"minecraft:village_plains\":\{ChunkX:6,ChunkZ:12,references:0,Children:[\{id:\"minecraft:jigsaw\",BB:[I;100,64,200,108,140,208],O:0,GD:0,PosX:100,PosY:64,PosZ:200,ground_level_delta:1,pool_element:{HOUSE},rotation:\"NONE\",junctions:[]\}]\},\"minecraft:igloo\":\{ChunkX:6,ChunkZ:12,references:0,Children:[\{id:\"minecraft:iglu\",BB:[I;10,60,10,16,64,17],O:0,GD:0,TPX:10,TPY:90,TPZ:10,Template:\"minecraft:igloo/top\",Rot:\"NONE\"\}]\},\"minecraft:mineshaft\":\{ChunkX:6,ChunkZ:12,references:0,Children:[]\}\}")
+
+    // 1. Disk-loaded `minecraft:structure_starts` chunk must recompute jigsaw boxes.
+    var disk_s = scheduler_for(data.copy(), setup.copy())!
+    let disk_got = run_starts(mut disk_s, mut worker, x, z, some(saved_starts.copy()))
+    let disk_house = saved_box(children(disk_got, "minecraft:village_plains")[0])
+    check(disk_house[4] < 140 and disk_house[4] > 64, "disk-loaded jigsaw box was not recomputed: {disk_house}")
+    let disk_igloo = saved_box(children(disk_got, "minecraft:igloo")[0])
+    check(disk_igloo[1] == 90, "disk-loaded igloo box was not recomputed: {disk_igloo}")
+
+    // 2. Genuinely parked chunk (`parked_starts` -> `renewed`) preserves expanded jigsaw boxes
+    //    while recomputing non-jigsaw template boxes and leaving empty `pieces` alone.
+    var s1 = scheduler_for(data.copy(), setup.copy())!
+    _ = run_starts(mut s1, mut worker, x, z, none)
+    _ = s1.starts_tag(x, z, true)
+    let parked = s1.parked_starts()
+    check(parked.len() == 1 and s1.parked_start_keys.contains(key), "parked_starts did not record parked start key")
+    var s2 = s1.renewed()
+    check(s2.parked_start_keys.contains(key), "renewed did not carry parked_start_keys")
+    let parked_got = run_starts(mut s2, mut worker, x, z, some(saved_starts.copy()))
+    check(not s2.parked_start_keys.contains(key), "parked_start_keys was not cleared after Made.Starts")
+    let parked_house = saved_box(children(parked_got, "minecraft:village_plains")[0])
+    check(parked_house[4] == 140, "parked jigsaw expanded box was lost: {parked_house}")
+    let parked_igloo = saved_box(children(parked_got, "minecraft:igloo")[0])
+    check(parked_igloo[1] == 90, "parked igloo box was not recomputed: {parked_igloo}")
+    check(children(parked_got, "minecraft:mineshaft").is_empty(), "empty parked start was not kept empty")
+
+    // 3. Adversarial `Made.Starts` with empty `pieces`, extra unmatched jigsaw start past
+    //    `parked.len()`, and out-of-order match by `id` (no positional/unchecked indexing).
+    let only_village = text_tag("\{\"minecraft:village_plains\":\{ChunkX:6,ChunkZ:12,references:0,Children:[\{id:\"minecraft:jigsaw\",BB:[I;100,64,200,108,140,208],O:0,GD:0,PosX:100,PosY:64,PosZ:200,ground_level_delta:1,pool_element:{HOUSE},rotation:\"NONE\",junctions:[]\}]\}\}")
+    var s3 = scheduler_for(data.copy(), setup.copy())!
+    s3.parked_start_keys.insert(key)
+    s3.want_starts(x, z)
+    while s3.starts_tag(x, z, false) == none {
+        if let spot = s3.next_peek() {
+            let (px, pz) = spot
+            if px == x and pz == z {
+                s3.peeked_with(px, pz, Saved.Nothing, some(only_village.copy()))
+            } else {
+                s3.peeked(px, pz, Saved.Nothing)
+            }
+            continue
+        }
+        let job = s3.next() else panic("no job for adversarial Made.Starts test")
+        let made = worker.run(job)
+        match made {
+            Made.Starts(bx, bz, lists, problems, rebuilt) => {
+                var tweaked = List<(i64, List<Start>)>()
+                for (rk, rlist) in rebuilt {
+                    if rk == key {
+                        check(rlist.len() == 1, "expected 1 rebuilt start, got {rlist.len()}")
+                        let rebuilt_village = rlist[0].copy()
+                        var extra_desert = rebuilt_village.copy()
+                        extra_desert.id = String("minecraft:village_desert")
+                        let empty_mine = Start { id: String("minecraft:mineshaft"), chunk_x: x, chunk_z: z, references: 0, pieces: List<Piece>() }
+                        tweaked.push((rk, [empty_mine, extra_desert, rebuilt_village]))
+                    } else {
+                        tweaked.push((rk, rlist.copy()))
+                    }
+                }
+                s3.take(Made.Starts(bx, bz, lists, problems, tweaked))
+            },
+            other => s3.take(other),
+        }
+    }
+    let adv_got = s3.starts_tag(x, z, false) ?? panic("missing adversarial starts")
+    let adv_plains = saved_box(children(adv_got, "minecraft:village_plains")[0])
+    check(adv_plains[4] == 140, "id-matched parked jigsaw box was not preserved: {adv_plains}")
+    let adv_desert = saved_box(children(adv_got, "minecraft:village_desert")[0])
+    check(adv_desert[4] < 140 and adv_desert[4] > 64, "unmatched jigsaw start should keep rebuilt box: {adv_desert}")
+    check(children(adv_got, "minecraft:mineshaft").is_empty(), "empty start in Made.Starts was overwritten vacuously")
+    println("scheduler jigsaw boxes: disk recomputes, parked preserves by id, empty pieces guarded")
+}
+
 pub fn main() {
     piece_types()
     jigsaw_elements()
@@ -217,7 +322,8 @@ pub fn main() {
     let table = block_states(loaded.registries)!
     let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
     let setup = GenSetup { settings: String("minecraft:overworld"), blocks: loaded.registries.builtin[b].copy(), fluids: loaded.registries.builtin[f].copy(), biomes: loaded.registries.synced[bi].copy(), table: table, uncarvable: uncarvable, seed: 20261207 }
-    var worker = Worker.new(data, setup)!
+    var worker = Worker.new(data.copy(), setup.copy())!
     with_templates(format, mut worker)
+    scheduler_jigsaw_boxes(data, setup, mut worker)
     println("ok")
 }

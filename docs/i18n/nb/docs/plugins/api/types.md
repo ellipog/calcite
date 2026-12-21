@@ -79,6 +79,27 @@ Vanillas høydekarttyper.
 | `motion_blocking` | 4 | Høyeste blokk som hindrer bevegelse eller inneholder væske. |
 | `motion_blocking_no_leaves` | 5 | Som `motion_blocking`, men uten løv. |
 
+### BlockMirror
+
+Retningen et utvalg blokker speilvendes i før det roteres.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Ingen speilvending. |
+| `left_right` | 1 | Snu Z-aksen slik at nord og sør bytter plass. |
+| `front_back` | 2 | Snu X-aksen slik at øst og vest bytter plass. |
+
+### BlockRotation
+
+Rotasjonen rundt Y-aksen sett ovenfra.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Ingen rotasjon. |
+| `clockwise_90` | 1 | Roter 90° med klokken, fra nord til øst. |
+| `clockwise_180` | 2 | Roter 180°. |
+| `counterclockwise_90` | 3 | Roter 90° mot klokken, fra nord til vest. |
+
 ### BlockUpdate
 
 Hvordan en blokkendring utføres, med samme flagg som vanillas `setBlock`. Vanlig verdi er `neighbors` pluss `clients`. Et sett med bitflagg.
@@ -972,3 +993,13 @@ Spillerens matnivå og metning. 8 byte, justert til 4 byte.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Matnivå fra 0 til 20. |
 | `saturation` | `f32` | 4 | Metning fra 0 til og med matnivået. |
+
+### ExperienceStatus
+
+Spillerens erfaring ved starten av tilbakekallet. 12 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | Nåværende nivå. |
+| `progress` | `f32` | 4 | Andelen av erfaringsmåleren som er fylt på vei mot neste nivå. |
+| `total` | `i32` | 8 | Den lagrede telleren `XpTotal`, uavhengig av nivå og fremdrift. |

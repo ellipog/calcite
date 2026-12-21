@@ -29,9 +29,11 @@ module plugin.loader
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK_CHECK}
+import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
+import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
@@ -48,10 +50,11 @@ import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
-import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, WorldgenCall, WorldgenContinuation}
+import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
@@ -62,15 +65,16 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, MineRequest, WorldChange}
+import plugin.host.{BanChange, MineRequest, MineUpdate, WorldChange}
+import plugin.restore.{RestoreRequest}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
-import plugin.clocks.{ClockTape, call_begin, call_end, gate}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
+import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -456,6 +460,11 @@ pub struct Plugin {
     pool: TerrainPool? = none
     // A WASM provider's stores on the chunk workers, made with its first terrain plan.
     wasm_stores: WasmStores? = none
+    // Where its `mob_ai` `sense` calls run ahead on the workers, kept from tick to tick
+    // (CAL-1801).
+    ahead: List<AheadLane> = []
+    /// Its `sense` calls that took what they came to running ahead (CAL-1801).
+    pub ahead_taken: u64 = 0
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
@@ -465,6 +474,258 @@ impl Plugin {
     pub fn replay_hash(self) -> String {
         return if self.artifact.kind == Kind.Source { self.cache_entry.copy() } else { self.artifact.hash.copy() }
     }
+
+    // Makes ready its first `n` lanes for `sense` calls to run ahead on (CAL-1801), keeping those
+    // it has, a store made again in each whose last fault or a reload left unusable: false where
+    // it has none to run on, which leaves them all to run in their turns. A library opened as
+    // trusted, whether it's on the trusted list or a prebuilt one the settings let load, runs
+    // outside the sandbox, so it has none, nor has a plugin where one can't be made. A WASM plugin
+    // whose own store a fault left unusable faults each call in its turn, so it has none either,
+    // and its lanes give their stores back till it has one again (CAL-2555).
+    fn ready_ahead(mut self, n: usize) -> bool {
+        let unusable = if let Backend.Wasm(wasm, _) = self.backend { not wasm.healthy() } else { false }
+        if unusable {
+            for lane in mut self.ahead { lane.store = none }
+            return false
+        }
+        let (native, setter, entry, features, targets) = match self.backend {
+            Backend.Native(lib) => {
+                if not lib.sandboxed { return false }
+                let setter = lib.worker_setter()
+                if setter == 0 { return false }
+                (true, setter, lib.call_entry(), lib.features, lib.load_targets())
+            },
+            Backend.Wasm(_, host) => (false, 0u64, 0u64, host.features(), host.load_targets()),
+            _ => return false,
+        }
+        var scope: WorkerScope? = none
+        if native {
+            let slots = self.guard.registrations() else return false
+            scope = some(WorkerScope { slots: slots, setter: setter })
+        }
+        // A native lane's heap takes one of std.plugin's slots, which the chunk workers share, as
+        // does a WASM lane's store where its module registers (CAL-2556), so the slots all its
+        // lanes need are counted before any is made, and where one can't be made after all those
+        // it made are given back: a plugin that can't run ahead holds none.
+        let had = self.ahead.len()
+        if native and n > had and not TerrainScratch.room_for(n - had) { return false }
+        while self.ahead.len() < n {
+            // `Heap.new` panics at the slot limit.
+            var made = native and TerrainScratch.capacity()
+            if made or not native {
+                if let made_guard = Guard.new(self.manifest.id.copy(), self.guard.budgets, 1, 1, native: native) {
+                    var guard = made_guard
+                    if let s = scope { guard.use_worker(s.copy()) } else { guard.as_worker() }
+                    guard.ahead()
+                    var host = HostBox.new(self.manifest.id.copy(), self.granted, features)
+                    host.restore_targets(targets.copy())
+                    // Only a native library calls the host through a table.
+                    let table = if native { native_table(host.addr(), features) } else { List<u64>() }
+                    self.ahead.push(AheadLane { plugin: 0, guard: guard, host: host, table: table, setter: setter, entry: entry })
+                    made = true
+                } else {
+                    made = false
+                }
+            }
+            if not made {
+                while self.ahead.len() > had { _ = self.ahead.pop() }
+                return false
+            }
+        }
+        if native { return true }
+        // A store a fault or a reload left unusable goes before the slots new ones need are
+        // counted, its slot with it where it has one, whether or not its lane runs this tick
+        // (CAL-2555).
+        var unusable_at = List<usize>()
+        if let Backend.Wasm(wasm, _) = self.backend {
+            for j in 0..self.ahead.len() {
+                if let s = self.ahead[j].store {
+                    if not wasm.current(s) { unusable_at.push(j) }
+                }
+            }
+        } else {
+            return false
+        }
+        for j in unusable_at { self.ahead[j].store = none }
+        var stale = List<usize>()
+        for j in 0..n {
+            if self.ahead[j].store == none { stale.push(j) }
+        }
+        var made = List<WasmInstance>()
+        if let Backend.Wasm(wasm, _) = self.backend {
+            if TerrainScratch.room_for(wasm.store_slots(stale.len())) {
+                while made.len() < stale.len() {
+                    if let ok(s) = wasm.new_instance() { made.push(s) } else { break }
+                }
+            }
+        }
+        // Where there was no room for them all or one couldn't be made, what it made goes as it
+        // ends.
+        if made.len() < stale.len() { return false }
+        var k = stale.len()
+        while k > 0 {
+            k -= 1
+            self.ahead[stale[k]].store = made.pop()
+        }
+        return true
+    }
+}
+
+/// A mob's `sense` call to run ahead on a worker (CAL-1801): plugin `plugin`'s, as `call`, in
+/// `region`, given `input`.
+pub struct AheadAsk {
+    pub plugin: usize
+    pub call: MobCall
+    pub region: u32
+    pub input: List<u8>
+}
+
+// The most lanes one plugin's `sense` calls run ahead on at once (CAL-1801). Each has its own heap
+// or store, and the calls are dealt to them in their order, whatever the pool's size, so each runs
+// on the same lane, in the same store, on every machine and with any number of threads.
+const AHEAD_LANES: usize = 8
+
+// The milliseconds of fuel a `sense` call running ahead gets, the least any call that runs gets in
+// its turn, so one it takes in place of running there would have finished there too.
+const AHEAD_MS: i64 = 1
+
+// A plugin's own guard, host and heap or store, for its `sense` calls running ahead on a worker,
+// with this tick's calls dealt to it.
+struct AheadLane {
+    plugin: usize
+    guard: Guard
+    host: HostBox
+    table: List<u64>
+    setter: u64
+    entry: u64
+    store: WasmInstance? = none
+    jobs: List<AheadJob> = []
+}
+
+// A `sense` call a lane runs ahead, the `at`th the tick asked for, stopped at its next host call
+// once the clock reads `until`, 0 for its fuel alone, and what it came to.
+struct AheadJob {
+    at: usize
+    bindings: Bindings
+    input: List<u8>
+    claim: u64
+    until: u64
+    run: AheadRun? = none
+}
+
+impl AheadLane {
+    // Runs its jobs in their order, none once their stop time has passed, which each would reach
+    // only after its fuel, nor once a fault has taken a WASM lane's store, which the next tick
+    // makes again (CAL-2555): either leaves them to run in their turns.
+    fn run(mut self) {
+        for j in 0..self.jobs.len() {
+            if clock_past(self.jobs[j].until) or not self.can_run() { break }
+            let r = run_ahead(mut self.guard, mut self.host, mut self.store, self.table, self.setter, self.entry, self.jobs[j], AHEAD_MS)
+            self.jobs[j].run = r
+        }
+    }
+
+    // Whether it has where to run a call: a library's heap, which only a library's lane has a
+    // table into, or a store.
+    fn can_run(self) -> bool {
+        return self.setter != 0 or self.store != none
+    }
+}
+
+// Runs `job`, a `sense` call, ahead on a worker, as `invoke_backend` would run it in its turn,
+// though on `ms` of fuel and no clock, so it ends where it would on every machine: what it came
+// to, none where it faulted, failed, or asked for what only its turn has (CAL-1801). The host's
+// work burns no fuel, so a call that keeps calling it is stopped at the job's time too, as its
+// turn's clock would stop it, and runs again in its turn. A WASM store's call runs in `store`
+// alone, so none runs where it has none, nor through the table only a library's lane has.
+fn run_ahead(guard: mut Guard, host: mut HostBox, store: mut WasmInstance?, table: List<u64>, setter: u64, entry: u64, job: AheadJob, ms: i64) -> AheadRun? {
+    if store == none and setter == 0 { return none }
+    let handler = String("mob_ai.sense")
+    let state = host.attach(job.bindings.copy())
+    let len = u32.wrap(job.input.len())
+    let token = host.begin(SCOPE_REGION, false, job.input.copy()).raw
+    let claim = job.claim
+    guard.force_clock(some(Clocked { ms: ms }))
+    let timer = CallClock {}
+    let cpu = timer.cpu_now()
+    let out = if let s = mut store {
+        s.cut_off_at(job.until)
+        let o = wasm_worker_call(mut guard, host.wasm_host(), mut s, state, token, claim, len, handler)
+        s.cut_off_at(0)
+        o
+    } else {
+        let at = unsafe { u64(table.as_ptr().addr()) }
+        guard.stop_ahead_at(job.until)
+        let o = guard.run(handler, Budget.Worldgen, true, || {
+            if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, claim, len) }
+        }, state)
+        guard.stop_ahead_at(0)
+        o
+    }
+    let used = timer.cpu_now().saturating_sub(cpu)
+    _ = guard.take_clock()
+    _ = guard.take_report()
+    let clean = out.fault == none and out.status != none and out.code() >= 0 and out.effects.reserved == 0
+    let ran = host.ahead_run(out.code(), if used < out.nanos { used } else { out.nanos })
+    host.end()
+    let poisoned = if let s = store { s.poisoned } else { false }
+    if poisoned { store = none }
+    return if clean { ran } else { none }
+}
+
+// `b`, a `sense` call's bindings, as it has them running ahead on a worker (CAL-1801): the
+// services' clock as `clock` read it, and nothing of the host's thread, no services, router,
+// voter, event or clocks.
+fn ahead_bindings(b: own Bindings, clock: AheadCall) -> Bindings {
+    var out = b
+    out.ahead = some(clock)
+    out.services = 0
+    out.service_ctx = 0
+    out.router = none
+    out.voter = none
+    out.event = none
+    out.service_clock = 0
+    out.nest = 0
+    out.clocks = 0
+    out.load_clocks = 0
+    return out
+}
+
+// Runs WASM plugin `p`'s `sense` call for `claim`, bound as `bindings` has it in its turn and
+// given `input`, as a lane runs one ahead, though in a store made for it alone and dropped after:
+// what a replay's turn takes where the recording's took a run ahead and the replay's lanes have
+// none for it, as they're off, short of slots, or didn't finish it (CAL-2551). On `ms` of fuel,
+// what the recording's turn was given, at least `AHEAD_MS`, as a call's first run in a new store
+// can burn more than a lane's later runs in its own. None where its turn takes no run ahead, the
+// store can't be made or the call didn't finish in it, and for a library, whose sandboxed heap
+// each call begins empty, so it runs in its turn as on a lane.
+fn ahead_in_turn(p: Plugin, bindings: Bindings, input: List<u8>, claim: u64, ms: i64) -> AheadRun? {
+    if bindings.services == 0 or not p.guard.takes_ahead() { return none }
+    var store: WasmInstance? = none
+    var features = 0u64
+    var targets = List<u8>()
+    match p.backend {
+        Backend.Wasm(wasm, main) => {
+            // As `take_ahead` would refuse it, and as `ready_ahead` counts the slot a lane's store
+            // takes where its module registers (CAL-2556).
+            if not wasm.healthy() or not TerrainScratch.room_for(wasm.store_slots(1)) { return none }
+            if let ok(s) = wasm.new_instance() { store = some(s) } else { return none }
+            features = main.features()
+            targets = main.load_targets()
+        },
+        _ => return none,
+    }
+    let made = Guard.new(p.manifest.id.copy(), p.guard.budgets, 1, 1, native: false) else return none
+    var guard = made
+    guard.as_worker()
+    guard.ahead()
+    var host = HostBox.new(p.manifest.id.copy(), p.granted, features)
+    host.restore_targets(targets)
+    let services = unsafe { services_at(bindings.services) }
+    let clock = AheadCall { tick: services.value.clock.tick, now_ms: services.value.clock.now_ms }
+    unsafe { _ = services.into_ptr() }
+    let job = AheadJob { at: 0, bindings: ahead_bindings(bindings.copy(), clock), input: input.copy(), claim: claim, until: 0 }
+    return run_ahead(mut guard, mut host, mut store, List<u64>(), 0, 0, job, ms)
 }
 
 const MAX_TERRAIN_WORKERS: usize = 16
@@ -480,6 +741,11 @@ struct TerrainScratch {
 impl TerrainScratch {
     fn capacity() -> bool {
         return memory().1 < 1024
+    }
+
+    // Whether `k` more heaps or stores fit under std.plugin's slot limit (CAL-1801).
+    fn room_for(k: usize) -> bool {
+        return memory().1 + k <= 1024
     }
 
     fn new() -> TerrainScratch {
@@ -870,8 +1136,12 @@ impl TerrainProvider for TerrainChain {
         }
         return false
     }
+
+    // Whether failed terrain can be tried again now: once a heap slot is free where a live stage
+    // takes one, and at once where none does, as a WASM stage whose module doesn't register
+    // never takes one (CAL-2565).
     fn capacity(self) -> bool {
-        return TerrainScratch.capacity() or not self.accounts.any(|c| not c.pool.account.disabled())
+        return TerrainScratch.capacity() or not self.accounts.any(|c| not c.pool.account.disabled() and c.slot.value.takes_slot())
     }
 
     fn queue(self, joining: bool) {
@@ -1362,6 +1632,15 @@ impl TerrainSlot {
         return match self.runner {
             StageRunner.Native(_, _) => true,
             StageRunner.Wasm(_) => false,
+        }
+    }
+
+    // Whether its calls take one of std.plugin's heap slots: a native library's scratch heap
+    // does, as does a WASM store whose module registers (CAL-2565).
+    fn takes_slot(self) -> bool {
+        return match self.runner {
+            StageRunner.Native(_, _) => true,
+            StageRunner.Wasm(stores) => stores.store_slots(1) != 0,
         }
     }
 
@@ -2809,6 +3088,10 @@ pub struct EventOutcome {
     /// Whether an enabled plugin's handler didn't run, the budget it was to run on spent. Where it
     /// was for what a client did and could have cancelled it, the event ends cancelled.
     pub skipped: bool = false
+    /// A required mining guard failed or did not run. An observer cannot block a break.
+    pub check_failed: bool = false
+    /// The priorities whose skipped handlers those were, one bit each, `1 << priority`.
+    pub skipped_priorities: u32 = 0
     pub suggestion_plugin: String? = none
     pub container_slots: List<(usize, Tag?)> = []
 }
@@ -2894,6 +3177,26 @@ fn no_chunk_epoch_without_plugins() {
     assert(after.take_log() == before.take_log(), "zero-plugin input log gained an epoch")
 }
 
+// A WASM lane whose store a fault took runs none of its jobs, which run in their turns, and
+// never calls in through a library's table, which it hasn't got (CAL-2555).
+@test
+fn wasm_lane_without_store_runs_no_job() {
+    var guard = Guard.new(String("lane"), Budgets {}, 1, 1, native: false)!
+    guard.as_worker()
+    guard.ahead()
+    var lane = AheadLane { plugin: 0, guard: guard, host: HostBox.new(String("lane"), 0, 0), table: List<u64>(), setter: 0, entry: 0 }
+    for at in 0..2usize {
+        lane.jobs.push(AheadJob { at: at, bindings: Bindings.empty(none), input: [0u8, 0, 0, 0], claim: 1, until: 0 })
+    }
+    lane.run()
+    for job in lane.jobs {
+        assert(job.run == none, "job {job.at} of a WASM lane with no store came to a run")
+    }
+    let direct = run_ahead(mut lane.guard, mut lane.host, mut lane.store, lane.table, lane.setter, lane.entry, lane.jobs[0], AHEAD_MS)
+    assert(direct == none, "run_ahead on a WASM lane with no store came to a run")
+    assert(lane.guard.calls == 0, "a WASM lane with no store made {lane.guard.calls} calls")
+}
+
 @test
 fn provider_conflict_ops() {
     let target = String("minecraft:stone")
@@ -2939,6 +3242,194 @@ enum PluginChange {
     Budget
 }
 
+// One turn per live player handle, even if several plugins or tickets queued
+// work for that player. The ring survives tick boundaries and never iterates
+// the map, so the next player is deterministic even with more than 32 miners.
+struct MiningQueue {
+    turns: Deque<u64> = Deque<u64>()
+    lanes: Map<u64, Deque<(usize, u64, MineRequest, u64)>> = Map<u64, Deque<(usize, u64, MineRequest, u64)>>()
+    queued: usize = 0
+}
+
+impl MiningQueue {
+    fn capacity(self, player: u64) -> usize {
+        let used = if let lane = self.lanes.find(player) { lane.len() } else { 0usize }
+        return (4096usize - self.queued).min(2048usize - used)
+    }
+
+    fn push(mut self, owner: usize, epoch: u64, request: MineRequest, queued_tick: u64 = 0) {
+        let player = request.player
+        if not self.lanes.contains(player) {
+            self.lanes.insert(player, Deque<(usize, u64, MineRequest, u64)>())
+            self.turns.push_last(player)
+        }
+        self.lanes[player].push_last((owner, epoch, request, queued_tick))
+        self.queued += 1
+    }
+
+    fn pop(mut self) -> (usize, u64, MineRequest) {
+        let player = self.turns.pop_first()!
+        let (owner, epoch, request, _) = self.lanes[player].pop_first()!
+        self.queued -= 1
+        if self.lanes[player].is_empty() {
+            _ = self.lanes.remove(player)
+        } else {
+            self.turns.push_last(player)
+        }
+        return (owner, epoch, request)
+    }
+
+    fn pop_eligible(mut self, current_tick: u64) -> (usize, u64, MineRequest)? {
+        let count = self.turns.len()
+        for _ in 0..count {
+            let player = self.turns.pop_first()!
+            let front = self.lanes[player].first()!
+            if front.3 == current_tick {
+                self.turns.push_last(player)
+                continue
+            }
+            let (owner, epoch, request, _) = self.lanes[player].pop_first()!
+            self.queued -= 1
+            if self.lanes[player].is_empty() {
+                _ = self.lanes.remove(player)
+            } else {
+                self.turns.push_last(player)
+            }
+            return some((owner, epoch, request))
+        }
+        return none
+    }
+
+    fn drop_turn(mut self, player: u64) {
+        let count = self.turns.len()
+        for _ in 0..count {
+            let next = self.turns.pop_first()!
+            if next != player { self.turns.push_last(next) }
+        }
+    }
+
+    fn take_player(mut self, player: u64, origin: i64? = none) -> List<(usize, u64, MineRequest)> {
+        var out = List<(usize, u64, MineRequest)>()
+        var lane = self.lanes.remove(player) else return out
+        if let match_origin = origin {
+            let pending = lane.len()
+            for _ in 0..pending {
+                let entry = lane.pop_first()!
+                if entry.2.origin == match_origin {
+                    self.queued -= 1
+                    out.push((entry.0, entry.1, entry.2))
+                } else {
+                    lane.push_last(entry)
+                }
+            }
+            if lane.is_empty() {
+                self.drop_turn(player)
+            } else {
+                self.lanes.insert(player, lane)
+            }
+            return out
+        }
+        self.queued -= lane.len()
+        self.drop_turn(player)
+        while let (owner, epoch, request, _) = lane.pop_first() {
+            out.push((owner, epoch, request))
+        }
+        return out
+    }
+
+    fn discard(mut self, owner: usize, epoch: u64) {
+        let players = self.turns.len()
+        for _ in 0..players {
+            let player = self.turns.pop_first()!
+            var lane = self.lanes.remove(player)!
+            let pending = lane.len()
+            for _ in 0..pending {
+                let entry = lane.pop_first()!
+                if entry.0 == owner and entry.1 == epoch { self.queued -= 1 } else { lane.push_last(entry) }
+            }
+            if not lane.is_empty() {
+                self.lanes.insert(player, lane)
+                self.turns.push_last(player)
+            }
+        }
+    }
+}
+
+@test
+fn mining_queue_evicts_player_lane_and_skips_same_tick_entries() {
+    var queue = MiningQueue {}
+    for player in 1u64..4u64 {
+        for i in 0..4usize {
+            let origin = if player == 2 and i >= 2 { 20i64 } else { 10i64 }
+            let tick = if player == 3 { 5u64 } else { 4u64 }
+            queue.push(0, 1, MineRequest {
+                player: player, world: 1, pos: BlockPos { x: i32.wrap(i) }, expected: 1, origin: origin,
+                request: i64.wrap(i), batch: i64.wrap(player), count: 4,
+            }, tick)
+        }
+    }
+    assert(queue.queued == 12)
+    let dropped_origin = queue.take_player(2, some(10))
+    assert(dropped_origin.len() == 2 and dropped_origin[0].2.request == 0 and dropped_origin[1].2.request == 1)
+    assert(queue.queued == 10 and queue.lanes.contains(2) and queue.capacity(2) == 2046)
+    let dropped_all = queue.take_player(1)
+    assert(dropped_all.len() == 4 and dropped_all[3].2.request == 3)
+    assert(queue.queued == 6 and not queue.lanes.contains(1) and queue.capacity(1) == 2048)
+    let first = queue.pop_eligible(5)!
+    assert(first.2.player == 2 and first.2.request == 2)
+    let second = queue.pop_eligible(5)!
+    assert(second.2.player == 2 and second.2.request == 3)
+    assert(queue.pop_eligible(5) == none)
+    assert(queue.queued == 4 and queue.turns.len() == 1 and queue.turns.first() == some(3u64))
+    let third = queue.pop_eligible(6)!
+    assert(third.2.player == 3 and third.2.request == 0)
+}
+
+@test
+fn mining_turns_cross_ticks_and_keep_the_next_player_on_reload() {
+    var host = PluginHost.empty()
+    var request = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
+    for player in 1u64..41u64 {
+        request.player = player
+        host.batch_mines.push(0, 1, request)
+        host.batch_mines.push(0, 2, request)
+    }
+    host.new_tick()
+    assert(host.ready_mines.len() == 32)
+    for i in 0..32usize { assert(host.ready_mines[i].2.player == u64(i) + 1) }
+    host.ready_mines.clear()
+    host.discard_mining(0, 1)
+    assert(host.batch_mines.queued == 40)
+    host.new_tick()
+    for i in 0..32usize {
+        assert(host.ready_mines[i].1 == 2 and host.ready_mines[i].2.player == (u64(i) + 32) % 40 + 1)
+    }
+    host.discard_mining(0, 2)
+    assert(host.ready_mines.is_empty() and host.batch_mines.queued == 0)
+    assert(host.batch_mines.turns.is_empty() and host.batch_mines.lanes.is_empty())
+}
+
+@test
+fn mining_capacity_counts_all_tickets_for_the_same_player() {
+    var queue = MiningQueue {}
+    for player in 1u64..3u64 {
+        assert(queue.capacity(player) == 2048)
+        for i in 0..2048usize {
+            queue.push(i % 2, 1, MineRequest {
+                player: player, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: i64.wrap(i % 1024),
+                batch: i64.wrap(i / 1024) + 1, count: 1024,
+            })
+        }
+        assert(queue.capacity(player) == 0)
+    }
+    assert(queue.capacity(3) == 0)
+    assert(queue.pop().2.player == 1)
+    assert(queue.capacity(1) == 1 and queue.capacity(2) == 0 and queue.capacity(3) == 1)
+    queue.discard(0, 1)
+    assert(queue.queued == 2048 and queue.capacity(3) == 2048)
+    assert(queue.pop().2.player == 2 and queue.pop().2.player == 1)
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -2953,6 +3444,7 @@ pub struct PluginHost {
     pub inventory_changes: List<InventoryChange> = []
     pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
     pub permission_tick: u64 = 0
+    pub brew_policy_epoch: u64 = 0
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
@@ -3024,12 +3516,30 @@ pub struct PluginHost {
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<(TerrainRequest, u64)> = []
     mines: List<(usize, u64, MineRequest)> = []
+    batch_mines: MiningQueue = MiningQueue {}
+    batch_serial: i64 = 0
+    batch_expiry: Deque<(u64, usize, u64, i64)> = Deque<(u64, usize, u64, i64)>()
     pub ready_mines: List<(usize, u64, MineRequest)> = []
+    // The restores the region calls queued, each with its plugin and reload epoch, those the next
+    // tick runs, and the results of those run that a plugin's budget left no time to tell it, with
+    // the priorities whose handlers didn't have it, none for all (CAL-2537). Those the network has
+    // taken to run or tell, and not yet finished, still count as waiting.
+    restores: List<(usize, u64, RestoreRequest)> = []
+    pub ready_restores: List<(usize, u64, RestoreRequest)> = []
+    pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
+    pub restores_in_hand: usize = 0
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
     pub load_order: List<String> = List<String>()
     pub assets_changed: bool = false
+    /// Whether `sense_ahead` runs `sense` calls ahead on the workers, which a test turns off to
+    /// have each run in its turn (CAL-1801).
+    pub runs_ahead: bool = true
+    /// Live, the clock reading its `sense` calls running ahead stop at in place of their plugin's
+    /// time, which a test sets in the past to stop each before it starts (CAL-2551); 0 for their
+    /// plugin's. A replay's stop by their fuel alone either way.
+    pub ahead_until_for_test: u64 = 0
     runtimes: List<dyn Runtime> = List<dyn Runtime>()
     notices: List<Notice> = List<Notice>()
     deferred: List<Work> = List<Work>()
@@ -3090,6 +3600,31 @@ fn mining_guard(mask: u32) -> bool {
 
 fn mining_check(event: u32) -> bool {
     return event == EVENT_PLAYER_BREAK_CHECK or event == EVENT_BLOCK_BREAK_CHECK
+}
+
+fn paid_travel(change: PlayerChange) -> bool {
+    return match change {
+        PlayerChange.TeleportCost(_, _, _, _) => true,
+        PlayerChange.HandoffCost(_, _, _, _) => true,
+        _ => false,
+    }
+}
+
+// Whether the server sends the built-in event `event` only where no level's split entity tick
+// runs (CAL-2549): as it takes a client's packets, as a connection pings, logs in, configures,
+// joins or goes, as the tick starts or ends, or in the global scope, where no entity function
+// answers. Any other event may come in a player's or an entity's turn, as may one added later.
+fn seal_safe_event(event: u32) -> bool {
+    return match event {
+        EVENT_STATUS_PING | EVENT_PRE_AUTH | EVENT_CONFIGURATION_START | EVENT_PLAYER_LOGIN | EVENT_RESOURCE_PACK_STATUS => true,
+        EVENT_PLAYER_JOIN | EVENT_PLAYER_QUIT | EVENT_HOT_RESTART_ADOPT => true,
+        EVENT_PLAYER_CHAT | EVENT_COMMAND_PREPROCESS | EVENT_TAB_COMPLETE => true,
+        EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SLOT_CHANGE => true,
+        EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM => true,
+        EVENT_TICK_START | EVENT_TICK_END => true,
+        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
+        _ => false,
+    }
 }
 
 impl PluginHost {
@@ -3652,6 +4187,7 @@ impl PluginHost {
             }
             self.posts.extend(out.effects.posts)
             p.enabled = true
+            self.brew_policy_epoch += 1
             let total = p.ready_micros + p.load_micros
             if runtime == "native" and not c.trusted and prebuilt_native(c.artifact) {
                 self.notices.push(Notice.AutoNative(id.copy()))
@@ -4381,6 +4917,13 @@ impl PluginHost {
         return t.value.unmatched()
     }
 
+    /// Replaying, the calls whose turns took a run ahead in the recording that the replay's
+    /// couldn't take (CAL-2551).
+    pub fn clocks_unfollowed(self) -> u64 {
+        let t = self.clocks else return 0
+        return t.value.unfollowed()
+    }
+
     pub fn clocks_damaged(self) -> bool {
         if let t = self.load_clocks { if t.value.damaged() { return true } }
         if let t = self.clocks { return t.value.damaged() }
@@ -4751,6 +5294,81 @@ impl PluginHost {
     /// Calls plugin `i`'s `on_call` with `kind`, `subject` (its target) and `input`, in `scope` on `budget`, as
     /// `handler` in its context frame and reports: the outcome. A disabled plugin isn't called.
     /// A fault, and any line it logs, is a notice; too many faults disable it.
+    /// Runs ahead on the workers each of `asks`, a mob's `sense` call bound as the host's bindings
+    /// have it now, that can run there: a single claim's, of a plugin whose calls run off this
+    /// thread, a WASM store's or a sandboxed library's (CAL-1801). What each came to, at its place
+    /// in `asks`, which its turn takes in place of running it: none for one that runs in its turn.
+    /// A plugin's calls are dealt to its lanes in their order, whatever the pool's size, so each
+    /// runs in the same lane on every machine and with any number of threads.
+    pub fn sense_ahead(mut self, asks: List<AheadAsk>) -> List<Shared<AheadRun>?> {
+        var runs = List<Shared<AheadRun>?>()
+        for _ in asks { runs.push(none) }
+        if not self.runs_ahead { return runs }
+        // A call running ahead reads the services' clock as it is now, and nothing else of theirs.
+        let clock = if let s = self.services { AheadCall { tick: s.value.clock.tick, now_ms: s.value.clock.now_ms } } else { return runs }
+        var groups = List<(usize, List<usize>)>()
+        for k in 0..asks.len() {
+            let p = asks[k].plugin
+            if asks[k].call.chain != none or asks[k].call.acting or p >= self.plugins.len() or not self.calls_run(p) { continue }
+            var found = false
+            for g in mut groups {
+                if g.0 == p {
+                    g.1.push(k)
+                    found = true
+                }
+            }
+            if not found { groups.push((p, [k])) }
+        }
+        var work = List<AheadLane>()
+        for (p, calls) in groups {
+            // Live, a call stops by the time its plugin's calls could run in their turns on this
+            // tick's budget, so the workers hold the tick no longer than the turns would; a
+            // replay's, which only its fuel stops in its turn, only by its fuel. None runs ahead
+            // for a plugin with no time left, whose turns run none.
+            var until = 0u64
+            if not self.settings.replays {
+                let left = self.plugins[p].guard.ahead_until_ns(Budget.Tick) else continue
+                until = if self.ahead_until_for_test != 0 { self.ahead_until_for_test } else { left }
+            }
+            let n = calls.len().min(AHEAD_LANES)
+            if not self.plugins[p].ready_ahead(n) { continue }
+            let base = work.len()
+            for _ in 0..n {
+                var lane = self.plugins[p].ahead.remove(0)
+                lane.plugin = p
+                work.push(lane)
+            }
+            for j in 0..calls.len() {
+                let k = calls[j]
+                var b = self.bindings.copy()
+                b.plugin = u32.wrap(p)
+                b.region = asks[k].region
+                b.mob = some(asks[k].call.copy())
+                work[base + j % n].jobs.push(AheadJob { at: k, bindings: ahead_bindings(b, clock), input: asks[k].input.copy(), claim: asks[k].call.claim, until: until })
+            }
+        }
+        if work.is_empty() { return runs }
+        parallel for lane in mut work { lane.run() }
+        // Back to their plugins, in their order, ahead of the lanes this tick didn't use.
+        var last: usize? = none
+        var back = 0usize
+        while not work.is_empty() {
+            var lane = work.remove(0)
+            for job in mut lane.jobs {
+                if let r = job.run.take() { runs[job.at] = some(Shared(r)) }
+            }
+            lane.jobs.clear()
+            let p = lane.plugin
+            if last != some(p) {
+                last = some(p)
+                back = 0
+            }
+            self.plugins[p].ahead.insert(back, lane)
+            back += 1
+        }
+        return runs
+    }
+
     pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
         if i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
@@ -4778,9 +5396,24 @@ impl PluginHost {
         if scope == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
             (kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND) or
                 (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_PLAYER_MINED and not self.bindings.secondary_break)) and
-            self.subscribed_to(i, EVENT_PLAYER_MINED) and self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) {
-                self.bindings.mining = some((id.copy(), 256usize - self.mines.len()))
+            self.subscribed_to(i, EVENT_PLAYER_MINED) {
+                if self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) { self.bindings.mining = some((id.copy(), 256usize - self.mines.len())) }
+                // Reserve distinct tickets even when a call fails or the plugin is reloaded.
+                if self.batch_serial <= 0x7fffffffffffffff - 4096 {
+                    self.bindings.batch_mining = some((id.copy(), self.batch_mines.capacity(self.bindings.region_player), self.batch_serial + 1))
+                    self.batch_serial += 4096
+                }
             }
+        // A restore needs its result event to say how it went (CAL-2537). With 256 waiting, those
+        // this tick runs and results not yet told among them, a call has no room, and fails with
+        // `budget_exceeded`.
+        let restorer = (1u64 << CAP_ACTION_AUDIT) | (1u64 << CAP_WORLD_WRITE)
+        if scope == SCOPE_REGION and self.plugins[i].granted & restorer == restorer and kind != CALL_KIND_PROVIDER and
+            self.subscribed_to(i, EVENT_WORLD_RESTORE_RESULT) {
+            let waiting = self.restores.len() + self.ready_restores.len() + self.restore_results.len() + self.restores_in_hand
+            let room = if waiting < 256 { 256usize - waiting } else { 0usize }
+            self.bindings.restoring = some((id.copy(), room))
+        }
         // A service or permission provider called by the owner cannot act on its views.
         if scope == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
             (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)) and
@@ -4798,6 +5431,8 @@ impl PluginHost {
         self.bindings.menu_owner = none
         self.bindings.menu_serial = 0
         self.bindings.mining = none
+        self.bindings.batch_mining = none
+        self.bindings.restoring = none
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -4833,6 +5468,13 @@ impl PluginHost {
             self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
             for request in out.effects.mines {
                 self.mines.push((i, self.plugins[i].reload_epoch, request))
+            }
+            for request in out.effects.batch_mines {
+                if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
+                self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
+            }
+            for request in out.effects.restores {
+                self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
             }
             if let answer = out.effects.auth_completion {
                 self.remove_auth_token(answer.token)
@@ -4890,6 +5532,8 @@ impl PluginHost {
         }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
         for (owner, change) in ordered_players(out.effects, i) {
+            // A command can reply with a failure even when its ABI call succeeded.
+            if paid_travel(change) and (out.fault != none or out.status == none or out.code() < 0 or out.effects.replies.position(|r| r.1) != none) { continue }
             self.bindings.project_player(change)
             self.player_changes.push((owner, change.copy()))
         }
@@ -4914,6 +5558,12 @@ impl PluginHost {
         if not self.plugins[i].enabled { return false }
         if let pool = self.plugins[i].pool { return not pool.account.disabled() }
         return true
+    }
+
+    pub fn can_charge_travel(self, owner: usize, epoch: u64) -> bool {
+        return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
+            self.calls_run(owner) and not self.plugins[owner].guard.disabled and
+            self.plugins[owner].granted & (1u64 << CAP_WORLD_WRITE) != 0
     }
 
     pub fn defer_auth(mut self, token: u64) {
@@ -5053,6 +5703,12 @@ impl PluginHost {
         let id = self.plugins[i].manifest.id.copy()
         self.drop_services(id)
         self.plugins[i].enabled = false
+        let epoch = self.plugins[i].reload_epoch
+        self.discard_mining(i, epoch)
+        _ = self.update_batch(i, 0, MineUpdate.Clear)
+        self.brew_policy_epoch += 1
+        // Its lanes' heaps and stores go with it (CAL-1801).
+        self.plugins[i].ahead.clear()
         if self.plugins[i].assets != none { self.assets_changed = true }
         if self.plugins[i].worldgen {
             self.plugins[i].stop_terrain()
@@ -5187,6 +5843,41 @@ impl PluginHost {
         return self.hooks.has(event)
     }
 
+    /// Whether a plugin may read or move an entity row while a level's split entity tick runs,
+    /// so none of its owners may be sealed (CAL-2305, CAL-2549). Each call in a region's scope
+    /// reads every row, and what it orders is done in that tick. A plugin reaches rows only
+    /// through the host in a call the server makes it, as the host refuses a context that isn't
+    /// the live call's, however far its code is trusted. So it's false only where no entity
+    /// order or block write waits; no plugin edits a mob's goals, brain or paths; no custom
+    /// block, block entity or entity type has callbacks, as the server calls them back whether
+    /// their plugin is enabled or not; no plugin runs in another's runtime; no enabled plugin
+    /// claims mob AI, combat, physics, pathfinding, block rules, trades, spawning or fluid rules;
+    /// and no plugin hears a built-in event `seal_safe_event` doesn't list, enabled or guarding
+    /// mining as `rebuild_hooks` keeps it. A plugin's own events fire in the call that fires
+    /// them. A plugin can't be enabled or claim anything until the tick's barrier.
+    pub fn blocks_entity_seal(self) -> bool {
+        if not self.entity_orders.is_empty() or not self.block_writes.is_empty() { return true }
+        // A disabled plugin's edits are dropped from these as it's disabled.
+        if not self.bindings.goal_edits.value.is_empty() or not self.bindings.brain_edits.value.is_empty() or not self.bindings.path_edits.value.is_empty() { return true }
+        if self.bindings.custom.value.calls_back() { return true }
+        for p in self.plugins {
+            // A runtime's plugins call the host through it.
+            if let Backend.Foreign(_, _) = p.backend { return true }
+            if not p.enabled { continue }
+            if p.mob_ai or p.combat or p.block_rules or p.trades or not p.physics.is_empty() or not p.pathfinding.is_empty() or p.spawning != none or p.fluid_rules != none {
+                return true
+            }
+        }
+        for e in 0..self.events.len() {
+            let event = u32.wrap(e)
+            if seal_safe_event(event) { continue }
+            for (plugin, mask) in self.events[e] {
+                if self.plugins[plugin].enabled or (mining_check(event) and mining_guard(mask)) { return true }
+            }
+        }
+        return false
+    }
+
     pub fn start_chunk_events<T: IoTape>(mut self, tape: mut T) {
         if not self.listens(EVENT_CHUNK_LOAD) and not self.listens(EVENT_CHUNK_UNLOAD) { return }
         if let s = mut self.services { s.value.start_chunk_epoch(mut tape) }
@@ -5212,9 +5903,11 @@ impl PluginHost {
         _ = self.dispatch(event, SCOPE_REGION, input, none, false, none, mut tape, some((world.copy(), x, z)))
     }
 
-    pub fn dispatch_owned_event(mut self, event: u32, scope: u32, input: List<u8>, owner: String) -> EventOutcome {
+    /// The event to the plugin `owner` alone; where `retry`, only to its handlers at the priorities
+    /// it sets, those an earlier dispatch of it skipped.
+    pub fn dispatch_owned_event(mut self, event: u32, scope: u32, input: List<u8>, owner: String, retry: u32? = none) -> EventOutcome {
         let plugin = self.find(owner) else return EventOutcome()
-        return self.dispatch_without_tape(event, scope, input, none, false, none, only: some(plugin))
+        return self.dispatch_without_tape(event, scope, input, none, false, none, only: some(plugin), retry: retry)
     }
 
     pub fn virtual_interaction_owner(self, id: u64, who: Uuid) -> String? {
@@ -5239,12 +5932,12 @@ impl PluginHost {
         return self.dispatch_without_tape(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch_without_tape(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
+    fn dispatch_without_tape(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none) -> EventOutcome {
         var tape = LiveInputs {}
-        return self.dispatch(event, scope, input, original, cancellable, inventory, mut tape, none, fixed, cancelled, only, entity, notice, live_inventory)
+        return self.dispatch(event, scope, input, original, cancellable, inventory, mut tape, none, fixed, cancelled, only, entity, notice, live_inventory, retry)
     }
 
-    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
+    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -5264,6 +5957,7 @@ impl PluginHost {
         var unjudged = false
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
+            if let r = retry { if r & bit == 0 { continue } }
             for i in 0..self.events[at].len() {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
@@ -5309,9 +6003,11 @@ impl PluginHost {
                 }
                 if mining_check(event) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
                     unjudged = true
+                    outcome.check_failed = true
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skipped = true
+                    outcome.skipped_priorities = outcome.skipped_priorities | bit
                     if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
@@ -5465,18 +6161,95 @@ impl PluginHost {
         return some(if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default })
     }
 
+    // Remove only the retiring instance. Failed reloads leave its queue untouched.
+    fn discard_mining(mut self, owner: usize, epoch: u64) {
+        self.mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
+        self.ready_mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
+        self.batch_mines.discard(owner, epoch)
+        let expiring = self.batch_expiry.len()
+        for _ in 0..expiring {
+            let entry = self.batch_expiry.pop_first()!
+            if entry.1 != owner or entry.2 != epoch { self.batch_expiry.push_last(entry) }
+        }
+    }
+
+    fn update_batch(mut self, owner: usize, ticket: i64, update: own MineUpdate) -> bool {
+        return match mut self.plugins[owner].backend {
+            Backend.Native(lib) => lib.update_batch(ticket, update),
+            Backend.Wasm(_, host) => host.update_batch(ticket, update),
+            _ => false,
+        }
+    }
+
+    pub fn batch_ready(mut self, owner: usize, request: MineRequest) -> bool {
+        return self.update_batch(owner, request.batch, MineUpdate.Ready(usize.wrap(request.request), request.parent))
+    }
+
+    pub fn batch_result(mut self, owner: usize, request: MineRequest, op: i64, reason: own String) {
+        _ = self.update_batch(owner, request.batch, MineUpdate.Append(request.pos, op, reason))
+        if usize.wrap(request.request) + 1 == request.count {
+            self.batch_expiry.push_last((self.permission_tick, owner, self.plugins[owner].reload_epoch, request.batch))
+        }
+    }
+
+    pub fn batch_mines_queued(self) -> usize {
+        return self.batch_mines.queued
+    }
+
+    pub fn pop_eligible_batch(mut self) -> (usize, u64, MineRequest)? {
+        return self.batch_mines.pop_eligible(self.permission_tick)
+    }
+
+    pub fn settle_player_batches(mut self, player: u64, origin: i64?, reason: String) -> usize {
+        if self.ready_mines.is_empty() and not self.batch_mines.lanes.contains(player) { return 0 }
+        var settled = List<(usize, u64, MineRequest)>()
+        if not self.ready_mines.is_empty() {
+            var kept = List<(usize, u64, MineRequest)>()
+            for entry in self.ready_mines {
+                let req = entry.2
+                if req.batch != 0 and req.player == player and (origin == none or req.origin == origin!) {
+                    settled.push(entry)
+                } else {
+                    kept.push(entry)
+                }
+            }
+            self.ready_mines = kept
+        }
+        settled.extend(self.batch_mines.take_player(player, origin))
+        for (owner, epoch, req) in settled {
+            if owner < self.plugins.len() and self.plugins[owner].enabled and self.plugins[owner].reload_epoch == epoch {
+                let outcome = if self.batch_ready(owner, req) { reason.copy() } else { String("blocked") }
+                self.batch_result(owner, req, 0, outcome)
+            }
+        }
+        return settled.len()
+    }
+
     /// Starts a new tick for every plugin's tick budget.
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.collect_terrain()
         // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
         self.call_clock.forget()
+        self.permission_tick += 1
         // Keep the set fixed for the whole tick, including work queued by callbacks in it.
-        if self.ready_mines.is_empty() and not self.mines.is_empty() {
+        if self.ready_mines.is_empty() {
             // Limit work independently of queue space. A break may set off more callbacks.
             let count = self.mines.len().min(16)
             for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
+            let extra = self.batch_mines.queued.min(32 - count)
+            for _ in 0..extra { self.ready_mines.push(self.batch_mines.pop()) }
         }
-        self.permission_tick += 1
+        while let (tick, owner, epoch, ticket) = self.batch_expiry.first() {
+            if self.permission_tick.wrapping_sub(tick) <= 200 { break }
+            _ = self.batch_expiry.pop_first()
+            if owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch {
+                _ = self.update_batch(owner, ticket, MineUpdate.Forget)
+            }
+        }
+        if self.ready_restores.is_empty() and not self.restores.is_empty() {
+            let count = self.restores.len().min(16)
+            for _ in 0..count { self.ready_restores.push(self.restores.remove(0)) }
+        }
         self.waiting_clients.clear()
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
@@ -6968,14 +7741,108 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
     return out
 }
 
+// Takes `run`, what plugin `p`'s `sense` call came to running ahead on a worker, as that call in
+// its turn (CAL-1801): its host takes the call as its own, and its clock decides of the time it
+// took there as of a call that took it here, and notes that it took it, for a replay to take one
+// too (CAL-2551). None where it has to run here instead: a replay's turn ran it here in the
+// recording, a test stops it, or a fault since, an earlier call's in its turn, left a WASM
+// plugin's own store unusable, which faults it.
+fn take_ahead(p: mut Plugin, bindings: Bindings, handler: String, scope: u32, budget: Budget, input: List<u8>, status_faults: bool, run: AheadRun) -> Outcome? {
+    if not p.guard.takes_ahead() { return none }
+    if let f = p.guard.forced_clock() {
+        if not f.lane { return none }
+    }
+    // As in its turn, a library's host begins the call before its budget is asked, a WASM
+    // store's after.
+    match mut p.backend {
+        Backend.Native(lib) => {
+            _ = lib.attach(bindings)
+            _ = lib.begin(scope, false, input.copy())
+        },
+        Backend.Wasm(wasm, _) => {
+            if not wasm.healthy() { return none }
+        },
+        _ => return none,
+    }
+    let ms = p.guard.call_ms(budget)
+    if ms <= 0 {
+        if let Backend.Native(lib) = mut p.backend { lib.end(false) }
+        return some(Outcome { status: none, fault: none, micros: 0 })
+    }
+    match mut p.backend {
+        Backend.Native(lib) => lib.put_ahead(run),
+        Backend.Wasm(_, host) => {
+            _ = host.attach(bindings)
+            _ = host.begin(scope, false, input.copy())
+            host.put_ahead(run)
+        },
+        _ => {},
+    }
+    push_plugin_context(p.manifest.id, handler)
+    // On a test's set clock, the time the clock sets for a call (CAL-2049); on any other, the CPU
+    // time it took on its worker.
+    var out = if p.guard.call_clock_is_set() {
+        let start = p.guard.begin_call(budget)
+        p.guard.end_call()
+        let ns = p.guard.took(start)
+        var o = p.guard.settle(handler, budget, status_faults, ms, some(run.status), none, ns, some(start))
+        o.wall = ns
+        o
+    } else {
+        var o = p.guard.settle(handler, budget, status_faults, ms, some(run.status), none, run.ns)
+        o.wall = run.ns
+        o
+    }
+    p.guard.mark_lane()
+    pop_context()
+    match mut p.backend {
+        Backend.Native(lib) => lib.end(false),
+        Backend.Wasm(_, host) => host.end(false),
+        _ => {},
+    }
+    out.ran = true
+    p.ahead_taken += 1
+    return some(out)
+}
+
 fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, replay_cap: bool = false) -> Outcome {
+    // A `sense` call that ran ahead on a worker takes what it came to there (CAL-1801). A replay's
+    // takes a run ahead where the recording's turn took one, and only there: its lanes, which only
+    // their fuel stops, can finish a call the recording's ran in its turn, as their time stopped
+    // them or they had no slots, and a WASM plugin's own instance can fail a call a new store
+    // finishes. Where the replay's lanes have none for it, a WASM plugin's runs as one in a store
+    // of its own; a library's, whose sandboxed heap each call begins empty, runs here as it
+    // would on a lane (CAL-2551).
+    if entry == Entry.Call and not load and kind == CALL_KIND_PROVIDER and handler == "mob_ai.sense" {
+        if let m = bindings.mob {
+            if not m.acting and m.claim == subject {
+                let forced = p.guard.forced_clock()
+                let lane = if let f = forced { f.lane } else { m.ahead != none }
+                if lane {
+                    if let run = m.ahead {
+                        if let out = take_ahead(mut p, bindings, handler, scope, budget, input, statuses_fault, run.value) { return out }
+                    } else if let f = forced {
+                        if m.chain == none {
+                            if let run = ahead_in_turn(p, bindings, input, subject, f.ms.max(AHEAD_MS)) {
+                                if let out = take_ahead(mut p, bindings, handler, scope, budget, input, statuses_fault, run) { return out }
+                            }
+                        }
+                    }
+                    // The recording's turn took a run ahead that this one can neither take nor make
+                    // again, so on Wasmtime, where its own instance can come to another result, the
+                    // replay differs.
+                    if forced != none and (if let Backend.Wasm(_, _) = p.backend { true } else { false }) { unfollowed_at(bindings.clocks) }
+                }
+            }
+        }
+    }
     let status_faults = entry == Entry.Call and statuses_fault
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(bindings.service_clock) } else { bindings.service_clock }
     return match mut p.backend {
         Backend.Native(lib) => {
-            let state = lib.attach(bindings)
+            let state = lib.attach(bindings, p.reload_epoch)
             let token = lib.begin(scope, load, input.copy()).raw
             let n = u32.wrap(input.len())
             let out = match entry {
@@ -7011,7 +7878,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
             let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
             let capped = not bindings.service_own and ((cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000))
-            let state = host.attach(bindings)
+            let state = host.attach(bindings, p.reload_epoch)
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
             push_plugin_context(p.manifest.id, handler)
@@ -7793,6 +8660,10 @@ impl PluginHost {
         }
 
         // The new version took over.
+        // A late region event may still have a trip waiting for the next drain.
+        // It must not inherit the replacement plugin's authority to spend XP.
+        self.player_changes.retain(|entry| entry.0 != i or not paid_travel(entry.1))
+        self.brew_policy_epoch += 1
         if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
         let to = "{fresh.manifest.version}"
@@ -7874,6 +8745,8 @@ impl PluginHost {
         old.enabled = false
         if old.assets != fresh.assets { self.assets_changed = true }
         old.guard.disable()
+        self.discard_mining(i, old.reload_epoch)
+        if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
@@ -8073,7 +8946,7 @@ impl PluginHost {
 /// The network borrows the same loader that runs global callbacks and owns the guards.
 pub struct Driver {
     pub host: PluginHost
-    pub handoffs: List<(usize, u64, Location)> = []
+    pub handoffs: List<(usize, u64, Location, u64, i32)> = []
     pub disabled_during_dispatch: bool = false
     state: u32 = 0
     // The packet the server sends that the calls are for, or none for what a client sends

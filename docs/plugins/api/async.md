@@ -143,3 +143,22 @@ int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
 | `op` | [`handle:async_op`](README.md#handles) | The operation. |
 
 Returns 0 on success.
+
+## async_udp_listen
+
+Listens off the tick. The first success confirms the bind. Later callbacks carry batches of datagrams for kit.udp_messages. Unavailable while recording or replaying.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 232 | 1.6 | global | `udp_listen` | `async_io` | version-resilient |
+
+```c
+int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `address` | `str` | A local IP literal or localhost and a port from 1024 to 65535. |
+| `callback` | `u32` | The callback number. |
+
+Result: [`handle:async_op`](README.md#handles). The listener. Use kit.udp_reply to send and async_cancel to close it.

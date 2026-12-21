@@ -233,7 +233,7 @@ Returnerer 0 når kallet lykkes.
 
 ## try_break_as_player
 
-Legger én blokk i kø til et senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i overlevelsesmodus, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken.
+Legger én blokk i kø til et senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i overlevelsesmodus, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken. Med `mine_from_origin` godtas også mål utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken målt i tre dimensjoner. Flere brudd flytter ikke sentrum eller forlenger fristen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -271,3 +271,65 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokkposisjonen. |
 
 Resultat: `u32`. Blokktilstandens ID ved kjøring.
+
+## blocks_transform
+
+Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla. Egendefinerte tilstander beholder ID-ene sine. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkenheter eller enheter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 239 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Bare målene teller, med begge endepunktene inkludert. Grensen er 4 096 blokker. |
+| `states` | `bytes` | Bytene fra `blocks_read`, én `u32` i little-endian-format per blokk i rekkefølgen Y, Z, X. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speilvendingen som utføres først. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Rotasjonen etter speilvendingen. |
+
+Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Y er uendret.
+
+## break_blocks_as_player
+
+Legg 1 til 1024 ulike blokker i kø i angitt rekkefølge etter at spilleren selv har utvunnet en blokk i overlevelsesmodus. Abonner på `player_mined`. Serveren sjekker hele listen før den godtas, og kontrollerer hver blokk på nytt underveis. Hvis en overordnet blokk mislykkes, blokkeres alle som avhenger av den. Les `break_batch_result` i stedet for å vente på `player_break_result`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 244 | 1.6 | region | `mine_as_player` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som utvant den opprinnelige blokken. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen spilleren er i. |
+| `origin` | `i64` | Den opprinnelige operasjonen fra en `player_mined`-hendelse utløst direkte av spilleren. |
+| `targets` | `bytes` | Fortløpende poster på 20 byte i little-endian-format med `x:i32`, `y:i32`, `z:i32`, `expected:u32` (nøyaktig tilstand ved kjøring) og `parent:u32`. Bruk null for en uavhengig blokk eller indeksen, regnet fra én, til en tidligere blokk som deler en flate, kant eller et hjørne. |
+| `reserve` | `i32` | Minste gjenværende holdbarhet for verktøyet. Null gir vanlig slitasje. Negative verdier er ugyldige. |
+
+Resultat: `i64`. En ID for denne plugininstansen. En plass i køen bekrefter ikke at blokken er utvunnet.
+
+## break_batch_result
+
+Fra neste tick kan du lese opptil 64 ferdige resultater i rekkefølge. Gå fram like mange plasser som du fikk resultater, til du når det totale antallet `count`. ID-en er gyldig i 200 tick etter at serien er ferdig. Ukjente eller utløpte ID-er, ID-er fra en annen instans og ID-er fra før en ny innlasting gir `not_found`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 245 | 1.6 | region, global | `mine_as_player` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `ticket` | `i64` | ID-en fra `break_blocks_as_player`. |
+| `offset` | `i32` | Startindeks regnet fra null. Negative verdier eller verdier over `count` gir `bad_argument`. Siden er tom ved eller forbi slutten av de ferdige resultatene. |
+
+Resultat: `bytes`. En navnløs NBT-forbindelse med `origin:Long`, `count:Int`, `offset:Int` og `results:List<Compound>`. Hver post har `pos:IntArray`, `op:Long` og `reason:String`. I tillegg til årsakene fra `player_break_result` brukes `blocked` når en overordnet blokk mislyktes, og `tool_reserve` for å bevare minste holdbarhet.
