@@ -308,7 +308,7 @@ Returns 0 on success.
 
 ## frame_emit
 
-Emits a raw protocol frame on a connection this plugin claimed with `connection_translate`. `clientbound` frames go directly to the client wire in call order with `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope, the frame is applied on the network thread. Returns `denied` if this plugin did not claim the connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider calls, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change limit.
+Emits a raw protocol frame on a connection this plugin claimed with `connection_translate`. `clientbound` frames go directly to the client wire in call order with `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope, the frame is applied on the network thread. Returns `denied` if this plugin did not claim the connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed`, auth-provider calls, or `serverbound` on `accepted`, `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change limit.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ Returns 0 on success.
 
 ## connection_protocol_set
 
-Sets the client protocol version recorded on the current connection, which `connection_info` reports and online-mode X25519 session key derivation uses in login. Returns `denied` in `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`, `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, auth-provider calls, after login encryption starts, or in configuration/play, and `stale_handle` for another connection.
+Sets the client protocol version recorded on the current connection, which `connection_info` reports and online-mode X25519 session key derivation uses in login. Returns `denied` in `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`, `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, `accepted`, auth-provider calls, after login encryption starts, or in configuration/play, and `stale_handle` for another connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ Returns 0 on success.
 
 ## registry_remap_fallback
 
-Sets a many-to-one outbound fallback mapping for one registry on the current connection, allowing multiple server IDs to map onto the same client ID (for example mapping newer blocks to stone). Replaces any existing bijective or fallback mapping on that registry. For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are `(server_id, client_id)`. An empty mapping clears an active fallback without disturbing a bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` in non-handshake packet hooks, `closed`, or auth-provider calls, `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and `stale_handle` for another connection.
+Sets a many-to-one outbound fallback mapping for one registry on the current connection, allowing multiple server IDs to map onto the same client ID (for example mapping newer blocks to stone). Replaces any existing bijective or fallback mapping on that registry. For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are `(server_id, client_id)`. An empty mapping clears an active fallback without disturbing a bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` in non-handshake packet hooks, `closed`, `accepted`, or auth-provider calls, `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and `stale_handle` for another connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

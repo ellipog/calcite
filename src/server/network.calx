@@ -57,6 +57,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED}
 import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
@@ -414,7 +415,7 @@ import world.analog_output.{book_pages}
 import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
 import world.menu.{can_pick_up, menu_of}
-import world.menu.{CLONE, PICKUP_ALL, BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, THROW, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, continue_quick_move, continue_throw, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
+import world.menu.{CLONE, PICKUP_ALL, BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, THROW, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Clicker, Effect, click_button, continue_quick_move, continue_throw, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots, is_item_enabled}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
@@ -9476,6 +9477,9 @@ pub struct Network {
     // Unclaimed charged-creeper drops survive removal only until this barrier.
     blast_skulls: Map<(usize, i32), (i64, i64)> = Map<(usize, i32), (i64, i64)>()
     shooter_draws: Map<(usize, usize, i32), LegacyRandom> = Map<(usize, usize, i32), LegacyRandom>()
+    // What the listeners another owner held heard while an owner's turn ran, by level and ID in
+    // the order heard, each told once no owner's turn runs (CAL-2623).
+    split_hearings: List<(usize, i32, Hearing)> = List<(usize, i32, Hearing)>()
     // The chunks kept as the way of the nether portal of the entity about to step began to be
     // read, just before its step, `portal_ways_read`, for its travel in that step,
     // `entity_travel` (D578, CAL-527).
@@ -15389,7 +15393,8 @@ impl Network {
 
     // The entity chunks of the level `d` for the journal's batch (CAL-1040), each as
     // `store_entity_chunk` would save it, changing nothing: those an entity came into or went out
-    // of since the last batch, so an entity that moves is in one of them and not both; those
+    // of since the last batch, so a moving entity appears only once; those where a hopper
+    // changed a vehicle's inventory or picked up part of an item stack; those
     // around each player in the level, whose entities they touch, name, feed, ride, drop and pick
     // up; those unloaded since the last atomic batch (preserved until durably acknowledged so
     // transient journal failures retry them in the next complete checkpoint, CAL-1761); and those
@@ -19541,7 +19546,6 @@ impl Network {
         self.note_marks(d, 1)
         let p_bt_0 = self.profiler.clock_ns()
         if runs {
-            self.levels[d].items = self.items.take()
             let shared = if let set = self.commands { set.tree.items.copy() } else { none }
             self.levels[d].shared_items = shared
             // Each command block's tick as the block ticks come to it, which the network runs, the
@@ -19558,6 +19562,8 @@ impl Network {
                     self.levels[d].place.wearers = wearers
                     self.levels[d].place.shearables = shearables
                 }
+                // Dispenser targets need the copper golem's shearable item tag before we lend the codecs.
+                self.levels[d].items = self.items.take()
                 if (ahead0.touchers or ahead0.arrows) and d < self.entities.len() {
                     var bt_touchers: List<(Aabb, bool)>? = none
                     var bt_arrows: List<(f64, f64, f64)>? = none
@@ -19692,7 +19698,6 @@ impl Network {
                 self.items = self.levels[d].items.take()
                 self.flush_level_work(d)
             } else {
-                self.items = self.levels[d].items.take()
                 // What the level's steps before the block ticks queued, a waking player's bed's
                 // neighbours for one, called back before the fluid ticks, as after block ticks
                 // (CAL-2160).
@@ -20095,19 +20100,42 @@ impl Network {
     // `hear_entities` of each level, between ticks (CAL-978).
     fn hear_all_entities(mut self) {
         for d in 0..self.levels.len() {
-            if not self.levels[d].entity_hearings.is_empty() {
+            if not self.levels[d].entity_hearings.is_empty() or self.split_hearings.any(|h| h.0 == d) {
                 self.hear_entities(d)
             }
         }
     }
 
     // What the listeners of the level `d`'s entities heard as game events were posted, each told
-    // it in turn, `Mob.hear` (CAL-275).
+    // it in turn, `Mob.hear` (CAL-275). One another owner holds can't be lent in an owner's turn,
+    // so what it heard there waits, and it's told once no owner's turn runs, after what the turns
+    // run so far told and before what's heard after them, at the next player's tick or as the
+    // block entities tick, before the barrier (CAL-2623). It hears it as it and its source are
+    // then, after its own turn where that ran in between, where a single owner's run tells it as
+    // the poster ticks.
     fn hear_entities(mut self, d: usize) {
-        if self.levels[d].entity_hearings.is_empty() {
+        var waited = false
+        if not self.split_hearings.is_empty() and d < self.entities.len() {
+            if let cx_eb_2623 = self.entities[d] {
+                let es = cx_eb_2623.value else panic("empty es")
+                waited = es.list.sender() == none and self.split_hearings.any(|h| h.0 == d)
+            }
+        }
+        if self.levels[d].entity_hearings.is_empty() and not waited {
             return
         }
-        let hearings = self.levels[d].take_entity_hearings()
+        var hearings = self.levels[d].take_entity_hearings()
+        if waited {
+            var first = List<(i32, Hearing)>()
+            for (at, id, heard) in self.split_hearings {
+                if at == d {
+                    first.push((id, heard.copy()))
+                }
+            }
+            self.split_hearings.retain(|h| h.0 != d)
+            first.extend(hearings)
+            hearings = first
+        }
         var es_bx = self.take_entities_box(d)
         if let es = mut es_bx.value {
             for (id, heard) in hearings {
@@ -20127,6 +20155,8 @@ impl Network {
                         }
                     }
                     es.list.give_back_mob_box(mbx)
+                } else if es.list.remote_entity(id) {
+                    self.split_hearings.push((d, id, heard.copy()))
                 }
             }
         }
@@ -20236,6 +20266,8 @@ impl Network {
     // added, `onTrackingStart`. Each one's feet that something else put in another section, as
     // riding does, `positionRider`, or a teleport, has its radii sent then and there, as
     // `setPosRaw` moves it, `DynamicGameEventListener.move`, its level's entities put back for it.
+    // One another owner holds in an owner's turn can't be lent to move it, so it's kept as it's
+    // read, where it's registered, until its own owner follows it (CAL-2623).
     fn follow_listeners(mut self, d: usize, es: own LevelEntities, ticking: i32?) -> LevelEntities {
         if self.levels[d].listening.is_empty() {
             let need_ticking = match ticking {
@@ -20271,7 +20303,7 @@ impl Network {
                     break
                 }
                 let (peeked, moved_peek) = all.list.peek_listener(l.id)
-                if moved_peek {
+                if moved_peek and not all.list.remote_entity(l.id) {
                     need_update = true
                     break
                 }
@@ -20308,7 +20340,7 @@ impl Network {
                 continue
             }
             let (peeked, moved_peek) = all.list.peek_listener(id)
-            if not moved_peek {
+            if not moved_peek or all.list.remote_entity(id) {
                 if let now = peeked {
                     kept.push(now)
                 }
@@ -20335,6 +20367,33 @@ impl Network {
             self.debug_listener_radii(d, id, radii)
         }
         return self.take_entities(d)
+    }
+
+    /// For tests (CAL-2623): the listener of the mob `id` in the level `d` registered nowhere yet
+    /// at the section `stale`, as one read from its chunk is before its first tick, then the
+    /// level's listeners followed in the turn of the owner holding `turn_of`; its listener among
+    /// them after.
+    pub fn follow_listeners_in_turn(mut self, d: usize, id: i32, stale: (i32, i32, i32), turn_of: i32) -> EntityListener? {
+        var es = self.take_entities(d)
+        var mob = es.list.lend_mob(id) else panic("no mob {id}")
+        if let ls = mut mob.living.listening {
+            ls.feet = none
+            ls.at = some(stale)
+        } else {
+            panic("{id} has no listener")
+        }
+        es.list.give_back_mob(mob)
+        let k = es.list.owner_slot(turn_of) else panic("no owner holds {turn_of}")
+        es.list.begin_owner(k)
+        var followed = self.follow_listeners(d, es, none)
+        followed.list.end_owner()
+        self.put_entities(d, followed)
+        for l in self.levels[d].listening {
+            if l.id == id {
+                return some(l)
+            }
+        }
+        return none
     }
 
     // `follow_listeners` while the player `con` is taken out of the connections, as `move_vehicle`
@@ -27818,6 +27877,8 @@ impl Network {
 
     // Refreshes `sitting_cats`, `carts`, and `cart_outputs` in `self.levels[d].place` from a live
     // `Entities` list (used both when entities are in place and when lent out, CAL-1468, CAL-1475).
+    // In an owner's turn another owner's cats and carts are read as the cut has them, and the
+    // snapshot stays dirty for the next read outside a turn to take them live (CAL-2572).
     fn refresh_entity_place_from(mut self, d: usize, list: mut Entities) {
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             list.cart_unpacked(cart, slots)
@@ -27826,20 +27887,25 @@ impl Network {
             return
         }
         self.levels[d].place_refreshes += 1
+        let turn = list.sender() != none and not list.commanding
+        let view = list.callback_view()
         if let s = self.levels[d].shared_env() {
             let (cats, carts, outputs) = list.place_snapshot(s.value.facts)
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
             self.levels[d].place.cart_outputs = outputs
-            list.place_dirty = false
+            if not turn {
+                list.place_dirty = false
+            }
         } else {
             let (cats, carts) = list.place_snapshot_plain()
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
-            if not list.has_place_entities() {
+            if not turn and not list.has_place_entities() {
                 list.place_dirty = false
             }
         }
+        list.restore_view(view)
     }
 
     // Refreshes `sitting_cats`, `carts`, and `cart_outputs` in `self.levels[d].place` from live
@@ -31933,9 +31999,37 @@ impl Network {
         return out
     }
 
+    // This is a notice, not a packet. Only the translator's explicit emissions go
+    // on the wire. Its reply must precede configuration, even after a login wait.
+    fn notify_translator_accepted(mut self, con: mut Connection) -> bool {
+        var data = List<u8>()
+        if let profile = con.profile {
+            if let err(_) = profile_tag(profile, "uuid").write_any(mut data) { return false }
+        } else {
+            return false
+        }
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let prev_info = self.bind_net_conn(con)
+        let prev_client = self.swap_plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
+        let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, PROTOCOL_STATE_LOGIN, FRAME_DIRECTION_ACCEPTED, 0, data)
+        _ = self.swap_plugins_client(prev_client)
+        self.restore_net_conn(prev_info)
+        if let FrameResult.Disabled = res { return false }
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) { return false }
+        self.flush_hooks(mut con)
+        return not con.closing and not con.gone
+    }
+
     // `finishLoginAndWaitForClient`: the client sent its profile, to acknowledge.
     fn finish_login(mut self, con: mut Connection) {
         if con.hooks.own_login() {
+            if (con.hooks.translate_flags & TRANSLATE_FLAG_NOTIFY_ACCEPTED) != 0 {
+                if not self.notify_translator_accepted(mut con) {
+                    if not con.closing and not con.gone { self.close(mut con) }
+                    return
+                }
+            }
             if con.hooks.login_enter_config {
                 con.login = LoginState.Accepted
                 con.phase = Phase.Configuration
@@ -36632,8 +36726,7 @@ impl Network {
 
     fn prepare_registry_reload(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>, World, Configuration, List<LevelRegistryFence>) ! String {
         let installed = self.world.registries.copy() else fail String("the world has no registries")
-        let extended = try custom.value.append_items(installed, previous)
-        let registries = try custom.value.append_synced(extended)
+        let registries = try custom.value.append_items(installed, previous)
         let configuration = try self.configuration.with_registry_reload(registries.value, custom)
         var format = try ChunkFormat.new(registries.value)
         format.states = custom.value.states_codec(format.states)
@@ -44527,7 +44620,7 @@ impl Network {
     // `openCustomInventoryScreen` of the horse `horse` for the player (CAL-179): tamed, with
     // nothing riding it but them, `openHorseInventory`: the menu they have open closed first, the
     // next container ID, `ClientboundMountScreenOpenPacket` with its chest's columns where it has
-    // one, `mount_chest`, then its menu, its saddle, body armor and chest's
+    // one, then its menu, its saddle, body armor and chest's
     // slots, then their inventory, sent whole.
     fn open_mount(mut self, con: mut Connection, horse: i32) {
         if not self.items_ready() {
@@ -44536,22 +44629,16 @@ impl Network {
         let d = con.player.dim
         let es = self.take_entities(d)
         let opens = es.list.mount_opens(horse, con.player.entity_id)
-        let view = es.list.mount_view(horse)
-        let chest = es.list.mount_chest(horse)
-        let made = es.list.mount_inventory_made(horse) ?? 0
+        let contents = es.list.mount_items(horse)
         self.put_entities(d, es)
         if not opens {
             return
         }
-        let (saddle, body, _, _, _, _, _) = view else return
-        let (columns, chested) = chest else return
-        let o = Opening { kind: HORSE_MENU, menu_type: String(), title: Component.empty(), parts: List<Part>(), mount: some(horse), mount_slots: chested.len(), mount_made: made }
-        var held: List<Tag?> = [saddle, body]
-        for s in chested {
-            held.push(s.copy())
-        }
+        let (columns, made, held, _) = contents else return
+        let size = held.len()
+        let o = Opening { kind: HORSE_MENU, menu_type: String(), title: Component.empty(), parts: List<Part>(), mount: some(horse), mount_slots: size - 2, mount_made: made }
         if self.plugins_listen(EVENT_CONTAINER_OPEN) {
-            if self.container_open_event(mut con, none, held.copy()).cancelled { return }
+            if self.container_open_event(mut con, none, held).cancelled { return }
             if con.player.awaiting or con.player.dim != d or not self.mount_valid(con, horse, made) { return }
         }
         if con.player.container != none {
@@ -44564,7 +44651,7 @@ impl Network {
         // Its columns, a donkey's chest's 5, each of 3 slots after its saddle's and armour's.
         self.send(mut con, ClientboundMountScreenOpen { container_id: id, columns: columns, entity_id: horse }, State.Play)
         con.menu_serial = con.menu_serial.wrapping_add(1)
-        con.player.container = some(OpenContainer { id: id, opening: o, menu: Menu.of(38 + chested.len()), held: held })
+        con.player.container = some(OpenContainer { id: id, opening: o, menu: Menu.of(36 + size) })
         self.listen_container(mut con)
         self.send_container(mut con)
     }
@@ -44655,13 +44742,7 @@ impl Network {
         }
         let cx_eb_35502 = self.entities[d] else return false
         let es = cx_eb_35502.value else panic("empty es")
-        if es.list.mount_inventory_made(horse) != some(made) {
-            return false
-        }
-        let (_, _, _, _, _, alive, bounds) = es.list.mount_view(horse) else return false
-        if not alive {
-            return false
-        }
+        let bounds = es.list.mount_bounds(horse, made) else return false
         let pose = con.player.entity_data.number(POSE_ID)
         return entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, bounds, 4.0)
     }
@@ -44684,16 +44765,16 @@ impl Network {
             return Slots { inv: con.player.inventory.copy(), container: top.value.copy(), kind: open.opening.kind }
         }
         let d = con.player.dim
-        let menu_held = holds_own(open.opening.kind)
-        var held = if menu_held { open.held.copy() } else if open.opening.ender { con.player.ender.items.copy() } else if let boat = open.opening.vehicle { self.boat_items(d, boat) } else { items_of(self.levels[d], open.opening) }
-        if open.opening.vehicle != none and held.is_empty() {
-            // A chest boat or minecart gone while its menu's open, till `stillValid` closes it: its
-            // container as its breaking left it, every slot emptied by `Containers.dropContents`,
-            // 5 of a hopper minecart's and 27 of the rest (CAL-530).
-            let n = if open.opening.kind == HOPPER_MENU { 5 } else { 27 }
-            for _ in 0..n {
-                held.push(none)
-            }
+        let held = if holds_own(open.opening.kind) {
+            open.held.copy()
+        } else if open.opening.mount != none {
+            List<Tag?>()
+        } else if open.opening.ender {
+            con.player.ender.items.copy()
+        } else if let boat = open.opening.vehicle {
+            self.boat_items(d, boat)
+        } else {
+            items_of(self.levels[d], open.opening)
         }
         var slots = Slots { inv: con.player.inventory.copy(), container: held, kind: open.opening.kind, ender: open.opening.ender, recipes: self.world.recipes.copy(), limited: self.crafting_book(con) }
         if let owner = open.opening.mount ?? open.opening.vehicle {
@@ -44701,8 +44782,17 @@ impl Network {
                 if let cx_eb_35546 = self.entities[d] {
                     let es = cx_eb_35546.value else panic("empty es")
                     slots.passenger_depth = es.list.passenger_depth(es.list.vehicle_of(owner))
+                    // Another viewer or a pair of shears can change the mount between clicks.
+                    if open.opening.mount != none {
+                        if let (_, _, contents, mount) = es.list.mount_items(owner, some(open.opening.mount_made)) {
+                            slots.container = contents
+                            slots.mount = some(mount)
+                        }
+                    }
                 }
             }
+            // Keep the player's slot numbers after a vehicle breaks and until the menu closes (CAL-530).
+            while slots.container.len() < open.opening.slots() { slots.container.push(none) }
         }
         // A merchant's offers, as it has them now, and its menu's picked trade and active offer.
         if let trader = open.opening.trader {
@@ -44716,17 +44806,6 @@ impl Network {
             }
             slots.hint = open.hint
             slots.active = open.active
-        }
-        // What a horse's saddle and body armor slots take (CAL-179).
-        if let horse = open.opening.mount {
-            if d < self.entities.len() {
-                if let cx_eb_35566 = self.entities[d] {
-                    let es = cx_eb_35566.value else panic("empty es")
-                    if let (_, _, saddle, body, entity, _, _) = es.list.mount_view(horse) {
-                        slots.mount = some(Mount { saddle: saddle, body: body, entity: entity })
-                    }
-                }
-            }
         }
         // What a furnace's input takes from a shift-click, its recipe type's property set
         // (CAL-336).
@@ -46313,13 +46392,6 @@ impl Network {
         if holds_own(open.opening.kind) {
             open.held = slots.container.copy()
         }
-        // A horse's menu's slots are what it wears, `createEquipmentSlotContainer` (CAL-179).
-        if let horse = open.opening.mount {
-            let d = con.player.dim
-            var es = self.take_entities(d)
-            es.list.mount_worn(horse, slots.container.copy())
-            self.put_entities(d, es)
-        }
         open.hint = slots.hint
         open.active = slots.active
         open.selected = slots.selected
@@ -46555,7 +46627,7 @@ impl Network {
     // `setChanged`: a block entity's slots kept for when its chunk next saves, without its chunk
     // marked unsaved, so a chunk changed by nothing else isn't saved again for it (CAL-900).
     fn container_kept(mut self, con: mut Connection, o: Opening, held: List<Tag?>) {
-        if o.ender or o.vehicle != none {
+        if o.ender or o.vehicle != none or o.mount != none {
             _ = self.container_written(mut con, o, held)
             return
         }
@@ -46571,6 +46643,13 @@ impl Network {
     fn container_written(mut self, con: mut Connection, o: Opening, held: List<Tag?>) -> bool {
         if o.ender {
             con.player.ender.set_all(held.copy())
+            return false
+        }
+        if let horse = o.mount {
+            let d = con.player.dim
+            var es = self.take_entities(d)
+            es.list.mount_worn(horse, o.mount_made, held)
+            self.put_entities(d, es)
             return false
         }
         if let boat = o.vehicle {
@@ -46853,6 +46932,7 @@ impl Network {
         let open = con.player.container else return none
         if not self.plugins_listen(EVENT_CONTAINER_CLOSE) { return none }
         if let top = open.virtual_slots { return some(top.value.copy()) }
+        if open.opening.mount != none { return some(self.container_slots(con).container) }
         if holds_own(open.opening.kind) { return some(open.held.copy()) }
         if open.opening.ender { return some(con.player.ender.items.copy()) }
         let d = con.player.dim
@@ -53973,7 +54053,7 @@ impl Network {
             Shown.Rang(shown) => return self.shown_rang(es, d, id, shown),
             Shown.ChestOpened(shown) => return self.shown_chest_opened(es, d, id, shown),
             Shown.ChestLoot(shown) => return self.shown_chest_loot(es, d, id, shown),
-            Shown.ChestItems(shown) => return self.shown_chest_items(es, d, shown),
+            Shown.ChestItems(shown) => return self.shown_chest_items(es, d, id, shown),
             Shown.Opened(shown) => return self.shown_opened(es, d, id, shown),
             Shown.Cracked(shown) => return self.shown_cracked(es, d, id, shown),
             Shown.Broke(shown) => return self.shown_broke(es, d, shown),
@@ -56033,12 +56113,13 @@ impl Network {
 
     // `show_one`'s `Shown.ChestItems`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_chest_items(mut self, es: own LevelEntities, d: usize, shown: ((i32, i32, i32), List<(i32, i32, i32)>, List<Tag?>)) -> LevelEntities {
+    fn shown_chest_items(mut self, es: own LevelEntities, d: usize, id: i32, shown: ((i32, i32, i32), List<(i32, i32, i32)>, List<Tag?>)) -> LevelEntities {
         let (pos, parts, items) = shown
         var out = es
         self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         self.golem_chest_items(d, pos, parts.copy(), items.copy())
+        out.list.journal_item_transfer(id)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
         }
@@ -57093,26 +57174,45 @@ impl Network {
         // A piglin's hunt, `StartHuntingHoglin`'s end (CAL-200): the grown piglins near it told
         // of the hoglin, `broadcastAngerTarget`, then those it sees not hunting for a while,
         // `dontKillAnyMoreHoglinsForAWhile`, each drawn from the level's random in turn.
+        // Another owner's row it reads as the cut has it. Another owner's piglin, which it still
+        // remembers from before that one crossed, its own owner tells: of the hoglin as a hurt
+        // piglin's alert, and not to hunt at the barrier (CAL-2572).
         self.send_level_events(d)
-        let lf = self.living_facts.take() else return es
+        var all = es
+        let lf = self.living_facts.take() else return all
         var target: Near? = none
         if let shared = self.levels[d].shared_env() {
             let Env { facts: f, .. } = shared.value
-            target = self.attacker_near(es, h.target, PIGLIN, lf, f)
+            let view = all.list.callback_view()
+            target = self.attacker_near(all, h.target, PIGLIN, lf, f)
+            all.list.restore_view(view)
         }
         self.living_facts = some(lf)
-        var all = es
         var random = self.levels[d].lend_level_random()
         if let by = target {
+            var held = List<i32>()
             for p in h.told {
-                var told = all.list.lend_mob(p) else continue
+                var told = all.list.lend_mob(p) else {
+                    if held_elsewhere(all.list, p) {
+                        held.push(p)
+                    }
+                    continue
+                }
+                let view = all.list.callback_view()
                 let (current, player) = self.told_reads(all, d, told)
+                all.list.restore_view(view)
                 told.piglin_told(by, false, current, player, mut random)
                 all.list.give_back_mob(told)
             }
+            if not held.is_empty() {
+                self.piglin_alerts.push(PiglinAlert { dim: d, target: by, piglins: held, universal: false })
+            }
         }
         for p in h.nearest {
-            var seen = all.list.lend_mob(p) else continue
+            var seen = all.list.lend_mob(p) else {
+                _ = all.list.defer_own(p, Shown.Hunt(Hunt { target: h.target, told: List<i32>(), nearest: [p] }))
+                continue
+            }
             seen.dont_hunt(mut random)
             all.list.give_back_mob(seen)
         }
@@ -57127,22 +57227,28 @@ impl Network {
         // `start_riding` boards, a baby piglin onto what rides a hoglin on top,
         // `Piglin.startRiding`'s `getTopPassenger` (CAL-1203), where it waits to board for
         // nothing and nothing rides that, `canRide` and `canAddPassenger`; then
-        // `ENTITY_MOUNT` where what it boarded is, made by it (CAL-275).
+        // `ENTITY_MOUNT` where what it boarded is, made by it (CAL-275). Another owner's vehicle
+        // and riders it reads as the cut has them, and a boarding onto them is mailed to the
+        // barrier, whose boarding posts its `ENTITY_MOUNT` and triggers where it boards, as
+        // `mount_entity` has it (CAL-2572).
         var all = es
-        if all.list.start_riding(id, v, false) {
-            let vehicle = all.list.vehicle_of(id) ?? v
-            let by = all.list.event_source(id)
-            let riders = all.list.indirect_player_riders(vehicle)
-            if let p = all.list.place(vehicle) {
-                self.post_by_entity(d, "minecraft:entity_mount", p, by)
-            }
-            // And the players riding it given `started_riding` (CAL-1106), with `es` back so
-            // `looted` resolves `vehicle_kind` and `vehicle_passengers` (CAL-1471).
-            self.put_entities(d, all)
-            self.trigger_started_riding(riders)
-            return self.take_entities(d)
+        let view = all.list.callback_view()
+        let on = all.list.start_riding(id, v, false)
+        all.list.restore_view(view)
+        if not on {
+            return all
         }
-        return all
+        let vehicle = all.list.vehicle_of(id) else return all
+        let by = all.list.event_source(id)
+        let riders = all.list.indirect_player_riders(vehicle)
+        if let p = all.list.place(vehicle) {
+            self.post_by_entity(d, "minecraft:entity_mount", p, by)
+        }
+        // And the players riding it given `started_riding` (CAL-1106), with `es` back so
+        // `looted` resolves `vehicle_kind` and `vehicle_passengers` (CAL-1471).
+        self.put_entities(d, all)
+        self.trigger_started_riding(riders)
+        return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Boarded`, in a function of its own, so its locals aren't in a debug
@@ -58447,6 +58553,44 @@ impl Network {
             all.list.give_back_mob(hog)
         }
         return all
+    }
+
+    // The piglins of the level `d` told of what hurt one of them or of a hoglin hunted while its
+    // entities `all` were out, as `broadcastAngerTarget` and `broadcastRetreat` tell them then and
+    // there (CAL-200). Another owner's piglin, in an owner's turn, stays in its alert until its own
+    // owner has it, in its turn or at the barrier (CAL-2572).
+    fn tell_piglins(mut self, all: mut LevelEntities, d: usize) {
+        var left = List<PiglinAlert>()
+        for a in self.piglin_alerts.copy() {
+            if a.dim != d {
+                left.push(a.copy())
+                continue
+            }
+            var held = List<i32>()
+            for p in a.piglins {
+                var told = all.list.lend_mob(p) else {
+                    if held_elsewhere(all.list, p) {
+                        held.push(p)
+                    }
+                    continue
+                }
+                let (current, player) = self.told_reads(all, d, told)
+                var random = self.levels[d].lend_level_random()
+                if a.retreat {
+                    told.piglin_retreat(a.target, mut random)
+                } else {
+                    told.piglin_told(a.target, a.universal, current, player, mut random)
+                }
+                self.levels[d].give_back_level_random(random)
+                all.list.give_back_mob(told)
+            }
+            if not held.is_empty() {
+                var kept = a.copy()
+                kept.piglins = held
+                left.push(kept)
+            }
+        }
+        self.piglin_alerts = left
     }
 
     // Where the entity `id` is, a mob of `es` or a player, if it's found.
@@ -67771,8 +67915,15 @@ impl Network {
     // own `can_break` holds of the block and its block entity, `AdventureModePredicate.test`, with
     // what that last tested kept, `adventure_given` (CAL-495).
     // Whether any entity (including non-living) with UUID `uuid` exists in any loaded dimension,
-    // matching `EntityReference.getEntity(owner, level)` (CAL-1423).
+    // matching `EntityReference.getEntity(owner, level)` (CAL-1423). Another owner's, in a turn, as
+    // the impact saw it at the cut, as `owned_by_any` has it (CAL-2572).
     fn has_entity_uuid(mut self, d: usize, list: Entities, uuid: (i64, i64)) -> bool {
+        if self.missing_shooter(list, uuid) {
+            return false
+        }
+        if self.observed_shooter(list, uuid) != none {
+            return true
+        }
         if list.id_with_uuid(uuid) != none {
             return true
         }
@@ -80895,26 +81046,7 @@ impl Network {
                 }
             }
             if not self.piglin_alerts.is_empty() {
-                var piglins_left = List<PiglinAlert>()
-                for a in self.piglin_alerts.copy() {
-                    if a.dim == d {
-                        for p in a.piglins {
-                            var told = all.list.lend_mob(p) else continue
-                            let (current, player) = self.told_reads(all, d, told)
-                            var random = self.levels[d].lend_level_random()
-                            if a.retreat {
-                                told.piglin_retreat(a.target, mut random)
-                            } else {
-                                told.piglin_told(a.target, a.universal, current, player, mut random)
-                            }
-                            self.levels[d].give_back_level_random(random)
-                            all.list.give_back_mob(told)
-                        }
-                    } else {
-                        piglins_left.push(a.copy())
-                    }
-                }
-                self.piglin_alerts = piglins_left
+                self.tell_piglins(mut all, d)
             }
             if not self.forgiven.is_empty() {
                 var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
@@ -81826,26 +81958,7 @@ impl Network {
             self.hoglin_alerts = left
         }
         if not self.piglin_alerts.is_empty() {
-            var piglins_left = List<PiglinAlert>()
-            for a in self.piglin_alerts.copy() {
-                if a.dim == d {
-                    for p in a.piglins {
-                        var told = all.list.lend_mob(p) else continue
-                        let (current, player) = self.told_reads(all, d, told)
-                        var random = self.levels[d].lend_level_random()
-                        if a.retreat {
-                            told.piglin_retreat(a.target, mut random)
-                        } else {
-                            told.piglin_told(a.target, a.universal, current, player, mut random)
-                        }
-                        self.levels[d].give_back_level_random(random)
-                        all.list.give_back_mob(told)
-                    }
-                } else {
-                    piglins_left.push(a.copy())
-                }
-            }
-            self.piglin_alerts = piglins_left
+            self.tell_piglins(mut all, d)
         }
         if not self.forgiven.is_empty() {
             var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
@@ -94278,6 +94391,12 @@ impl Network {
             let kind = if t.end { "an end" } else { "a nether" }
             var known: (usize, Set<i64>)? = none
             if not self.portal_ready_now_for(t, mut known) {
+                // Keep the entity in the End if the exit cannot read the spawn height.
+                if t.end and self.dim_is(d, "the_end") {
+                    var es = self.take_entities(d)
+                    es.list.end_stuck = some(id)
+                    self.put_entities(d, es)
+                }
                 self.levels[d].unimplemented("An entity's {kind} portal way read before its chunks were loaded")
                 continue
             }
@@ -155262,9 +155381,9 @@ fn profile_report(key: String, argument: Component, profile: Tag) -> Component {
 // they hold.
 // A player's profile as `ResolvableProfile.CODEC` writes a resolved one (CAL-320): their UUID,
 // name and properties, those where they have any.
-fn profile_tag(p: GameProfile) -> Tag {
+fn profile_tag(p: GameProfile, id_key: str = "id") -> Tag {
     var m = JavaHashMap<String, Tag>()
-    m.insert(String("id"), uuid_tag((p.id.most, p.id.least)))
+    m.insert(String(id_key), uuid_tag((p.id.most, p.id.least)))
     m.insert(String("name"), Tag.Str(p.name.copy()))
     if not p.properties.is_empty() {
         var props = List<Tag>()
@@ -158584,6 +158703,17 @@ struct PiglinAlert {
     universal: bool
     // Whether those told are to retreat from it, `broadcastRetreat`, rather than be angry at it.
     retreat: bool = false
+}
+
+// Whether `id` is another owner's row of `list` while an owner's turn runs, which only its own
+// owner lends (CAL-2568, CAL-2572).
+fn held_elsewhere(list: Entities, id: i32) -> bool {
+    let k = list.sender() else return false
+    if list.commanding {
+        return false
+    }
+    let home = list.owner_slot(id) else return false
+    return home != k
 }
 
 // What a player's attack did to a mob, `player_attack`, an armor stand, `attack_stand` (D441), or

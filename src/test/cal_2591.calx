@@ -1,0 +1,210 @@
+module test.cal_2591
+
+// CAL-2591: a thing an owner's rows with knockback or punch push may land where another owner's
+// rows are and act on them that tick, past what any one row's span reaches (CAL-2305). Knockback
+// resistance goes as low as -2 in vanilla, as a bouncy or sticky sulfur cube's is, tripling each
+// push, and the pushes on one thing add up, one for each row that hits it. Two regions 720 blocks
+// apart: two arrows shot from bows of punch 207 push a ravager of knockback resistance -2 from x
+// -20.5 among a line of East pigs, as do five of punch 248 one of resistance 0, and each roars
+// there in its turn, its roar reaching the pigs. Each unseals the East owner, and the skipping run
+// sends the same raw play bytes and keeps the same entity state as a run that keeps every cut
+// copy, as CALCITE_FREEZE_ALL does, and the 4-worker run, its entities checked each tick. An arrow
+// of a bow of power 255, which pushes nothing more, still seals both; a zombie holding a sword of
+// knockback 255, or wearing boots of soul speed 255, unseals the East owner; a mob holding a mace
+// of wind burst, whose blast goes off for each thing it hits, seals nothing.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+    // Each phase's name, then for each of its ticks whether the owners the West and East players
+    // are homed in were sealed: "W" or "-", then "E" or "-".
+    marks: List<String>
+    // Whether each pushed ravager came to the East pigs, a line each.
+    landed: String
+}
+
+// The players' IDs and what the phases saw so far.
+struct Seen {
+    west: i32
+    east: i32
+    marks: List<String> = List<String>()
+}
+
+// The phases, in the order `run_split` runs them, by their place in `Run.marks`.
+const QUIET: usize = 0
+const TRIPLED: usize = 1
+const VOLLEY: usize = 2
+const POWER: usize = 3
+const BLADE: usize = 4
+const SOUL: usize = 5
+const BURST: usize = 6
+
+// Runs `commands` at once, then `ticks` ticks, marking after each which players' owners were
+// sealed; then answers `probes`, a line each, kills what it tagged "p", and lets them go.
+fn phase(rig: mut Rig, seen: mut Seen, name: str, commands: List<String>, ticks: i32, probes: List<String>) -> String {
+    for c in commands {
+        rig.console(c.copy())
+    }
+    var line = String(name)
+    for _ in 0..ticks {
+        rig.tick_n(1)
+        let w = if rig.server.mob_home_sealed(0, seen.west) { "W" } else { "-" }
+        let e = if rig.server.mob_home_sealed(0, seen.east) { "E" } else { "-" }
+        line = "{line} {w}{e}"
+    }
+    seen.marks.push(line)
+    var probed = String()
+    for probe in probes {
+        probed.push_str(answer(mut rig, probe.copy()))
+        probed.push_str("\n")
+    }
+    rig.console(String("kill @e[tag=p]"))
+    rig.tick_n(25)
+    return probed
+}
+
+// `count` arrows at x -22.5, z 2.5, each flying 2 a tick east, shot from a bow of punch at
+// `level`, of damage 1, 2 and on, so each hurts more than the last and pushes too; then a ravager
+// at x -20.5 of knockback resistance `resistance`, tagged `tag`, whose roar comes in its next
+// turn, after it moves, so the arrows' turns come first and it roars where they push it.
+fn volley(count: i32, level: i32, resistance: str, tag: str) -> List<String> {
+    var out = List<String>()
+    for n in 1..(count + 1) {
+        out.push(#"summon arrow -22.5 -59.5 2.5 {Motion:[2.0d,0.0d,0.0d],damage:#{n}.0d,weapon:{id:"minecraft:bow",count:1,components:{"minecraft:enchantments":{"minecraft:punch":#{level}}}},Tags:["p"]}"#)
+    }
+    out.push(#"summon ravager -20.5 -60 2.5 {RoarTick:11,PersistenceRequired:1b,attributes:[{id:"minecraft:knockback_resistance",base:#{resistance}d}],Tags:["p","#{tag}"]}"#)
+    return out
+}
+
+// Whether the ravager tagged `tag` is among the East pigs.
+fn among_pigs(tag: str) -> String {
+    return "execute if entity @e[tag={tag},x=690,y=-100,z=-60,dx=70,dy=300,dz=120]"
+}
+
+// Two creative players 720 blocks apart at night, each with quiet mobs around them and a line of
+// pigs east of x 700, then the phases. "freeze_all" keeps every cut copy.
+fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2591-{mode}-{threads}", "West", true, some(100))
+    var rig = made
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    let west = rig.clients[west_at].id
+    let east = rig.clients[east_at].id
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    var seen = Seen { west: west, east: east }
+
+    var base: List<String> = ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6 \{Tags:[\"w_cow\"]\}", "summon sheep 6 -60 2", "summon pig 722 -60 6 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 8 \{Tags:[\"e_cow\"]\}", "summon sheep 726 -60 8"]
+    // A pig every block from x 700 to 750 along z 2.5, so what's pushed there lands among them.
+    for x in 700..751 {
+        base.push(#"summon pig #{x}.5 -60 2.5 {NoAI:1b,PersistenceRequired:1b,Tags:["e_line"]}"#)
+    }
+    _ = phase(mut rig, mut seen, "quiet", base, 6, [])
+    var landed = String()
+    // Each arrow's punch pushes the ravager 0.6 * 207 * 3 east, and the first's hurt 0.4 * 3, 746
+    // in all.
+    landed.push_str(phase(mut rig, mut seen, "tripled", volley(2, 207, "-2.0", "tripled"), 1, [among_pigs("tripled")]))
+    // Each arrow's punch pushes the ravager 0.6 * 248 east, and the first's hurt 0.4, 744 in all.
+    landed.push_str(phase(mut rig, mut seen, "volley", volley(5, 248, "0.0", "volley"), 1, [among_pigs("volley")]))
+    // An arrow of a bow of power 255 flying west, which pushes nothing more.
+    _ = phase(mut rig, mut seen, "power", [String(#"summon arrow -22.5 -59.5 -6.5 {Motion:[-0.5d,0.0d,0.0d],weapon:{id:"minecraft:bow",count:1,components:{"minecraft:enchantments":{"minecraft:power":255}}},Tags:["p"]}"#)], 4, [])
+    // A zombie holding a sword of knockback 255, whose blow may push what it hits as far.
+    _ = phase(mut rig, mut seen, "blade", [String(#"summon zombie -20.5 -60 -10.5 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:diamond_sword",count:1,components:{"minecraft:enchantments":{"minecraft:knockback":255}}}},Tags:["p"]}"#)], 4, [])
+    // A zombie wearing boots of soul speed 255, which may quicken it past its speed at the cut.
+    _ = phase(mut rig, mut seen, "soul", [String(#"summon zombie -20.5 -60 -10.5 {NoAI:1b,PersistenceRequired:1b,equipment:{feet:{id:"minecraft:diamond_boots",count:1,components:{"minecraft:enchantments":{"minecraft:soul_speed":255}}}},Tags:["p"]}"#)], 4, [])
+    _ = phase(mut rig, mut seen, "burst", [String(#"summon zombie -20.5 -60 -10.5 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:mace",count:1,components:{"minecraft:enchantments":{"minecraft:wind_burst":1}}}},Tags:["p"]}"#)], 4, [])
+
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2591 test never split into two mob waves"))
+    let state = "{answer(mut rig, "data get entity @e[tag=w_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=w_cow,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_cow,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_line,x=724,y=-61,z=2,dx=1,dy=2,dz=1,limit=1] Pos")}"
+    let skips = rig.server.mob_skips(0).0
+    let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { west: w_bytes, east: e_bytes, state: state, skips: skips, marks: seen.marks, landed: landed }
+}
+
+// Phase `at`'s marks, without its name.
+fn ticks_of(r: Run, at: usize) -> List<String> {
+    var out = List<String>()
+    let parts = r.marks[at].split(" ")
+    for j in 1..parts.len() {
+        out.push(parts[j].copy())
+    }
+    return out
+}
+
+fn every_tick(r: Run, at: usize, want: str, what: str) {
+    for m in ticks_of(r, at) {
+        check(m == want, "{what}: {r.marks[at]}, want {want} each tick")
+    }
+}
+
+// Where two clients' play packets first differ: its place and each one's ID and size.
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    let left = if i < a.len() { "ID {a[i].0}, {a[i].1.len()} bytes" } else { String("none") }
+    let right = if i < b.len() { "ID {b[i].0}, {b[i].1.len()} bytes" } else { String("none") }
+    return "first at packet {i} ({left} vs {right})"
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west)}")
+    check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east)}")
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+    check(a.landed == b.landed, "{what} differed on where the ravagers landed: {a.landed} vs {b.landed}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let skip1 = run_split(v, rsa, 1usize, "skip")
+    let skip4 = run_split(v, rsa, 4usize, "skip")
+    let full1 = run_split(v, rsa, 1usize, "freeze_all")
+    set_workers(original)
+
+    check(not skip1.west.is_empty() and not skip1.east.is_empty(), String("clients received no play packets"))
+    let lines = skip1.landed.split("\n")
+    check(lines.len() >= 2 and lines[0].contains("passed") and lines[1].contains("passed"), "the ravagers weren't pushed among the East pigs: {skip1.landed}")
+    check(skip1.skips > 0u64 and skip4.skips == skip1.skips, "skipping runs kept every cut copy or differed: {skip1.skips} vs {skip4.skips}")
+    check(full1.skips == 0u64, "CALCITE_FREEZE_ALL skipped: {full1.skips}")
+    every_tick(skip1, QUIET, "WE", "the quiet regions weren't both sealed")
+    every_tick(skip1, TRIPLED, "W-", "two arrows of punch 207 on a ravager of knockback resistance -2")
+    every_tick(skip1, VOLLEY, "W-", "five arrows of punch 248 on a ravager")
+    every_tick(skip1, POWER, "WE", "an arrow of a bow of power 255")
+    every_tick(skip1, BLADE, "W-", "a zombie holding a sword of knockback 255")
+    every_tick(skip1, SOUL, "W-", "a zombie wearing boots of soul speed 255")
+    every_tick(skip1, BURST, "--", "a zombie holding a mace of wind burst")
+    check(skip1.marks.len() == BURST + 1, "phases ran: {skip1.marks}")
+    check(skip1.marks == skip4.marks, "1 and 4 workers sealed differently: {skip1.marks} vs {skip4.marks}")
+    for i in 0..full1.marks.len() {
+        every_tick(full1, i, "--", "CALCITE_FREEZE_ALL sealed an owner")
+    }
+    check_same(skip1, full1, "skip vs CALCITE_FREEZE_ALL (1 worker)")
+    check_same(skip1, skip4, "skip 1 worker vs 4 workers")
+    println("cal_2591: {skip1.skips} lent mobs kept no cut copy; marks {skip1.marks}; West {skip1.west.len()} and East {skip1.east.len()} packets identical (skip 1w vs 4w vs freeze-all); both ravagers roared among the East pigs")
+    println("ok")
+}

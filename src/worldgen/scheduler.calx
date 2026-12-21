@@ -134,6 +134,69 @@ fn explicit_decoration_read_overrides_quiet_carryover() {
     assert(sched.snapshots_due.pop_first() == some(k), "an explicit read must get the carried decoration")
 }
 
+// Takes in the starts of the block of the chunk x, z, out as a job, each chunk's none but a start
+// of `id` in the chunk x, z, as `Worker` makes them.
+fn starts_made(sched: mut Scheduler, x: i32, z: i32, id: str) {
+    let (bx, bz) = (x >> BLOCK_SHIFT, z >> BLOCK_SHIFT)
+    var lists = List<List<Start>>()
+    for cz in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
+        for cx in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
+            lists.push(if cx == x and cz == z { [Start { id: String(id), chunk_x: x, chunk_z: z, references: 0, pieces: [] }] } else { List<Start>() })
+        }
+    }
+    sched.take(Made.Starts(bx, bz, lists, List<Entry>(), []))
+}
+
+// The blocks whose starts go out once the looks they wait for are done, as `Job.Starts` names them.
+fn starts_out(sched: mut Scheduler) -> List<(i32, i32)> {
+    while let (px, pz) = sched.next_peek() {
+        sched.peeked(px, pz, Saved.Nothing)
+    }
+    var out = List<(i32, i32)>()
+    while let job = sched.next() {
+        match job {
+            Job.Starts(bx, bz, _, _, _) => out.push((bx, bz)),
+            _ => panic("a claim asked for a job other than its starts"),
+        }
+    }
+    return out
+}
+
+// The references of the first start kept in the chunk x, z.
+fn references_at(sched: Scheduler, x: i32, z: i32) -> i32 {
+    let k = chunk_key(x, z)
+    assert(sched.starts.chunks.contains(k), "the claimed chunk's starts aren't kept")
+    return sched.starts.chunks[k].value[0].references
+}
+
+@test
+fn renewal_keeps_claims_waiting_for_their_starts() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    // Two claims of one start and one in another block, none of whose starts are made, then the
+    // scheduler started again, as on leaving pregeneration's order (CAL-2620).
+    sched.claim(5, 6, String("minecraft:a"))
+    sched.claim(5, 6, String("minecraft:a"))
+    sched.claim(40, -9, String("minecraft:b"))
+    var fresh = sched.renewed()
+    assert(fresh.claims.len() == 3, "renewal dropped the claims waiting for their starts")
+    var out = starts_out(mut fresh)
+    out.sort()
+    assert(out == [(1, 1), (10, -3)], "renewal didn't ask for the claims' starts again")
+    starts_made(mut fresh, 5, 6, "minecraft:a")
+    assert(references_at(fresh, 5, 6) == 2, "the claims weren't taken as the starts were made")
+    assert(fresh.claims.len() == 1, "a claim of another block was taken early")
+    starts_made(mut fresh, 40, -9, "minecraft:b")
+    assert(fresh.claims.is_empty() and references_at(fresh, 40, -9) == 1, "the other block's claim wasn't taken")
+    // Taken claims are carried with their starts and not taken again, and one still waiting is.
+    fresh.claim(70, 70, String("minecraft:c"))
+    var again = fresh.renewed()
+    assert(references_at(again, 5, 6) == 2 and references_at(again, 40, -9) == 1, "a renewal took a taken claim again")
+    assert(again.claims.len() == 1 and starts_out(mut again) == [(17, 17)], "the waiting claim's starts weren't asked for again")
+    starts_made(mut again, 70, 70, "minecraft:c")
+    assert(again.claims.is_empty() and references_at(again, 70, 70) == 1, "the claim wasn't taken after a second renewal")
+}
+
 @test
 fn parked_starts_skips_pruned_finished_chunks() {
     let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
@@ -2112,9 +2175,10 @@ impl Scheduler {
     /// again, as vanilla's start keeps what it's placed. As a chunk is a pure function of where it
     /// is, what it makes is what this one would have (D220); and each chunk it parked has what was
     /// put in and taken out of its maps back as its terrain's read again, so its block entities go
-    /// in the order they would have, `carried` (CAL-1322).
+    /// in the order they would have, `carried` (CAL-1322). The maps' claims still waiting for their
+    /// starts are claimed on it again, in their order (CAL-2620).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, parked_start_keys: parked_start_keys, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, late_out: late_out, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, parked_start_keys: parked_start_keys, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, late_out: late_out, claims: claims, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, watch) in changed {
@@ -2162,6 +2226,11 @@ impl Scheduler {
         // What's still to go to the saves (CAL-2554).
         fresh.late_out = late_out
         fresh.parked_start_keys = parked_start_keys
+        // A claim waits on the starts of its chunk, which this one makes again, so it's claimed
+        // again, its starts asked for again (CAL-2620).
+        for (x, z, id) in claims {
+            fresh.claim(x, z, id.copy())
+        }
         return fresh
     }
 

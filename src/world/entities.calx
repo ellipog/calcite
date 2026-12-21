@@ -31,6 +31,7 @@ module world.entities
 import world.hopper_reach.{HopperWorld, ReachedBox, ReachedItem, Shearable, Wearer}
 import math.mth.{RAD_TO_DEG, floor, round_double, table_atan2, table_cos, table_sin, wrap_degrees}
 import nbt.tag.{MAX_DEPTH, Tag}
+import resources.identifier.{Identifier}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
@@ -83,7 +84,7 @@ import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
 import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, DragonStrike, Fanged, Fell, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
 import world.hopper.{container_block}
-import world.menu.{count_of, same_components, same_held_components, same_stack, with_count}
+import world.menu.{Mount, count_of, same_components, same_held_components, same_stack, with_count}
 import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
@@ -91,7 +92,7 @@ import world.mob.{ALLAY, AXOLOTL, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, 
 import world.mob.{SimpleMobSnap, WakeBedWriter, WakeCtx, despawn_distance}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
-import world.navigation.{MoveControl, NavLevel}
+import world.navigation.{MoveControl, NavLevel, SentBlock}
 import world.path_ahead.{PathAhead, PathAsk}
 import world.paths.{PathTable, PathTypeCache, state_at}
 import world.poi.{Pois}
@@ -1313,10 +1314,30 @@ const QUERY_REACH: f64 = 128.0
 // its goals scale its speed by up to 2.5 and ground friction by up to 1.33 (CAL-2305).
 const SPEED_REACH: f64 = 4.0
 
-// How far a mob or arrow with enchanted gear may push what it hits, or itself, this tick: an
-// enchantment's knockback, explosion or impulse at level 255 moves what it hits under 160 blocks,
-// as punch's does, with vanilla's effects (CAL-2305).
+// How far a mob or arrow with enchanted gear may move itself this tick past its motion and speed,
+// with vanilla's effects (CAL-2305, CAL-2591): lunge's impulse pushes a mob at most 0.458 a level,
+// under 117 blocks at level 255, once a blow, and loyalty brings a trident back at most 0.05 a
+// level faster a tick, under 13. Soul speed's quickening counts as its movement speed at its most
+// instead, as its other modifiers may scale it past any bound; what its gear pushes what it hits,
+// `MOB_PUSH` and `ARROW_PUSH`, adds up across its owner's rows; and wind burst's blast, which goes
+// off for each thing it hits, isn't bounded (`Enchants`).
 const ENCHANT_REACH: f64 = 200.0
+
+// How far a mob whose gear carries knockback or punch may push each thing it hits this tick,
+// past what `SEAL_GAP` covers (CAL-2591): its blow at most 3 * (0.4 + (5 + 255) / 2) = 391.2,
+// the hurt's push then its attack knockback, at most 5, and knockback's level, at most 255,
+// halved; its spear's stab at most 3 * (0.8 + (5 + 255) / 2) = 392.4, the hurt's and the
+// stab's pushes before that; each tripled by a knockback resistance as low as -2, vanilla's
+// least, or each push of a sulfur cube holding a block at most 128 instead. A blow and a stab
+// each push a thing at most once a tick, together under 785.
+const MOB_PUSH: f64 = 800.0
+
+// How far an arrow or trident whose weapon or item carries knockback or punch may push the thing
+// it hits this tick, past what `SEAL_GAP` covers (CAL-2591): the hurt's push at most 3 * 0.4, or
+// 128 for a sulfur cube holding a block, then 0.6 for each level of knockback and punch, at most
+// 255 each, tripled by a knockback resistance as low as -2, 918; under 1047 in all. It hits a
+// thing at most once.
+const ARROW_PUSH: f64 = 1100.0
 
 // How far a blast of `power` reaches what it hurts, `Explosion.reach`, and the block past its
 // box the entity query takes, plus the 2 its section walk widens it by (CAL-2305).
@@ -1336,18 +1357,81 @@ fn owned_pearl(e: Entity) -> bool {
     return p.pearl and p.owner != none
 }
 
-// Whether the stack carries enchantments of its own, read without copying it (CAL-2305).
-fn stack_enchanted(stack: Tag) -> bool {
-    let Tag.Compound(m) = stack else return false
+// What a stack's own enchantments may do this tick, read without copying it (CAL-2305,
+// CAL-2591): `enchanted`, whether it carries any of its own; `pushes`, whether knockback's or
+// punch's knockback may push what its holder or the arrow it was shot from hits; `soul`, whether
+// soul speed may quicken its wearer as it steps on soul sand; `wild`, whether wind burst's blast
+// may go off, once for each thing hit, or a level is one its codec doesn't read, under 1 or past
+// 255, or two of its names are one enchantment's, whose levels add up, as a stack that skipped
+// its codec may have, which nothing bounds.
+struct Enchants {
+    enchanted: bool = false
+    pushes: bool = false
+    soul: bool = false
+    wild: bool = false
+}
+
+impl Enchants {
+    fn merge(mut self, o: Enchants) {
+        self.enchanted = self.enchanted or o.enchanted
+        self.pushes = self.pushes or o.pushes
+        self.soul = self.soul or o.soul
+        self.wild = self.wild or o.wild
+    }
+}
+
+// `Enchants` of the stack `stack`, each name read as `named_enchantments` reads it,
+// `Identifier.parse`, so `knockback` and `:knockback` are `minecraft:knockback`, and one it can't
+// read does nothing. Only vanilla's knockback and punch push what they hit and only wind burst
+// blasts, as an enchantment of a pack's with any such effect reads as reaching far and seals
+// nothing (`Enchanting.far_effects`).
+fn enchants_of(stack: Tag) -> Enchants {
+    var out = Enchants()
+    let Tag.Compound(m) = stack else return out
     if not m.contains("components") {
-        return false
+        return out
     }
-    let Tag.Compound(c) = m["components"] else return false
+    let Tag.Compound(c) = m["components"] else return out
     if not c.contains("minecraft:enchantments") {
-        return false
+        return out
     }
-    let Tag.Compound(levels) = c["minecraft:enchantments"] else return true
-    return not levels.is_empty()
+    let Tag.Compound(levels) = c["minecraft:enchantments"] else {
+        out.enchanted = true
+        return out
+    }
+    var seen = List<String>()
+    for (name, level) in levels {
+        out.enchanted = true
+        let id = match Identifier.parse(name.copy()) {
+            ok(i) => i.to_string(),
+            err(_) => continue,
+        }
+        let lv = level.number_int() ?? 0
+        if lv < 1 or lv > 255 {
+            out.wild = true
+        }
+        for s in seen {
+            if s == id {
+                out.wild = true
+            }
+        }
+        if id == "minecraft:knockback" or id == "minecraft:punch" {
+            out.pushes = true
+        }
+        if id == "minecraft:soul_speed" {
+            out.soul = true
+        }
+        if id == "minecraft:wind_burst" {
+            out.wild = true
+        }
+        seen.push(id)
+    }
+    return out
+}
+
+// Whether `v` is a number, neither NaN nor infinite.
+fn finite(v: f64) -> bool {
+    return v - v == 0.0
 }
 
 // How far around where it is at the cut a carrier of Speed past vanilla's may give it this tick
@@ -1492,13 +1576,13 @@ const REMAINDER_DEPTH: i32 = 16
 // `quick`, whether it or what it leaves gives Speed past vanilla's; `teleport`, how far their
 // random teleports may take its holder; and of what it leaves, which isn't worn yet: `moves`,
 // whether its attribute modifiers may change its holder's movement speed, flying speed or follow
-// range, and `enchanted`, whether it carries enchantments; `deep`, whether what it leaves nests
-// past `REMAINDER_DEPTH`.
+// range, and `enchants`, what its enchantments may do (CAL-2591); `deep`, whether what it leaves
+// nests past `REMAINDER_DEPTH`.
 struct HeldReach {
     quick: bool = false
     teleport: f64 = 0.0
     moves: bool = false
-    enchanted: bool = false
+    enchants: Enchants = Enchants()
     deep: bool = false
 }
 
@@ -1534,9 +1618,7 @@ fn add_held(stack: Tag, lf: LivingFacts, depth: i32, h: mut HeldReach) {
         if moves_attributes(stack, lf) {
             h.moves = true
         }
-        if stack_enchanted(stack) {
-            h.enchanted = true
-        }
+        h.enchants.merge(enchants_of(stack))
     }
     if not c.contains("minecraft:use_remainder") {
         return
@@ -1553,12 +1635,14 @@ fn add_held(stack: Tag, lf: LivingFacts, depth: i32, h: mut HeldReach) {
 // go off and push what's near it; `wild`, whether it may reach where nothing bounds, as through
 // an end gateway, so no owner seals this tick; `dose`, whether it may give Speed past vanilla's
 // to what's within `DOSE_REACH` of its move, a splash potion, a tipped arrow or a cloud
-// (CAL-2548).
+// (CAL-2548); `push`, how far its gear may push each thing it hits past `SEAL_GAP`, which adds up
+// across its owner's rows, as one thing may be hit by each of them (CAL-2591).
 struct Reach {
     far: f64 = 0.0
     blast: bool = false
     wild: bool = false
     dose: bool = false
+    push: f64 = 0.0
 }
 
 // `Reach` of the row `e` with the body `b`: its own blast; a mob's movement and flying speed and
@@ -1589,7 +1673,21 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
             var enchanted = false
             for slot in 0..m.living.equipment.len() {
                 if let worn = m.living.equipment[slot] {
-                    if not enchanted and stack_enchanted(worn) {
+                    // Its gear's pushes, read in any slot (CAL-2591).
+                    let en = enchants_of(worn)
+                    if en.wild {
+                        r.wild = true
+                        return r
+                    }
+                    if en.pushes {
+                        r.push = MOB_PUSH
+                    }
+                    // Soul speed's modifier, which comes on as it steps on soul sand after the
+                    // cut, adds at most 2.71 to what its other modifiers then scale (CAL-2591).
+                    if en.soul {
+                        walk = attribute_max(lf.movement_speed)
+                    }
+                    if not enchanted and en.enchanted {
                         enchanted = true
                         r.far += ENCHANT_REACH
                     }
@@ -1602,9 +1700,12 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
                     }
                     if slot < 2 {
                         let h = held_reach(worn, lf)
-                        if h.deep {
+                        if h.deep or h.enchants.wild {
                             r.wild = true
                             return r
+                        }
+                        if h.enchants.pushes {
+                            r.push = MOB_PUSH
                         }
                         if h.quick {
                             walk = attribute_max(lf.movement_speed)
@@ -1616,7 +1717,7 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
                             fly = attribute_max(lf.flying_speed)
                             follow = attribute_max(lf.follow_range)
                         }
-                        if h.enchanted and not enchanted {
+                        if h.enchants.enchanted and not enchanted {
                             enchanted = true
                             r.far += ENCHANT_REACH
                         }
@@ -1677,12 +1778,20 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
             r.blast = true
         },
         Entity.Arrow(a) => {
+            // Its weapon's knockback pushes what it hits, `firedFromWeapon`, and a trident's item's
+            // enchantments go off as it hits too (CAL-2591).
+            var en = enchants_of(a.item)
             if let w = a.weapon {
-                if stack_enchanted(w) {
-                    r.far += ENCHANT_REACH
-                }
+                en.merge(enchants_of(w))
             }
-            if stack_enchanted(a.item) {
+            if en.wild {
+                r.wild = true
+                return r
+            }
+            if en.pushes {
+                r.push = ARROW_PUSH
+            }
+            if en.enchanted {
                 r.far += ENCHANT_REACH
             }
             r.dose = potion_past_vanilla(a.item)
@@ -1703,9 +1812,12 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
     return r
 }
 
-// The x and z a set of rows spans, each widened by how far it may move (CAL-2305).
+// The x and z a set of rows spans, each widened by how far it may move (CAL-2305); `wild` where
+// one of them was NaN or infinite, as motion or a reach read from a save may be, which spans
+// nothing it could be told apart from (CAL-2591).
 struct Span {
     has: bool = false
+    wild: bool = false
     min_x: f64 = 0.0
     max_x: f64 = 0.0
     min_z: f64 = 0.0
@@ -1714,6 +1826,10 @@ struct Span {
 
 impl Span {
     fn add(mut self, x: f64, z: f64, r: f64) {
+        if not finite(x) or not finite(z) or not finite(r) {
+            self.wild = true
+            return
+        }
         if not self.has {
             self.has = true
             self.min_x = x - r
@@ -1736,8 +1852,27 @@ impl Span {
         }
     }
 
-    // Whether the two are at least `gap` apart across x or z, or either spans nothing.
+    // Widened by `r` each way, where it spans anything (CAL-2591).
+    fn widen(mut self, r: f64) {
+        if not finite(r) {
+            self.wild = true
+            return
+        }
+        if not self.has {
+            return
+        }
+        self.min_x -= r
+        self.max_x += r
+        self.min_z -= r
+        self.max_z += r
+    }
+
+    // Whether the two are at least `gap` apart across x or z, or either spans nothing; never
+    // where either is wild.
     fn apart(self, o: Span, gap: f64) -> bool {
+        if self.wild or o.wild {
+            return false
+        }
         if not self.has or not o.has {
             return true
         }
@@ -2142,8 +2277,7 @@ pub struct Entities {
     /// Test-only: `plan_skips` widens no row by its own reach, its follow range, blast, speed or
     /// enchantments, so a turn reaching past the gap reaches the stop (CAL-2305).
     pub debug_skip_reach: bool = false
-    /// With the rescue journal, the chunks an entity came into or went out of since it last took
-    /// them, so the chunks an entity moves between are journaled together (CAL-1040).
+    /// Track entity moves and hopper transfers for the next rescue batch (CAL-1040).
     pub journaling: bool = false
     journal_moved: Set<i64> = Set<i64>()
     /// The chunks whose sections are accessible, `Visibility.isAccessible`, by `ChunkPos.pack`, as
@@ -2610,6 +2744,8 @@ pub struct Entities {
     /// and its tick goes on, as vanilla's `handlePortal` leaves it where `getPortalDestination`
     /// gives none: its portals are shut to it for that tick (CAL-687).
     pub stuck: i32? = none
+    /// The entity whose End exit could not load the spawn chunk before its step.
+    pub end_stuck: i32? = none
     // Where each entity `command_moved` took came to be, in the order it took them, its passengers
     // before it, which a portal's way within its level puts a ticket by, `take_along` (CAL-687).
     moved_along: List<(f64, f64)> = List<(f64, f64)>()
@@ -2625,6 +2761,16 @@ pub struct Entities {
     // after each, while nothing changes it (CAL-2060).
     pub path_types: PathTypeCache? = some(PathTypeCache())
     sent_seen: u64 = 0
+    // In a split tick, a turn tells only its own owner's mobs' navigations of the blocks sent
+    // again (CAL-2628). Each owner, by its place, the count of the first block another owner's
+    // turn read that its mobs are still to be told of, none where they're told of all; and those
+    // blocks, by count, from the first any owner is still to be told of, kept here as the level
+    // lets its own go after each owner's run.
+    nav_behind: List<u64?> = List<u64?>()
+    nav_owed: List<(u64, SentBlock)> = List<(u64, SentBlock)>()
+    // The happy ghasts another owner's mob or boat told it holds by four points while that
+    // owner's turn ran, told once the turns are done, `end_tick` (CAL-2628).
+    holders_told: List<i32> = List<i32>()
     pub nav_probe_for_test: BlockPos? = none
     pub nav_probe_states_for_test: List<u32> = List<u32>()
     // How many times plugins have changed the path types of block states, after which every path
@@ -2838,8 +2984,9 @@ impl Entities {
     /// lent mobs no other owner's turn can read this tick, so their turns keep no cut copy
     /// (CAL-2305). An owner is sealed where its rows are at least `SEAL_GAP` blocks across x or z
     /// from every other owner's acting rows that tick and the players homed there, each row
-    /// widened by its motion and what its turn may reach past the gap, `row_reach`, and the gap by
-    /// how far the cut's explosives may push; and where no row of another owner and no player
+    /// widened by its motion and what its turn may reach past the gap, `row_reach`, those of each
+    /// owner by how far all its rows' gear may push one thing (CAL-2591), and the gap by how far
+    /// the cut's explosives may push; and where no row of another owner and no player
     /// names one of its rows by ID or UUID, nor a player homed there by a row of another owner.
     /// None is sealed where `quiet` is false, as a plugin may act on any row mid-tick, nor where a
     /// row or player may go where nothing bounds this tick. A read that finds a skipped row anyway
@@ -2863,9 +3010,12 @@ impl Entities {
         let lf = facts else return
         var rows = List<Span>()
         var acting = List<Span>()
+        // How far each owner's rows may push one thing they hit, all together (CAL-2591).
+        var pushes = List<f64>()
         for _ in 0..self.width {
             rows.push(Span())
             acting.push(Span())
+            pushes.push(0.0)
         }
         var blasts = 0.0
         // Each acting carrier of Speed past vanilla's or a far random teleport, its owner, where it
@@ -2915,6 +3065,7 @@ impl Entities {
                 if r.dose {
                     doses.push((k, b.x, b.z, moves + DOSE_REACH))
                 }
+                pushes[k] += r.push
                 let span = moves + r.far
                 if span > widest {
                     widest = span
@@ -2936,6 +3087,16 @@ impl Entities {
             let k = if let ap = self.area_players.get(p.id) { ap.home } else { 0usize }
             if k < self.width {
                 acting[k].add(p.x, p.z, 0.0)
+            }
+        }
+        // A thing an owner's row hits is that owner's, as a hit on another owner's waits for the
+        // barrier, and is within its span; each of the owner's rows whose gear pushes may hit it
+        // once this tick, and a push leaves its motion across at most that much more than it was,
+        // a knockback's halving it first, so it and all it reaches stay within the owner's spans
+        // widened by them all (CAL-2591).
+        for k in 0..self.width {
+            if pushes[k] > 0.0 {
+                acting[k].widen(pushes[k])
             }
         }
         let gap = SEAL_GAP + blasts
@@ -3552,11 +3713,31 @@ impl Entities {
         for _ in 0..size {
             next.push(EntityStore())
         }
+        // An owner whose mobs are still to be told of blocks another owner's turn read leaves each
+        // owner its navigating mobs go to as far behind, which may tell that owner's others twice
+        // but leaves none untold (CAL-2628).
+        let owing = self.owes_nav(none)
+        var behind = List<u64?>()
+        if owing {
+            for _ in 0..size {
+                behind.push(none)
+            }
+        }
         var w = 0usize
         for i in 0..self.home.len() {
             let row = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
             let id = id_of(row.value!)
             let k = homes.get(id) ?? 0
+            if owing {
+                if let c = self.nav_behind_of(self.home[i]) {
+                    if let Entity.Mob(__mb_nav) = row.value {
+                        let mob = __mb_nav.value else panic("empty mob")
+                        if mob.navigating() and (behind[k] == none or c < behind[k]!) {
+                            behind[k] = some(c)
+                        }
+                    }
+                }
+            }
             self.home[w] = k
             self.offset[w] = next[k].rows.len()
             if w < self.hot.len() and i < self.hot.len() {
@@ -3574,6 +3755,10 @@ impl Entities {
         self.empty = 0
         self.stores = next
         self.width = size
+        if owing {
+            self.nav_behind = behind
+            self.prune_nav_owed()
+        }
         self.refresh_non_player_section_indices()
     }
 
@@ -4299,7 +4484,8 @@ impl Entities {
                 break
             }
             let h = self.hot[row]
-            if not h.valid or h.kind_bit != 1 or h.removed {
+            // Items in portals need the server to read the destination before they tick.
+            if not h.valid or h.kind_bit != 1 or h.removed or not h.fast_not_slow {
                 break
             }
             if h.entered >= before or self.has_compact_before(h.entered) {
@@ -5680,6 +5866,12 @@ impl Entities {
             },
             other => other,
         }))
+        // Save the wearer with the emptied dispenser. Passengers are saved with their root vehicle.
+        if self.journaling and self.is_living(id) {
+            if let key = self.section_of.get(self.root_vehicle(id)) {
+                self.journal_moved.insert(section_chunk(key).pack())
+            }
+        }
     }
 
     // Where the entity `id` comes as `found` walks the sections: its section's X, its section, and
@@ -5688,6 +5880,12 @@ impl Entities {
         let key = self.section_of.get(id) ?? 0i64
         let at = self.section_pos.get(id) ?? 0usize
         return (i32.wrap(key >> 42), key, at)
+    }
+
+    fn journal_hopper_change(mut self, id: i32) {
+        if let key = self.section_of.get(id) {
+            self.journal_moved.insert(section_chunk(key).pack())
+        }
     }
 
     /// What hoppers did to the entities here, `w`, put back (CAL-277): each item entity's stack
@@ -5711,6 +5909,10 @@ impl Entities {
             var it = self.lend(i.id) else continue
             match i.stack.copy() {
                 some(stack) => {
+                    // A partial pickup changes the stack without moving or removing the entity.
+                    if self.journaling and it.stack != stack {
+                        self.journal_hopper_change(i.id)
+                    }
                     it.stack = stack
                     it.stack_changed = true
                     it.dampens_checked = false
@@ -5727,6 +5929,8 @@ impl Entities {
             if not c.changed {
                 continue
             }
+            // A failed pull can put the same stack back and still set changed.
+            var journal = false
             var updated = false
             if let idx = self.at.get(c.id) {
                 var in_place = false
@@ -5743,6 +5947,7 @@ impl Entities {
                         if let cx_ev = mut slot.value {
                             match mut cx_ev {
                                 Entity.Cart(cart) => {
+                                    journal = self.journaling and (c.unpacked or cart.items != c.slots)
                                     cart.items = c.slots.copy()
                                     if c.unpacked {
                                         cart.loot_table = none
@@ -5761,15 +5966,14 @@ impl Entities {
                         self.place_dirty = true
                         self.hopper_gen += 1
                         self.move_section(c.id, key)
-                        changed_carts.push(c.id)
                     }
                 }
             }
             if updated {
-                continue
-            }
-            if let lent = self.lend_cart(c.id) {
+                changed_carts.push(c.id)
+            } else if let lent = self.lend_cart(c.id) {
                 var cart = lent
+                journal = self.journaling and (c.unpacked or cart.items != c.slots)
                 cart.items = c.slots.copy()
                 if c.unpacked {
                     cart.loot_table = none
@@ -5780,12 +5984,16 @@ impl Entities {
                 changed_carts.push(c.id)
             } else if let lent = self.lend_boat(c.id) {
                 var boat = lent
+                journal = self.journaling and (c.unpacked or boat.items != c.slots)
                 boat.items = c.slots.copy()
                 if c.unpacked {
                     boat.loot_table = none
                     boat.loot_seed = 0
                 }
                 self.give_back_boat(boat)
+            }
+            if journal {
+                self.journal_hopper_change(c.id)
             }
         }
         return (gone, changed_carts)
@@ -9557,7 +9765,7 @@ impl Entities {
         }
     }
 
-    /// The chunks an entity came into or went out of since this was last asked (CAL-1040).
+    /// Entity chunks due to movement or hopper transfers since the last batch (CAL-1040).
     pub fn take_journal_moved(mut self) -> List<i64> {
         var out = List<i64>()
         for k in self.journal_moved {
@@ -9565,6 +9773,15 @@ impl Entities {
         }
         self.journal_moved = Set<i64>()
         return out
+    }
+
+    /// Passengers are saved with their root vehicle, which can be in another chunk.
+    pub fn journal_item_transfer(mut self, id: i32) {
+        if not self.journaling {
+            return
+        }
+        let key = self.section_of.get(self.root_vehicle(id)) else return
+        self.journal_moved.insert(section_chunk(key).pack())
     }
 
     /// The chunks with entities or kept ones in them, `getAllChunksWithExistingSections`.
@@ -12461,10 +12678,8 @@ impl Entities {
         return mob.living.body.passengers.is_empty() or mob.living.body.passengers.contains(player)
     }
 
-    /// What a horse's menu shows of the mob `id` (CAL-179): its saddle and body armor, whether it
-    /// may use those slots, `canUseSlot`, its type's name, whether it's alive, and its box, which
-    /// the menu's opener must stay in reach of; none where it isn't a horse here.
-    pub fn mount_view(self, id: i32) -> (Tag?, Tag?, bool, bool, String, bool, Aabb)? {
+    /// The live mount's reach box while the original inventory still exists (CAL-1093).
+    pub fn mount_bounds(self, id: i32, made: i64) -> Aabb? {
         let idx = self.at.get(id) else return none
         let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         let Entity.Mob(__mb164) = slot.value else return none
@@ -12472,14 +12687,16 @@ impl Entities {
         if not mob.equine() and not nautilus_kind(mob.species) {
             return none
         }
-        let alive = mob.living.alive() and not mob.living.body.removed
-        return some((mob.living.equipment[7].copy(), mob.living.equipment[6].copy(), mob.may_use_slot(7), mob.may_use_slot(6), String(type_name(mob.species)), alive, mob.living.body.bounding_box()))
+        if mob.inventory_made != made or not mob.living.alive() or mob.living.body.removed {
+            return none
+        }
+        return some(mob.living.body.bounding_box())
     }
 
     /// A horse's menu's slots given back to the mob `id`, its saddle and body armor, each
     /// `setItemSlot`, and where it's anything, kept for its drops and itself kept,
     /// `setGuaranteedDrop`, `setPersistenceRequired` (CAL-179).
-    pub fn mount_worn(mut self, id: i32, held: List<Tag?>) {
+    pub fn mount_worn(mut self, id: i32, made: i64, held: List<Tag?>) {
         if not self.at.contains(id) or held.len() < 2 {
             return
         }
@@ -12490,10 +12707,10 @@ impl Entities {
             Entity.Mob(__mb165) => {
                 let mob = unbox_mob(__mb165)
                 var it = mob
-                it.wear_from_menu(7, held[0].copy())
-                it.wear_from_menu(6, held[1].copy())
-                // Then its chest's, where the menu has as many as it has, `hasInventoryChanged`.
-                if held.len() == it.chest_items.len() + 2 {
+                // A replacement chest invalidates the whole menu, even if its size is unchanged.
+                if made == it.inventory_made and held.len() == it.chest_items.len() + 2 {
+                    it.wear_from_menu(7, held[0].copy())
+                    it.wear_from_menu(6, held[1].copy())
                     for k in 0..it.chest_items.len() {
                         it.chest_items[k] = held[k + 2].copy()
                     }
@@ -12504,23 +12721,19 @@ impl Entities {
         }))
     }
 
-    /// A donkey's chest's columns and what's in its slots, for its menu (CAL-179).
-    pub fn mount_chest(self, id: i32) -> (i32, List<Tag?>)? {
+    /// The mount's columns, inventory generation, live slots and equipment rules (CAL-179).
+    pub fn mount_items(self, id: i32, made: i64? = none) -> (i32, i64, List<Tag?>, Mount)? {
         let idx = self.at.get(id) else return none
         let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         let Entity.Mob(__mb166) = slot.value else return none
         let mob = __mb166.value else panic("empty mob")
-        return some((mob.mount_columns(), mob.chest_items.copy()))
-    }
-
-    /// How many times the mob `id`'s chest's slots were made, `createInventory`, which a menu
-    /// open on them is valid only while it's still the same, `hasInventoryChanged` (CAL-1093).
-    pub fn mount_inventory_made(self, id: i32) -> i64? {
-        let idx = self.at.get(id) else return none
-        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
-        let Entity.Mob(__mb167) = slot.value else return none
-        let mob = __mb167.value else panic("empty mob")
-        return some(mob.inventory_made)
+        if made != none and made != some(mob.inventory_made) { return none }
+        var held: List<Tag?> = [mob.living.equipment[7].copy(), mob.living.equipment[6].copy()]
+        for stack in mob.chest_items {
+            held.push(stack.copy())
+        }
+        let mount = Mount { saddle: mob.may_use_slot(7), body: mob.may_use_slot(6), entity: String(type_name(mob.species)) }
+        return some((mob.mount_columns(), mob.inventory_made, held, mount))
     }
 
     /// The equip sound of the mob `id` as a horse's menu set what it wears in the slot `slot` from
@@ -12578,8 +12791,16 @@ impl Entities {
     }
 
     // `notifyLeashHolder` of the mob `id` holding a leash of what supports a quad leash, a happy
-    // ghast's 5 ticks more of holding one (CAL-488).
+    // ghast's 5 ticks more of holding one (CAL-488). Another owner's holder, while an owner's
+    // turn runs, which no other turn may change, is told once the turns are done, `end_tick`,
+    // as though it had ticked before what it holds (CAL-2628).
     fn notify_leash_holder(mut self, id: i32) {
+        if let i = self.at.get(id) {
+            if self.nonlocal(i) {
+                self.holders_told.push(id)
+                return
+            }
+        }
         let lent = self.lend_mob(id) else return
         var g = lent
         g.notify_leash_holder()
@@ -17325,6 +17546,7 @@ impl Entities {
 
     /// Starts a tick of the entities there are now.
     pub fn begin_tick(mut self) {
+        self.end_stuck = none
         if not self.check_entities_init {
             self.check_entities_init = true
             if not self.check_entities {
@@ -19073,7 +19295,10 @@ impl Entities {
         if early_stop {
             return false
         }
-        let end_open = self.end_portal_open and not self.carries_unseen(next_id)
+        let end_open = self.end_portal_open and self.end_stuck != some(next_id) and not self.carries_unseen(next_id)
+        if self.end_stuck == some(next_id) {
+            self.end_stuck = none
+        }
         // A nether portal that leads nowhere for it takes it nowhere, this tick alone (CAL-687).
         let open = self.portal_open and self.stuck != some(next_id)
         if self.stuck == some(next_id) {
@@ -24799,7 +25024,93 @@ impl Entities {
     /// nothing (CAL-735).
     pub fn told_of_sent<B: NavLevel>(self, blocks: B) -> bool {
         let total = blocks.sent_total()
-        return self.sent_seen >= total or blocks.sent_first() >= total
+        return (self.sent_seen >= total or blocks.sent_first() >= total) and not self.owes_nav(self.nav_teller())
+    }
+
+    // The owner whose turn runs in a split tick, whose own mobs' navigations alone a block sent
+    // again tells as it's read; none where it tells them all: between turns, in a command, or with
+    // one owner (CAL-2628).
+    fn nav_teller(self) -> usize? {
+        if self.width <= 1 or self.commanding {
+            return none
+        }
+        return self.running
+    }
+
+    // The count of the first block sent again owner `k`'s mobs' navigations are still to be told
+    // of, none where they're told of all (CAL-2628).
+    fn nav_behind_of(self, k: usize) -> u64? {
+        if k < self.nav_behind.len() {
+            return self.nav_behind[k]
+        }
+        return none
+    }
+
+    // Whether an owner `teller` tells, it or, for none, any, is still to be told of a block
+    // another owner's turn read (CAL-2628).
+    fn owes_nav(self, teller: usize?) -> bool {
+        if let t = teller {
+            return self.nav_behind_of(t) != none
+        }
+        for b in self.nav_behind {
+            if b != none {
+                return true
+            }
+        }
+        return false
+    }
+
+    // The block `b`, counted `count`, which `teller`'s turn read, kept for every other owner,
+    // each still to be told of it, or of one before it (CAL-2628).
+    fn owe_nav(mut self, teller: usize, b: SentBlock, count: u64) {
+        while self.nav_behind.len() < self.width {
+            self.nav_behind.push(none)
+        }
+        for k in 0..self.width {
+            if k != teller and self.nav_behind[k] == none {
+                self.nav_behind[k] = some(count)
+            }
+        }
+        self.nav_owed.push((count, b))
+    }
+
+    // The owners `teller` tells told of every block kept, it or, for none, all of them, and the
+    // blocks no owner's still to be told of let go (CAL-2628).
+    fn nav_caught_up(mut self, teller: usize?) {
+        if let t = teller {
+            if t < self.nav_behind.len() {
+                self.nav_behind[t] = none
+            }
+        } else {
+            self.nav_behind.clear()
+        }
+        self.prune_nav_owed()
+    }
+
+    // The blocks kept that no owner's still to be told of let go (CAL-2628).
+    fn prune_nav_owed(mut self) {
+        if self.nav_owed.is_empty() {
+            return
+        }
+        var first: u64? = none
+        for b in self.nav_behind {
+            if let c = b {
+                if first == none or c < first! {
+                    first = some(c)
+                }
+            }
+        }
+        if let from = first {
+            var kept = List<(u64, SentBlock)>()
+            for (count, b) in self.nav_owed {
+                if count >= from {
+                    kept.push((count, b))
+                }
+            }
+            self.nav_owed = kept
+        } else {
+            self.nav_owed.clear()
+        }
     }
 
     /// Current navigation `sent_seen` cursor for scanning pending block updates.
@@ -24891,13 +25202,23 @@ impl Entities {
         if self.sent_seen > i {
             i = self.sent_seen
         }
-        if i >= total {
+        // In a split tick, a turn tells only its own owner's mobs, and reads only their rows; an
+        // owner another owner's turn left behind is told as it's next read (CAL-2628).
+        let teller = self.nav_teller()
+        if i >= total and not self.owes_nav(teller) {
             self.sent_seen = total
             return false
         }
+        var others = false
         if not self.mob_ids.is_empty() {
             for id in self.mob_ids {
                 if let idx = self.at.get(id) {
+                    if let t = teller {
+                        if self.home[idx] != t {
+                            others = true
+                            continue
+                        }
+                    }
                     if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
                         if let Entity.Mob(__mb336) = slot.value {
                             let mob = __mb336.value else panic("empty mob")
@@ -24910,15 +25231,22 @@ impl Entities {
             }
         }
         self.sent_seen = total
-        if not self.path_types!.is_empty() {
+        // None it tells is navigating, so it's told of all; the other owners' mobs are still to be
+        // told of what's sent since.
+        let owing = teller != none and others
+        if owing or not self.path_types!.is_empty() {
             while i < total {
                 let b = blocks.sent_at(i)
+                if owing {
+                    self.owe_nav(teller!, b, i)
+                }
                 i += 1
                 if let cache = mut self.path_types {
                     cache.invalidate(b.x, b.y, b.z)
                 }
             }
         }
+        self.nav_caught_up(teller)
         return false
     }
 
@@ -24938,6 +25266,12 @@ impl Entities {
             i = self.sent_seen
         }
         self.sent_seen = total
+        // In a split tick, a turn tells only its own owner's mobs, the only ones it may change,
+        // and keeps what it read for the other owners, each told of it, before what's sent
+        // since, as its own turn or the coordinator next reads blocks sent again, finding their
+        // paths again in the blocks as they are by then (CAL-2628).
+        let teller = self.nav_teller()
+        let owed = self.owes_nav(teller)
         // Every change invalidates the cached path type. Only a change in
         // collision shape can tell a mob to recompute its path.
         while i < total {
@@ -24948,14 +25282,21 @@ impl Entities {
             cache.invalidate(b.x, b.y, b.z)
             i += 1
         }
-        if i >= total {
+        if i >= total and not owed {
             return false
         }
         // Each mob's navigation, `getNavigation`, a steering rider's what it rides', which so is
         // told twice, as each of them has it (CAL-1129).
         var going = List<i32>()
+        var others = false
         for id in self.mob_ids {
             let idx = self.at.get(id) else continue
+            if let t = teller {
+                if self.home[idx] != t {
+                    others = true
+                    continue
+                }
+            }
             // A mob on foot owns its navigation. The active mob may be lent out,
             // and riders still follow the full chain of steering passengers.
             if active_id != some(id) {
@@ -24974,6 +25315,12 @@ impl Entities {
                 }
                 continue
             }
+            if let t = teller {
+                if self.home[self.at[owner]] != t {
+                    others = true
+                    continue
+                }
+            }
             let slot = self.stores[self.source(self.at[owner])].rows[self.offset[self.at[owner]]] else continue
             let Entity.Mob(__mb338) = slot.value else continue
             let mob = __mb338.value else panic("empty mob")
@@ -24982,54 +25329,95 @@ impl Entities {
             }
         }
         var recomputed = false
+        if owed and not going.is_empty() {
+            let kept = self.nav_owed.copy()
+            for (count, b) in kept {
+                if m.same_shape(f, b.old, b.now, b.x, b.z) {
+                    continue
+                }
+                if self.tell_navigations(going, some(count), b, lf, f, m, blocks, min_y, mut cache, mut active) {
+                    recomputed = true
+                }
+            }
+        }
         while i < total {
             let b = blocks.sent_at(i)
+            let count = i
             i += 1
             cache.invalidate(b.x, b.y, b.z)
-            if going.is_empty() or m.same_shape(f, b.old, b.now, b.x, b.z) {
+            if going.is_empty() and not others {
                 continue
             }
-            // Those near enough found first, `shouldRecomputePath`, then each found again,
-            // `recomputePath`: a navigation in the list twice finds its path the first time and
-            // waits the second, its time since it last did not past 20 (CAL-1129).
-            var told = List<i32>()
-            for id in going {
-                if active_id == some(id) {
-                    if active.navigation_near(lf, b.x, b.y, b.z) {
-                        told.push(id)
-                    }
-                    continue
-                }
-                let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
-                let Entity.Mob(__mb339) = slot.value else continue
-                let mob = __mb339.value else panic("empty mob")
-                if mob.block_near_path(lf, b.x, b.y, b.z) {
-                    told.push(id)
+            if m.same_shape(f, b.old, b.now, b.x, b.z) {
+                continue
+            }
+            if let t = teller {
+                if others {
+                    self.owe_nav(t, b, count)
                 }
             }
-            if not told.is_empty() {
+            if going.is_empty() {
+                continue
+            }
+            if self.tell_navigations(going, none, b, lf, f, m, blocks, min_y, mut cache, mut active) {
                 recomputed = true
             }
-            for id in told {
-                if active_id == some(id) {
-                    if let at = self.nav_probe_for_test {
-                        self.nav_probe_states_for_test.push(blocks.collision_state(at.x, at.y, at.z) ?? u32.MAX)
-                    }
-                    active.navigation_recompute(lf, f, m, blocks, mut cache, min_y)
+        }
+        self.nav_caught_up(teller)
+        return recomputed
+    }
+
+    // The block `b` sent again told to those of the navigations `going` near enough,
+    // `shouldRecomputePath`, each then found again, `recomputePath`: a navigation in the list
+    // twice finds its path the first time and waits the second, its time since it last did not
+    // past 20 (CAL-1129). One another owner's turn read, counted `kept`, tells only those whose
+    // owner's still to be told of it (CAL-2628). Whether it told any.
+    fn tell_navigations<B: CollisionBlocks + NavLevel, A: ActiveNavigation>(mut self, going: List<i32>, kept: u64?, b: SentBlock, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, cache: mut PathTypeCache, active: mut A) -> bool {
+        let active_id = active.navigation_id()
+        var told = List<i32>()
+        for id in going {
+            if let count = kept {
+                let idx = self.at.get(id) else continue
+                let from = self.nav_behind_of(self.home[idx]) else continue
+                if count < from {
                     continue
                 }
-                var mob_bx = self.lend_mob_box(id) else continue
+            }
+            if active_id == some(id) {
+                if active.navigation_near(lf, b.x, b.y, b.z) {
+                    told.push(id)
+                }
+                continue
+            }
+            let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
+            let Entity.Mob(__mb339) = slot.value else continue
+            let mob = __mb339.value else panic("empty mob")
+            if mob.block_near_path(lf, b.x, b.y, b.z) {
+                told.push(id)
+            }
+        }
+        if told.is_empty() {
+            return false
+        }
+        for id in told {
+            if active_id == some(id) {
                 if let at = self.nav_probe_for_test {
                     self.nav_probe_states_for_test.push(blocks.collision_state(at.x, at.y, at.z) ?? u32.MAX)
                 }
-                if let Entity.Mob(__mb340) = mut mob_bx.value {
-                    let mob = mut __mb340.value else panic("empty mob")
-                    mob.path_again(lf, f, m, blocks, mut cache, min_y)
-                }
-                self.give_back_mob_box(mob_bx)
+                active.navigation_recompute(lf, f, m, blocks, mut cache, min_y)
+                continue
             }
+            var mob_bx = self.lend_mob_box(id) else continue
+            if let at = self.nav_probe_for_test {
+                self.nav_probe_states_for_test.push(blocks.collision_state(at.x, at.y, at.z) ?? u32.MAX)
+            }
+            if let Entity.Mob(__mb340) = mut mob_bx.value {
+                let mob = mut __mb340.value else panic("empty mob")
+                mob.path_again(lf, f, m, blocks, mut cache, min_y)
+            }
+            self.give_back_mob_box(mob_bx)
         }
-        return recomputed
+        return true
     }
 
     // What holds the leash `l` as its mob's tick finds it (CAL-179): a player among `players` that
@@ -32094,6 +32482,15 @@ impl Entities {
                 }
             }
         }
+        // The happy ghasts another owner's turn told, each now, once every turn's done, where
+        // it's still here (CAL-2628).
+        if not self.holders_told.is_empty() {
+            let told = self.holders_told.copy()
+            self.holders_told.clear()
+            for id in told {
+                self.notify_leash_holder(id)
+            }
+        }
         self.merge_boxes.clear()
         self.merge_place.clear()
         self.cursor = 0
@@ -36220,4 +36617,85 @@ pub fn run_iso_mob_lane<B: CollisionBlocks + MobLight + NavLevel + Rain + Wardin
         lane.frozen_gen = u64.MAX
     }
     lane.cache = some(wake_ctx.cache)
+}
+
+// A bow whose enchantments component holds `levels` (CAL-2591).
+fn bow_with(levels: List<(str, Tag)>) -> Tag {
+    var named = JavaHashMap<String, Tag>()
+    for (name, level) in levels {
+        named.insert(String(name), level.copy())
+    }
+    var components = JavaHashMap<String, Tag>()
+    components.insert(String("minecraft:enchantments"), Tag.Compound(named))
+    var stack = JavaHashMap<String, Tag>()
+    stack.insert(String("id"), Tag.Str("minecraft:bow"))
+    stack.insert(String("components"), Tag.Compound(components))
+    return Tag.Compound(stack)
+}
+
+// Each stack's enchantments read as pushing, quickening on soul sand, wild or neither, each name
+// as `Identifier.parse` reads it, two names of one enchantment wild, and none on an empty
+// component (CAL-2591).
+@test
+fn enchants_read_pushes_wild_levels_and_wind_burst() {
+    let cases: List<(List<(str, Tag)>, bool, bool, bool)> = [
+        ([("minecraft:knockback", Tag.Int(255))], true, false, false),
+        ([("punch", Tag.Int(1))], true, false, false),
+        ([(":knockback", Tag.Int(255))], true, false, false),
+        ([("minecraft:power", Tag.Int(255))], false, false, false),
+        ([("minecraft:soul_speed", Tag.Int(255))], false, true, false),
+        ([("minecraft:wind_burst", Tag.Int(1))], false, false, true),
+        ([(":wind_burst", Tag.Int(1))], false, false, true),
+        ([("minecraft:knockback", Tag.Int(256))], true, false, true),
+        ([("minecraft:sharpness", Tag.Int(0))], false, false, true),
+        ([("minecraft:lunge", Tag.Int(-3))], false, false, true),
+        ([("minecraft:power", Tag.Str("high"))], false, false, true),
+        ([("minecraft:punch", Tag.Int(255)), ("punch", Tag.Int(255))], true, false, true),
+        ([("minecraft:lunge", Tag.Int(255)), (":lunge", Tag.Int(255))], false, false, true),
+        ([("Knockback!", Tag.Int(255)), ("minecraft:power", Tag.Int(5))], false, false, false),
+    ]
+    for (levels, pushes, soul, wild) in cases {
+        let en = enchants_of(bow_with(levels.copy()))
+        assert(en.enchanted, "{levels.len()} enchantments read as none")
+        assert(en.pushes == pushes, "pushes read as {en.pushes} for {levels.len()} starting {levels[0].0}")
+        assert(en.soul == soul, "soul read as {en.soul} for {levels.len()} starting {levels[0].0}")
+        assert(en.wild == wild, "wild read as {en.wild} for {levels.len()} starting {levels[0].0}")
+    }
+    let plain = bow_with([])
+    let none_on = enchants_of(plain.copy())
+    assert(not none_on.enchanted and not none_on.pushes and not none_on.soul and not none_on.wild, "an empty enchantments component read as enchanted")
+    var en = enchants_of(bow_with([("minecraft:power", Tag.Int(5))]))
+    en.merge(enchants_of(plain))
+    assert(en.enchanted and not en.pushes and not en.soul and not en.wild, "merging an unenchanted stack changed what power reads as")
+    en.merge(enchants_of(bow_with([("knockback", Tag.Int(2))])))
+    assert(en.pushes and not en.wild, "merging knockback didn't push")
+}
+
+// A span with a NaN or infinite row in it is apart from nothing, wherever the row came in, and a
+// widened span is as far apart as its widening leaves it (CAL-2591).
+@test
+fn spans_with_nan_rows_are_never_apart() {
+    var west = Span()
+    west.add(0.0, 0.0, 1.0)
+    var east = Span()
+    east.add(600.0, 0.0, 1.0)
+    assert(east.apart(west, 512.0) and west.apart(east, 512.0))
+    var late = east
+    late.add(610.0, 0.0, f64.NAN)
+    assert(late.wild and not late.apart(west, 512.0) and not west.apart(late, 512.0))
+    var first = Span()
+    first.add(f64.INFINITY, 0.0, 1.0)
+    first.add(600.0, 0.0, 1.0)
+    assert(not first.apart(west, 512.0))
+    var empty_wild = Span()
+    empty_wild.add(0.0, f64.NAN, 0.0)
+    assert(not empty_wild.has and not empty_wild.apart(west, 512.0))
+    var pushed = west
+    pushed.widen(100.0)
+    assert(not east.apart(pushed, 512.0) and east.apart(pushed, 497.0))
+    var nothing = Span()
+    nothing.widen(100.0)
+    assert(not nothing.has and nothing.apart(east, 512.0))
+    pushed.widen(f64.NAN)
+    assert(not east.apart(pushed, 0.0))
 }

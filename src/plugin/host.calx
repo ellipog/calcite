@@ -27,7 +27,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENT
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{PROVIDER_TRADES}
@@ -384,6 +384,24 @@ impl NetCall {
             return STATUS_STALE_HANDLE
         }
         return STATUS_OK
+    }
+
+    fn frame_direction(self) -> u64 {
+        return (self.target >> 8) & 0xFFu64
+    }
+
+    fn is_closed_frame(self) -> bool {
+        return self.kind == CALL_KIND_FRAME and self.frame_direction() == u64(FRAME_DIRECTION_CLOSED)
+    }
+
+    fn is_accepted_frame(self) -> bool {
+        return self.kind == CALL_KIND_FRAME and self.frame_direction() == u64(FRAME_DIRECTION_ACCEPTED)
+    }
+
+    fn is_packet_frame(self) -> bool {
+        if self.kind != CALL_KIND_FRAME { return false }
+        let dir = self.frame_direction()
+        return dir != u64(FRAME_DIRECTION_CLOSED) and dir != u64(FRAME_DIRECTION_ACCEPTED)
     }
 }
 
@@ -2550,8 +2568,9 @@ impl CoreHost {
     }
 
     // Whether the call is a packet call, for the handshake where `handshake` says so (CAL-2071),
-    // or an active (non-closed) `CALL_KIND_FRAME` call when `not handshake`.
-    fn in_packet_call(self, handshake: bool) -> bool {
+    // or a `CALL_KIND_FRAME` call when `not handshake`. Notice frames (`accepted`) carry readable
+    // input for `packet_read`, while `mutate` restricts to serverbound/clientbound packet frames.
+    fn in_packet_call(self, handshake: bool, mutate: bool = false) -> bool {
         let s = unsafe { state_at(self.state) }
         let net = s.value.bindings!.net
         unsafe { _ = s.into_ptr() }
@@ -2561,14 +2580,17 @@ impl CoreHost {
         if net.kind == CALL_KIND_PACKET {
             return true
         }
-        return net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFF) != u64(FRAME_DIRECTION_CLOSED)
+        if mutate {
+            return net.is_packet_frame()
+        }
+        return net.kind == CALL_KIND_FRAME and not net.is_closed_frame()
     }
 
     // `packet_replace`, and `handshake_replace` where `handshake` says so. A packet the server sends
     // takes a body no longer than one `packet_send` sends (CAL-2072); a `frame` call takes up to
     // `MAX_FRAME_BODY`.
     fn replace_packet(self, data: List<u8>, handshake: bool) -> i32 {
-        let packet = self.in_packet_call(handshake)
+        let packet = self.in_packet_call(handshake, mutate: true)
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
@@ -2599,7 +2621,7 @@ impl CoreHost {
         var live = 0u64
         if let b = s.value.bindings {
             if ctx.scope() == SCOPE_NET {
-                let closed_frame = b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
+                let closed_frame = b.net.is_closed_frame()
                 if not read_only and (closed_frame or b.net.kind == CALL_KIND_PROVIDER) {
                     status = STATUS_WRONG_PHASE
                 } else if not read_only and b.net.observe and not allow_observe {
@@ -3089,7 +3111,7 @@ impl CoreHost {
         let s = unsafe { state_at(self.state) }
         var allowed = false
         if let b = s.value.bindings {
-            let active_login_frame = b.net.kind == CALL_KIND_FRAME and b.net.state == PROTOCOL_STATE_LOGIN and ((b.net.target >> 8) & 0xFFu64) != u64(FRAME_DIRECTION_CLOSED)
+            let active_login_frame = b.net.is_packet_frame() and b.net.state == PROTOCOL_STATE_LOGIN
             let translator_login = if let info = b.net_info {
                 active_login_frame and info.handle == b.net.connection and info.translator == some(b.plugin)
             } else { false }
@@ -6514,7 +6536,7 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
-        let is_frame = net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFF) != u64(FRAME_DIRECTION_CLOSED)
+        let is_frame = net.is_packet_frame()
         let status = if net.kind != CALL_KIND_PACKET and not is_frame {
             STATUS_WRONG_PHASE
         } else if not is_frame and (net.state == PROTOCOL_STATE_HANDSHAKE or net.no_cancel) {
@@ -6653,7 +6675,9 @@ impl HostV1 for CoreHost {
 
     fn connection_translate(mut self, ctx: CtxToken, connection: AbiHandle, client_protocol: i32, flags: u32) -> i32 {
         let legacy = (flags & TRANSLATE_FLAG_LEGACY_LOGIN) != 0
-        if client_protocol <= 0 or (flags & ~(TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_CONNECTION_HEAP | TRANSLATE_FLAG_LEGACY_LOGIN)) != 0 or
+        if client_protocol <= 0 or
+            (flags & ~(TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_CONNECTION_HEAP | TRANSLATE_FLAG_NOTIFY_ACCEPTED | TRANSLATE_FLAG_LEGACY_LOGIN)) != 0 or
+            ((flags & TRANSLATE_FLAG_NOTIFY_ACCEPTED) != 0 and (flags & TRANSLATE_FLAG_OWN_LOGIN) == 0) or
             (legacy and ((flags & TRANSLATE_FLAG_OWN_LOGIN) != 0 or not legacy_protocol(client_protocol))) {
             return STATUS_BAD_ARGUMENT
         }
@@ -6698,7 +6722,7 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
-        let active_frame = net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFF) != u64(FRAME_DIRECTION_CLOSED)
+        let active_frame = net.is_packet_frame()
         let status = if not active_frame {
             STATUS_WRONG_PHASE
         } else if not s.value.reserve(data.len()) {
@@ -6723,7 +6747,13 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let plugin = s.value.bindings!.plugin
         let claimed_here = ctx.scope() == SCOPE_NET and e.value.actions.translate_claim != none
-        var status = if snap.translator == some(plugin) or claimed_here { STATUS_OK } else { STATUS_DENIED }
+        var status = if ctx.scope() == SCOPE_NET and direction == DIRECTION_SERVERBOUND and s.value.bindings!.net.is_accepted_frame() {
+            STATUS_WRONG_PHASE
+        } else if snap.translator == some(plugin) or claimed_here {
+            STATUS_OK
+        } else {
+            STATUS_DENIED
+        }
         if status == STATUS_OK and not s.value.reserve(data.len() + 5) {
             status = STATUS_BUDGET_EXCEEDED
         }
@@ -6802,8 +6832,8 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         var status = STATUS_WRONG_PHASE
         if let b = s.value.bindings {
-            let closed_frame = b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
-            if closed_frame or b.net.kind == CALL_KIND_PROVIDER {
+            let notice_frame = b.net.is_closed_frame() or b.net.is_accepted_frame()
+            if notice_frame or b.net.kind == CALL_KIND_PROVIDER {
                 status = STATUS_WRONG_PHASE
             } else if b.net.observe {
                 status = STATUS_DENIED
@@ -6987,7 +7017,7 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let plugin = s.value.bindings!.plugin
         var status = if snap.translator == some(plugin) and (snap.translate_flags & TRANSLATE_FLAG_OWN_LOGIN) != 0 { STATUS_OK } else { STATUS_DENIED }
-        if status == STATUS_OK and (snap.state != PROTOCOL_STATE_LOGIN or not snap.login_ready) {
+        if status == STATUS_OK and (snap.state != PROTOCOL_STATE_LOGIN or not snap.login_ready or (ctx.scope() == SCOPE_NET and s.value.bindings!.net.is_accepted_frame())) {
             status = STATUS_WRONG_PHASE
         }
         if status == STATUS_OK {
@@ -7022,9 +7052,9 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
-        let closed_frame = net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
+        let notice_frame = net.is_closed_frame() or net.is_accepted_frame()
         let bad_packet = net.kind == CALL_KIND_PACKET and net.state != PROTOCOL_STATE_HANDSHAKE
-        var status = if closed_frame or bad_packet or net.kind == CALL_KIND_PROVIDER {
+        var status = if notice_frame or bad_packet or net.kind == CALL_KIND_PROVIDER {
             STATUS_WRONG_PHASE
         } else if net.observe {
             STATUS_DENIED
