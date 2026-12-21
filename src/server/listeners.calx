@@ -1,8 +1,8 @@
 /// The places of each chunk's block entities that listen for game events, a sculk sensor's,
 /// calibrated sensor's, shrieker's or catalyst's, `GameEventListener.Provider` (CAL-275), in the
 /// order vanilla registers them: as the chunk loaded, in its map's order, then each as it was
-/// added. A chunk whose block entities may have changed is stale, its list found again as it's
-/// next read, those still there kept in their order and new ones after.
+/// added. A chunk whose listener block entities may have changed is stale, its list found again
+/// as it's next read, those still there kept in their order and new ones after.
 ///
 /// The fields are private so that no reader can take a stale list for a fresh one: `fresh` gives
 /// a chunk's list only where it isn't stale. The mob waves read a copy of the level's in their
@@ -12,29 +12,86 @@
 module server.listeners
 
 import world.pos.{BlockPos}
+import world.vibrations.{ListenerEntry, listener_mask, listener_radius_of}
+
+struct SectionListeners {
+    entries: List<ListenerEntry> = List<ListenerEntry>()
+    mask: u8 = 0u8
+}
+
+struct ChunkListeners {
+    all: List<BlockPos> = List<BlockPos>()
+    sections: OpenHashMap<i32, SectionListeners> = OpenHashMap<i32, SectionListeners>()
+    mask: u8 = 0u8
+}
 
 pub struct Listeners {
-    lists: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
+    lists: OpenHashMap<i64, ChunkListeners> = OpenHashMap<i64, ChunkListeners>()
     stale: OpenHashSet<i64> = OpenHashSet<i64>()
 }
 
 impl Listeners {
+    /// Whether the chunk at `k` has a fresh cached listener index.
+    pub fn is_fresh(self, k: i64) -> bool {
+        if not self.stale.is_empty() and self.stale.contains(k) {
+            return false
+        }
+        return self.lists.contains(k)
+    }
+
     /// The chunk at `k`'s listeners, where they're known and its block entities haven't changed
     /// since; none where they have to be found again from them.
     pub fn fresh(self, k: i64) -> List<BlockPos>? {
         if not self.stale.is_empty() and self.stale.contains(k) {
             return none
         }
-        if let list = self.lists.find(k) {
-            if list.is_empty() {
+        if let chunk = self.lists.find(k) {
+            if chunk.all.is_empty() {
                 return some(List<BlockPos>())
             }
-            return some(list.copy())
+            return some(chunk.all.copy())
         }
         return none
     }
 
-    /// The chunk at `k`'s block entities may have changed.
+    /// Collects all listeners in chunk `k` whose section is in `[min_sy, max_sy]`, within each
+    /// listener's own listening radius of `(bx, by, bz)`, and matching `wanted_mask`, in exact
+    /// section-then-registry order. Returns `(matched, applicable)` where `applicable` is true
+    /// if any listener in range existed (used when `check_applicable` is true for debug views).
+    /// Requires `self.is_fresh(k)` to be true.
+    pub fn collect_in_range(self, k: i64, min_sy: i32, max_sy: i32, bx: i32, by: i32, bz: i32, wanted_mask: u8, check_applicable: bool) -> (List<ListenerEntry>, bool) {
+        var out = List<ListenerEntry>()
+        let chunk = self.lists.find(k) else return (out, false)
+        if chunk.mask == 0u8 {
+            return (out, false)
+        }
+        if not check_applicable and (chunk.mask & wanted_mask) == 0u8 {
+            return (out, false)
+        }
+        var applicable = false
+        for section in min_sy..(max_sy + 1) {
+            let sec = chunk.sections.find(section) else continue
+            if not check_applicable and (sec.mask & wanted_mask) == 0u8 {
+                continue
+            }
+            for entry in sec.entries {
+                let reach = listener_radius_of(entry.kind)
+                let dx = entry.pos.x - bx
+                let dy = entry.pos.y - by
+                let dz = entry.pos.z - bz
+                if dx * dx + dy * dy + dz * dz > reach * reach {
+                    continue
+                }
+                applicable = true
+                if (listener_mask(entry.kind) & wanted_mask) != 0u8 {
+                    out.push(entry)
+                }
+            }
+        }
+        return (out, applicable)
+    }
+
+    /// The chunk at `k`'s listener block entities may have changed.
     pub fn mark_stale(mut self, k: i64) {
         self.stale.insert(k)
     }
@@ -47,29 +104,47 @@ impl Listeners {
 
     /// Keeps the chunk at `k`'s listeners as found again, `found` in its block entities' map
     /// order: those it had still there in their order, then the new ones. Gives the list kept.
-    pub fn found(mut self, k: i64, found: List<BlockPos>) -> List<BlockPos> {
-        var now = OpenHashSet<BlockPos>()
-        for pos in found {
-            now.insert(pos)
+    pub fn found(mut self, k: i64, found: List<ListenerEntry>) -> List<BlockPos> {
+        var now = OpenHashMap<BlockPos, u8>()
+        for entry in found {
+            now.insert(entry.pos, entry.kind)
         }
-        var kept = List<BlockPos>()
+        var kept_entries = List<ListenerEntry>()
+        var kept_all = List<BlockPos>()
         var had = OpenHashSet<BlockPos>()
         if let old = self.lists.find(k) {
-            for pos in old {
-                if now.contains(pos) {
-                    kept.push(pos)
+            for pos in old.all {
+                if let kind = now.get(pos) {
+                    kept_entries.push(ListenerEntry { pos: pos, kind: kind })
+                    kept_all.push(pos)
                     had.insert(pos)
                 }
             }
         }
-        for pos in found {
-            if not had.contains(pos) {
-                kept.push(pos)
+        for entry in found {
+            if not had.contains(entry.pos) {
+                kept_entries.push(entry)
+                kept_all.push(entry.pos)
+            }
+        }
+        var sections = OpenHashMap<i32, SectionListeners>()
+        var chunk_mask = 0u8
+        for entry in kept_entries {
+            let bit = listener_mask(entry.kind)
+            chunk_mask = chunk_mask | bit
+            let sy = entry.pos.y >> 4
+            if let sec = mut sections.find(sy) {
+                sec.entries.push(entry)
+                sec.mask = sec.mask | bit
+            } else {
+                var list = List<ListenerEntry>()
+                list.push(entry)
+                sections.insert(sy, SectionListeners { entries: list, mask: bit })
             }
         }
         self.stale.remove(k)
-        self.lists.insert(k, kept.copy())
-        return kept
+        self.lists.insert(k, ChunkListeners { all: kept_all.copy(), sections: sections, mask: chunk_mask })
+        return kept_all
     }
 
     /// The chunks whose lists this and `other` hold differently, or one holds as stale and the
@@ -77,9 +152,9 @@ impl Listeners {
     /// entities.
     pub fn differ(self, other: Listeners) -> OpenHashSet<i64> {
         var out = OpenHashSet<i64>()
-        for (k, list) in self.lists {
+        for (k, chunk) in self.lists {
             if let got = other.lists.find(k) {
-                if got != list {
+                if got.all != chunk.all {
                     out.insert(k)
                 }
             } else {

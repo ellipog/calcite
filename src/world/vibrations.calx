@@ -8,9 +8,74 @@ module world.vibrations
 import math.mth.{floor}
 import nbt.tag.{Tag}
 import world.collision.{CollisionBlocks}
+import world.pos.{BlockPos}
 import world.uuids.{uuid_tag, whole_uuid_of}
-import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
+
+/// Compact kind tags and bitmasks for block-entity game-event listeners.
+pub const LISTENER_SENSOR: u8 = 1u8
+pub const LISTENER_CALIBRATED: u8 = 2u8
+pub const LISTENER_SHRIEKER: u8 = 3u8
+pub const LISTENER_CATALYST: u8 = 4u8
+
+pub const MASK_SENSOR: u8 = 1u8
+pub const MASK_CALIBRATED: u8 = 2u8
+pub const MASK_SHRIEKER: u8 = 4u8
+pub const MASK_CATALYST: u8 = 8u8
+
+/// A registered block-entity listener's position and kind.
+pub struct ListenerEntry {
+    pub pos: BlockPos
+    pub kind: u8
+}
+
+/// The compact listener kind for a block entity ID, or 0 for non-listeners.
+pub fn listener_kind_of(id: String) -> u8 {
+    return match id {
+        "minecraft:sculk_sensor" => LISTENER_SENSOR,
+        "minecraft:calibrated_sculk_sensor" => LISTENER_CALIBRATED,
+        "minecraft:sculk_shrieker" => LISTENER_SHRIEKER,
+        "minecraft:sculk_catalyst" => LISTENER_CATALYST,
+        _ => 0u8,
+    }
+}
+
+/// Bitmask bit for a compact listener kind.
+pub fn listener_mask(kind: u8) -> u8 {
+    return match kind {
+        1u8 => MASK_SENSOR,
+        2u8 => MASK_CALIBRATED,
+        3u8 => MASK_SHRIEKER,
+        4u8 => MASK_CATALYST,
+        _ => 0u8,
+    }
+}
+
+/// Listening radius for a compact listener kind: 16 for calibrated sculk sensors, 8 for others.
+pub fn listener_radius_of(kind: u8) -> i32 {
+    return if kind == LISTENER_CALIBRATED { 16 } else { 8 }
+}
+
+/// Whether `path` (without namespace) is one of vanilla's built-in `minecraft:game_event` entries.
+pub fn is_builtin_game_event(path: String) -> bool {
+    if path.starts_with("resonate_") {
+        let n = i32.parse(path[9..path.len()]) ?? 0
+        return n >= 1 and n <= 15
+    }
+    return match path {
+        "block_activate" | "block_attach" | "block_change" | "block_close" | "block_deactivate" => true,
+        "block_destroy" | "block_detach" | "block_open" | "block_place" | "bounce" => true,
+        "container_close" | "container_open" | "drink" | "eat" | "elytra_glide" => true,
+        "entity_damage" | "entity_die" | "entity_dismount" | "entity_interact" => true,
+        "entity_mount" | "entity_place" | "entity_action" | "equip" | "explode" | "flap" => true,
+        "fluid_pickup" | "fluid_place" | "hit_ground" | "instrument_play" => true,
+        "item_interact_finish" | "item_interact_start" | "jukebox_play" | "jukebox_stop_play" => true,
+        "lightning_strike" | "note_block_play" | "prime_fuse" | "projectile_land" => true,
+        "projectile_shoot" | "sculk_sensor_tendrils_clicking" | "shear" | "shriek" | "splash" => true,
+        "step" | "swim" | "teleport" | "unequip" => true,
+        _ => false,
+    }
+}
 
 /// The frequency a game event's vibration has, 1 to 15, or 0 for one that's no vibration,
 /// `getGameEventFrequency`: a step, swim or flap 1, up to a death or explosion 15, and each
@@ -100,22 +165,29 @@ impl Vibration {
         if not (distance >= 0.0f32 and distance <= f32.MAX) {
             return none
         }
-        var pos = c["pos"].doubles() else return none
-        if let Tag.List(items) = c["pos"].copy() {
+        var px = 0.0
+        var py = 0.0
+        var pz = 0.0
+        if let Tag.List(items) = c["pos"] {
             if items.len() != 3 {
                 return none
             }
-            var numbers = List<f64>()
-            for item in items {
-                let v = item.number_double() else return none
-                numbers.push(v)
+            let x0 = items[0].number_double() else return none
+            let y0 = items[1].number_double() else return none
+            let z0 = items[2].number_double() else return none
+            px = x0
+            py = y0
+            pz = z0
+        } else {
+            let pos = c["pos"].doubles() else return none
+            if pos.len() != 3 {
+                return none
             }
-            pos = numbers
+            px = pos[0]
+            py = pos[1]
+            pz = pos[2]
         }
-        if pos.len() != 3 {
-            return none
-        }
-        return some(Vibration { event: event, distance: distance, x: pos[0], y: pos[1], z: pos[2], source: whole_uuid_of(c, "source"), owner: whole_uuid_of(c, "projectile_owner") })
+        return some(Vibration { event: event, distance: distance, x: px, y: py, z: pz, source: whole_uuid_of(c, "source"), owner: whole_uuid_of(c, "projectile_owner") })
     }
 }
 
@@ -130,6 +202,11 @@ pub struct Selector {
 impl Selector {
     /// `addCandidate`: the vibration kept where it's the first, or beats the one kept this tick.
     pub fn add(mut self, v: own Vibration, tick: i64) {
+        _ = self.try_add(v, tick)
+    }
+
+    /// `addCandidate`, returning true only when the kept candidate changed.
+    pub fn try_add(mut self, v: own Vibration, tick: i64) -> bool {
         let replaces = match self.chosen {
             none => true,
             some(old) => tick == self.tick and (v.distance < old.distance or (not (v.distance > old.distance) and frequency(v.event.copy()) > frequency(old.event.copy()))),
@@ -138,6 +215,7 @@ impl Selector {
             self.chosen = some(v)
             self.tick = tick
         }
+        return replaces
     }
 
     /// `chosenCandidate`: the vibration kept, once the tick it was heard in is past.
@@ -170,7 +248,7 @@ impl Selector {
             return none
         }
         let tick = c["tick"].number_long() else return none
-        let chosen = if c.contains("event") { Vibration.from_tag(c["event"].copy()) } else { none }
+        let chosen = if c.contains("event") { Vibration.from_tag(c["event"]) } else { none }
         return some(Selector { chosen: chosen, tick: tick })
     }
 }
@@ -212,7 +290,7 @@ impl Carried {
         if not c.contains("selector") {
             return Carried {}
         }
-        let selector = Selector.from_tag(c["selector"].copy()) else return Carried {}
+        let selector = Selector.from_tag(c["selector"]) else return Carried {}
         var travel: i32 = 0
         if c.contains("event_delay") {
             if let d = c["event_delay"].number_int() {
@@ -221,7 +299,7 @@ impl Carried {
                 }
             }
         }
-        let current = if c.contains("event") { Vibration.from_tag(c["event"].copy()) } else { none }
+        let current = if c.contains("event") { Vibration.from_tag(c["event"]) } else { none }
         return Carried { current: current, travel: travel, selector: selector, reload_particle: true }
     }
 }
@@ -366,11 +444,14 @@ pub enum Hearing {
 // built-in registry: an ID, `minecraft`'s where it has no namespace, of one there is, by its whole
 // ID; none where it isn't one (CAL-957).
 fn game_event_of(text: String) -> String? {
+    if text.starts_with("minecraft:") and is_builtin_game_event(text[10..text.len()]) {
+        return some(text.copy())
+    }
     let id = match Identifier.parse(text) {
         ok(i) => i,
         err(_) => return none,
     }
-    if id.namespace != "minecraft" or not builtin_entries(0).contains(id.path) {
+    if id.namespace != "minecraft" or not is_builtin_game_event(id.path) {
         return none
     }
     return some(id.to_string())
