@@ -10,6 +10,19 @@ pub struct BlockChange {
     pub state: u32
     pub flags: i32
     pub limit: i32
+    // A write into another owner's chunk carries the state its sender read there at the start
+    // of the wave. The barrier applies it only while the block still has that state.
+    pub expect: u32? = none
+}
+
+impl BlockChange {
+    /// Whether the live block at the change's position, `current`, still lets it apply.
+    pub fn applies_over(self, current: u32) -> bool {
+        if let want = self.expect {
+            return current == want
+        }
+        return true
+    }
 }
 
 pub struct TerrainDestination {
@@ -26,6 +39,10 @@ pub struct TerrainLoan {
     dim: usize
     writes: OpenHashMap<BlockPos, u32> = OpenHashMap<BlockPos, u32>()
     outbox: Outbox<TerrainDestination, BlockChange>
+    // The current chunk's changes, which go in the outbox when it's kept, and what each staged
+    // write replaced in `writes`, for dropping them if it fails (CAL-2455).
+    pending: Deque<(TerrainDestination, BlockChange)> = []
+    replaced: List<(BlockPos, u32?)> = List<(BlockPos, u32?)>()
 }
 
 impl TerrainLoan {
@@ -45,13 +62,29 @@ impl TerrainLoan {
     pub fn has_writes(self) -> bool { return not self.writes.is_empty() }
 
     pub fn collect(mut self, mail: mut Mail<TerrainDestination, BlockChange>) {
+        self.commit_chunk()
         mail.collect(self.owner, mut self.outbox)
         self.writes.clear()
     }
 
-    pub fn discard(mut self) {
-        var dropped = Mail<TerrainDestination, BlockChange>.new()
-        self.collect(mut dropped)
+    /// Keeps the current chunk's changes.
+    pub fn commit_chunk(mut self) {
+        while let (to, change) = self.pending.pop_first() {
+            self.outbox.send(to, change)
+        }
+        self.replaced.clear()
+    }
+
+    /// Drops the current chunk's changes.
+    pub fn rollback_chunk(mut self) {
+        while let (pos, was) = self.replaced.pop() {
+            if let state = was {
+                self.writes.insert(pos, state)
+            } else {
+                _ = self.writes.remove(pos)
+            }
+        }
+        self.pending.clear()
     }
 
     pub fn stage_local(mut self, owners: Owners, change: own BlockChange) -> bool {
@@ -60,8 +93,9 @@ impl TerrainLoan {
         if owners.of(self.dim, chunk.x, chunk.z) != self.owner {
             return false
         }
+        self.replaced.push((pos, self.writes.get(pos)))
         self.writes.insert(pos, change.state)
-        self.outbox.send(TerrainDestination { dim: self.dim, owner: self.owner }, change)
+        self.pending.push_last((TerrainDestination { dim: self.dim, owner: self.owner }, change))
         return true
     }
 
@@ -71,7 +105,7 @@ impl TerrainLoan {
         if to == self.owner {
             return false
         }
-        self.outbox.send(TerrainDestination { dim: self.dim, owner: to }, change)
+        self.pending.push_last((TerrainDestination { dim: self.dim, owner: to }, change))
         return true
     }
 }
@@ -121,11 +155,47 @@ fn staged_writes_and_foreign_mail() {
     }
     assert(mail.is_empty())
     assert(mail.next() == none)
+    let c = BlockPos { x: 1, y: 64, z: 0 }
     assert(loans[1].stage_local(owners, BlockChange { pos: a, state: 5, flags: 3, limit: 512 }))
-    loans[1].discard()
-    assert(not loans[1].has_writes())
+    loans[1].commit_chunk()
     assert(loans[1].stage_local(owners, BlockChange { pos: a, state: 6, flags: 3, limit: 512 }))
+    assert(loans[1].stage_local(owners, BlockChange { pos: c, state: 7, flags: 3, limit: 512 }))
+    assert(loans[1].stage_local(owners, BlockChange { pos: a, state: 8, flags: 3, limit: 512 }))
+    assert(loans[1].stage_local(owners, BlockChange { pos: c, state: 11, flags: 3, limit: 512 }))
+    assert(loans[1].send_foreign(owners, BlockChange { pos: b, state: 9, flags: 3, limit: 512 }))
+    loans[1].rollback_chunk()
+    assert(loans[1].staged_state(a) == some(5u32))
+    assert(loans[1].staged_state(c) == none)
+    assert(loans[1].stage_local(owners, BlockChange { pos: c, state: 10, flags: 3, limit: 512 }))
     loans[1].collect(mut mail)
-    assert(mail.next()!.message.state == 6u32)
+    assert(not loans[1].has_writes())
+    assert(mail.next()!.message.state == 5u32)
+    assert(mail.next()!.message.state == 10u32)
     assert(mail.is_empty())
+}
+
+@test
+fn foreign_mail_applies_only_over_what_was_read() {
+    let placed: List<Placed> = [
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 },
+        Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 2 },
+    ]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    let owners = Owners.of_layout(layout, placed)
+    let west = owners.of(0, 0, 0)
+    // Chunk 3 is just past the west claim, in the global actor's ring around it.
+    let ring = BlockPos { x: 48, y: -61, z: 0 }
+    assert(owners.of(0, 3, 0) == GLOBAL)
+    var loan = TerrainLoan.new(0, west)
+    assert(not loan.stage_local(owners, BlockChange { pos: ring, state: 9, flags: 3, limit: 512 }))
+    assert(loan.send_foreign(owners, BlockChange { pos: ring, state: 9, flags: 3, limit: 512, expect: some(10u32) }))
+    assert(not loan.has_writes() and loan.staged_state(ring) == none)
+    var mail = Mail<TerrainDestination, BlockChange>.new()
+    loan.collect(mut mail)
+    let letter = mail.next()!
+    assert(letter.from == west and letter.to.owner == GLOBAL)
+    assert(letter.message.applies_over(10) and not letter.message.applies_over(9))
+    let local = BlockChange { pos: BlockPos { x: 0, y: -61, z: 0 }, state: 9, flags: 3, limit: 512 }
+    assert(local.applies_over(9) and local.applies_over(10))
 }

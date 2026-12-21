@@ -1,0 +1,117 @@
+module test.cal_2455
+
+// Border chunks of the split layout tick on their owners' workers (CAL-2455). West's claim is
+// chunks -2..2, and the ring around it, chunks at distance 3, is the global actor's. With the
+// ring's surface dirt, grass on West's edge spreads into it: the edge chunks read the ring as the
+// wave found it and send what they spread there as mail, which the barrier makes where the block
+// is still dirt. A chunk that fails on its worker is undone there and run at the barrier, and
+// one stopped at a hit a worker can't run goes on there. Pool 1 and pool 3 give the same blocks.
+
+import server.regions.{GLOBAL}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The ring's four sides, as block boxes at the surface: x0, z0, x1, z1.
+const RING: [(i32, i32, i32, i32); 4] = [(-48, -48, 63, -33), (-48, 48, 63, 63), (-48, -32, -33, 47), (48, -32, 63, 47)]
+
+fn in_ring(x: i32, z: i32) -> bool {
+    return x >= -48 and x <= 63 and z >= -48 and z <= 63 and (x < -32 or x > 47 or z < -32 or z > 47)
+}
+
+fn run(v: Vanilla, rsa: RsaKey, threads: usize) -> String {
+    set_workers(threads)
+    let folder = "cal2455-{threads}"
+    let (made, _) = one_player(v, rsa, folder.copy(), "West", true, some(100))
+    var rig = made
+    rig.server.enable_live_actors()
+    let east = rig.join("East", some(200))
+    rig.console("tp East 1024 -60 0")
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    check(rig.server.live_actor_count() == 2, "live actors did not split")
+    let west = rig.server.chunk_owner_for_test(0, 0, 0)
+    check(west != GLOBAL and rig.server.chunk_owner_for_test(0, 64, 0) != west, "West and East share an owner")
+    for (x, z) in [(3, 0), (-3, 0), (0, 3), (0, -3), (3, 3)] {
+        check(rig.server.chunk_owner_for_test(0, x, z) == GLOBAL, "chunk {x}, {z} is not in the global ring")
+        check(rig.server.chunk_load_parts(0, x, z).0, "ring chunk {x}, {z} is not full")
+    }
+    rig.server.reseed_levels(0, 5779)
+    let grass = rig.server.block_state_for_test(0, 8, -61, 8)
+    let air = rig.server.block_state_for_test(0, -8, -60, -8)
+    rig.console("time set 1000")
+    rig.console("weather rain")
+    rig.console("gamerule max_snow_accumulation_height 3")
+    for (x0, z0, x1, z1) in RING {
+        let filled = answer(mut rig, "fill {x0} -61 {z0} {x1} -61 {z1} dirt")
+        check(filled.contains("Successfully filled"), "ring fill {x0} {z0}: {filled}")
+    }
+    // Inside the claim, away from the ring: dirt around water in chunk (0, 0), where grass that
+    // spreads beside the water fails its chunk on the worker; snow falling in chunk (-1, -1),
+    // which fails its chunk there too, piling up from the second layer; and leaves with no log in
+    // chunk (1, 1), whose decay stops their chunk on the worker. The barrier runs them all.
+    let patch = answer(mut rig, "fill 2 -61 2 6 -61 6 dirt")
+    check(patch.contains("Successfully filled"), "dirt patch: {patch}")
+    let water = answer(mut rig, "setblock 4 -61 4 water")
+    check(water.contains("Changed the block"), "water: {water}")
+    let snowy = answer(mut rig, "fillbiome -16 -64 -16 -1 -48 -1 minecraft:snowy_plains")
+    check(snowy.contains("set between"), "snowy biome: {snowy}")
+    let leaves = answer(mut rig, "fill 20 -55 20 22 -55 22 oak_leaves")
+    check(leaves.contains("Successfully filled"), "leaves: {leaves}")
+    let leaf = rig.server.block_state_for_test(0, 20, -55, 20)
+    rig.console("gamerule random_tick_speed 300")
+    rig.tick_n(60)
+    let (border, sent, stale) = rig.server.weather_border_for_test(0)
+    let (failed, deferred) = rig.server.weather_redone_for_test()
+    var spread = 0u64
+    for x in -48..64 {
+        for z in -48..64 {
+            if in_ring(x, z) and rig.server.block_state_for_test(0, x, -61, z) == grass {
+                spread += 1
+            }
+        }
+    }
+    var snow = Set<u32>()
+    for x in -16..0 {
+        for z in -16..0 {
+            let state = rig.server.block_state_for_test(0, x, -60, z)
+            if state != air { snow.insert(state) }
+        }
+    }
+    var left = 0
+    for x in 20..23 {
+        for z in 20..23 {
+            if rig.server.block_state_for_test(0, x, -55, z) == leaf { left += 1 }
+        }
+    }
+    println("pool={unsafe { workers() }} border={border} letters={sent} stale={stale} ring_grass={spread} failed={failed} deferred={deferred} snow_states={snow.len()} leaves={left}")
+    check(border >= 16, "only {border} border chunks went to workers")
+    check(failed > 0 and deferred > 0, "the barrier ran {failed} failed and {deferred} stopped chunks")
+    check(snow.len() >= 2, "snow piled to {snow.len()} kinds of state")
+    check(left < 9, "no leaves decayed")
+    check(sent > 0 and spread > 0, "no grass spread into the ring by mail: {sent} letters, {spread} grass")
+    // Only mail turns ring dirt to grass. A second spread onto a block already grass is dropped,
+    // so each letter that is made turns exactly one block.
+    check(stale > 0, "no letter was dropped as stale")
+    check(spread == sent - stale, "{sent} letters, {stale} stale, but {spread} ring blocks turned")
+    let snapshot = rig.server.block_box_snapshot(0, -48, -61, -48, 63, -55, 63).0
+    stopped(mut rig)
+    return snapshot
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let one = run(v, rsa, 1)
+    let three = run(v, rsa, 3)
+    set_workers(original)
+    check(one == three, "the ring differs between pool 1 and pool 3")
+    println("ok")
+}
