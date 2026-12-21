@@ -68,7 +68,7 @@ fn make_patch(c: mut Codecs) -> Codec {
     let map_key = c.add(Codec.Custom(read_map_key))
     let map = c.add(Codec.Dispatched(Dispatched { key: map_key, values: exact }))
     c.name(String("component map"), map)
-    let raw = c.add(Codec.Dispatched(Dispatched { key: key, values: values }))
+    let raw = c.add(Codec.Dispatched(Dispatched { key: key, values: values, patch_key: true }))
     c.name(String("component patch record"), raw)
     return Codec.Nested(read_patch)
 }
@@ -2791,6 +2791,36 @@ fn player_fields(c: mut Codecs) {
 // Codec.INT)`; a test instance's `data`, `TestInstanceBlockEntity.Data.CODEC`, and `errors`,
 // `ErrorMarker.LIST_CODEC`.
 fn block_entity_fields(c: mut Codecs) {
+    let spawn = spawn_data_codec(mut c)
+    c.name(String("block entity field SpawnData"), spawn)
+    // `Weighted.codec`: each entry's data and its weight, `NON_NEGATIVE_INT`, in a list that may
+    // be empty, `entryToListCodec`.
+    let weighted = weighted_list_codec(mut c, spawn)
+    block_entity_field(mut c, "SpawnPotentials", weighted)
+    let recipe = id(mut c)
+    let count = i32_codec(mut c)
+    block_entity_field(mut c, "RecipesUsed", Codec.MapOf(MapOf { key: recipe, value: count, before: "ResourceKey[minecraft:recipe / ", after: "]" }))
+    let place = vec3i(mut c)
+    let message = text(mut c)
+    let rotations = c.add(Codec.Names(["none", "clockwise_90", "180", "counterclockwise_90"]))
+    let statuses = c.add(Codec.Names(["cleared", "running", "finished"]))
+    let data_fields: List<Field> = [
+        opt("test", id(mut c)),
+        req("size", place),
+        req("rotation", rotations),
+        req("ignore_entities", bool_codec(mut c)),
+        req("status", statuses),
+        opt("error_message", message),
+    ]
+    block_entity_field(mut c, "data", Codec.Record(data_fields))
+    let marker_fields: List<Field> = [req("pos", place), req("text", message)]
+    let marker = c.add(Codec.Record(marker_fields))
+    block_entity_field(mut c, "errors", Codec.ListOf(Many { of: marker }))
+}
+
+// `SpawnData.CODEC`: its entity's data, a compound, then its custom spawn rules, `CustomSpawnRules.CODEC`,
+// and its equipment, `EquipmentTable.CODEC`, each an optional field.
+fn spawn_data_codec(c: mut Codecs) -> usize {
     // `CustomSpawnRules.CODEC`: each light limit `InclusiveRange.INT`, `lenientOptionalFieldOf`
     // with [0, 15], then `validate`d within it.
     let range = int_interval(mut c, i32.MIN, i32.MAX)
@@ -2814,32 +2844,62 @@ fn block_entity_fields(c: mut Codecs) {
     let table = c.add(Codec.Record(table_fields))
     let compound = c.add(Codec.Custom(read_compound_tag))
     let spawn_fields: List<Field> = [req("entity", compound), opt("custom_spawn_rules", rules), opt("equipment", table)]
-    let spawn = c.add(Codec.Record(spawn_fields))
-    c.name(String("block entity field SpawnData"), spawn)
-    // `Weighted.codec`: each entry's data and its weight, `NON_NEGATIVE_INT`, in a list that may
-    // be empty, `entryToListCodec`.
-    let weighted_fields: List<Field> = [req("data", spawn), req("weight", non_negative_int(mut c))]
+    return c.add(Codec.Record(spawn_fields))
+}
+
+// `WeightedList.codec` of `of`: entries `{data, weight}`, a list that may be empty.
+fn weighted_list_codec(c: mut Codecs, of: usize) -> Codec {
+    let weighted_fields: List<Field> = [req("data", of), req("weight", non_negative_int(mut c))]
     let weighted = c.add(Codec.Record(weighted_fields))
-    block_entity_field(mut c, "SpawnPotentials", Codec.ListOf(Many { of: weighted }))
-    let recipe = id(mut c)
-    let count = i32_codec(mut c)
-    block_entity_field(mut c, "RecipesUsed", Codec.MapOf(MapOf { key: recipe, value: count }))
-    let place = vec3i(mut c)
-    let message = text(mut c)
-    let rotations = c.add(Codec.Names(["none", "clockwise_90", "180", "counterclockwise_90"]))
-    let statuses = c.add(Codec.Names(["cleared", "running", "finished"]))
-    let data_fields: List<Field> = [
-        opt("test", id(mut c)),
-        req("size", place),
-        req("rotation", rotations),
-        req("ignore_entities", bool_codec(mut c)),
-        req("status", statuses),
-        opt("error_message", message),
+    return Codec.ListOf(Many { of: weighted })
+}
+
+/// The message `TrialSpawnerConfig.DIRECT_CODEC` reads `t`, a config given in full, with, as
+/// `TagValueInput` reports it, or none where it reads whole: each field's failure in the record's
+/// order, later fields first, joined by `; `.
+pub fn trial_spawner_config_error(t: Tag) -> String? {
+    var c = Codecs.new()
+    c.nbt = true
+    c.frozen = true
+    let at = trial_spawner_config_codec(mut c)
+    var refs = Refs.new()
+    let got = c.read(at, t.to_typed_json(), Registries { synced: [], builtin: [] }, mut refs)
+    return got.error
+}
+
+// `TrialSpawnerConfig.DIRECT_CODEC`: each field left out at its default, `optionalFieldOf`, the
+// spawn range from 1 to 128, the mob counts `floatRange` from 0 to `Float.MAX_VALUE`, the ticks
+// between spawns from 0 to `Integer.MAX_VALUE`, the spawns `SpawnData.LIST_CODEC`, the loot
+// tables to eject `WeightedList.codec(LootTable.KEY_CODEC)`, and the ominous drop's table an ID.
+fn trial_spawner_config_codec(c: mut Codecs) -> usize {
+    let mobs = c.add(Codec.Float(FloatRange { min: 0.0f32, max: f32.MAX, checked: true, before: "Value ", after: " outside of range [0.0:3.4028235E38]" }))
+    let range = c.add(Codec.Int(IntRange { min: 1, max: 128, before: "Value ", after: " outside of range [1:128]" }))
+    let ticks = c.add(Codec.Int(IntRange { min: 0, max: i32.MAX, before: "Value ", after: " outside of range [0:2147483647]" }))
+    let key = id(mut c)
+    let spawn = spawn_data_codec(mut c)
+    let potentials_codec = weighted_list_codec(mut c, spawn)
+    let potentials = c.add(potentials_codec)
+    let tables_codec = weighted_list_codec(mut c, key)
+    let tables = c.add(tables_codec)
+    var default_tables = List<Tag>()
+    for name in ["minecraft:spawners/trial_chamber/consumables", "minecraft:spawners/trial_chamber/key"] {
+        var entry = JavaHashMap<String, Tag>()
+        entry.insert(String("data"), Tag.Str(String(name)))
+        entry.insert(String("weight"), Tag.Int(1))
+        default_tables.push(Tag.Compound(entry))
+    }
+    let fields: List<Field> = [
+        def("spawn_range", range, Tag.Int(4)),
+        def("total_mobs", mobs, Tag.Float(6.0f32)),
+        def("simultaneous_mobs", mobs, Tag.Float(2.0f32)),
+        def("total_mobs_added_per_player", mobs, Tag.Float(2.0f32)),
+        def("simultaneous_mobs_added_per_player", mobs, Tag.Float(1.0f32)),
+        def("ticks_between_spawn", ticks, Tag.Int(40)),
+        def("spawn_potentials", potentials, Tag.List([])),
+        def("loot_tables_to_eject", tables, Tag.List(default_tables)),
+        def("items_to_drop_when_ominous", key, Tag.Str(String("minecraft:spawners/trial_chamber/items_to_drop_when_ominous"))),
     ]
-    block_entity_field(mut c, "data", Codec.Record(data_fields))
-    let marker_fields: List<Field> = [req("pos", place), req("text", message)]
-    let marker = c.add(Codec.Record(marker_fields))
-    block_entity_field(mut c, "errors", Codec.ListOf(Many { of: marker }))
+    return c.add(Codec.Record(fields))
 }
 
 // `CustomSpawnRules.checkLightBoundaries` on each limit, a `validate` after its lenient field:
