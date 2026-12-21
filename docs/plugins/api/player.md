@@ -876,3 +876,60 @@ int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | Online player. |
 
 Returns 0 on success.
+
+## player_experience
+
+Reads the player's committed experience at the start of this callback. Pending changes are excluded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 241 | 1.6 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`layout:ExperienceStatus`](types.md#experiencestatus). The level, progress and stored total.
+
+## player_advancement_done
+
+Checks whether the player has completed an advancement. Returns `bad_argument` for a malformed ID and `not_found` for an unknown advancement.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 242 | 1.6 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `id` | `str` | The advancement ID. The namespace defaults to `minecraft`. |
+
+Result: `bool`. True if complete, false if known but incomplete.
+
+## player_teleport_cost
+
+Queues a teleport and charges levels only when the move succeeds. Zero uses `player_teleport`. With a positive cost, a change of destination world, an unloaded destination chunk or insufficient levels at the move cancels the trip without charge. Coordinate edits within the requested world are allowed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 243 | 1.6 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `to` | [`layout:Location`](types.md#location) | Where to. |
+| `levels` | `i32` | Levels to charge. A negative cost returns `bad_argument`. |
+
+Returns 0 on success.

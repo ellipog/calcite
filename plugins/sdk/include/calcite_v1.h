@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 6u
 #define CALCITE_V1_ABI_VERSION 0x10006u
-#define CALCITE_V1_FN_COUNT 241u
+#define CALCITE_V1_FN_COUNT 244u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1136,6 +1136,17 @@ CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FoodStatus) == 8, "CalciteV1FoodStatus 
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FoodStatus, food) == 0, "CalciteV1FoodStatus.food is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FoodStatus, saturation) == 4, "CalciteV1FoodStatus.saturation is at 4");
 
+/* A player's experience at the start of the callback. */
+typedef struct CalciteV1ExperienceStatus {
+    int32_t level;
+    float progress;
+    int32_t total;
+} CalciteV1ExperienceStatus;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ExperienceStatus) == 12, "CalciteV1ExperienceStatus is 12 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ExperienceStatus, level) == 0, "CalciteV1ExperienceStatus.level is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ExperienceStatus, progress) == 4, "CalciteV1ExperienceStatus.progress is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ExperienceStatus, total) == 8, "CalciteV1ExperienceStatus.total is at 8");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1388,6 +1399,9 @@ typedef struct CalciteHostV1 {
     int32_t (*player_grant_items)(void* host, uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
     int32_t (*blocks_transform)(void* host, uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
     int32_t (*custom_payload_channel)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_experience)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_advancement_done)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+    int32_t (*player_teleport_cost)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2418,6 +2432,20 @@ CALCITE_V1_IMPORT("blocks_transform") int32_t calcite_v1_blocks_transform(uint64
  * owns, including during a configuration task. (ID 240)
  */
 CALCITE_V1_IMPORT("custom_payload_channel") int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Reads the player's committed experience at the start of this callback. Pending changes are
+ * excluded. (ID 241)
+ */
+CALCITE_V1_IMPORT("player_experience") int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Checks whether the player has completed an advancement. Returns `bad_argument` for a malformed
+ * ID and `not_found` for an unknown advancement. (ID 242)
+ */
+CALCITE_V1_IMPORT("player_advancement_done") int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+/* Queues a teleport and charges levels only when the move succeeds. Zero uses `player_teleport`.
+ * With a positive cost, a change of destination world, an unloaded destination chunk or
+ * insufficient levels at the move cancels the trip without charge. Coordinate edits within the
+ * requested world are allowed. (ID 243)
+ */
+CALCITE_V1_IMPORT("player_teleport_cost") int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

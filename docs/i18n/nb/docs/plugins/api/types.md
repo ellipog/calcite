@@ -993,3 +993,13 @@ Spillerens matnivå og metning. 8 byte, justert til 4 byte.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Matnivå fra 0 til 20. |
 | `saturation` | `f32` | 4 | Metning fra 0 til og med matnivået. |
+
+### ExperienceStatus
+
+Spillerens erfaring ved starten av tilbakekallet. 12 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | Nåværende nivå. |
+| `progress` | `f32` | 4 | Andelen av erfaringsmåleren som er fylt på vei mot neste nivå. |
+| `total` | `i32` | 8 | Den lagrede telleren `XpTotal`, uavhengig av nivå og fremdrift. |

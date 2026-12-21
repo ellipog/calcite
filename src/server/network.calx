@@ -108,7 +108,7 @@ import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, M
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
-import plugin.abi_v1.{Abilities as PluginAbilities, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
+import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, MineRequest, OnlinePlayer, PermissionSubject, PlayerChange, RegionEntity, auth_decision, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT}
@@ -32753,7 +32753,7 @@ impl Network {
                     let root = if let origin = c.mining_origin {
                         if mining_tick.wrapping_sub(origin.tick) <= 200 { origin.op } else { 0i64 }
                     } else { 0i64 }
-                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, skin: skin, skin_full: full, removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
+                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
                     if joins or regional { online_slots.push(slot) }
                 }
             }
@@ -32780,6 +32780,10 @@ impl Network {
                     if let c = mut cx_cb_26204.value {
                         online[i].abilities = plugin_abilities(c.player.abilities)
                         online[i].food = PluginFoodStatus { food: c.player.status.food, saturation: c.player.status.saturation }
+                        online[i].experience = some(PluginExperienceStatus { level: c.player.status.xp_level, progress: c.player.status.xp_progress, total: c.player.status.xp_total })
+                        if let a = self.world.advancements {
+                            online[i].advancements = some((a.copy(), c.player.advancements.completed_now(a.value)))
+                        }
                         online[i].gliding = gliding(c)
                         online[i].invisibility_effect = c.player.effects.has(INVISIBILITY)
                         online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
@@ -37513,23 +37517,30 @@ impl Network {
             let slot = self.plugin_teleport_slot(raw) else continue
             if self.connections[slot]!.value!.player.plugin_entity == target { self.plugin_handoff(raw, to) }
         }
-        var pending = List<(usize, u64, PluginLocation)>()
+        var pending = List<(usize, u64, PluginLocation, u64, i32)>()
         if let driver = mut self.driver.value {
             if driver.handoffs.is_empty() { return }
             pending = driver.handoffs.copy()
             driver.handoffs.clear()
         }
-        for (owner, raw, to) in pending {
+        for (owner, raw, to, epoch, levels) in pending {
             if not self.plugin_enabled(owner) { continue }
-            self.plugin_handoff(raw, to)
+            if levels > 0 and not self.travel_authorized(owner, epoch) { continue }
+            self.plugin_handoff(raw, to, if levels > 0 { some((owner, epoch, levels)) } else { none })
         }
     }
 
-    fn plugin_handoff(mut self, raw: u64, to: PluginLocation) {
+    fn travel_authorized(self, owner: usize, epoch: u64) -> bool {
+        let driver = self.driver.value else return false
+        return driver.host.can_charge_travel(owner, epoch)
+    }
+
+    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, i32)? = none) {
         let d = self.plugin_world_slot(to.world) else return
         let slot = self.plugin_teleport_slot(raw) else return
         let bounds = if let cx_cb_29251 = self.connections[slot] {
             let c = cx_cb_29251.value else panic("empty conn")
+            if c.player.waiting_for_respawn { return }
             // perform_teleport wakes sleepers before moving them.
             let pose = if c.player.sleeping != none { STANDING } else { c.player.entity_data.number(POSE_ID) }
             scaled_pose_box(pose, c.player.scale, to.x, to.y, to.z)
@@ -37548,13 +37559,14 @@ impl Network {
         }
         if not self.read_area_now(d, x0, z0, x1, z1) or not self.area_full(d, x0, z0, x1, z1) { return }
         // The main-thread pass can process a disconnect, so resolve the slot again.
-        self.plugin_teleport(raw, to)
+        self.plugin_teleport(raw, to, charge)
     }
 
-    fn plugin_teleport(mut self, raw: u64, to: PluginLocation) {
+    fn plugin_teleport(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, i32)? = none) {
         let slot = self.plugin_teleport_slot(raw) else return
+        if self.connections[slot]!.value!.player.waiting_for_respawn { return }
         let d = self.plugin_world_slot(to.world) else return
-        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN) { return }
+        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN, charge: charge) { return }
     }
 
     fn plugin_teleport_slot(self, raw: u64) -> usize? {
@@ -37684,8 +37696,16 @@ impl Network {
                 self.put_conn(slot, c)
             },
             PlayerChange.Teleport(raw, to) => self.plugin_teleport(raw, to),
+            PlayerChange.TeleportCost(raw, to, epoch, levels) => {
+                if not self.travel_authorized(owner, epoch) { return }
+                self.plugin_teleport(raw, to, some((owner, epoch, levels)))
+            },
             PlayerChange.Handoff(raw, to) => {
-                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to)) }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, 0)) }
+            },
+            PlayerChange.HandoffCost(raw, to, epoch, levels) => {
+                if not self.travel_authorized(owner, epoch) { return }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, epoch, levels)) }
             },
             // As `/gamemode` changes it, without the command's feedback.
             PlayerChange.Mode(raw, mode) => {
@@ -133710,7 +133730,7 @@ impl Network {
     // anchored; then, not gliding, their motion up and down none and on the ground. Not where
     // `settle` isn't, as `teleportTo` alone, for `spreadplayers`, leaves them. One who's
     // been removed isn't moved.
-    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND) -> bool ! Failure {
+    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND, charge: (usize, u64, i32)? = none) -> bool ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.teleport.invalidPosition", []))
@@ -133723,6 +133743,10 @@ impl Network {
             self.put_conn(slot, con)
             return true
         }
+        if charge != none and con.player.waiting_for_respawn {
+            self.put_conn(slot, con)
+            return false
+        }
         let (dest, tx, ty, tz) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
             let to = self.teleport_event(mut con, d, x, y, z, cause, client)
             if to == none {
@@ -133731,6 +133755,26 @@ impl Network {
             }
             to!
         } else { (d, x, y, z) }
+        // A previous move or a teleport listener may have spent the same levels.
+        // Commit after cancellation and redirects, before arrival events or rewards.
+        if let (owner, epoch, cost) = charge {
+            if cost <= 0 or dest != d or con.player.status.xp_level < cost or con.player.removed or con.player.waiting_for_respawn or con.closing or con.gone or not self.travel_authorized(owner, epoch) {
+                self.put_conn(slot, con)
+                return false
+            }
+            // A listener can move the landing outside the chunks loaded by the handoff.
+            let pose = if con.player.sleeping != none { STANDING } else { con.player.entity_data.number(POSE_ID) }
+            let bounds = scaled_pose_box(pose, con.player.scale, tx, ty, tz)
+            for cz in (mth_floor(bounds.min_z) >> 4)..((mth_floor(bounds.max_z) >> 4) + 1) {
+                for cx in (mth_floor(bounds.min_x) >> 4)..((mth_floor(bounds.max_x) >> 4) + 1) {
+                    if not self.levels[d].full(ChunkPos { x: cx, z: cz }) {
+                        self.put_conn(slot, con)
+                        return false
+                    }
+                }
+            }
+            self.give_levels(mut con, -cost)
+        }
         let flags = if dest == d { relatives } else { relatives & ~7 }
         let cx = if flags & 1 != 0 { tx - con.player.x } else { tx }
         let cy = if flags & 2 != 0 { ty - con.player.y } else { ty }

@@ -1959,4 +1959,28 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
     return t->custom_payload_channel(t->host, ctx, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 241u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_experience) + sizeof(t->player_experience) || t->player_experience == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_experience(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 242u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_advancement_done) + sizeof(t->player_advancement_done) || t->player_advancement_done == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_advancement_done(t->host, ctx, player, id_ptr, id_len, out);
+}
+
+int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 243u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_teleport_cost) + sizeof(t->player_teleport_cost) || t->player_teleport_cost == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_teleport_cost(t->host, ctx, player, to_ptr, to_len, levels);
+}
+
 #endif

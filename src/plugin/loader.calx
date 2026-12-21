@@ -3409,6 +3409,14 @@ fn mining_check(event: u32) -> bool {
     return event == EVENT_PLAYER_BREAK_CHECK or event == EVENT_BLOCK_BREAK_CHECK
 }
 
+fn paid_travel(change: PlayerChange) -> bool {
+    return match change {
+        PlayerChange.TeleportCost(_, _, _, _) => true,
+        PlayerChange.HandoffCost(_, _, _, _) => true,
+        _ => false,
+    }
+}
+
 // Whether the server sends the built-in event `event` only where no level's split entity tick
 // runs (CAL-2549): as it takes a client's packets, as a connection pings, logs in, configures,
 // joins or goes, as the tick starts or ends, or in the global scope, where no entity function
@@ -5321,6 +5329,8 @@ impl PluginHost {
         }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
         for (owner, change) in ordered_players(out.effects, i) {
+            // A command can reply with a failure even when its ABI call succeeded.
+            if paid_travel(change) and (out.fault != none or out.status == none or out.code() < 0 or out.effects.replies.position(|r| r.1) != none) { continue }
             self.bindings.project_player(change)
             self.player_changes.push((owner, change.copy()))
         }
@@ -5345,6 +5355,12 @@ impl PluginHost {
         if not self.plugins[i].enabled { return false }
         if let pool = self.plugins[i].pool { return not pool.account.disabled() }
         return true
+    }
+
+    pub fn can_charge_travel(self, owner: usize, epoch: u64) -> bool {
+        return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
+            self.calls_run(owner) and not self.plugins[owner].guard.disabled and
+            self.plugins[owner].granted & (1u64 << CAP_WORLD_WRITE) != 0
     }
 
     pub fn defer_auth(mut self, token: u64) {
@@ -7546,7 +7562,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
     let clock = if budget == Budget.Service { routed_clock(bindings.service_clock) } else { bindings.service_clock }
     return match mut p.backend {
         Backend.Native(lib) => {
-            let state = lib.attach(bindings)
+            let state = lib.attach(bindings, p.reload_epoch)
             let token = lib.begin(scope, load, input.copy()).raw
             let n = u32.wrap(input.len())
             let out = match entry {
@@ -7582,7 +7598,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
             let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
             let capped = not bindings.service_own and ((cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000))
-            let state = host.attach(bindings)
+            let state = host.attach(bindings, p.reload_epoch)
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
             push_plugin_context(p.manifest.id, handler)
@@ -8364,6 +8380,9 @@ impl PluginHost {
         }
 
         // The new version took over.
+        // A late region event may still have a trip waiting for the next drain.
+        // It must not inherit the replacement plugin's authority to spend XP.
+        self.player_changes.retain(|entry| entry.0 != i or not paid_travel(entry.1))
         self.brew_policy_epoch += 1
         if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
@@ -8645,7 +8664,7 @@ impl PluginHost {
 /// The network borrows the same loader that runs global callbacks and owns the guards.
 pub struct Driver {
     pub host: PluginHost
-    pub handoffs: List<(usize, u64, Location)> = []
+    pub handoffs: List<(usize, u64, Location, u64, i32)> = []
     pub disabled_during_dispatch: bool = false
     state: u32 = 0
     // The packet the server sends that the calls are for, or none for what a client sends

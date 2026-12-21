@@ -24,7 +24,7 @@ import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState}
@@ -82,6 +82,7 @@ import std.bytes.{i32_le, put_u32_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
 import std.thread.{sleep}
+import world.advancements.{Advancements}
 import world.attributes.{broken}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
@@ -655,6 +656,9 @@ pub enum PlayerChange {
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
+    // A positive level cost and submitting reload epoch travel with the request until the move succeeds.
+    TeleportCost(u64, Location, u64, i32)
+    HandoffCost(u64, Location, u64, i32)
     // A `GameMode`, as `/gamemode` sets it.
     Mode(u64, GameType)
     // A system message as NBT text, over the hotbar where the flag says so.
@@ -1375,6 +1379,10 @@ pub struct OnlinePlayer {
     pub mining_origin: i64 = 0
     pub abilities: Abilities = Abilities()
     pub food: FoodStatus = FoodStatus { food: 20, saturation: 5.0f32 }
+    // Committed progress when this directory was built. Completion indices belong
+    // to this registry, even if a later reload changes their order.
+    pub experience: ExperienceStatus? = none
+    pub advancements: (Shared<Advancements>, Shared<Set<usize>>)? = none
     pub snapshot: EntitySnapshot = EntitySnapshot {}
     pub region: u32 = 0
     pub info: PlayerInfo
@@ -1385,6 +1393,8 @@ pub struct OnlinePlayer {
     pub skin_full: bool = false
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
+    // Set as soon as the player dies, before death_time removes the entity.
+    pub waiting_for_respawn: bool = false
     // Only the quit callback sees this session. It can still change saved state.
     pub departing: bool = false
     pub gliding: bool = false
@@ -1820,6 +1830,7 @@ pub struct CoreState {
     last_mine_request: i64 = 0
     last_restore_request: i64 = 0
     id: String = String()
+    reload_epoch: u64 = 0
     bindings: Bindings? = none
     storage: (u64, StorageFiles)? = none
     native_deadline: NativeDeadline = NativeDeadline()
@@ -4348,8 +4359,13 @@ impl HostV1 for CoreHost {
     }
 
     fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
+        return self.player_teleport_cost(ctx, player, to, 0)
+    }
+
+    fn player_teleport_cost(mut self, ctx: CtxToken, player: AbiHandle, to: Location, levels: i32) -> i32 {
         let world = AbiHandle { raw: to.world }
         if not player.is(HANDLE_PLAYER) or not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
+        if levels < 0 { return STATUS_BAD_ARGUMENT }
         if not (to.x.is_finite() and to.y.is_finite() and to.z.is_finite() and to.yaw.is_finite() and to.pitch.is_finite()) {
             return STATUS_BAD_ARGUMENT
         }
@@ -4359,10 +4375,14 @@ impl HostV1 for CoreHost {
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
-        // Neither an immediate move nor a barrier handoff can run after disconnect.
-        if p.removed or p.departing { return STATUS_STALE_HANDLE }
+        // Neither an immediate move nor a barrier handoff can run after disconnect or death.
+        if p.removed or p.waiting_for_respawn or p.departing { return STATUS_STALE_HANDLE }
         let worlds = self.worlds() else return STATUS_STALE_HANDLE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+        if levels > 0 {
+            let xp = p.experience else return STATUS_WRONG_PHASE
+            if xp.level < levels { return STATUS_DENIED }
+        }
         var s = unsafe { state_at(self.state) }
         if let event = s.value.event() {
             if event.event == EVENT_PLAYER_TELEPORT {
@@ -4376,7 +4396,16 @@ impl HostV1 for CoreHost {
         } else { false }
         if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.changes()
-        if local {
+        // A paid move can still fail its live balance check. Project neither
+        // the move nor the debit while the request is pending.
+        if levels > 0 {
+            let epoch = s.value.reload_epoch
+            if local {
+                e.value.players.push(PlayerChange.TeleportCost(player.raw, to, epoch, levels))
+            } else {
+                e.value.players.push(PlayerChange.HandoffCost(player.raw, to, epoch, levels))
+            }
+        } else if local {
             let change = PlayerChange.Teleport(player.raw, to)
             if let current = mut s.value.bindings { current.project_player(change) }
             e.value.players.push(change)
@@ -4415,6 +4444,26 @@ impl HostV1 for CoreHost {
     fn player_give_experience(mut self, ctx: CtxToken, player: AbiHandle, points: i32) -> i32 {
         if let err(e) = self.local_player(player, true) { return e }
         return self.queue_player(PlayerChange.Experience(player.raw, points), 0, some(player))
+    }
+
+    fn player_experience(mut self, ctx: CtxToken, player: AbiHandle, out: mut ExperienceStatus) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let xp = p.experience else return STATUS_WRONG_PHASE
+        out = xp
+        return STATUS_OK
+    }
+
+    fn player_advancement_done(mut self, ctx: CtxToken, player: AbiHandle, id: String, out: mut bool) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if id.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        let ok(key) = Identifier.parse(id) else return STATUS_BAD_ARGUMENT
+        if key.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let (registry, done) = p.advancements else return STATUS_WRONG_PHASE
+        let at = registry.value.find(key.to_string()) else return STATUS_NOT_FOUND
+        out = done.value.contains(at)
+        return STATUS_OK
     }
 
     fn player_send_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>, subtitle: List<u8>, fade_in: i32, stay: i32, fade_out: i32) -> i32 {
@@ -7797,8 +7846,9 @@ impl HostBox {
         self.state.value.storage = none
     }
 
-    pub fn attach(mut self, bindings: Bindings) -> u64 {
+    pub fn attach(mut self, bindings: Bindings, epoch: u64 = 0) -> u64 {
         self.state.value.bindings = some(bindings.copy())
+        self.state.value.reload_epoch = epoch
         return self.ctx.value.state
     }
 

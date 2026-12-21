@@ -876,3 +876,60 @@ int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | Jugador conectado. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_experience
+
+Lee la experiencia confirmada del jugador al inicio de esta llamada. Excluye los cambios pendientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 241 | 1.6 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: [`layout:ExperienceStatus`](types.md#experiencestatus). El nivel, el progreso y el total guardado.
+
+## player_advancement_done
+
+Comprueba si el jugador ha completado un progreso. Devuelve `bad_argument` si el ID no es válido y `not_found` si el progreso no existe.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 242 | 1.6 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `id` | `str` | El ID del progreso. El espacio de nombres predeterminado es `minecraft`. |
+
+Resultado: `bool`. Verdadero si está completo y falso si existe pero está incompleto.
+
+## player_teleport_cost
+
+Encola un teletransporte y cobra los niveles solo si se realiza. Con cero usa `player_teleport`. Si el coste es positivo, cambiar el mundo de destino, un chunk de destino sin cargar o carecer de niveles al moverse cancela el viaje sin cobrar. Se pueden modificar las coordenadas dentro del mundo solicitado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 243 | 1.6 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `to` | [`layout:Location`](types.md#location) | El destino. |
+| `levels` | `i32` | Niveles que se cobrarán. Un coste negativo devuelve `bad_argument`. |
+
+Devuelve 0 si la operación se completa correctamente.
