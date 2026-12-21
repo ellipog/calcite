@@ -36,6 +36,7 @@ import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
+import world.entity_facts.{attribute_max}
 import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, insecure_uuid, push_between}
 import chat.component.{Component}
 import world.combat.{Blame}
@@ -63,7 +64,7 @@ import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motio
 import world.entity_data.{FALL_FLYING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, TICKS_FROZEN, Value}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
-import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE}
+import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE, SPEED, effect_id}
 import world.explosion.{Explosion}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, can_merge}
 import world.knot.{LeashKnot}
@@ -82,7 +83,7 @@ import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
 import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, DragonStrike, Fanged, Fell, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
 import world.hopper.{container_block}
-import world.menu.{count_of, same_components, same_held_components, with_count}
+import world.menu.{count_of, same_components, same_held_components, same_stack, with_count}
 import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
@@ -1349,20 +1350,174 @@ fn stack_enchanted(stack: Tag) -> bool {
     return not levels.is_empty()
 }
 
+// How far around where it is at the cut a carrier of Speed past vanilla's may give it this tick
+// (CAL-2548): a splash's box reaches 4 past where it lands in its move, an arrow hits what its
+// move meets, a cloud's radius is at most 32 and a mob picks up what its box, grown by 1, meets,
+// with the rest to spare.
+const DOSE_REACH: f64 = 40.0
+
+// Whether the stack's own attribute modifiers may change a mob's movement speed, flying speed or
+// follow range, as modifiers that don't read as a list may, read without copying it (CAL-2548).
+// Vanilla's items give none of those by their type.
+fn moves_attributes(stack: Tag, lf: LivingFacts) -> bool {
+    let Tag.Compound(s) = stack else return false
+    if not s.contains("components") {
+        return false
+    }
+    let Tag.Compound(c) = s["components"] else return false
+    if not c.contains("minecraft:attribute_modifiers") {
+        return false
+    }
+    let Tag.List(entries) = c["minecraft:attribute_modifiers"] else return true
+    for e in entries {
+        let Tag.Compound(m) = e else continue
+        if not m.contains("type") {
+            continue
+        }
+        let Tag.Str(named) = m["type"] else continue
+        let a = attribute_id(named.copy()) else continue
+        if a == lf.movement_speed or a == lf.flying_speed or a == lf.follow_range {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the effect `t`, as its codec writes it, or one it hides, is Speed past vanilla's
+// strongest, Speed II, which may quicken a mob past what `SEAL_GAP` covers (CAL-2548).
+fn past_vanilla_speed(t: Tag) -> bool {
+    let Tag.Compound(m) = t else return false
+    if not m.contains("id") {
+        return false
+    }
+    let Tag.Str(named) = m["id"] else return false
+    let id = effect_id(named.copy()) else return false
+    return id == SPEED and amplified_past(t)
+}
+
+// Whether the effect details `t`, or any it hides, have an amplifier past Speed II's, read as the
+// unsigned byte the codec reads (CAL-2548). How deep they nest is bounded by the NBT reader.
+fn amplified_past(t: Tag) -> bool {
+    let Tag.Compound(m) = t else return false
+    if m.contains("amplifier") {
+        if let n = m["amplifier"].number_int() {
+            if (i32(i8.wrap(n)) & 255) > 1 {
+                return true
+            }
+        }
+    }
+    return m.contains("hidden_effect") and amplified_past(m["hidden_effect"])
+}
+
+// Whether any effect in `list`, effects as their codec writes them, is `past_vanilla_speed`
+// (CAL-2548).
+fn any_past_vanilla(list: Tag) -> bool {
+    let Tag.List(effects) = list else return false
+    for e in effects {
+        if past_vanilla_speed(e) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the potion contents `contents` give Speed past vanilla's, in their own effects, as no
+// potion of vanilla's does (CAL-2548).
+fn contents_past_vanilla(contents: Tag) -> bool {
+    let Tag.Compound(m) = contents else return false
+    return m.contains("custom_effects") and any_past_vanilla(m["custom_effects"])
+}
+
+// Whether the stack's own potion contents give Speed past vanilla's, read without copying it
+// (CAL-2548).
+fn potion_past_vanilla(stack: Tag) -> bool {
+    let Tag.Compound(m) = stack else return false
+    if not m.contains("components") {
+        return false
+    }
+    let Tag.Compound(c) = m["components"] else return false
+    return c.contains("minecraft:potion_contents") and contents_past_vanilla(c["minecraft:potion_contents"])
+}
+
+// What the consume effects `list`, as their codec writes them, may do to who takes them this
+// tick (CAL-2548): whether they give Speed past vanilla's, and how far across x or z their random
+// teleports may take them, half of each diameter, one after another, 0 for none.
+fn consumed_reach(list: Tag) -> (bool, f64) {
+    var quick = false
+    var teleport = 0.0
+    let Tag.List(effects) = list else return (quick, teleport)
+    for e in effects {
+        let Tag.Compound(m) = e else continue
+        if m.contains("effects") and any_past_vanilla(m["effects"]) {
+            quick = true
+        }
+        if not m.contains("type") {
+            continue
+        }
+        let Tag.Str(named) = m["type"] else continue
+        if named != "minecraft:teleport_randomly" and named != "teleport_randomly" {
+            continue
+        }
+        var diameter = 16.0
+        if m.contains("diameter") {
+            if let d = m["diameter"].number_float() {
+                diameter = f64(d)
+            }
+        }
+        teleport += diameter.abs() / 2.0
+    }
+    return (quick, teleport)
+}
+
+// `consumed_reach` of the effects list `list` in the component `name` of the stack components
+// `components`, read without copying them (CAL-2548).
+fn component_reach(components: Tag, name: str, list: str) -> (bool, f64) {
+    let Tag.Compound(c) = components else return (false, 0.0)
+    if not c.contains(name) {
+        return (false, 0.0)
+    }
+    let Tag.Compound(m) = c[name] else return (false, 0.0)
+    if not m.contains(list) {
+        return (false, 0.0)
+    }
+    return consumed_reach(m[list])
+}
+
+// What a stack held in a hand may do to its holder's reach this tick, drunk, eaten or saving its
+// holder from death, as a witch's, a wandering trader's, a fox's or any mob's totem may
+// (CAL-2548): whether it gives Speed past vanilla's, by its potion's own effects, its
+// consumable's or its death protection's, and how far their random teleports may take its
+// holder, eaten and then saved in one tick.
+fn held_reach(stack: Tag) -> (bool, f64) {
+    let Tag.Compound(m) = stack else return (false, 0.0)
+    if not m.contains("components") {
+        return (false, 0.0)
+    }
+    let (eaten, eaten_teleport) = component_reach(m["components"], "minecraft:consumable", "on_consume_effects")
+    let (saved, saved_teleport) = component_reach(m["components"], "minecraft:death_protection", "death_effects")
+    return (potion_past_vanilla(stack) or eaten or saved, eaten_teleport + saved_teleport)
+}
+
 // What an acting row at the cut may reach beyond where it is and how it moves (CAL-2305): `far`,
 // how much wider its span is for what its turn may reach past `SEAL_GAP`; `blast`, whether it may
 // go off and push what's near it; `wild`, whether it may reach where nothing bounds, as through
-// an end gateway, so no owner seals this tick.
+// an end gateway, so no owner seals this tick; `dose`, whether it may give Speed past vanilla's
+// to what's within `DOSE_REACH` of its move, a splash potion, a tipped arrow or a cloud
+// (CAL-2548).
 struct Reach {
     far: f64 = 0.0
     blast: bool = false
     wild: bool = false
+    dose: bool = false
 }
 
-// `Reach` of the row `e` with the body `b`: its own blast, a mob's movement and flying speed, its
-// follow range past `QUERY_REACH` and its enchanted gear, a fireball's acceleration, an arrow's
-// enchanted weapon; wild where it's in a portal that takes it within the level, or a moving
-// projectile near an end gateway, or a command block minecart (CAL-2305).
+// `Reach` of the row `e` with the body `b`: its own blast; a mob's movement and flying speed and
+// its follow range past `QUERY_REACH`, each as high as it may come as modifiers come off or worn
+// items not yet counted go on, or a held stack or hidden effect gives Speed past vanilla's; its
+// enchanted gear and a held stack's random teleport; a fireball's acceleration, an arrow's
+// enchanted weapon; a potion, tipped arrow or cloud's dose past vanilla's; wild where it's in a
+// portal that takes it within the level, or a moving projectile near an end gateway, or a command
+// block minecart (CAL-2305, CAL-2548).
 fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, blocks: B) -> Reach {
     var r = Reach()
     if let p = b.portal_process {
@@ -1375,20 +1530,48 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
     match e {
         Entity.Mob(__mb) => {
             let m = __mb.value else panic("empty mob")
-            let walk = m.living.cached_movement_speed_val(lf)
-            let fly = m.living.attributes.value(lf.flying_speed)
-            r.far += SPEED_REACH * (if walk > fly { walk } else { fly })
-            let follow = m.living.cached_follow_range_val(lf)
-            if follow > QUERY_REACH {
-                r.far += follow - QUERY_REACH
-            }
-            for slot in m.living.equipment {
-                if let s = slot {
-                    if stack_enchanted(s) {
+            // Each as high as it may come as modifiers come off this tick, as an effect ends, milk
+            // or a totem clears it, or a worn item changes (CAL-2548).
+            var walk = m.living.attributes.ceiling(lf.movement_speed)
+            var fly = m.living.attributes.ceiling(lf.flying_speed)
+            var follow = m.living.attributes.ceiling(lf.follow_range)
+            var enchanted = false
+            for slot in 0..m.living.equipment.len() {
+                if let worn = m.living.equipment[slot] {
+                    if not enchanted and stack_enchanted(worn) {
+                        enchanted = true
                         r.far += ENCHANT_REACH
-                        break
+                    }
+                    // A worn item whose modifiers aren't on yet, put on or picked up since its
+                    // last turn, which puts them on before it moves (CAL-2548).
+                    if moves_attributes(worn, lf) and not same_stack(m.living.last_worn(slot), some(worn.copy())) {
+                        walk = attribute_max(lf.movement_speed)
+                        fly = attribute_max(lf.flying_speed)
+                        follow = attribute_max(lf.follow_range)
+                    }
+                    if slot < 2 {
+                        let (quick, teleport) = held_reach(worn)
+                        if quick {
+                            walk = attribute_max(lf.movement_speed)
+                        }
+                        r.far += teleport
                     }
                 }
+            }
+            // Speed past vanilla's hidden under its own, which takes over as its own ends.
+            for effect in m.living.effects {
+                if effect.id != SPEED {
+                    continue
+                }
+                for hidden in effect.hidden {
+                    if hidden.amplifier > 1 {
+                        walk = attribute_max(lf.movement_speed)
+                    }
+                }
+            }
+            r.far += SPEED_REACH * (if walk > fly { walk } else { fly })
+            if follow > QUERY_REACH {
+                r.far += follow - QUERY_REACH
             }
             // A creeper's as charged, as lightning may charge it this tick.
             if m.species == CREEPER {
@@ -1436,10 +1619,15 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
             if stack_enchanted(a.item) {
                 r.far += ENCHANT_REACH
             }
+            r.dose = potion_past_vanilla(a.item)
             projectile = true
         },
-        Entity.Thrown(_) => {
+        Entity.Thrown(t) => {
+            r.dose = potion_past_vanilla(t.item)
             projectile = true
+        },
+        Entity.Cloud(c) => {
+            r.dose = contents_past_vanilla(c.contents)
         },
         _ => {},
     }
@@ -2614,6 +2802,11 @@ impl Entities {
             acting.push(Span())
         }
         var blasts = 0.0
+        // Each acting carrier of Speed past vanilla's or a far random teleport, its owner, where it
+        // is and how far its dose reaches, and the widest any acting row's span reaches around it
+        // (CAL-2548).
+        var doses = List<(usize, f64, f64, f64)>()
+        var widest = 0.0
         for i in 0..self.home.len() {
             let k = self.home[i]
             let off = self.offset[i]
@@ -2625,6 +2818,17 @@ impl Entities {
             let b = body_of(e)
             let moves = (b.vx * b.vx + b.vz * b.vz).sqrt()
             rows[k].add(b.x, b.z, moves)
+            // A stack on the ground a mob of any owner may pick up and die holding this tick, its
+            // death protection taking it as far as its random teleports go, read where its chunk
+            // ticks no entities too, as a mob that ticks may still reach it (CAL-2548).
+            if not self.debug_skip_reach {
+                if let Entity.Item(dropped) = e {
+                    let (quick, teleport) = held_reach(dropped.stack)
+                    if quick or teleport > 0.0 {
+                        doses.push((k, b.x, b.z, moves + DOSE_REACH + teleport))
+                    }
+                }
+            }
             let at = ChunkPos.containing(b.x, b.z)
             if k != 0 or blocks.ticks_entities(at.x, at.z) {
                 if self.debug_skip_reach {
@@ -2638,8 +2842,21 @@ impl Entities {
                 if r.blast {
                     blasts += BLAST_PUSH
                 }
-                acting[k].add(b.x, b.z, moves + r.far)
+                if r.dose {
+                    doses.push((k, b.x, b.z, moves + DOSE_REACH))
+                }
+                let span = moves + r.far
+                if span > widest {
+                    widest = span
+                }
+                acting[k].add(b.x, b.z, span)
             }
+        }
+        // A mob a dose reaches may move as fast as any mob may, past the span its own speed gave
+        // it, from anywhere the dose reaches (CAL-2548).
+        let quickest = SPEED_REACH * attribute_max(lf.movement_speed)
+        for (k, x, z, reach) in doses {
+            acting[k].add(x, z, reach + quickest + widest)
         }
         for p in players {
             // What goes through an end gateway may come out anywhere.
