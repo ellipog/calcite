@@ -2145,6 +2145,36 @@ fn weather_level_revisions_follow_chunk_lifecycle() {
 }
 
 @test
+fn undone_weather_chunk_leaves_nothing_behind() {
+    var level = Level.new(0, 0)
+    let a = ChunkPos { x: 0, z: 0 }.pack()
+    let b = ChunkPos { x: 1, z: 0 }.pack()
+    level.begin_weather_chunk(TapedRandom.new(1))
+    assert(level.asked_chunks.get(a, READ_FULL, true, true))
+    level.commit_weather_chunk()
+    let pending = level.asked_chunks.pending()
+    let slots = level.asked_chunks.slots()
+    level.begin_weather_chunk(TapedRandom.new(2))
+    assert(level.asked_chunks.get(b, READ_FULL, true, true))
+    level.report(String("a missing piece"))
+    level.add_push_shape([])
+    level.level_event(BLOCK_BROKEN, 0, 0, 0, 1)
+    level.portal_spawned = some((0, 0, 0))
+    level.undo_weather_chunk()
+    assert(level.asked_chunks.pending() == pending)
+    for i in 0usize..12 {
+        assert(level.asked_chunks.slots()[i] == slots[i])
+    }
+    assert(level.lines.is_empty() and level.reported.is_empty())
+    assert(not level.has_drops() and level.dropped_heard.is_empty() and not level.has_events() and level.portal_spawned == none)
+    // The next chunk reads and reports afresh.
+    level.begin_weather_chunk(TapedRandom.new(3))
+    assert(level.asked_chunks.get(b, READ_FULL, true, true))
+    level.report(String("a missing piece"))
+    assert(level.lines.len() == 1)
+}
+
+@test
 fn weather_revision_does_not_return_after_unloaded_read() {
     for outcome in ["read", "withdrawn", "unavailable"] {
         var level = Level.new(0, 0)
@@ -2742,6 +2772,11 @@ pub struct Level {
     pub straw_leave_biomes: List<bool?> = List<bool?>()
     terrain_trial: (Shared<Owners>, TerrainLoan)? = none
     terrain_trial_failed: bool = false
+    // The old states of the view's blocks the trial's current chunk wrote, its reads' and lines'
+    // counts and its read cache's slots as it began, for undoing it if it fails (CAL-2455).
+    trial_undo: List<(BlockPos, u32)> = List<(BlockPos, u32)>()
+    trial_mark: (usize, usize) = (0, 0)
+    trial_slots: [i64; 12] = [0i64; 12]
     weather_full_revision: u64 = 0
     weather_config_revision: u64 = 0
     weather_chunk_revisions: OpenHashMap<i64, u64>? = none
@@ -4257,6 +4292,51 @@ impl Level {
         worker.terrain_trial = some((owners, loan))
     }
 
+    /// Starts a chunk of a weather trial on its own random, `random`. If the chunk fails, what it
+    /// changed in this view and the loan is undone, `undo_weather_chunk`, and the level runs it
+    /// again (CAL-2455).
+    pub fn begin_weather_chunk(mut self, random: own TapedRandom) {
+        self.set_random(random)
+        self.trial_undo.clear()
+        self.trial_mark = (self.asked_chunks.pending(), self.lines.len())
+        self.trial_slots = self.asked_chunks.slots()
+    }
+
+    /// Keeps what the chunk begun last changed.
+    pub fn commit_weather_chunk(mut self) {
+        self.trial_undo.clear()
+        if let trial = mut self.terrain_trial { trial.1.commit_chunk() }
+    }
+
+    /// Undoes what the chunk begun last changed in this view and the loan, and clears its
+    /// failure, so the trial goes on with the next chunk. A kept chunk leaves no queue, drops,
+    /// events, portal or lines (`trial_chunk_weather`), so the failed one's are all there are,
+    /// and as what's `reported` is reported with a line, so is all that is.
+    pub fn undo_weather_chunk(mut self) {
+        if let shared = self.env.copy() {
+            let Env { facts: f, .. } = shared.value
+            while let (pos, old) = self.trial_undo.pop() {
+                let k = pos.chunk().pack()
+                let idx = self.columns.live_idx.get(k)!
+                self.columns.invalidate_rtick_at(k)
+                _ = self.columns.live_chunks[idx].set_block(f.table, pos.x & 15, pos.y, pos.z & 15, old)
+            }
+        }
+        self.trial_undo.clear()
+        let (reads, lines) = self.trial_mark
+        self.asked_chunks.keep(reads)
+        self.asked_chunks.restore_slots(self.trial_slots)
+        self.lines.truncate(lines)
+        self.reported.clear()
+        while let _ = self.queue.pop() {}
+        self.dropped.clear()
+        self.dropped_heard.clear()
+        self.events.clear()
+        self.portal_spawned = none
+        if let trial = mut self.terrain_trial { trial.1.rollback_chunk() }
+        self.terrain_trial_failed = false
+    }
+
     pub fn weather_chunk_ready(self, pos: ChunkPos) -> bool {
         let key = pos.pack()
         if not self.full_chunks.contains(key) { return false }
@@ -4280,11 +4360,25 @@ impl Level {
             }
         }
         let (_, _, stopped, tall) = self.tick_chunk_random_step(ticks, env, pos, k, speed, mut random, 0, 0, mut deferred)
-        return (not stopped or deferred != none) and not tall and not self.terrain_trial_failed and self.lines.is_empty()
+        // Nothing drains a view's queue, drops or events, so a chunk that left any runs again on
+        // the level, and the next chunk starts without them.
+        return (not stopped or deferred != none) and not tall and not self.terrain_trial_failed and self.lines.is_empty() and self.queue.is_empty() and not self.has_drops() and not self.has_events() and self.portal_spawned == none
     }
 
     pub fn take_terrain_trial(mut self) -> TerrainLoan {
         return self.terrain_trial.take()!.1
+    }
+
+    /// Whether a worker view has a terrain trial that hasn't failed.
+    pub fn terrain_trial_ok(self) -> bool {
+        return self.terrain_trial != none and not self.terrain_trial_failed
+    }
+
+    /// Whether a worker's change `edit` still applies to the live terrain: a write into another
+    /// owner's chunk applies only while the block has the state its sender read.
+    pub fn terrain_change_applies(self, edit: BlockChange) -> bool {
+        let p = edit.pos
+        return edit.applies_over(self.state_here(p.x, p.y, p.z) ?? self.void_air_state)
     }
 
     pub fn publish_terrain_change(mut self, edit: BlockChange) {
@@ -4305,6 +4399,22 @@ impl Level {
             self.terrain_trial_failed = true
             return false
         }
+        // A border chunk's write into a chunk another owner holds goes to the barrier as mail
+        // and leaves this view as it was. The coordinator makes it there, with its updates,
+        // only if the block is still what was read here. Regions never abut (`MERGE_DISTANCE`),
+        // so the target is in the global ring, which runs no turn of its own: no staged write of
+        // another worker can land on the same block after this one.
+        let foreign = if let trial = self.terrain_trial { trial.0.value.of(trial.1.dimension(), chunk.x, chunk.z) != trial.1.owner_id() } else { false }
+        if foreign {
+            var sent = false
+            if self.columns.slots.contains(k) {
+                if let trial = mut self.terrain_trial {
+                    sent = trial.1.send_foreign(trial.0.value, BlockChange { pos: pos, state: state, flags: flags, limit: limit, expect: some(old) })
+                }
+            }
+            if not sent { self.terrain_trial_failed = true }
+            return sent
+        }
         if not self.weather_neighbors_plain(f, pos) {
             self.terrain_trial_failed = true
             return false
@@ -4323,18 +4433,21 @@ impl Level {
             return false
         }
         let idx = self.columns.live_idx.get(k)!
+        self.trial_undo.push((pos, old))
         self.columns.invalidate_rtick_at(k)
         _ = self.columns.live_chunks[idx].set_block(f.table, pos.x & 15, pos.y, pos.z & 15, state)
         return true
     }
 
+    // A neighbor in another owner's chunk is read as the wave started. During the wave, other
+    // owners change only dirt, grass and mycelium, whose updates from a staged write to one of
+    // those leave them as they are, so a neighbor plain here stays without effect at the barrier.
     fn weather_neighbors_plain(self, f: Facts, pos: BlockPos) -> bool {
-        let trial = self.terrain_trial else return false
+        if self.terrain_trial == none { return false }
         for d in 0..6 {
             let x = pos.x + step_x(d)
             let y = pos.y + step_y(d)
             let z = pos.z + step_z(d)
-            if trial.0.value.of(trial.1.dimension(), x >> 4, z >> 4) != trial.1.owner_id() { return false }
             if not self.in_height(y) { continue }
             let neighbor = self.state_here(x, y, z) else return false
             let b = f.block(neighbor)

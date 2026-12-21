@@ -1,7 +1,7 @@
 module bench.split_realistic
 
 import std.env.{args, variable}
-import std.fs.{absolute, append_text, copy_dir_all, exists, glob, make_dir_all, metadata, read_text, write_text}
+import std.fs.{absolute, append_text, copy_dir_all, exists, glob, make_dir_all, metadata, read_text, remove_dir_all, write_text}
 import std.io.{flush}
 import std.json
 import std.json.{Json}
@@ -11,6 +11,7 @@ import std.time.{Instant}
 
 const BOTS: usize = 100
 const VIEW: usize = 10
+const FLAT_TICK_SPEED: i32 = 48
 const PORT: usize = 25687
 const SEED: i64 = 84756
 const WARMUP: f64 = 20.0
@@ -21,6 +22,14 @@ fn cpu_list(pool: usize, server: bool) -> String {
     if pool == 8 { return variable("CALCITE_REALISTIC_SHARED_CPUS") ?? String("0-7") }
     return if server { variable("CALCITE_REALISTIC_SERVER_CPUS") ?? String("0-3") }
     else { variable("CALCITE_REALISTIC_BOT_CPUS") ?? String("4-7") }
+}
+
+// The view and simulation distance, `CALCITE_REALISTIC_VIEW` or 10. A smaller one puts more of each
+// region's chunks on its border.
+fn view() -> usize {
+    let distance = if let value = variable("CALCITE_REALISTIC_VIEW") { usize.parse(value)! } else { VIEW }
+    assert(distance >= 2 and distance <= VIEW, "CALCITE_REALISTIC_VIEW must be between 2 and {VIEW}")
+    return distance
 }
 
 fn bot_count() -> usize {
@@ -83,11 +92,12 @@ fn stop(server: own Child, file: String, split: bool) {
     assert(server.wait().status.success(), "{file}: server failed")
 }
 
-fn properties(dir: String, recording: bool, fixture: bool = false) {
+fn properties(dir: String, recording: bool, fixture: bool = false, flat: bool = false) {
     write_text("{dir}/eula.txt", "eula=true\n")!
     let seed = if fixture { "level-random-seed={SEED}\n" } else { String() }
+    let level_type = if flat { "flat" } else { "normal" }
     write_text("{dir}/calcite.properties", "heartbeat=false\nhot-restart=false\nauto-update=off\nconsole-dashboard=off\nprofile-upload=false\nchunk-workers=3\nrecord-inputs={recording}\n{seed}")!
-    write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={PORT}\nonline-mode=false\nspawn-protection=0\nlevel-type=minecraft:normal\nlevel-seed={SEED}\nview-distance={VIEW}\nsimulation-distance={VIEW}\nmax-players={BOTS}\ndifficulty=normal\npause-when-empty-seconds=-1\nmax-tick-time=-1\n")!
+    write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={PORT}\nonline-mode=false\nspawn-protection=0\nlevel-type=minecraft:{level_type}\nlevel-seed={SEED}\nview-distance={view()}\nsimulation-distance={view()}\nmax-players={BOTS}\ndifficulty=normal\npause-when-empty-seconds=-1\nmax-tick-time=-1\n")!
 }
 
 fn start(binary: String, dir: String, pool: usize, split: bool, recording: bool) -> Child {
@@ -97,10 +107,10 @@ fn start(binary: String, dir: String, pool: usize, split: bool, recording: bool)
     return cmd.dir(dir).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this().spawn()!
 }
 
-fn prepare(dir: String, binary: String, radius: usize) {
+fn prepare(dir: String, binary: String, radius: usize, flat: bool) {
     assert(not exists(dir.copy()), "fixture already exists: {dir}")
     make_dir_all(dir.copy())!
-    properties(dir.copy(), false, fixture: true)
+    properties(dir.copy(), false, fixture: true, flat: flat)
     let file = "{dir}/console.txt"
     let server = start(binary, dir, 4, false, false)
     _ = log_until(server, file.copy(), "Done (")
@@ -130,6 +140,9 @@ fn prepare(dir: String, binary: String, radius: usize) {
     }
     command(server, file.copy(), "setworldspawn 512 128 128", "Set the world spawn")
     command(server, file.copy(), "weather rain 6000", "Set the weather to rain")
+    if flat {
+        command(server, file.copy(), "gamerule random_tick_speed {FLAT_TICK_SPEED}", "random_tick_speed")
+    }
     stop(server, file, false)
 }
 
@@ -180,7 +193,7 @@ fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize,
     _ = log_until(server, file.copy(), "Done (")
     let swarm_log = "{dir}/swarm.txt"
     let count = bot_count()
-    var bots = Command.new("/usr/bin/taskset").args(["-c", cpu_list(pool, false), swarm.copy(), "{PORT}", "{count}", "40", "600", "{VIEW}", "--walk-at-once", "--roam=16", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
+    var bots = Command.new("/usr/bin/taskset").args(["-c", cpu_list(pool, false), swarm.copy(), "{PORT}", "{count}", "40", "600", "{view()}", "--walk-at-once", "--roam=16", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
     _ = log_until(server, file.copy(), "logged in with entity id", count)
     for i in 0..count {
         send(server, "tp bot{i} {center(i % 8)}.5 128 128.5")
@@ -225,6 +238,62 @@ fn timing(out: String, fixture: String, binary: String, swarm: String, rounds: u
     }
 }
 
+fn median(samples: own List<f64>) -> f64 {
+    var values = samples
+    values.sort_by(|a, b| a.total_cmp(b))
+    let n = values.len()
+    return (values[(n - 1) / 2] + values[n / 2]) / 2.0
+}
+
+// Two servers in one mode, in blocks of four legs: base, head, head, base. Each block's delta is
+// the head legs' average less the base legs'. A leg's world copy is removed once it has run.
+fn ab(out: String, fixture: String, base: String, head: String, swarm: String, blocks: usize, mode: String) {
+    assert(blocks >= 3, "at least three blocks are required")
+    var pool = 0usize
+    for (name, width) in MODES {
+        if mode == name { pool = width }
+    }
+    assert(pool > 0, "unknown timing mode: {mode}")
+    make_dir_all(out.copy())!
+    let csv = "{out}/timings.csv"
+    write_text(csv.copy(), "block,leg,binary,mode,mean,p50,p95,p99\n")!
+    // Per binary, then per block: the legs' mean, p50 and p95.
+    var legs: List<List<List<f64>>> = [[[], [], []], [[], [], []]]
+    var deltas: List<List<f64>> = [[], [], []]
+    for block in 0..blocks {
+        var sums = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        for (index, is_head) in [false, true, true, false].enumerate() {
+            let name = if is_head { "head" } else { "base" }
+            let dir = "{out}/block-{block + 1}-{index + 1}-{name}"
+            println("block={block + 1} leg={index + 1} binary={name} mode={mode}")
+            flush()
+            let line = leg(dir.copy(), fixture, if is_head { head.copy() } else { base.copy() }, swarm, pool, mode != "whole", false, false)
+            let values = [metric(line.copy(), "avg"), metric(line.copy(), "p50"), metric(line.copy(), "p95")]
+            let row = "{block + 1},{index + 1},{name},{mode},{values[0]},{values[1]},{values[2]},{metric(line, "p99")}"
+            println(row)
+            append_text(csv.copy(), "{row}\n")!
+            let side = if is_head { 1usize } else { 0usize }
+            for k in 0usize..3 {
+                sums[side][k] += values[k]
+                legs[side][k].push(values[k])
+            }
+            for copied in ["world", "cache"] {
+                if exists("{dir}/{copied}") { remove_dir_all("{dir}/{copied}")! }
+            }
+        }
+        for k in 0usize..3 {
+            deltas[k].push((sums[1][k] - sums[0][k]) / 2.0)
+        }
+    }
+    var summary = "mode={mode} blocks={blocks} bots={bot_count()} view={view()}\n"
+    for (k, label) in ["mean", "p50", "p95"].enumerate() {
+        let improved = deltas[k].filter(|d| d < 0.0).len()
+        summary.push_str("{label}: base {median(legs[0][k].copy())} head {median(legs[1][k].copy())} median delta {median(deltas[k].copy())} ms/tick, head faster in {improved}/{blocks} blocks\n")
+    }
+    print(summary)
+    write_text("{out}/summary.txt", summary)!
+}
+
 fn check_topology(file: String, output: String, pool: usize, split: bool) {
     let prefix = "lockstep topology: pool={pool}, peak-logical-owners="
     let expected = if split { "8, peak-world-actors=8" } else { ", peak-world-actors=1" }
@@ -258,14 +327,23 @@ fn replay(dir: String, binary: String, pool: usize, split: bool) {
 
 pub fn main() {
     let argv = args()
-    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] | smoke OUT FIXTURE BENCH_SERVER SWARM MODE | profile OUT FIXTURE BENCH_SERVER SWARM | parity OUT FIXTURE BENCH_SERVER SWARM SERVER")
+    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] [flat] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] | smoke OUT FIXTURE BENCH_SERVER SWARM MODE | profile OUT FIXTURE BENCH_SERVER SWARM | parity OUT FIXTURE BENCH_SERVER SWARM SERVER | ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]")
     let out = absolute(argv[1])!
     assert(not exists(out.copy()), "{out} already exists")
     if argv[0] == "prepare" {
-        assert(argv.len() <= 4, "prepare FIXTURE SERVER [RADIUS]")
-        let radius = if argv.len() == 4 { usize.parse(argv[3])! } else { 256usize }
+        assert(argv.len() <= 5, "prepare FIXTURE SERVER [RADIUS] [flat]")
+        let radius = if argv.len() >= 4 { usize.parse(argv[3])! } else { 256usize }
         assert(radius == 256 or radius == 512, "radius must be 256 or 512 blocks")
-        prepare(out, absolute(argv[2])!, radius)
+        let flat = argv.len() == 5
+        assert(not flat or argv[4] == "flat", "the last prepare argument can only be flat")
+        prepare(out, absolute(argv[2])!, radius, flat)
+        return
+    }
+    if argv[0] == "ab" {
+        assert(argv.len() >= 6 and argv.len() <= 8, "ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]")
+        let blocks = if argv.len() >= 7 { usize.parse(argv[6])! } else { 5usize }
+        let mode = if argv.len() == 8 { argv[7].copy() } else { String("split-4") }
+        ab(out, absolute(argv[2])!, absolute(argv[3])!, absolute(argv[4])!, absolute(argv[5])!, blocks, mode)
         return
     }
     assert(argv.len() >= 5, "OUT FIXTURE BENCH_SERVER SWARM required")
