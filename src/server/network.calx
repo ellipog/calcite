@@ -37976,9 +37976,12 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.take_conn(slot) else return
                 if c.equipment_revision == revision {
+                    let had = c.equipment_bonuses.len()
                     c.equipment_bonuses.retain(|entry| entry.owner != owner)
                     if not rows.is_empty() {
                         c.equipment_bonuses.push(EquipmentBonus { owner: owner, epoch: epoch, revision: revision, rows: rows.copy() })
+                        self.has_equipment_bonuses = true
+                    } else if c.equipment_bonuses.len() != had {
                         self.has_equipment_bonuses = true
                     }
                 }
@@ -38294,13 +38297,34 @@ impl Network {
         if self.driver.value == none { return }
         let driver = self.driver.value.take()
         self.permission_cleanup_pending = false
+        self.has_equipment_bonuses = false
         let slots = self.by_joining()
         for slot in slots {
-            let entry = mut self.connections[slot] else continue
-            if let c = mut entry.value { c.player.observed_equipment = none }
+            var c = self.take_conn(slot) else continue
+            c.player.observed_equipment = none
+            c.equipment_bonuses.clear()
+            self.clear_equipment_effects(mut c)
+            self.expire_player_change(mut c)
+            self.put_conn(slot, c)
         }
-        self.expire_player_changes(slots)
         self.driver.value = driver
+    }
+
+    fn clear_equipment_effects(mut self, c: mut Connection) {
+        if c.player.effects.equipment == 0 { return }
+        let lf = self.living_facts.take() else {
+            self.has_equipment_bonuses = true
+            return
+        }
+        var remove = List<i32>()
+        for effect in c.player.effects.list {
+            if c.player.effects.from_equipment(effect.id) { remove.push(effect.id) }
+        }
+        for id in remove {
+            _ = c.player.effects.remove(lf, id, mut c.player.attributes, mut c.player.entity_data)
+        }
+        self.living_facts = some(lf)
+        self.tell_effects(mut c)
     }
 
     /// The load-order slot of the plugin whose prefix the player named `name` shows, and the
@@ -40110,15 +40134,15 @@ impl Network {
 
     // The inventory menu's 46 slots, as `sendAllDataToRemote` sends them, its state up one: what's
     // in the player's inventory, or nothing in a world without its registries (D372).
-    fn refresh_item_lore(mut self, c: mut Connection) {
+    fn refresh_item_lore(mut self, c: mut Connection, force: bool = false) {
         if c.phase != Phase.Play or c.registry_configuring or c.closing or c.gone { return }
         var state = c.item_lore.take() else return
         let old = state.value.layers.len()
         state.value.layers.retain(|layer| self.plugin_epoch(layer.0) == some(layer.1))
-        let refresh = state.value.dirty or old != state.value.layers.len()
+        let changed = state.value.dirty or old != state.value.layers.len()
         state.value.dirty = false
         if not state.value.layers.is_empty() { c.item_lore = some(state) }
-        if refresh {
+        if force or (changed and c.player.mode != GameType.Creative) {
             self.send_inventory(mut c)
             if c.player.container != none { self.send_container(mut c) }
         }
@@ -40129,7 +40153,7 @@ impl Network {
             if let view = c.item_lore {
                 if let current = stack {
                     if let projected = view.value.project(current) {
-                        return self.sent_stack(some(projected.copy()))
+                        return self.sent_stack(some(projected))
                     }
                 }
             }
@@ -128277,10 +128301,13 @@ impl Network {
             return false
         }
         let was_spectator = con.player.mode == GameType.Spectator
+        let creative_changed = (con.player.mode == GameType.Creative) != (mode == GameType.Creative)
         con.player.previous_mode = some(con.player.mode)
         con.mining_origin = none
         con.player.mode = mode
-        if let view = mut con.item_lore { view.value.dirty = true }
+        if creative_changed {
+            if let view = mut con.item_lore { view.value.dirty = true }
+        }
         con.player.abilities.update(mode)
         if con.player.abilities.flying and mode != GameType.Spectator and self.near_ground(con) {
             con.player.abilities.flying = false
@@ -128345,6 +128372,9 @@ impl Network {
         }
         // `updateEffectVisibility` (D514).
         con.player.effects.dirty = true
+        if creative_changed and con.item_lore != none {
+            self.refresh_item_lore(mut con, true)
+        }
         return true
     }
 
@@ -151380,7 +151410,11 @@ impl Network {
         // `LivingEntity`'s constructor's turn, which its head takes (CAL-165, CAL-1523).
         let head = random.next_float() * 360.0f32
         let keeps = keep_all or self.world.keep_inventory or con.player.mode == GameType.Spectator
-        let old_effects = con.player.effects.list.copy()
+        var old_effects = List<ActiveEffect>()
+        for e in con.player.effects.list {
+            if not con.player.effects.from_equipment(e.id) { old_effects.push(e.copy()) }
+        }
+        con.equipment_bonuses.clear()
         let rank = con.player.rank.take()
         var next = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
         next.rank = rank
@@ -164129,6 +164163,229 @@ fn item_lore_queued_before_reload() {
     assert(server.connections[slot]!.value!.item_lore == none)
     server.player_change(0, PlayerChange.ItemLore(player, epoch + 1, rows))
     assert(server.connections[slot]!.value!.item_lore != none)
+}
+
+fn captured_contains_text(packets: List<List<u8>>, packet_id: i32, needle: str) -> (usize, bool) {
+    var count: usize = 0
+    var found = false
+    let want = String(needle).to_bytes()
+    for pkt in packets {
+        var r = Reader.new(pkt.copy())
+        let ok(id) = r.varint() else continue
+        if id != packet_id { continue }
+        count += 1
+        if want.len() <= pkt.len() {
+            for i in 0..(pkt.len() - want.len() + 1) {
+                var same = true
+                for j in 0..want.len() {
+                    if pkt[i + j] != want[j] {
+                        same = false
+                        break
+                    }
+                }
+                if same { found = true; break }
+            }
+        }
+    }
+    return (count, found)
+}
+
+@test
+fn creative_mode_flushes_and_skips_redundant_item_lore() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    server.world.registries = some(Shared(r))
+    server.streams = some(Streams.new())
+    install_local_owner(mut server)
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.carried.adopting = true
+    c.carried.captured.clear()
+    let paper = parse_snbt("\{id:'minecraft:paper',count:1,components:\{'minecraft:custom_data':\{'calcite:lore':'bridge:badge'\}\}\}")!
+    c.player.inventory.set_item_raw(0, some(paper))
+    let player = plugin_player(c)
+    server.put_conn(slot, c)
+
+    let epoch = server.plugin_epoch(0)!
+    var rows = JavaHashMap<String, Tag>()
+    rows.insert(String("bridge:badge"), Tag.List([Tag.Str(String("VIP One"))]))
+    server.player_change(0, PlayerChange.ItemLore(player, epoch, rows))
+    var cur = server.take_conn(slot)!
+    server.refresh_item_lore(mut cur)
+    let (initial_sent, has_one) = captured_contains_text(cur.carried.captured, ClientboundContainerSetContent.id(State.Play), "VIP One")
+    assert(initial_sent == 1 and has_one)
+
+    // Transitioning into Creative must flush projected lore immediately without waiting for any tick/barrier.
+    cur.carried.captured.clear()
+    assert(server.mode_changed(mut cur, GameType.Creative))
+    let (creative_sent, still_one) = captured_contains_text(cur.carried.captured, ClientboundContainerSetContent.id(State.Play), "VIP One")
+    assert(creative_sent == 1 and not still_one)
+
+    // Updating ViewerLore while remaining in Creative must skip redundant inventory resends.
+    cur.carried.captured.clear()
+    server.put_conn(slot, cur)
+    var updated = JavaHashMap<String, Tag>()
+    updated.insert(String("bridge:badge"), Tag.List([Tag.Str(String("VIP Two"))]))
+    server.player_change(0, PlayerChange.ItemLore(player, epoch, updated))
+    cur = server.take_conn(slot)!
+    server.refresh_item_lore(mut cur)
+    let (redundant_sent, _) = captured_contains_text(cur.carried.captured, ClientboundContainerSetContent.id(State.Play), "VIP Two")
+    assert(redundant_sent == 0)
+
+    // Transitioning out of Creative restores the latest projected lore immediately.
+    cur.carried.captured.clear()
+    assert(server.mode_changed(mut cur, GameType.Survival))
+    let (survival_sent, has_two) = captured_contains_text(cur.carried.captured, ClientboundContainerSetContent.id(State.Play), "VIP Two")
+    assert(survival_sent == 1 and has_two)
+
+    // Switching between two non-Creative modes does not resend inventory for item lore.
+    cur.carried.captured.clear()
+    assert(server.mode_changed(mut cur, GameType.Adventure))
+    let (adventure_sent, _) = captured_contains_text(cur.carried.captured, ClientboundContainerSetContent.id(State.Play), "VIP Two")
+    assert(adventure_sent == 0)
+    server.put_conn(slot, cur)
+}
+
+@test
+fn keep_all_respawn_drops_transient_gear_effects() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    install_local_owner(mut server)
+    let speed_attr = attribute_id_str("minecraft:movement_speed")!
+    let speed_mod = Identifier { namespace: "minecraft", path: "effect.speed" }
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.carried.adopting = true
+    server.enter_level(mut c)
+    c.player.observed_equipment = some(Box(EquipmentView { stacks: worn_by(c), available: true }))
+    c.equipment_revision = 1
+    let lf = server.living_facts.take()!
+    assert(c.player.effects.add(lf, ActiveEffect.new(SPEED, -1, 1), none, mut c.player.attributes, mut c.player.entity_data, gear: true))
+    assert(c.player.effects.add(lf, ActiveEffect.new(REGENERATION, 200, 0), none, mut c.player.attributes, mut c.player.entity_data))
+    server.living_facts = some(lf)
+    assert(c.player.effects.from_equipment(SPEED) and not c.player.effects.from_equipment(REGENERATION))
+    assert(c.player.attributes.has_modifier(speed_attr, speed_mod))
+    c.equipment_bonuses.push(EquipmentBonus { owner: 0, epoch: server.plugin_epoch(0)!, revision: 1, rows: [(SPEED, 1)] })
+    c.prepare.keep_all = true
+    c.prepare.dim = 0
+    c.prepare.x = 8.0
+    c.prepare.y = 64.0
+    c.prepare.z = 8.0
+    server.remove_player(mut c, false)
+    server.respawned(mut c)
+    assert(c.player.effects.has(REGENERATION) and not c.player.effects.from_equipment(REGENERATION))
+    assert(not c.player.effects.has(SPEED) and c.player.effects.equipment == 0)
+    assert(not c.player.attributes.has_modifier(speed_attr, speed_mod))
+    assert(c.player.observed_equipment == none and c.equipment_bonuses.is_empty())
+    var saved = JavaHashMap<String, Tag>()
+    c.player.effects.write(mut saved)
+    let Tag.List(kept) = saved["active_effects"] else panic("missing saved active_effects")
+    assert(kept.len() == 1 and kept[0].to_snbt().contains("regeneration") and not kept[0].to_snbt().contains("speed"))
+    server.put_conn(slot, c)
+}
+
+@test
+fn clear_plugin_players_and_revocations_clear_gear_and_lore() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    server.world.registries = some(Shared(r))
+    server.streams = some(Streams.new())
+    assert(server.living_ready(0))
+    install_local_owner(mut server)
+    if let d = mut server.driver.value { d.host.plugins[0].granted |= 1u64 << CAP_WORLD_WRITE }
+    let speed_attr = attribute_id_str("minecraft:movement_speed")!
+    let speed_mod = Identifier { namespace: "minecraft", path: "effect.speed" }
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let player = plugin_player(c)
+    c.equipment_revision = 1
+    c.player.observed_equipment = some(Box(EquipmentView { stacks: worn_by(c), available: true }))
+    server.put_conn(slot, c)
+
+    var lore = JavaHashMap<String, Tag>()
+    lore.insert(String("bridge:badge"), Tag.List([Tag.Str(String("VIP"))]))
+    let epoch0 = server.plugin_epoch(0)!
+    server.player_change(0, PlayerChange.EquipmentEffects(player, epoch0, 1, [(SPEED, 1)]))
+    server.player_change(0, PlayerChange.ItemLore(player, epoch0, lore.copy()))
+    server.refresh_equipment_effects()
+    server.expire_player_changes([slot])
+    var cur = server.take_conn(slot)!
+    assert(cur.player.effects.from_equipment(SPEED) and cur.player.effects.amplifier(SPEED) == 1)
+    assert(cur.player.attributes.has_modifier(speed_attr, speed_mod))
+    assert(cur.item_lore != none)
+    cur.carried.captured.clear()
+    server.put_conn(slot, cur)
+
+    // clear_plugin_players must drop gear bonuses, active from_equipment effects and item_lore immediately.
+    server.clear_plugin_players()
+    cur = server.take_conn(slot)!
+    assert(cur.equipment_bonuses.is_empty() and cur.player.observed_equipment == none)
+    assert(not cur.player.effects.has(SPEED) and cur.player.effects.equipment == 0)
+    assert(not cur.player.attributes.has_modifier(speed_attr, speed_mod))
+    assert(cur.item_lore == none)
+    var saw_remove = false
+    var saw_inv = false
+    for pkt in cur.carried.captured {
+        var rd = Reader.new(pkt.copy())
+        let ok(pid) = rd.varint() else continue
+        if pid == ClientboundRemoveMobEffect.id(State.Play) {
+            let msg = ClientboundRemoveMobEffect.read(mut rd)!
+            if msg.effect == SPEED { saw_remove = true }
+        } else if pid == ClientboundContainerSetContent.id(State.Play) {
+            saw_inv = true
+        }
+    }
+    assert(saw_remove and saw_inv)
+
+    // world_write grant revocation clears active gear bonuses.
+    cur.player.observed_equipment = some(Box(EquipmentView { stacks: worn_by(cur), available: true }))
+    server.put_conn(slot, cur)
+    server.player_change(0, PlayerChange.EquipmentEffects(player, epoch0, 1, [(SPEED, 1)]))
+    server.refresh_equipment_effects()
+    assert(server.connections[slot]!.value!.player.effects.from_equipment(SPEED))
+    if let d = mut server.driver.value { d.host.plugins[0].granted &= ~(1u64 << CAP_WORLD_WRITE) }
+    server.refresh_equipment_effects()
+    cur = server.take_conn(slot)!
+    assert(not cur.player.effects.has(SPEED) and cur.equipment_bonuses.is_empty())
+    assert(not cur.player.attributes.has_modifier(speed_attr, speed_mod))
+    server.put_conn(slot, cur)
+
+    // Plugin reload (epoch advance) clears both active gear bonuses and projected lore.
+    if let d = mut server.driver.value { d.host.plugins[0].granted |= 1u64 << CAP_WORLD_WRITE }
+    server.player_change(0, PlayerChange.EquipmentEffects(player, epoch0, 1, [(SPEED, 1)]))
+    server.player_change(0, PlayerChange.ItemLore(player, epoch0, lore.copy()))
+    server.refresh_equipment_effects()
+    server.expire_player_changes([slot])
+    assert(server.connections[slot]!.value!.player.effects.from_equipment(SPEED))
+    assert(server.connections[slot]!.value!.item_lore != none)
+    if let d = mut server.driver.value { d.host.plugins[0].reload_epoch += 1 }
+    server.refresh_equipment_effects()
+    server.expire_player_changes([slot])
+    cur = server.take_conn(slot)!
+    assert(not cur.player.effects.has(SPEED) and cur.equipment_bonuses.is_empty() and cur.item_lore == none)
+    server.put_conn(slot, cur)
+
+    // Plugin disable clears both active gear bonuses and projected lore.
+    let epoch1 = server.plugin_epoch(0)!
+    server.player_change(0, PlayerChange.EquipmentEffects(player, epoch1, 1, [(SPEED, 1)]))
+    server.player_change(0, PlayerChange.ItemLore(player, epoch1, lore))
+    server.refresh_equipment_effects()
+    server.expire_player_changes([slot])
+    assert(server.connections[slot]!.value!.player.effects.from_equipment(SPEED))
+    assert(server.connections[slot]!.value!.item_lore != none)
+    if let d = mut server.driver.value { d.host.plugins[0].enabled = false }
+    server.refresh_equipment_effects()
+    server.expire_player_changes([slot])
+    cur = server.take_conn(slot)!
+    assert(not cur.player.effects.has(SPEED) and cur.equipment_bonuses.is_empty() and cur.item_lore == none)
+    server.put_conn(slot, cur)
 }
 
 @test

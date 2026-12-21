@@ -8,16 +8,18 @@ module test.plugin_items
 import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import plugin.abi_v1.{CAP_WORLD_WRITE}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.ids.{packet_names}
+import protocol.play.{ServerboundSetCreativeModeSlot}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
 import plugin.value_codec.{Codec, ComponentDef}
 import registry.components.{ItemCodecs, apply_wire, item_stack, read_item_defaults}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
-import registry.streams.{Decoded, Streams}
+import registry.streams.{Decoded, Streams, network_id}
 import resources.identifier.{Identifier}
 import std.crypto.{RsaKey}
 import std.env.{variable}
@@ -27,14 +29,14 @@ import std.path.{join}
 import std.process.{Command, current_exe}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
-import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, stopped, with_registries}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.pos.{BlockPos}
 import world.digging.{can_destroy, correct_for_drops, damage_per_block, mining_speed}
 import world.states.{StateCodec}
 
 const SMITH: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, LIFETIME_SESSION, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_CONFLICT}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_PLAYER_EQUIPMENT_CHANGED, LIFETIME_SESSION, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE}
 import calcite.equipment.{Bonuses, Piece, Slot, equipped, set_count}
 import calcite.item_cooldowns.{Cooldown, Cooldowns}
 import calcite.item_stats.{Stat, StatOp}
@@ -45,7 +47,7 @@ import calcite.attrs.{on, plugin}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.item_nbt.{item_bytes}
 import calcite.items.{Change, ItemEffect, ModelData, Modifier, Tool, ToolRule, ViewerLore, edit_item, new_item}
-import calcite.kit.{Event, Part, to_bytes}
+import calcite.kit.{Event, Part, from_bytes, to_bytes}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
 @plugin(id: "smith", api: "1.7")
@@ -316,18 +318,18 @@ fn exercise_models() ! AbiError {
     var broken = png.copy()
     broken[45] = 0
     if let ok = pack.texture("item/other", broken, none) { fail bad }
-    let files = pack.files()
     let armor = EquipmentLayers { part: "humanoid", layers: [EquipmentLayer { texture: "minecraft:leather", undyed_color: some(65280) }, EquipmentLayer { texture: "minecraft:leather_overlay" }] }
     if let ok = pack.equipment("broken", [armor.copy(), armor.copy()]) { fail bad }
     try pack.equipment("steps", [armor])
-    if not pack.files().contains("assets/smith/equipment/steps.json") { fail bad }
-    if files.len() != 4 or files["assets/smith/textures/item/shine.png"] != png { fail bad }
+    let files = pack.files()
+    if files.len() != 5 or not files.contains("assets/smith/equipment/steps.json") or files["assets/smith/textures/item/shine.png"] != png { fail bad }
     for (name, bytes) in files {
         if name.ends_with(".png") { continue }
         let text = String.from_utf8(bytes.copy()) else fail bad
         let ok(tree) = parse_json(text.copy()) else fail bad
         if name.ends_with(".mcmeta") and tree.pointer("/animation/frames/1") == none { fail bad }
         if name.ends_with("/items/aurora.json") and not text.contains("minecraft:range_dispatch") { fail bad }
+        if name.ends_with("/equipment/steps.json") and tree.pointer("/layers/humanoid/0/dyeable/color_when_undyed") == none { fail bad }
     }
 }
 
@@ -364,6 +366,8 @@ fn exercise_editor(ctx: RegionCtx, edge: List<u8>) ! AbiError {
     try blade.lore_line(ctx, 2, some(Tag.String("Third")))
     try blade.lore_line(ctx, 2, none)
     if let ok = blade.lore_line(ctx, 3, none) { fail bad }
+    let err(end_err) = blade.lore_line(ctx, 0, some(Tag.End)) else fail bad
+    if end_err.code != STATUS_BAD_ARGUMENT { fail bad }
     let Tag.List(lines) = try blade.component(ctx, "lore") else fail bad
     if lines != [Tag.String("Edited"), Tag.String("Second")] { fail bad }
     try blade.glint(true)
@@ -470,7 +474,62 @@ pub fn gear(ctx: RegionCtx, e: Event) ! AbiError {
         }
     }
     let data = to_bytes(Tag.Compound(rows))
-    if let ok = ctx.player_equipment_effects(player, revision + 1, data.copy()) { fail bad }
+    let err(stale_rev) = ctx.player_equipment_effects(player, revision + 1, data.copy()) else fail bad
+    if stale_rev.code != STATUS_CONFLICT { fail bad }
+    for bad_rev in [0i64, -1i64] {
+        let err(rev_err) = ctx.player_equipment_effects(player, bad_rev, []) else fail bad
+        if rev_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    }
+    for unsupported in ["minecraft:instant_health", "minecraft:wither", "minecraft:absorption", "minecraft:regeneration", "minecraft:unknown"] {
+        var bad_eff = LinkedMap<String, Tag>()
+        bad_eff.insert(String(unsupported), Tag.Int(0))
+        let err(eff_err) = ctx.player_equipment_effects(player, revision, to_bytes(Tag.Compound(bad_eff))) else fail bad
+        if eff_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    }
+    let too_many = nbt("\{'minecraft:speed':0,'minecraft:haste':0,'minecraft:strength':0,'minecraft:jump_boost':0,'minecraft:resistance':0,'minecraft:fire_resistance':0,'minecraft:water_breathing':0,'minecraft:night_vision':0,'minecraft:slow_falling':0\}")
+    let err(many_err) = ctx.player_equipment_effects(player, revision, too_many) else fail bad
+    if many_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    for bad_amp in [-1, 256] {
+        var amp_map = LinkedMap<String, Tag>()
+        amp_map.insert("minecraft:speed", Tag.Int(bad_amp))
+        let err(amp_err) = ctx.player_equipment_effects(player, revision, to_bytes(Tag.Compound(amp_map))) else fail bad
+        if amp_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    }
+    let err(non_comp) = ctx.player_equipment_effects(player, revision, nbt("[1]")) else fail bad
+    if non_comp.code != STATUS_BAD_ARGUMENT { fail bad }
+    let err(too_deep) = ctx.player_equipment_effects(player, revision, nbt("\{a:\{b:\{c:\{d:\{e:1\}\}\}\}\}")) else fail bad
+    if too_deep.code != STATUS_BAD_LAYOUT { fail bad }
+    var unavail_fields = e.fields.copy()
+    unavail_fields.insert("unavailable", Tag.Byte(1))
+    let unavail_ev = Event { id: EVENT_PLAYER_EQUIPMENT_CHANGED, fields: unavail_fields }
+    let err(unavail_err) = Bonuses {}.apply(ctx, unavail_ev) else fail bad
+    if unavail_err.code != STATUS_CONFLICT { fail bad }
+    if who == "Alex" {
+        let saved_handle = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "steve_handle")
+        if not saved_handle.is_empty() {
+            let Tag.Compound(hm) = try from_bytes(saved_handle) else fail bad
+            let Tag.Long(steve_raw) = hm["raw"] else fail bad
+            let err(wrong_player) = ctx.player_equipment_effects(Player { raw: u64.wrap(steve_raw) }, revision, []) else fail bad
+            if wrong_player.code != STATUS_DENIED { fail bad }
+        }
+    }
+    if who == "Steve" {
+        if let Tag.Compound(offhand) = after.find("offhand") {
+            let Tag.String(off_id) = offhand["id"] else fail bad
+            if off_id == "minecraft:ink_sac" {
+                var hide = ViewerLore {}
+                try hide.put(ctx, "badge", [])
+                try hide.send(ctx, player)
+            } else if off_id == "minecraft:feather" {
+                try ViewerLore {}.send(ctx, player)
+            } else if off_id == "minecraft:book" {
+                var restore = ViewerLore {}
+                try restore.put(ctx, "charm", ["Held by {who}"])
+                try restore.put(ctx, "badge", ["Badge for {who}"])
+                try restore.send(ctx, player)
+            }
+        }
+    }
     let set: List<Piece> = [Piece { slot: Slot.Feet, item: "minecraft:diamond_boots" }, Piece { slot: Slot.Head, item: "minecraft:diamond_helmet" }]
     let count = try set_count(e, set)
     let feet = try equipped(ctx, e, Slot.Feet)
@@ -492,13 +551,54 @@ pub fn gear(ctx: RegionCtx, e: Event) ! AbiError {
 pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let who = try ctx.player_name(player)
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    let err(wrong_phase) = ctx.player_equipment_effects(player, 1, []) else fail bad
+    if wrong_phase.code != STATUS_WRONG_PHASE { fail bad }
     var view = ViewerLore {}
     try view.put(ctx, "charm", ["Held by {who}"])
-    if let ok = view.put(ctx, "other:charm", ["bad"]) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
-    if let ok = ctx.player_item_lore(player, nbt("\{'other:charm':['bad']\}")) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
-    if let ok = ctx.player_item_lore(player, nbt("\{'smith:charm':[1]\}")) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    try view.put(ctx, "badge", ["Badge for {who}"])
+    if let ok = view.put(ctx, "other:charm", ["bad"]) { fail bad }
+    let err(ns_err) = ctx.player_item_lore(player, nbt("\{'other:charm':['bad']\}")) else fail bad
+    if ns_err.code != STATUS_DENIED { fail bad }
+    let err(elem_err) = ctx.player_item_lore(player, nbt("\{'smith:charm':[1]\}")) else fail bad
+    if elem_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    let err(list_err) = ctx.player_item_lore(player, nbt("\{'smith:charm':1\}")) else fail bad
+    if list_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    let err(comp_err) = ctx.player_item_lore(player, nbt("[1]")) else fail bad
+    if comp_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    var too_many_lines = List<String>()
+    var too_many_tags = List<Tag>()
+    for _ in 0..17 {
+        too_many_lines.push(String("x"))
+        too_many_tags.push(Tag.String("x"))
+    }
+    if let ok = view.put(ctx, "too_many", too_many_lines) { fail bad }
+    var bad_lines_map = LinkedMap<String, Tag>()
+    bad_lines_map.insert("smith:too_many", Tag.List(too_many_tags))
+    let err(lines_err) = ctx.player_item_lore(player, to_bytes(Tag.Compound(bad_lines_map))) else fail bad
+    if lines_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    var long_line = String()
+    for _ in 0..257 { long_line.push('a') }
+    if let ok = view.put(ctx, "long_line", [long_line.copy()]) { fail bad }
+    var long_map = LinkedMap<String, Tag>()
+    long_map.insert("smith:long_line", Tag.List([Tag.String(long_line)]))
+    let err(long_err) = ctx.player_item_lore(player, to_bytes(Tag.Compound(long_map))) else fail bad
+    if long_err.code != STATUS_BAD_ARGUMENT { fail bad }
+    var full = ViewerLore {}
+    var over_map = LinkedMap<String, Tag>()
+    for i in 0..32 {
+        try full.put(ctx, "k{i}", ["v"])
+        over_map.insert("smith:k{i}", Tag.List([Tag.String("v")]))
+    }
+    if let ok = full.put(ctx, "k32", ["v"]) { fail bad }
+    over_map.insert("smith:k32", Tag.List([Tag.String("v")]))
+    let err(keys_err) = ctx.player_item_lore(player, to_bytes(Tag.Compound(over_map))) else fail bad
+    if keys_err.code != STATUS_BAD_ARGUMENT { fail bad }
     try view.send(ctx, player)
     if who == "Alex" { return }
+    var hm = LinkedMap<String, Tag>()
+    hm.insert("raw", Tag.Long(i64.wrap(player.raw)))
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "steve_handle", to_bytes(Tag.Compound(hm)))
     let sword = try find(ctx, REGISTRY_ITEM, "minecraft:diamond_sword")
     let stone = try find(ctx, REGISTRY_ITEM, "minecraft:stone")
     let air = try find(ctx, REGISTRY_ITEM, "minecraft:air")
@@ -528,7 +628,12 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     try malformed(ctx, edge)
     let prior = try ctx.inventory_get(bag, 1)
     let other = try ctx.inventory_get(bag, 2)
-    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    if (try ctx.inventory_get(bag, 5)).is_empty() {
+        var badge = try new_item("minecraft:paper")
+        try badge.viewer_key(ctx, "badge")
+        try badge.lore(["Saved badge"])
+        try ctx.inventory_set(bag, 5, try badge.build(ctx))
+    }
     if prior.is_empty() and other.is_empty() {
         var first = try new_item("smith:charm")
         try first.set("smith:charges", Tag.Int(3))
@@ -632,8 +737,8 @@ fn over_the_wire(r: Registries, stack: Tag, sender: Registries) -> Tag {
     return applied.nbt ?? panic("the stack off the network has no NBT")
 }
 
-// Decode the actual hotbar correction using only the vanilla item registry.
-fn client_lore(rig: Rig, at: usize, r: Registries) -> String {
+// Decode the actual menu slot using only the vanilla item registry.
+fn client_slot(rig: Rig, at: usize, slot: i16, r: Registries) -> Tag? {
     var codecs = Codecs.new()
     if let b = r.find_builtin(String("block")) { codecs.states = some(StateCodec.new(r.builtin[b])) }
     codecs.frozen = true
@@ -642,7 +747,7 @@ fn client_lore(rig: Rig, at: usize, r: Registries) -> String {
     let streams = Streams.new()
     let names = packet_names(State.Play, Bound.Clientbound)
     let packets = rig.clients[at].play_bytes.copy() ?? panic("missing packets")
-    var last = String()
+    var last: Tag? = none
     for (id, bytes) in packets {
         let name = names[usize.wrap(id)].copy()
         if name != "container_set_slot" and name != "container_set_content" { continue }
@@ -650,21 +755,68 @@ fn client_lore(rig: Rig, at: usize, r: Registries) -> String {
         if rd.varint()! != 0 { continue }
         _ = rd.varint()!
         if name == "container_set_content" {
-            assert(rd.varint()! > 40)
-            for _ in 0..40 {
+            assert(rd.varint()! > i32(slot))
+            for _ in 0..i32(slot) {
                 match streams.read_stack(mut rd, codecs, r) {
                     Decoded.Empty => {},
                     Decoded.Stack(_) => {},
                     _ => panic("unreadable menu slot"),
                 }
             }
-        } else if rd.i16()! != 40 { continue }
+        } else if rd.i16()! != slot { continue }
         let Decoded.Stack(s) = streams.read_stack(mut rd, codecs, r) else continue
         let applied = apply_wire(mut codecs, s, r)
         assert(applied.error == none and (name == "container_set_content" or rd.left() == 0))
-        last = applied.nbt!.to_snbt()
+        last = applied.nbt
     }
     return last
+}
+
+fn client_lore(rig: Rig, at: usize, r: Registries) -> String {
+    return if let t = client_slot(rig, at, 40i16, r) { t.to_snbt() } else { String() }
+}
+
+fn untrusted_stack(stack: Tag, r: Registries) -> List<u8> {
+    let Tag.Compound(m) = stack else panic("expected stack compound")
+    let Tag.Int(count) = m["count"] else panic("missing count")
+    let Tag.Str(id) = m["id"] else panic("missing id")
+    let item_id = network_id(r, String("minecraft:item"), id.copy()) ?? panic("unknown item {id}")
+    var added = List<(i32, List<u8>)>()
+    var removed = List<i32>()
+    let streams = Streams.new()
+    if m.contains("components") {
+        let Tag.Compound(patch) = m["components"] else panic("bad components")
+        for (k, v) in patch {
+            if k.starts_with("!") {
+                let cid = network_id(r, String("minecraft:data_component_type"), k[1..].copy()) ?? panic("unknown component {k}")
+                removed.push(cid)
+            } else {
+                var part = Writer.new()
+                streams.write_patch([(k.copy(), v.copy(), Json.Null)], r, mut part)
+                assert(part.problem() == none, "write_patch {k}: {part.problem()}")
+                let raw = part.into_bytes()
+                var rd = Reader.new(raw.copy())
+                assert(rd.varint()! == 1 and rd.varint()! == 0)
+                let cid = rd.varint()!
+                let body = raw[raw.len() - rd.left()..].copy()
+                added.push((cid, body))
+            }
+        }
+    }
+    var w = Writer.new()
+    w.varint(count)
+    w.varint(item_id)
+    w.varint(i32.wrap(added.len()))
+    w.varint(i32.wrap(removed.len()))
+    for (cid, body) in added {
+        w.varint(cid)
+        w.varint(i32.wrap(body.len()))
+        w.raw(body)
+    }
+    for cid in removed {
+        w.varint(cid)
+    }
+    return w.into_bytes()
 }
 
 fn gear_checks(rig: mut Rig) {
@@ -710,15 +862,23 @@ fn gear_checks(rig: mut Rig) {
     rig.console("effect clear Steve minecraft:speed")
     rig.tick_n(2)
     assert(answer(mut rig, "attribute Steve minecraft:movement_speed get") == normal)
+    // A lower-amplifier ordinary potion (Speed 0) overrides a higher-amplifier gear bonus (Speed 1),
+    // and the gear bonus resumes once the potion expires.
     rig.console("item replace entity Steve armor.feet with minecraft:diamond_boots")
+    rig.console("item replace entity Steve armor.head with minecraft:diamond_helmet")
     rig.tick()
-    assert(answer(mut rig, "attribute Steve minecraft:movement_speed get") == boosted)
-    rig.console("effect give Steve minecraft:speed 1 1")
+    let set_boosted = answer(mut rig, "attribute Steve minecraft:movement_speed get")
+    assert(set_boosted.contains("0.14"), "set bonus: {set_boosted}")
+    rig.console("effect give Steve minecraft:speed 1 0")
     rig.tick()
-    assert(answer(mut rig, "attribute Steve minecraft:movement_speed get") == potion)
-    rig.tick_n(22)
-    assert(answer(mut rig, "attribute Steve minecraft:movement_speed get") == boosted, "gear must resume on expiry")
+    let lower_potion = answer(mut rig, "attribute Steve minecraft:movement_speed get")
+    assert(lower_potion.contains("0.12") and lower_potion != set_boosted, "lower potion must override higher gear bonus: {lower_potion}")
+    assert(answer(mut rig, "data get entity Steve attributes").contains("minecraft:effect.speed"))
+    rig.tick_n(35)
+    assert(answer(mut rig, "attribute Steve minecraft:movement_speed get") == set_boosted, "gear set bonus must resume on expiry")
     assert(not answer(mut rig, "data get entity Steve attributes").contains("minecraft:effect.speed"))
+    assert(answer(mut rig, "execute unless data entity Steve active_effects[0]").contains("Test passed"))
+    rig.console("item replace entity Steve armor.head with minecraft:air")
     rig.console("item replace entity Steve armor.feet with minecraft:air")
     rig.tick()
     assert(answer(mut rig, "attribute Steve minecraft:movement_speed get") == normal)
@@ -790,6 +950,16 @@ fn exercise(dir: String, runtime: String) {
     rig.tick()
     let second = lines(mut rig)
     assert(second.any(|l| l.starts_with("gear Alex initial ")), "second equipment: {second}")
+    if expected == "restored" {
+        // Steve saved with boots worn in the created phase: verify active gear bonus was not persisted in NBT.
+        assert(answer(mut rig, "attribute Steve minecraft:movement_speed get").contains("0.12"), "restored boots should re-apply transient bonus")
+        assert(answer(mut rig, "execute unless data entity Steve active_effects[0]").contains("Test passed"), "restored player must not have saved gear effect")
+        assert(not answer(mut rig, "data get entity Steve attributes").contains("minecraft:effect.speed"), "restored player must not have saved gear attribute")
+        rig.console("item replace entity Steve armor.feet with minecraft:air")
+        rig.tick()
+        assert(not answer(mut rig, "attribute Steve minecraft:movement_speed get").contains("0.12"), "unequipping restored boots must drop speed back to vanilla")
+        _ = lines(mut rig)
+    }
     gear_checks(mut rig)
     let vanilla = load_vanilla_data()
     for (peer, viewer, other_name) in [(steve, "Steve", "Alex"), (alex, "Alex", "Steve")] {
@@ -813,7 +983,70 @@ fn exercise(dir: String, runtime: String) {
         assert(client_lore(rig, peer, vanilla.registries.value).contains("Held by {viewer}"))
         rig.console("item replace entity {viewer} hotbar.4 with minecraft:air")
     }
+    // Exercise ViewerLore empty-list hide, empty-table clear, Creative flush and SetCreativeModeSlot round-trip.
+    rig.clients[steve].play_bytes = some([])
+    rig.console("item replace entity Steve weapon.offhand with minecraft:ink_sac")
+    rig.tick()
+    let hidden = client_slot(rig, steve, 41i16, vanilla.registries.value)!.to_snbt()
+    assert(not hidden.contains("minecraft:lore") and not hidden.contains("Saved badge") and not hidden.contains("Badge for Steve"), "empty list hides lore: {hidden}")
+    rig.clients[steve].play_bytes = some([])
+    rig.console("item replace entity Steve weapon.offhand with minecraft:feather")
+    rig.tick()
+    let cleared = client_slot(rig, steve, 41i16, vanilla.registries.value)!.to_snbt()
+    assert(cleared.contains("Saved badge") and not cleared.contains("Badge for Steve"), "empty table restores saved lore: {cleared}")
+    rig.clients[steve].play_bytes = some([])
+    rig.console("item replace entity Steve weapon.offhand with minecraft:book")
+    rig.tick()
+    let restored_badge = client_slot(rig, steve, 41i16, vanilla.registries.value)!.to_snbt()
+    assert(restored_badge.contains("Badge for Steve") and not restored_badge.contains("Saved badge"), "restored projected lore: {restored_badge}")
+    rig.console("item replace entity Steve weapon.offhand with minecraft:air")
+    rig.tick()
+    rig.clients[steve].play_bytes = some([])
+    rig.console("gamemode creative Steve")
+    rig.tick()
+    let creative_badge = client_slot(rig, steve, 41i16, vanilla.registries.value)!
+    let creative_snbt = creative_badge.to_snbt()
+    assert(creative_snbt.contains("Saved badge") and not creative_snbt.contains("Badge for Steve"), "creative flush on badge: {creative_snbt}")
+    // Simulate a Creative client clicking slot 41 with the flushed stack: projected lore must not bake onto the server stack.
+    rig.send(steve, packet(ServerboundSetCreativeModeSlot { slot: 41i16, stack: untrusted_stack(creative_badge, vanilla.registries.value) }, State.Play))
+    rig.tick()
+    let after_click = answer(mut rig, "data get entity Steve Inventory")
+    assert(after_click.contains("Saved badge") and after_click.contains("smith:badge") and not after_click.contains("Badge for Steve"), "creative click baked lore: {after_click}")
+    rig.clients[steve].play_bytes = some([])
+    rig.console("gamemode survival Steve")
+    rig.tick()
+    let back_survival = client_slot(rig, steve, 41i16, vanilla.registries.value)!.to_snbt()
+    assert(back_survival.contains("Badge for Steve") and not back_survival.contains("Saved badge"), "survival restores projected lore: {back_survival}")
+    if expected == "created" {
+        // Keep boots worn through save-all flush so the restored phase verifies they do not persist as saved effects.
+        rig.console("item replace entity Steve armor.feet with minecraft:diamond_boots")
+        rig.tick()
+        assert(answer(mut rig, "attribute Steve minecraft:movement_speed get").contains("0.12"))
+        assert(answer(mut rig, "execute unless data entity Steve active_effects[0]").contains("Test passed"))
+        assert(not answer(mut rig, "data get entity Steve attributes").contains("minecraft:effect.speed"))
+    }
     assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+    if expected == "restored" {
+        // Verify live world_write grant revocation and plugin disable clear active gear bonuses and projected lore.
+        rig.console("item replace entity Steve armor.feet with minecraft:diamond_boots")
+        rig.tick()
+        assert(answer(mut rig, "attribute Steve minecraft:movement_speed get").contains("0.12"))
+        if let d = mut rig.server.driver.value { d.host.plugins[0].granted &= ~(1u64 << CAP_WORLD_WRITE) }
+        rig.tick()
+        assert(not answer(mut rig, "attribute Steve minecraft:movement_speed get").contains("0.12"), "revoking world_write must clear gear bonus")
+        if let d = mut rig.server.driver.value { d.host.plugins[0].granted |= 1u64 << CAP_WORLD_WRITE }
+        rig.console("item replace entity Steve armor.feet with minecraft:air")
+        rig.tick()
+        rig.console("item replace entity Steve armor.feet with minecraft:diamond_boots")
+        rig.tick()
+        assert(answer(mut rig, "attribute Steve minecraft:movement_speed get").contains("0.12"))
+        rig.clients[steve].play_bytes = some([])
+        if let d = mut rig.server.driver.value { d.host.plugins[0].enabled = false }
+        rig.tick()
+        assert(not answer(mut rig, "attribute Steve minecraft:movement_speed get").contains("0.12"), "disabling plugin must clear gear bonus")
+        let unprojected = client_slot(rig, steve, 41i16, vanilla.registries.value)!.to_snbt()
+        assert(unprojected.contains("Saved badge") and not unprojected.contains("Badge for Steve"), "disabling plugin must clear projected lore: {unprojected}")
+    }
     stopped(mut rig)
     let v = load_vanilla_data()
     let back = over_the_wire(v.registries.value, edge.copy(), v.registries.value)

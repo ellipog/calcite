@@ -21,17 +21,23 @@ import world.pos.{BlockPos}
 const ACTION: str = #"
 import calcite.item_triggers.{Filter, Trigger, first_trigger}
 import calcite.{AbiError, EVENT_ITEM_PICKUP_COMMITTED, EVENT_REDSTONE_CHANGE, FACE_UP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
-import calcite.attrs.{on, plugin}
+import calcite.attrs.{Owner, on, plugin, session}
 import calcite.item_abilities.{Ability, AbilityGate, ability_input}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "action", api: "1.6")
 pub struct Action {
+    gate: ActionGate
     request: Request
     hit_block: HitBlock
     hit_entity: HitEntity
     punch: Punch
+}
+
+@session(per: Owner.Player)
+pub struct ActionGate {
+    pub blaze: AbilityGate = AbilityGate {}
 }
 
 fn targeted(ctx: RegionCtx, e: Event, trigger: u32, label: String) ! AbiError {
@@ -78,7 +84,17 @@ pub fn hit_block(ctx: RegionCtx, e: Event) ! AbiError {
     ]
     assert((try first_trigger(ctx, wire, edges)) == some(2usize))
 
-    try targeted(ctx, e, EVENT_PLAYER_INTERACT_BLOCK, "block")
+    let p = e.player("player") else fail AbiError { code: -10 }
+    let input = try ability_input(ctx, e) else fail AbiError { code: -10 }
+    var action = input
+    let rule = Ability { item: "minecraft:blaze_rod", trigger: EVENT_PLAYER_INTERACT_BLOCK, hand: some(HAND_MAIN), sneaking: some(true) }
+    assert(not action.matches(Ability { item: "minecraft:blaze_rod" }))
+    var state = try ActionGate.of(ctx, p)
+    assert(try state.blaze.claim(ctx, mut action, rule))
+    assert(not (try action.claim(ctx, rule)))
+    try state.put(ctx, p)
+    assert(try ctx.event_cancelled())
+    try ctx.log(LOG_LEVEL_INFO, "block")
     assert((try first_trigger(ctx, e, rules)) == none)
 }
 
@@ -108,10 +124,13 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
         assert(not action.matches(normal))
         assert(not action.matches(Ability { item: id.copy(), hand: some(HAND_MAIN) }))
         let shifted = Ability { item: id.copy(), hand: some(HAND_OFF), sneaking: some(true), cooldown_ticks: 17 }
-        var gate = AbilityGate.new()
-        assert(try gate.claim(ctx, mut action, shifted))
-        var second = input.copy()
-        assert(not (try gate.claim(ctx, mut second, shifted)))
+        var state = try ActionGate.of(ctx, p)
+        if not (try state.blaze.claim(ctx, mut action, shifted)) {
+            assert(e.fields["handled"] == Tag.Byte(0))
+            try ctx.log(LOG_LEVEL_INFO, "gated")
+            return
+        }
+        try state.put(ctx, p)
         try ctx.log(LOG_LEVEL_INFO, "shift offhand")
         return
     }
@@ -312,21 +331,28 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         rig.accept_pending(alex)
         rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
         rig.tick_n(3)
+        rig.clients[steve].play_bytes = some([])
         rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 20 }, State.Play))
+        rig.send(steve, packet(ServerboundUseItem { hand: 1, sequence: 21, y_rot: 0.0f32, x_rot: -20.0f32 }, State.Play))
+        rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
         rig.tick_n(2)
+        assert(rig.clients[steve].acks.contains(21), "missing gated item ack")
+        for (pid, _) in rig.clients[steve].play_bytes.copy()! {
+            assert(pid != ClientboundCooldown.id(State.Play), "gated use should not apply cooldown")
+        }
         let target = rig.clients[alex].id
         rig.send(steve, packet(ServerboundInteract { entity_id: target, hand: 0, rest: [0u8, 1u8] }, State.Play))
         rig.tick_n(2)
         rig.send(steve, packet(ServerboundPunch {}, State.Play))
         rig.tick_n(2)
-        request(mut rig, steve, 1, 21, [(String("minecraft:blaze_rod"), 17)], repeat: true)
+        request(mut rig, steve, 1, 22, [(String("minecraft:blaze_rod"), 17)], repeat: true)
         check(mut rig, "if items entity Steve weapon.offhand minecraft:blaze_rod")
         rig.send(steve, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
         rig.tick_n(18)
     }
     rig.console("gamemode spectator Steve")
     rig.tick_n(3)
-    request(mut rig, steve, 1, 23, [])
+    request(mut rig, steve, 1, 24, [])
     let driver = mut rig.server.driver.value else panic("missing item-use driver")
     let got = notices(mut driver.host)
     let expected: List<String> = [
@@ -336,7 +362,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("Steve 0 minecraft:snowball"), String("Steve 1 minecraft:snowball"),
         String("Steve 0 minecraft:ender_pearl"), String("Steve 1 minecraft:ender_pearl"), String("Steve 0 minecraft:snowball"),
         String("Steve 0 minecraft:bow"), String("Steve 0 minecraft:compass"),
-        String("block"), String("entity"), String("swing"), String("shift offhand"),
+        String("block"), String("gated"), String("entity"), String("swing"), String("shift offhand"),
     ]
     if active {
         assert(got == expected, "uses {got}, expected {expected}")
@@ -364,14 +390,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 17 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        assert(got.len() == 18 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 17usize } else { 0usize }), "item use events {trace}")
+    assert(trace.len() == (if active { 18usize } else { 0usize }), "item use events {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!
@@ -400,7 +426,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\"", runtime == "wasm", "1.6"))
+            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\", \"persistence\"", runtime == "wasm", "1.6"))
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_item_use", "CALCITE_ITEM_USE_CONTROL", dir.copy(), true)

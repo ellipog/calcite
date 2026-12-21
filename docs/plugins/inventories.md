@@ -97,7 +97,7 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 }
 ```
 
-`player_item_lore` replaces one plugin’s display lines for one viewer. Use `ViewerLore.put` with a local path, then `send` the complete table from the viewer’s region. Resend after a change, or send an empty table to clear it. For a custom item the key defaults to its registered ID. `viewer_key` sets the visible `calcite:lore` selector in `custom_data` on any stack. Only use this selector for display. Creative mode shows saved lore. A disconnect or plugin reload drops the table.
+`player_item_lore` replaces one plugin's display lines for one viewer. Use `ViewerLore.put` with a local path, then `send` the complete table from the viewer's region. Resend after a change, or send an empty table to clear it. For a custom item the key defaults to its registered ID. `viewer_key` sets the visible `calcite:lore` selector in `custom_data` on any stack. Only use this selector for display. Creative mode shows saved lore. A disconnect or plugin reload drops the table.
 
 In one region callback, pass the current slot from `inventory_get` to `spend`. Only call `inventory_set` if it returns `some`. `build` checks the whole stack without touching the inventory. Never write back a snapshot from an earlier callback.
 
