@@ -423,3 +423,17 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
 | `order` | `i32` | Zero-based destination within the activity, or -1 to remove. |
 
 Returns 0 on success.
+
+## storage_current_handle
+
+Returns the live store handle for this storage call, the same one `open` received. A provider can use it instead of keeping the handle between calls.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.7 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+```
+
+Result: `u64`. The live store handle.
