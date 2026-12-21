@@ -24,7 +24,7 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.chunk_jobs.{Ask, CLOSE_WRITE_BATCH, ChunkContext, ChunkGate, ChunkJobs, Done, Loaded, SAVE_BACKLOG_HIGH, SAVE_BACKLOG_LOW, SavedChunk, Whole, check_chunk_wait_headroom, check_gen_save_pressure_dispatch, open_io_state, step_io}
+import server.chunk_jobs.{Ask, CLOSE_WRITE_BATCH, ChunkContext, ChunkGate, ChunkJobs, Done, Loaded, SAVE_BACKLOG_HIGH, SAVE_BACKLOG_LOW, SavedChunk, Whole, check_chunk_wait_headroom, check_gen_save_pressure_dispatch, check_io_saved_and_urgent_chunk_priority, check_promote_chunk_waits_ignores_earlier_chain_live, open_io_state, step_io}
 import server.level.{Level, SETTLED_SAVE_DELAY_MS}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
@@ -492,6 +492,62 @@ fn test_save_pressure_and_join_progress() {
     check(p3 == 0, "ordinary generation dispatched {p3} tasks after join urgency cleared while still pressured")
     check(p4 > 0, "generation failed to resume after save pressure cleared: {p4}")
     check_chunk_wait_headroom(waker)
+    check_promote_chunk_waits_ignores_earlier_chain_live(waker)
+    let prio_dir = fresh_dir(String("io_priority"))
+    check_io_saved_and_urgent_chunk_priority(prio_dir.copy(), waker)
+    remove_dir_all(prio_dir)!
+
+    // Under save pressure, multi-worker servers spawn a 2nd saver, while single-worker servers stay at 1.
+    let ctx_for_savers = test_context()
+    let whole_for_savers = Whole {
+        chunk: Shared(sample_chunk(ctx_for_savers.table.copy(), 1)),
+        rest: empty_rest(),
+        inhabited: 0,
+        last_update: 0,
+        spawn_due: false,
+    }
+    let two_dir = fresh_dir(String("two_savers"))
+    var two_jobs = ChunkJobs.new(two_dir.copy(), ctx_for_savers.copy(), none, waker, 2, false)
+    two_jobs.send_save_pressure_done(true)
+    _ = two_jobs.take_done()
+    two_jobs.save_chunk(ChunkPos { x: 0, z: 0 }, whole_for_savers.copy(), none)
+    check(two_jobs.saver_count() == 1, "first save under pressure should spawn 1 saver")
+    two_jobs.save_chunk(ChunkPos { x: 1, z: 0 }, whole_for_savers.copy(), none)
+    check(two_jobs.saver_count() == 2, "second save under pressure with 2 workers should spawn 2nd saver")
+    two_jobs.save_chunk(ChunkPos { x: 2, z: 0 }, whole_for_savers.copy(), none)
+    check(two_jobs.saver_count() == 2, "saves under pressure must cap live savers at 2")
+    two_jobs.close()
+    var two_done = false
+    let two_start = unsafe { Instant.now() }
+    while not two_done and unsafe { Instant.now() }.nanos_since(two_start) < POLL_DEADLINE_NS {
+        for d in two_jobs.take_done() {
+            if let Done.Closed(_, _) = d {
+                two_done = true
+            }
+        }
+    }
+    check(two_done, String("two_jobs failed to close"))
+    remove_dir_all(two_dir)!
+
+    let one_dir = fresh_dir(String("one_saver"))
+    var one_jobs = ChunkJobs.new(one_dir.copy(), ctx_for_savers.copy(), none, waker, 1, false)
+    one_jobs.send_save_pressure_done(true)
+    _ = one_jobs.take_done()
+    one_jobs.save_chunk(ChunkPos { x: 0, z: 0 }, whole_for_savers.copy(), none)
+    one_jobs.save_chunk(ChunkPos { x: 1, z: 0 }, whole_for_savers, none)
+    check(one_jobs.saver_count() == 1, "single-worker server must stay at 1 saver under pressure")
+    one_jobs.close()
+    var one_done = false
+    let one_start = unsafe { Instant.now() }
+    while not one_done and unsafe { Instant.now() }.nanos_since(one_start) < POLL_DEADLINE_NS {
+        for d in one_jobs.take_done() {
+            if let Done.Closed(_, _) = d {
+                one_done = true
+            }
+        }
+    }
+    check(one_done, String("one_jobs failed to close"))
+    remove_dir_all(one_dir)!
 
     // Part C + D: Real `Level` + `ChunkJobs` `SpawnSearch`/`PlayerSpawn` urgency tracking and
     // settled-save suppression while `Done.SavePressure(true)` is asserted.
@@ -773,7 +829,8 @@ fn test_save_settled_persistence_and_queue_bounds() {
 
 // A saved tick whose place is in another chunk than the one that holds its tick container, after
 // its container was settled-saved: taking the tick dirty marks the container's chunk, not the
-// chunk at the tick's place (D1930).
+// chunk at the tick's place (D1930). A tick of the container's own is saved first, so its key
+// drains the container and the relocated tick after it, as vanilla's does (CAL-2567).
 fn test_relocated_tick_dirty_marks_container() {
     let ctx = test_context()
     let states = LightStates.new()
@@ -787,7 +844,9 @@ fn test_relocated_tick_dirty_marks_container() {
     let block_place = ChunkPos { x: 21, z: 0 }
     let fluid_container = ChunkPos { x: 19, z: 0 }
     let fluid_place = ChunkPos { x: 18, z: 0 }
+    let block_own = SavedTick { kind: 1, x: 330, y: -64, z: 3, delay: 10, priority: 0 }
     let block_tick = SavedTick { kind: 1, x: 338, y: -64, z: 3, delay: 10, priority: 0 }
+    let fluid_own = SavedTick { kind: 1, x: 310, y: -64, z: 3, delay: 10, priority: 0 }
     let fluid_tick = SavedTick { kind: 1, x: 290, y: -64, z: 3, delay: 10, priority: 0 }
 
     var level = Level.new(2, 2)
@@ -800,9 +859,9 @@ fn test_relocated_tick_dirty_marks_container() {
             let p = ChunkPos { x: center.x + dx, z: center.z + dz }
             var loaded = Loaded.Saved(saved_body.copy())
             if p.x == block_container.x and p.z == block_container.z {
-                loaded = Loaded.Saved(tick_saved_body(ctx.table.copy(), states, [block_tick], []))
+                loaded = Loaded.Saved(tick_saved_body(ctx.table.copy(), states, [block_own, block_tick], []))
             } else if p.x == fluid_container.x and p.z == fluid_container.z {
-                loaded = Loaded.Saved(tick_saved_body(ctx.table.copy(), states, [], [fluid_tick]))
+                loaded = Loaded.Saved(tick_saved_body(ctx.table.copy(), states, [], [fluid_own, fluid_tick]))
             }
             _ = level.read_chunk(p, [], loaded, [])
         }
@@ -818,11 +877,11 @@ fn test_relocated_tick_dirty_marks_container() {
 
     level.game_time = 10
     let block_taken = level.take_block_ticks()
-    check(block_taken.len() == 1 and block_taken[0].x == 338, "expected 1 relocated block tick at x=338, got {block_taken.len()}")
+    check(block_taken.len() == 2 and block_taken[0].x == 330 and block_taken[1].x == 338, "expected the block container's own tick then the relocated one at x=338, got {block_taken.len()}")
     check(level.is_unsaved(block_container), String("taking a relocated block tick did not dirty its container chunk"))
     check(not level.is_unsaved(block_place), String("taking a relocated block tick dirtied the chunk at the tick's place"))
     let fluid_taken = level.take_fluid_ticks()
-    check(fluid_taken.len() == 1 and fluid_taken[0].x == 290, "expected 1 relocated fluid tick at x=290, got {fluid_taken.len()}")
+    check(fluid_taken.len() == 2 and fluid_taken[0].x == 310 and fluid_taken[1].x == 290, "expected the fluid container's own tick then the relocated one at x=290, got {fluid_taken.len()}")
     check(level.is_unsaved(fluid_container), String("taking a relocated fluid tick did not dirty its container chunk"))
     check(not level.is_unsaved(fluid_place), String("taking a relocated fluid tick dirtied the chunk at the tick's place"))
     println("ok relocated_tick_dirty_marks_container")

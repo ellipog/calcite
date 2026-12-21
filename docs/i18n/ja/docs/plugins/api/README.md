@@ -7,7 +7,7 @@ description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した c
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.5。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.7。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -171,6 +171,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `mine_as_player` | 21 | いいえ | プレイヤーがブロックを採掘した後、サバイバルモードでの追加の採掘を要求します。 |
 | `protect_mining` | 22 | いいえ | ブロックが除去される前にプレイヤーの採掘を拒否します。信頼済みのプラグインでも管理者による明示的な付与が必要です。 |
 | `action_audit` | 23 | いいえ | 操作記録からブロックエンティティとインベントリのデータを読み、シミュレーションの前に採掘を拒否できます。信頼済みのプラグインにも明示的な許可が必要です。 |
+| `udp_listen` | 24 | いいえ | UDP データグラムを受信し、最近の送信元に返信します。信頼済みプラグインにも明示的な許可が必要です。 |
+| `mine_from_origin` | 25 | いいえ | `try_break_as_player` で通常のリーチ外でも最初に採掘したブロックから 16 ブロック以内を対象にできます。信頼済みのプラグインでも、管理者が `mine_as_player` と `mine_from_origin` の両方を明示的に許可する必要があります。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -180,14 +182,14 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
-| `registries` | `registry_register`, `block_states_register` |
+| `registries` | `registry_register`, `block_states_register`, `recipe_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size` |
 | `console` | `command_run_console` |
@@ -195,11 +197,12 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `sockets` | `async_socket` |
 | `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback` |
 | `auth` | `auth_complete` |
-| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
+| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
-| `mine_as_player` | `try_break_as_player` |
+| `mine_as_player` | `try_break_as_player`, `break_blocks_as_player`, `break_batch_result` |
+| `udp_listen` | `async_udp_listen` |
 
 ## エクスポート {#exports}
 

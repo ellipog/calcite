@@ -1,0 +1,331 @@
+/// The plan a plugin's `world_restore` call gives (CAL-2537): the blocks, dropped items and player
+/// slots it puts back, each with what it expects to find there. The host reads and checks the plan
+/// as the call makes it; the network compares every expectation with the world as the next tick
+/// starts, then makes every change or none.
+module plugin.restore
+
+import java.uuid.{Uuid as ProfileId}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{BlockPos, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED}
+import resources.identifier.{Identifier}
+
+/// The most blocks, items and slots one `world_restore` call names, all together.
+pub const MAX_RESTORE_ENTRIES: usize = 4096
+
+/// The `BLOCK_UPDATE_*` flags a plan's blocks are set with where it names none: neighbors and
+/// clients told, no drops, and no block entity side effects.
+pub const RESTORE_FLAGS: i32 = 291
+
+/// The flags every plan's blocks keep, `SUPPRESS_DROPS` and `SKIP_BLOCK_ENTITY_SIDEEFFECTS`, so a
+/// container a plan replaces spills nothing.
+pub const RESTORE_KEPT_FLAGS: i32 = 288
+
+/// A block a plan puts back: what must be at `pos`, and what it becomes.
+pub struct RestoreBlock {
+    pub pos: BlockPos
+    pub expect: u32
+    /// The block entity that must be there, as `block_break_committed` records one; none for
+    /// none.
+    pub expect_entity: Tag?
+    pub state: u32
+    /// The data the block entity is given in place of what it had.
+    pub entity: Tag?
+    /// Where `entity` is given, the stacks it holds, and those `expect_entity` held, each read as
+    /// a plan's stacks are.
+    pub holds: List<Tag> = []
+    pub had: List<Tag> = []
+}
+
+/// A dropped item a plan takes back: its UUID, the stack it must hold, and how many it takes.
+pub struct RestoreItem {
+    pub uuid: (i64, i64)
+    pub expect: Tag
+    pub take: i32
+}
+
+/// A player's inventory menu slot a plan sets, 9 to 45 as pickup records number them.
+pub struct RestoreSlot {
+    pub player: (i64, i64)
+    pub slot: i32
+    pub expect: Tag?
+    pub set: Tag?
+}
+
+pub struct RestorePlan {
+    pub key: i64? = none
+    pub flags: i32 = RESTORE_FLAGS
+    pub blocks: List<RestoreBlock> = []
+    pub items: List<RestoreItem> = []
+    pub slots: List<RestoreSlot> = []
+}
+
+/// A plan a call queued, with the world it names and the call's request number.
+pub struct RestoreRequest {
+    pub world: u64
+    pub request: i64
+    pub plan: RestorePlan
+}
+
+fn field(m: JavaHashMap<String, Tag>, name: str) -> Tag? {
+    if let found = m.find(name) { return some(found.copy()) }
+    return none
+}
+
+fn uuid_of(tag: Tag?) -> (i64, i64) ! i32 {
+    let Tag.Str(text) = tag else fail STATUS_BAD_ARGUMENT
+    if text.len() != 36 { fail STATUS_BAD_ARGUMENT }
+    let id = ProfileId.parse(text.copy()) else fail STATUS_BAD_ARGUMENT
+    return (id.most, id.least)
+}
+
+fn list_of(fields: JavaHashMap<String, Tag>, name: str) -> List<Tag> ! i32 {
+    let found = fields.find(name) else return []
+    let Tag.List(entries) = found else fail STATUS_BAD_ARGUMENT
+    return entries.copy()
+}
+
+fn compound_of(tag: Tag) -> JavaHashMap<String, Tag> ! i32 {
+    let Tag.Compound(fields) = tag else fail STATUS_BAD_ARGUMENT
+    return fields.copy()
+}
+
+fn entity_of(tag: Tag?) -> Tag? ! i32 {
+    let found = tag else return none
+    let Tag.Compound(_) = found else fail STATUS_BAD_ARGUMENT
+    return some(found.copy())
+}
+
+// Whether the block entity data `entity` would fill itself as it loads: a loot table, a trial
+// spawner's loot to eject, or a container component, its name read as the component codec reads
+// it, so `container` counts too.
+fn fills_itself(entity: Tag) -> bool {
+    let Tag.Compound(m) = entity else return false
+    if m.contains("LootTable") or m.contains("ejecting_loot_table") { return true }
+    let Tag.Compound(components) = m.find("components") else return false
+    for (key, _) in components {
+        // A `!` key takes a component away.
+        if key.starts_with("!") { continue }
+        let name = match Identifier.parse(key.copy()) {
+            ok(id) => id.to_string(),
+            err(_) => continue,
+        }
+        if name == "minecraft:container" or name == "minecraft:container_loot" { return true }
+    }
+    return false
+}
+
+/// The stacks the block entity data `entity` holds, as it gives them: each of its `Items` without
+/// its `Slot`, its `Book`, `RecordItem` and `item`, and the `items_to_eject` of a vault's
+/// `server_data`. Where `strict`, `bad_argument` for an `Items` that isn't a list of compounds
+/// each with a slot of its own, or an `items_to_eject` that isn't a list; else such an entry is
+/// passed over.
+pub fn stacks_in(entity: Tag, strict: bool) -> List<Tag> ! i32 {
+    let Tag.Compound(m) = entity else return []
+    var out = List<Tag>()
+    if let found = m.find("Items") {
+        let Tag.List(rows) = found else {
+            if strict { fail STATUS_BAD_ARGUMENT }
+            return []
+        }
+        var slots = Set<i32>()
+        for row in rows {
+            let Tag.Compound(r) = row else {
+                if strict { fail STATUS_BAD_ARGUMENT }
+                continue
+            }
+            let Tag.Byte(slot) = r.find("Slot") else {
+                if strict { fail STATUS_BAD_ARGUMENT }
+                continue
+            }
+            let at = i32(slot) & 255
+            if slots.contains(at) {
+                if strict { fail STATUS_BAD_ARGUMENT }
+                continue
+            }
+            slots.insert(at)
+            var stack = r.copy()
+            _ = stack.remove("Slot")
+            out.push(Tag.Compound(stack))
+        }
+    }
+    for key in ["Book", "RecordItem", "item"] {
+        if let found = m.find(key) { out.push(found.copy()) }
+    }
+    if let Tag.Compound(server) = m.find("server_data") {
+        if let found = server.find("items_to_eject") {
+            let Tag.List(rows) = found else {
+                if strict { fail STATUS_BAD_ARGUMENT }
+                return out
+            }
+            for row in rows { out.push(row.copy()) }
+        }
+    }
+    return out
+}
+
+/// The block entity data `found` as loading `given` onto it leaves the part that holds stacks: a
+/// vault keeps its own `server_data` where `given` has none, so neither its stacks there nor any
+/// `found` had count as `given`'s.
+pub fn as_given(found: Tag, given: Tag) -> Tag {
+    let Tag.Compound(g) = given else return found.copy()
+    if g.contains("server_data") { return found.copy() }
+    let Tag.Compound(m) = found else return found.copy()
+    var out = m.copy()
+    _ = out.remove("server_data")
+    return Tag.Compound(out)
+}
+
+/// Whether `found` holds as many of each kind of item as `want` does.
+pub fn same_stacks(want: List<Tag>, found: List<Tag>) -> bool {
+    var counts = Map<String, i64>()
+    for stack in want { tally(mut counts, stack, 1) }
+    for stack in found { tally(mut counts, stack, -1) }
+    for (_, n) in counts {
+        if n != 0 { return false }
+    }
+    return true
+}
+
+/// The plan in `fields`, its states read with `resolve` and its stacks with `normal`, which give
+/// none for text that isn't a state or a tag that isn't a stack; `bad_argument` for anything else
+/// malformed, and `budget_exceeded` past `MAX_RESTORE_ENTRIES`.
+pub fn read_plan<F: FnMut(String) -> u32?, G: FnMut(Tag) -> Tag?>(fields: JavaHashMap<String, Tag>, resolve: F, normal: G) -> RestorePlan ! i32 {
+    var plan = RestorePlan()
+    if let found = fields.find("key") {
+        let Tag.Long(key) = found else fail STATUS_BAD_ARGUMENT
+        plan.key = some(key)
+    }
+    if let found = fields.find("flags") {
+        let Tag.Int(flags) = found else fail STATUS_BAD_ARGUMENT
+        if flags < 0 or flags > 1023 or flags & RESTORE_KEPT_FLAGS != RESTORE_KEPT_FLAGS { fail STATUS_BAD_ARGUMENT }
+        plan.flags = flags
+    }
+    let blocks = try list_of(fields, "blocks")
+    let items = try list_of(fields, "items")
+    let slots = try list_of(fields, "slots")
+    if blocks.len() + items.len() + slots.len() > MAX_RESTORE_ENTRIES { fail STATUS_BUDGET_EXCEEDED }
+    if blocks.is_empty() and items.is_empty() and slots.is_empty() { fail STATUS_BAD_ARGUMENT }
+    // What the plan has named already, so a full plan is checked in one pass.
+    var named = Set<String>()
+    for entry in blocks {
+        let m = try compound_of(entry)
+        let Tag.IntArray(pos) = m.find("pos") else fail STATUS_BAD_ARGUMENT
+        if pos.len() != 3 { fail STATUS_BAD_ARGUMENT }
+        let Tag.Str(expect) = m.find("expect") else fail STATUS_BAD_ARGUMENT
+        let Tag.Str(state) = m.find("state") else fail STATUS_BAD_ARGUMENT
+        let was = resolve(expect.copy()) else fail STATUS_BAD_ARGUMENT
+        let now = resolve(state.copy()) else fail STATUS_BAD_ARGUMENT
+        let at = BlockPos { x: pos[0], y: pos[1], z: pos[2] }
+        let name = "block {at.x} {at.y} {at.z}"
+        if named.contains(name) { fail STATUS_BAD_ARGUMENT }
+        named.insert(name)
+        let expect_entity = try entity_of(field(m, "expect_entity"))
+        let entity = try entity_of(field(m, "entity"))
+        var holds = List<Tag>()
+        var had = List<Tag>()
+        if let given = entity {
+            if fills_itself(given.copy()) { fail STATUS_BAD_ARGUMENT }
+            for stack in try stacks_in(given, true) {
+                let read = normal(stack.copy()) else fail STATUS_BAD_ARGUMENT
+                if count_of(stack) < 1 or count_of(read) != count_of(stack) { fail STATUS_BAD_ARGUMENT }
+                holds.push(read)
+            }
+            // What it held only has to match the world, and one that doesn't read counts as none.
+            if let before = expect_entity {
+                for stack in try stacks_in(as_given(before, given), false) {
+                    if let read = normal(stack) { had.push(read) }
+                }
+            }
+        }
+        plan.blocks.push(RestoreBlock { pos: at, expect: was, expect_entity: expect_entity, state: now, entity: entity, holds: holds, had: had })
+    }
+    for entry in items {
+        let m = try compound_of(entry)
+        let uuid = try uuid_of(field(m, "uuid"))
+        let given = m.find("expect") else fail STATUS_BAD_ARGUMENT
+        let expect = normal(given) else fail STATUS_BAD_ARGUMENT
+        let count = count_of(expect)
+        var take = count
+        if let found = m.find("take") {
+            let Tag.Int(n) = found else fail STATUS_BAD_ARGUMENT
+            take = n
+        }
+        if take < 1 or take > count { fail STATUS_BAD_ARGUMENT }
+        let name = "item {uuid.0} {uuid.1}"
+        if named.contains(name) { fail STATUS_BAD_ARGUMENT }
+        named.insert(name)
+        plan.items.push(RestoreItem { uuid: uuid, expect: expect, take: take })
+    }
+    for entry in slots {
+        let m = try compound_of(entry)
+        let player = try uuid_of(field(m, "player"))
+        let Tag.Int(slot) = m.find("slot") else fail STATUS_BAD_ARGUMENT
+        if slot < 9 or slot > 45 { fail STATUS_BAD_ARGUMENT }
+        var expect: Tag? = none
+        if let given = m.find("expect") {
+            let stack = normal(given) else fail STATUS_BAD_ARGUMENT
+            expect = some(stack)
+        }
+        var set: Tag? = none
+        if let given = m.find("set") {
+            let stack = normal(given) else fail STATUS_BAD_ARGUMENT
+            set = some(stack)
+        }
+        if expect == set { fail STATUS_BAD_ARGUMENT }
+        let name = "slot {player.0} {player.1} {slot}"
+        if named.contains(name) { fail STATUS_BAD_ARGUMENT }
+        named.insert(name)
+        plan.slots.push(RestoreSlot { player: player, slot: slot, expect: expect, set: set })
+    }
+    return plan
+}
+
+/// How many items `stack` holds: its `count`, 1 where it names none.
+pub fn count_of(stack: Tag) -> i32 {
+    let Tag.Compound(m) = stack else return 0
+    let found = m.find("count") else return 1
+    return found.number_int() ?? 1
+}
+
+// The kind of item `stack` is, its ID and components: the stack without its count or slot.
+fn kind_of(stack: Tag) -> Tag {
+    let Tag.Compound(m) = stack else return stack.copy()
+    var kind = m.copy()
+    _ = kind.remove("count")
+    _ = kind.remove("Slot")
+    return Tag.Compound(kind)
+}
+
+// Counts by kind, keyed by its SNBT, which sorts a compound's keys.
+fn tally(counts: mut Map<String, i64>, stack: Tag, sign: i64) {
+    let kind = kind_of(stack.copy()).to_snbt()
+    let n = i64(count_of(stack)) * sign
+    let had = counts.get(kind) ?? 0
+    counts.insert(kind, had + n)
+}
+
+/// Whether the plan would leave more of some kind of item than it found: what the block entities
+/// it gives data hold over what they held, and its slots' stacks over theirs, past the items it
+/// takes from the ground. A block entity it gives no data keeps what it holds or, where the block
+/// set takes it away, loses it. Blocks themselves don't count.
+pub fn creates_items(plan: RestorePlan) -> bool {
+    var counts = Map<String, i64>()
+    for b in plan.blocks {
+        for stack in b.holds { tally(mut counts, stack, 1) }
+        for stack in b.had { tally(mut counts, stack, -1) }
+    }
+    for s in plan.slots {
+        if let stack = s.set { tally(mut counts, stack, 1) }
+        if let stack = s.expect { tally(mut counts, stack, -1) }
+    }
+    for i in plan.items {
+        let Tag.Compound(m) = i.expect.copy() else continue
+        var taken = m.copy()
+        taken.insert(String("count"), Tag.Int(i.take))
+        tally(mut counts, Tag.Compound(taken), -1)
+    }
+    for (_, n) in counts {
+        if n > 0 { return true }
+    }
+    return false
+}

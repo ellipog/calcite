@@ -233,7 +233,7 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 ## try_break_as_player
 
-将一个方块加入队列，留待之后的游戏刻处理。请先订阅 `player_mined` 和 `player_break_result`。玩家在生存模式下最近一次成功的直接挖掘可授权最多 200 个游戏刻内的请求。服务器会在挖掘前重新检查在线玩家、世界、区域、触及距离、方块和工具。被拒绝的请求不会挖掘方块。
+将一个方块加入队列，留待之后的游戏刻处理。请先订阅 `player_mined` 和 `player_break_result`。玩家在生存模式下最近一次成功的直接挖掘可授权最多 200 个游戏刻内的请求。服务器会在挖掘前重新检查在线玩家、世界、区域、触及距离、方块和工具。被拒绝的请求不会挖掘方块。拥有 `mine_from_origin` 时，也可以选择正常触及范围外与最初采掘位置的三维距离不超过 16 格的目标。后续采掘不会移动中心或延长期限。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -271,3 +271,65 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块位置。 |
 
 结果： `u32`. 方块状态的运行时 ID。
+
+## blocks_transform
+
+先镜像再旋转长方体区域内的方块状态。位置和状态遵循原版结构放置规则。自定义状态保留原 ID。此操作不会读写世界中的方块。缓冲区不含方块实体数据或实体。无法访问区域当前的注册表时返回 `wrong_phase`。范围、缓冲区长度、状态 ID、镜像或旋转参数无效时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 239 | 1.6 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 只使用各边长度，包含两端，最多 4,096 个方块。 |
+| `states` | `bytes` | `blocks_read` 返回的字节，按 Y、Z、X 的顺序排列，每个方块用一个小端序 `u32` 表示。 |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | 首先应用的镜像。 |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | 镜像后应用的旋转。 |
+
+结果： `bytes`. 与 `blocks_write` 格式相同，从变换后各坐标最小的角开始。旋转 90° 时交换 X 和 Z 轴的长度。Y 轴长度不变。
+
+## break_blocks_as_player
+
+玩家在生存模式下直接挖掘成功后，按顺序将 1 至 1024 个不同的方块加入队列。请订阅 `player_mined`。服务器在入队前验证整个列表，执行时再逐个检查。父方块挖掘失败会阻止所有后代方块的挖掘。请查询 `break_batch_result`，无需等待 `player_break_result`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 244 | 1.6 | region | `mine_as_player` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 挖掘原方块的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 该玩家所在的世界。 |
+| `origin` | `i64` | 来自直接挖掘的 `player_mined` 事件的原始操作编号。 |
+| `targets` | `bytes` | 连续排列的 20 字节小端记录，依次包含 `x:i32`、`y:i32`、`z:i32`、`expected:u32`（精确的运行时状态）和 `parent:u32`。独立的目标填零，否则填写先前与目标共面、共边或共顶点的方块序号，从 1 开始。 |
+| `reserve` | `i32` | 工具须保留的最低耐久度。零表示正常损耗。负值无效。 |
+
+结果： `i64`. 当前插件实例的票据。入队成功不代表挖掘成功。
+
+## break_batch_result
+
+从下一刻起，按顺序读取最多 64 条已确定的结果。每次按实际返回的条数前进，直到达到总数 `count`。票据在全部处理完毕后保留 200 刻。未知、已过期、属于其他实例或重载前的票据会返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 245 | 1.6 | region, global | `mine_as_player` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `ticket` | `i64` | `break_blocks_as_player` 返回的票据。 |
+| `offset` | `i32` | 起始索引从零开始。负值或超过 `count` 的值返回 `bad_argument`。若有效索引大于或等于已确定的结果数，则返回空页。 |
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含 `origin:Long`、`count:Int`、`offset:Int` 和 `results:List<Compound>`。每条结果包含 `pos:IntArray`、`op:Long` 和 `reason:String`。除 `player_break_result` 的原因外，还包括父方块挖掘失败时的 `blocked` 和保留最低耐久度时的 `tool_reserve`。

@@ -1,8 +1,12 @@
-/// What a plugin may do (P7.4, CAL-1563, D15): the capabilities it's granted from those its
-/// `plugin.toml` asks for, whether it's trusted to run `unsafe` native code, and its budgets.
+/// What a plugin may do (P7.4, CAL-1563, D15, CAL-2621): the capabilities it's granted from those
+/// its `plugin.toml` asks for, whether it's trusted to run `unsafe` native code, and its budgets.
 ///
-/// A capability the ABI marks `granted` is granted on request. The others need the operator, in
-/// `plugins/capabilities.toml`:
+/// By default (`require-trusted-plugins=false`), any known capability a plugin asks for in
+/// `plugin.toml` is granted unless `deny` in `plugins/capabilities.toml` revokes it, and elevated
+/// capabilities (outside `CAPS_GRANTED` and not explicitly granted) are logged at startup.
+///
+/// In strict mode (`require-trusted-plugins=true`), only capabilities the ABI marks `granted` are
+/// granted on request. The others need the operator, in `plugins/capabilities.toml`:
 ///
 /// ```toml
 /// [plugins.homes]
@@ -13,10 +17,10 @@
 /// heap-mb = 512
 /// ```
 ///
-/// `deny` takes away one granted on request. A plugin listed in `trusted-plugins` in
-/// calcite.properties may load a prebuilt native library and is compiled from source
-/// with `--allow-unsafe`; since such code can
-/// reach anything, it's also granted every capability it asks for except `session_op`, `mine_as_player`, `protect_mining` and `action_audit`.
+/// `deny` takes away a capability. A plugin listed in `trusted-plugins` in calcite.properties may
+/// load a prebuilt native library in strict mode and is compiled from source with `--allow-unsafe`;
+/// in strict mode it's also granted every capability it asks for except `session_op`,
+/// `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` and `protect_mining`.
 module plugin.capabilities
 
 import plugin.abi_v1.{CAPS_GRANTED}
@@ -28,14 +32,17 @@ import std.toml.{Toml}
 pub const CAPABILITIES_FILE: str = "capabilities.toml"
 
 /// Each capability's name, at its bit.
-pub const CAPABILITY_NAMES: [str; 24] = [
+pub const CAPABILITY_NAMES: [str; 26] = [
     "events", "commands", "world_write", "player_admin", "persistence", "messaging", "virtual", "files", "sqlite",
     "registries", "providers", "dynamic_worlds", "console", "net_http", "sockets", "raw_packets", "auth",
     "modded_clients", "session_op", "management_rpc", "moderation", "mine_as_player", "protect_mining", "action_audit",
+    "udp_listen", "mine_from_origin",
 ]
 
 /// The default tick handler budget, in milliseconds a plugin may run each tick.
 pub const DEFAULT_TICK_BUDGET_MS: i32 = 10
+/// One translator frame may have to convert an entire registry or chunk before it can return.
+pub const DEFAULT_FRAME_BUDGET_MS: i32 = 20
 /// The most `tick-budget-ms` grants, so the most a call on the tick is ever given.
 pub const MOST_TICK_BUDGET_MS: i64 = 60000
 /// The default worldgen budget, in milliseconds a plugin may run each chunk stage.
@@ -68,10 +75,20 @@ pub fn capability_names(set: u64) -> List<String> {
 pub struct Budgets {
     /// Milliseconds a tick's call may take.
     pub tick_ms: i32 = DEFAULT_TICK_BUDGET_MS
+    /// Explicit per-frame limit, or the prior per-plugin tick setting for older policies.
+    pub frame_ms: i32? = none
     /// Milliseconds a worldgen chunk stage's call may take.
     pub worldgen_ms: i32 = DEFAULT_WORLDGEN_BUDGET_MS
     /// MiB its heap may hold.
     pub heap_mb: i32 = DEFAULT_HEAP_MB
+}
+
+impl Budgets {
+    /// Preserve a customized server tick limit on installations predating frame budgets.
+    pub fn frame_limit_ms(self) -> i32 {
+        if let ms = self.frame_ms { return ms }
+        return if self.tick_ms == DEFAULT_TICK_BUDGET_MS { DEFAULT_FRAME_BUDGET_MS } else { self.tick_ms }
+    }
 }
 
 /// What the operator's file says of one plugin.
@@ -79,6 +96,7 @@ pub struct Grant {
     pub grant: List<String> = List<String>()
     pub deny: List<String> = List<String>()
     pub tick_ms: i32? = none
+    pub frame_ms: i32? = none
     pub worldgen_ms: i32? = none
     pub heap_mb: i32? = none
 }
@@ -91,13 +109,16 @@ pub struct Decision {
     pub denied: List<String>
     /// Names it asked for that the ABI doesn't have.
     pub unknown: List<String>
+    /// Elevated capabilities granted automatically because `require-trusted-plugins` is false.
+    pub auto_elevated: List<String> = []
 }
 
-/// The operator's policy: trusted plugins, grants and budgets.
+/// The operator's policy: trusted plugins, grants, budgets and whether capability gating is strict.
 pub struct Policy {
     pub trusted: List<String> = List<String>()
     pub grants: List<(String, Grant)> = List<(String, Grant)>()
     pub defaults: Budgets = Budgets {}
+    pub strict: bool = false
 }
 
 /// `trusted-plugins`: plugin IDs separated by commas or spaces.
@@ -114,9 +135,9 @@ pub fn parse_trusted(setting: String) -> List<String> {
 
 impl Policy {
     /// The policy in `capabilities.toml` at `file`, empty where there's no file.
-    pub fn load(file: String, trusted: own List<String>, defaults: Budgets) -> Policy ! String {
+    pub fn load(file: String, trusted: own List<String>, defaults: Budgets, strict: bool = false) -> Policy ! String {
         match kind(file) {
-            ok(none) => return Policy { trusted: trusted, defaults: defaults },
+            ok(none) => return Policy { trusted: trusted, defaults: defaults, strict: strict },
             ok(some(_)) => {},
             err(e) => fail "{file}: {e}",
         }
@@ -125,19 +146,19 @@ impl Policy {
             ok(none) => fail "{file} isn't UTF-8",
             err(e) => fail "{file}: {e}",
         }
-        return match Policy.parse(text, trusted, defaults) {
+        return match Policy.parse(text, trusted, defaults, strict) {
             ok(p) => p,
             err(e) => fail "{file}: {e}",
         }
     }
 
     /// The policy in `text`, a capabilities.toml.
-    pub fn parse(text: String, trusted: own List<String>, defaults: Budgets) -> Policy ! String {
+    pub fn parse(text: String, trusted: own List<String>, defaults: Budgets, strict: bool = false) -> Policy ! String {
         let doc = match toml.parse(text) {
             ok(d) => d,
             err(e) => fail "{e}",
         }
-        var p = Policy { trusted: trusted, defaults: defaults }
+        var p = Policy { trusted: trusted, defaults: defaults, strict: strict }
         let plugins = doc.get(String("plugins")) else return p
         let table = match plugins {
             Toml.Table(t) => t,
@@ -168,12 +189,14 @@ impl Policy {
                     }
                 } else if key == "tick-budget-ms" {
                     g.tick_ms = some(try positive(v, id.copy(), key.copy(), MOST_TICK_BUDGET_MS))
+                } else if key == "frame-budget-ms" {
+                    g.frame_ms = some(try positive(v, id.copy(), key.copy(), MOST_TICK_BUDGET_MS))
                 } else if key == "worldgen-budget-ms" {
                     g.worldgen_ms = some(try positive(v, id.copy(), key.copy(), 600000))
                 } else if key == "heap-mb" {
                     g.heap_mb = some(try positive(v, id.copy(), key.copy(), 1024))
                 } else {
-                    fail "[plugins.{id}]: there's no `{key}`; there's grant, deny, tick-budget-ms, worldgen-budget-ms and heap-mb"
+                    fail "[plugins.{id}]: there's no `{key}`; there's grant, deny, tick-budget-ms, frame-budget-ms, worldgen-budget-ms and heap-mb"
                 }
             }
             p.grants.push((id.copy(), g))
@@ -199,20 +222,29 @@ impl Policy {
     pub fn decide(self, id: String, requested: List<String>) -> Decision {
         let g = self.grant_of(id.copy()) ?? Grant {}
         let trusted = self.is_trusted(id)
-        var d = Decision { granted: 0, denied: [], unknown: [] }
+        var d = Decision { granted: 0, denied: [], unknown: [], auto_elevated: [] }
         for name in requested {
             let bit = capability_bit(name.copy()) else {
                 d.unknown.push(name.copy())
                 continue
             }
             let mask = 1u64 << u64(bit)
-            let allowed = if name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" {
+            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "mine_from_origin"
+            let strict_allowed = if explicit_only {
                 g.grant.contains(name.copy()) and not g.deny.contains(name.copy())
             } else {
                 trusted or ((CAPS_GRANTED & mask) != 0 and not g.deny.contains(name.copy())) or g.grant.contains(name.copy())
             }
+            let allowed = if self.strict {
+                strict_allowed
+            } else {
+                not g.deny.contains(name.copy())
+            }
             if allowed {
                 d.granted |= mask
+                if not self.strict and not strict_allowed and not d.auto_elevated.contains(name.copy()) {
+                    d.auto_elevated.push(name.copy())
+                }
             } else {
                 d.denied.push(name.copy())
             }
@@ -224,7 +256,11 @@ impl Policy {
     pub fn budgets(self, id: String) -> Budgets {
         var b = self.defaults
         if let g = self.grant_of(id) {
-            b.tick_ms = g.tick_ms ?? b.tick_ms
+            if let ms = g.tick_ms {
+                b.tick_ms = ms
+                b.frame_ms = some(ms)
+            }
+            if let ms = g.frame_ms { b.frame_ms = some(ms) }
             b.worldgen_ms = g.worldgen_ms ?? b.worldgen_ms
             b.heap_mb = g.heap_mb ?? b.heap_mb
         }

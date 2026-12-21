@@ -181,3 +181,60 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 | `view` | `i64` | `inventory_track_virtual` 返回的视图编号。 |
 
 成功时返回 0。
+
+## inventory_set_virtual_title
+
+为正在跟踪的虚拟箱子暂存新标题。标题和槽位会同时更新，无需关闭界面。任一写入失败都会放弃整次编辑。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | 本次调用中由 `inventory_edit_virtual` 返回的可编辑物品栏。 |
+| `title` | `bytes` | 采用 NBT 文本组件的标题。 |
+
+成功时返回 0。
+
+## player_grant_sequence
+
+读取本插件最近一次向区域命令发送者成功发放物品的序号。请在后续命令中确认，提交申请并不代表已经发放。序号仅在当前会话和服务器进程中有效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 发送此命令的玩家。 |
+
+结果： `i64`. 首次发放前为零，之后为最近一次成功发放的序号。
+
+## player_grant_items
+
+申请将全部物品一次性放入发送者的快捷栏和背包共36格。空间不足时即使在创造模式也返回 denied。序号重复、跳号或槽位编辑冲突会返回 conflict。不会丢弃物品或更改装备。命令成功且其他改动完成后，只有会话、位置、所选槽位和背包内容仍相同时才会发放。错误回复会取消发放。请稍后检查 player_grant_sequence。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 发送此命令的玩家。 |
+| `sequence` | `i64` | 从一开始的下一个序号。在同一会话中重试时请使用相同序号。 |
+| `items` | `bytes` | 无名 NBT 列表，含1至36组有效物品，最多262144字节。各组不能超过自身堆叠上限。 |
+
+成功时返回 0。

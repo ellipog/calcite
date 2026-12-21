@@ -71,4 +71,12 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
+## Endre tittelen uten å åpne kisten på nytt
+
+For å bla i en virtuell kiste med sporing sender du redigeringen fra `inventory_edit_virtual` til `inventory_set_virtual_title` i samme tilbakekall. Oppdater plassene i samme redigering. Hvis en skriving feiler, forkastes hele redigeringen.
+
+## Gi spilleren et komplett utstyrssett
+
+Når en kommando deler ut et utstyrssett i spillerens region, leser du `player_grant_sequence` og sender neste nummer til `player_grant_items`. Hvis det ikke er plass til hele settet, får spilleren ingenting. Sjekk sekvensen på nytt i en senere kommando før du registrerer settet som mottatt.
+
 Se referansen for [inventar](../../../../../docs/plugins/api/inventory.md).

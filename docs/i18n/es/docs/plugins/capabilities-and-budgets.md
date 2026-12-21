@@ -5,7 +5,7 @@ description: Las capacidades que pide un plugin, el tiempo y la memoria que reci
 
 # Capacidades y presupuestos
 
-Un plugin pide capacidades en su `plugin.toml`, y el operador concede las que no se obtienen solo con pedirlas. Cada llamada al plugin se ejecuta con un presupuesto de tiempo y dentro de un límite de memoria. Una llamada que entra en pánico o supera su presupuesto es un fallo, y un plugin que falla demasiado a menudo se desactiva hasta que el servidor se reinicia.
+Un plugin pide capacidades en su `plugin.toml`. Por defecto (`require-trusted-plugins=false`), los plugins reciben las capacidades que declaran salvo que figuren en `deny` en `plugins/capabilities.toml`; con `require-trusted-plugins=true`, las capacidades elevadas requieren concesiones explícitas. Cada llamada al plugin se ejecuta con un presupuesto de tiempo y dentro de un límite de memoria. Una llamada que entra en pánico o supera su presupuesto es un fallo, y un plugin que falla demasiado a menudo se desactiva hasta que el servidor se reinicia.
 
 ## Capacidades {#capabilities}
 
@@ -18,7 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-De las 23 capacidades, 9 se conceden solo con pedirlas. Las otras 14 también necesitan que el operador las conceda en `plugins/capabilities.toml`, donde `deny` quita una de las que se conceden al pedirlas:
+Por defecto (`require-trusted-plugins=false`), cualquier capacidad conocida indicada en `plugin.toml` se concede salvo que aparezca en `deny` en `plugins/capabilities.toml`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
+
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 26 capacidades se conceden solo con pedirlas, y las otras 17 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -26,9 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `mine_as_player`, `protect_mining` y `action_audit`, que solo da `grant`. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
-
-Cargar automáticamente un plugin nativo que no figura en la lista no le concede capacidades adicionales del servidor. Estas concesiones no aíslan el código nativo.
+En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
 
 Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar.
 
@@ -56,6 +56,8 @@ tick-budget-ms = 20
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
+
+En un traductor de protocolos, `frame-budget-ms` limita cada trama entrante o saliente y el aviso de cierre (de 1 a 60000 ms). Una instalación nueva permite 20 ms por trama y 10 ms para el trabajo normal del tick. Si se omite `frame-budget-ms`, se conserva el `tick-budget-ms` explícito del plugin o, en su defecto, el límite de tick personalizado del servidor. Las tramas entrantes siguen consumiendo la cuota del cliente que las envía. Un fallo del traductor desconecta al cliente.
 
 ### Qué mide un presupuesto {#what-a-budget-measures}
 

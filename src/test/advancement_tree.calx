@@ -19,8 +19,8 @@ import registry.load.{load_registries}
 import registry.streams.{Streams}
 import rig.nbt.{load_language}
 import server.log.{Entry}
-import std.time.{Timestamp}
-import world.advancements.{Advancement, Advancements, Criterion, PlayerAdvancements, Progress, TimeOffsets}
+import std.time.{ThreadClock, Timestamp}
+import world.advancements.{Advancement, Advancements, Criterion, PlayerAdvancements, Progress, SCANNED_UP_TO, TimeOffsets}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -30,6 +30,7 @@ fn check(got: String, want: String) {
 
 pub fn main() {
     loaded_listener_order()
+    criterion_lookups()
     var logs = List<Entry>()
     let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
     let lang = load_language()!
@@ -269,6 +270,205 @@ fn loaded_listener_order() {
     }
 }
 
+// A criterion of an advancement looked up as a selector's or a player predicate's `advancements`
+// look it up (CAL-2574): in a set of its names where its requirements give more than
+// `SCANNED_UP_TO`, else in its requirements. Each answer as `names().contains` gives it, before
+// progress starts and after, with a name given twice, an empty one and one only its criteria
+// have; then progress read back against the table built again with other requirements, as
+// `/reload` builds it, what's gone dropped in the order the list of names dropped it; then all of
+// a big one's names looked up, and progress with all of a bigger one's criteria updated, each in
+// about the time gathering its names once takes, where the list took a gathering a name.
+fn criterion_lookups() {
+    var logs = List<Entry>()
+    let big = 1100usize
+    // Two names given again and again, with no criteria: well past the line, at it, one past it.
+    var twice = Advancement { id: String("rig:twice") }
+    var twice_at = Advancement { id: String("rig:twice_at") }
+    for k in 0..SCANNED_UP_TO {
+        twice.requirements.push([String("x"), String("y")])
+        if k % 2 == 0 {
+            twice_at.requirements.push([String("x"), String("y")])
+        }
+    }
+    var twice_past = twice_at.copy()
+    twice_past.id = String("rig:twice_past")
+    twice_past.requirements.push([String("x")])
+    // Each criterion needed; any one; at the line, past it; names given twice; none.
+    var all: List<Advancement> = [ranged("rig:big", "c", 0, big, false), ranged("rig:any", "o", 0, big, true), ranged("rig:at", "s", 0, SCANNED_UP_TO, false), ranged("rig:past", "p", 0, SCANNED_UP_TO + 1, false), twice, Advancement { id: String("rig:none") }, twice_at, twice_past]
+    all[0].requirements.push([String("c0"), String("c1")])
+    all[0].requirements.push([String("")])
+    all[0].criteria.push(criterion(String("")))
+    all[0].criteria.push(criterion(String("orphan")))
+    let a = Advancements.made(all.copy(), mut logs)
+    var indexed = String()
+    for i in 0..a.all.len() {
+        indexed.push_str(" {a.names_indexed(i)}")
+    }
+    check(indexed, " true true false true true false false true")
+    var p = PlayerAdvancements.fresh(a)
+    var obtained = Set<String>()
+    lookups_as_named(a, p, obtained, "fresh")
+    // Started: some obtained, one taken back, the one any will do finished.
+    for (i, name) in [(0usize, "c700"), (0usize, "c5"), (0usize, ""), (1usize, "o3"), (3usize, "p16")] {
+        let got = p.award(a, i, String(name), 1000)
+        check("{a.all[i].id} {name} {got.granted}", "{a.all[i].id} {name} true")
+        obtained.insert("{i}:{name}")
+    }
+    check("{p.revoke(a, 0, String("c5"))}", "true")
+    obtained.remove(String("0:c5"))
+    lookups_as_named(a, p, obtained, "started")
+    // Both asks at once, as a selector's or a predicate's `advancements` mixes them: done or not,
+    // each criterion obtained or not, and none for one the advancement doesn't have.
+    check("{p.done_now(a, 0)} {p.criterion_done(a, 0, String("c700"))} {p.criterion_done(a, 0, String("c5"))} {p.done_now(a, 1)} {p.criterion_done(a, 1, String("o4"))} {p.done_now(a, 2)} {p.criterion_done(a, 2, String("s3"))} {p.criterion_done(a, 0, String("orphan"))}", "false some(true) some(false) true some(false) false some(false) none")
+
+    // Built again as `/reload` builds it: half the big one's criteria gone and as many new, and
+    // the one any would do now needing each. Its index is the new table's.
+    var again = all.copy()
+    again[0] = ranged("rig:big", "c", big / 2, big + big / 2, false)
+    again[1] = ranged("rig:any", "o", 0, big, false)
+    let b = Advancements.made(again, mut logs)
+    var lines = List<Entry>()
+    let back = PlayerAdvancements.loaded(b, some(Json.Object(p.to_json(a, TimeOffsets.Fixed(0)))), String("f.json"), mut lines)
+    check("{lines.len()}", "0")
+    obtained.remove(String("0:"))
+    lookups_as_named(b, back, obtained, "reloaded")
+    check("{back.criterion_done(b, 0, String("c5"))} {back.criterion_done(b, 0, String("c1500"))} {back.done_now(b, 1)}", "none some(false) false")
+    // Progress with each criterion of the old one updated to the new, the same as by the list:
+    // the big one's, half gone; all kept, the empty name with them; all gone, to names given
+    // twice; none yet; one past the line's, all gone, to one at it; and the other way.
+    var full = Progress()
+    full.update(a.all[0])
+    for name in a.all[0].names() {
+        _ = full.grant(name, 1000)
+    }
+    var at = Progress()
+    at.update(a.all[2])
+    _ = at.grant(String("s0"), 1000)
+    var past = Progress()
+    past.update(a.all[3])
+    _ = past.grant(String("p0"), 1000)
+    for (adv, held) in [(b.all[0].copy(), full.copy()), (a.all[0].copy(), full.copy()), (all[4].copy(), full), (b.all[0].copy(), Progress()), (b.all[3].copy(), at), (b.all[2].copy(), past)] {
+        var mine = held.copy()
+        var listed = held.copy()
+        mine.update(adv)
+        updated_by_list(mut listed, adv)
+        check(keys(mine), keys(listed))
+    }
+
+    // Each name of the big one looked up, and progress with all of a bigger one's criteria
+    // updated, against gathering the names once, each the least of five tries on this thread's
+    // clock: about a tenth of a gathering, and about one and a half. Gathering them again for
+    // each lookup took about a thousand, going over the requirements for each about ten, and
+    // updating by the list about a hundred.
+    let fresh = PlayerAdvancements.fresh(a)
+    let names = a.all[0].names()
+    let biggest = ranged("rig:biggest", "b", 0, big * 8, false)
+    var held = Progress()
+    held.update(biggest)
+    var gather = u64.MAX
+    var gather_biggest = u64.MAX
+    var look = u64.MAX
+    var update = u64.MAX
+    for _ in 0..5 {
+        let started = unsafe { ThreadClock.now() }
+        let once = a.all[0].names()
+        let gathered = unsafe { ThreadClock.now() }
+        var found = 0usize
+        for n in names {
+            if fresh.criterion_done(a, 0, n) == some(false) {
+                found += 1
+            }
+        }
+        let looked = unsafe { ThreadClock.now() }
+        let all_biggest = biggest.names()
+        let gathered_biggest = unsafe { ThreadClock.now() }
+        var each = held.copy()
+        let copied = unsafe { ThreadClock.now() }
+        each.update(biggest)
+        let updated = unsafe { ThreadClock.now() }
+        check("{once.len()} {found} {all_biggest.len()} {each.criteria.len()}", "{names.len()} {names.len()} {big * 8} {big * 8}")
+        gather = gather.min(gathered.nanos_since(started))
+        look = look.min(looked.nanos_since(gathered))
+        gather_biggest = gather_biggest.min(gathered_biggest.nanos_since(looked))
+        update = update.min(updated.nanos_since(copied))
+    }
+    // A clock that only moves at the system's ticks, as Windows' does where it can't count the
+    // thread's cycles, reads no time for a gathering, and then nothing's checked.
+    assert(gather == 0 or look < gather * 2, "{names.len()} lookups took {look} ns, gathering the names once {gather} ns")
+    assert(gather_biggest == 0 or update < gather_biggest * 6, "updating {big * 8} criteria took {update} ns, gathering the names once {gather_biggest} ns")
+}
+
+// Each of `a`'s advancements' names, and names none has, looked up for `p`, against
+// `names().contains`: obtained where `obtained` has `"{i}:{name}"`, else not, and none where it
+// doesn't name it; and `has_criterion` the same as `contains`.
+fn lookups_as_named(a: Advancements, p: PlayerAdvancements, obtained: Set<String>, what: str) {
+    for i in 0..a.all.len() {
+        let names = a.all[i].names()
+        var probes = names.copy()
+        for extra in ["", "orphan", "nope", "C0", "c", "c1100", "c1649", "c1650", "x ", "o", "p17", "s16"] {
+            probes.push(String(extra))
+        }
+        for n in probes {
+            let named = names.contains(n)
+            let want: bool? = if named { some(obtained.contains("{i}:{n}")) } else { none }
+            check("{what} {a.all[i].id} '{n}' {p.criterion_done(a, i, n)} {a.has_criterion(i, n)}", "{what} {a.all[i].id} '{n}' {want} {named}")
+        }
+    }
+}
+
+// `Progress.update` as it was before CAL-2574, each criterion it has looked for in the list of
+// names.
+fn updated_by_list(p: mut Progress, adv: Advancement) {
+    let names = adv.names()
+    var gone = List<String>()
+    for (k, _) in p.criteria {
+        if not names.contains(k) {
+            gone.push(k.copy())
+        }
+    }
+    for k in gone {
+        _ = p.criteria.remove(k)
+    }
+    for n in names {
+        if not p.criteria.contains(n) {
+            p.criteria.insert(n.copy(), none)
+        }
+    }
+}
+
+// `p`'s criteria in its table's order, each with when it was obtained.
+fn keys(p: Progress) -> String {
+    var out = String()
+    for (k, at) in p.criteria {
+        out.push_str(" '{k}'={at}")
+    }
+    return out
+}
+
+// The advancement `id` with a criterion for each name `prefix` and a number from `from` up to
+// `to` gives, each needed where not `any`, else any one of them.
+fn ranged(id: str, prefix: str, from: usize, to: usize, any: bool) -> Advancement {
+    var out = Advancement { id: String(id) }
+    var one = List<String>()
+    for k in from..to {
+        out.criteria.push(criterion("{prefix}{k}"))
+        if any {
+            one.push("{prefix}{k}")
+        } else {
+            out.requirements.push(["{prefix}{k}"])
+        }
+    }
+    if any {
+        out.requirements.push(one)
+    }
+    return out
+}
+
+// A criterion `name` nothing sets off.
+fn criterion(name: String) -> Criterion {
+    return Criterion { name: name.copy(), trigger: String("minecraft:impossible"), conditions_nbt: Shared(List<u8>()) }
+}
+
 // Shared `default_listeners` with `muted` delta: awarding mutes criteria without copying listener
 // maps, `loaded` skips already-obtained criteria, `revoke` materializes exact
 // listener order, and `to_json` preserves file order followed by registry order.
@@ -278,13 +478,18 @@ fn muted_and_revoke(a: Advancements, table: usize) {
     var p = PlayerAdvancements.fresh(a)
     let before_loc = p.listening(String("minecraft:location"))
     let before_tick = p.listening(String("minecraft:tick"))
+    let fresh = p.completed_now(a)
+    assert(not fresh.value.contains(table), "unexpected fresh recipe")
     check("{before_tick.len()}", "1")
     // Awarding mutes the criterion across listening, listening_shared, and listening_kept.
     _ = p.award(a, table, String("unlock_right_away"), 1000)
+    let awarded = p.completed_now(a)
+    assert(awarded.value.contains(table) and not fresh.value.contains(table), "award changed an older view")
     check("{p.listening(String("minecraft:tick")).len()}", "0")
     check("{p.listening_shared(String("minecraft:tick")).len()}", "0")
     check("{p.listening_encoded(String("minecraft:tick")).len()}", "0")
     _ = p.award(a, adv_time, String("minecraft:plains"), 1500)
+    assert(not p.completed_now(a).value.contains(adv_time), "partial progress appeared complete")
     let after_loc = p.listening(String("minecraft:location"))
     check("{after_loc.len()}", "{before_loc.len() - 1}")
     let after_loc_shared = p.listening_shared(String("minecraft:location"))
@@ -297,6 +502,7 @@ fn muted_and_revoke(a: Advancements, table: usize) {
     }
     // Revoking materializes listeners and restores `minecraft:tick` while keeping `plains` muted.
     check("{p.revoke(a, table, String("unlock_right_away"))}", "true")
+    assert(not p.completed_now(a).value.contains(table) and awarded.value.contains(table), "revoke changed an older view")
     check("{p.listening(String("minecraft:tick")).len()}", "1")
     let after_revoke_loc = p.listening(String("minecraft:location"))
     assert(p.listening_encoded(String("minecraft:location")) == encoded, "revoking a tick criterion changed location listeners")
@@ -322,6 +528,9 @@ fn muted_and_revoke(a: Advancements, table: usize) {
     check("{lp.listening(String("minecraft:location")).len()}", "{before_loc.len() - 1}")
     _ = lp.award(a, story_root, String("crafting_table"), 7000)
     let saved_loaded = lp.to_json(a, TimeOffsets.Fixed(0))
+    var restored = PlayerAdvancements.loaded(a, some(Json.Object(saved_loaded.copy())), String("f.json"), mut l_lines)
+    let loaded = restored.completed_now(a)
+    assert(loaded.value.contains(story_root) and not loaded.value.contains(adv_time), "loaded completion snapshot")
     check("{saved_loaded.len()} {saved_loaded[0].key} {saved_loaded[1].key}", "2 minecraft:adventure/adventuring_time minecraft:story/root")
 }
 

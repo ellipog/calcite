@@ -1,0 +1,324 @@
+module test.cal_2586
+
+// CAL-2586: a data pack's sulfur cube archetype that may reach past what vanilla's can, as a cube
+// swallows a block, is hit or touches something mid-tick, unseals every owner (CAL-2305). An
+// archetype reads as far unless vanilla 26.4.1 ships it and its modifiers, knockback, explosion,
+// contact damage and location-based effects are exactly as vanilla ships them; lowering a value
+// counts too. Its items, its floating and its sounds may change, while no item is two
+// archetypes': a cube holding a block of one of vanilla's archetypes reaches no farther than
+// vanilla's cubes do. Two regions 720 blocks apart stay sealed through cubes of five of vanilla's
+// archetypes, a hot cube touching a husk, an empty cube swallowing dirt mid-tick and a cold cube
+// freezing the pool it stands in; the skipping run sends the same raw
+// play bytes and keeps the same entity state as a run that keeps every cut copy, as
+// CALCITE_FREEZE_ALL does, and the 4-worker run, its entities checked each tick. A pack's regular
+// archetype of knockback 1000, and a pack's own archetype, seal nothing.
+
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.registries.{Registries}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped, with_registries}
+import world.enchanting.{enchanting_of}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Vanilla's data with the field `key` of the sulfur cube archetype `name` set to `snbt`, as a pack
+// might set it; where vanilla ships no `name`, a pack's own archetype added after vanilla's, as
+// regular is but for that field.
+fn with_archetype(v: Vanilla, name: str, key: str, snbt: String) -> Vanilla {
+    var registries = v.registries.value.copy()
+    let place = registries.find(String("sulfur_cube_archetype")) ?? panic("no sulfur cube archetypes")
+    let at = registries.synced[place].id_named(String(name))
+    let from = at ?? (registries.synced[place].id_named(String("minecraft:regular")) ?? panic("no regular archetype"))
+    let read = registries.synced[place].server_tag(usize.wrap(from)) ?? panic("{name} didn't read")
+    let Tag.Compound(m) = read else panic("{name} isn't a compound")
+    var whole = m.copy()
+    let added = match parse(snbt) {
+        ok(t) => t,
+        err(_) => panic("bad snbt for {name} {key}"),
+    }
+    whole.insert(String(key), added)
+    var bytes = List<u8>()
+    match Tag.Compound(whole).write_any(mut bytes) {
+        ok => {},
+        err(e) => panic("{name} didn't write: {e}"),
+    }
+    if let n = at {
+        registries.synced[place].contents[usize.wrap(n)] = bytes
+    } else {
+        registries.synced[place].add(Identifier.parse(String(name))!, none)
+        registries.synced[place].contents.push(bytes)
+    }
+    return with_registries(v, registries)
+}
+
+// Whether vanilla's data with `name`'s field `key` set to `snbt` reads as reaching farther than
+// vanilla's.
+fn far_with(v: Vanilla, name: str, key: str, snbt: String) -> bool {
+    let changed = with_archetype(v, name, key, snbt)
+    return enchanting_of(changed.registries.value).far_effects
+}
+
+// Whether `registries`, with no `enchantment` registry, read as reaching farther than vanilla's.
+fn far_without_enchantments(registries: Registries) -> bool {
+    var changed = registries.copy()
+    let place = changed.find(String("minecraft:enchantment")) ?? panic("no enchantments")
+    changed.synced[place].name = Identifier.parse(String("cal2586:not_enchantment"))!
+    return enchanting_of(changed).far_effects
+}
+
+// Whether vanilla's data with regular's contents unreadable reads as reaching farther than
+// vanilla's.
+fn far_unreadable(v: Vanilla) -> bool {
+    var registries = v.registries.value.copy()
+    let place = registries.find(String("sulfur_cube_archetype")) ?? panic("no sulfur cube archetypes")
+    let at = registries.synced[place].id_named(String("minecraft:regular")) ?? panic("no regular archetype")
+    registries.synced[place].contents[usize.wrap(at)] = [255u8]
+    return enchanting_of(registries).far_effects
+}
+
+// Regular's modifiers, as vanilla ships them.
+const REGULAR_MODIFIERS: str = #"[{amount:-1.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:regular_add_knockback_resistance",operation:"add_value"},{amount:-1.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:regular_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:bounciness",id:"minecraft:regular_add_bounciness",operation:"add_value"},{amount:-0.699999988079071d,attribute:"minecraft:friction_modifier",id:"minecraft:regular_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.8999999985098839d,attribute:"minecraft:air_drag_modifier",id:"minecraft:regular_mul_air_drag_modifier",operation:"add_multiplied_total"}]"#
+
+// Regular's modifiers with one more on `attribute`, a pack's.
+fn regular_plus(attribute: str) -> String {
+    return #"[{amount:-1.0d,attribute:"minecraft:knockback_resistance",id:"minecraft:regular_add_knockback_resistance",operation:"add_value"},{amount:-1.0d,attribute:"minecraft:explosion_knockback_resistance",id:"minecraft:regular_add_explosion_knockback_resistance",operation:"add_value"},{amount:0.5d,attribute:"minecraft:bounciness",id:"minecraft:regular_add_bounciness",operation:"add_value"},{amount:-0.699999988079071d,attribute:"minecraft:friction_modifier",id:"minecraft:regular_mul_friction_modifier",operation:"add_multiplied_total"},{amount:-0.8999999985098839d,attribute:"minecraft:air_drag_modifier",id:"minecraft:regular_mul_air_drag_modifier",operation:"add_multiplied_total"},{amount:100.0d,attribute:"#{attribute}",id:"cal2586:reach",operation:"add_value"}]"#
+}
+
+// Cold's location-based effects as vanilla ships them, but of the radius `radius`.
+fn cold_effects(radius: str) -> String {
+    return #"[{effect:{block_state:{id:"minecraft:frosted_ice",properties:{age:"0"}},height:1.0f,offset:[I;0,-1,0],predicate:{predicates:[{offset:[I;0,1,0],tag:"minecraft:air",type:"minecraft:matching_block_tag"},{blocks:"minecraft:water",type:"minecraft:matching_blocks"},{fluids:"minecraft:water",state:{source:"true"},type:"minecraft:matching_fluids"},{type:"minecraft:unobstructed"}],type:"minecraft:all_of"},radius:#{radius},trigger_game_event:"minecraft:block_place",type:"minecraft:replace_disk"},requirements:{terms:[{entity:"this",predicate:{"minecraft:flags":{is_on_ground:1b}},type:"minecraft:entity_properties"},{term:{entity:"this",predicate:{"minecraft:vehicle":{}},type:"minecraft:entity_properties"},type:"minecraft:inverted"}],type:"minecraft:all_of"}}]"#
+}
+
+// `effect` as a location-based effect, whenever the cube is on the ground.
+fn located(effect: str) -> String {
+    return #"[{effect:#{effect},requirements:{entity:"this",predicate:{"minecraft:flags":{is_on_ground:1b}},type:"minecraft:entity_properties"}}]"#
+}
+
+fn check_archetypes(v: Vanilla) {
+    check(not enchanting_of(v.registries.value).far_effects, String("vanilla's sulfur cube archetypes read as reaching far"))
+    let near: List<(str, str, str, str)> = [
+        ("minecraft:regular", "knockback_modifiers", #"{vertical_power:0.09f,horizontal_power:0.4125f}"#, "regular's knockback restated as vanilla ships it"),
+        ("minecraft:regular", "attribute_modifiers", REGULAR_MODIFIERS, "regular's modifiers restated as vanilla ships them"),
+        ("minecraft:regular", "location_based_effects", "[]", "regular with no location-based effects written out"),
+        ("minecraft:regular", "sound_settings", #"{hit_sound:"minecraft:entity.sulfur_cube.hot.hit",push_sound:"minecraft:entity.sulfur_cube.hot.push",push_sound_cooldown:0.1f,push_sound_impulse_threshold:0.01f}"#, "regular with hot's sounds"),
+        ("minecraft:fast_flat", "buoyant", "1b", "fast flat floating"),
+        ("minecraft:explosive", "items", #"["minecraft:sand","minecraft:gravel"]"#, "explosive of sand and gravel"),
+        ("minecraft:explosive", "items", #"["minecraft:tnt","minecraft:tnt"]"#, "explosive naming tnt twice"),
+        ("minecraft:cold", "items", "\"#sulfur_cube_archetype/cold\"", "cold's item tag named without its namespace"),
+    ]
+    for (name, key, snbt, what) in near {
+        check(not far_with(v, name, key, String(snbt)), "{what} read as reaching far")
+    }
+    check(not far_with(v, "minecraft:cold", "location_based_effects", cold_effects("3.0f")), String("cold's location-based effects restated read as reaching far"))
+    let far: List<(str, str, String, str)> = [
+        ("minecraft:regular", "knockback_modifiers", String(#"{horizontal_power:4.0f,vertical_power:0.09f}"#), "regular of horizontal power 4"),
+        ("minecraft:fast_flat", "knockback_modifiers", String(#"{horizontal_power:0.9125f,vertical_power:2.0f}"#), "fast flat of vertical power 2"),
+        ("minecraft:fast_flat", "knockback_modifiers", String(#"{horizontal_power:0.4125f,vertical_power:0.09f}"#), "fast flat of regular's knockback"),
+        ("minecraft:regular", "attribute_modifiers", regular_plus("minecraft:movement_speed"), "regular of movement speed"),
+        ("minecraft:regular", "attribute_modifiers", regular_plus("minecraft:flying_speed"), "regular of flying speed"),
+        ("minecraft:regular", "attribute_modifiers", regular_plus("minecraft:follow_range"), "regular of follow range"),
+        ("minecraft:regular", "attribute_modifiers", regular_plus("minecraft:scale"), "regular of scale"),
+        ("minecraft:bouncy", "attribute_modifiers", String(REGULAR_MODIFIERS), "bouncy of regular's modifiers"),
+        ("minecraft:explosive", "explosion", String(#"{causes_fire:0b,fuse:120,power:30}"#), "explosive of power 30"),
+        ("minecraft:explosive", "explosion", String(#"{causes_fire:0b,fuse:1,power:3}"#), "explosive of fuse 1"),
+        ("minecraft:regular", "explosion", String(#"{causes_fire:0b,fuse:120,power:3}"#), "regular that explodes"),
+        ("minecraft:hot", "contact_damage", String(#"{amount:1000.0f,attribute_to_source:1b,damage_type:"minecraft:sulfur_cube_hot"}"#), "hot of contact damage 1000"),
+        ("minecraft:regular", "contact_damage", String(#"{amount:1.0f,attribute_to_source:0b,damage_type:"minecraft:sulfur_cube_hot"}"#), "regular that burns"),
+        ("minecraft:regular", "location_based_effects", located(#"{function:"cal2586:far",type:"minecraft:run_function"}"#), "regular running a function"),
+        ("minecraft:regular", "location_based_effects", located(#"{block_interaction:"none",radius:40.0f,small_particle:{type:"minecraft:explosion"},large_particle:{type:"minecraft:explosion_emitter"},sound:"minecraft:entity.generic.explode",type:"minecraft:explode"}"#), "regular exploding"),
+        ("minecraft:regular", "location_based_effects", located(#"{coordinate_scale:[1.0d,0.0d,1.0d],direction:[0.0d,0.0d,1.0d],magnitude:50.0f,type:"minecraft:apply_impulse"}"#), "regular of impulse 50"),
+        ("minecraft:regular", "location_based_effects", located(#"{max_amplifier:100.0f,max_duration:10.0f,min_amplifier:100.0f,min_duration:10.0f,to_apply:"minecraft:speed",type:"minecraft:apply_mob_effect"}"#), "regular giving Speed 101"),
+        ("minecraft:regular", "location_based_effects", located(#"{amount:100.0f,attribute:"minecraft:movement_speed",id:"cal2586:located",operation:"add_value",type:"minecraft:attribute"}"#), "regular of a located movement speed"),
+        ("minecraft:cold", "location_based_effects", cold_effects("300.0f"), "cold freezing 300 around"),
+        ("minecraft:cold", "location_based_effects", String("[]"), "cold without its location-based effects"),
+        ("minecraft:explosive", "items", String(#"["minecraft:tnt","minecraft:dirt"]"#), "explosive of regular's dirt too"),
+        ("minecraft:bouncy", "items", String("\"#minecraft:sulfur_cube_archetype/fast_flat\""), "bouncy of fast flat's items"),
+        ("cal2586:copy", "knockback_modifiers", String(#"{horizontal_power:0.4125f,vertical_power:0.09f}"#), "a pack's archetype as regular is"),
+        ("cal2586:far", "knockback_modifiers", String(#"{horizontal_power:50.0f,vertical_power:50.0f}"#), "a pack's archetype of knockback 50"),
+        ("cal2586:quick", "attribute_modifiers", regular_plus("minecraft:movement_speed"), "a pack's archetype of movement speed"),
+    ]
+    for (name, key, snbt, what) in far {
+        check(far_with(v, name, key, snbt.copy()), "{what} didn't read as reaching far")
+    }
+    check(not far_without_enchantments(v.registries.value), String("vanilla's archetypes read as reaching far with no enchantments"))
+    let pushed = with_archetype(v, "minecraft:regular", "knockback_modifiers", String(#"{horizontal_power:4.0f,vertical_power:0.09f}"#))
+    check(far_without_enchantments(pushed.registries.value), String("regular of horizontal power 4 didn't read as reaching far with no enchantments"))
+    check(far_unreadable(v), String("an archetype that doesn't read didn't read as reaching far"))
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+    // Each phase's name, then for each of its ticks whether the owners the West and East players
+    // are homed in were sealed: "W" or "-", then "E" or "-".
+    marks: List<String>
+    // What the cube that swallows mid-tick holds at the end of its phase, and whether the pool
+    // by the one holding blue ice froze.
+    swallowed: String
+}
+
+// The players' IDs and what the phases saw so far.
+struct Seen {
+    west: i32
+    east: i32
+    marks: List<String> = List<String>()
+}
+
+// The phases, in the order `run_split` runs them, by their place in `Run.marks`.
+const QUIET: usize = 0
+const CUBES: usize = 1
+
+// Runs `commands` at once, then `ticks` ticks, marking after each which players' owners were
+// sealed; then answers `probes`, a line each, kills what it tagged "p", and lets them go.
+fn phase(rig: mut Rig, seen: mut Seen, name: str, commands: List<String>, ticks: i32, probes: List<str>) -> String {
+    for c in commands {
+        rig.console(c.copy())
+    }
+    var line = String(name)
+    for _ in 0..ticks {
+        rig.tick_n(1)
+        let w = if rig.server.mob_home_sealed(0, seen.west) { "W" } else { "-" }
+        let e = if rig.server.mob_home_sealed(0, seen.east) { "E" } else { "-" }
+        line = "{line} {w}{e}"
+    }
+    seen.marks.push(line)
+    var probed = String()
+    for probe in probes {
+        probed.push_str(answer(mut rig, String(probe)))
+        probed.push_str("\n")
+    }
+    rig.console(String("kill @e[tag=p]"))
+    rig.tick_n(25)
+    return probed
+}
+
+// Two creative players 720 blocks apart at night, each with quiet mobs around them, then the
+// phases up to `upto`. "freeze_all" keeps every cut copy.
+fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize, tag: str) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2586-{tag}-{mode}-{threads}-{upto}", "West", true, some(100))
+    var rig = made
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    let west = rig.clients[west_at].id
+    let east = rig.clients[east_at].id
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    var seen = Seen { west: west, east: east }
+
+    let base: List<String> = ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6 \{Tags:[\"w_cow\"]\}", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6 \{Tags:[\"e_cow\"]\}", "summon sheep 726 -60 2"]
+    _ = phase(mut rig, mut seen, "quiet", base, 6, [])
+    var swallowed = String()
+    if upto > QUIET {
+        // Cubes of five of vanilla's archetypes, a hot one touching a husk, an empty one
+        // swallowing dirt mid-tick, its archetype on as it does, and one holding blue ice on a
+        // block in a pool, which cold's effect freezes around it as its archetype comes on.
+        swallowed = phase(mut rig, mut seen, "cubes", [
+            String("fill 37 -61 -25 43 -61 -19 water"),
+            String("setblock 40 -61 -22 grass_block"),
+            String(#"summon sulfur_cube 10 -60 -14 {NoAI:1b,Size:3,equipment:{body:{id:"minecraft:dirt",count:1}},Tags:["p"]}"#),
+            String(#"summon sulfur_cube 14 -60 -14 {NoAI:1b,Size:3,equipment:{body:{id:"minecraft:tube_coral_block",count:1}},Tags:["p"]}"#),
+            String(#"summon sulfur_cube 18 -60 -14 {NoAI:1b,Size:3,equipment:{body:{id:"minecraft:blue_ice",count:1}},Tags:["p"]}"#),
+            String(#"summon sulfur_cube 22 -60 -14 {NoAI:1b,Size:3,equipment:{body:{id:"minecraft:tnt",count:1}},Tags:["p"]}"#),
+            String(#"summon sulfur_cube 26 -60 -14 {NoAI:1b,Size:3,equipment:{body:{id:"minecraft:magma_block",count:1}},Tags:["p"]}"#),
+            String(#"summon husk 26 -60 -14 {NoAI:1b,PersistenceRequired:1b,Tags:["p"]}"#),
+            String(#"summon sulfur_cube 14 -60 -22 {Size:3,PersistenceRequired:1b,Tags:["p","swallower"]}"#),
+            String(#"summon item 14 -60 -22 {Item:{id:"minecraft:dirt",count:1},PickupDelay:0s,Tags:["p"]}"#),
+            String(#"summon sulfur_cube 40 -60 -22 {Size:3,OnGround:1b,PersistenceRequired:1b,equipment:{body:{id:"minecraft:blue_ice",count:1}},Tags:["p"]}"#),
+        ], 8, ["data get entity @e[tag=swallower,limit=1] equipment.body.id", "execute if block 42 -61 -22 minecraft:frosted_ice"])
+    }
+
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2586 test never split into two mob waves"))
+    let state = "{answer(mut rig, "data get entity @e[tag=w_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=w_cow,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_cow,limit=1] Pos")}"
+    let skips = rig.server.mob_skips(0).0
+    let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { west: w_bytes, east: e_bytes, state: state, skips: skips, marks: seen.marks, swallowed: swallowed }
+}
+
+// Phase `at`'s marks, without its name.
+fn ticks_of(r: Run, at: usize) -> List<String> {
+    var out = List<String>()
+    let parts = r.marks[at].split(" ")
+    for j in 1..parts.len() {
+        out.push(parts[j].copy())
+    }
+    return out
+}
+
+fn every_tick(r: Run, at: usize, want: str, what: str) {
+    for m in ticks_of(r, at) {
+        check(m == want, "{what}: {r.marks[at]}, want {want} each tick")
+    }
+}
+
+// Where two clients' play packets first differ: its place and each one's ID and size.
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    let left = if i < a.len() { "ID {a[i].0}, {a[i].1.len()} bytes" } else { String("none") }
+    let right = if i < b.len() { "ID {b[i].0}, {b[i].1.len()} bytes" } else { String("none") }
+    return "first at packet {i} ({left} vs {right})"
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west)}")
+    check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east)}")
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+    check(a.swallowed == b.swallowed, "{what} differed on what the cube swallowed or the pool: {a.swallowed} vs {b.swallowed}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    check_archetypes(v)
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let all = CUBES + 1
+    let skip1 = run_split(v, rsa, 1usize, "skip", all, "vanilla")
+    let skip4 = run_split(v, rsa, 4usize, "skip", all, "vanilla")
+    let full1 = run_split(v, rsa, 1usize, "freeze_all", all, "vanilla")
+    // A pack's regular archetype of knockback 1000, which no seal bounds, and a pack's own
+    // archetype.
+    let far = run_split(with_archetype(v, "minecraft:regular", "knockback_modifiers", String(#"{horizontal_power:1000.0f,vertical_power:0.09f}"#)), rsa, 1usize, "skip", all, "far")
+    let added = run_split(with_archetype(v, "cal2586:own", "knockback_modifiers", String(#"{horizontal_power:50.0f,vertical_power:50.0f}"#)), rsa, 1usize, "skip", QUIET + 1, "own")
+    set_workers(original)
+
+    check(not skip1.west.is_empty() and not skip1.east.is_empty(), String("clients received no play packets"))
+    check(skip1.swallowed.contains("minecraft:dirt"), "the empty cube swallowed no dirt: {skip1.swallowed}")
+    check(skip1.swallowed.contains("passed"), "the pool didn't freeze around the cube holding blue ice: {skip1.swallowed}")
+    check(skip1.skips > 0u64 and skip4.skips == skip1.skips, "skipping runs kept every cut copy or differed: {skip1.skips} vs {skip4.skips}")
+    check(full1.skips == 0u64 and far.skips == 0u64 and added.skips == 0u64, "CALCITE_FREEZE_ALL, a far knockback or a pack's own archetype skipped: {full1.skips}, {far.skips}, {added.skips}")
+    every_tick(skip1, QUIET, "WE", "the quiet regions weren't both sealed")
+    every_tick(skip1, CUBES, "WE", "vanilla's cubes, a hot cube touching a husk, a cube swallowing dirt and a cold cube freezing a pool")
+    for i in 0..far.marks.len() {
+        every_tick(far, i, "--", "a pack's regular archetype of knockback 1000")
+    }
+    every_tick(added, QUIET, "--", "a pack's own archetype")
+    check(skip1.marks == skip4.marks, "1 and 4 workers sealed differently: {skip1.marks} vs {skip4.marks}")
+    for i in 0..full1.marks.len() {
+        every_tick(full1, i, "--", "CALCITE_FREEZE_ALL sealed an owner")
+    }
+    check_same(skip1, full1, "skip vs CALCITE_FREEZE_ALL (1 worker)")
+    check_same(skip1, skip4, "skip 1 worker vs 4 workers")
+    println("cal_2586: {skip1.skips} lent mobs kept no cut copy; marks {skip1.marks}; West {skip1.west.len()} and East {skip1.east.len()} packets identical (skip 1w vs 4w vs freeze-all); swallowed {skip1.swallowed}; a far archetype and a pack's own sealed nothing")
+    println("ok")
+}

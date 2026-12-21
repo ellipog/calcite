@@ -47,3 +47,22 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 | `properties` | `bytes` | プロパティと状態ごとの設定を含む NBT コンパウンド。 |
 
 結果: `u32`. ブロックの最初の状態 ID。残りは混合基数の順に続きます。
+
+## recipe_register
+
+読み込み時にレシピを登録します。`crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform`、`smithing_trim` のいずれかに接頭辞 `minecraft:` を付けて指定します。データパックが優先されます。変更にはサーバーの再起動が必要です。上限はプラグインごとに256件、全体で1024件です。 定形、不定形、変換レシピでは、`player_only` を true にすると自動クラフトと染料の混合の対象外になります。プレイヤーの権限は `craft_item` で確認してください。既定値は false です。装飾では `result` の代わりに `pattern` に模様の ID を指定します。模様が存在しないレシピは無視されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, ロード時のみ | `registries` | `custom_registries` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | プラグインの名前空間内のレシピID。最大256バイト。 |
+| `definition` | `str` | データパック形式のJSONで、上限は8192バイトです。完成品とクラフト枠の素材には、バニラのアイテムのほか、このプラグインがバニラのアイテムを基に登録したアイテムも使えます。クラフト枠の `{item, components}` は、アイテムの既定値も含めて、指定した各コンポーネントの値が完全に一致する場合に限り適合します。このレシピはレシピ本に表示されません。完成品とクラフト枠の条件には、名前、説明文、アイテムモデル、カスタムモデルデータ、`minecraft:potion_contents`、`minecraft:potion_duration_scale`（浮動小数点数で0～64）を指定できます。バニラのポーションに最大32個のカスタム効果（持続時間1～1000000ティック、増幅値0～255）を組み合わせられます。各設備の素材にはバニラのIDか空でないIDリストを使います。加熱と石切りでは `ingredient` を1つ指定します。加熱には `cookingtime`（1～32767ティック）が必要です。任意の `experience` は0～32767で、焚き火では0に限ります。醸造の `input` と `reagent` は `item` を含むオブジェクトで、`potion_contents.potions` でベースのポーションを絞り込めます。条件に合う瓶1本につき `output` は1個です。鍛冶では `base` が必須で、`template` と `addition` は省略できます。`result` は1個です。変換では `input` と `material` に重複のないバニラの ID またはそのリストを指定します。入力のコンポーネントの変更を上書きせずに別のバニラの `result` 1 個に引き継ぎます。`material_count` は 1 ～ 8 スロットの固定値で、既定は 1 です。醸造では `potion_contents.effects` を `contains`、`count`、`size` で絞り込めます。各テストでは効果 ID ごとに `duration` と `amplifier` の範囲、`ambient` と `visible` の真偽値を指定できます。各リストとテストは 1～32 項目です。`potions` と `effects` を両方指定すると両方を照合します。 |
+
+成功時は 0 を返します。

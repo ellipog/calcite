@@ -1,0 +1,554 @@
+// A stand finishes brewing with and without a region listener.
+module test.plugin_brewing
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import pack.repository.{Setup}
+import plugin.abi_v1.{EVENT_BREW, EVENT_BREW_START}
+import plugin.datapacks.{find_packs}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.brewing.{brewing_data, brewing_slots}
+import world.menu.{count_of}
+import world.modes.{Difficulty, GameType}
+
+const KETTLE: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, World}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "kettle", api: "1.6")
+pub struct Kettle {
+    heat: Heat
+    batch: Batch
+    seen: Seen
+}
+
+fn bottle(name: str, count: i32 = 1) -> Tag {
+    var recipe = LinkedMap<String, Tag>()
+    recipe.insert(String("potion"), Tag.String("minecraft:{name}"))
+    var components = LinkedMap<String, Tag>()
+    components.insert(String("minecraft:potion_contents"), Tag.Compound(recipe))
+    var stack = LinkedMap<String, Tag>()
+    stack.insert(String("id"), Tag.String(String("minecraft:potion")))
+    stack.insert(String("count"), Tag.Int(count))
+    stack.insert(String("components"), Tag.Compound(components))
+    return Tag.Compound(stack)
+}
+
+fn reject(ctx: RegionCtx, field: str, value: Tag, code: i32) ! AbiError {
+    let err(problem) = ctx.event_set_field(String(field), to_bytes(value)) else fail AbiError { code: -1 }
+    assert(problem.code == code)
+}
+
+@on("brew_start")
+pub fn heat(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Int(ticks) = e.fields["ticks"] else fail AbiError { code: -1 }
+    let Tag.Compound(recipes) = e.fields["recipes"] else fail AbiError { code: -1 }
+    if let Tag.String(recipe) = recipes.find("0") {
+        if recipe == "kettle:infusion" {
+            assert((pos[0] == 6 or pos[0] == 14) and ticks == 1 and recipes.len() == 1)
+            try ctx.log(LOG_LEVEL_INFO, "restart kettle:infusion")
+            return
+        }
+    }
+    assert(not e.fields.contains("results") and recipes.len() == 2)
+    if pos[0] == 12 {
+        assert(ticks == 4)
+        try reject(ctx, "ticks", Tag.Int(0), STATUS_BAD_ARGUMENT)
+        try reject(ctx, "ticks", Tag.Int(-1), STATUS_BAD_ARGUMENT)
+        try ctx.event_set_field("ticks", to_bytes(Tag.Int(3)))
+        try reject(ctx, "ticks", Tag.Int(32768), STATUS_BAD_ARGUMENT)
+    } else {
+        assert(pos[0] == 6 and ticks == 1)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "start {pos[0]} {ticks}")
+}
+
+@on("brew")
+pub fn batch(ctx: RegionCtx, e: Event) ! AbiError {
+    let world = e.get<u64>("world") else fail AbiError { code: -1 }
+    assert((try ctx.world_name(World { raw: world })) == "minecraft:overworld")
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Int(ticks) = e.fields["ticks"] else fail AbiError { code: -1 }
+    let Tag.Compound(ingredient) = e.fields["ingredient"] else fail AbiError { code: -1 }
+    let Tag.Compound(inputs) = e.fields["bottles"] else fail AbiError { code: -1 }
+    let Tag.Compound(recipes) = e.fields["recipes"] else fail AbiError { code: -1 }
+    let Tag.Compound(results) = e.fields["results"] else fail AbiError { code: -1 }
+    assert(ticks > 0 and pos[1] == -59 and pos[2] == 0)
+    if let Tag.String(recipe) = recipes.find("0") {
+        if recipe == "kettle:infusion" {
+            assert(ingredient["id"] == Tag.String(String("minecraft:amethyst_shard")))
+            assert(inputs.len() == 1 and recipes.len() == 1 and results.len() == 1)
+            let Tag.Compound(product) = results["0"] else fail AbiError { code: -1 }
+            let Tag.Compound(parts) = product["components"] else fail AbiError { code: -1 }
+            let Tag.Compound(contents) = parts["minecraft:potion_contents"] else fail AbiError { code: -1 }
+            let Tag.String(base) = contents["potion"] else fail AbiError { code: -1 }
+            if base == "minecraft:healing" {
+                if pos[0] == 4 {
+                    var edits = results.copy()
+                    edits.insert(String("0"), bottle("strong_healing"))
+                    try ctx.event_set_field("results", to_bytes(Tag.Compound(edits)))
+                } else if pos[0] == 14 {
+                    let cfg = try ctx.config_read()
+                    if not cfg.contains("allow_reload_brew = true") {
+                        try Event.cancel(ctx, true)
+                    }
+                } else {
+                    assert(pos[0] == 6)
+                    try Event.cancel(ctx, true)
+                }
+            } else {
+                assert(base == "minecraft:swiftness" and (pos[0] == 6 or pos[0] == 8))
+            }
+            try ctx.log(LOG_LEVEL_INFO, "infusion {pos[0]} {base}")
+            return
+        }
+    }
+    assert(ingredient["id"] == Tag.String(String("minecraft:dragon_breath")))
+    try reject(ctx, "ingredient", e.fields["ingredient"], STATUS_DENIED)
+    let x = pos[0]
+    let expected = if x == 4 { 3usize } else { 2usize }
+    assert(results.len() == expected and recipes.len() == expected)
+    for (slot, result) in results {
+        assert(recipes.contains(slot) and inputs.contains(slot))
+        let Tag.Compound(stack) = result else fail AbiError { code: -1 }
+        assert(stack["id"] == Tag.String(String("minecraft:lingering_potion")))
+    }
+    var changed = results.copy()
+    changed.insert(String("0"), bottle("healing"))
+    changed.insert(String("2"), bottle("strong_swiftness"))
+    if x == 4 {
+        changed.insert(String("1"), bottle("long_swiftness"))
+        try ctx.event_set_field("results", to_bytes(Tag.Compound(changed.copy())))
+        // A bad last bottle must not leak an earlier valid edit.
+        changed.insert(String("0"), bottle("water"))
+        changed.insert(String("2"), bottle("water", 2))
+        try reject(ctx, "results", Tag.Compound(changed), STATUS_BAD_ARGUMENT)
+        return
+    }
+    if x == 12 {
+        assert(ticks == 3)
+        try reject(ctx, "ticks", Tag.Int(1), STATUS_DENIED)
+        return
+    }
+    assert((x == 6 or x == 8) and not results.contains("1"))
+    assert(inputs.contains("1") == (x == 8))
+    var extra = results.copy()
+    extra.insert(String("1"), bottle("water"))
+    try reject(ctx, "results", Tag.Compound(extra.copy()), STATUS_BAD_ARGUMENT)
+    _ = extra.remove("0")
+    try reject(ctx, "results", Tag.Compound(extra), STATUS_BAD_ARGUMENT)
+    _ = changed.remove("2")
+    try reject(ctx, "results", Tag.Compound(changed), STATUS_BAD_ARGUMENT)
+    let amount = if let Tag.Int(n) = ingredient.find("count") { n } else { 1 }
+    if x == 6 and amount != 2 {
+        var tentative = results.copy()
+        tentative.insert(String("2"), bottle("healing"))
+        try ctx.event_set_field("results", to_bytes(Tag.Compound(tentative)))
+        try Event.cancel(ctx, true)
+    }
+}
+
+@on("brew", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Compound(results) = e.fields["results"] else fail AbiError { code: -1 }
+    try reject(ctx, "results", e.fields["results"], STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "stand {pos[0]} outputs {results.len()}")
+}
+"#
+
+fn notices(host: mut PluginHost) -> List<String> {
+    var lines = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("brewing listener {f.handler}: {f.message}") }
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+    }
+    return lines
+}
+
+fn watch(rig: mut Rig, active: bool, trace: mut List<String>, expected: List<String>) {
+    let driver = mut rig.server.driver.value else panic("missing brewing plugin driver")
+    let got = notices(mut driver.host)
+    trace.extend(got.copy())
+    if not active {
+        assert(got.is_empty(), "unexpected brew event {got}")
+    } else {
+        assert(got == expected, "brew events {got}, expected {expected}")
+    }
+}
+
+fn check(rig: mut Rig, conditions: String) {
+    let result = answer(mut rig, "execute {conditions}")
+    assert(result.contains("Test passed"), "{conditions} gave {result}")
+}
+
+fn stand(rig: mut Rig, x: i32, ticks: i32, amount: i32, middle: str) {
+    let potion = String("id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:awkward\"\}\}")
+    let other = if middle == "empty" {
+        String()
+    } else if middle == "glass" {
+        String("\{Slot:1b,id:\"minecraft:glass_bottle\",count:1\},")
+    } else {
+        "\{Slot:1b,{potion}\},"
+    }
+    let speed = if x == 12 { 100 } else { 400 }
+    rig.console("setblock {x} -59 0 minecraft:brewing_stand\{BrewTime:{ticks}s,Fuel:9b,speed_multiplier:{speed}.0f,Items:[\{Slot:0b,{potion}\},{other}\{Slot:2b,{potion}\},\{Slot:3b,id:\"minecraft:dragon_breath\",count:{amount}\}]\}")
+}
+
+fn saved(rig: mut Rig, x: i32, time: i32, fuel: i32) -> List<Tag?> {
+    let response = answer(mut rig, "data get block {x} -59 0")
+    let at = response.find("\{") else panic("stand {x}: {response}")
+    let raw = parse_compound(response[at..].copy())!
+    let values = brewing_data(some(raw.copy()))
+    assert(values[0] == time and values[1] == fuel, "stand {x} timing {values}, expected {time} and {fuel}")
+    if x == 12 and time > 1 { assert(values[2] == time) }
+    let Tag.Compound(fields) = raw else panic("no stand {x}")
+    return brewing_slots(fields)
+}
+
+fn stack(slots: List<Tag?>, at: usize, kind: str, count: i32 = 1, potion: str = "") {
+    assert(count_of(slots[at].copy()) == count, "stand slot {at}, expected {count} {kind}")
+    let Tag.Compound(item) = slots[at] else panic("missing {kind} at {at}")
+    assert(item["id"] == Tag.Str("minecraft:{kind}"), "stand slot {at}, expected {kind}")
+    if potion == "" { return }
+    let Tag.Compound(components) = item.find("components") else panic("no components at {at}")
+    let Tag.Compound(data) = components.find("minecraft:potion_contents") else panic("no potion at {at}")
+    assert(data["potion"] == Tag.Str("minecraft:{potion}"), "stand slot {at}, expected {potion}")
+}
+
+fn single_spill(rig: mut Rig) {
+    rig.console("execute store result score #items batches if entity @e[type=minecraft:item]")
+    check(mut rig, "if score #items batches matches 1 if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:glass_bottle\"\}\}]")
+    let count = answer(mut rig, "execute if data entity @e[type=minecraft:item,limit=1] Item.count")
+    if count.contains("Test passed") { check(mut rig, "if entity @e[type=minecraft:item,nbt=\{Item:\{count:1\}\}]") }
+    rig.console("kill @e[type=minecraft:item]")
+    rig.tick()
+}
+
+fn scene(rig: mut Rig, active: bool) -> List<String> {
+    let start = rig.game_time() + 40
+    let steve = rig.join("Steve", some(start))
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.console("scoreboard objectives add batches dummy")
+    rig.tick_n(3)
+    var trace = List<String>()
+
+    // A three-bottle batch. No event before the scheduled tick. The
+    // reagent stack leaves one bottle on the ground on that same tick.
+    stand(mut rig, 4, 2, 2, "full")
+    rig.tick()
+    _ = saved(mut rig, 4, 1, 9)
+    watch(mut rig, active, mut trace, [])
+    rig.tick()
+    watch(mut rig, active, mut trace, ["stand 4 outputs 3"])
+    let first = saved(mut rig, 4, 0, 9)
+    if active {
+        stack(first, 0, "potion", 1, "healing")
+        stack(first, 1, "potion", 1, "long_swiftness")
+        stack(first, 2, "potion", 1, "strong_swiftness")
+    } else {
+        for i in 0usize..3 { stack(first, i, "lingering_potion", 1, "awkward") }
+    }
+    stack(first, 3, "dragon_breath")
+    single_spill(mut rig)
+
+    // Cancel after editing. An unchanged batch cannot start again or spend
+    // another fuel charge. A changed input starts a complete new cook.
+    stand(mut rig, 6, 1, 1, "empty")
+    rig.tick()
+    watch(mut rig, active, mut trace, ["stand 6 outputs 2"])
+    rig.tick_n(6)
+    watch(mut rig, active, mut trace, [])
+    check(mut rig, "unless entity @e[type=minecraft:item]")
+    let second = saved(mut rig, 6, 0, 9)
+    assert(second[1] == none)
+    if active {
+        for i in [0usize, 2usize] { stack(second, i, "splash_potion", 1, "awkward") }
+        stack(second, 3, "dragon_breath")
+        rig.console("item replace block 6 -59 0 container.3 with minecraft:dragon_breath 2")
+        rig.tick()
+        stack(saved(mut rig, 6, 1, 8), 3, "dragon_breath", 2)
+        watch(mut rig, active, mut trace, ["start 6 1"])
+        rig.tick()
+        watch(mut rig, active, mut trace, ["stand 6 outputs 2"])
+        let next = saved(mut rig, 6, 0, 8)
+        assert(next[1] == none)
+        for i in [0usize, 2usize] { stack(next, i, "lingering_potion", 1, "awkward") }
+        stack(next, 3, "dragon_breath")
+        single_spill(mut rig)
+    } else {
+        for i in [0usize, 2usize] { stack(second, i, "lingering_potion", 1, "awkward") }
+        stack(second, 3, "glass_bottle")
+    }
+
+    // Occupied, unmatched slots are also immutable. With a single reagent
+    // the glass bottle stays in slot 3 instead of spawning a drop.
+    stand(mut rig, 8, 1, 1, "glass")
+    rig.tick()
+    watch(mut rig, active, mut trace, ["stand 8 outputs 2"])
+    let third = saved(mut rig, 8, 0, 9)
+    for i in [0usize, 2usize] { stack(third, i, "lingering_potion", 1, "awkward") }
+    stack(third, 1, "glass_bottle")
+    stack(third, 3, "glass_bottle")
+
+    // The recipe no longer matches at completion.
+    stand(mut rig, 10, 2, 1, "full")
+    rig.tick()
+    rig.console("item replace block 10 -59 0 container.3 with minecraft:air")
+    rig.tick()
+    let last = saved(mut rig, 10, 0, 9)
+    for i in 0usize..3 { stack(last, i, "splash_potion", 1, "awkward") }
+    assert(last[3] == none)
+    check(mut rig, "unless entity @e[type=minecraft:item]")
+    watch(mut rig, active, mut trace, [])
+
+    // A real start spends one fuel charge, then counts down the selected
+    // time. A persisted cook above did not fire a start on reload.
+    stand(mut rig, 12, 0, 1, "empty")
+    rig.tick()
+    watch(mut rig, active, mut trace, ["start 12 4"])
+    let length = if active { 3 } else { 4 }
+    _ = saved(mut rig, 12, length, 8)
+    rig.tick_n(length - 1)
+    _ = saved(mut rig, 12, 1, 8)
+    watch(mut rig, active, mut trace, [])
+    rig.tick()
+    watch(mut rig, active, mut trace, ["stand 12 outputs 2"])
+    let finished = saved(mut rig, 12, 0, 8)
+    for i in [0usize, 2usize] { stack(finished, i, "lingering_potion", 1, "awkward") }
+    stack(finished, 3, "glass_bottle")
+    check(mut rig, "unless entity @e[type=minecraft:item]")
+    return trace
+}
+
+// A plugin's own data directory travels through the same pack discovery,
+// JSON codec and reload path as it would on a server. File changes happen
+// outside the replay log, so each worker count gets its own fresh run.
+fn write_infusion(path: String, potion: str) {
+    write_text(path, "\{\"type\":\"minecraft:brewing\",\"input\":\{\"item\":\"minecraft:potion\"\},\"reagent\":\{\"item\":\"minecraft:amethyst_shard\"\},\"output\":\{\"id\":\"minecraft:potion\",\"components\":\{\"minecraft:potion_contents\":\{\"potion\":\"minecraft:{potion}\"\}\}\}\}")!
+}
+
+fn load_infusion(rig: mut Rig) {
+    _ = rig.server.take_logs()
+    rig.console("reload")
+    let logs = rig.server.take_logs()
+    assert(not logs.any(|e| e.message.contains("Failed to execute reload")), "infusion reload failed")
+    let enabled = answer(mut rig, "datapack list enabled")
+    assert(enabled.contains("plugin/kettle"), "missing plugin pack: {enabled}")
+}
+
+fn infuse(rig: mut Rig, x: i32, time: i32) {
+    rig.console("setblock {x} -59 0 minecraft:brewing_stand\{BrewTime:{time}s,Fuel:9b,speed_multiplier:400.0f,Items:[\{Slot:0b,id:\"minecraft:potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}\},\{Slot:3b,id:\"minecraft:amethyst_shard\",count:1\}]\}")
+}
+
+fn infusion_done(rig: mut Rig, x: i32, charges: i32, name: str) {
+    let slots = saved(mut rig, x, 0, charges)
+    stack(slots, 0, "potion", 1, name)
+    for i in 1usize..5 { assert(slots[i] == none) }
+}
+
+fn reload_kettle(rig: mut Rig) {
+    let reply = answer(mut rig, "calcite plugin reload kettle")
+    assert(reply.contains("kettle"), "kettle plugin reload: {reply}")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "kettle plugin reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    var done = false
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            match n {
+                Notice.Reloaded(id, _, _, _, _) => {
+                    if id == "kettle" { done = true }
+                },
+                Notice.NotReloaded(id, _, _) => panic("kettle reload refused for {id}"),
+                Notice.Faulted(f) => panic("brewing listener {f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+    }
+    assert(done, "kettle plugin reload did not swap")
+}
+
+fn plugin_pack(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let plugins = join(dir.copy(), "plugins")
+    let recipes = "{plugins}/kettle/data/kettle/recipe"
+    make_dir_all(recipes.copy())!
+    write_text("{plugins}/kettle/config.toml", "allow_reload_brew = false\n")!
+    let file = "{recipes}/infusion.json"
+    write_infusion(file.copy(), "healing")
+    var settings = Settings { dir: plugins.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["kettle"], wasm: some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 500
+    let (loaded, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    let packs = find_packs(host)
+    assert(packs.problems.is_empty() and packs.packs.len() == 1, "plugin packs: {packs.problems}")
+    let config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    var vanilla = loaded
+    vanilla.world.packs_setup = some(Setup {
+        datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES,
+        config: config.copy(), plugins: packs.packs,
+    })
+    vanilla.world.allow = some(AllowList.nothing())
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), "{dir}/pack-{workers}", true)
+    let data = LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)
+    server.set_level(some(data), String("world"), String("calcite"))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    load_infusion(mut rig)
+    var trace = List<String>()
+    infuse(mut rig, 4, 1)
+    rig.tick()
+    watch(mut rig, true, mut trace, ["infusion 4 minecraft:healing", "stand 4 outputs 1"])
+    infusion_done(mut rig, 4, 9, "strong_healing")
+
+    // A cancelled recipe is held even on a one-tick stand.
+    infuse(mut rig, 6, 1)
+    rig.tick_n(4)
+    watch(mut rig, true, mut trace, ["infusion 6 minecraft:healing", "stand 6 outputs 1"])
+    let paused = saved(mut rig, 6, 0, 9)
+    stack(paused, 0, "potion", 1, "water")
+    stack(paused, 3, "amethyst_shard")
+
+    // Reloading the plugin without touching the data pack clears refused state
+    // so a stand paused by the old cancel policy unpauses immediately.
+    infuse(mut rig, 14, 1)
+    rig.tick_n(4)
+    watch(mut rig, true, mut trace, ["infusion 14 minecraft:healing", "stand 14 outputs 1"])
+    let paused_plugin = saved(mut rig, 14, 0, 9)
+    stack(paused_plugin, 0, "potion", 1, "water")
+    stack(paused_plugin, 3, "amethyst_shard")
+    write_text("{plugins}/kettle/config.toml", "allow_reload_brew = true\n")!
+    reload_kettle(mut rig)
+    rig.tick_n(4)
+    if let driver = mut rig.server.driver.value { _ = notices(mut driver.host) }
+    infusion_done(mut rig, 14, 8, "healing")
+    // Stand 6 still refuses healing under the reloaded plugin, so it re-pauses after trying once.
+    let still_paused = saved(mut rig, 6, 0, 8)
+    stack(still_paused, 0, "potion", 1, "water")
+    stack(still_paused, 3, "amethyst_shard")
+
+    infuse(mut rig, 8, 2)
+    rig.tick()
+    _ = saved(mut rig, 8, 1, 9)
+    watch(mut rig, true, mut trace, [])
+
+    // Reload the same recipe ID. The previously denied stand may arm once,
+    // and the stand already cooking must finish with the new output.
+    write_infusion(file, "swiftness")
+    load_infusion(mut rig)
+    rig.tick()
+    watch(mut rig, true, mut trace, ["restart kettle:infusion", "infusion 8 minecraft:swiftness", "stand 8 outputs 1"])
+    stack(saved(mut rig, 6, 1, 7), 3, "amethyst_shard")
+    infusion_done(mut rig, 8, 9, "swiftness")
+    rig.tick_n(4)
+    watch(mut rig, true, mut trace, ["infusion 6 minecraft:swiftness", "stand 6 outputs 1"])
+    infusion_done(mut rig, 6, 7, "swiftness")
+    infusion_done(mut rig, 4, 9, "strong_healing")
+    check(mut rig, "unless entity @e[type=minecraft:item]")
+    stopped(mut rig)
+}
+
+fn exercise(dir: String, active: bool, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["kettle"], wasm: some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 500
+    if not active { settings.quarantined = ["kettle"] }
+    let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    assert(host.listens(EVENT_BREW) == active and host.listens(EVENT_BREW_START) == active)
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
+    var server = open_server_on(vanilla, link, "{dir}/world-{active}-{replay}-{workers}", true, not replay)
+    server.install_plugins(host)
+    server.reseed_levels(0, 1685)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        let driver = mut server.driver.value else panic("missing replay driver")
+        let got = notices(mut driver.host)
+        assert(got.len() == 7 and got.join("\n") == read_text("{dir}/events")!!, "brew replay changed {got}")
+        driver.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let trace = scene(mut rig, active)
+    assert(trace.len() == (if active { 7usize } else { 0usize }), "brew events {trace}")
+    stopped(mut rig)
+    if active {
+        write_text("{dir}/events", trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write("{dir}/inputs", rig.server.take_log())!
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BREWING_PACK") {
+        plugin_pack(dir)
+        return
+    }
+    if let dir = variable("CALCITE_BREWING_CONTROL") {
+        exercise(dir, false, false)
+        return
+    }
+    if let dir = variable("CALCITE_BREWING_RECORD") {
+        exercise(dir, true, false)
+        return
+    }
+    if let dir = variable("CALCITE_BREWING_REPLAY") {
+        exercise(dir, true, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_BREWING_FIXTURES")
+    let publish = "CALCITE_BUILD_BREWING_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["kettle"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "kettle", String(KETTLE), "\"events\"", runtime == "wasm", "1.6"))
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_brewing", "CALCITE_BREWING_CONTROL", dir.copy(), true)
+            run_child("plugin_brewing", "CALCITE_BREWING_RECORD", dir.copy(), true)
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_brewing", "CALCITE_BREWING_REPLAY", dir.copy(), workers, true)
+            }
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_brewing", "CALCITE_BREWING_PACK", dir.copy(), workers, true)
+            }
+            remove_dir_all(dir)!
+            println("{runtime} brew outputs, control, replay and recipe reload passed with 1 and 4 workers")
+        }
+    }
+    println("ok")
+}

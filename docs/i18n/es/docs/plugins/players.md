@@ -68,6 +68,8 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | `player_location(player)` | Una `Location`: el handle del mundo, `x`, `y`, `z`, `yaw` y `pitch`. | `out_of_region`, `stale_handle`. |
 | `player_game_mode(player)` | `GAME_MODE_SURVIVAL`, `GAME_MODE_CREATIVE`, `GAME_MODE_ADVENTURE` o `GAME_MODE_SPECTATOR`. | `out_of_region`, `stale_handle`. |
 | `player_abilities(player)` | Un `Abilities`: `flags` (1 invulnerable, 2 volando, 4 puede volar, 8 creativo: rompe bloques al instante y no gasta objetos), `fly_speed` y `walk_speed`. | `out_of_region`, `stale_handle`. |
+| `player_experience(player)` | Un `ExperienceStatus` con el nivel `level`, la fracción de la barra `progress` y el total guardado `total` (`XpTotal`) al inicio de la llamada. Excluye los cambios pendientes de `player_give_experience`. | `wrong_phase` si no hay una instantánea disponible. `out_of_region`, `stale_handle`. |
+| `player_advancement_done(player, id)` | Si el jugador ha completado un progreso como `minecraft:story/root`. Solo devuelve `false` si el progreso existe y está incompleto. | `bad_argument` si el ID no es válido y `not_found` si el progreso no existe. `wrong_phase` si no hay una instantánea disponible. `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | La `Entity` del jugador, para `entity_snapshot`. Reaparecer, cambiar de mundo o irse la invalida. | `unsupported` antes de que exista la entidad del jugador. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | El inventario del jugador, para esta llamada. Consulta [Inventarios](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | La ranura de la barra rápida seleccionada por el jugador, de `0` a `8` (las mismas ranuras que en `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -79,6 +81,7 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Envía un mensaje del sistema, o una línea sobre la barra rápida cuando `overlay` es true. `text` es un componente de texto NBT, que crea `Text.component`. `tell` la envuelve. | `bad_layout` si `text` no es NBT, `bad_argument` si no es un componente de texto o pasa de 1 MiB. `stale_handle` para un jugador que se está yendo. |
 | `player_teleport(player, to)` | Mueve al jugador a una `Location`. Dentro de la región ocurre al momento. Si no, el jugador pasa a la región del destino cuando se cargan sus chunks. Requiere `world_write`. | `bad_argument` si una coordenada, el yaw o el pitch no es finito, si X o Z no está entre -30.000.000 y 30.000.000 (este último excluido), o si Y no está entre -20.000.000 y 20.000.000 (este último excluido). `bad_handle` si `to.world` no es un mundo. `stale_handle` para un mundo que no está cargado. |
+| `player_teleport_cost(player, to, levels)` | Encola un teletransporte por `levels` niveles de experiencia. Requiere `world_write`. Con cero funciona como `player_teleport`. Si hay coste, comprueba de nuevo el saldo y cobra solo al llegar. Se permiten cambios de coordenadas en el mundo solicitado. No cobra si se cancela el viaje, se cambia el mundo de destino, el chunk de destino no está cargado o faltan niveles al viajar. | Los errores de `player_teleport`, además de `bad_argument` por coste negativo, `denied` si faltan niveles al solicitar el viaje y `wrong_phase` si no hay una instantánea de la experiencia. |
 | `player_set_game_mode(player, mode)` | Cambia el modo de juego, como hace `/gamemode`. Requiere `player_admin`. | `bad_argument` para un modo desconocido. |
 | `player_heal(player, amount)` | Cura a un jugador vivo de esta región tras una llamada exitosa, hasta su máximo actual. Requiere `world_write`. El paquete normal de salud notifica el cambio. Se puede llamar desde `item_consumed`. | `bad_argument` si la cantidad es negativa o no es finita. No revive a un jugador muerto. |
 | `player_give_experience(player, points)` | Da puntos de experiencia a un jugador vivo de esta región tras una llamada exitosa, como hace `/xp add <jugador> <puntos> points`: se actualizan su nivel, su barra y su total, y se le vuelven a enviar al cliente. Un `points` negativo quita puntos, hasta 0. Requiere `world_write`. | `stale_handle` o `not_found` para un jugador que no está aquí o no tiene entidad. |
@@ -119,5 +122,9 @@ Con la ABI 1.1, `player_send_title` envía los tiempos en ticks, el subtítulo y
 `player_food` devuelve el alimento (0 a 20) y la saturación (0 hasta el nivel de alimento), incluidos los cambios de la llamada actual. `player_set_food` requiere `world_write`, sincroniza el cliente y no cambia el agotamiento.
 
 Con `virtual`, `player_open_book` abre un libro escrito codificado como un objeto NBT sin cambiar el inventario. El cliente no notifica el cambio de página ni el cierre. Usa un [diálogo](virtual-objects.md) si necesitas confirmar una acción.
+
+## Aspectos temporales
+
+Usa `player_skin` para leer la textura visible en la última instantánea y `player_set_skin` para cambiarla temporalmente. Puede que el jugador tenga que reaparecer o cambiar de dimensión para ver el cambio. `player_reset_skin` solo quita la capa de tu plugin.
 
 Referencia (en inglés): [jugador](../../../../../docs/plugins/api/player.md).

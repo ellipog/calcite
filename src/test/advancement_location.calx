@@ -1,11 +1,15 @@
-/// A location criterion reads each player's live biome, even after a revoke.
+/// Location criteria read each player's live biome and advancement progress, even after a revoke.
+/// Selectors and player predicates read the criteria of an advancement with more than a thousand,
+/// before a player starts it and after (CAL-2574).
 module test.advancement_location
 
 import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
-import test.support.hostile.{answer, load_vanilla_data, one_player, stopped, Rig}
-import world.advancements.{Advancement, Advancements}
+import test.support.hostile.{answer, load_vanilla_data, one_player, stopped, with_registries, Rig}
+import world.advancements.{Advancements}
 
 fn revoke_desert(rig: mut Rig, name: String) -> bool {
     let reply = answer(mut rig, "advancement revoke {name} only minecraft:adventure/adventuring_time minecraft:desert")
@@ -13,14 +17,77 @@ fn revoke_desert(rig: mut Rig, name: String) -> bool {
     return reply.contains("Revoked criterion")
 }
 
+fn watching(player: str) -> Tag {
+    let condition = "\{type:\"minecraft:entity_properties\",entity:\"this\",predicate:\{\"minecraft:type_specific/player\":{player}\}\}"
+    let value = "\{criteria:\{watch:\{trigger:\"minecraft:location\",conditions:\{player:{condition}\}\}\},requirements:[[\"watch\"]]\}"
+    return parse(value)!
+}
+
+fn change_criterion(rig: mut Rig, action: str, id: str, criterion: str) {
+    let reply = answer(mut rig, "advancement {action} Alice only test:{id} {criterion}")
+    if action == "grant" {
+        assert(reply.contains("Granted criterion"), reply)
+    } else {
+        assert(reply.contains("Revoked criterion"), reply)
+    }
+}
+
+fn earned(rig: mut Rig, name: str, id: str) -> bool {
+    return selects(mut rig, name, "test:{id}=true")
+}
+
+// Whether `@a[name=...,advancements={...}]` selects the player `name`, `wanted` inside its braces.
+fn selects(rig: mut Rig, name: str, wanted: String) -> bool {
+    let reply = answer(mut rig, "execute if entity @a[name={name},advancements=\{{wanted}\}]")
+    assert(reply.contains("Test passed") or reply.contains("Test failed"), reply)
+    return reply.contains("Test passed")
+}
+
+// An advancement with `n` criteria nothing sets off, `c0` up, each needed (CAL-2574).
+fn many(n: usize) -> Tag {
+    var criteria = String()
+    var requirements = String()
+    for k in 0..n {
+        if k > 0 {
+            criteria.push_str(",")
+            requirements.push_str(",")
+        }
+        criteria.push_str("c{k}:\{trigger:\"minecraft:impossible\"\}")
+        requirements.push_str("[\"c{k}\"]")
+    }
+    return parse("\{criteria:\{{criteria}\},requirements:[{requirements}]\}")!
+}
+
 pub fn main() {
-    var v = load_vanilla_data()
+    let vanilla = load_vanilla_data()
     // This one also checks altitude, so a biome match alone must not award it.
     let high = parse(String(#"{criteria:{high:{trigger:"minecraft:location",conditions:{player:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:location":{biomes:"minecraft:desert",position:{y:{min:-45}}}}}}}},requirements:[["high"]]}"#))!
-    var all = v.advancements.value.all.copy()
-    all.push(Advancement.of(String("test:high_desert"), high))
+    let source = parse(String(#"{criteria:{a:{trigger:"minecraft:impossible"},b:{trigger:"minecraft:impossible"}},requirements:[["a"],["b"]]}"#))!
+    // Commands resolve advancement IDs through the pack registry before looking up progress.
+    let fixtures: List<(str, Tag)> = [
+        ("high_desert", high),
+        ("source", source),
+        ("complete", watching(#"{advancements:{"test:source":true}}"#)),
+        ("unfinished", watching(#"{advancements:{"test:source":false}}"#)),
+        ("missing", watching(#"{advancements:{"test:missing_source":false}}"#)),
+        ("partial", watching(#"{advancements:{"test:source":{a:true}}}"#)),
+        ("extra", watching(#"{advancements:{"test:source":true},level:{min:100}}"#)),
+        // Criteria of one with more than a thousand, which a player hasn't started (CAL-2574).
+        ("big", many(1100)),
+        ("big_watch", watching(#"{advancements:{"test:big":{c700:true,c701:false}}}"#)),
+        ("big_unknown", watching(#"{advancements:{"test:big":{nope:false}}}"#)),
+    ]
+    var regs = vanilla.registries.value.copy()
+    let at = regs.find_reloadable(String("advancement")) ?? panic("no advancement registry")
+    for (path, tag) in fixtures {
+        var bytes = List<u8>()
+        tag.write_any(mut bytes)!
+        regs.reloadable[at].add(Identifier { namespace: "test", path: String(path) }, none)
+        regs.reloadable[at].contents.push(bytes)
+    }
+    var v = with_registries(vanilla, regs)
     var logs = List<Entry>()
-    v.advancements = Shared(Advancements.made(all, mut logs))
+    v.advancements = Shared(Advancements.of(v.registries.value, mut logs))
     v.world.advancements = some(v.advancements.copy())
     let (made, _) = one_player(v, RsaKey.generate(1024), String("advancement_location"), String("Alice"), true)
     var rig = made
@@ -28,6 +95,44 @@ pub fn main() {
     rig.console(String("tp Alice 8 -60 8"))
     rig.console(String("tp Bob -8 -60 -8"))
     rig.tick_n(21)
+    assert(earned(mut rig, "Alice", "unfinished"), "unstarted advancement")
+    assert(not earned(mut rig, "Alice", "missing"), "unknown advancement matched false")
+    change_criterion(mut rig, "grant", "source", "a")
+    rig.tick_n(21)
+    assert(earned(mut rig, "Alice", "partial"), "missed named criterion")
+    assert(not earned(mut rig, "Alice", "complete"), "partial progress counted as done")
+    change_criterion(mut rig, "grant", "source", "b")
+    rig.tick_n(21)
+    assert(earned(mut rig, "Alice", "complete"), "missed completed advancement")
+    assert(not earned(mut rig, "Bob", "complete"), "shared another player's progress")
+    assert(not earned(mut rig, "Alice", "extra"), "ignored the level requirement")
+    // The big one's criteria before it's started: each there and not obtained, one it doesn't
+    // have matched neither way, by a selector and by a player predicate; then one obtained, alone,
+    // among others, and beside another advancement's done (CAL-2574).
+    assert(selects(mut rig, "Alice", String("test:big=\{c0=false\}")), "unstarted criterion obtained")
+    assert(selects(mut rig, "Alice", String("test:big=\{c1099=false,c550=false\}")), "unstarted criteria obtained")
+    assert(not selects(mut rig, "Alice", String("test:big=\{c0=true\}")), "unstarted criterion matched obtained")
+    assert(not selects(mut rig, "Alice", String("test:big=\{nope=false\}")), "matched a criterion it doesn't have as not obtained")
+    assert(not selects(mut rig, "Alice", String("test:big=\{nope=true\}")), "matched a criterion it doesn't have as obtained")
+    assert(not earned(mut rig, "Alice", "big_watch"), "player predicate matched an unstarted criterion")
+    change_criterion(mut rig, "grant", "big", "c700")
+    rig.tick_n(21)
+    assert(selects(mut rig, "Alice", String("test:big=\{c700=true,c701=false\}")), "missed an obtained criterion")
+    assert(selects(mut rig, "Alice", String("test:big=\{c700=true\},test:source=true")), "missed a criterion beside a done advancement")
+    assert(not selects(mut rig, "Alice", String("test:big=\{c700=true\},test:source=false")), "matched a done advancement as not done")
+    assert(selects(mut rig, "Alice", String("test:big=false")), "partial big advancement counted as done")
+    assert(not selects(mut rig, "Alice", String("test:big=\{nope=false\}")), "matched a criterion it doesn't have once started")
+    assert(selects(mut rig, "Bob", String("test:big=\{c700=false\}")), "shared another player's criterion")
+    assert(earned(mut rig, "Alice", "big_watch"), "player predicate missed an obtained criterion")
+    assert(not earned(mut rig, "Bob", "big_watch"), "player predicate shared another player's criterion")
+    assert(not earned(mut rig, "Alice", "big_unknown"), "player predicate matched a criterion it doesn't have")
+    change_criterion(mut rig, "revoke", "complete", "watch")
+    change_criterion(mut rig, "revoke", "source", "a")
+    rig.tick_n(21)
+    assert(not earned(mut rig, "Alice", "complete"), "stale completion after revoke")
+    change_criterion(mut rig, "grant", "source", "a")
+    rig.tick_n(21)
+    assert(earned(mut rig, "Alice", "complete"), "missed completion after regrant")
     assert(not revoke_desert(mut rig, String("Alice")), "started in plains")
     rig.console(String("fillbiome 0 -64 0 15 -16 15 minecraft:desert"))
     rig.tick_n(21)

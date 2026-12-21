@@ -71,4 +71,12 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
+## Change a chest title without reopening it
+
+To change pages in a tracked chest, pass the edit from `inventory_edit_virtual` to `inventory_set_virtual_title` in the same callback. Stage the new slots on that edit too. A failed write discards the entire edit.
+
+## Grant a complete kit
+
+For a kit command in the player’s region, read `player_grant_sequence` and pass the next number to `player_grant_items`. If the whole kit won’t fit, nothing is added. Check the sequence again in a later command before marking the kit as claimed.
+
 Reference: [inventory](api/inventory.md).

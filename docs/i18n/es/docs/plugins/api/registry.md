@@ -47,3 +47,22 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 | `properties` | `bytes` | Un compuesto NBT con las propiedades y la configuración por estado. |
 
 Resultado: `u32`. El primer ID de estado del bloque. Los demás siguen en orden de base mixta.
+
+## recipe_register
+
+Registra una receta durante la carga. Usa el prefijo `minecraft:` con `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` o `smithing_trim`. Los paquetes de datos tienen prioridad. Los cambios requieren reiniciar el servidor. Máximo de 256 recetas por plugin y 1024 en total. En recetas con forma, sin forma y de transmutación, usa `player_only` con valor true para excluirlas de la fabricación automática y de la mezcla de tintes. Comprueba los permisos del jugador en `craft_item`. El valor predeterminado es false. Para un adorno, especifica el identificador de `pattern` en lugar de `result`. El servidor omite las recetas sin un patrón disponible.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, solo durante la carga | `registries` | `custom_registries` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | ID de receta en el espacio de nombres de este plugin, de hasta 256 bytes. |
+| `definition` | `str` | JSON de paquete de datos de hasta 8192 bytes. Los resultados y los ingredientes de la cuadrícula admiten objetos del juego u objetos basados en ellos que este plugin ya haya registrado. En la cuadrícula, `{item, components}` exige que cada componente indicado coincida por completo, incluidos los valores predeterminados del objeto. Estas recetas no aparecen en el libro. Los resultados y las comprobaciones de la cuadrícula admiten nombres, descripción, modelo de objeto, datos de modelo personalizados, `minecraft:potion_contents` y `minecraft:potion_duration_scale` (coma flotante de 0 a 64). Una poción puede combinar una base del juego y hasta 32 efectos personalizados (1–1000000 ticks, amplificador 0–255). Las estaciones usan como entradas ID del juego o listas no vacías de ID. La cocción y el cortapiedras usan un solo `ingredient`. La cocción requiere `cookingtime` (1–32767 ticks). El campo opcional `experience` admite de 0 a 32767 y debe valer 0 para las hogueras. En alquimia, `input` y `reagent` son objetos con `item` y el filtro opcional `potion_contents.potions` para pociones base. `output` produce un objeto por cada frasco que coincida. La herrería requiere `base`, admite `template` y `addition` opcionales y produce un solo objeto en `result`. La transmutación toma ID de Minecraft o listas sin coincidencias para `input` y `material`. Copia los cambios de componentes del objeto de entrada a un único `result` de Minecraft distinto, sin sobrescribir componentes. `material_count` fija de 1 a 8 casillas, 1 por defecto. En alquimia se puede filtrar `potion_contents.effects` con `contains`, `count` y `size`. Cada prueba asocia ID de efectos con intervalos opcionales de `duration` y `amplifier` y valores booleanos `ambient` y `visible`. Cada lista y prueba admite de 1 a 32 entradas. Si se especifican `potions` y `effects`, deben cumplirse ambos filtros. |
+
+Devuelve 0 si la operación se completa correctamente.

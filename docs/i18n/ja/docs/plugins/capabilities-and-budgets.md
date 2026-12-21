@@ -5,7 +5,7 @@ description: プラグインが要求する権限、各呼び出しに与えら�
 
 # 権限と予算
 
-プラグインは `plugin.toml` で権限を要求し、要求だけでは付与されない権限はサーバー管理者が付与します。プラグインへの各呼び出しは、時間の予算とメモリの上限の中で実行されます。パニックしたり予算を超えたりした呼び出しは障害になり、障害が多すぎるプラグインはサーバーが再起動するまで無効化されます。
+プラグインは `plugin.toml` で権限を要求します。デフォルト（`require-trusted-plugins=false`）では、`plugins/capabilities.toml` の `deny` で拒否されない限り宣言された権限がそのまま付与されます。`require-trusted-plugins=true` にすると昇格権限には明示的な許可が必要になります。プラグインへの各呼び出しは、時間の予算とメモリの上限の中で実行されます。パニックしたり予算を超えたりした呼び出しは障害になり、障害が多すぎるプラグインはサーバーが再起動するまで無効化されます。
 
 ## 権限 {#capabilities}
 
@@ -18,7 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-23 個の権限のうち 9 個は要求すれば付与されます。残り 14 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。ここでは `deny` で、要求すれば付与される権限を取り消せます。
+デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に記載された既知の権限は `plugins/capabilities.toml` の `deny` に含まれない限り付与されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
+
+厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 26 個の権限のうち 9 個が要求で付与され、残り 17 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
 
 ```toml
 [plugins.notes]
@@ -26,9 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-ID が `trusted-plugins` にあるプラグインには、要求した権限のうち `session_op`、`mine_as_player`、`protect_mining` と `action_audit` 以外がすべて付与されます。`session_op`、`mine_as_player`、`protect_mining` と `action_audit` を与えるのは `grant` だけです。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
-
-リストにないネイティブプラグインを自動で読み込んでも、サーバーの権限が追加で付与されることはありません。これらの権限はネイティブコードをサンドボックスに隔離するものではありません。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 6 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
 
@@ -56,6 +56,8 @@ tick-budget-ms = 20
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
+
+プロトコル変換では `frame-budget-ms` で送受信の各フレームと切断通知の制限時間（1～60000 ミリ秒）を指定できます。新規インストール時の上限は変換フレームごとに 20 ミリ秒、通常のティック処理に 10 ミリ秒です。`frame-budget-ms` を省略した場合、プラグインで明示した `tick-budget-ms` が優先され、次にサーバーの既定値から変更したティック制限が適用されます。受信フレームは引き続き送信元クライアントの割り当てに計上されます。変換に失敗するとクライアントは切断されます。
 
 ### 予算が数えるもの {#what-a-budget-measures}
 

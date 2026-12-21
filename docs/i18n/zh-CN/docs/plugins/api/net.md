@@ -308,7 +308,7 @@ int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* d
 
 ## frame_emit
 
-在通过 `connection_translate` 接管的连接上发送一条原始协议帧。`clientbound` 帧按调用顺序与 `connection_set_encryption`、`connection_set_compression` 一起直接写入客户端；`serverbound` 帧直接送入 Calcite 入站包处理，不再重入 `frame`。在 `global` 作用域调用会在网络线程上应用。未接管或在 `PRIORITY_OBSERVE` 返回 `denied`，在 `closed` 或认证提供程序调用返回 `wrong_phase`，方向、ID 或大小无效返回 `bad_argument`，连接已关闭返回 `stale_handle`，超过 8 MiB 返回 `budget_exceeded`。
+在通过 `connection_translate` 接管的连接上发送一条原始协议帧。`clientbound` 帧按调用顺序与 `connection_set_encryption`、`connection_set_compression` 一起直接写入客户端；`serverbound` 帧直接送入 Calcite 入站包处理，不再重入 `frame`。在 `global` 作用域调用会在网络线程上应用。未接管或在 `PRIORITY_OBSERVE` 返回 `denied`，在 `closed`、认证提供程序调用或 `accepted` 下的 `serverbound` 返回 `wrong_phase`，方向、ID 或大小无效返回 `bad_argument`，连接已关闭返回 `stale_handle`，超过 8 MiB 返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, con
 
 ## connection_protocol_set
 
-设置当前连接记录的客户端协议版本号，供 `connection_info` 返回并在正版模式登录时用于 X25519 会话密钥派生。在 `PRIORITY_OBSERVE` 或已被其他插件接管返回 `denied`，协议号非正返回 `bad_argument`，在 `closed`、认证提供程序调用、加密启动后或 configuration/play 中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+设置当前连接记录的客户端协议版本号，供 `connection_info` 返回并在正版模式登录时用于 X25519 会话密钥派生。在 `PRIORITY_OBSERVE` 或已被其他插件接管返回 `denied`，协议号非正返回 `bad_argument`，在 `closed`、`accepted`、认证提供程序调用、加密启动后或 configuration/play 中返回 `wrong_phase`，其他连接返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, 
 
 ## registry_remap_fallback
 
-为当前连接的某个注册表设置多对一出站回退映射，允许多个服务端 ID 映射到同一个客户端 ID（例如将新方块映射为石头）。会替换该注册表上已有的双射或回退映射。`block` 使用 `(server_block_state_id, client_block_state_id)` 对，其余注册表使用 `(server_id, client_id)` 对。空映射仅清除回退而不影响双射 `registry_remap`。在 `PRIORITY_OBSERVE` 返回 `denied`，在非握手数据包钩子、`closed` 或认证提供程序调用返回 `wrong_phase`，参数无效返回 `bad_argument`，其他连接返回 `stale_handle`。
+为当前连接的某个注册表设置多对一出站回退映射，允许多个服务端 ID 映射到同一个客户端 ID（例如将新方块映射为石头）。会替换该注册表上已有的双射或回退映射。`block` 使用 `(server_block_state_id, client_block_state_id)` 对，其余注册表使用 `(server_id, client_id)` 对。空映射仅清除回退而不影响双射 `registry_remap`。在 `PRIORITY_OBSERVE` 返回 `denied`，在非握手数据包钩子、`closed`、`accepted` 或认证提供程序调用返回 `wrong_phase`，参数无效返回 `bad_argument`，其他连接返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -496,3 +496,17 @@ int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, ui
 | `mapping` | `bytes` | 小端 `u32` 成对列表：服务端 ID（`block` 为方块状态 ID），后接客户端回退 ID。 |
 
 成功时返回 0。
+
+## custom_payload_channel
+
+标识当前自定义载荷的频道。数字目标和载荷的字节保持不变。只有在此插件所属频道的网络 `message` 回调中才能调用此函数，其他情况下（包括配置任务期间）返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 240 | 1.6 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `str`. 包含命名空间的完整频道 ID。

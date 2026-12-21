@@ -161,7 +161,13 @@ Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria
 
 ## Eventos {#events}
 
+O cliente pode enviar `"player_use_item"` para qualquer mão, inclusive após uma interação sem efeito. Isso não garante que o jogador mirou no ar. Confira `hand`, `item` e `sneaking`. Para uma ação própria, defina `handled` como true e, se quiser, `cooldown_ticks` (0 a 72000). A pilha é mantida com seu grupo normal de recarga. Cancelar tem prioridade e não inicia a recarga. Não há evento com a mão vazia, em modo espectador ou durante a recarga.
+
 `"player_swing"` observa a solicitação antes de o servidor processá-la. Informa a mão principal, seu item quando houver e se o jogador está agachado segundo o servidor. `"player_slot_change"` pode rejeitar outro espaço da barra rápida: o servidor reenvia o anterior sem interromper o uso do item.
+
+`"player_item_wear"` informa no próximo tick do jogador a perda líquida de durabilidade após encantamentos e reparos no mesmo tick, como Remendo. A lista `changes` mantém uma entrada por `slot` desgastado (índice 0-45 do menu do jogador, ou 46 para o cursor do menu aberto) e omite espaços sem perda líquida. Consulte `item` para ver a pilha antes da primeira mudança de durabilidade desse item no tick e compare `left` com `max` para avisar o jogador quando a ferramenta estiver prestes a quebrar.
+
+`"player_break_check"`, `"block_break"` e `"player_mined"` incluem o campo opcional `input_flags` com os últimos controles de movimento informados pelo cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados.
 
 `"falling_block_land"` informa a colocação ou a queda de um item ao pousar. A entidade pode ser consultada durante o evento. `"resource_pack_status"` informa o UUID do pacote e a ação enviada pelo cliente. Na configuração, fornece uma conexão no escopo de rede; no jogo, um jogador no escopo de região. Para tratar ambos, use um token `u64` e verifique qual campo está presente.
 
@@ -204,6 +210,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"command_preprocess"` | sim | `player`, `command`* |
 | `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
+| `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 
 Um jogador que um hot restart trouxe junto recebe `"hot_restart_adopt"` no lugar de `"player_join"`, nunca os dois. `how` diz se ele continuou jogando, passou de novo pela configuração ou saiu por uma transferência e voltou. Ninguém é avisado de que ele entrou, então não há mensagem.
 
@@ -231,23 +238,27 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"player_break_check"` | sim | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
-| `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`* |
-| `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`* |
+| `"player_break_check"` | sim | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags` |
+| `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags` |
+| `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags` |
 | `"block_place"` | sim | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | sim | `player`, `item`* |
 | `"item_pickup"` | sim | `player`, `entity`, `item` |
 | `"block_break_check"` | sim | `player`, `record` |
 | `"block_break_committed"` | não | `player`, `record` |
 | `"item_pickup_committed"` | não | `player`, `record` |
+| `"world_restore_result"` | não | `request`, `world`, `record` |
 | `"item_consumed"` | sim | `player`, `item` |
 | `"inventory_click"` | sim | `player`, `inventory`, `slot`, `button`, `action` |
 | `"virtual_menu"` | não | `uuid`, `view`, `key`, `phase`, `size`, `player`, `slot`, `button`, `action`, `carried`, `inventory` |
 | `"container_open"` | sim | `player`, `pos`, `inventory` |
 | `"container_close"` | não | `player`, `inventory` |
-| `"craft_item"` | sim | `player`, `recipe`, `result`* |
+| `"craft_item"` | sim | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
+| `"player_crafted"` | não | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 
-`"craft_item"` ocorre após `"inventory_click"` quando o jogador pode retirar um resultado da grade do inventário ou da bancada de trabalho. A prévia e os cliques que não retiram nada não disparam o evento. Shift+clique ou Ctrl+Q oferece cada lote em ordem. `recipe` contém o ID da receita. Editar `result` muda o que o jogador recebe sem mudar os ingredientes nem as sobras. Os descartes explícitos passam depois por `"item_drop"`. Cancelar um lote ou descarte, substituir o menu ou escrever no inventário do jogador descarta o clique inteiro. As alterações do próprio manipulador são mantidas.
+`"craft_item"` ocorre após `"inventory_click"` quando o jogador pode retirar um resultado da grade do inventário ou da bancada de trabalho. A prévia e os cliques que não retiram nada não disparam o evento. Shift+clique ou Ctrl+Q oferece cada lote em ordem. `recipe` contém o ID da receita. Editar `result` muda o que o jogador recebe sem mudar os ingredientes nem as sobras. Os descartes explícitos passam depois por `"item_drop"`. Cancelar um lote ou descarte, substituir o menu ou escrever no inventário do jogador descarta o clique inteiro. As alterações do próprio manipulador são mantidas. Com Shift e clique, se a pilha exibida não couber mais, o servidor verifica se ainda há espaço para o último resultado aprovado. Cada lote exige nova aprovação.
+
+Use `"player_crafted"` para contar fabricações concluídas. Cada lote é informado em ordem após a confirmação do clique inteiro, incluindo as verificações de descarte. Se o segundo lote for cancelado, nenhum dos dois será informado. Os campos são somente leitura. `batch` começa em 1 e `batches` é o total do clique. `result` inclui as alterações de `"craft_item"` e precede o processamento de mapas e as alterações nos itens descartados. Não há garantia de que o item tenha chegado ao inventário.
 
 `"item_pickup"` é disparado quando o jogador pode recolher pelo menos um item. `item` representa a pilha inteira. O cancelamento deixa a pilha no chão para outra tentativa. O inventário é editado antes da transferência, então uma tentativa permitida pode mover menos itens ou nenhum. Se o manipulador pedir a remoção da entidade, também deve cancelar a coleta.
 
@@ -261,6 +272,8 @@ Os três eventos incluem `player` e um composto NBT `record` imutável. É poss�
 * As quebras compartilham `op`, `origin` e `secondary` com a verificação normal. Incluem `pos` (três inteiros), `before` (estado) e, se houver, `before_entity`. A verificação precede a geração do saque. `"block_break_committed"` descreve a remoção com `after` e, se houver, `after_entity`. Em `spills`, cada `slot` do contêiner se associa ao `uuid` e à pilha `stack` do item gerado. `complete` cobre apenas o conteúdo rastreado na geração. Exclui o item do próprio bloco, vizinhos e fusões posteriores.
 * `"item_pickup_committed"` só é disparado se o inventário ganhar itens. Inclui `uuid`, pilha oferecida `stack`, quantidade recebida `gained`, quantidade restante no chão `remaining` e posições alteradas `slots`. Cada entrada inclui `slot` do menu do jogador, `before` opcional e `after`. No modo criativo, um item pode desaparecer sem entrar no inventário.
 
+A API 1.5 adiciona `"world_restore_result"`, o resultado de uma chamada a `world_restore`. Ele é disparado só na instância global do plugin que fez a chamada, com o número `request` da chamada, o handle `world` e um composto NBT `record`. Assinar exige `action_audit`. [Restaurar mudanças](worlds-and-blocks.md#restoring-changes) descreve o plano e o registro.
+
 Use `"player_break_check"` para proteger um bloco antes da remoção, inclusive quando um plugin solicita a quebra. O primeiro golpe já pode ter ativado um efeito do bloco. Um manipulador pode consultar, registrar ou cancelar. Os manipuladores seguintes não podem desfazer um veto.
 
 Um observador só precisa de `events`. Um manipulador com poder de veto também precisa da concessão explícita de `protect_mining`, mesmo em um plugin de confiança. Se o manipulador falhar, o servidor rejeita a quebra. Se o plugin for desativado após falhas repetidas, a mineração fica bloqueada até que você corrija ou remova o plugin e reinicie o servidor.
@@ -273,9 +286,25 @@ A partir da API 1.4, ative `instant_xp` em cada chamada de `player_mined` para r
 
 Aguarde uma mineração bem-sucedida no modo sobrevivência com `secondary = false`. Chame `try_break_as_player(player, world, pos, expected, origin)` na região com o estado exato do bloco de destino e o número da operação original. Só a última mineração direta autoriza solicitações por até 200 ticks. O plugin escolhe os alvos e o ritmo. Em um tick posterior, o servidor verifica novamente o jogador, o mundo, a região, o alcance, o bloco e a ferramenta.
 
+O alcance normal continua valendo ao se mover. Para terminar um grupo fora desse alcance, peça `mine_as_player` e `mine_from_origin` junto com `events` no manifesto da API 1.6. Mesmo para um plugin confiável, o operador deve conceder explicitamente as duas capacidades de mineração em `plugins/capabilities.toml`. O servidor também aceita alvos a até 16 blocos do bloco original, medidos entre os centros em três dimensões. Quebras adicionais não movem o centro nem estendem os 200 ticks. O teletransporte interrompe a série. As verificações de carregamento, região, ferramenta e proteção continuam valendo.
+
+Na API 1.6, `player_break_result` com `reason = "denied"` e `check_failed = true` indica que um manipulador obrigatório de `player_break_check` ou `block_break_check` falhou ou não pôde ser executado. Um veto por si só deixa o campo ausente. Ignorar um observador não o ativa. O campo não identifica um orçamento específico.
+
 Envie a solicitação no evento direto, em um comando de região ou em uma tarefa agendada para esse jogador. Você pode receber `STATUS_CONFLICT` imediatamente se a ferramenta quebrar, a origem expirar ou o bloco mudar. Se o bloco mudar depois que a solicitação entrar na fila, o resultado será `stale`. O servidor mantém até 256 solicitações na fila e processa até 16 por tick.
 
 Guarde o número de solicitação retornado. Só o plugin solicitante recebe o resultado. Conte a mineração apenas quando `reason` for `mined`. Cada quebra solicitada tem seu próprio `op` e o mesmo `origin`. Ao iniciar uma série, ignore os eventos com `secondary = true`. Descarte os identificadores pendentes ao recarregar ou desativar o plugin. Se o orçamento de execução se esgotar, você pode perder um resultado. A falta de resposta não garante que o bloco continue no lugar.
+
+**Lotes ordenados (API 1.6).** Declare `events` e `mine_as_player` com a mesma autorização explícita. Inscreva-se em `player_mined` na região. Os lotes não enviam `player_break_result`. Após uma mineração direta, use `queue_breaks(ctx, player, world, origin, targets, reserve)` de `calcite.kit` ou chame `break_blocks_as_player` diretamente. Guarde o identificador retornado.
+
+Envie de 1 a 1024 entradas `BreakTarget` distintas com posição `pos` e estado exato em tempo de execução `expected`. Defina `parent` como zero para um alvo independente ou use o índice, a partir de um, de um vizinho anterior que compartilhe uma face, aresta ou vértice. Se o vizinho falhar, o filho recebe `blocked`. Use `reserve` para conservar uma durabilidade mínima da ferramenta. Zero permite o desgaste normal. Uma quebra recusada para preservar esse mínimo recebe `tool_reserve`.
+
+A fila de lotes do servidor comporta 4096 alvos no total. Uma lista inválida é rejeitada por inteiro. Uma lista válida pode levar vários ticks e ter sucesso parcial. O prazo original de 200 ticks, o carregamento dos chunks, a região, o alcance, a ferramenta e a proteção continuam sendo verificados para cada alvo.
+
+Os plugins compartilham a fila. Cada jogador pode ter até 2048 alvos na fila por vez. O servidor alterna entre jogadores a cada bloco e mantém a ordem dos lotes de cada um. Enviar vários lotes não concede turnos extras. Se a fila estiver cheia, aguarde antes de enviar uma lista menor. Uma solicitação recusada retorna `budget_exceeded` sem ticket. A espera não prolonga o prazo original.
+
+O servidor processa até 32 pedidos de quebra por tick entre todos os jogadores, incluindo até 16 pedidos individuais. Divida trabalhos maiores em vários lotes. Os índices dos pais só valem no mesmo lote. Espere o resultado `mined` antes de continuar um ramo em outro lote. Enviar mais pedidos não reinicia o prazo de 200 ticks. O plugin escolhe quais blocos vizinhos incluir.
+
+A partir do próximo tick, chame `poll_breaks(ctx, ticket, offset)` em uma região ou no escopo global, ou leia `break_batch_result` diretamente. Comece com `offset` em zero. Cada página contém até 64 entradas já resolvidas em `results`, na ordem de envio. Só `mined` indica sucesso, mas avance `results.len()` posições, incluindo as falhas. Se a página estiver vazia, mantenha a posição e aguarde o próximo tick. Pare quando `complete()` for verdadeiro, ou seja, quando a página terminar em `count`, o número total de alvos enviados. Os identificadores pertencem à instância do plugin e expiram 200 ticks após a conclusão. Depois de uma recarga ou expiração, a consulta pode retornar `not_found`. Nunca repita uma quebra só porque o resultado está faltando.
 
 Essas interações usam o orçamento do cliente. Cancelar uma interação com um bloco ou uma entidade impede a ação normal. `"player_interact_entity"` fornece um identificador para criaturas e outras entidades que não são jogadores, mas `entity_snapshot` não pode consultá-las nesse manipulador. Cancelar `"inventory_click"` reenvia o menu e o item do cursor sem aplicar o clique. Seu inventário é uma cópia somente para leitura, na ordem dos espaços do menu, válida apenas durante o manipulador.
 
@@ -302,11 +331,24 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"entity_damage"` | sim | `entity`, `source`, `attacker`, `amount`*, `knockback`* |
 | `"entity_death"` | não | `entity`, `killer`, `weapon`, `drops`*, `xp`* |
 | `"entity_heal"` | sim | `entity`, `amount`*, `reason` |
-| `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`* |
+| `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`, `potion`, `source_uuid`, `flags`*, `current_duration`, `current_amplifier`, `current_flags`, `cloud_uuid` |
+| `"player_effect_removed"` | não | `player`, `effect`, `active_again` |
 | `"projectile_hit"` | sim | `projectile`, `entity`, `pos` |
 | `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | sim | `entity`, `target`* |
 | `"portal_use"` | sim | `entity`, `from`, `to`* |
+
+`"effect_apply"` é disparado uma vez por efeito e alvo ao consumir itens, com poções arremessáveis, com nuvens de efeito em área (inclusive as de poções prolongadas) e quando uma flecha com efeito atinge um jogador ou uma criatura. `cause` vale `drink`, `consume`, `splash`, `cloud` ou `arrow`. `potion` distingue `minecraft:swiftness`, `minecraft:long_swiftness` e `minecraft:strong_swiftness`, mesmo que todas concedam velocidade. Uma mistura personalizada pode não ter poção base. Em doses do tipo `cloud`, `cloud_uuid` identifica a nuvem e `source_uuid` identifica o dono, quando conhecido. Se o bônus deve valer só uma vez por nuvem, registre em conjunto a nuvem, o alvo e o efeito. Duas nuvens podem ter o mesmo dono.
+
+`"player_effect_removed"` A notificação é somente de leitura e chega em ordem na próxima barreira de plugins se a última camada expirar ou se o efeito for removido por um comando ou item. Uma camada oculta que volta a ficar ativa, a limpeza silenciosa na morte e a desconexão não geram o evento. Confira `active_again` antes de parar um temporizador.
+
+`flags` — Os mesmos bits de `entity_add_effect`. Some 1 para ambiente, 2 para partículas e 4 para o ícone. Somente leitura para efeitos instantâneos.
+
+`drink` identifica os efeitos de `minecraft:potion_contents`. `consume` identifica as entradas `minecraft:apply_effects` de `minecraft:consumable.on_consume_effects` quando o grupo passa pelo teste de probabilidade. O mesmo item pode ativar ambos. Cancelar um efeito não afeta os demais do grupo. Os efeitos de totens são tratados separadamente. `consume` também inclui o ensopado suspeito e os frascos sombrios. Cancelar um efeito ainda consome o item.
+
+Antes de prolongar uma dose, leia `current_duration`, `current_amplifier` e `current_flags`. Esses campos de somente leitura descrevem o efeito ativo do mesmo tipo sem as camadas ocultas. Os três ficam ausentes se o alvo não tiver esse efeito. A duração -1 é infinita. Todas as doses de uma flecha com efeito veem os mesmos efeitos iniciais.
+
+Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-1` para duração infinita. Quando `instant` for verdadeiro, só será possível alterar `amplifier`. O cancelamento ignora apenas essa dose. O jogo continua cuidando do frasco, da nuvem e dos outros alvos. Para impedir o consumo da poção, cancele `"item_consumed"` antes. As regras de combinação e imunidade continuam valendo. Cancelar preserva o dano e o empurrão da flecha. Comandos e flechas espectrais não disparam esse evento.
 
 ### Mundo {#world}
 
@@ -314,10 +356,34 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | --- | --- | --- |
 | `"chunk_load"` | não | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | não | `world`, `chunk` |
+| `"brew_start"` | não | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
+| `"brew"` | sim | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
 | `"block_physics"` | sim | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | não | `world`, `pos`, `old_power`, `new_power`* |
-| `"piston_move"` | sim | `world`, `pos`, `extending`, `blocks` |
+| `"piston_move"` | sim | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
 | `"weather_change"` | sim | `world`, `raining`*, `thundering`* |
+
+`"brew_start"` é chamado uma vez quando o suporte usa combustível para começar um novo preparo. O valor inicial de `ticks` reflete a velocidade do combustível. Use um inteiro de 1 a 32767 para atualizar ao mesmo tempo o preparo e a barra de progresso. Um preparo salvo continua sem reiniciar. O suporte verifica as receitas novamente antes de `"brew"`.
+
+`"brew"` é chamado uma vez na região do suporte quando o preparo termina. Consulte o mesmo espaço em `bottles`, `recipes` e `results`. Envie todo o composto `results` em uma única chamada. Não é possível incluir saídas em espaços vazios nem em garrafas sem resultado. Uma edição rejeitada mantém os últimos resultados válidos.
+
+Cancelar preserva as garrafas e o ingrediente sem gerar sobras. O preparo já gastou o combustível. O suporte só pode recomeçar ou reabastecer quando uma garrafa ou o ingrediente mudar, as receitas ou o suporte forem recarregados ou o último ouvinte for removido. Trocar apenas o combustível não reinicia o preparo.
+
+Para um plugin nativo ou Wasm chamado `kettle` e habilitado, salve este arquivo em `plugins/kettle/data/kettle/recipe/infusion.json` antes de iniciar o servidor. A receita usa qualquer `minecraft:potion` e um fragmento de ametista. Se a garrafa do espaço 0 corresponder à receita, `recipes["0"]` terá o ID `kettle:infusion`.
+
+```json
+{
+  "type": "minecraft:brewing",
+  "input": { "item": "minecraft:potion" },
+  "reagent": { "item": "minecraft:amethyst_shard" },
+  "output": {
+    "id": "minecraft:potion",
+    "components": { "minecraft:potion_contents": { "potion": "minecraft:healing" } }
+  }
+}
+```
+
+Execute `/reload` depois de editar o arquivo. Se a recarga for bem-sucedida, um preparo em andamento mantém o tempo restante e verifica a receita atual ao terminar. Um suporte em pausa pode começar outro preparo se os ingredientes ainda corresponderem à receita e houver combustível. A recarga não altera as garrafas prontas.
 
 `"block_physics"` usa o orçamento do tick na região do bloco que reage, antes do manipulador de mudanças nos vizinhos. `source` é a posição que originou a notificação, mesmo quando ela é retransmitida. O cancelamento pula essa reação, sem desfazer a mudança na origem nem impedir atualizações de forma separadas.
 
@@ -327,7 +393,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `/weather` altera o clima compartilhado e informa o Overworld. Se for cancelado, o comando falha sem mensagem de sucesso e `execute store success` grava `0`. Se um handler trocar tempo limpo com duração definida por chuva ou trovão, o novo clima usa a duração solicitada.
 
-O evento `"piston_move"` roda na região do pistão antes de ele estender ou retrair. `blocks` lista as posições originais dos blocos que o pistão empurraria ou puxaria, não dos que quebraria. Cancelar o evento impede o movimento.
+O evento `"piston_move"` roda na região do pistão antes de ele estender ou retrair. `blocks` lista as posições originais dos blocos que o pistão empurraria ou puxaria, não dos que quebraria. A API 1.5 adiciona `destroyed`, os blocos que o movimento quebraria, e `affected`, cada posição que o movimento mudaria: o pistão, a cabeça dele, onde cada bloco movido começa e termina e cada bloco quebrado, uma vez cada. Quando um pistão grudento retrai enquanto um bloco duas posições à frente ainda está sendo empurrado na mesma direção, por ele ou por outro pistão, `affected` também tem essa posição, onde o bloco para. Se o que o pistão puxaria muda entre o evento e o movimento, de modo que o movimento mudaria uma posição que `affected` não lista, só a cabeça volta. Blocos que as atualizações de bloco do movimento mudam depois, como uma tocha que fica sem apoio, não são listados. Um plugin de proteção confere `affected`, para que um pistão fora de uma área protegida não consiga empurrar um bloco para dentro dela. Cancelar o evento impede o movimento.
 
 ### Servidor {#server}
 
@@ -360,6 +426,6 @@ Um plugin recebe `"plugin_enabled"` quando outro termina de carregar depois dele
 
 Uma recarga confirmada envia `"plugin_disabled"` com `reload` em `reason` e depois `"plugin_enabled"`. Se o carregamento ou a substituição for recusado, não haverá aviso de ativação nem de recarga. Quando uma falha desativa um plugin, `budget` indica que o tempo ou o combustível acabou e `faults` indica um pânico ou um retorno de erro. O aviso chega fora da chamada que falhou, no próximo tick ou antes de recarregar ou encerrar. Falhas nos ouvintes aguardam o fim do aviso atual. O encerramento definitivo segue a ordem inversa e só envia `unload` a ouvintes ainda ativos. Uma transferência reversível não envia avisos de descarregamento.
 
-Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
 
 O evento `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. O identificador `inventory` só é válido durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Em contêineres de blocos, baús do Ender e veículos com inventário, manipuladores que não sejam observadores também podem usar `inventory_set` se o jogador não estiver no modo espectador. Os manipuladores posteriores veem as alterações pendentes, mas elas só são aplicadas se o menu abrir. Cancelar sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.

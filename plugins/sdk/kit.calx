@@ -20,9 +20,10 @@ import calcite.{
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
     NetCtx, Player, RegionCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
-    STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
+    STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
+import std.bytes.{put_u32_le}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.toml.{Toml, parse as toml_parse, write as toml_write}
 
@@ -1322,6 +1323,28 @@ pub fn is_command(kind: u32) -> bool {
 
 // --- events --------------------------------------------------------------------------------------
 
+/// One player head with the visible texture at the last snapshot. A
+/// default appearance gives a plain head. Keep the property and its optional
+/// signature together so later skin changes leave the item alone.
+pub fn player_head<C: TickCtx>(c: C, player: Player) -> Tag ! AbiError {
+    var skin_bytes = List<u8>()
+    _ = try checked(abi.player_skin(c.tick_token(), player.raw, mut skin_bytes))
+    var head = LinkedMap<String, Tag>()
+    head.insert(String("id"), Tag.String("minecraft:player_head"))
+    head.insert(String("count"), Tag.Int(1))
+    let Tag.Compound(fields) = try from_bytes(skin_bytes) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    if not fields.is_empty() {
+        var texture = fields.copy()
+        texture.insert(String("name"), Tag.String("textures"))
+        var profile = LinkedMap<String, Tag>()
+        profile.insert(String("properties"), Tag.List([Tag.Compound(texture)]))
+        var components = LinkedMap<String, Tag>()
+        components.insert(String("minecraft:profile"), Tag.Compound(profile))
+        head.insert(String("components"), Tag.Compound(components))
+    }
+    return Tag.Compound(head)
+}
+
 /// An event as `@on` handlers get it: its ID and fields, which `set` changes and `cancel` cancels.
 pub struct Event {
     pub id: u32
@@ -1406,6 +1429,82 @@ pub fn fire_event<C: TickCtx>(c: C, event: u32, payload: List<u8>) -> (bool, Tag
         err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
     }
     return (out[0] != 0, fields)
+}
+
+/// One target in an ordered batch of survival breaks.
+pub struct BreakTarget {
+    pub pos: BlockPos
+    /// The exact runtime block state at this position.
+    pub expected: u32
+    /// Zero for an independent target, otherwise the one-based index of an earlier
+    /// target touching this one by face, edge or corner.
+    pub parent: u32 = 0
+}
+
+/// One settled target. Its index in the submission is the page offset plus its index here.
+pub struct BreakOutcome {
+    pub pos: BlockPos
+    /// Zero if rejected before the break check.
+    pub op: i64
+    /// Only "mined" confirms a harvest.
+    pub reason: String
+}
+
+/// A page of up to 64 outcomes in submission order.
+pub struct BreakBatch {
+    pub origin: i64
+    /// Number of targets submitted, including any still waiting.
+    pub count: i32
+    /// Zero-based index of the first requested target, even if the page is empty.
+    pub offset: i32
+    pub results: List<BreakOutcome>
+}
+
+impl BreakBatch {
+    /// Whether this page reaches the end of the submitted list.
+    pub fn complete(self) -> bool {
+        return i64(self.offset) + i64.wrap(self.results.len()) == i64(self.count)
+    }
+}
+
+/// Queue up to 1024 targets after a direct harvest. The reserve is the minimum
+/// durability to keep, or zero for normal wear. Save the ticket for poll_breaks.
+pub fn queue_breaks(c: RegionCtx, player: Player, world: World, origin: i64, targets: List<BreakTarget>, reserve: i32) -> i64 ! AbiError {
+    if targets.is_empty() or targets.len() > 1024 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var data = List<u8>()
+    for target in targets {
+        target.pos.put(mut data)
+        put_u32_le(mut data, target.expected)
+        put_u32_le(mut data, target.parent)
+    }
+    return try c.break_blocks_as_player(player, world, origin, data, reserve)
+}
+
+/// Poll from the next tick in the region or globally. Start at zero and advance
+/// only by the number of outcomes returned. Retry an empty, incomplete page next tick.
+/// A completed ticket remains readable for 200 ticks in the same plugin instance.
+pub fn poll_breaks<C: TickCtx>(c: C, ticket: i64, offset: i32 = 0) -> BreakBatch ! AbiError {
+    var data = List<u8>()
+    _ = try checked(abi.break_batch_result(c.tick_token(), ticket, offset, mut data))
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(m) = try one_tag(data) else fail bad
+    let Tag.Long(origin) = m.find("origin") else fail bad
+    let Tag.Int(count) = m.find("count") else fail bad
+    let Tag.Int(start) = m.find("offset") else fail bad
+    let Tag.List(rows) = m.find("results") else fail bad
+    if count < 1 or count > 1024 or start != offset or start < 0 or start > count { fail bad }
+    if rows.len() > 64 or rows.len() > usize.wrap(count - start) { fail bad }
+    var results = List<BreakOutcome>()
+    for row in rows {
+        let Tag.Compound(fields) = row else fail bad
+        let Tag.IntArray(coords) = fields.find("pos") else fail bad
+        if coords.len() != 3 { fail bad }
+        let Tag.Long(op) = fields.find("op") else fail bad
+        let Tag.String(reason) = fields.find("reason") else fail bad
+        let pos = BlockPos { x: coords[0], y: coords[1], z: coords[2] }
+        results.push(BreakOutcome { pos: pos, op: op, reason: reason.copy() })
+    }
+    return BreakBatch { origin: origin, count: count, offset: start, results: results }
 }
 
 /// Whether `p` has the permission `node`, asking the permission provider if one is claimed.
@@ -1751,6 +1850,40 @@ pub fn socket<C: TickCtx>(c: C, kind: Socket, address: String, callback: u32) ->
     var out: u64 = 0
     _ = try checked(abi.async_socket(c.tick_token(), code, address, callback, mut out))
     return AsyncOp { raw: out }
+}
+
+/// One message from a live UDP listener. The peer is a short-lived route
+/// for replies, not a player identity or a credential.
+pub struct UdpMessage {
+    pub peer: u64
+    pub data: List<u8>
+}
+
+/// Decodes one callback's batch, in order. A bind confirmation has no data.
+pub fn udp_messages(data: List<u8>) -> List<UdpMessage> ! AbiError {
+    var messages = List<UdpMessage>()
+    var pos = 0usize
+    if data.len() > 262144 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    while pos < data.len() {
+        if data.len() - pos < 10 or messages.len() >= 256 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        var peer = 0u64
+        for i in 0usize..8 { peer = (peer << 8) | u64(data[pos + i]) }
+        let count = usize(data[pos + 8]) * 256 + usize(data[pos + 9])
+        pos += 10
+        if peer == 0 or count > 4096 or count > data.len() - pos { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        messages.push(UdpMessage { peer: peer, data: data[pos..pos + count].copy() })
+        pos += count
+    }
+    return messages
+}
+
+/// Queues a datagram to a peer of this listener. A peer can expire before delivery.
+pub fn udp_reply<C: TickCtx>(c: C, op: AsyncOp, peer: u64, data: List<u8>) ! AbiError {
+    if peer == 0 or data.len() > 4096 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    var payload = List<u8>()
+    for i in 0u64..8 { payload.push(u8.wrap(peer >> (56 - 8 * i))) }
+    payload.extend(data)
+    try send_bytes(c, op, payload)
 }
 
 /// Sends bytes on an open socket.

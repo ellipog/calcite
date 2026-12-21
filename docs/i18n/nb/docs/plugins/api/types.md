@@ -79,6 +79,27 @@ Vanillas høydekarttyper.
 | `motion_blocking` | 4 | Høyeste blokk som hindrer bevegelse eller inneholder væske. |
 | `motion_blocking_no_leaves` | 5 | Som `motion_blocking`, men uten løv. |
 
+### BlockMirror
+
+Retningen et utvalg blokker speilvendes i før det roteres.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Ingen speilvending. |
+| `left_right` | 1 | Snu Z-aksen slik at nord og sør bytter plass. |
+| `front_back` | 2 | Snu X-aksen slik at øst og vest bytter plass. |
+
+### BlockRotation
+
+Rotasjonen rundt Y-aksen sett ovenfra.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Ingen rotasjon. |
+| `clockwise_90` | 1 | Roter 90° med klokken, fra nord til øst. |
+| `clockwise_180` | 2 | Roter 180°. |
+| `counterclockwise_90` | 3 | Roter 90° mot klokken, fra nord til vest. |
+
 ### BlockUpdate
 
 Hvordan en blokkendring utføres, med samme flagg som vanillas `setBlock`. Vanlig verdi er `neighbors` pluss `clients`. Et sett med bitflagg.
@@ -250,6 +271,7 @@ Retningsverdier pakket i `(target >> 8) & 0xFF` for `CallKind.frame`-kall.
 | `serverbound` | 0 | Fra klienten til serveren. |
 | `clientbound` | 1 | Fra serveren til klienten. |
 | `closed` | 2 | Tilkoblingen ble lukket. Kallet er skrivebeskyttet; endrende net-kall returnerer `wrong_phase`. |
+| `accepted` | 3 | Godkjent innlogging før konfigurasjon eller venting på bekreftelse. Pakke-ID er null. Inndata er den endelige profilen i NBT med `name`, `uuid` (IntArray) og eventuelle `properties`. Send innloggingssvaret med `frame_emit` i retningen `clientbound`; `serverbound` med `frame_emit`, `packet_cancel`, `packet_replace`, `frame_replace`, `connection_protocol_set`, `registry_remap_fallback`, `async_http` og `async_sql` returnerer `wrong_phase`. |
 
 ### CallKind
 
@@ -271,7 +293,7 @@ Hvorfor hosten kaller pluginens `calcite_v1_on_call`. Les eventuelle inndata med
 | `callback` | 11 | En callback for en egendefinert blokk eller entitetstype fra listen `callbacks`. Den kalles på pluginen som registrerte typen. Målet er handlet til typens registeroppføring. Inndataene er callbackens bit, en `BlockCallback` eller `EntityCallback` som en u32 i little-endian-format, etterfulgt av posten som callbacken angir. Callbacken kjører på tick-tråden i blokkens eller entitetens region og bruker tick-budsjettet. `use`, `break` og `interact` kjører når spilleren utfører handlingen. En entitets `tick` kjører når turen avsluttes. En blokks `neighbor`, `place`, `tick` og `random_tick` kjører i utløsningsrekkefølge ved slutten av steget som utløste dem. Callbacken kan lese blokker i sin region med `block_get`, `blocks_read` og `world_top_y`. Svaret kan være tomt. For `use` og `interact` kan det også være én byte med verdien 1 når pluginen har håndtert handlingen og malens egen kode skal hoppes over. For `neighbor`, `tick`, `random_tick` og `place` kan det være en forsinkelse på 1–72 000 tick som en u32 i little-endian-format. Det planlegger en tick på blokkens posisjon hvis blokken fortsatt har samme tilstand. Andre svar regnes som feil. Et mislykket kall gjør ingenting mer. |
 | `dialog` | 12 | Spillerens første gyldige svar på en virtuell dialog sendes bare til eieren og belastes klientbudsjettet. Målet er det virtuelle objektets handle. Inndataene er en NBT-compound med player (spillerhandle som Long), button (Int, fra 0) og fields (compound med Strings du ikke kan stole på). Returverdien er en statuskode og inneholder ingen pakke. |
 | `service_undo` | 13 | Et tjenestekall som hadde bedt om varsling, ble angret. Varselet leveres etter det ytterste kallet i tjenestekallets kontekst med opprinnelig tjenestehandle og inndata. |
-| `frame` | 14 | En rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`, eller et varsel om at den ble lukket. `target` pakker protokolltilstand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 mot server, 1 mot klient, 2 lukket) og pakke-ID på linjen (`target >> 16`, eller 0 ved lukking). Inndata (`packet_read` eller `invocation_input`) er pakkekroppen uten lengde og ID (tom ved lukking). Bruk `packet_cancel` for å droppe, `packet_replace` for å bytte kropp med samme ID, `frame_replace` for å bytte både ID og kropp, og `frame_emit` for å sende ekstra rammer i begge retninger. Ved `closed` er kallet skrivebeskyttet. Hvis et `frame`-kall feiler, feiler Calcite lukket og kobler fra klienten. |
+| `frame` | 14 | En rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`, eller et varsel om lukking eller godkjent innlogging. `target` pakker protokolltilstand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 mot server, 1 mot klient, 2 lukket, 3 godkjent) og pakke-ID på linjen (`target >> 16`, eller 0 ved `closed` og `accepted`). Inndata (`packet_read` eller `invocation_input`) er pakkekroppen uten lengde og ID, tom ved `closed`, eller den endelige NBT-profilen ved `accepted`. Bruk `packet_cancel` for å droppe, `packet_replace` for å bytte kropp med samme ID, `frame_replace` for å bytte både ID og kropp, og `frame_emit` for å sende ekstra rammer i begge retninger (bare `clientbound` ved `accepted`). Ved `closed` er kallet skrivebeskyttet. Hvis et `frame`-kall feiler, feiler Calcite lukket og kobler fra klienten. |
 
 ### TranslateFlag
 
@@ -280,6 +302,8 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
 | `own_login` | 1 | Pluginen styrer innloggingsutvekslingen i stedet for Calcites 26.4.1 X25519-flyt. Calcite sender alle innkommende login-rammer til `frame`-kall og venter på `connection_login_complete` eller `connection_disconnect`. |
+| `connection_heap` | 2 | Bare for det native Calx-SDK-et. `calcite.abi.connection_frame` lagrer tilstand i en egen heap per tilkobling (begrenset til 256 aktive tilkoblingsheaper på hele serveren) med samme grense som pluginens heap. Den frigjøres ved lukking, feil eller avlasting. Andre kjøremiljøer returnerer unsupported. |
+| `notify_accepted` | 4 | Krever `own_login`. Be om én `accepted`-melding etter alle adgangskontroller, også venting på en tidligere tilkobling. Ingen melding ved avslag. |
 
 ### BlockCallback
 
@@ -972,3 +996,13 @@ Spillerens matnivå og metning. 8 byte, justert til 4 byte.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Matnivå fra 0 til 20. |
 | `saturation` | `f32` | 4 | Metning fra 0 til og med matnivået. |
+
+### ExperienceStatus
+
+Spillerens erfaring ved starten av tilbakekallet. 12 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | Nåværende nivå. |
+| `progress` | `f32` | 4 | Andelen av erfaringsmåleren som er fylt på vei mot neste nivå. |
+| `total` | `i32` | 8 | Den lagrede telleren `XpTotal`, uavhengig av nivå og fremdrift. |

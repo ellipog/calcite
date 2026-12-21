@@ -1,0 +1,615 @@
+module test.cal_2549
+
+// CAL-2549: a split tick keeps the CAL-2305 seal with plugins loaded whose code can't run in a
+// level's entity tick. The host's check passes a plugin that hears only chat, trusted or not, and
+// fails one that hears entity deaths, claims a mob's AI, or has a custom entity type or block with
+// callbacks, or where an entity order or block write waits. On a server split between two players
+// 720 blocks apart, the chat plugin, which reads the player's row as it hears them, leaves both
+// owners sealed, and the run sends the same raw play bytes and keeps the same entity state as one
+// with CALCITE_FREEZE_ALL set. With a plugin hearing entity deaths too, nothing is sealed until
+// a fault disables it; reloading that plugin to a version hearing only chat seals both again, and
+// back to one hearing deaths seals neither.
+//
+// CAL-2588: a custom item whose defaults may widen a mob's reach past what the cut reads keeps
+// the seal off, whatever becomes of its plugin, and one whose defaults don't leaves it on. The
+// registry's check passes each default a mob's turn reads within vanilla's bounds and fails each
+// that teleports, gives Speed past II, moves speed or follow range, enchants or reaches past its
+// codec, in a stack nested in the defaults too and in an item a reload appends. Live, a plugin
+// with a plain custom item leaves both owners sealed, and one with an item whose death
+// protection teleports seals neither, before and after a fault disables it.
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM}
+import plugin.bundle.{native_ext}
+import plugin.host.{BlockWrite, EntityAction, EntityOrder}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.registries.{PluginRegistries}
+import protocol.chat.{LastSeenUpdate, ServerboundChat}
+import protocol.state.{State}
+import registry.registries.{Registries, builtin_registries}
+import server.regions.{Owners}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, make_dir_all, remove_dir_all, rename, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, new_server, packet, stopped, with_registries}
+import test.support.plugin_fixture.{build_plugin, plugin_host, run_child}
+import world.blocks.{STATE_COUNT}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Hears chat, reading the speaker's row as it does.
+const CHAT: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, str_field}
+
+@plugin(id: "sealchat")
+pub struct SealChat { heard: Heard }
+
+@on("player_chat")
+pub fn heard(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let ok(some(message)) = str_field(e.fields, ["message"]) else return
+    _ = try ctx.player_entity(p)
+    try ctx.log(LOG_LEVEL_INFO, "heard {message}")
+}
+"#
+
+// Hears chat, failing at "fault" and logging the rest; @FIELDS@ and @DEATHS@ make it hear entity
+// deaths too.
+const DEATH: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, str_field}
+
+@plugin(id: "sealdeath")
+pub struct SealDeath { chat: Chat@FIELDS@ }
+
+@on("player_chat")
+pub fn chat(ctx: RegionCtx, e: Event) ! AbiError {
+    let ok(some(message)) = str_field(e.fields, ["message"]) else return
+    if message == "fault" { fail AbiError { code: -9 } }
+    try ctx.log(LOG_LEVEL_INFO, "read {message}")
+}
+@DEATHS@
+"#
+
+const DEATHS: str = #"
+@on("entity_death")
+pub fn died(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "died")
+}
+"#
+
+// Claims the zombie's AI, answering nothing.
+const AI: str = #"
+import calcite.abi
+import calcite.{PROVIDER_MOB_AI, PROVIDER_MODE_WRAP}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, "minecraft:zombie", PROVIDER_MODE_WRAP, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return -1
+}
+"#
+
+// Registers its custom item, @ITEM@, as it loads, and hears chat, failing at "fault" (CAL-2588).
+const ITEM: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Part, str_field}
+import std.nbt.{encode_any, parse_snbt}
+
+@plugin(id: "@ID@")
+pub struct SealItem { content: Content, chat: Chat }
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var definition = List<u8>()
+        encode_any(parse_snbt(String("@ITEM@"))!, mut definition)
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("probe"), definition)
+    }
+}
+
+@on("player_chat")
+pub fn chat(ctx: RegionCtx, e: Event) ! AbiError {
+    let ok(some(message)) = str_field(e.fields, ["message"]) else return
+    if message == "fault" { fail AbiError { code: -9 } }
+    try ctx.log(LOG_LEVEL_INFO, "item read {message}")
+}
+"#
+
+// A custom item shown as a stick, with a rarity of its own.
+const PLAIN_ITEM: str = #"\{base:'minecraft:stick',components:\{'minecraft:rarity':'epic'\}\}"#
+
+// A custom totem whose death protection teleports its holder at random.
+const FAR_ITEM: str = #"\{base:'minecraft:totem_of_undying',components:\{'minecraft:death_protection':\{death_effects:[\{type:'minecraft:teleport_randomly',diameter:4096.0f\}]\}\}\}"#
+
+fn death_source(deaths: bool) -> String {
+    let fields = if deaths { ", died: Died" } else { "" }
+    let handlers = if deaths { DEATHS } else { "" }
+    return String(DEATH).replace("@FIELDS@", fields).replace("@DEATHS@", handlers)
+}
+
+// The plugin `id` with the custom item `item`, granted `registries`, in `dir`.
+fn build_item(dir: String, id: str, item: str) {
+    check(build_plugin(dir.copy(), id, String(ITEM).replace("@ID@", id).replace("@ITEM@", item), "\"events\", \"registries\""), String("the CAL-2588 fixtures need calx"))
+    write_text(join(dir, "plugins/capabilities.toml"), "[plugins.{id}]\ngrant = [\"registries\"]\n")!
+}
+
+// Each case's folder under `fx`, holding the `plugins` folder it loads.
+fn build_fixtures(fx: String) {
+    let events = "\"events\""
+    check(build_plugin(join(fx.copy(), "chat"), "sealchat", String(CHAT), events), String("the CAL-2549 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "death"), "sealdeath", death_source(true), events), String("the CAL-2549 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "chat_only_death"), "sealdeath", death_source(false), events), String("the CAL-2549 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "ai"), "sealai", String(AI), "\"providers\""), String("the CAL-2549 fixtures need calx"))
+    write_text(join(fx.copy(), "ai/plugins/capabilities.toml"), "[plugins.sealai]\ngrant = [\"providers\"]\n")!
+    build_item(join(fx.copy(), "plain_item"), "sealplain", PLAIN_ITEM)
+    build_item(join(fx, "far_item"), "sealfar", FAR_ITEM)
+}
+
+// A definition, from SNBT, in network form.
+fn def(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    parse(String(snbt))!.write_any(mut out)!
+    return out
+}
+
+fn registered(r: mut PluginRegistries, plugin: u32, registry: u32, name: str, snbt: str) {
+    let (status, _) = r.register(plugin, "sealtest", registry, String(name), def(snbt))
+    check(status == 0, "registering {name}: {r.last_error}")
+}
+
+fn custom_registries() -> PluginRegistries {
+    return PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, STATE_COUNT)
+}
+
+// Whether the server may call a custom entry back: an entity type's or a block's callbacks
+// count, as does a block entity type that ticks; entries without them don't.
+fn check_calls_back() {
+    var r = custom_registries()
+    registered(mut r, 2, REGISTRY_ENTITY_TYPE, "quiet", "\{width: 1.0f, height: 1.0f\}")
+    registered(mut r, 2, REGISTRY_BLOCK, "plain", "\{\}")
+    registered(mut r, 2, REGISTRY_BLOCK_ENTITY_TYPE, "still", "\{blocks: [\"sealtest:plain\"]\}")
+    check(not r.calls_back(), String("an entry without callbacks called back"))
+    var ticking = r.copy()
+    registered(mut ticking, 2, REGISTRY_BLOCK_ENTITY_TYPE, "spinner", "\{blocks: [\"sealtest:plain\"], ticks: 1b\}")
+    check(ticking.calls_back(), String("a block entity type that ticks didn't call back"))
+    var entity = r.copy()
+    registered(mut entity, 0, REGISTRY_ENTITY_TYPE, "ticker", "\{width: 1.0f, height: 1.0f, callbacks: [\"tick\"]\}")
+    check(entity.calls_back(), String("an entity type with a tick callback didn't call back"))
+    registered(mut r, 1, REGISTRY_BLOCK, "listener", "\{callbacks: [\"neighbor\"]\}")
+    check(r.calls_back(), String("a block with a neighbor callback didn't call back"))
+}
+
+// Whether a custom item defined as `snbt`, registered for a plugin that isn't loaded, keeps the
+// seal off (CAL-2588).
+fn far_item(snbt: str) -> bool {
+    var r = custom_registries()
+    registered(mut r, 7, REGISTRY_ITEM, "probe", snbt)
+    return r.items_reach_far()
+}
+
+// Custom items whose defaults a mob's turn reads within vanilla's bounds, or not at all.
+const SEALED_ITEMS: [str; 16] = [
+    #"{}"#,
+    #"{components: {'minecraft:rarity': 'epic'}}"#,
+    #"{components: {'minecraft:attribute_modifiers': [{type: 'minecraft:attack_damage', id: 'sealtest:a', amount: 9.0d, operation: 'add_value', slot: 'mainhand'}, {type: 'max_health', id: 'sealtest:b', amount: 4.0d, operation: 'add_value'}, {type: 'minecraft:knockback_resistance', id: 'sealtest:c', amount: 1.0d, operation: 'add_value'}]}}"#,
+    #"{components: {death_protection: {death_effects: [{type: 'minecraft:clear_all_effects'}, {type: 'minecraft:apply_effects', effects: [{id: 'minecraft:regeneration', amplifier: 9b, duration: 900}, {id: 'minecraft:speed', amplifier: 1b, duration: 100}]}]}}}"#,
+    #"{components: {'minecraft:consumable': {on_consume_effects: [{type: 'apply_effects', effects: [{id: 'speed', amplifier: 1b}, {id: 'minecraft:slowness', amplifier: 4b}]}, {type: 'minecraft:play_sound', sound: 'minecraft:entity.generic.eat'}]}}}"#,
+    #"{components: {consumable: {on_consume_effects: [{type: 'sealtest:teleport_randomly'}]}}}"#,
+    #"{components: {'minecraft:potion_contents': {potion: 'minecraft:strong_swiftness', custom_effects: [{id: 'minecraft:speed', amplifier: 1b, duration: 200}, {id: 'minecraft:jump_boost', amplifier: 9b}]}}}"#,
+    #"{components: {potion_contents: 'minecraft:strong_swiftness'}}"#,
+    #"{components: {potion_contents: {custom_effects: [{id: 'speed', amplifier: 256}]}}}"#,
+    #"{components: {enchantments: {}}}"#,
+    #"{components: {attack_range: {min_reach: 2.0f, max_reach: 4.5f, hitbox_margin: 0.125f, mob_factor: 0.5f}, kinetic_weapon: {delay_ticks: 15}}}"#,
+    #"{components: {attack_range: {min_reach: 64.0f, max_reach: 64.0f, min_creative_reach: 0.0f, max_creative_reach: 64.0f, hitbox_margin: 1.0f, mob_factor: 2.0f}}}"#,
+    #"{components: {attack_range: {max_reach: 'far', mob_factor: 'x'}}}"#,
+    #"{components: {mob_visibility: {targeting_entity_types: 'minecraft:zombie', visibility: 10.0f}, equippable: {slot: 'head'}}}"#,
+    #"{components: {use_remainder: {id: 'minecraft:glass_bottle', count: 1}, container: [{slot: 0, item: {id: 'minecraft:stick', count: 1, components: {'minecraft:rarity': 'rare'}}}]}}"#,
+    #"{components: {'minecraft:custom_data': {speed: 99b}, food: {nutrition: 4, saturation: 1.0f}}}"#,
+]
+
+// Custom items whose defaults may widen a mob's reach past what the cut reads.
+const FAR_ITEMS: [str; 27] = [
+    #"{components: {'minecraft:death_protection': {death_effects: [{type: 'minecraft:teleport_randomly', diameter: 0.5f}]}}}"#,
+    #"{components: {death_protection: {death_effects: [{type: 'teleport_randomly'}]}}}"#,
+    #"{components: {death_protection: {death_effects: [{type: 'apply_effects', effects: [{id: 'minecraft:speed', amplifier: 2b}]}]}}}"#,
+    #"{components: {death_protection: {death_effects: [{type: 'minecraft:apply_effects', effects: [{id: 'speed', amplifier: 0b, duration: 20, hidden_effect: {amplifier: 1b, duration: 200, hidden_effect: {amplifier: 2b, duration: 400}}}]}]}}}"#,
+    #"{components: {consumable: {on_consume_effects: [{type: 'minecraft:apply_effects', effects: [{id: 'minecraft:speed', amplifier: -1b}]}]}}}"#,
+    #"{components: {'minecraft:consumable': {on_consume_effects: [{type: 'minecraft:teleport_randomly', diameter: 100000.0f}]}}}"#,
+    #"{components: {consumable: {on_consume_effects: [{type: 'apply_effects', effects: [{id: 'speed', amplifier: 2}]}]}}}"#,
+    #"{components: {consumable: {on_consume_effects: [{type: 'apply_effects', effects: [{id: 'minecraft:speed', amplifier: 0b, hidden_effect: {amplifier: 3b}}]}]}}}"#,
+    #"{components: {'minecraft:potion_contents': {custom_effects: [{id: 'minecraft:speed', amplifier: 2b, duration: 200}]}}}"#,
+    #"{components: {potion_contents: {potion: 'minecraft:water', custom_effects: [{id: 'speed', amplifier: 1b, hidden_effect: {amplifier: 5b}}]}}}"#,
+    #"{components: {potion_contents: {custom_effects: [{id: 'speed', amplifier: -126b}]}}}"#,
+    #"{components: {potion_contents: {custom_effects: [{id: 'speed', amplifier: 258}]}}}"#,
+    #"{components: {attribute_modifiers: [{type: 'minecraft:movement_speed', id: 'sealtest:fast', amount: 10.0d, operation: 'add_value'}]}}"#,
+    #"{components: {attribute_modifiers: [{type: 'minecraft:max_health', id: 'sealtest:hp', amount: 4.0d, operation: 'add_value'}, {type: 'flying_speed', id: 'sealtest:fly', amount: 1.0d, operation: 'add_multiplied_total'}]}}"#,
+    #"{components: {'minecraft:attribute_modifiers': [{type: 'minecraft:follow_range', id: 'sealtest:far', amount: 1.0d, operation: 'add_value', slot: 'head'}]}}"#,
+    #"{components: {attribute_modifiers: {modifiers: []}}}"#,
+    #"{components: {'minecraft:enchantments': {'minecraft:knockback': 5}}}"#,
+    #"{components: {enchantments: []}}"#,
+    #"{components: {attack_range: {max_reach: 1000.0f}}}"#,
+    #"{components: {attack_range: {max_reach: -20.0f, mob_factor: -50.0f}}}"#,
+    #"{components: {'minecraft:attack_range': {hitbox_margin: 2.0f}}}"#,
+    #"{components: {attack_range: {min_reach: 65.0f}}}"#,
+    #"{components: {attack_range: {min_creative_reach: -0.5f}}}"#,
+    #"{components: {attack_range: {max_creative_reach: 64.5f}}}"#,
+    #"{components: {use_remainder: {id: 'minecraft:totem_of_undying', count: 1, components: {'minecraft:death_protection': {death_effects: [{type: 'minecraft:teleport_randomly'}]}}}}}"#,
+    #"{components: {container: [{slot: 0, item: {id: 'minecraft:potion', count: 1, components: {potion_contents: {custom_effects: [{id: 'speed', amplifier: 9b}]}}}}]}}"#,
+    #"{components: {use_remainder: {id: 'minecraft:bowl', components: {use_remainder: {id: 'minecraft:iron_boots', components: {attribute_modifiers: [{type: 'movement_speed', id: 'sealtest:boots', amount: 1.0d, operation: 'add_value'}]}}}}}}"#,
+]
+
+// Whether each custom item's defaults keep the seal off as a mob's turn may read them, case by
+// case, and whatever registry the far one sits beside (CAL-2588).
+fn check_far_items() {
+    for s in SEALED_ITEMS {
+        check(not far_item(s), "a custom item kept the seal off: {s}")
+    }
+    for s in FAR_ITEMS {
+        check(far_item(s), "a custom item left the seal on: {s}")
+    }
+    var r = custom_registries()
+    registered(mut r, 2, REGISTRY_ITEM, "plain", SEALED_ITEMS[1])
+    registered(mut r, 2, REGISTRY_BLOCK, "plain_block", "\{\}")
+    check(not r.items_reach_far() and not r.calls_back(), String("a plain custom item and block kept the seal off"))
+    var far = r.copy()
+    registered(mut far, 2, REGISTRY_ITEM, "totem", FAR_ITEMS[0])
+    registered(mut far, 2, REGISTRY_ITEM, "plainer", SEALED_ITEMS[0])
+    check(far.items_reach_far() and not r.items_reach_far(), String("a far custom item among plain ones left the seal on, or reached the registry it was copied from"))
+    // A definition that doesn't register adds nothing.
+    let (status, _) = r.register(2, "sealtest", REGISTRY_ITEM, String("broken"), def(#"{max_stack: 0, components: {death_protection: {death_effects: [{type: 'teleport_randomly'}]}}}"#))
+    check(status != 0 and not r.items_reach_far(), String("a refused custom item kept the seal off"))
+    // Nor does one refused for its base, which only a modded client may go without, or its cost.
+    var left: usize = 1048576
+    let (baseless, _) = r.register_budgeted(2, String("sealtest"), REGISTRY_ITEM, String("baseless"), def(FAR_ITEMS[0]), mut left, none, modded: false)
+    var spent: usize = 0
+    let (costly, _) = r.register_budgeted(2, String("sealtest"), REGISTRY_ITEM, String("costly"), def(FAR_ITEMS[0]), mut spent, none)
+    check(baseless != 0 and costly != 0 and not r.items_reach_far(), String("a custom item refused for its base or its cost kept the seal off"))
+}
+
+// A reload appending a far custom item keeps the seal off from then on; one only declaring its
+// items again, or failing, doesn't (CAL-2588).
+fn check_far_reload() {
+    var r = custom_registries()
+    registered(mut r, 2, REGISTRY_ITEM, "plain", SEALED_ITEMS[1])
+    r.freeze()
+    var again = r.copy()
+    again.check_reload(append: true)
+    registered(mut again, 2, REGISTRY_ITEM, "plain", SEALED_ITEMS[1])
+    check(again.reload_matches(2) and not again.finish_reload() and not again.items_reach_far(), String("a reload declaring a plain item again kept the seal off"))
+    // An item's defaults stay as it was first declared, so a reload can't make a plain one far.
+    var changed = r.copy()
+    changed.check_reload(append: true)
+    let (redefined, _) = changed.register(2, "sealtest", REGISTRY_ITEM, String("plain"), def(FAR_ITEMS[0]))
+    check(redefined != 0 and not changed.items_reach_far(), String("a reload gave a plain custom item far defaults"))
+    var appended = r.copy()
+    appended.check_reload(append: true)
+    registered(mut appended, 2, REGISTRY_ITEM, "plain", SEALED_ITEMS[1])
+    registered(mut appended, 2, REGISTRY_ITEM, "totem", FAR_ITEMS[0])
+    check(appended.reload_matches(2) and appended.finish_reload(), String("the reload never appended the far item"))
+    check(appended.items_reach_far() and not r.items_reach_far(), String("a reload appending a far custom item left the seal on, or reached the registry it was copied from"))
+    var refused = r.copy()
+    refused.check_reload()
+    let (status, _) = refused.register(2, "sealtest", REGISTRY_ITEM, String("totem"), def(FAR_ITEMS[0]))
+    check(status != 0 and not refused.items_reach_far(), String("a reload that may not append took a far custom item"))
+}
+
+// The host's own check, case by case.
+fn check_hosts(fx: String) {
+    var chat = plugin_host(join(fx.copy(), "chat"), [])
+    check(not chat.blocks_entity_seal(), String("a plugin hearing only chat kept the seal off"))
+    chat.block_writes.push(BlockWrite { world: 0, x: 0, y: -60, z: 0, state: 1, flags: 3 })
+    check(chat.blocks_entity_seal(), String("a block write waiting left the seal on"))
+    chat.block_writes.clear()
+    chat.entity_orders.push(EntityOrder { world: 0, region: 0, owners: Shared(Owners()), target: 1, action: EntityAction.Remove })
+    check(chat.blocks_entity_seal(), String("an entity order waiting left the seal on"))
+    chat.entity_orders.clear()
+    check(not chat.blocks_entity_seal(), String("the seal stayed off once nothing waited"))
+    // The chat plugin, number 0, with a custom entity type that ticks.
+    var custom = custom_registries()
+    registered(mut custom, 0, REGISTRY_ENTITY_TYPE, "quiet", "\{width: 1.0f, height: 1.0f\}")
+    chat.bindings.custom = Shared(custom.copy())
+    check(not chat.blocks_entity_seal(), String("a custom entity type without callbacks kept the seal off"))
+    var ticker = custom.copy()
+    registered(mut ticker, 0, REGISTRY_ENTITY_TYPE, "ticker", "\{width: 1.0f, height: 1.0f, callbacks: [\"tick\"]\}")
+    chat.bindings.custom = Shared(ticker)
+    check(chat.blocks_entity_seal(), String("a custom entity type with a tick callback left the seal on"))
+    // The server calls a custom block back whatever became of its plugin, here one not loaded.
+    registered(mut custom, 7, REGISTRY_BLOCK, "listener", "\{callbacks: [\"neighbor\"]\}")
+    chat.bindings.custom = Shared(custom)
+    check(chat.blocks_entity_seal(), String("a custom block with callbacks, its plugin gone, left the seal on"))
+    // A custom item's stacks keep its defaults whatever became of its plugin: here the chat
+    // plugin's, then disabled, and one not loaded (CAL-2588).
+    var items = custom_registries()
+    registered(mut items, 0, REGISTRY_ITEM, "plain", SEALED_ITEMS[1])
+    chat.bindings.custom = Shared(items.copy())
+    check(not chat.blocks_entity_seal(), String("a plain custom item kept the seal off"))
+    var teleporting = items.copy()
+    registered(mut teleporting, 0, REGISTRY_ITEM, "totem", FAR_ITEMS[0])
+    chat.bindings.custom = Shared(teleporting)
+    check(chat.blocks_entity_seal(), String("a custom item whose death protection teleports left the seal on"))
+    chat.plugins[0].enabled = false
+    check(chat.blocks_entity_seal(), String("a custom item whose death protection teleports, its plugin disabled, left the seal on"))
+    registered(mut items, 7, REGISTRY_ITEM, "boots", FAR_ITEMS[12])
+    chat.bindings.custom = Shared(items)
+    check(chat.blocks_entity_seal(), String("a custom item moving speed, its plugin gone, left the seal on"))
+
+    let death = plugin_host(join(fx.copy(), "death"), [])
+    check(death.blocks_entity_seal(), String("a plugin hearing entity deaths left the seal on"))
+    let only_chat = plugin_host(join(fx.copy(), "chat_only_death"), [])
+    check(not only_chat.blocks_entity_seal(), String("a plugin hearing only chat, failing at one word, kept the seal off"))
+    let ai = plugin_host(join(fx.copy(), "ai"), [])
+    check(ai.has_mob_ai() and ai.blocks_entity_seal(), String("a plugin claiming the zombie's AI left the seal on"))
+    // Trust lets a plugin's calls reach no further, nor its code reach the host outside them.
+    copy_dir_all(join(fx.copy(), "chat/plugins"), join(fx.copy(), "trusted/plugins"))!
+    let trusted = plugin_host(join(fx, "trusted"), ["sealchat"])
+    check(not trusted.blocks_entity_seal(), String("a trusted plugin hearing only chat kept the seal off"))
+}
+
+// The case folder `name` under `fx`, holding the plugins of the cases `from`.
+fn case_of(fx: String, name: str, from: List<str>) -> String {
+    let dir = join(fx.copy(), String(name))
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for f in from {
+        copy_dir_all(join(join(fx.copy(), String(f)), "plugins"), plugins.copy())!
+    }
+    return dir
+}
+
+struct Ids {
+    west_at: usize
+    east_at: usize
+    west: i32
+    east: i32
+}
+
+// A host over the plugins in `dir` as a server boots them, against vanilla's registries, with
+// their custom items, each plugin disabled by one fault (CAL-2588).
+fn item_host(dir: String, v: Vanilla) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: List<String>(), fault_limit: 1, replays: false, carried: none }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.boot(settings, [], some(v.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(id, _) = n { panic("{id} was refused") }
+    }
+    return host
+}
+
+// Two creative players 720 blocks apart at night, each with quiet mobs by them, the plugins in
+// `dir` loaded, each disabled by one fault, as CAL-2305's quiet phase has them; with `items`,
+// booted with their custom items, which the server's registries have.
+fn split(v: Vanilla, rsa: RsaKey, dir: String, name: str, freeze_all: bool, items: bool = false) -> (Rig, Ids) {
+    let host = if items { item_host(dir, v) } else { plugin_host(dir, [], fault_limit: 1) }
+    let net = Net.new()!
+    let folder = "{WORLDS}/cal2549-{name}"
+    var server = if items {
+        let extended = host.bindings.custom.value.with_items(v.registries.copy())!
+        new_server(with_registries(v, extended.value.copy()), net, rsa, folder)
+    } else {
+        new_server(v, net, rsa, folder)
+    }
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    let west_at = rig.join("West", some(100))
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    let ids = Ids { west_at: west_at, east_at: east_at, west: rig.clients[west_at].id, east: rig.clients[east_at].id }
+    rig.server.set_mob_skips(freeze_all, false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    for c in ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6", "summon sheep 726 -60 2"] {
+        rig.console(String(c))
+    }
+    return (rig, ids)
+}
+
+// `n` ticks, each marked by whether the owners the West and East players are homed in were sealed:
+// "W" or "-", then "E" or "-".
+fn marks(rig: mut Rig, ids: Ids, n: i32) -> List<String> {
+    var out = List<String>()
+    for _ in 0..n {
+        rig.tick_n(1)
+        let w = if rig.server.mob_home_sealed(0, ids.west) { "W" } else { "-" }
+        let e = if rig.server.mob_home_sealed(0, ids.east) { "E" } else { "-" }
+        out.push("{w}{e}")
+    }
+    return out
+}
+
+fn every(got: List<String>, want: str, what: str) {
+    for m in got {
+        check(m == want, "{what}: {got}, want {want} each tick")
+    }
+}
+
+fn say(rig: mut Rig, client: usize, message: str) {
+    rig.send(client, packet(ServerboundChat { message: String(message), time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+}
+
+fn enabled(rig: Rig, id: str) -> bool {
+    for p in rig.server.driver.value!.host.plugins {
+        if p.manifest.id == id { return p.enabled }
+    }
+    panic("no plugin {id}")
+}
+
+// Whether a plugin logged `line` since the last look, as the host noted it.
+fn logged(rig: mut Rig, line: str) -> bool {
+    var found = false
+    if let d = mut rig.server.driver.value {
+        for notice in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = notice {
+                if text.contains(line) { found = true }
+            }
+        }
+    }
+    return found
+}
+
+struct Quiet {
+    marks: List<String>
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+}
+
+// The chat plugin loaded, West saying hello, eight ticks.
+fn quiet(v: Vanilla, rsa: RsaKey, dir: String, freeze_all: bool) -> Quiet {
+    let (made, ids) = split(v, rsa, dir, if freeze_all { "quiet-freeze" } else { "quiet" }, freeze_all)
+    var rig = made
+    say(mut rig, ids.west_at, "hello")
+    let got = marks(mut rig, ids, 8)
+    check(logged(mut rig, "heard hello"), String("the chat plugin never heard West"))
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2549 test never split into two mob waves"))
+    let state = "{answer(mut rig, String("data get entity @e[tag=w_pig,limit=1] Pos"))}\n{answer(mut rig, String("data get entity @e[tag=e_pig,limit=1] Pos"))}"
+    let skips = rig.server.mob_skips(0).0
+    let west = rig.clients[ids.west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let east = rig.clients[ids.east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Quiet { marks: got, west: west, east: east, state: state, skips: skips }
+}
+
+// The chat plugin and one hearing entity deaths, till West's "fault" disables the latter.
+fn faulted(v: Vanilla, rsa: RsaKey, dir: String) {
+    let (made, ids) = split(v, rsa, dir, "fault", false)
+    var rig = made
+    every(marks(mut rig, ids, 4), "--", "a plugin hearing entity deaths")
+    say(mut rig, ids.west_at, "fault")
+    rig.tick_n(2)
+    check(not enabled(rig, "sealdeath") and enabled(rig, "sealchat"), String("West's \"fault\" didn't disable only the plugin hearing deaths"))
+    every(marks(mut rig, ids, 4), "WE", "the plugin hearing deaths disabled")
+    stopped(mut rig)
+}
+
+// The plugin `id` with a custom item, from `dir`: `far`, whose item's death protection teleports,
+// seals neither owner, before or after West's "fault" disables it, as stacks keep the item's
+// defaults; else both stay sealed (CAL-2588).
+fn with_item(v: Vanilla, rsa: RsaKey, dir: String, id: str, far: bool) {
+    let (made, ids) = split(v, rsa, dir, id, false, items: true)
+    var rig = made
+    let want = if far { "--" } else { "WE" }
+    every(marks(mut rig, ids, 4), want, "a plugin with a custom item")
+    say(mut rig, ids.west_at, "fault")
+    rig.tick_n(2)
+    check(not enabled(rig, id), "West's \"fault\" didn't disable {id}")
+    every(marks(mut rig, ids, 4), want, "a plugin with a custom item, disabled")
+    stopped(mut rig)
+}
+
+// `stage`'s plugin `id` in place of the one in `plugins`, the old library kept aside as
+// `<library>.old<n>`, its manifest at `version`.
+fn put(stage: String, plugins: String, id: str, version: str, n: mut u32) {
+    let library = join(plugins.copy(), "{id}.{native_ext()}")
+    if exists(library.copy()) {
+        n += 1
+        rename(library.copy(), "{library}.old{n}")!
+    }
+    copy(join(join(stage, "plugins"), "{id}.{native_ext()}"), library)!
+    write_text(join(plugins, "{id}.toml"), "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.0\"\ncapabilities = [\"events\"]\n")!
+}
+
+fn reload(rig: mut Rig, id: str) {
+    let reply = answer(mut rig, "calcite plugin reload {id}")
+    check(reply.contains("ready to reload"), "reload {id}: {reply}")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload of {id} never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+}
+
+// The plugin hearing entity deaths, reloaded to a version hearing only chat, then back.
+fn reloaded(v: Vanilla, rsa: RsaKey, fx: String, dir: String) {
+    let (made, ids) = split(v, rsa, dir.copy(), "reload", false)
+    var rig = made
+    let plugins = join(dir, "plugins")
+    var n = 0u32
+    every(marks(mut rig, ids, 4), "--", "a plugin hearing entity deaths")
+    put(join(fx.copy(), "chat_only_death"), plugins.copy(), "sealdeath", "1.1.0", mut n)
+    reload(mut rig, "sealdeath")
+    check(enabled(rig, "sealdeath"), String("the reload to 1.1.0 left sealdeath disabled"))
+    every(marks(mut rig, ids, 4), "WE", "the plugin reloaded to hear only chat")
+    put(join(fx, "death"), plugins, "sealdeath", "1.2.0", mut n)
+    reload(mut rig, "sealdeath")
+    every(marks(mut rig, ids, 4), "--", "the plugin reloaded to hear entity deaths again")
+    stopped(mut rig)
+}
+
+fn suite(fx: String) {
+    check_calls_back()
+    check_far_items()
+    check_far_reload()
+    check_hosts(fx.copy())
+    let v = load_vanilla_data()
+    let original = unsafe { workers() }
+    set_workers(1)
+    let rsa = RsaKey.generate(1024)
+    // A library maps once a path, so each server loads its own copy.
+    let sealed = quiet(v, rsa, case_of(fx.copy(), "quiet_case", ["chat"]), false)
+    let frozen = quiet(v, rsa, case_of(fx.copy(), "frozen_case", ["chat"]), true)
+    every(sealed.marks.copy(), "WE", "a plugin hearing only chat")
+    every(frozen.marks.copy(), "--", "CALCITE_FREEZE_ALL")
+    check(sealed.skips > 0u64 and frozen.skips == 0u64, "lent mobs keeping no cut copy: {sealed.skips} sealed, {frozen.skips} with CALCITE_FREEZE_ALL")
+    check(not sealed.west.is_empty() and not sealed.east.is_empty(), String("clients received no play packets"))
+    check(sealed.west == frozen.west, "the sealed run differed from CALCITE_FREEZE_ALL on West raw play packet bytes ({sealed.west.len()} vs {frozen.west.len()} packets)")
+    check(sealed.east == frozen.east, "the sealed run differed from CALCITE_FREEZE_ALL on East raw play packet bytes ({sealed.east.len()} vs {frozen.east.len()} packets)")
+    check(sealed.state == frozen.state, "the sealed run differed from CALCITE_FREEZE_ALL on entity state:\n{sealed.state}\n----\n{frozen.state}")
+    faulted(v, rsa, case_of(fx.copy(), "fault_case", ["chat", "death"]))
+    with_item(v, rsa, case_of(fx.copy(), "plain_item_case", ["plain_item"]), "sealplain", false)
+    with_item(v, rsa, case_of(fx.copy(), "far_item_case", ["far_item"]), "sealfar", true)
+    reloaded(v, rsa, fx.copy(), case_of(fx, "reload_case", ["death"]))
+    set_workers(original)
+    println("cal_2549: chat plugin kept both owners sealed ({sealed.skips} lent mobs kept no cut copy), West {sealed.west.len()} and East {sealed.east.len()} packets identical to CALCITE_FREEZE_ALL; entity deaths, mob AI, custom callbacks, far custom item defaults and waiting writes blocked the seal, trust and plain custom items didn't; fault and reload restored it, but not past a far custom item")
+}
+
+pub fn main() {
+    if let fx = variable("CALCITE_SEAL_DIR") {
+        suite(fx)
+        return
+    }
+    let dir = temp_dir()!
+    if let root = variable("CALCITE_SEAL_FIXTURES") {
+        copy_dir_all(root, join(dir.copy(), "fx"))!
+    } else {
+        build_fixtures(join(dir.copy(), "fx"))
+        if let root = variable("CALCITE_BUILD_SEAL_FIXTURES") {
+            copy_dir_all(join(dir.copy(), "fx"), root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    run_child("cal_2549", "CALCITE_SEAL_DIR", join(dir.copy(), "fx"), keep: true)
+    remove_dir_all(dir)!
+    println("ok")
+}

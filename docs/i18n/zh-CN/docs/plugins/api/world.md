@@ -415,3 +415,22 @@ int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int3
 | `z` | `i32` | 世界边界内的方块 Z 坐标。 |
 
 成功时返回 0。
+
+## world_restore
+
+将一组相关方块、掉落物和玩家物品栏槽位的有条件恢复加入队列。还需要 `action_audit` 并订阅 `world_restore_result`。下一个游戏刻开始时，服务器会把计划预期的每个方块、物品和槽位与世界逐一比较，然后要么全部更改，要么都不更改。计划会使某种物品比找到的更多时返回 `conflict`；计划格式错误或标志会让容器散落物品时返回 `bad_argument`；方块位于调用区域之外返回 `out_of_region`；单次调用超过 4,096 条或 1 MiB，或已有 256 个恢复在等待时返回 `budget_exceeded`；在 `block_set` 会返回 `wrong_phase` 的情况下同样返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.5 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 调用区域所在的世界。 |
+| `plan` | `bytes` | 以 NBT 复合标签表示的计划。详见世界与方块指南。 |
+
+结果： `i64`. 插件内的请求编号。只有 `world_restore_result` 能说明是否有任何更改。

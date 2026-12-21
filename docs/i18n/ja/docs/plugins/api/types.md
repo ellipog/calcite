@@ -79,6 +79,27 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `motion_blocking` | 4 | 移動を遮る、または流体を含む最も高いブロック。 |
 | `motion_blocking_no_leaves` | 5 | `motion_blocking` と同じだが、葉を除く。 |
 
+### BlockMirror
+
+選択したブロックを回転前に反転する方向。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `none` | 0 | 反転しない。 |
+| `left_right` | 1 | Z 軸の向きを反転し、北と南を入れ替えます。 |
+| `front_back` | 2 | X 軸の向きを反転し、東と西を入れ替えます。 |
+
+### BlockRotation
+
+上から見た Y 軸周りの回転。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `none` | 0 | 回転しない。 |
+| `clockwise_90` | 1 | 北から東へ時計回りに 90° 回転します。 |
+| `clockwise_180` | 2 | 180° 回転します。 |
+| `counterclockwise_90` | 3 | 北から西へ反時計回りに 90° 回転します。 |
+
 ### BlockUpdate
 
 ブロックの変更方法を、バニラの `setBlock` フラグで指定する。通常は `neighbors` と `clients` を併用する。 ビット集合です。
@@ -250,6 +271,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `serverbound` | 0 | クライアントからサーバーへ。 |
 | `clientbound` | 1 | サーバーからクライアントへ。 |
 | `closed` | 2 | 接続が切断されました。呼び出しは読み取り専用で、変更系の net 呼び出しは `wrong_phase` を返します。 |
+| `accepted` | 3 | 構成または確認待ちに移る前のログイン許可。パケットIDは0です。入力は `name`、`uuid` (IntArray)、任意の `properties` を含む確定済みの NBT プロフィールです。応答には `clientbound` の `frame_emit` を使います。`serverbound` の `frame_emit`、`packet_cancel`、`packet_replace`、`frame_replace`、`connection_protocol_set`、`registry_remap_fallback`、`async_http`、`async_sql` は `wrong_phase` を返します。 |
 
 ### CallKind
 
@@ -271,7 +293,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `callback` | 11 | `callbacks` で指定されたカスタムブロックまたはエンティティ型のコールバック。この型を登録したプラグインで呼ばれる。ターゲットは型のレジストリエントリのハンドル。入力は `BlockCallback` または `EntityCallback` のビットを表すリトルエンディアン u32 と、そのコールバックが指定するレイアウト。ブロックまたはエンティティのリージョン内で、ティックスレッド上でティックの予算内で動く。プレイヤーが操作したときに `use`、`break`、`interact`、エンティティのターン終了時に `tick`、きっかけとなる処理の終了時にブロックの `neighbor`、`place`、`tick`、`random_tick` を発生順に実行する。`block_get`、`blocks_read`、`world_top_y` でリージョン内のブロックを読める。応答は空でもよい。`use` と `interact` は 1 バイトを返せる。値が 1 ならプラグインが処理済みで、テンプレート自身の処理は走らない。`neighbor`、`tick`、`random_tick`、`place` は 1 から 72000 ティックまでの遅延をリトルエンディアン u32 で返せる。その位置のブロックが同じ状態のままならティックを予約する。それ以外の応答は失敗となり、以降は何もしない。 |
 | `dialog` | 12 | 仮想ダイアログに対するプレイヤーの最初の有効な回答は、所有するプラグインだけに送られ、クライアント予算内で処理されます。ターゲットは仮想オブジェクトのハンドルです。入力は `player` (プレイヤーハンドルを表す Long)、`button` (0 始まりの Int)、`fields` (信頼できない String を含むコンパウンド) を持つ NBT コンパウンドです。戻り値はパケットではなくステータスです。 |
 | `service_undo` | 13 | 通知を有効にしたサービス呼び出しが取り消されました。最外の呼び出しが終了した後、元の呼び出しのスコープで、元のサービスハンドルと入力を渡します。 |
-| `frame` | 14 | `connection_translate` でこのプラグインが取得した接続の生プロトコルフレーム、または切断通知。`target` にはプロトコル状態 (`target & 0xFF`)、`FrameDirection` (`(target >> 8) & 0xFF`: 0=サーバー向け、1=クライアント向け、2=切断)、パケットID (`target >> 16`、切断時は0) が入ります。入力 (`packet_read` または `invocation_input`) は長さとIDを除いたパケット本体です（切断時は空）。`packet_cancel` で破棄、`packet_replace` で同じIDのまま本体置換、`frame_replace` でIDと本体の両方置換、`frame_emit` で任意方向にフレームを追加送信できます。`closed` 呼び出しは読み取り専用です。`frame` 呼び出しが失敗した場合、Calcite はフェイルクローズでクライアントを切断します。 |
+| `frame` | 14 | `connection_translate` でこのプラグインが取得した接続の生プロトコルフレーム、または切断・ログイン許可の通知。`target` にはプロトコル状態 (`target & 0xFF`)、`FrameDirection` (`(target >> 8) & 0xFF`: 0=サーバー向け、1=クライアント向け、2=切断、3=許可)、パケットID (`target >> 16`、`closed` と `accepted` では0) が入ります。入力 (`packet_read` または `invocation_input`) は長さとIDを除いたパケット本体、`closed` では空、`accepted` では確定済みの NBT プロフィールです。`packet_cancel` で破棄、`packet_replace` で同じIDのまま本体置換、`frame_replace` でIDと本体の両方置換、`frame_emit` で任意方向にフレームを追加送信できます（`accepted` では `clientbound` のみ）。`closed` 呼び出しは読み取り専用です。`frame` 呼び出しが失敗した場合、Calcite はフェイルクローズでクライアントを切断します。 |
 
 ### TranslateFlag
 
@@ -280,6 +302,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
 | `own_login` | 1 | Calcite の 26.4.1 X25519 ログイン処理の代わりにプラグインがログイン通信全体を制御します。ログイン中の全受信フレームが `frame` 呼び出しに渡され、`connection_login_complete` または `connection_disconnect` を待ちます。 |
+| `connection_heap` | 2 | ネイティブ Calx SDK 専用。`calcite.abi.connection_frame` は接続ごとに専用ヒープで状態を保持します（サーバー全体で最大 256 接続ヒープまで）。上限はプラグインのヒープと同じで、切断、障害、アンロード時に解放します。他のランタイムでは unsupported を返します。 |
+| `notify_accepted` | 4 | `own_login` が必要です。重複接続の待機を含むすべての検査の後に `accepted` 通知を一度受け取ります。拒否時は通知されません。 |
 
 ### BlockCallback
 
@@ -972,3 +996,13 @@ Java の `UUID` と同じく、UUID を 2 つの半分で表したもの。 16 �
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | 0～20 の満腹度。 |
 | `saturation` | `f32` | 4 | 0 から満腹度までの隠し満腹度。 |
+
+### ExperienceStatus
+
+コールバック開始時のプレイヤーの経験値。 12 バイト、4 バイト境界に整列。
+
+| フィールド | 型 | オフセット | 意味 |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | 現在のレベル。 |
+| `progress` | `f32` | 4 | 次のレベルに向けて経験値バーが満たされた割合。 |
+| `total` | `i32` | 8 | レベルや進捗率とは独立した、保存済みの `XpTotal` カウンター。 |

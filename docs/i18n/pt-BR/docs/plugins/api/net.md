@@ -308,7 +308,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## frame_emit
 
-Emite um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`. Quadros `clientbound` vão direto ao cliente na ordem das chamadas com `connection_set_encryption` e `connection_set_compression`; quadros `serverbound` entram direto no tratador de pacotes do Calcite sem chamar `frame` novamente. Do escopo `global`, o quadro é aplicado na thread de rede. Retorna `denied` se o plugin não reivindicou a conexão ou em `PRIORITY_OBSERVE`, `wrong_phase` em `closed` ou chamadas de provedor de autenticação, `bad_argument` para direção, ID ou tamanho inválido, `stale_handle` se a conexão fechou e `budget_exceeded` acima de 8 MiB.
+Emite um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`. Quadros `clientbound` vão direto ao cliente na ordem das chamadas com `connection_set_encryption` e `connection_set_compression`; quadros `serverbound` entram direto no tratador de pacotes do Calcite sem chamar `frame` novamente. Do escopo `global`, o quadro é aplicado na thread de rede. Retorna `denied` se o plugin não reivindicou a conexão ou em `PRIORITY_OBSERVE`, `wrong_phase` em `closed`, chamadas de provedor de autenticação ou `serverbound` em `accepted`, `bad_argument` para direção, ID ou tamanho inválido, `stale_handle` se a conexão fechou e `budget_exceeded` acima de 8 MiB.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_protocol_set
 
-Define a versão de protocolo do cliente registrada na conexão atual, usada por `connection_info` e na derivação de chaves X25519 no modo online. Retorna `denied` em `PRIORITY_OBSERVE` ou se outro plugin reivindicou a conexão com `connection_translate`, `bad_argument` para protocolo não positivo, `wrong_phase` em `closed`, chamadas de provedor de autenticação, após iniciar criptografia ou em configuration/play, e `stale_handle` para outra conexão.
+Define a versão de protocolo do cliente registrada na conexão atual, usada por `connection_info` e na derivação de chaves X25519 no modo online. Retorna `denied` em `PRIORITY_OBSERVE` ou se outro plugin reivindicou a conexão com `connection_translate`, `bad_argument` para protocolo não positivo, `wrong_phase` em `closed`, `accepted`, chamadas de provedor de autenticação, após iniciar criptografia ou em configuration/play, e `stale_handle` para outra conexão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## registry_remap_fallback
 
-Define um mapeamento de fallback muitos-para-um de saída para um registro na conexão atual, permitindo que vários IDs do servidor mapeiem para o mesmo ID do cliente (por exemplo, blocos novos para pedra). Substitui qualquer mapeamento bijetivo ou de fallback existente nesse registro. Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para os demais registros, `(server_id, client_id)`. Um mapeamento vazio limpa um fallback ativo sem afetar um `registry_remap` bijetivo. Retorna `denied` em `PRIORITY_OBSERVE`, `wrong_phase` em hooks de pacote fora do handshake, `closed` ou provedor de autenticação, `bad_argument` para argumentos inválidos e `stale_handle` para outra conexão.
+Define um mapeamento de fallback muitos-para-um de saída para um registro na conexão atual, permitindo que vários IDs do servidor mapeiem para o mesmo ID do cliente (por exemplo, blocos novos para pedra). Substitui qualquer mapeamento bijetivo ou de fallback existente nesse registro. Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para os demais registros, `(server_id, client_id)`. Um mapeamento vazio limpa um fallback ativo sem afetar um `registry_remap` bijetivo. Retorna `denied` em `PRIORITY_OBSERVE`, `wrong_phase` em hooks de pacote fora do handshake, `closed`, `accepted` ou provedor de autenticação, `bad_argument` para argumentos inválidos e `stale_handle` para outra conexão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -496,3 +496,17 @@ int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, ui
 | `mapping` | `bytes` | Pares `u32` little-endian: ID do servidor (ou estado de bloco para `block`) e o ID de fallback do cliente. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## custom_payload_channel
+
+Identifica o canal da carga útil personalizada atual. O destino numérico e os bytes da carga útil permanecem inalterados. Retorna `wrong_phase` fora de uma chamada de rede `message` para um canal deste plugin, inclusive durante uma tarefa de configuração.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 240 | 1.6 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. O ID completo do canal com o namespace.

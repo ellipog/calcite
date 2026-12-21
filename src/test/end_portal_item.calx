@@ -1,0 +1,75 @@
+module test.end_portal_item
+
+import std.crypto.{RsaKey}
+import test.support.hostile.{answer, load_vanilla_data, one_player, stopped}
+import world.chunk.{BlockStates, Chunk}
+import worldgen.density.{DensitySource}
+import worldgen.generator.{TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+
+// Simulate a terrain provider that cannot allocate a worker heap at world spawn.
+struct BlockedSpawn {
+    attempts: Shared<Receiver<bool>>
+}
+
+impl TerrainProvider for BlockedSpawn {
+    fn capacity(self) -> bool { return true }
+    fn queue(self, joining: bool) { _ = joining }
+    fn batch(self, opening: bool) { _ = opening }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return true }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        _ = states
+        _ = chunk
+        _ = density
+        _ = registries
+        if x == 64 and z == 0 {
+            var attempted = self.attempts.value.sender()
+            attempted.send(true)
+            return TerrainResult.Unavailable
+        }
+        return TerrainResult.Vanilla
+    }
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    var flat = v.world.dims[0].place_gen.copy()!
+    let attempts = Shared(Receiver<bool>())
+    flat.terrain_hook = some(TerrainHook.new(BlockedSpawn { attempts: attempts.copy() }))
+    v.world.dims[0].gen = some(flat)
+    let (made, _) = one_player(v, RsaKey.generate(1024), "end-portal-item", "Observer", true)
+    var rig = made
+    rig.console("execute in minecraft:the_end run forceload add 1280 0")
+    rig.tick_n(2)
+    rig.console("setworldspawn 1024 -60 0")
+    rig.console("execute in minecraft:the_end run setblock 1280 49 0 minecraft:end_portal")
+    rig.console(#"execute in minecraft:the_end run summon item 1280.5 49.5 0.5 {NoGravity:1b,PickupDelay:1000,Item:{id:"minecraft:diamond",count:7}}"#)
+    let query = "execute in minecraft:the_end positioned 1280 49 0 run data get entity @n[type=item,distance=..2]"
+    rig.tick()
+    let before = answer(mut rig, "{query} UUID")
+    assert(before.contains("[I;"), "missing item before travel: {before}")
+    rig.tick()
+    var reads = attempts.value.share()
+    assert(reads.next() == some(true), "the exit never tried to load spawn")
+    assert(not rig.server.chunk_full_for_test(0, 64, 0), "spawn unexpectedly loaded")
+    let after = answer(mut rig, "{query} UUID")
+    let cooldown = answer(mut rig, "{query} PortalCooldown")
+    let count = answer(mut rig, "{query} Item.count")
+    assert(after == before, "End exit lost the item: {before} then {after}")
+    assert(cooldown.ends_with("300"), "item did not attempt portal travel: {cooldown}")
+    assert(count.ends_with("7"), "item stack changed: {count}")
+
+    // Retry at a reachable spawn without waiting out the cooldown outside the portal.
+    rig.console("setworldspawn 0 -60 0")
+    rig.console(#"execute in minecraft:the_end positioned 1280 49 0 run data merge entity @n[type=item,distance=..2] {PortalCooldown:0}"#)
+    rig.tick_n(2)
+    let destination = "execute in minecraft:overworld positioned 0 -60 0 run data get entity @n[type=item,distance=..2]"
+    let arrived = answer(mut rig, "{destination} UUID")
+    let delivered = answer(mut rig, "{destination} Item.count")
+    let left = answer(mut rig, "{query} UUID")
+    stopped(mut rig)
+    assert(delivered.ends_with("7"), "item stack changed on retry: {delivered}")
+    assert(arrived == before and not left.contains("[I;"), "retry left {left} in the End and {arrived} at spawn")
+    println("ok")
+}

@@ -87,6 +87,58 @@ Behandlerne for `tick_end` utgjør et eget trinn etter at verdener og tilkobling
 
 Verken kallet selv eller senere håndterere i samme trinn kan dermed lese endringene. `block_get` rett etter `block_set` gir den gamle tilstanden. Hosten kan ikke vise endringen på forhånd fordi resultatet av `setBlock` kan avvike fra den forespurte tilstanden. Sand i løse luften faller, en fakkel uten støtte løsner, og blokkens `onPlace` kan endre den. Siden blokkene først endres når kallet lykkes, forblir verdenen uendret hvis kallet feiler underveis.
 
+## Gjenopprette endringer {#restoring-changes}
+
+API 1.5 legger til `world_restore(world, plan)`, som angrer en gruppe endringer som hører sammen, for eksempel en ødelagt kiste, gjenstandene den mistet og det spillerne plukket opp av dem. Kallet endrer dem bare hvis blokkene, gjenstandene og plassene fortsatt har det planen forventer. Ellers rapporterer det en konflikt og endrer ingenting.
+
+Kallet krever `world_write` og `action_audit`, som operatøren gir i `plugins/capabilities.toml`, og en `"world_restore_result"`-handler, det eneste stedet utfallet kommer. Gjør kallet fra et regionkall, for eksempel en kommando eller en oppgave. Handlerne for [hendelsene med handlingsoppføringer](events.md#blocks-items-and-inventories) kan ikke gjøre det, så lagre oppføringene deres med `data_write` og bygg planen fra dem senere.
+
+Planen er en NBT-sammensetning:
+
+| Nøkkel | Inneholder |
+| --- | --- |
+| `key` | En valgfri Long, som gis tilbake i resultatet. |
+| `flags` | Valgfrie `BlockUpdate`-flagg for blokkene, en Int. De må ta med `BLOCK_UPDATE_SUPPRESS_DROPS` og `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`, så en beholder planen erstatter, mister ingenting. Standard legger til `BLOCK_UPDATE_NEIGHBORS \| BLOCK_UPDATE_CLIENTS`. |
+| `blocks` | Blokkene som skal settes. Hver har `pos` (tre heltall), `expect` (tilstanden som må være der, slik `after` i en bruddoppføring skriver den), `state` (tilstanden som skal settes, slik `before` skriver den), en valgfri `expect_entity` (blokkentiteten som må være der; uten den, ingen) og en valgfri `entity` (dataene til den nye blokkentiteten, i stedet for det den hadde, så en beholder holder bare de `Items` den gir; en `minecraft:vault` beholder sin `server_data` når denne ikke har en). Uten `entity` er blokkentiteten slik det å sette blokken etterlater den. |
+| `items` | Gjenstander på bakken som skal tas tilbake. Hver har `uuid` (gjenstandsentitetens UUID som tekst, slik `spills` og opptaksoppføringer gir den), `expect` (stabelen den må ha, antall medregnet) og en valgfri `take` (hvor mange, fra 1 til stabelens antall; standard er alle). |
+| `slots` | Spillerplasser som skal settes. Hver har `player` (en UUID som tekst), `slot` (en menyplass fra 9 til 45, nummerert som opptaksoppføringer nummererer dem), en valgfri `expect` (stabelen som må være der; utelat den for en tom plass) og en valgfri `set` (stabelen som skal legges der; utelat den for å tømme plassen). |
+
+En plan har høyst 4 096 oppføringer, og ingen to ganger. Hosten sjekker planen når kallet gjøres:
+
+* `bad_argument` for en tom eller feilformet plan, en tilstand som ikke kan tolkes, en stabel som ikke er gyldig, en `take` utenfor området, en plass der `set` er lik `expect`, eller `flags` uten `BLOCK_UPDATE_SUPPRESS_DROPS` og `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`. Også for en `entity` der ikke hver av `Items` er en stabel med sin egen `Slot` og et antall på 1 eller mer, eller som ville fylt seg selv: en med `LootTable` eller `ejecting_loot_table`, eller med en `container`- eller `container_loot`-komponent, med eller uten `minecraft:`.
+* `conflict` for en plan som ville etterlatt flere av en gjenstand enn den finner. For hver gjenstandstype (ID og komponenter) kan det planens `entity`-tagger har utover `expect_entity`, pluss det `set`-stablene har utover `expect`, ikke overstige det `items` tar tilbake. En `entity` har stablene i `Items`, `Book`, `RecordItem` og `item`, og for en `minecraft:vault` også dem i `server_data.items_to_eject`; en blokk uten en teller ikke, og heller ikke `server_data` i en `expect_entity` når `entity` ikke har en, siden `minecraft:vault` beholder den. Selve blokkene teller ikke, heller ikke det de er laget av, som `sherds` i en dekorert krukke, eller gjenstander inne i andre gjenstander, som innholdet i en shulkerboks. Ta derfor tilbake gjenstanden en ødelagt beholder selv mister, i tillegg til innholdet. Sjekken hindrer at en angring kopierer gjenstander; den begrenser ikke hva `world_write` ellers kan lage.
+* `out_of_region` for en blokk utenfor regionen som gjør kallet, og `wrong_phase` og `stale_handle` der `block_set` ville gitt dem. Gjenstander kan være hvor som helst i verdenen, og plasser kan tilhøre enhver pålogget spiller. En plugin uten abonnement på `"world_restore_result"`, eller et kall som ikke kan gjøre det, får også `wrong_phase`.
+* `budget_exceeded` for en plan med mer enn 4 096 oppføringer eller 1 MiB, eller når 256 gjenopprettinger allerede venter.
+
+Planen kjører når neste tick starter, høyst 16 per tick i rekkefølgen de ble laget, og høyst 256 venter for alle pluginer til sammen, medregnet dem som kjører dette ticket og resultater som ikke er levert ennå. Da sammenligner serveren hver oppføring med verdenen:
+
+* En blokk er i konflikt hvis chunken ikke er helt innlastet (`unloaded`), hvis tilstanden eller blokkentiteten ikke er det planen forventer (`changed`), eller hvis den har en `entity` og `state` ikke har noen blokkentitet som kan ta den (`no_block_entity`).
+* En gjenstand er i konflikt hvis ingen gjenstand på bakken med den UUID-en finnes i den verdenen (`missing`), eller hvis stabelen ikke er `expect` (`changed`). En gjenstand som er slått sammen med en annen, har gått inn i en trakt eller har forsvunnet, mangler.
+* En plass er i konflikt hvis spilleren ikke er pålogget (`offline`), eller hvis plassen ikke har `expect` (`changed`).
+
+Hvis noe er i konflikt, endrer serveren ingenting. Ellers tar den tilbake gjenstandene, setter plassene og setter så blokkene i rekkefølge, hver med sin `entity`. Først når alle er satt, og bare når `flags` har `BLOCK_UPDATE_NEIGHBORS`, får naboene deres beskjed, i samme rekkefølge, så en blokk som forsvinner ikke kan ødelegge en annen planen setter, som foten til et stempel etter hodet. Formoppdateringer kjører fortsatt idet hver blokk settes, så en plan som fjerner en blokk og det som står på den, bør liste det som står på den først. I begge tilfeller får hver av pluginens `"world_restore_result"`-handlere en `record` én gang, et tick senere for en handler pluginens budsjett ikke hadde tid igjen til, med:
+
+| Nøkkel | Inneholder |
+| --- | --- |
+| `schema` | Int 1. |
+| `key` | Planens `key`, hvis den hadde en. |
+| `tick`, `time` | Servertikken og Unix-tiden i millisekunder. |
+| `world` | Dimensjons-ID-en. Utelatt hvis verdenen ble lastet ut. |
+| `outcome` | `"applied"` eller `"conflict"`. |
+| `conflicts` | Én sammensetning per konflikt: `kind` (`"block"`, `"item"`, `"slot"` eller `"world"`), `index` (plassen i planens liste), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"` eller `"no_block_entity"`) og, for `changed`, `found`: tilstanden som tekst, eller blokkentiteten, stabelen eller plassen som ble funnet, en tom sammensetning for ingen. Tom når planen ble brukt. |
+| `op` | Når planen ble brukt: handlingsnummeret for økten, fra samme teller som `op` i oppføringene. |
+| `failed` | Når planen ble brukt: én sammensetning per oppføring som ikke tok, med `kind`, `index` og `reason` `"failed"`, altså en gjenstand der antallet ikke kunne settes, eller en blokk som ikke var sin `state` da alle var satt, som TNT som tennes idet den plasseres, eller der `entity` ikke ble lastet eller mistet en stabel den ga, som en i en plass beholderen ikke har. Utelatt når alle oppføringene tok. |
+| `trimmed` | Byte 1 når oppføringen ville gått over grensen på 1 MiB for hendelser, så `found` utelates for hver konflikt. |
+
+```calx
+@on("world_restore_result")
+pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.Compound(record) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.String(outcome) = record["outcome"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "restore {outcome}")
+}
+```
+
 ## Chunker {#chunks}
 
 | Kall | Virkning | Mulige feil |
@@ -99,5 +151,9 @@ Verken kallet selv eller senere håndterere i samme trinn kan dermed lese endrin
 `player_play_sound` og `player_particles` sender bare til den valgte spilleren uten at serveren kontrollerer avstanden. Begge partikkelkallene godtar bare typer uten alternativer.
 
 Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt innlastet chunk i regionen. Skriving trer først i kraft etter et vellykket kall. Lesing viser bekreftede data. Du kan beholde et handle fra `chunk_at` mellom kall. Et handle fra en chunkhendelse er bare gyldig under callbacken. Hver lesing kontrollerer at chunken fortsatt er helt innlastet i regionen som gjør kallet. Les ukomprimerte Anvil-NBT-data med `scratch_read` og frigjør dem med `scratch_free`.
+
+## Speilvend og roter et utvalg
+
+Bruk `blocks_transform` for å speilvende et område med blokktilstander og deretter rotere det. Sjekk resultatet i bufferen før du skriver det til verdenen. Håndter data for blokkenheter separat.
 
 Se [verdener](../../../../../docs/plugins/api/world.md) og [blokker](../../../../../docs/plugins/api/block.md).
