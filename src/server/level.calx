@@ -819,42 +819,6 @@ fn cf_grid_slot(k: i64, ox: i32, oz: i32) -> usize {
     return CF_NO_GRID
 }
 
-enum DeferredGhostChunk {
-    Saved(Shared<Chunk>)
-    Live(Chunk)
-    Flat
-}
-
-struct DeferredGhostSeed {
-    chunk: DeferredGhostChunk
-    light: Shared<CompactLight>?
-    was_full: bool
-}
-
-fn materialize_deferred_ghost(chunk: DeferredGhostChunk, light: Shared<CompactLight>?, states: LightStates, min_y: i32, total: i32) -> (LightBody, List<List<u8>?>, List<List<u8>?>, bool) {
-    let lb = match chunk {
-        DeferredGhostChunk.Saved(sc) => {
-            let light_chunk = if sc.value.has_packed() { sc.value.without_packed().into_shared() } else { sc.copy() }
-            var sources = SkySources.new(min_y)
-            sources.fill_from(light_chunk.value, states)
-            LightBody.Saved(light_chunk, sources)
-        },
-        DeferredGhostChunk.Live(lc) => {
-            let c = lc.copy()
-            var sources = SkySources.new(min_y)
-            sources.fill_from(c, states)
-            LightBody.Changed(c, sources)
-        },
-        DeferredGhostChunk.Flat => LightBody.Flat,
-    }
-    if let cl = light {
-        let sky = decode_compact_layers(cl.value.sky_mask, cl.value.empty_sky_mask, cl.value.sky, total)
-        let block = decode_compact_layers(cl.value.block_mask, cl.value.empty_block_mask, cl.value.block, total)
-        return (lb, sky, block, true)
-    }
-    return (lb, [], [], false)
-}
-
 fn cf_set(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, ox: i32, oz: i32, k: i64, bit: u8) {
     let gs = cf_grid_slot(k, ox, oz)
     if gs < CF_NO_GRID {
@@ -3452,7 +3416,6 @@ pub struct Level {
     light_waker: Waker? = none
     light_pool: LightRouter? = none
     saving_per_shard: List<Deque<(i64, Whole)>> = List<Deque<(i64, Whole)>>()
-    deferred_ghost_seeds: OpenHashMap<i64, DeferredGhostSeed> = OpenHashMap<i64, DeferredGhostSeed>()
     light_seeding: OpenHashSet<i64> = OpenHashSet<i64>()
     relighting: OpenHashSet<i64> = OpenHashSet<i64>()
     light_closing: bool = false
@@ -19462,11 +19425,7 @@ impl Level {
         }
         var pool = self.light_pool.take() else return none
         let sd = pool.take()
-        let released = pool.take_released_deferred()
         self.light_pool = some(pool)
-        for rk in released {
-            _ = self.deferred_ghost_seeds.remove(rk)
-        }
         return sd
     }
 
@@ -22115,7 +22074,6 @@ impl Level {
             self.light_more = false
         }
         self.light_seeding.clear()
-        self.deferred_ghost_seeds.clear()
         var pool = LightRouter.new(setup, shards, self.light_waker)
         self.saving_per_shard.clear()
         for _ in 0..shards {
@@ -22172,22 +22130,14 @@ impl Level {
             var pool = self.light_pool.take() else return
             pool.flush()
             if pool.is_idle() {
-                let released = pool.take_released_deferred()
                 self.light_pool = some(pool)
-                for rk in released {
-                    _ = self.deferred_ghost_seeds.remove(rk)
-                }
                 if not self.saving_empty() {
                     self.drain_orphaned_shard_saves()
                 }
                 return
             }
             let got = pool.wait()
-            let released = pool.take_released_deferred()
             self.light_pool = some(pool)
-            for rk in released {
-                _ = self.deferred_ghost_seeds.remove(rk)
-            }
             let sd = got else return
             self.apply_light_done(sd.shard, true, sd.done)
         }
@@ -22242,7 +22192,6 @@ impl Level {
         }
         self.light_pool = none
         self.saving_per_shard.clear()
-        self.deferred_ghost_seeds.clear()
         self.light_seeding.clear()
         if self.light_closing or self.light_to == none {
             return
@@ -25108,19 +25057,6 @@ impl Level {
         }
         // Its block entities `setRemoved` once it's saved, `ServerLevel.unload` (CAL-1021).
         let removed = self.removed_on_unload(k)
-        let defer_ghost = if let pool = self.light_pool { pool.would_defer_went(k) } else { false }
-        if defer_ghost {
-            if let chunk = self.deferred_ghost_chunk_now(k) {
-                var light: Shared<CompactLight>? = none
-                if self.lit.contains(k) or self.lighted(k) {
-                    if let cl = self.light_data.find(k) {
-                        light = some(cl.copy())
-                    }
-                }
-                let was_full = self.told_full.contains(k) or self.lit.contains(k)
-                self.deferred_ghost_seeds.insert(k, DeferredGhostSeed { chunk: chunk, light: light, was_full: was_full })
-            }
-        }
         self.flush_and_drop_chunk_vibrations(k)
         if let gone = self.take_column_body(k) {
             self.stale(k)
@@ -27271,7 +27207,6 @@ impl Level {
         if not self.lighting {
             return
         }
-        _ = self.deferred_ghost_seeds.remove(k)
         self.send_light(LightAsk.Came { k: k, body: shape, sky: sky, block: block, lighted: lighted })
         let pool_at: u64? = if let pool = self.light_pool { some(pool.sent_of(pool.owner_of(k))) } else { none }
         if let at = pool_at {
@@ -27599,11 +27534,7 @@ impl Level {
                 var pool = self.light_pool.take() else break
                 pool.flush()
                 let got = pool.wait_for(WAIT_FOR_LIGHT_NANOS)
-                let released = pool.take_released_deferred()
                 self.light_pool = some(pool)
-                for rk in released {
-                    _ = self.deferred_ghost_seeds.remove(rk)
-                }
                 let sd = got else break
                 _ = self.take_shard_light_in(sd)
             }
@@ -28019,21 +27950,6 @@ impl Level {
             pool.reseed_owned(shard, k, shape, [], [], false)
             self.came_at.insert(k, pool.sent_of(shard))
         }
-        if let flat = self.columns.flat {
-            let min_y = self.min_section * 16
-            let total = self.sections + 2
-            for dk in pool.take_lost_deferred() {
-                if let seed = self.deferred_ghost_seeds.find(dk) {
-                    let (lb, sky, block, lighted) = materialize_deferred_ghost(seed.chunk, seed.light, flat.states, min_y, total)
-                    pool.reseed_deferred_ghost(shard, dk, lb, sky, block, lighted, seed.was_full)
-                }
-            }
-        } else {
-            _ = pool.take_lost_deferred()
-        }
-        for rk in pool.take_released_deferred() {
-            _ = self.deferred_ghost_seeds.remove(rk)
-        }
         for k in self.told_full {
             let pos = unpacked(k)
             if light_shard_of(pos.x, pos.z, shards) == shard {
@@ -28136,20 +28052,6 @@ impl Level {
         }
     }
 
-    fn deferred_ghost_chunk_now(self, k: i64) -> DeferredGhostChunk? {
-        if not self.columns.slots.contains(k) or self.columns.flat == none {
-            return none
-        }
-        if let idx = self.columns.live_idx.get(k) {
-            return some(DeferredGhostChunk.Live(self.columns.live_chunks[idx].copy()))
-        }
-        return match self.columns.slots[k] {
-            Body.Saved(s) => some(DeferredGhostChunk.Saved(s.chunk.copy())),
-            Body.Flat => some(DeferredGhostChunk.Flat),
-            Body.Loading => none,
-        }
-    }
-
     // The whole of the chunk at `k`'s light marked to go to the players who have it, as light's
     // lit it again after it lost its engine (CAL-1050); it isn't marked unsaved, as what was
     // saved of it was lit.
@@ -28207,19 +28109,11 @@ impl Level {
                 pool.flush()
                 let active = pool.any_in_flight(all) or pool.has_pending()
                 if not active {
-                    let released = pool.take_released_deferred()
                     self.light_pool = some(pool)
-                    for rk in released {
-                        _ = self.deferred_ghost_seeds.remove(rk)
-                    }
                     break
                 }
                 let got = pool.wait()
-                let released = pool.take_released_deferred()
                 self.light_pool = some(pool)
-                for rk in released {
-                    _ = self.deferred_ghost_seeds.remove(rk)
-                }
                 let sd = got else break
                 self.apply_light_done(sd.shard, true, sd.done)
             }
