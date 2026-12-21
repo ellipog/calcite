@@ -21,7 +21,9 @@ import protocol.codec.{Codec}
 import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
-import protocol.login.{ClientboundLegacyKey, ServerboundLegacyKey}
+import java.base64.{encode}
+import protocol.legacy_login.{decode_login_proof, original_hello}
+import plugin.abi_v1.{DIRECTION_SERVERBOUND}
 import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
@@ -34,10 +36,10 @@ import server.network.{LoginSettings, MAX_LOGIN_TICKS, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
 import std.bytes.{put_u32_le}
-import std.crypto.{RsaPublicKey, X25519Key, random_bytes}
+import std.crypto.{RsaKey, RsaPublicKey, X25519Key, random_bytes}
 import std.env.{args}
 import std.fs.{copy_dir_all, read}
-import std.hash.{hmac_sha256}
+import std.hash.{Algorithm, hmac_sha256}
 import std.http.{Error as HttpError, Header}
 import std.net.{Net, Conn, Event}
 import std.path.{join}
@@ -200,6 +202,7 @@ struct Web {
     requests: List<List<u8>>
     asked: List<String>
     held: List<Conn>
+    authority: String = ""
 }
 
 impl Web {
@@ -270,7 +273,8 @@ impl Web {
             let keys = "\"authentication\":\{\"endpoints\":\{\"getPublicKeys\":\{\"uri\":\"{self.url("/keys")}\",\"validUris\":[]\}\}\}"
             self.respond(c, 200, "application/json", "\{\"environment\":\"test\",\"discovery\":\{{session},{keys},\"player\":null\}\}")
         } else if path == "/keys" {
-            self.respond(c, 200, "application/json", "\{\"profilePropertyKeys\":[\{\"publicKey\":\"QUJD\"\}],\"playerCertificateKeys\":[]\}")
+            let keys = if self.authority.is_empty() { String() } else { "\{\"publicKey\":\"{self.authority}\"\}" }
+            self.respond(c, 200, "application/json", "\{\"profilePropertyKeys\":[\{\"publicKey\":\"QUJD\"\}],\"playerCertificateKeys\":[{keys}]\}")
         } else if path.starts_with("/hasJoined?") {
             let name = path[path.find("username=")! + 9..]
             if name == "Later" {
@@ -646,6 +650,14 @@ impl NetPlugins for LegacyTranslator {
             p.protocol_version = PROTOCOL_VERSION
             _ = out.replace(handshake_body(p))
             out.translate_claim = some((self.claim, self.flags))
+        } else if kind == CALL_KIND_FRAME and u32.wrap(target & 255) == PROTOCOL_STATE_LOGIN and u32.wrap((target >> 8) & 255) == DIRECTION_SERVERBOUND and target >> 16 == 0 and self.claim < 764 {
+            // Only the name survives normalization. The host must retain the original proof.
+            var r = Reader.new(input.copy())
+            var w = Writer.new()
+            let name = r.string(16)!
+            w.string(if name == "RenameMe" { String("Steve") } else { name }, 16)
+            w.uuid(Uuid.new(0, 0))
+            _ = out.replace_frame(0, w.into_bytes())
         } else if kind == CALL_KIND_FRAME and u32.wrap(target & 255) == PROTOCOL_STATE_LOGIN and u32.wrap((target >> 8) & 255) == DIRECTION_CLIENTBOUND {
             match target >> 16 {
                 3 => {
@@ -671,27 +683,52 @@ fn legacy_hooks(protocol: i32, flags: u32 = TRANSLATE_FLAG_LEGACY_LOGIN) -> NetH
     return hooks
 }
 
-fn legacy_start(net: Net, s: mut Network, port: u16, clients: mut List<Client>, protocol: i32, name: String) -> usize {
+fn legacy_start(net: Net, s: mut Network, port: u16, clients: mut List<Client>, protocol: i32, name: String, certificate: List<u8> = []) -> usize {
     connect(net, mut s, port, mut clients)
     let at = clients.len() - 1
     clients[at].send(net, packet(ClientIntention { protocol_version: protocol, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
-    clients[at].send(net, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+    var hello = Writer.new()
+    hello.varint(0)
+    hello.string(name, 16)
+    if protocol == 759 or protocol == 760 {
+        hello.bool(not certificate.is_empty())
+        hello.raw(certificate)
+    }
+    if protocol >= 760 and protocol < 764 { hello.bool(true) }
+    if protocol >= 760 { hello.uuid(Uuid.new(0, 0)) }
+    clients[at].send(net, hello.into_bytes())
     settle(net, mut s, mut clients)
     return at
 }
 
-fn answer_legacy(net: Net, c: mut Client, wrong: bool) -> String {
+fn answer_legacy(net: Net, c: mut Client, wrong: bool, protocol: i32, signer: RsaKey?) -> String {
     var r = Reader.new(c.codec.next()!!)
     check("{r.varint()!}", "1")
-    let hello = ClientboundLegacyKey.read(mut r)!
-    assert(r.left() == 0 and hello.server_id.is_empty() and hello.should_authenticate and hello.challenge.len() == 4)
-    let key = RsaPublicKey.from_der(hello.public_key)!
-    var token = hello.challenge.copy()
+    check(r.string(20)!, "")
+    let der = r.byte_array(512)!
+    let key = RsaPublicKey.from_der(der.copy())!
+    var token = r.byte_array(4)!
+    if protocol >= 766 { assert(r.bool()!) }
+    assert(r.left() == 0 and token.len() == 4, "wrong challenge shape for {protocol}")
     if wrong { token[0] ^= 1u8 }
     let secret = random_bytes(16)
-    c.send(net, packet(ServerboundLegacyKey { key_bytes: key.encrypt(secret)!, encrypted_challenge: key.encrypt(token)! }, State.Login))
+    var reply = Writer.new()
+    reply.varint(1)
+    reply.byte_array(key.encrypt(secret)!)
+    if protocol == 759 or protocol == 760 { reply.bool(signer == none) }
+    if let player = signer {
+        let salt = -1234567890123456789i64
+        var message = Writer.new()
+        message.raw(token)
+        message.i64(salt)
+        reply.i64(salt)
+        reply.byte_array(player.sign(Algorithm.Sha256, message.into_bytes()))
+    } else {
+        reply.byte_array(key.encrypt(token)!)
+    }
+    c.send(net, reply.into_bytes())
     if not wrong { c.codec.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy()) }
-    return server_hash(secret, hello.public_key)
+    return server_hash(secret, der)
 }
 
 fn legacy_online(net: Net, protocol: i32) {
@@ -705,7 +742,7 @@ fn legacy_online(net: Net, protocol: i32) {
 
     for name in ["Nobody", "Down", "Steve"] {
         let a = legacy_start(net, mut s, port, mut clients, protocol, String(name))
-        let hash = answer_legacy(net, mut clients[a], false)
+        let hash = answer_legacy(net, mut clients[a], false, protocol, none)
         var seen = String()
         run_until(net, mut web, mut s, mut clients, a, "", mut seen)
         let expected = "/hasJoined?{prefix}serverId={hash}&username={name}"
@@ -738,7 +775,7 @@ fn legacy_online(net: Net, protocol: i32) {
     // A wrong token must not reach the session service. A translator cannot
     // select this exchange for a native handshake by claiming an older version.
     let bad = legacy_start(net, mut s, port, mut clients, protocol, "BadToken")
-    _ = answer_legacy(net, mut clients[bad], true)
+    _ = answer_legacy(net, mut clients[bad], true, protocol, none)
     settle(net, mut s, mut clients)
     assert(clients[bad].closed, "bad challenge accepted")
     let native = legacy_start(net, mut s, port, mut clients, PROTOCOL_VERSION, "Native")
@@ -757,6 +794,116 @@ fn legacy_online(net: Net, protocol: i32) {
     assert(report.same(), "legacy login replay differs: {report.to_string()}")
 }
 
+fn legacy_malformed() {
+    // Keyless hello for 'A'. The second flag (optional UUID) exists only in 760.
+    assert(original_hello([1, 65, 0], 759) != none)
+    assert(original_hello([1, 65, 0, 0], 760) != none)
+    assert(original_hello([1, 65, 0], 760) == none)
+    assert(original_hello([1, 65, 0, 0], 759) == none)
+    assert(original_hello([1, 65, 0, 1], 760) == none)
+    assert(original_hello([1, 65, 2], 759) == none)
+    assert(original_hello([1, 65, 1, 0], 759) == none)
+    assert(original_hello([1, 65, 0, 2], 760) == none)
+    // Packet id, empty encrypted secret, discriminator, proof. Reject unknown
+    // discriminators, truncated salt, excessive lengths and trailing data.
+    assert(decode_login_proof(Reader.new([1, 0, 2, 0])) == none)
+    assert(decode_login_proof(Reader.new([1, 0, 0, 0])) == none)
+    assert(decode_login_proof(Reader.new([1, 129, 1])) == none)
+    assert(decode_login_proof(Reader.new([1, 0, 1, 0, 0])) == none)
+}
+
+// Issue the two certificate formats independently of the host's verification code.
+fn issue_credential(protocol: i32, authority: RsaKey, player: RsaKey, expires: i64, valid: bool) -> List<u8> {
+    let der = player.public_der()
+    var data = Writer.new()
+    if protocol == 759 {
+        let b = encode(der)
+        assert(b.len() == 392)
+        data.raw("{expires}-----BEGIN RSA PUBLIC KEY-----\n{b[..76]}\n{b[76..152]}\n{b[152..228]}\n{b[228..304]}\n{b[304..380]}\n{b[380..]}\n-----END RSA PUBLIC KEY-----\n".to_bytes())
+    } else {
+        data.uuid(if valid { Uuid.parse("069a79f4-44e9-4726-a5be-fca90e38aaf5")! } else { Uuid.new(0, 0) })
+        data.i64(expires)
+        data.raw(der)
+    }
+    var signature = authority.sign(Algorithm.Sha1, data.into_bytes())
+    if not valid and protocol == 759 { signature[0] ^= 1u8 }
+    var out = Writer.new()
+    out.i64(expires)
+    out.byte_array(der)
+    out.byte_array(signature)
+    return out.into_bytes()
+}
+
+fn legacy_signatures(net: Net, protocol: i32) {
+    let authority = RsaKey.generate(2048)
+    let signer = some(RsaKey.generate(2048))
+    var web = Web.new()
+    web.authority = encode(authority.public_der())
+    var s = online_server(net, web.url("/discovery"), false)
+    s.set_net_hooks(legacy_hooks(protocol))
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    for _ in 0..1000 {
+        web.serve(5)
+        _ = poll(net, mut s, mut clients, 5)
+        s.tick(0)
+        if s.service_keys() != none { break }
+    }
+    assert(s.service_keys()!.player_certificate.len() == 1)
+    for mode in ["good", "bad_cert", "expired", "missing", "wrong_nonce", "stripped", "invented", "refused"] {
+        let name = if mode == "refused" { "Nobody" } else { "Steve" }
+        let expires = if mode == "expired" { -1i64 } else { 4102444800000i64 }
+        var certificate = List<u8>()
+        if mode != "missing" and mode != "invented" {
+            let player = signer else panic("no fixture key")
+            certificate = issue_credential(protocol, authority, player, expires, mode != "bad_cert")
+        }
+        let a = legacy_start(net, mut s, port, mut clients, protocol, name, certificate)
+        let hash = if mode == "missing" or mode == "stripped" {
+            answer_legacy(net, mut clients[a], false, protocol, none)
+        } else {
+            answer_legacy(net, mut clients[a], mode == "wrong_nonce", protocol, signer)
+        }
+        let request = "/hasJoined?serverId={hash}&username={name}"
+        if mode == "wrong_nonce" or mode == "stripped" or mode == "invented" {
+            settle(net, mut s, mut clients)
+            assert(clients[a].closed and not web.asked.contains(request), "invalid challenge accepted for {mode}")
+            continue
+        }
+        var seen = String()
+        run_until(net, mut web, mut s, mut clients, a, "", mut seen)
+        assert(web.asked.contains(request))
+        if mode == "good" {
+            check(clients[a].next(), "3:8002")
+            clients[a].codec.start_compression(256)
+            var r = Reader.new(clients[a].codec.next()!!)
+            check("{r.varint()!}", "2")
+            check(GameProfile.read(mut r)!.id.to_string(), "069a79f4-44e9-4726-a5be-fca90e38aaf5")
+            net.close(clients[a].conn)
+            settle(net, mut s, mut clients)
+        } else {
+            let reason = match mode {
+                "expired" => "expired_public_key",
+                "missing" => "missing_public_key",
+                "refused" => "unverified_username",
+                _ => "invalid_public_key_signature",
+            }
+            assert(clients[a].reason().contains("multiplayer.disconnect.{reason}"), "wrong signed refusal for {mode}")
+            check(clients[a].next(), "closed")
+        }
+    }
+    var requests = 0
+    for url in web.asked {
+        if url.starts_with("/hasJoined?") { requests += 1 }
+    }
+    assert(requests == 5, "unexpected session requests from invalid proofs")
+    _ = s.take_logs()
+    var replay = with_link(Link.replay(s.take_log())!, online_settings(false), online_services(web.url("/discovery")))
+    replay.set_net_hooks(legacy_hooks(protocol))
+    let report = replay.replay_all()
+    assert(report.same(), "signed login replay differs: {report.to_string()}")
+}
+
 fn legacy_admission(net: Net) {
     var web = Web.new()
     var s = online_server(net, web.url("/discovery"), false)
@@ -765,6 +912,21 @@ fn legacy_admission(net: Net) {
     // Unclaimed protocols still get the normal incompatible-version response.
     let old = legacy_start(net, mut s, port, mut clients, 777, "Old")
     assert(clients[old].reason().contains("multiplayer.disconnect.incompatible"))
+
+    // Even a translator claiming an allowlisted version cannot change the actual
+    // version, select a snapshot or rename the player on a credential-bearing hello.
+    for protocol in [759, 760] {
+        s.set_net_hooks(legacy_hooks(protocol))
+        let changed = legacy_start(net, mut s, port, mut clients, protocol, "RenameMe")
+        check(clients[changed].next(), "closed")
+        let mismatch = legacy_start(net, mut s, port, mut clients, 758, "Mismatch")
+        check(clients[mismatch].next(), "closed")
+    }
+    for protocol in [48, 339, 778, PROTOCOL_VERSION] {
+        s.set_net_hooks(legacy_hooks(protocol))
+        let unsupported = legacy_start(net, mut s, port, mut clients, protocol, "Unsupported")
+        check(clients[unsupported].next(), "closed")
+    }
 
     // Merely rewriting the handshake does not change the host's key exchange.
     s.set_net_hooks(legacy_hooks(777, 0))
@@ -777,7 +939,7 @@ fn legacy_admission(net: Net) {
     s.set_net_hooks(legacy_hooks(777))
     s.set_access(Access.empty(true))
     let denied = legacy_start(net, mut s, port, mut clients, 777, "Unlisted")
-    let hash = answer_legacy(net, mut clients[denied], false)
+    let hash = answer_legacy(net, mut clients[denied], false, 777, none)
     var seen = String()
     run_until(net, mut web, mut s, mut clients, denied, "", mut seen)
     assert(web.asked.contains("/hasJoined?serverId={hash}&username=Unlisted"))
@@ -1366,8 +1528,12 @@ pub fn main() {
     uncompressed(net)
     failures(net)
     online(net)
-    legacy_online(net, 776)
-    legacy_online(net, 777)
+    legacy_malformed()
+    for protocol in [47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 340, 393, 401, 404, 477, 480, 485, 490, 498, 573, 575, 578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 770, 771, 772, 773, 774, 775, 776, 777] {
+        legacy_online(net, protocol)
+    }
+    legacy_signatures(net, 759)
+    legacy_signatures(net, 760)
     legacy_admission(net)
     online_subprocess(net)
     unreachable(net)

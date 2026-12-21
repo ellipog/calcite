@@ -301,7 +301,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
 | `own_login` | 1 | Calcite の 26.4.1 X25519 ログイン処理の代わりにプラグインがログイン通信全体を制御します。ログイン中の全受信フレームが `frame` 呼び出しに渡され、`connection_login_complete` または `connection_disconnect` を待ちます。 |
-| `legacy_login` | 8 | プロトコル 776 と 777 のクライアントを、Calcite が 26.3 の鍵交換で認証します。`own_login` とは併用できません。 |
+| `legacy_login` | 8 | 1.8 から 26.3 までの正式版クライアントを、Calcite が各プロトコルの鍵交換で認証します。`own_login` とは併用できません。 |
 
 ### BlockCallback
 

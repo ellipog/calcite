@@ -301,7 +301,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
 | `own_login` | 1 | 由插件接管登录阶段的线协议交互，替代 Calcite 的 26.4.1 X25519 登录流程。Calcite 将所有登录入站帧转发到 `frame` 调用，并等待 `connection_login_complete` 或 `connection_disconnect`。 |
-| `legacy_login` | 8 | 由 Calcite 使用 26.3 的密钥交换流程验证协议为 776 或 777 的客户端。不能与 `own_login` 同时使用。 |
+| `legacy_login` | 8 | 由 Calcite 使用各协议的密钥交换流程验证 1.8 至 26.3 正式版客户端。不能与 `own_login` 同时使用。 |
 
 ### BlockCallback
 

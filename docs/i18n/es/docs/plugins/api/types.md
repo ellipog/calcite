@@ -301,7 +301,7 @@ Opciones pasadas a `connection_translate` al reclamar una conexión para traducc
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `own_login` | 1 | El plugin controla el intercambio de inicio de sesión en lugar del flujo X25519 de 26.4.1 de Calcite. Calcite reenvía todas las tramas entrantes de login a llamadas `frame` y espera `connection_login_complete` o `connection_disconnect`. |
-| `legacy_login` | 8 | Calcite autentica a los clientes traducidos de los protocolos 776 y 777 con el intercambio de claves de 26.3. Incompatible con `own_login`. |
+| `legacy_login` | 8 | Calcite autentica a los clientes traducidos de las versiones estables de 1.8 a 26.3 con el intercambio de claves de cada protocolo. Incompatible con `own_login`. |
 
 ### BlockCallback
 

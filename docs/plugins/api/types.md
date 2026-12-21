@@ -301,7 +301,7 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 | Value | Number | Means |
 | --- | --- | --- |
 | `own_login` | 1 | The plugin owns the login wire exchange instead of Calcite's 26.4.1 X25519 flow. Calcite forwards all inbound login frames to `frame` calls and waits for `connection_login_complete` or `connection_disconnect`. |
-| `legacy_login` | 8 | Have Calcite authenticate translated protocols 776 and 777 with the 26.3 key exchange. Incompatible with `own_login`. |
+| `legacy_login` | 8 | Have Calcite authenticate translated release clients from 1.8 through 26.3 using their protocol's key exchange. Incompatible with `own_login`. |
 
 ### BlockCallback
 

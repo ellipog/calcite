@@ -42,7 +42,8 @@ import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfig
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
 import protocol.ids.{DATA_PACK_MAJOR, DATA_PACK_MINOR, DATA_VERSION, PROTOCOL_VERSION, game_version, packet_names}
 import protocol.legacy.{Legacy, classify_details, response}
-import protocol.login.{ClientboundLegacyKey, ServerboundLegacyKey}
+import protocol.login.{ClientboundClassicKey, ClientboundLegacyKey, ServerboundLegacyKey}
+import protocol.legacy_login.{LegacyHello, LegacyReply, certificate_v1, decode_legacy_key, decode_login_proof, has_login_key, legacy_protocol, original_hello, signed_challenge}
 import protocol.login.{ClientboundApplyOptions, ClientboundCookieRequest, ClientboundCustomQuery, ClientboundKey, ClientboundLoginDisconnect, ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, FLAG_ENCRYPTION, LoginIn, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundKey}
 import protocol.play.{ClientboundStartConfiguration, ClientboundLevelChunkWithLight, ServerboundConfigurationAcknowledged, ClientboundAddEntityMotion, ClientboundAddTransientBlock, ServerboundJigsawGenerate, ClientboundSetChunkCacheRadius, ClientboundSetSimulationDistance, ClientboundTestInstanceBlockStatus, ServerboundTestInstanceBlockAction, TestSize, ClientboundDebugSample, ClientboundOpenSignEditor, ServerboundSignUpdate, ServerboundSelectBundleItem, ServerboundSetTestBlock, ServerboundSetJigsawBlock, ServerboundSetGameRule, ServerboundBlockEntityTagQuery, ServerboundEntityTagQuery, ClientboundTagQuery, ServerboundSeenAdvancements, ClientboundSelectAdvancementsTab, ServerboundEditBook, ServerboundPickItemFromBlock, ServerboundPickItemFromEntity, ServerboundSetCommandBlock, ServerboundSetCommandMinecart, ServerboundSetStructureBlock, ClientboundSetBorderCenter, ClientboundSetBorderLerpSize, ClientboundSetBorderSize, ClientboundSetBorderWarningDelay, ClientboundSetBorderWarningDistance, ChunkBiomeData, ClientboundChunksBiomes, ClientboundMapItemData, MapDecorationShown, MapDecorationsShown, MapPixels, BlastParticle, ClientboundPlaceGhostRecipe, RecipeShown, ServerboundPlaceRecipe, ServerboundContainerButtonClick, ServerboundContainerSlotStateChanged, ClientboundMountScreenOpen, ClientboundMoveVehicle, ServerboundMoveVehicle, ClientboundExplode, ClientboundBossEvent, BossOperation, BossShown, NO_RESPAWN_BLOCK_AVAILABLE, KEEP_ATTRIBUTE_MODIFIERS, WIN_GAME, DEMO_EVENT, Abilities, ClientboundClearTitles, ClientboundSetActionBarText, ClientboundSetSubtitleText, ClientboundSetTitleText, ClientboundSetTitlesAnimation, ClientboundCommandSuggestions, ServerboundCommandSuggestion, SuggestionEntry, ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetObjective, ClientboundSetPlayerTeam, ClientboundSetScore, NumberFormat, ObjectiveBody, ScoreValue, TeamBody, TeamParams, ClientboundWaypoint, ClientboundAnimate, ClientboundHurtAnimation, ClientboundPlayerCombatEnd, ClientboundPlayerCombatEnter, PERFORM_RESPAWN, REQUEST_STATS, UPDATE_LATENCY, BookRecipes, BookTab, ClientboundAddEntity, ClientboundAwardStats, ClientboundBundleDelimiter, ClientboundSetEquipment, ClientboundEntityPathSync, ClientboundEntityPositionSync, ClientboundMoveEntityPos, ClientboundMoveEntityPosRot, ClientboundMoveEntityRot, ClientboundMoveEntitySteps, ClientboundMoveEntityStepsRot, ClientboundMoveMinecartAlongTrack, ClientboundRemoveEntities, ClientboundRotateHead, ClientboundSetEntityMotion, ClientboundProjectilePower, ClientboundTakeItemEntity, ClientboundTeleportEntity, ClientboundBlockChangedAck, ClientboundBlockDestruction, ClientboundCooldown, ClientboundOpenBook, ClientboundBlockUpdate, ClientboundChangeDifficulty, ClientboundChunkBatchFinished, ClientboundChunkBatchStart, ClientboundContainerClose, ClientboundContainerSetContent, ClientboundContainerSetData, ClientboundContainerSetSlot, EffectId, ClientboundDamageEvent, ClientboundEntityEvent, ClientboundForgetLevelChunk, ClientboundGameEvent, ClientboundBlockEvent, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundSound, ClientboundSoundEntity, ClientboundStopSound, SoundHolder, StoppedSounds, ClientboundLightUpdate, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundPlayerAbilities, ClientboundPlayerCombatKill, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundPlayerLookAt, ClientboundPlayerPosition, ClientboundPlayerRotation, LookedAt, ClientboundRecipeBookAdd, ClientboundRecipeBookRemove, ClientboundRemoveMobEffect, ClientboundUpdateMobEffect, ClientboundRecipeBookSettings, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundServerData, ClientboundSetChunkCacheCenter, ClientboundSetCursorItem, ClientboundSetDefaultSpawnPosition, ClientboundSetEntityData, ClientboundSetPassengers, ClientboundSetEntityLink, ClientboundSetExperience, ClientboundSetHealth, ClientboundSetHeldSlot, ClientboundSetCamera, ClientboundGameTestHighlightPos, ClientboundSetPlayerInventory, ClientboundSetTime, ClientboundSwingAnimation, ClientboundSystemChat, ClientboundTickingState, ClientboundTickingStep, ClientboundUpdateAdvancements, ClientboundUpdateAttributes, ClientboundUpdateRecipes, GlobalPos, ItemSet, INITIALIZE_CHAT, KEEP_ALL_DATA, LEVEL_CHUNKS_LOAD_START, Particle, PlayIn, PlayerEntry, PlayerInfo, Point, SentAttribute, SentModifier, SentStat, ServerboundAttack, ServerboundContainerClick, ServerboundInteract, ServerboundPlayerAction, ServerboundSetCreativeModeSlot, ServerboundSetBeacon, ServerboundUseItem, ServerboundUseItemOn, SpawnInfo, UPDATE_GAME_MODE, UPDATE_HAT, ClientboundGameRuleValues, GameRuleValue, ClientboundLowDiskSpaceWarning}
 import protocol.state.{Bound, State}
@@ -921,7 +922,8 @@ struct Connection {
     local_chat_owner: (u32, u64)? = none
     login_server_key: X25519Key? = none
     // Latched from the original handshake. A later protocol override cannot opt in.
-    legacy_login: bool = false
+    legacy_protocol: i32 = 0
+    legacy_hello: LegacyHello? = none
     legacy_challenge: List<u8> = []
     pending_in_key: List<u8> = List<u8>()
     pending_in_iv: List<u8> = List<u8>()
@@ -30476,6 +30478,12 @@ impl Network {
                 err(_) => return self.packet_inner(mut con, body, now),
             }
             let payload = tr.rest()
+            // Capture 1.19 credentials before the translator normalizes the hello.
+            if con.phase == Phase.Login and has_login_key(con.legacy_protocol) and pid_i32 == 0 {
+                if con.login != LoginState.Hello or con.legacy_hello != none { return false }
+                let original = original_hello(payload.copy(), con.legacy_protocol) else return false
+                con.legacy_hello = some(original)
+            }
             con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
             let prev_info = self.bind_net_conn(con)
             let prev_client = self.swap_plugins_client(plugin_client(con, state))
@@ -30570,8 +30578,9 @@ impl Network {
                 }
             },
             Phase.Login => {
-                if con.legacy_login and first == ServerboundLegacyKey.id(State.Login) {
-                    let decoded = match isolate_owned(r, decode_legacy_key) {
+                if con.legacy_protocol != 0 and first == ServerboundLegacyKey.id(State.Login) {
+                    let decode = if has_login_key(con.legacy_protocol) { decode_login_proof } else { decode_legacy_key }
+                    let decoded = match isolate_owned(r, decode) {
                         ok(d) => d,
                         err(p) => return self.packet_panicked(mut con, p),
                     }
@@ -30830,11 +30839,12 @@ impl Network {
             // Check the wire version too. Both the plugin's claim and the rewritten
             // handshake can differ from what the client actually sent.
             if con.hooks.translator == none or con.hooks.own_login() or p.protocol_version != con.hooks.client_protocol or
-                (p.protocol_version != 776 and p.protocol_version != 777) or p.intention == ClientIntent.Status or
+                not legacy_protocol(p.protocol_version) or p.intention == ClientIntent.Status or
+                (p.intention == ClientIntent.Transfer and p.protocol_version < 766) or
                 changed.intention != p.intention or self.settings.velocity_secret != none {
                 return false
             }
-            con.legacy_login = self.settings.online_mode
+            if self.settings.online_mode { con.legacy_protocol = p.protocol_version }
         }
         if not self.intention(mut con, changed, now) {
             return false
@@ -31226,8 +31236,12 @@ impl Network {
             self.fault(mut con, "java.lang.IllegalStateException: Invalid characters in username")
             return false
         }
+        if has_login_key(con.legacy_protocol) {
+            let original = con.legacy_hello else return false
+            if original.name != p.name { return false }
+        }
         con.name = some(p.name.copy())
-        if not con.legacy_login and self.settings.online_mode and self.settings.velocity_secret == none and not self.settings.local_identity_provider.is_empty() and p.name.starts_with(".") {
+        if con.legacy_protocol == 0 and self.settings.online_mode and self.settings.velocity_secret == none and not self.settings.local_identity_provider.is_empty() and p.name.starts_with(".") {
             if let peer = con.peer {
                 if origin_key(peer.ip) == 0x7F000001 and peer.port != 0 {
                     con.bridge_id = some(p.profile_id)
@@ -31271,7 +31285,7 @@ impl Network {
             return
         }
         if self.settings.online_mode {
-            if con.legacy_login {
+            if con.legacy_protocol != 0 {
                 if self.legacy_key == none {
                     var keys = self.legacy_keys.take() else { self.close(mut con); return }
                     self.legacy_key = self.link.key(mut keys)
@@ -31279,8 +31293,12 @@ impl Network {
                 let public_key = if let pair = self.legacy_key { pair.public_der() } else { self.close(mut con); return }
                 con.legacy_challenge = self.link.random(4)
                 con.login = LoginState.Key
-                let legacy_hello = ClientboundLegacyKey { server_id: String(), public_key: public_key, challenge: con.legacy_challenge.copy(), should_authenticate: true }
-                self.send(mut con, legacy_hello, State.Login)
+                let challenge = con.legacy_challenge.copy()
+                if con.legacy_protocol < 766 {
+                    self.send(mut con, ClientboundClassicKey { server_id: String(), public_key: public_key, challenge: challenge }, State.Login)
+                } else {
+                    self.send(mut con, ClientboundLegacyKey { server_id: String(), public_key: public_key, challenge: challenge, should_authenticate: true }, State.Login)
+                }
                 return
             }
             self.take_xdh_key(now)
@@ -31528,26 +31546,35 @@ impl Network {
         return self.check_session(mut con, name, keys.auth_digest())
     }
 
-    // 26.2 and 26.3 switch to encrypted transport before the session lookup.
+    // Legacy clients switch to encrypted transport before the session lookup.
     // Even a refused login must therefore send its disconnect encrypted.
-    fn legacy_key_packet(mut self, con: mut Connection, p: ServerboundLegacyKey) -> bool {
+    fn legacy_key_packet(mut self, con: mut Connection, p: LegacyReply) -> bool {
         if con.login != LoginState.Key or con.codec.is_encrypted() { return false }
         let name = con.name.copy() else return false
-        let (shared, hash) = self.legacy_secret(p, con.legacy_challenge) else return false
+        let (shared, hash) = self.legacy_secret(p, con.legacy_challenge, con.legacy_hello) else return false
         con.legacy_challenge.clear()
         con.codec.start_encryption(shared.copy(), shared.copy())
         con.out.start_encryption(shared.copy(), shared.copy(), shared.copy(), shared.copy())
         return self.check_session(mut con, name, hash)
     }
 
-    fn legacy_secret(self, p: ServerboundLegacyKey, expected: List<u8>) -> (List<u8>, String)? {
+    fn legacy_secret(self, p: LegacyReply, expected: List<u8>, hello: LegacyHello?) -> (List<u8>, String)? {
         let key = self.legacy_key else return none
-        if p.encrypted_challenge.len() != key.size() or p.key_bytes.len() != key.size() { return none }
-        let challenge = key.decrypt(p.encrypted_challenge)
-        let secret = key.decrypt(p.key_bytes)
-        let token = challenge else return none
-        let shared = secret else return none
-        if shared.len() != 16 or not compare_digest(token, expected) { return none }
+        if p.key_bytes.len() != key.size() { return none }
+        if let salt = p.salt {
+            let original = hello else return none
+            let credential = original.credential else return none
+            if not signed_challenge(credential.key, expected, salt, p.proof) { return none }
+        } else {
+            if let original = hello {
+                if original.credential != none { return none }
+            }
+            if p.proof.len() != key.size() { return none }
+            let token = key.decrypt(p.proof) else return none
+            if not compare_digest(token, expected) { return none }
+        }
+        let shared = key.decrypt(p.key_bytes) else return none
+        if shared.len() != 16 { return none }
         let hash = server_hash(shared, key.public_der())
         return some((shared, hash))
     }
@@ -31645,6 +31672,27 @@ impl Network {
         }
     }
 
+    // A signed nonce proves possession. The services must separately certify that key.
+    fn legacy_certificate_error(mut self, con: Connection, profile: Uuid) -> String? {
+        if not has_login_key(con.legacy_protocol) { return none }
+        let original = con.legacy_hello else return some(String("missing_public_key"))
+        let credential = original.credential else {
+            if self.enforces_secure_chat() { return some(String("missing_public_key")) }
+            return none
+        }
+        if credential.expires_at <= self.clock.unix_ms { return some(String("expired_public_key")) }
+        let keys = self.certificate_keys()
+        if con.legacy_protocol == 759 {
+            let payload = certificate_v1(credential)
+            for authority in keys {
+                if credential.key_signature.len() == authority.size() and authority.verify(Algorithm.Sha1, payload.copy(), credential.key_signature.copy()) { return none }
+            }
+        } else if signed_by_services(credential, profile, keys, mut self.logs) {
+            return none
+        }
+        return some(String("invalid_public_key_signature"))
+    }
+
     // What an authenticator does with what the session server said: the player is let in with
     // their profile, or told why not. It logs the same if they've left, as vanilla's does.
     fn authenticated(mut self, check: own Check, joined: own Joined) {
@@ -31655,13 +31703,19 @@ impl Network {
         }
         match joined {
             Joined.Yes(profile) => {
+                let refusal = if let c = taken { self.legacy_certificate_error(c, profile.id) } else { none }
+                if let error = refusal {
+                    self.turn_away(check, taken, Component.translatable("multiplayer.disconnect.{error}", []), "Failed to validate profile key for {check.name}")
+                    return
+                }
                 self.logs.push(Entry.info("UUID of player {profile.name} is {profile.id.to_string()}").on(check.thread.copy()).calcite(Look.Quiet))
                 self.rpc_activity()
                 if let c = taken {
                     var waiting = c
                     if not waiting.closing {
                         waiting.profile = some(profile)
-                        if waiting.legacy_login {
+                        if waiting.legacy_protocol != 0 {
+                            waiting.legacy_hello = none
                             waiting.login = LoginState.Verifying
                         } else {
                             waiting.login = LoginState.ApplyingEncryption
@@ -158119,14 +158173,6 @@ fn decode_status(r: own Reader) -> Decoded<StatusIn> {
         ok(p) => Decoded<StatusIn> { got: some(p) },
         err(e) => Decoded<StatusIn> { got: none, error: e.message },
     }
-}
-
-fn decode_legacy_key(r: own Reader) -> ServerboundLegacyKey? {
-    var rd = r
-    let ok(_) = rd.varint() else return none
-    let ok(p) = ServerboundLegacyKey.read(mut rd) else return none
-    if rd.left() != 0 { return none }
-    return some(p)
 }
 
 fn decode_login(r: own Reader) -> Decoded<LoginIn> {
