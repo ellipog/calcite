@@ -173,7 +173,7 @@ Wasmtime är ett delat bibliotek, skilt från pluginmanifestet. När den första
 
 Paket måste ha unika namn på posterna och rymmas inom 512 MiB både på disk och uppackade. Varje uppackad post får vara högst 128 MiB, eller 1 MiB för `plugin.toml`. En native plugin kan logga upp till 128 rader och 64 KiB per anrop, inklusive radbrytningar inuti meddelanden.
 
-De läses parallellt när servern startar och läses in i den ordning deras beroenden kräver, och konsolen säger hur lång tid var och en tog. En plugin som får panik eller går över `plugin-tick-budget-ms` stoppas utan att servern stoppas och skriver `crash-reports/plugin-<time>-<id>.txt`. Efter `plugin-fault-limit` sådana fel inom `plugin-fault-window-seconds` inaktiveras den, och operatörerna får veta det i chatten.
+De läses parallellt när servern startar och läses in i den ordning deras beroenden kräver, och konsolen säger hur lång tid var och en tog. En plugin som får panik eller går över `plugin-tick-budget-ms` stoppas utan att servern stoppas och skriver `crash-reports/plugin-<time>-<id>.txt`. Efter `plugin-fault-limit` sådana fel inom `plugin-fault-window-seconds` inaktiveras den, och operatörerna får veta det i chatten. Med `plugin-fault-limit=0` inaktiveras ingen, och `fault-limit` i `plugins/capabilities.toml` sätter gränsen för en enda plugin ([Krascher](../plugins/capabilities-and-budgets.md#faults)).
 
 Budgetar räknar den CPU-tid som en plugins anrop tar på sin tråd, så tid som datorn lägger på annat arbete, som när den är överbelastad eller swappar, räknas inte mot pluginen. Vid fyra gånger budgeten i verklig tid, och aldrig mindre än 50 ms, har en plugin gått över den oavsett CPU-tid, vilket fångar en som sover eller väntar på ett lås eller I/O.
 
