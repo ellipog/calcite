@@ -5529,6 +5529,14 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
     if context.format.has_light(eff) {
         return (Saved.Full, starts, old, refs)
     }
+    // It's saved again at the status it goes on from, with the light saved, its sky's only where
+    // the world has sky light, as `read` queues it (CAL-2649).
+    data.status = eff
+    if not context.sky_light {
+        for i in 0..data.sections.len() {
+            data.sections[i].sky_light = none
+        }
+    }
     if context.format.has_features(eff) {
         return (Saved.Decorated(data), starts, old, refs)
     }
@@ -13354,4 +13362,41 @@ pub fn ask_finished(context: own ChunkContext, pos: ChunkPos, read: own ChunkRea
         dones.push(d)
     }
     return dones
+}
+
+/// How `let_go_asks` has the generator let go of what it keeps.
+pub enum LetGo {
+    /// `park`, as the server stops.
+    Stop
+    /// `renewed`, as the scheduler starts again.
+    Renew
+    /// `evict_cold_step`, with nothing hot, till it's looked at every chunk kept.
+    Evict
+}
+
+/// What the generator's thread asks the IO thread as it lets go of what `sched` keeps, holding
+/// nothing for the server and with no save of the server's known (CAL-2649).
+pub fn let_go_asks(context: own ChunkContext, sched: own Scheduler, how: LetGo, waker: Waker) -> List<Ask> {
+    var io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: none, to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, context: some(Shared(context)) }
+    var kept = sched
+    match how {
+        LetGo.Stop => _ = park(mut s, mut out, mut kept),
+        LetGo.Renew => _ = renewed(mut s, kept, mut out),
+        LetGo.Evict => {
+            loop {
+                _ = evict_cold_step(mut s, mut out, mut kept, 64usize)
+                if kept.evict_queue_empty() {
+                    break
+                }
+            }
+        },
+    }
+    var asks = List<Ask>()
+    while let a = io_rx.next() {
+        asks.push(a)
+    }
+    return asks
 }
