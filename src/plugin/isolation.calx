@@ -27,7 +27,7 @@
 ///   report and `/quarantine` keeps it from loading again (`server.crash.culprit_of`).
 module plugin.isolation
 
-import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED, status_name}
+import plugin.abi_v1.{FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.capabilities.{Budgets}
 import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline}
 import server.contain.{panic_exception}
@@ -41,6 +41,10 @@ import std.pool.{workers}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 
+/// Hard process-wide cap on persistent translator connection heaps, well below
+/// the Calx runtime's 1024 plugin heap slots so unauthenticated connections
+/// cannot starve worldgen, storage, or plugin loads and reloads.
+pub const MAX_CONNECTION_HEAPS: usize = 256
 /// How many ticks of fuel a millisecond of budget is: about what `--plugin` code counts in a
 /// millisecond of loop turns and calls. Clock checks also account for time spent in the host.
 pub const FUEL_PER_MS: i64 = 1000000
@@ -203,6 +207,9 @@ pub struct Outcome {
     /// What an `rpc` or `callback` call set with `invocation_output`, read before a fault that
     /// disables the plugin can drop it (CAL-2090, CAL-2160).
     pub output: List<u8> = []
+    /// Why the host refused to start a call before guest code ran (for example hitting the
+    /// process-wide connection heap cap). Fails closed without faulting or disabling the plugin.
+    pub reject_reason: String? = none
 }
 
 impl Outcome {
@@ -656,7 +663,9 @@ pub struct Guard {
     pub trace_wasm: bool = false
     pub wasm_timing: WasmTiming? = none
     // Only claimed native connections. Handles include a generation, not just a socket slot.
-    connections: Map<u64, Instance<u64>> = Map<u64, Instance<u64>>()
+    connections: Map<u64, ConnectionHeap> = Map<u64, ConnectionHeap>()
+    /// Process-wide cap enforced for this guard's persistent connection heaps, clamped to `MAX_CONNECTION_HEAPS`.
+    pub connection_heap_limit: usize = MAX_CONNECTION_HEAPS
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
@@ -763,6 +772,7 @@ pub struct FrameCall {
     pub target: u64
     pub len: u32
     pub invoke: fn(u64, u64, u32, u64, u32) -> i32
+    pub swap: (fn(u64, u64) -> u64)? = none
 }
 
 fn swap_root(entry: u64, value: u64) -> u64 {
@@ -772,11 +782,58 @@ fn swap_root(entry: u64, value: u64) -> u64 {
     }
 }
 
+fn swap_frame_root(call: FrameCall, value: u64) -> u64 {
+    return if let custom = call.swap { custom(call.setter, value) } else { swap_root(call.setter, value) }
+}
+
 fn run_frame(root: mut u64, call: FrameCall) -> i32 {
-    _ = swap_root(call.setter, root)
+    _ = swap_frame_root(call, root)
     let code = (call.invoke)(call.entry, call.token, call.kind, call.target, call.len)
-    root = swap_root(call.setter, 0)
+    root = swap_frame_root(call, 0)
     return code
+}
+
+/// How many persistent connection heaps are currently live across all guards.
+pub fn connection_heap_count() -> usize {
+    return usize.wrap(unsafe { calcite_connection_heap_count() })
+}
+
+@handle
+struct ConnectionHeap {
+    instance: Instance<u64>?
+    reserved: bool
+}
+
+impl ConnectionHeap {
+    fn call<I, O>(mut self, input: I, f: fn(mut u64, I) -> O) -> O ! Stop {
+        if let inst = mut self.instance {
+            return try inst.call(input, f)
+        }
+        fail Stop.Stopped
+    }
+
+    fn used(self) -> usize {
+        return if let inst = self.instance { inst.used() } else { 0 }
+    }
+
+    fn stopped(self) -> bool {
+        return if let inst = self.instance { inst.stopped() } else { true }
+    }
+
+    fn drop(mut self) {
+        // Free the underlying runtime heap slot before releasing the global counter slot.
+        self.instance = none
+        if self.reserved {
+            self.reserved = false
+            unsafe { calcite_connection_heap_release(1) }
+        }
+    }
+}
+
+enum PrepareConnection {
+    Ready
+    LimitExceeded
+    HeapUnavailable
 }
 
 impl Guard {
@@ -784,12 +841,23 @@ impl Guard {
         _ = self.connections.remove(handle)
     }
 
-    fn prepare_connection(mut self, handle: u64, bytes: usize, fuel: i64) -> bool {
-        if self.connections.contains(handle) { return true }
+    fn connection_heap_cap(self) -> usize {
+        return self.connection_heap_limit.min(MAX_CONNECTION_HEAPS)
+    }
+
+    fn prepare_connection(mut self, handle: u64, bytes: usize, fuel: i64) -> PrepareConnection {
+        if self.connections.contains(handle) { return PrepareConnection.Ready }
+        let cap = self.connection_heap_cap()
+        if cap == 0 or unsafe { calcite_connection_heap_try_acquire(u64(cap)) } == 0 {
+            return PrepareConnection.LimitExceeded
+        }
         // Heap reservation can fail independently of the guest's own budget.
-        let ok(instance) = isolate(|| Instance<u64>.start(|| 1u64, bytes, fuel)!) else return false
-        self.connections.insert(handle, instance)
-        return true
+        let ok(instance) = isolate(|| Instance<u64>.start(|| 1u64, bytes, fuel)!) else {
+            unsafe { calcite_connection_heap_release(1) }
+            return PrepareConnection.HeapUnavailable
+        }
+        self.connections.insert(handle, ConnectionHeap { instance: some(instance), reserved: true })
+        return PrepareConnection.Ready
     }
 }
 
@@ -1714,18 +1782,42 @@ impl Guard {
         var stop: Stop? = none
         var fresh: Slots? = none
         var detach: u64 = 0
+        var ran_frame = false
+        var reject_reason: String? = none
+        let closing_frame = if let call = frame { ((call.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) } else { false }
+        let use_connection_heap = if let call = frame { not closing_frame or self.connections.contains(call.connection) } else { false }
         let fuel = if limited { cap } else { ms * FUEL_PER_MS }
+        let frame_ms = if self.budgets.tick_ms < 1 { 1i64 } else { i64(self.budgets.tick_ms) }
+        let frame_fuel = frame_ms * FUEL_PER_MS
         let guest_cpu_start = if trace { unsafe { cx_clock_thread_cpu_ns() } } else { 0u64 }
         let guest_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
-        if let call = frame {
+        if use_connection_heap {
+            let call = frame!
             let limit = if let h = self.heap { h.limit() } else { 0usize }
-            if limit > 0 and self.prepare_connection(call.connection, limit, fuel) {
-                match self.connections[call.connection].call(call, run_frame) {
-                    ok(code) => returned = some(code),
-                    err(e) => stop = some(e),
-                }
-            } else {
+            if limit == 0 {
                 stop = some(Stop.Stopped)
+            } else {
+                // std.plugin.Instance binds fuel at start() and does not yet support per-call fuel
+                // or Slots (cx_plugin_call_out clears registration scope), so give the persistent
+                // instance the full configured per-frame fuel budget instead of a possibly shrunk
+                // first-frame remainder. The per-call deadline watchdog still bounds every frame.
+                match self.prepare_connection(call.connection, limit, frame_fuel) {
+                    PrepareConnection.Ready => {
+                        ran_frame = true
+                        match self.connections[call.connection].call(call, run_frame) {
+                            ok(code) => returned = some(code),
+                            err(e) => stop = some(e),
+                        }
+                    },
+                    PrepareConnection.LimitExceeded => {
+                        reject_reason = some("connection heap limit exceeded ({self.connection_heap_cap()} active); closing connection")
+                        stop = some(Stop.Stopped)
+                    },
+                    PrepareConnection.HeapUnavailable => {
+                        reject_reason = some(String("failed to allocate connection heap; closing connection"))
+                        stop = some(Stop.Stopped)
+                    },
+                }
             }
         } else {
             match self.heap {
@@ -1778,16 +1870,23 @@ impl Guard {
         if interrupt != 0 { unsafe { calcite_deadline_disarm(watch, interrupt) } }
         // A trap bypasses the SDK's detach. Clear the thread-local root after
         // disarming the watchdog and before any later callback into this library.
-        if stop != none {
+        if ran_frame and stop != none {
             if let call = frame {
                 if let h = self.heap {
-                    if let err(e) = h.run(|| swap_root(call.setter, 0), FUEL_PER_MS) { stop = some(e) }
+                    if let err(_) = h.run(|| swap_frame_root(call, 0), FUEL_PER_MS) {}
                 }
+            }
+        }
+        if ran_frame and (stop != none or closing_frame or (returned ?? 0) < 0) {
+            if let call = frame {
+                self.release_connection(call.connection)
             }
         }
         if detach != 0 {
             if let h = self.heap {
-                if let err(e) = h.run(|| set_table(detach, 0), FUEL_PER_MS) { stop = some(e) }
+                if let err(e) = h.run(|| set_table(detach, 0), FUEL_PER_MS) {
+                    if stop == none { stop = some(e) }
+                }
             }
         }
         unsafe {
@@ -1807,6 +1906,11 @@ impl Guard {
             stopped.ran = true
             stopped.wall = wall
             return stopped
+        }
+        if let reason = reject_reason {
+            self.forced = none
+            self.last_clock = Clocked { ms: ms, fault: CLOCK_NONE, fuel: -1 }
+            return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, wall: wall, reject_reason: some(reason) }
         }
         let settle_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         let excluded_cpu = clock_ns(cpu_clock).saturating_sub(cpu_before)
@@ -2059,29 +2163,199 @@ fn count_frame(value: mut u64, trap: bool) -> u64 {
     return value
 }
 
+fn test_swap_cell(at: u64, value: u64) -> u64 {
+    let old = clock_ns(at)
+    set_clock(at, value)
+    set_clock(at + 8, clock_ns(at + 8) + 1)
+    return old
+}
+
+fn test_swap_panic_on_clear(at: u64, value: u64) -> u64 {
+    if value == 0 { panic("cleanup panic") }
+    return test_swap_cell(at, value)
+}
+
+fn test_frame_invoke(entry: u64, token: u64, kind: u32, target: u64, _len: u32) -> i32 {
+    _ = target
+    let cur = test_swap_cell(entry, 0)
+    if cur == 0 { return -19 }
+    // Record the root seen by this frame in `token` (a clock cell) and bump it.
+    let next = if cur == 1 { 10u64 } else { cur + 1 }
+    if token != 0 { set_clock(token, next) }
+    if kind == 2 {
+        // Simulate a panic after taking/holding a non-zero root in the thread-local slot.
+        _ = test_swap_cell(entry, next)
+        panic("original frame panic")
+    }
+    _ = test_swap_cell(entry, next)
+    return if kind == 3 { -1 } else { 0 }
+}
+
+fn make_test_frame_call(conn: u64, cell: u64, seen: u64, kind: u32, dir: u32, swap: (fn(u64, u64) -> u64)? = none) -> FrameCall {
+    return FrameCall {
+        connection: conn,
+        setter: cell,
+        entry: cell,
+        token: seen,
+        kind: kind,
+        target: (u64(dir) << 8) | 4u64,
+        len: 0,
+        invoke: test_frame_invoke,
+        swap: some(swap ?? test_swap_cell),
+    }
+}
+
 @test
 fn connection_instances_are_isolated_and_released() {
+    let before = connection_heap_count()
     var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
     let limit = 1048576usize
-    assert(g.prepare_connection(1, limit, FUEL_PER_MS))
-    assert(g.prepare_connection(2, limit, FUEL_PER_MS))
+    assert(g.prepare_connection(1, limit, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(g.prepare_connection(2, limit, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(connection_heap_count() == before + 2)
     assert(g.connections[1].call(false, count_frame)! == 2)
-    assert(g.prepare_connection(1, limit, FUEL_PER_MS))
+    assert(g.prepare_connection(1, limit, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(connection_heap_count() == before + 2)
     assert(g.connections[1].call(false, count_frame)! == 3)
     assert(g.connections[2].call(false, count_frame)! == 2)
     assert(g.heap_used() > 0)
     if let ok(_) = g.connections[1].call(true, count_frame) { panic("did not trap") }
     assert(g.connections[1].stopped())
     g.release_connection(1)
+    assert(connection_heap_count() == before + 1)
     assert(g.connections[2].call(false, count_frame)! == 3)
-    assert(g.prepare_connection(1, limit, FUEL_PER_MS))
+    assert(g.prepare_connection(1, limit, FUEL_PER_MS) == PrepareConnection.Ready)
     assert(g.connections[1].call(false, count_frame)! == 2)
     g.release_connection(1)
     g.release_connection(2)
     assert(g.heap_used() == 0)
-    assert(g.prepare_connection(3, limit, FUEL_PER_MS))
+    assert(connection_heap_count() == before)
+    assert(g.prepare_connection(3, limit, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(connection_heap_count() == before + 1)
     g.disable()
     assert(g.connections.is_empty())
+    assert(g.heap_used() == 0)
+    assert(connection_heap_count() == before)
+}
+
+@test
+fn connection_heap_releases_on_guard_drop() {
+    let before = connection_heap_count()
+    {
+        var g = Guard.new(String("dropper"), Budgets {}, 5, 60)!
+        assert(g.prepare_connection(10, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+        assert(g.prepare_connection(11, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+        assert(connection_heap_count() == before + 2)
+    }
+    assert(connection_heap_count() == before)
+}
+
+@test
+fn closed_frame_without_state_skips_connection_heap() {
+    let before = connection_heap_count()
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    g.connection_heap_limit = 1
+    var cell: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cell.as_mut_ptr().addr()) }
+    let closed_call = make_test_frame_call(77, at, 0, 1, FRAME_DIRECTION_CLOSED)
+    let out = g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(closed_call))
+    assert(out.fault == none and out.status == some(0) and out.reject_reason == none)
+    assert(cell[1] == 0, "swap_root must not run for a closed frame without state")
+    assert(g.connections.is_empty() and g.heap_used() == 0)
+    assert(connection_heap_count() == before)
+
+    // Even when the connection heap cap is full, closing a never-framed connection still succeeds.
+    assert(g.prepare_connection(1, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(connection_heap_count() == before + 1)
+    let out2 = g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(78, at, 0, 1, FRAME_DIRECTION_CLOSED)))
+    assert(out2.fault == none and out2.status == some(0) and out2.reject_reason == none)
+    assert(cell[1] == 0)
+    assert(connection_heap_count() == before + 1)
+    g.disable()
+    assert(connection_heap_count() == before)
+}
+
+@test
+fn connection_heap_cap_rejects_without_faulting_or_calling_swap_root() {
+    let before = connection_heap_count()
+    var g1 = Guard.new(String("translator_a"), Budgets {}, 2, 60)!
+    var g2 = Guard.new(String("translator_b"), Budgets {}, 2, 60)!
+    g1.connection_heap_limit = before + 2
+    g2.connection_heap_limit = before + 2
+    assert(g1.prepare_connection(1, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(g2.prepare_connection(2, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(connection_heap_count() == before + 2)
+
+    var cell: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cell.as_mut_ptr().addr()) }
+    for i in 0u64..5u64 {
+        let rejected = g1.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(100 + i, at, 0, 1, 0)))
+        assert(rejected.status == none)
+        assert(rejected.fault == none, "hitting connection heap cap must not fault or disable a healthy plugin")
+        let reason = rejected.reject_reason else panic("expected reject_reason on connection heap cap")
+        assert(reason.contains("connection heap limit exceeded"))
+        assert(not rejected.ran)
+    }
+    assert(cell[1] == 0, "swap_root must not be called when prepare_connection fails")
+    assert(g1.faults == 0 and not g1.disabled)
+    assert(connection_heap_count() == before + 2)
+
+    // Releasing one slot on g2 allows g1 to accept a new connection.
+    g2.release_connection(2)
+    assert(connection_heap_count() == before + 1)
+    var seen: [u64; 1] = [0]
+    let seen_at = unsafe { u64(seen.as_mut_ptr().addr()) }
+    let accepted = g1.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(105, at, seen_at, 1, 0)))
+    assert(accepted.fault == none and accepted.status == some(0) and accepted.reject_reason == none)
+    assert(seen[0] == 10 and cell[0] == 0)
+    assert(connection_heap_count() == before + 2)
+    g1.disable()
+    g2.disable()
+    assert(connection_heap_count() == before)
+}
+
+@test
+fn connection_frame_trap_clears_root_preserves_stop_and_releases_only_faulted_conn() {
+    let before = connection_heap_count()
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    g.defer_report = true
+    var cell: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cell.as_mut_ptr().addr()) }
+    var seen_a: [u64; 1] = [0]
+    var seen_b: [u64; 1] = [0]
+    let seen_a_at = unsafe { u64(seen_a.as_mut_ptr().addr()) }
+    let seen_b_at = unsafe { u64(seen_b.as_mut_ptr().addr()) }
+
+    // Open two concurrent connections and verify isolated state across frames.
+    assert(g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(1, at, seen_a_at, 1, 0))).status == some(0))
+    assert(g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(2, at, seen_b_at, 1, 0))).status == some(0))
+    assert(g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(1, at, seen_a_at, 1, 0))).status == some(0))
+    assert(seen_a[0] == 11 and seen_b[0] == 10)
+    assert(connection_heap_count() == before + 2)
+
+    // Panic in connection 1 must clear the thread-local root and release ONLY connection 1.
+    let panicked = g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(1, at, seen_a_at, 2, 0)))
+    assert(panicked.status == none)
+    let f = panicked.fault else panic("expected panic fault")
+    assert(f.kind == FaultKind.Panicked and f.message == "original frame panic")
+    assert(cell[0] == 0, "thread-local frame root must be cleared after a panic")
+    assert(not g.connections.contains(1) and g.connections.contains(2))
+    assert(connection_heap_count() == before + 1)
+
+    // Connection 2 remains healthy and keeps its state, then frees its heap on FRAME_DIRECTION_CLOSED.
+    assert(g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(2, at, seen_b_at, 1, 0))).status == some(0))
+    assert(seen_b[0] == 11)
+    assert(g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(2, at, seen_b_at, 1, FRAME_DIRECTION_CLOSED))).status == some(0))
+    assert(seen_b[0] == 12 and cell[0] == 0)
+    assert(g.connections.is_empty() and g.heap_used() == 0)
+    assert(connection_heap_count() == before)
+
+    // Even if swap_root cleanup itself panics, the original stop fault must not be overwritten.
+    let preserved = g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(3, at, seen_a_at, 2, 0, swap: some(test_swap_panic_on_clear))))
+    let f2 = preserved.fault else panic("expected preserved panic fault")
+    assert(f2.kind == FaultKind.Panicked and f2.message == "original frame panic")
+    assert(g.connections.is_empty() and g.heap_used() == 0)
+    assert(connection_heap_count() == before)
 }
 
 @test
@@ -2188,6 +2462,9 @@ extern "C" fn calcite_deadline_wall_expired(deadline: u64, wall: u64) -> i32
 extern "C" fn calcite_deadline_tick_cutoff(deadline: u64) -> i32
 extern "C" fn calcite_deadline_flag(deadline: u64) -> *const u32
 extern "C" fn calcite_next_report() -> u64
+extern "C" fn calcite_connection_heap_try_acquire(limit: u64) -> i32
+extern "C" fn calcite_connection_heap_release(count: u64)
+extern "C" fn calcite_connection_heap_count() -> u64
 extern "C" fn calcite_report_inbox_new() -> u64
 extern "C" fn calcite_report_inbox_send(inbox: u64, work: u64) -> i32
 extern "C" fn calcite_report_inbox_take(inbox: u64) -> u64

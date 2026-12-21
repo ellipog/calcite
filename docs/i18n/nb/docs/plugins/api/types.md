@@ -301,7 +301,7 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
 | `own_login` | 1 | Pluginen styrer innloggingsutvekslingen i stedet for Calcites 26.4.1 X25519-flyt. Calcite sender alle innkommende login-rammer til `frame`-kall og venter på `connection_login_complete` eller `connection_disconnect`. |
-| `connection_heap` | 2 | Bare for det native Calx-SDK-et. `calcite.abi.connection_frame` lagrer tilstand i en egen heap per tilkobling med samme grense som pluginens heap. Den frigjøres ved lukking, feil eller avlasting. Andre kjøremiljøer returnerer unsupported. |
+| `connection_heap` | 2 | Bare for det native Calx-SDK-et. `calcite.abi.connection_frame` lagrer tilstand i en egen heap per tilkobling (begrenset til 256 aktive tilkoblingsheaper på hele serveren) med samme grense som pluginens heap. Den frigjøres ved lukking, feil eller avlasting. Andre kjøremiljøer returnerer unsupported. |
 
 ### BlockCallback
 

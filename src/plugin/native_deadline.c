@@ -192,6 +192,26 @@ uint64_t calcite_next_report(void) {
     return __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
 }
 
+static uint64_t connection_heaps;
+
+int calcite_connection_heap_try_acquire(uint64_t limit) {
+    uint64_t cur = __atomic_load_n(&connection_heaps, __ATOMIC_RELAXED);
+    while (cur < limit) {
+        if (__atomic_compare_exchange_n(&connection_heaps, &cur, cur + 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return 1;
+    }
+    return 0;
+}
+
+void calcite_connection_heap_release(uint64_t count) {
+    if (count == 0) return;
+    __atomic_sub_fetch(&connection_heaps, count, __ATOMIC_ACQ_REL);
+}
+
+uint64_t calcite_connection_heap_count(void) {
+    return __atomic_load_n(&connection_heaps, __ATOMIC_ACQUIRE);
+}
+
 static void lock(Watch *w) {
 #ifdef _WIN32
     AcquireSRWLockExclusive(&w->lock);
