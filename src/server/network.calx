@@ -358,6 +358,7 @@ import worldgen.providers.{GenContext, IntProvider}
 import worldgen.facts.{BlockSet, DOWN, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
 import worldgen.interval.{Thrown}
+import worldgen.kept_data.{Kept, take_kept}
 import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
 import worldgen.survive.{Env, can_survive, collision_empty_at, facing_of, scaffolding_distance, sturdy_at, suffocating_at}
 import worldgen.portal_shape.{find_any_shape}
@@ -85176,8 +85177,13 @@ impl Network {
             return
         }
         var pending = batch
+        for held in mut pending {
+            let kept = take_kept(mut held.1)
+            self.keep_records(d, ChunkPos { x: i32.wrap(held.0), z: i32.wrap(held.0 >> 32) }, kept)
+        }
         var es = self.take_entities(d)
         while let (k, tags) = pending.pop() {
+            if tags.is_empty() { continue }
             if let previous = es.pregen_structures.remove(k) {
                 var combined = previous
                 combined.extend(tags)
@@ -85702,13 +85708,33 @@ impl Network {
         }
     }
 
-    fn add_world_entities_tags(mut self, d: usize, pos: ChunkPos, tags: List<Tag>) {
-        if tags.is_empty() {
+    // Makes what worldgen providers kept with the chunk at `pos` of the level `d` their plugins'
+    // own data of it (CAL-2663). A replay runs no plugin that could read it.
+    fn keep_records(mut self, d: usize, pos: ChunkPos, kept: List<Kept>) {
+        if kept.is_empty() or self.link.replaying() { return }
+        let name = self.world.dims[d].id.to_string()
+        var problems = List<String>()
+        if let driver = mut self.driver.value { problems = driver.host.keep_records(name, pos.x, pos.z, kept) }
+        for problem in problems { self.logs.push(Entry.warn(problem.copy())) }
+    }
+
+    // Whether a plugin's worldgen provider makes chunks of the level `d` here.
+    fn generates(self, d: usize) -> bool {
+        let driver = self.driver.value else return false
+        return driver.host.generates(d) and not self.link.replaying()
+    }
+
+    fn add_world_entities_tags(mut self, d: usize, pos: ChunkPos, tags: own List<Tag>) {
+        // One a plugin's since been taken from has them here still.
+        var entities = tags
+        let kept = take_kept(mut entities)
+        self.keep_records(d, pos, kept)
+        if entities.is_empty() {
             return
         }
         var lines = List<Entry>()
         var uuids = List<(i64, i64)>()
-        for tag in tags {
+        for tag in entities {
             let Tag.Compound(m) = tag else continue
             var data = m.copy()
             if let b = self.entity_base() {
@@ -85996,6 +86022,10 @@ impl Network {
             for pos in opened {
                 self.pair_opened(d, pos)
             }
+        }
+        // What plugins kept with chunks is theirs to read by the time they're told of them.
+        if self.generates(d) {
+            for (pos, kept) in self.levels[d].take_kept_records() { self.keep_records(d, pos, kept) }
         }
         let changes = if self.levels_ready and self.chunk_plugins_listen(EVENT_CHUNK_LOAD) {
             let frame = self.chunk_event_frame(d)
