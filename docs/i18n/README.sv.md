@@ -42,7 +42,7 @@ Det finns ingen utgåva ännu. Varje natt byggs den senaste commit som klarade t
 - [Byggplan](../PLAN.md): faser, uppgifter och krav
 - [Beslutslogg](../decisions.md): allt som är bestämt, och varför
 - [Förgenerera chunkar](sv/docs/pregen.md): `/pregen`, Chunky inbyggt
-- [Skriv din första Calx-plugin](../plugins/first-plugin.md) · [Paketera en plugin](../plugins/packaging.md) · [API-referens](../plugins/api/README.md) (på engelska)
+- [Skriv din första Calx-plugin](sv/docs/plugins/first-plugin.md) · [Paketera en plugin](sv/docs/plugins/packaging.md) · [API-referens](sv/docs/plugins/api/README.md)
 - [Källkod](../../src/README.md): Calcites Calx-moduler och deras tester
 - [Orakelriggen](../../rig/README.md): hur Calcite kontrolleras mot vanilla, bit för bit
 - [Benchmarks](../../bench/README.md): servern tidtagen med 100 spelare, per commit; generering av en värld, med Terralith och Terratonic bredvid vanilla, Paper och C2ME, och utan dem bredvid Pumpkin, vanilla, Paper och C2ME; Mojangs egen klient som ansluter och flyger, med serverns minne; och ljusmotorn mot vanillas

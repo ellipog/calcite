@@ -120,6 +120,6 @@ Värden läser filen när pluginen laddas, och igen när en [live-omladdning](re
 | `config_read()` | Texten i `config.toml` som den är den här ticken. Region eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurationen om det inte finns någon fil ännu, eller lägger till nycklarna från den som filen saknar. Filen skrivs när laddningen lyckas. `@config` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` om `toml` inte är TOML. `io_error` om den befintliga filen inte kan läsas. En fil som inte kan skrivas loggas. `wrong_phase` efter laddningen. |
 
-Plugindata är skild från var världens chunkar förvaras. En plugin som ville lagra chunkar själv skulle vara en leverantör för chunklagring, som är designad i [kontraktet för leverantörer av världslagring](STORAGE.md) men inte byggd.
+Plugindata är skild från var världens chunkar förvaras. En plugin som ville lagra chunkar själv skulle vara en leverantör för chunklagring, som är designad i [kontraktet för leverantörer av världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska) men inte byggd.
 
 Referens: [data](api/data.md), [config](api/config.md).

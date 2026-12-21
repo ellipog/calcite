@@ -141,7 +141,7 @@ Pluginer kan visa virtuella HUD-element för utvalda spelare utan att ändra vä
 
 Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta tillägg utan att koppla bort spelare. Befintliga id:n, intervall av blocktillstånd och handtag förblir desamma. Borttagningar, ersättningar och ändringar av nätverkskrokar kräver fortfarande `/restart`. Omladdningar avvisas under inspelning och uppspelning.
 
-För en plugin som exporterar tjänster kontrollerar en [omladdning under drift](../../../../plugins/reloading.md#services) (på engelska) också om den nya versionen kan behålla de handtag som dess anropare använder.
+För en plugin som exporterar tjänster kontrollerar en [omladdning under drift](../plugins/reloading.md#services) också om den nya versionen kan behålla de handtag som dess anropare använder.
 
 Pluginer läggs i `plugins/`, bredvid `server.properties`:
 
@@ -195,7 +195,7 @@ För utveckling, lägg bara till id:n vars källkod du litar på i `trusted-sour
 
 Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrollerar förtroende för mappar, paketerad källkod och cachade byggen, och kontrollerar cachade bibliotek mot byggposten. Håll `plugins/` och `cache/plugins/` under serverns kontroll. En plugin som kraschar servern stannar i karantän tills `quarantine release <id>`.
 
-[Kameror och gränser](../../../../plugins/virtual-objects.md#camera-and-border) (på engelska) gäller per spelare. [Ljud och partiklar](../../../../plugins/worlds-and-blocks.md) (på engelska) kan riktas mot en spelare eller spelare i närheten.
+[Kameror och gränser](../plugins/virtual-objects.md#camera-and-border) gäller per spelare. [Ljud och partiklar](../plugins/worlds-and-blocks.md) kan riktas mot en spelare eller spelare i närheten.
 
 ### Resurspaket för pluginer {#plugin-resource-packs}
 

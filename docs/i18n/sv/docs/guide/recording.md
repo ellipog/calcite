@@ -41,7 +41,7 @@ En uppspelning som går en annan väg stannar vid den första skillnaden och sä
 
 Filerna som servern läser när den startar finns inte i loggen, så spela upp med samma inställningar och värld. En uppspelning skriver ingenting till världen och loggar bara till konsolen.
 
-Pluginvärdens separata väg för uppspelning beskrivs i [Asynkron I/O](../../../../plugins/async-io.md) (på engelska).
+Pluginvärdens separata väg för uppspelning beskrivs i [Asynkron I/O](../plugins/async-io.md).
 
 ## Varför det fungerar {#why-it-works}
 

@@ -61,7 +61,7 @@ En plugins heap, som `/health`, `/profile plugins`, en profils rapport och `calc
 
 - En lagspik eller en rad från `/profile monitor` nämner den plugin som tog mest av den ticken, och dess långsammaste hanterare, när pluginer tog något av den.
 - En profils rapport har en lista `plugins` med varje plugins rader för inspelningen, bland dem tid för dess arbetarsteg, budgetöverskridanden och fel, och varje ticks och topps plugintid. I sammanfattningen är `plugin_ns` plugintid inuti tickarna och `plugin_between_ns` tiden mellan dem, som händelser från spelarnas paket; de två blir tillsammans radernas tid.
-- En [omladdning under drift](../../../../plugins/reloading.md) (på engelska) behåller en plugins rader, så dess tid räknas över båda versionerna, och `on_reload` har en egen rad.
+- En [omladdning under drift](../plugins/reloading.md) behåller en plugins rader, så dess tid räknas över båda versionerna, och `on_reload` har en egen rad.
 - Konsolraden visar hur många pluginer som är aktiverade och deras tid per tick.
 - Med `enable-query` listar den fullständiga query-förfrågan de aktiverade pluginerna och deras versioner, som Bukkits gör. `query-plugins=false` i `calcite.properties` listar inga, som vanillas.
 - Hanteringsservern svarar på `calcite:plugins` med varje plugins rader, inklusive arbetarsteg, och de RPC-metoder för hantering som den registrerat, som JSON. `rpc.discover` listar den inte, så dess dokument förblir vanillas.

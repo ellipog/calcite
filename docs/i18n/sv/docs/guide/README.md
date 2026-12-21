@@ -30,4 +30,4 @@ På Linux och macOS förblir spelarna anslutna medan servern startar om med en n
 8. [Inspelning och uppspelning](recording.md)
 9. [Världar och vanilla](vanilla.md)
 10. [Profilering](profiling.md)
-11. [Din första native Calx-plugin](../../../../plugins/first-plugin.md) (på engelska)
+11. [Din första native Calx-plugin](../plugins/first-plugin.md)
