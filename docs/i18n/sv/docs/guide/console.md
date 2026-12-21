@@ -53,7 +53,7 @@ Calcites egna kommandon kommer efter vanillas:
 | `tps` | Aktuell TPS (5 s, 10 s, 1 min, 5 min, 15 min), MSPT för 10 s, CPU och RAM |
 | `mspt` | Percentiler för ticktid (snitt, p50, p95, p99, max) över 10 s, 1 min och 5 min, plus de tyngsta tickfaserna |
 | `health` (eller `calcite health`) | Ögonblicksbild av serverns hälsa: TPS, MSPT, CPU, RAM, antal per dimension, arbetarköer och toppar |
-| `profile ...` (eller `calcite profile ...`) | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profilering](../../../../guide/profiling.md), på engelska) |
+| `profile ...` (eller `calcite profile ...`) | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profilering](profiling.md)) |
 | `pregen ...` | Genererar ett område i förväg ([Förgenerera chunkar](../pregen.md)) |
 | `calcite flyspeed [<speed>]` | En spelares flyghastighet som en multipel av vanillas, upp till 1 000, för tester. Medan spelaren flyger växer hur långt en förflyttning får gå innan den är för snabb, så att en snabb flygtur inte skickas tillbaka |
 | `calcite dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |
