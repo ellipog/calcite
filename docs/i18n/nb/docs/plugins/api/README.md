@@ -7,7 +7,7 @@ description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i pl
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.7 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.8 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -56,6 +56,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Asynkron I/O](async.md) | I/O utenfor ticken. Resultatene tas opp som inndata til ticken, slik at `--replay` kan gjenskape dem uten kontakt med omverdenen (D21). |
 | [Protokoll og tilkoblinger](net.md) | Råpakker, håndtrykk, egendefinerte datakanaler, konfigurasjonsoppgaver, omtilordning av register-ID-er og avgjørelser ved innlogging. Råpakkefunksjoner er bundet til protokollversjonen. |
 | [RPC for administrasjon](rpc.md) | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API, og som klientene kan kalle. |
+| [Ressurspakker](resource_pack.md) | Pakker en plugin publiserer mens serveren kjører, og adressen en spiller laster hver av dem ned fra. |
 | [Hendelser](events.md) | Alle hendelser med kontekster og felt. |
 | [Leverandører](providers.md) | Alle utskiftbare spillsystemer og operasjonene deres. |
 | [Typer](types.md) | Enum-typer og minneoppsett for poster som overføres i bolker. |
@@ -140,6 +141,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 | `services` | 9 | 1.0 | Tjenester som én plugin eksporterer og andre kaller, på tvers av native plugins og WASM-plugins. |
 | `plugin_events` | 10 | 1.0 | Hendelser som én plugin definerer og utløser, og som andre plugins abonnerer på. Dette støttes av native plugins og WebAssembly-plugins. Det støttes ikke i andre kjøremiljøer. |
 | `management_rpc` | 11 | 1.0 | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API. |
+| `resource_packs` | 12 | 1.8 | Ressurspakker en plugin publiserer mens serveren kjører, og som spillerne laster ned fra serverens egen port eller fra adressen driftsansvarlig har satt. |
 
 ## Rettigheter {#capabilities}
 

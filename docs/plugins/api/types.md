@@ -231,6 +231,17 @@ What an async file operation does, inside the plugin's own folder.
 | `delete` | 3 | Removes the file. |
 | `list` | 4 | Lists a folder's names, one per line. |
 
+### PackSource
+
+What `resource_pack_publish` makes the pack from.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `file` | 0 | A finished zip under `plugins/<id>/files/`, served exactly as it is. |
+| `folder` | 1 | A folder under `plugins/<id>/files/`, which Calcite zips. Names that start with a dot are left out. |
+| `zip` | 2 | A finished zip's bytes, served exactly as they are. |
+| `entries` | 3 | Files Calcite zips: an unnamed NBT compound from each path in the pack, such as `assets/minecraft/lang/en_us.json`, to its bytes as a byte array. |
+
 ### SocketKind
 
 The kinds of async sockets.
