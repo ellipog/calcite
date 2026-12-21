@@ -102,14 +102,14 @@ With `seed-protection=true` in `calcite.properties`, Calcite places ores (the la
 
 ## Language
 
-Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), and Norwegian Bokmål (`nb`).
+Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), Norwegian Bokmål (`nb`), and Swedish (`sv`).
 
 By default `language=auto` in `calcite.properties`:
 
 - Each player in game sees Calcite messages in their Minecraft client's language, falling back to English if Calcite doesn't have it yet.
 - Interactive terminals detect the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hosting panels, and `logs/latest.log` stay vanilla-compatible.
-- Setting `language=zh`, `ja`, `es`, `pt`, `nb`, or `en` (or tags like `zh-CN`, `pt-BR` and `nb-NO`) sets the server language explicitly.
-- Operators and the console can switch language live with `/calcite language [auto|en|zh|ja|es|pt|nb]`.
+- Setting `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, or `en` (or tags like `zh-CN`, `pt-BR`, `nb-NO` and `sv-SE`) sets the server language explicitly.
+- Operators and the console can switch language live with `/calcite language [auto|en|zh|ja|es|pt|nb|sv]`.
 - Any custom restart or crash message edited in `calcite.properties` is kept verbatim instead of being localized.
 
 ## Heartbeat

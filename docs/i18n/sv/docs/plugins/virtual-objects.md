@@ -1,0 +1,174 @@
+---
+title: Virtuella objekt
+description: Objekt som bara finns i paket, som hologram, bossmätare och falska block, som visas för spelarna som en plugin väljer.
+---
+
+# Virtuella objekt
+
+Ett virtuellt objekt finns bara i paketen som vissa spelare får skickade: block som visas i stället för de verkliga, entiteter, svävande text, bossmätare och så vidare. Servern behåller inget block eller någon entitet för det, och bara spelarna som det visas för ser det.
+
+Falska block, falska entiteter, hologram, bossmätare, sidopaneler, lag, poster i tab-listan, dialoger, kameror och gränser per spelare fungerar. Se tabellen över [sorter](#kinds). Kontrollera `has_feature(FEATURE_VIRTUAL)` innan du förlitar dig på något av det.
+
+## Anrop {#calls}
+
+Ett objekt skapas dolt, visas för spelare en i taget och förstörs för alla på en gång. Anropen kräver behörigheten `virtual`, som beviljas på begäran.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `virtual_create(kind, spec)` | Skapar ett objekt av en `VIRTUAL_KIND_*`-sort från ett NBT-compound, som inte visas för någon ännu. Region eller global instans. | `unsupported` för en sort som inte är byggd, `bad_layout` om `spec` inte går att avkoda, `bad_argument` om den bryter mot sortens regler, `denied` efter pluginens 4096 objekt eller de 128 MiB som alla pluginers objekt delar. |
+| `virtual_update(object, spec)` | Ändrar fälten som `spec` anger och skickar om objektet till spelarna som ser det. Region eller global instans. | `bad_layout`, `bad_argument`, `denied` efter en spelares gräns eller de 128 MiB som alla pluginers objekt delar. |
+| `virtual_show(object, player)` | Visar objektet för en spelare i den anropande regionen. Att visa det igen gör ingenting. | `stale_handle` om spelaren har lämnat, `denied` efter hens gräns eller de 128 MiB som alla pluginers objekt delar. |
+| `virtual_hide(object, player)` | Döljer objektet för en spelare i den anropande regionen. Att dölja det igen gör ingenting. | `stale_handle` om spelaren har lämnat. |
+| `virtual_destroy(object)` | Tar bort objektet från varje spelare som ser det. Region eller global instans. | |
+
+Varje anrop misslyckas också med `bad_handle` för ett handtag som inte är ett av pluginens objekt, och `stale_handle` för ett som redan förstörts.
+
+Ett anrop (en hanterare, uppgift eller ett kommando) får göra högst 16384 ändringar av sina objekt, och de får röra högst 1048576 falska block totalt: en specs block räknas en gång, och igen för varje spelare som får dem skickade när ett objekt visas, döljs, ändras eller förstörs. En ändring utöver någon av dem misslyckas med `denied`, utom ett anrops första ändring, som går igenom hur många block den än rör, så att ett objekt som visas för många spelare alltid kan ändras eller förstöras.
+
+Alla pluginers objekt delar en total på 128 MiB, så en plugins objekt kan lämna utan plats för en annans. Ett objekt räknar det som en hot restart för vidare av det: 16 byte för varje falskt block, en falsk entitets eller ett holograms fält (samma bytes som dess gräns på 256 KiB räknar), 16 byte för varje spelare det visas för, och 32 byte med dess världs och plugins namn. Ett skapande, en visning eller en uppdatering som får ett objekt att ta mer misslyckas med `denied` efter totalen, och servern loggar en varning som namnger pluginen, högst en gång i minuten för varje plugin. En förstörelse, ett döljande eller en uppdatering som får ett objekt att ta mindre ger tillbaka utrymmet.
+
+Öppnar kistmenyer (`minecraft:generic_9x1` till `minecraft:generic_9x6`), `minecraft:anvil` och `minecraft:hopper`. Använd det returnerade handtaget för att fylla platser under återanropet för öppningen. `inventory_click` ger en skrivskyddad ögonblicksbild. Klick flyttar aldrig menyns eller spelarens föremål; när menyn stängs återställs markören.
+
+I en virtuell meny kräver `inventory_click` det aktuella fönstret och menytillståndet. Om ett andra klick kommer med tillståndet från före det första klicket skickar Calcite om innehållet och markören utan att anropa hanteraren igen.
+
+Ett anrops ändringar träder i kraft när det returnerar, och spelarna får dem skickade i slutet av ticken. Senare anrop i samma körning ser dem redan, så ett objekt kan skapas, visas och förstöras i ett kommando. Om körningen kraschar står inga av dess ändringar kvar.
+
+## Sorter {#kinds}
+
+| Sort | Är | Byggd |
+| --- | --- | --- |
+| `VIRTUAL_KIND_FAKE_BLOCK` | Block som visas i stället för de verkliga. | Ja |
+| `VIRTUAL_KIND_FAKE_ENTITY` | En entitet, visningsentiteter inräknade. | Ja |
+| `VIRTUAL_KIND_HOLOGRAM` | Textrader som svävar på en position. | Ja |
+| `VIRTUAL_KIND_BOSS_BAR` | En bossmätare. | Ja |
+| `VIRTUAL_KIND_SCOREBOARD` | En sidopanel eller ett lag. | Ja |
+| `VIRTUAL_KIND_TAB_LIST` | En post i tab-listan. | Ja |
+| `VIRTUAL_KIND_DIALOG` | En dialogskärm. | Ja |
+| `VIRTUAL_KIND_CAMERA` | En kameraposition som spelaren ser från. | Ja |
+| `VIRTUAL_KIND_WORLD_BORDER` | En världsgräns som bara den spelaren ser. | Ja |
+
+## Dialoger {#dialogs}
+
+Bygg en dialog med `calcite.kit.Dialog.notice`, `Dialog.confirmation`, eller en `Dialog` med upp till åtta knappar och åtta textfält. Skicka `dialog.spec()` till `virtual_create(VIRTUAL_KIND_DIALOG, ...)` och anropa `virtual_show` för en spelare. Använd `virtual_hide` innan du visar samma objekt för en annan spelare. Att uppdatera en dialog ersätter hela dess spec.
+
+Lägg till en hanterare `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` och ta med dess del i `@plugin`. Svaret ger objektet, spelaren, ett knappindex räknat från noll och obetrodda fältvärden. En nyare dialog ersätter den föregående; varje visning godtar högst ett svar. Omladdning ogiltigförklarar den gamla visningen, och dialoger överlever inte en hot restart.
+
+## Kamera och gräns {#camera-and-border}
+
+Kameran tar `world`, `pos` (tre double) och valfri `rotation` (yaw och pitch, två float). Den fungerar i åskådarens värld, inom räckhåll och i en chunk som redan skickats till åskådaren. Gränsen tar valfria `center` (två double), `size` (double), `warning_blocks` och `warning_time` (icke-negativa heltal, tid i sekunder). Utelämnade fält använder vanillas standardvärden. Det högsta handtaget vinner; att dölja det återställer nästa vy eller spelets egen. Den verkliga gränsen ändras inte.
+
+## Virtuell HUD {#virtual-hud}
+
+Bossmätare, sidopaneler, lag och poster i tab-listan skickas bara till sina åskådare, i vilken dimension som helst. Att avsluta kastar den spelarens vy; omladdning tar bort pluginens objekt. Där sidopaneler eller lagmedlemskap överlappar vinner det högsta objekthandtaget. Att ta bort det återställer nästa överlägg eller den aktuella världens poängtavla.
+
+Textfält tar strängar eller textkomponenter. Uppdateringar kan utelämna oförändrade fält men kan inte byta poängtavlans läge.
+
+- `VIRTUAL_KIND_BOSS_BAR`: `title` är obligatorisk. `progress` är en float från 0 till 1 (standard 1). Heltalen `color`, `overlay` och `flags` har standardvärdet 0 och godtar 0–6, 0–4 respektive 0–7.
+- `VIRTUAL_KIND_SCOREBOARD`: Standardläget `mode: sidebar` tar `title` och upp till 15 text-`lines`. `mode: team` tar `title`, valfria `prefix` och `suffix`, heltalet `color` (-1 för ingen, eller 0–15), och upp till 64 olika namn på poänginnehavare i `members` (40 byte vardera). `mode: list` och `mode: below_name` tar `title` och ett `scores`-compound med upp till 64 namn på poänginnehavare (upp till 40 byte vardera) mappade till NBT-int. Det högsta handtaget vinner oberoende per visningsplats. Att ta bort det återställer nästa överlägg eller den aktuella världens mål.
+- `VIRTUAL_KIND_TAB_LIST`: `label` är obligatorisk. Heltalen `latency` (millisekunder) och `order` är icke-negativa och har standardvärdet 0. `mode: header_footer` tar `header` och `footer`. Det högsta handtaget vinner. Att ta bort det återställer nästa överlägg eller rensar båda fälten.
+
+`mode: sidebar` godtar också upp till 15 `entries` i stället för `lines`. Varje compound har en text-`label`, en NBT-int `score` (negativa värden tillåtna) och ett valfritt `number_format`: `{mode:"blank"}` döljer talet, `{mode:"styled",style:{bold:1b}}` stilsätter det, och `{mode:"fixed",text:"Points"}` ersätter det med text. Utan format visas talet som ett vanligt heltal. En uppdatering som sätter `entries` ersätter `lines`, och tvärtom.
+
+`mode: team` godtar också `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), och NBT-bytebooleanerna `friendly_fire` och `see_friendly_invisibles` (`0b` eller `1b`). Standardvärdena är `always`, `always` och `0b` för båda flaggorna. De här inställningarna skickas bara till åskådaren och ändrar inte kollisioner eller strid på serversidan.
+
+`mode: hidden_players` tar `players`, en lista med upp till 64 olika spelar-UUID som strängar. Varje UUID förblir olistat för den här åskådaren medan något visat objekt döljer det, även när den spelaren återansluter. Att dölja en post i tab-listan tar inte bort profilen och påverkar inte entiteten eller dess skin. Att dölja eller förstöra det sista sådana objektet, eller ladda om dess plugin, återställer posten. En hot restart behåller döljandena från inlästa pluginer och återställer poster som bara dolts av pluginer som inte laddades.
+
+## Falska block {#fake-blocks}
+
+Ett falskt blockobjekt är en mängd blocktillstånd i en värld:
+
+| Fält | Typ | Är |
+| --- | --- | --- |
+| `world` | String | Världen, som `"overworld"` eller `"minecraft:the_nether"`. Obligatoriskt vid skapande. |
+| `blocks` | Lista med compounds | Vart och ett en `pos`, en `IntArray` med x, y och z, och ett `state`, ett blocktillstånds-id som `Int`. |
+
+En uppdatering kan ange vilket fält som helst, och behåller det som den inte anger. Inga andra fält tillåts, en position får förekomma en gång, och ett tillstånd måste vara ett som servern har. Ett objekt håller högst 4096 block, en spec högst 256 KiB, och varje spelare ser högst 65536 falska block över alla pluginers objekt.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_BLOCK, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command a row of `state` blocks only they see.
+fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var blocks = List<Tag>()
+    for i in 0..5 {
+        var b = LinkedMap<String, Tag>()
+        b.insert(String("pos"), Tag.IntArray([x + i, y, z]))
+        b.insert(String("state"), Tag.Int(state))
+        blocks.push(Tag.Compound(b))
+    }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("blocks"), Tag.List(blocks))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+Där två objekt som visas för en spelare täcker samma position vinner det som skapades sist. Att dölja eller förstöra det visar det andra igen, eller det verkliga blocket där inget finns kvar.
+
+Bara klienten ser ett falskt block. Servern fortsätter att använda det verkliga för allt den avgör:
+
+- Ljus kommer från det verkliga blocket. Klienten ljussätter det falska som den skulle göra med vilket block som helst som den fått skickat.
+- Klienten kolliderar med det falska blocket och servern gör det inte. En spelare som står på ett falskt golv över luft svävar för servern, som sparkar ut hen för flygning efter 80 tickar som den skulle göra med en spelare på ett block som bara hens klient har. När klienten säger att den är på marken med ingenting under sig skickar servern blocken under spelaren igen, och de visar det falska golvet.
+- Ett falskt block döljer det verkliga blockets blockentitet: dess data skickas inte medan det falska blocket visas, och skickas igen när det döljs. En falsk kista eller skylt får ingen blockentitet, så den visas tom eller blank.
+
+## Falska entiteter och hologram {#fake-entities-and-holograms}
+
+Ett falskt entitetsobjekt är en entitet av vilken typ som helst som en klient kan få skickad, utom en spelare eller en enderdrake. Ett hologram är en textvisning som vänder sig mot den som tittar på den, med sin text gjord av rader.
+
+| Fält | Typ | Är |
+| --- | --- | --- |
+| `world` | String | Världen. Obligatoriskt vid skapande. |
+| `pos` | Lista med 3 double | Var den är: x, y och z. Obligatoriskt vid skapande. |
+| `rotation` | Lista med 2 float | Dess yaw och pitch, i grader. 0 och 0 om inget anges. |
+| `range` | Int | Hur många block bort, i sidled, en spelare ser den från, 1 upp till dess typs egen räckvidd, som också är standard. |
+| `type` | String | Bara falsk entitet. Dess entitetstyp, som `"zombie"` eller `"minecraft:block_display"`. Obligatoriskt vid skapande. |
+| `data` | Int | Bara falsk entitet. Spawnpaketets data, som ett fallande blocks tillstånds-id, som varje klient får skickat som den numrerar det tillståndet, som för ett verkligt fallande block. 0 om inget anges. |
+| `invisible` | Byte | Bara falsk entitet. 1 för osynlig, 0 om inte. |
+| `pose` | String | Bara falsk entitet. Dess pose, med sitt namn i gemener, som `"crouching"` eller `"sleeping"`. |
+| `lines` | Lista | Bara hologram. Varje rad en sträng eller en textkomponent, högst 256. |
+| `nbt` | Compound | Värden som entitetens sparade data har dem, från listan nedan. |
+
+`nbt` kan ange `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` och `TicksFrozen` för alla typer. En block-, föremåls- eller textvisning kan också ange sina visningsfält (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), och sina egna: `block_state`; `item` och `item_display`; eller `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` och `alignment`. En interaktion kan ange `width`, `height` och `response`. Ett värde läses som entitetens egen inläsning läser det, så ett som den inte kan läsa lämnas med sitt standardvärde. Ett holograms text kommer från dess `lines`, inte `nbt`.
+
+En uppdatering kan ange vilka av dessa fält som helst och behåller resten. Värden i `nbt` läggs till de som angetts tidigare. En ny `type` tar den typens räckvidd om inte `range` anges, och behåller bara de `nbt`-värden som alla typer kan ha. Varje spelare ser högst 4096 falska entiteter över alla pluginers objekt. Ett objekts fält, med dess rader och varje uppdaterings `nbt`-värden, tar högst 256 KiB, dess strängar högst 65535 byte vardera i Modified UTF-8, och dess listor och compounds högst 512 nivåer djupt som en hot restart för dem vidare, där en rad ligger fyra nivåer in och ett `nbt`-värde två. De räknas mot ett anrops 1048576 falska block som ett, och ett till för varje 16 byte. En plugins falska entiteter och hologram tar högst 32 MiB totalt, och ett skapande eller en uppdatering utöver det ger `denied`.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command two lines of text only they see.
+fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("lines"), Tag.List([Tag.String(String("Welcome")), Tag.String(String("to the shop"))]))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_HOLOGRAM, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+En spelare får en falsk entitet som hen visas skickad när den är i en chunk som hens klient har, och inte längre bort i sidled än sin räckvidd eller hens synavstånd, vilket som är minst, som för en verklig entitet. Den tas bort när den hamnar utanför det, och skickas igen när den kommer tillbaka. En förflyttning eller en ändring av dess värden skickas som sådan, och ett byte av typ eller värld tar bort den och skickar den igen.
+
+Bara klienten ser en falsk entitet. Den rör sig inte, faller inte och låter inte av sig själv. Dess nätverks-id är negativt, så den tar aldrig eller delar ett med en verklig entitet. Om en plugins råa paket spawnar en verklig entitet med en falsk entitets id på en klient flyttas den falska till ett annat id på den klienten.
+
+Prenumerera på `virtual_interact` för att få attacker och användningar på dina egna spawnade falska entiteter. Händelsen ger spelaren, det virtuella objektets handtag och åtgärden. En användning inkluderar också handen, träffpositionen relativt entiteten och om spelaren höll smyg nedtryckt. De här tre värdena kommer från klienten. Ingen vanilla-åtgärd körs, och klick på en falsk entitet som tagits bort av en pluginomladdning ignoreras.
+
+## Omladdningar och omstarter {#reloads-and-restarts}
+
+En omladdning tar bort den gamla versionens objekt från varje spelare när den nya versionen har laddats, och de gamla handtagen är inaktuella från och med då. Om omladdningen misslyckas behåller den gamla versionen sina objekt. Att ladda ur en plugin, eller inaktivera den efter en krasch, tar bort dess objekt.
+
+En hot restart för vidare varje objekt, dess handtag och vem som ser det. En spelare som stannar i spelet fortsätter att se det hen såg, och en som skickas genom konfigurationen igen får sina chunkar skickade med de falska blocken i. Falska entiteter tas bort och skickas igen när spelaren tas över. Om en plugin inte laddas i den nya processen tas dess objekt bort och de verkliga blocken skickas igen. Om det som förs vidare överskrider en gräns, som totalen på 128 MiB, tas objekten som inte får plats, i den ordning de skapades, bort på samma sätt.
+
+En spelare som lämnar ser ingenting när hen återansluter. Visa objekten för hen igen.
+
+En behållarskärm utan något block bakom är `inventory_open_virtual`, under [Inventarier](inventories.md). `player_set_prefix`, under [Spelare](players.md), använder också behörigheten `virtual`.
+
+Referens: [virtual](api/virtual.md).

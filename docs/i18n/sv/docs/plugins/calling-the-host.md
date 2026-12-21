@@ -1,0 +1,87 @@
+---
+title: Anropa värden
+description: Anropen som varje plugin använder: loggning, anropets indata och utdata, speltid, slump, id:n med namnrymd och text.
+---
+
+# Anropa värden
+
+Varje kontext har bara de anrop som dess omfång godtar. Tabellerna anger vilka omfång ett anrop utelämnar, och var det misslyckas i ett omfång där det finns. Vart och ett är en metod på kontexten, med samma namn som funktionen: `ctx.server_tick()`, `ctx.id_resolve(...)`.
+
+## Exempel {#example}
+
+En gång i minuten loggar den globala instansen speltiden och antalet inloggade spelare, och väljer sedan en av dem slumpmässigt ur pluginens egen slumpström.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_ITEM}
+import calcite.attrs.{every, plugin}
+
+@plugin(id: "census", name: "Census", version: "0.1.0")
+pub struct Census {
+    count: Count
+}
+
+@every(ticks: 1200)
+pub fn count(ctx: GlobalCtx) ! AbiError {
+    let players = try ctx.server_players()
+    let tick = try ctx.server_tick()
+    try ctx.log(LOG_LEVEL_INFO, "{players.len()} online at tick {tick}")
+    if players.is_empty() {
+        return
+    }
+    let pick = try ctx.random_u64()
+    let lucky = players[usize.wrap(pick % u64(players.len()))].player
+    let name = try ctx.player_name(Player { raw: lucky })
+    let prize = try ctx.id_resolve(REGISTRY_ITEM, String("minecraft:cake"))
+    let item = try ctx.id_name(prize)
+    try ctx.log(LOG_LEVEL_INFO, "{name} wins {item}")
+}
+```
+
+`random_u64` läser en ström som värden seedar deterministiskt, så `--replay` väljer samma spelare. Använd den, inte systemets slump, för allt som ändrar spelet.
+
+## Kärna {#core}
+
+| Anrop | Returnerar | Misslyckas med |
+| --- | --- | --- |
+| `abi_version` | Värdens ABI-version, `major << 16 \| minor`. | |
+| `has_feature` | Om värden erbjuder en feature, som `FEATURE_ASYNC_IO`. | |
+| `has_capability` | Om pluginen fick en behörighet, som `CAP_FILES`. | |
+| `last_error` | Varför det senaste misslyckade anropet i den här hanteraren misslyckades, i ord, eller en tom sträng. | |
+| `log` | Skriver en rad till serverloggen under pluginens id, på en `LOG_LEVEL_*`. | `budget_exceeded` efter 128 rader eller 64 KiB i en hanterare. |
+| `plugin_id` | Pluginens id från `plugin.toml`. | |
+| `invocation_input` | Bytena som värden skickade till det här anropet. Attributen läser dem åt dig. | |
+| `invocation_output` | Sätter det här anropets resultat, som en leverantörsåtgärds svar. Attributen sätter det åt dig. | |
+| `scratch_read` | En del av pluginens enda kladdbuffert, måltabellen som SDK:n publicerar vid laddningen. Den är skrivskyddad och behålls tills pluginen laddas ur. SDK:n läser den. | `bad_handle` för alla andra buffertar. |
+| `scratch_free` | Frigör en kladdbuffert innan hanteraren slutar. | |
+| `take_result` | Ett resultat som var längre än bufferten som anropet fick. SDK:n anropar det och förstorar bufferten. | `not_found` när inget behålls. |
+
+## Tid och slump {#time-and-randomness}
+
+| Anrop | Returnerar | Misslyckas med |
+| --- | --- | --- |
+| `server_tick` | Tickar sedan världen skapades, vanillas speltid. | `unsupported` på världsgenereringens arbetare. |
+| `server_now_millis` | Millisekunder sedan Unix-epoken, läst en gång i början av ticken och inspelad, så att varje anropare i ticken ser samma tid. Inte i världsgenereringen. | |
+| `server_players` | En `PlayerInfo` för varje inloggad spelare som vid tickens start, i en fast ordning. Inte i världsgenereringen. | `wrong_phase` där värden inte har någon spelarkatalog, som under laddningen. |
+| `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | |
+| `server_protocol` | Protokollversionen som servern talar. | |
+| `server_game_version` | Minecraft-versionen, som `26.4`. | |
+| `random_u64` | 64 bitar från pluginens egen ström i den här regionen, den globala instansen eller det här chunksteget. Inte i nätomfånget. | |
+| `random_bytes` | `len` byte från samma ström. Inte i nätomfånget. | `bad_argument` över 65 536 byte. |
+
+## Id:n och text {#ids-and-text}
+
+Register namnges med `REGISTRY_*`-konstanter. Ett handtag från `id_resolve` förblir giltigt under serverns körning; slå upp namn vid laddningen och behåll handtagen.
+
+| Anrop | Returnerar | Misslyckas med |
+| --- | --- | --- |
+| `id_resolve` | Ett handtag för ett id med namnrymd, som `minecraft:stone`, i ett register. | `not_found` |
+| `id_name` | Ett handtags id med namnrymd. | `bad_handle` |
+| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. | |
+| `block_state_resolve` | Körnings-id:t för ett blocktillstånd skrivet som kommandon skriver det, som `minecraft:oak_stairs[facing=east]`. Utelämnade egenskaper får sina standardvärden. | `not_found` för ett block som inte finns. `bad_argument` för text som inte går att läsa. `wrong_phase` vid laddningen för ett eget block vars tillstånd inte har angetts ännu. |
+| `block_state_name` | Ett blocktillstånd utskrivet med varje egenskap, som `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` efter det sista tillståndet. |
+| `text_parse` | En textkomponent, som NBT, från markering som `<green>Hi <bold>{name}`. `kit.Text.parse` omsluter den. | `unsupported` på världsgenereringens arbetare. |
+| `text_plain` | En komponents vanliga text. | `bad_argument` om bytena inte är en textkomponent. `unsupported` på världsgenereringens arbetare. |
+
+Saknas ännu i värden: `server_protocol`, `server_game_version`, `id_in_tag`. De returnerar `unsupported`.
+
+Signaturer, omfång och layouter finns i referensen: [Kärna](api/core.md), [Server, tid och slump](api/server.md), [Id:n med namnrymd](api/id.md) och [Text](api/text.md).

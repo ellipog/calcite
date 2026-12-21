@@ -1,6 +1,6 @@
 // Supported locales and URL/Accept-Language helpers. Shared between proxy, server and client.
 
-export const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb'] as const;
+export const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
 export type Locale = (typeof LOCALES)[number];
 
 export const DEFAULT_LOCALE: Locale = 'en';
@@ -13,6 +13,7 @@ export const HTML_LANG: Record<Locale, string> = {
 	es: 'es',
 	pt: 'pt-BR',
 	nb: 'nb-NO',
+	sv: 'sv-SE',
 };
 
 export const INTL_LOCALE: Record<Locale, string> = {
@@ -22,6 +23,7 @@ export const INTL_LOCALE: Record<Locale, string> = {
 	es: 'es-ES',
 	pt: 'pt-BR',
 	nb: 'nb-NO',
+	sv: 'sv-SE',
 };
 
 export const OG_LOCALE: Record<Locale, string> = {
@@ -31,6 +33,7 @@ export const OG_LOCALE: Record<Locale, string> = {
 	es: 'es_ES',
 	pt: 'pt_BR',
 	nb: 'nb_NO',
+	sv: 'sv_SE',
 };
 
 export const HREFLANG: Record<Locale, string> = {
@@ -40,6 +43,7 @@ export const HREFLANG: Record<Locale, string> = {
 	es: 'es',
 	pt: 'pt-BR',
 	nb: 'nb-NO',
+	sv: 'sv-SE',
 };
 
 export const DOCS_DIR: Record<Exclude<Locale, 'en'>, string> = {
@@ -48,6 +52,7 @@ export const DOCS_DIR: Record<Exclude<Locale, 'en'>, string> = {
 	es: 'es',
 	pt: 'pt-BR',
 	nb: 'nb',
+	sv: 'sv',
 };
 
 export const LOCALE_LABELS: Record<Locale, { native: string; short: string }> = {
@@ -57,10 +62,16 @@ export const LOCALE_LABELS: Record<Locale, { native: string; short: string }> = 
 	es: { native: 'Español', short: 'ES' },
 	pt: { native: 'Português', short: 'PT' },
 	nb: { native: 'Norsk', short: 'NO' },
+	sv: { native: 'Svenska', short: 'SV' },
 };
 
 export function isLocale(value: string | undefined | null): value is Locale {
-	return value === 'en' || value === 'zh' || value === 'ja' || value === 'es' || value === 'pt' || value === 'nb';
+	return value === 'en' || value === 'zh' || value === 'ja' || value === 'es' || value === 'pt' || value === 'nb' || value === 'sv';
+}
+
+/** Norwegian and Swedish put a space before `%` and short units, and write `min` for minutes. */
+export function spacesUnits(locale: Locale): boolean {
+	return locale === 'nb' || locale === 'sv';
 }
 
 // The card fonts cover Latin scripts. CJK cards use English while their metadata stays localized.
@@ -112,6 +123,7 @@ export function pickLocale(acceptLanguage: string | null | undefined): Locale {
 		if (base === 'pt') return 'pt';
 		// Bokmål, the macrolanguage tag and Nynorsk all get Bokmål, the nearest we have.
 		if (base === 'nb' || base === 'no' || base === 'nn') return 'nb';
+		if (base === 'sv') return 'sv';
 		if (base === 'en') return 'en';
 	}
 	return DEFAULT_LOCALE;

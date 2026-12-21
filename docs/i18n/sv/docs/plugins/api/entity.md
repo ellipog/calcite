@@ -1,0 +1,337 @@
+---
+title: Entiteter
+description: Funktionerna i calcite_v1 i gruppen entity.
+---
+
+# Entiteter
+
+Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
+
+Entiteter efter handtag, och ögonblicksbilder av entiteter i mängd.
+
+## entity_snapshot
+
+En entitets position, rörelse, hälsa och flaggor. Spelare serveras överallt. Mobbar serveras i `mob_ai`-anrop: den agerande mobben som den är nu, andra som de var när tickens `sense`-anrop började; och i `combat`-anrop, som `combat`-leverantören anger. Vanliga regionanrop läser lokala entiteter från återanropets ögonblicksbild.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 40 | 1.0 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+
+Resultat: [`layout:EntitySnapshot`](types.md#entitysnapshot). Ögonblicksbilden.
+
+## entity_spawn
+
+Spawnar en entitet, som `/summon` gör, när anropet returnerar. Den tar sitt id och sitt UUID i anropet, i den ordning `/summon` skulle, och en enderdrakes delar tar de följande; ett riddjur eller en ryttare som `/summon` lägger till med den, som en spindeljockeys, tar sina egna efter anropets andra spawns. Vanliga regionhändelser, uppgifter och kommandon kan spawna när de kan reservera id:n; annars returnerar detta `wrong_phase`. Returnerar `out_of_region` för en annan värld eller en position utanför den anropande regionen, `wrong_scope` i ett globalt kommandos anrop, och `denied` för en typ som inte kan framkallas eller, på fridfull, en som `/summon` avvisar där. Ett anrop som felar spawnar ingenting. I en hanterare för `player_death` är spawning tillåten utanför entiteternas turer. Om en död inträffar under en entitets tick eller medan en entitetseffekt mellan regioner levereras körs hanteraren ändå, men `entity_spawn` returnerar `wrong_phase`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 41 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Entitetstypen, vanilla eller egen, en som kan framkallas. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Var, i den här regionen. |
+| `nbt` | `bytes` | Extra NBT för entiteten, eller tom. |
+
+Resultat: [`handle:entity`](README.md#handles). Den nya entiteten.
+
+## entity_remove
+
+Tar bort en entitet utan att döda den, och släpper ingenting. Vanliga regionanrop ställer åtgärden i kö. Spelare kan inte tas bort (`denied`).
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 42 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+
+Returnerar 0 vid framgång.
+
+## entity_teleport
+
+Ber om att teleportera en entitet, som lämnas över vid barriären när den lämnar regionen. Vanliga regionanrop ställer åtgärden i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 43 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `to` | [`layout:Location`](types.md#location) | Vart. |
+
+Returnerar 0 vid framgång.
+
+## entity_set_velocity
+
+Sätter en entitets hastighet. Serveras i `mob_ai`s `act`, och i ett måls `start`, `stop` och `tick`, för den agerande mobben, och tillämpas med dess andra order innan den rör sig. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 44 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `velocity` | [`layout:Vec3`](types.md#vec3) | Block per tick, varje komponent ändlig och högst 10 åt endera hållet. |
+
+Returnerar 0 vid framgång.
+
+## entity_damage
+
+Skadar en entitet, och kör vanillas skaderegler och eventuell stridsleverantör. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar, som `/damage` tilldelar den. Ingen spelare krediteras för skadan, så en anfallare som är en spelare, eller ett tämjt djur eller en häst med en ägare, returnerar `bad_argument`. En mobb som en spelare skadat under de senaste 100 tickarna räknas fortfarande som spelarens dödande, som med `/damage` i vanilla. Returnerar `wrong_phase` i `sense` och i `goal`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 45 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `amount` | `f32` | Skadan, före rustning: ändlig och minst 0. |
+| `source` | [`handle:registry_entry`](README.md#handles) | Skadetypen. |
+| `attacker` | [`handle:entity`](README.md#handles) | Den anfallande mobben, i den här regionen, eller null: inte en spelare, och inte ett tämjt djur eller en häst med en ägare. Kan vara nullhandtaget. |
+
+Returnerar 0 vid framgång.
+
+## entity_heal
+
+Läker en levande entitet, högst upp till dess maximala hälsa. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar. Returnerar `wrong_phase` i `sense` och i `goal`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 46 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `amount` | `f32` | Hälsopoäng, ändliga och minst 0. |
+
+Returnerar 0 vid framgång.
+
+## entity_add_effect
+
+Ger en levande entitet en effekt. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar, som `/effect give` ger den. Returnerar `wrong_phase` i `sense` och i `goal`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 47 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Effekten. |
+| `duration` | `i32` | Tickar, minst 1, eller -1 för oändligt. |
+| `amplifier` | `i32` | Nivån minus ett, från 0 till 255. |
+| `flags` | `u32` | Bitar: 1 omgivande, 2 visa partiklar, 4 visa ikon. Inga andra bitar. |
+
+Returnerar 0 vid framgång.
+
+## entity_nbt_read
+
+En entitets fullständiga NBT, som `/data get entity` visar den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 48 | 1.0 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+
+Resultat: `bytes`. NBT-compounden.
+
+## entity_nbt_merge
+
+Slår ihop NBT med en entitet, som `/data merge entity` gör.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 49 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `nbt` | `bytes` | NBT-compounden som ska slås ihop. |
+
+Returnerar 0 vid framgång.
+
+## entities_in_box
+
+Ögonblicksbilder av varje entitet vars position ligger i en låda, i ett anrop. Serveras i `mob_ai`-anrop: spelare först, sedan mobbar i tickordning, som de var innan någon entitet rörde sig den här ticken, när `sense`-anropen började; och i `combat`-anrop, som `combat`-leverantören anger. Vanliga regionanrop listar spelare i anslutningsordning, och sedan icke-spelare i ordning efter entitets-id.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 50 | 1.0 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Lådan, i den här regionen. |
+
+Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). En ögonblicksbild per entitet, i en fast ordning.
+
+## mob_navigate
+
+Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att gå till en punkt, som ett måls `moveTo` gör: dess navigering hittar vägen och förflyttar den. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 147 | 1.0 | region | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Vart: ändligt, inom 30 000 000 block i sidled, och med y mellan -4 096 och 4 096. |
+| `speed` | `f64` | Dess hastighetsmodifierare, ändlig och mellan 0 och 10 inklusive. 1 är dess vanliga gånghastighet. |
+
+Returnerar 0 vid framgång.
+
+## mob_stop
+
+Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att släppa sin väg. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 148 | 1.0 | region | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
+
+Returnerar 0 vid framgång.
+
+## mob_look_at
+
+Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att vända huvudet mot en punkt i sin vanliga hastighet. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 149 | 1.0 | region | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Punkten: ändlig, inom 30 000 000 block i sidled och 20 000 000 upp eller ned. |
+
+Returnerar 0 vid framgång.
+
+## mob_set_target
+
+Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att ta ett mål, som ett målmål gör, eller att släppa det den har. Ett mål som den inte kan attackera lämnar den utan mål: en död entitet, en spelare i kreativt läge eller åskådarläge, en ghast, en som en järngolem inte attackerar, eller en tämjd mobbs ägare. En mobb med en ägare tar bara det som en tämjd varg skulle ta åt sin ägare: inte sin ägare, en creeper, en ghast, en tämjd varg med samma ägare, något annat tämjt djur eller tämjd häst, eller en spelare som dess ägare inte kan skada, och ingen spelare medan dess ägare inte är inloggad. Ett mål som den inte får ta returnerar ändå `ok`, och lämnar den utan mål. En creeper som beordras att ta en get behåller det mål den hade, som i vanilla. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 150 | 1.0 | region | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
+| `target` | [`handle:entity`](README.md#handles) | En mobb eller spelare i den här regionen som inte är den agerande mobben, eller null för inget. Kan vara nullhandtaget. |
+
+Returnerar 0 vid framgång.
+
+## mob_attack
+
+Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att slå en entitet, som ett närstridsmål gör: när den tänker, om entiteten är inom räckhåll och syns, svingar den och utför sin attack. En entitet som `mob_set_target` skulle lämna den utan, som en död entitet eller en spelare i kreativt läge, träffas inte, och inte heller en som är utom räckhåll eller syn, och anropet returnerar ändå `ok`. Ingenting reglerar takten på slagen, så pluginen sätter nedkylningen. En mobb med en ägare slår bara det som `mob_set_target` skulle låta den ta som mål, och en tämjd varg vars typ en plugin gör anspråk på ger sin ägare ingenting för det den tilldelar. En mobb med attackskada men utan närstridsattack i vanilla, som en väktare, en framkallare, en illusionist, en häxa, en wither, en papegoja eller en kanin, slår med den skadan, och en slem eller magmakub efter sin storlek; en creeper svingar och tilldelar ingenting. Returnerar `unsupported` för en mobb vars typ saknar attackskada, som en ko eller en häst, och för en liten slem, som inte skadar något, `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 151 | 1.0 | region | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
+| `target` | [`handle:entity`](README.md#handles) | En mobb eller spelare i den här regionen som inte är den agerande mobben. |
+
+Returnerar 0 vid framgång.
+
+## entity_remove_effect
+
+Tar bort en effekt från en levande entitet. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar. Returnerar `wrong_phase` i `sense` och i `goal`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 152 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Effekten. |
+
+Returnerar 0 vid framgång.

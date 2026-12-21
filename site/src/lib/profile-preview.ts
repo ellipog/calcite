@@ -2,7 +2,7 @@
 // figures its card (profile/[id]/opengraph-image.tsx) draws. Plain functions of the profile, so
 // the page's metadata and its card always agree.
 
-import type { Locale } from './i18n/config';
+import { INTL_LOCALE, spacesUnits, type Locale } from './i18n/config';
 import { profilePhases } from './i18n/profile-charts';
 import { profileNumbers } from './i18n/profile';
 import { fmtDuration, type CalciteProfile, type PhaseId } from '@/lib/profile-types';
@@ -71,11 +71,13 @@ function describe(head: string, phases: PhaseShare[], tail: string, nb: boolean)
 }
 
 export function profilePreview(p: CalciteProfile, locale: Locale = 'en'): ProfilePreview {
-	const nb = locale === 'nb';
+	// Norwegian and Swedish describe a profile alike: grouped numbers, `%` after a space, `tick` for one or more.
+	const nb = spacesUnits(locale);
+	const swedish = locale === 'sv';
 	const fixed = nb ? profileNumbers(locale).fixed : (v: number, digits = 0) => v.toFixed(digits);
 	const s = p.summary, sv = p.server;
 	// the server sets any rate, 12.5 as well as 20, and the viewer shows it as set
-	const rate = Number(Math.max(1, finite(sv?.tick_rate, 20)).toFixed(2)).toLocaleString(nb ? 'nb-NO' : 'en-US', { useGrouping: false });
+	const rate = Number(Math.max(1, finite(sv?.tick_rate, 20)).toFixed(2)).toLocaleString(nb ? INTL_LOCALE[locale] : 'en-US', { useGrouping: false });
 	const tps = fixed(finite(s?.tps_avg), 1);
 	const mean = fixed(finite(s?.mspt_mean), 1);
 	const slowest = fixed(finite(s?.mspt_max), 1);
@@ -83,10 +85,10 @@ export function profilePreview(p: CalciteProfile, locale: Locale = 'en'): Profil
 	const length = `${fmtDuration(finite(p.duration_ms), locale)}, ${nb ? fixed(ticks) : ticks} ${nb || ticks === 1 ? 'tick' : 'ticks'}`;
 	const version = sv?.mc_version ? `Minecraft ${sv.mc_version}` : '';
 	const count = Math.max(0, Math.round(finite(sv?.players)));
-	const who = nb ? `${fixed(count)} ${count === 1 ? 'spiller' : 'spillere'}` : players(count);
+	const who = swedish ? `${fixed(count)} spelare` : nb ? `${fixed(count)} ${count === 1 ? 'spiller' : 'spillere'}` : players(count);
 	const phases = phaseShares(p, locale);
 	const description = nb
-		? describe(`${length}${version ? ` i ${version}` : ''} med ${who}.`, phases, ` Tregeste tick tok ${slowest} ms.`, true)
+		? describe(`${length}${version ? ` i ${version}` : ''} med ${who}.`, phases, swedish ? ` Långsammaste tick tog ${slowest} ms.` : ` Tregeste tick tok ${slowest} ms.`, true)
 		: describe(`${length}${version ? ` on ${version}` : ''} with ${who}.`, phases, ` Slowest tick ${slowest} ms.`, false);
 	return {
 		title: nb ? `Profil · ${tps} TPS, ${mean} ms per tick` : `Profile: ${tps} TPS, ${mean} ms a tick`,

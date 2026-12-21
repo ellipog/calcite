@@ -1,0 +1,68 @@
+---
+title: Egna register
+description: Funktionerna i calcite_v1 i gruppen registry.
+---
+
+# Egna register
+
+Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
+
+Egna registerposter som bara kan läggas till, registrerade vid inläsningen, innan världen läses in.
+
+## registry_register
+
+Lägger till en post i ett register innan världen läses in. Poster kan bara läggas till och sparas efter id med namnrymd, så världar behåller dem genom uppdateringar av pluginen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 97 | 1.0 | global, bara inläsningsfasen | `registries` | `custom_registries` | versionstålig |
+
+```c
+int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | Registret. |
+| `name` | `str` | Postens id, i pluginens namnrymd. |
+| `definition` | `bytes` | Posten, som en NBT-compound i den form som registrets datapaketformat eller referensdokumentationen anger. Ett block eller en entitet kan sätta `display` till ett id för en föremålsmodell från pluginens serverade resurspaket; en entitet behöver också en `template`. |
+
+Resultat: [`handle:registry_entry`](README.md#handles). Posten.
+
+## block_states_register
+
+Ger ett eget block dess egenskaper, som skapar dess sammanhängande blocktillstånds-id:n, med varje tillstånds former, ljus och ljud.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 98 | 1.0 | global, bara inläsningsfasen | `registries` | `custom_registries` | versionstålig |
+
+```c
+int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uint8_t* properties_ptr, size_t properties_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `block` | [`handle:registry_entry`](README.md#handles) | Det egna blocket. |
+| `properties` | `bytes` | En NBT-compound med egenskaper och inställningar per tillstånd. |
+
+Resultat: `u32`. Blockets första tillstånds-id. Resten följer i mixed-radix-ordning.
+
+## recipe_register
+
+Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Ändringar kräver en omstart av servern. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, bara inläsningsfasen | `registries` | `custom_registries` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Recept-id i den här pluginens namnrymd, upp till 256 byte. |
+| `definition` | `str` | JSON i datapaketsformat på upp till 8192 byte. Resultat och ingredienser i rutnätet kan använda inbyggda föremål eller vanilla-baserade föremål som den här pluginen redan har registrerat. I rutnätet matchar `{item, components}` varje angiven komponent i fullt omfång, inklusive föremålets standardvärden. Sådana recept visas inte i receptboken. Resultat och kontroller i rutnätet stöder namn, beskrivning, föremålsmodeller, egen modelldata, `minecraft:potion_contents` och `minecraft:potion_duration_scale` (flyttal 0–64). En brygd kan kombinera en inbyggd grundbrygd med upp till 32 egna effekter (1–1000000 tickar, förstärkare 0–255). Stationers indata använder vanilla-id:n eller icke-tomma listor med id:n. Tillagning och stenhuggning tar ett `ingredient`. Tillagning kräver `cookingtime` (1–32767 tickar). Valfri `experience` ligger mellan 0 och 32767 och måste vara 0 för lägereldar. Bryggning tar objekten `input` och `reagent` med `item` och ett valfritt `potion_contents.potions`-filter för grundbrygder. Varje matchande flaska ger ett `output`-föremål. Smide kräver `base`, godtar valfria `template` och `addition`, och ger ett `result`-föremål. Transmutation tar skilda vanilla-id:n eller listor för `input` och `material`. Den kopierar indatats komponentpatch till ett annat vanilla-`result` utan åsidosättningar. `material_count` är ett fast antal platser från 1 till 8 (standard 1). Bryggning kan också filtrera `potion_contents.effects` med `contains`, `count` och `size`. Varje test kopplar effekt-id:n till valfria intervall för `duration` och `amplifier`, plus booleska `ambient` och `visible`. Varje lista och test godtar 1 till 32 poster. Både `potions` och `effects` måste matcha om de anges. |
+
+Returnerar 0 vid framgång.
