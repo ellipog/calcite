@@ -62,7 +62,7 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
@@ -109,9 +109,9 @@ import world.entities.{Entities, EntityTicking}
 import world.body.{HOSTILE_SOURCE}
 import world.brain.{BrainEdit, BrainTable}
 import world.event_source.{EventSource}
-import world.game_events.{post, post_at_block}
+import world.game_events.{post, post_at_block, received_power}
 import world.sculk_spread.{bloom}
-import world.vibrations.{Carried, EntityListener, Hearing, ListenerEntry, Vibration, is_builtin_game_event, listener_kind_of, post_chunk_reads}
+import world.vibrations.{Carried, EntityListener, GE_TAG_ALLAY, GE_TAG_IGNORE_SNEAKING, GE_TAG_SHRIEKER, GE_TAG_VIBRATIONS, GE_TAG_WARDEN, Hearing, LISTENER_CALIBRATED, LISTENER_SHRIEKER, ListenerEntry, Selector, Vibration, frequency, is_builtin_game_event, listener_kind_of, post_chunk_reads}
 import world.warden_tracker.{MOST_WARNINGS}
 import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{FLUID_VANILLA, FluidRules, VanillaFluidRules, tick_fluid_with}
@@ -128,7 +128,7 @@ import world.random_ticks.{BlockRandom, RandomTicks, TickPlace}
 import server.terrain_loan.{BlockChange, TerrainLoan}
 import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{container_id_matches, container_signal_of, slots_signal}
-import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, tripwire_entered}
+import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, sculk_activate, tripwire_entered}
 import world.implicit_components.{data_loads, with_item_components}
 import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, filter_update_fields, in_spawnable_bounds, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, put_all_waiting, saved_block_entities, saved_block_entities_in, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, CATALYST_TICKER, VIBRATION_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed_with_notice, stop_song, stop_song_with_notice, tick_block_entity, ticker_of}
@@ -197,7 +197,7 @@ import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SHAPE_WATERLOGGED_ONLY, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SHAPE_WATERLOGGED_ONLY, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, VIB_FLAG_OCCLUDES, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, RegistryGenTables, TemplatePlacement, TerrainHook, Worker, setup_data}
 import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
@@ -367,12 +367,16 @@ struct Columns {
     save_orders: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
     // The places of each chunk's block entities that listen for game events (CAL-275).
     listeners: Listeners = Listeners {}
+    // Cached 64-bit mask per chunk of which sections may contain `#occludes_vibration_signals`
+    // blocks, invalidated on chunk load/unload, tag reload, or occluder block changes.
+    occludes_masks: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
     // The copies of the chunks set since they came, and of the saved block entities of each
     // chunk's rest that has some, the last mob wave's columns shared, which the next wave's share
     // again where the level's are as they were (CAL-1748). A chunk's go as it unloads, and all
     // of them after a tick no wave ran in.
     shared_live: OpenHashMap<i64, Shared<Chunk>> = OpenHashMap<i64, Shared<Chunk>>()
     shared_rests: OpenHashMap<i64, SharedRestBlockEntities> = OpenHashMap<i64, SharedRestBlockEntities>()
+    shared_block_entities: OpenHashMap<i64, Shared<OpenHashMap<BlockPos, Tag>>> = OpenHashMap<i64, Shared<OpenHashMap<BlockPos, Tag>>>()
     shared_flat: Shared<Chunk>? = none
     shared_gen_flat: Shared<Chunk>? = none
     shared_gen_flat_unpacked: Shared<Chunk>? = none
@@ -1555,6 +1559,8 @@ impl Columns {
         self.invalidate_rtick()
         _ = self.remove_live(k)
         _ = self.shared_rests.remove(k)
+        _ = self.shared_block_entities.remove(k)
+        _ = self.occludes_masks.remove(k)
         _ = self.block_entities.remove(k)
         _ = self.pending.remove(k)
         self.clear_chunk_hoppers_held(k)
@@ -1683,6 +1689,8 @@ impl Columns {
         self.invalidate_rtick()
         let rest = self.rests.take(k)
         _ = self.shared_rests.remove(k)
+        _ = self.shared_block_entities.remove(k)
+        _ = self.occludes_masks.remove(k)
         let changed = self.remove_live(k)
         let entities = self.block_entities.remove(k)
         _ = self.orders.remove(k)
@@ -1766,6 +1774,7 @@ impl Columns {
         for (pos, direction) in batch.roles {
             let k = pos.chunk().pack()
             batch.write(direction, mut self.block_entities[k][pos])
+            _ = self.shared_block_entities.remove(k)
             dirty.insert(k)
         }
         return dirty
@@ -1786,6 +1795,7 @@ impl Columns {
     fn ensure_block_entities(mut self, k: i64) -> bool {
         if not self.block_entities.contains(k) and self.rests.has_block_entities(k) {
             self.block_entities.insert(k, self.rest_map(k))
+            _ = self.shared_block_entities.remove(k)
             return true
         }
         return false
@@ -1795,6 +1805,7 @@ impl Columns {
     // isn't yet, for a block set to change; its listeners found again as they're next read.
     fn own_block_entities(mut self, k: i64) -> OpenHashSet<i64> {
         var dirty = self.flush_hoppers()
+        _ = self.shared_block_entities.remove(k)
         if self.prepare_block_entities(k) {
             dirty.insert(k)
         }
@@ -1804,6 +1815,7 @@ impl Columns {
     fn prepare_block_entities(mut self, k: i64) -> bool {
         if not self.block_entities.contains(k) {
             self.block_entities.insert(k, self.rest_map(k))
+            _ = self.shared_block_entities.remove(k)
             return true
         }
         return false
@@ -1820,14 +1832,14 @@ impl Columns {
             for (pos, saved) in self.block_entities[k] {
                 let kind = listener_kind_of_tag(saved)
                 if kind != 0u8 {
-                    order.push(ListenerEntry { pos: pos, kind: kind })
+                    order.push(ListenerEntry { pos: pos, packed: pos.pack(), kind: kind })
                 }
             }
         } else {
             for (pos, saved) in self.rest_map(k) {
                 let kind = listener_kind_of_tag(saved)
                 if kind != 0u8 {
-                    order.push(ListenerEntry { pos: pos, kind: kind })
+                    order.push(ListenerEntry { pos: pos, packed: pos.pack(), kind: kind })
                 }
             }
         }
@@ -1845,14 +1857,14 @@ impl Columns {
             for (pos, saved) in self.block_entities[k] {
                 let kind = listener_kind_of_tag(saved)
                 if kind != 0u8 {
-                    order.push(ListenerEntry { pos: pos, kind: kind })
+                    order.push(ListenerEntry { pos: pos, packed: pos.pack(), kind: kind })
                 }
             }
         } else {
             for (pos, saved) in self.rest_map(k) {
                 let kind = listener_kind_of_tag(saved)
                 if kind != 0u8 {
-                    order.push(ListenerEntry { pos: pos, kind: kind })
+                    order.push(ListenerEntry { pos: pos, packed: pos.pack(), kind: kind })
                 }
             }
         }
@@ -2596,6 +2608,8 @@ fn within_hopper_bounds(bounds: Aabb?, pos: BlockPos) -> bool {
 // block there must be of for it to tick, `isValid`; and whether it's yet to tick (CAL-130).
 struct Ticker {
     pos: BlockPos
+    packed: i64
+    chunk_k: i64
     id: u64
     kind: i32
     first: bool
@@ -3045,6 +3059,40 @@ fn read_owner_slots_follow_layout() {
     let next = RegionReadCaches.new(Shared(Owners.of_layout(layout, [near, moved])), 0, ids, [ChunkReads.slots_only()])
     assert(next.index(second) == 0)
     assert(next.index(ChunkPos { x: 65, z: 0 }.pack()) == 2)
+}
+
+// Live in-memory vibration state for active or recently activated sculk sensors and shriekers,
+// avoiding NBT `Tag.Compound` encode/decode on every game event and block-entity tick. Flushed
+// back into `columns.block_entities[k][pos]` on chunk unload, save, or external block-entity edit.
+struct VibrationLive {
+    pos: BlockPos
+    chunk_k: i64
+    kind: u8
+    current: Vibration? = none
+    travel: i32 = 0
+    selector: Selector = Selector {}
+    selector_freq: i32 = 0
+    last_freq: i32 = -1
+    dirty_listener: bool = false
+    dirty_freq: bool = false
+    wheel_wake: i64 = 0
+    wheel_idx: usize = 0
+}
+
+fn apply_vibration_live_with_travel(lv: VibrationLive, travel: i32, tag: mut Tag) {
+    let Tag.Compound(fields) = mut tag else return
+    if lv.dirty_listener {
+        let carried = Carried {
+            current: lv.current.copy(),
+            travel: travel,
+            selector: lv.selector.copy(),
+            reload_particle: false,
+        }
+        fields.insert(String("listener"), carried.to_tag())
+    }
+    if lv.dirty_freq and lv.last_freq >= 0 {
+        fields.insert(String("last_vibration_frequency"), Tag.Int(lv.last_freq))
+    }
 }
 
 pub struct Level {
@@ -4127,6 +4175,14 @@ pub struct Level {
     hopper_cool_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     hopper_cool_buckets: List<List<i64>> = List<List<i64>>()
     hopper_cool_ticking_len: usize = 0
+    // Live in-memory vibration state and 16-slot timing wheel for in-flight vibrations.
+    live_vib: OpenHashMap<i64, VibrationLive> = OpenHashMap<i64, VibrationLive>()
+    live_vib_chunks: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
+    vib_parked: OpenHashSet<i64> = OpenHashSet<i64>()
+    vib_wheel_buckets: List<List<i64>> = List<List<i64>>()
+    vib_wheel_chunks: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
+    vib_wheel_ticking_len: usize = 0
+    be_ticked_time: i64 = -1
     last_max_stack_id: String = String()
     last_max_stack_limit: i32 = 0
     touched_tick: i64 = -1
@@ -4457,6 +4513,17 @@ impl Level {
             if let current = self.columns.block_entities.find(k) {
                 tags.clear()
                 for (pos, tag) in current { tags.insert(pos, self.columns.current_tag(pos, tag)) }
+            }
+            if let ps = self.live_vib_chunks.find(k) {
+                for p in ps {
+                    if let lv = self.live_vib.find(p) {
+                        if lv.dirty_listener or lv.dirty_freq {
+                            if let entry = mut tags.find(lv.pos) {
+                                self.apply_vibration_live(lv, mut entry)
+                            }
+                        }
+                    }
+                }
             }
             v.columns.block_entities.insert(k, tags)
             if let pending = self.columns.pending.find(k) { v.columns.pending.insert(k, pending.copy()) }
@@ -4957,6 +5024,23 @@ impl Level {
     }
 
     fn mark_terrain_dirty(mut self, k: i64) {
+        _ = self.columns.shared_block_entities.remove(k)
+        self.terrain_revision += 1
+        self.mark_weather_chunk(k)
+        if not self.columns.terrain_dirty_all {
+            if self.columns.terrain_dirty_last_ok and self.columns.terrain_dirty_last_k == k {
+                return
+            }
+            if self.spawn_audit and not self.terrain_marked(k) { self.terrain_marks += 1 }
+            self.columns.terrain_dirty.insert(k)
+            self.columns.terrain_dirty_last_k = k
+            self.columns.terrain_dirty_last_ok = true
+        }
+    }
+
+    // Marks chunk `k` dirty for mob terrain without invalidating `shared_block_entities[k]`,
+    // used when only block states (not `columns.block_entities[k]`) changed.
+    fn mark_terrain_blocks_only(mut self, k: i64) {
         self.terrain_revision += 1
         self.mark_weather_chunk(k)
         if not self.columns.terrain_dirty_all {
@@ -4995,6 +5079,7 @@ impl Level {
     fn mark_terrain_all(mut self) {
         self.terrain_revision += 1
         self.weather_config_revision += 1
+        self.columns.shared_block_entities.clear()
         self.columns.terrain_dirty_all = true
         self.columns.terrain_dirty.clear()
         self.columns.terrain_level.clear()
@@ -5047,9 +5132,10 @@ impl Level {
     /// was last asked, as the waves have stopped, the players come together (CAL-1748).
     pub fn let_go_of_idle_terrain(mut self) {
         if self.terrain_builds == 0 {
-            if not self.columns.shared_live.is_empty() or not self.columns.shared_rests.is_empty() {
+            if not self.columns.shared_live.is_empty() or not self.columns.shared_rests.is_empty() or not self.columns.shared_block_entities.is_empty() {
                 self.columns.shared_live.clear()
                 self.columns.shared_rests.clear()
+                self.columns.shared_block_entities.clear()
                 self.columns.terrain_dirty_all = true
                 self.columns.terrain_dirty.clear()
                 self.columns.terrain_level.clear()
@@ -5213,8 +5299,16 @@ impl Level {
             _ = self.columns.shared_rests.remove(k)
         }
         var block_entities: Shared<OpenHashMap<BlockPos, Tag>>? = none
-        if let entries = self.columns.block_entities.find(k) {
-            block_entities = some(Shared(entries.copy()))
+        if self.columns.block_entities.contains(k) {
+            if let cached = self.columns.shared_block_entities.find(k) {
+                block_entities = some(cached.copy())
+            } else {
+                let shared = Shared(self.columns.block_entities[k].copy())
+                self.columns.shared_block_entities.insert(k, shared.copy())
+                block_entities = some(shared)
+            }
+        } else {
+            _ = self.columns.shared_block_entities.remove(k)
         }
         var pending: Shared<JavaHashMap<BlockPos, Tag>>? = none
         if let entries = self.columns.pending.find(k) {
@@ -5468,6 +5562,15 @@ impl Level {
         }
         for k in stale_rests {
             _ = self.columns.shared_rests.remove(k)
+        }
+        var stale_be = List<i64>()
+        for (k, _) in self.columns.shared_block_entities {
+            if not self.columns.block_entities.contains(k) {
+                stale_be.push(k)
+            }
+        }
+        for k in stale_be {
+            _ = self.columns.shared_block_entities.remove(k)
         }
         var buckets = List<Shared<TerrainBucket>>()
         for m in raw {
@@ -12025,6 +12128,7 @@ impl Level {
         self.weather_config_revision += 1
         self.flush_hoppers()
         self.cooking_examples.clear()
+        self.columns.occludes_masks.clear()
         self.void_air_state = env.facts.ids.void_air_state
         self.env = some(Shared(env))
         // The points of interest of the chunks that came before, in the order they came.
@@ -12063,6 +12167,7 @@ impl Level {
         self.weather_config_revision += 1
         self.flush_hoppers()
         self.cooking_examples.clear()
+        self.columns.occludes_masks.clear()
         var env = held.value.copy()
         env.facts = facts.copy()
         self.void_air_state = env.facts.ids.void_air_state
@@ -12460,6 +12565,7 @@ impl Level {
     pub fn put_block_entity_tag(mut self, x: i32, y: i32, z: i32, tag: own Tag) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        self.drop_vibration_at(pos.pack())
         self.note_pos_mutated(pos.pack())
         self.own_block_entities(k)
         // Read from its tag, its vibration's particle's sent again (CAL-275).
@@ -14536,6 +14642,15 @@ impl Level {
         if self.columns.reload_chunks.is_empty() {
             self.columns.reload_chunks = OpenHashSet<i64>()
         }
+        if self.columns.occludes_masks.is_empty() {
+            self.columns.occludes_masks = OpenHashMap<i64, u64>()
+        }
+        if self.live_vib.is_empty() {
+            self.live_vib = OpenHashMap<i64, VibrationLive>()
+        }
+        if self.live_vib_chunks.is_empty() {
+            self.live_vib_chunks = OpenHashMap<i64, List<i64>>()
+        }
         if self.columns.reloaded.is_empty() {
             self.columns.reloaded = OpenHashSet<i64>()
         }
@@ -15127,7 +15242,6 @@ impl Level {
             self.emptied_before = self.emptied_openers.copy()
             self.emptied_openers.clear()
         }
-        self.ticking_entities = true
         if not self.pending_tickers.is_empty() {
             let added = self.pending_tickers.copy()
             self.pending_tickers.clear()
@@ -15136,6 +15250,25 @@ impl Level {
             }
             self.active_tickers_valid = false
         }
+        if not self.vib_parked.is_empty() {
+            if not runs or self.ticking.len() != self.vib_wheel_ticking_len {
+                self.flush_all_vib_wheel()
+            } else {
+                self.wake_due_vib_wheel()
+                if not self.vib_parked.is_empty() {
+                    var dirty_chunks = List<i64>()
+                    for (ck, cnt) in self.vib_wheel_chunks {
+                        if cnt > 0 {
+                            dirty_chunks.push(ck)
+                        }
+                    }
+                    for ck in dirty_chunks {
+                        self.touched_blocks_only(ck)
+                    }
+                }
+            }
+        }
+        self.ticking_entities = true
         if not self.hopper_sleep.is_empty() {
             if self.ticking.len() != self.hopper_sleep_ticking_len {
                 self.clear_hopper_sleep()
@@ -15187,8 +15320,11 @@ impl Level {
         if not self.active_tickers_valid {
             return
         }
-        let idx = self.idle_excluded.remove(p) else return
-        if self.ticking_entities or self.active_tickers.len() > 256usize {
+        let idx = self.idle_excluded.remove(p) else {
+            self.active_tickers_valid = false
+            return
+        }
+        if self.ticking_entities or self.active_tickers.len() > 1024usize {
             self.active_tickers_valid = false
             return
         }
@@ -15377,6 +15513,509 @@ impl Level {
             b.clear()
         }
         self.active_tickers_valid = false
+    }
+
+    // Exact remaining `event_delay` for a `VibrationLive` entry, including when parked in the
+    // timing wheel across any tick phase (before, during, or after `resume_block_entities_in`).
+    fn vib_current_travel(self, lv: VibrationLive) -> i32 {
+        if lv.wheel_wake <= 0 {
+            return lv.travel
+        }
+        let passed = self.be_ticked_time == self.game_time or (self.ticking_entities and lv.wheel_idx < self.current_ticker_pos)
+        let rem = (lv.wheel_wake - self.game_time) + (if passed { 0 } else { 1 })
+        return i32.wrap(rem.max(0))
+    }
+
+    fn apply_vibration_live(self, lv: VibrationLive, tag: mut Tag) {
+        let travel = self.vib_current_travel(lv)
+        apply_vibration_live_with_travel(lv, travel, mut tag)
+    }
+
+    fn block_entities_map_with_vib(self, k: i64) -> OpenHashMap<BlockPos, Tag> {
+        var map = self.columns.block_entities_of(k)
+        if let ps = self.live_vib_chunks.find(k) {
+            for p in ps {
+                if let lv = self.live_vib.find(p) {
+                    if lv.dirty_listener or lv.dirty_freq {
+                        if let entry = mut map.find(lv.pos) {
+                            self.apply_vibration_live(lv, mut entry)
+                        }
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    fn load_vibration_live(mut self, p: i64, pos: BlockPos, k: i64, fallback_kind: u8) {
+        if self.live_vib.contains(p) {
+            return
+        }
+        if self.waits(k, pos) {
+            self.promote_waiting(k, pos, true)
+        }
+        var kind = fallback_kind
+        var carried = Carried {}
+        var found = false
+        if let m = self.columns.block_entities.find(k) {
+            if let tag = m.find(pos) {
+                let (tk, tc) = tag_read_vibration(tag)
+                if tk != 0u8 { kind = tk }
+                carried = tc
+                found = true
+            }
+        }
+        if not found {
+            if let saved = self.block_entity_at(k, pos) {
+                let (tk, tc) = tag_read_vibration(saved)
+                if tk != 0u8 { kind = tk }
+                carried = tc
+            }
+        }
+        let sel_freq = if let c = carried.selector.chosen { frequency(c.event.copy()) } else { 0 }
+        let lv = VibrationLive {
+            pos: pos,
+            chunk_k: k,
+            kind: kind,
+            current: carried.current,
+            travel: carried.travel,
+            selector: carried.selector,
+            selector_freq: sel_freq,
+        }
+        self.live_vib.insert(p, lv)
+        if let list = mut self.live_vib_chunks.find(k) {
+            list.push(p)
+        } else {
+            self.live_vib_chunks.insert(k, [p])
+        }
+    }
+
+    fn park_vib_wheel(mut self, p: i64, chunk_k: i64, idx: usize, wake: i64) {
+        if self.vib_parked.is_empty() {
+            self.vib_wheel_ticking_len = self.ticking.len()
+            if self.vib_wheel_buckets.is_empty() {
+                for _ in 0..16 {
+                    self.vib_wheel_buckets.push(List<i64>())
+                }
+            }
+        }
+        if let lv = mut self.live_vib.find(p) {
+            lv.wheel_wake = wake
+            lv.wheel_idx = idx
+        }
+        if not self.vib_parked.contains(p) {
+            self.vib_parked.insert(p)
+            let prev = self.vib_wheel_chunks.get(chunk_k) ?? 0
+            self.vib_wheel_chunks.insert(chunk_k, prev + 1)
+        }
+        self.vib_wheel_buckets[usize.wrap(wake & 15)].push(p)
+        if not self.active_tickers_valid or self.active_tickers.len() > 1024usize {
+            self.active_tickers_valid = false
+        }
+    }
+
+    fn wake_due_vib_wheel(mut self) {
+        let b = usize.wrap(self.game_time & 15)
+        if b >= self.vib_wheel_buckets.len() or self.vib_wheel_buckets[b].is_empty() {
+            return
+        }
+        let bucket = self.vib_wheel_buckets[b].copy()
+        self.vib_wheel_buckets[b].clear()
+        var woke_indices = List<usize>()
+        for p in bucket {
+            if not self.vib_parked.contains(p) {
+                continue
+            }
+            var due = false
+            var chunk_k: i64 = 0
+            var w_idx: usize = 0
+            if let lv = mut self.live_vib.find(p) {
+                if lv.wheel_wake > 0 and lv.wheel_wake <= self.game_time {
+                    lv.travel = 1
+                    lv.wheel_wake = 0
+                    lv.dirty_listener = true
+                    chunk_k = lv.chunk_k
+                    w_idx = lv.wheel_idx
+                    due = true
+                }
+            }
+            if due {
+                self.vib_parked.remove(p)
+                if let cnt = self.vib_wheel_chunks.get(chunk_k) {
+                    if cnt <= 1 {
+                        _ = self.vib_wheel_chunks.remove(chunk_k)
+                    } else {
+                        self.vib_wheel_chunks.insert(chunk_k, cnt - 1)
+                    }
+                }
+                woke_indices.push(w_idx)
+            } else {
+                self.vib_wheel_buckets[b].push(p)
+            }
+        }
+        if not woke_indices.is_empty() {
+            if self.active_tickers_valid and self.active_tickers.len() + woke_indices.len() <= 1024usize {
+                for idx in woke_indices {
+                    var lo: usize = 0
+                    var hi = self.active_tickers.len()
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2
+                        if self.active_tickers[mid] < idx {
+                            lo = mid + 1
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    if lo == self.active_tickers.len() or self.active_tickers[lo] != idx {
+                        self.active_tickers.insert(lo, idx)
+                    }
+                }
+            } else {
+                self.active_tickers_valid = false
+            }
+        }
+    }
+
+    fn flush_all_vib_wheel(mut self) {
+        if self.vib_parked.is_empty() {
+            return
+        }
+        var all = List<i64>()
+        for p in self.vib_parked {
+            all.push(p)
+        }
+        for p in all {
+            var rem: i32 = 0
+            var found = false
+            if let lv = self.live_vib.find(p) {
+                rem = self.vib_current_travel(lv)
+                found = true
+            }
+            if found {
+                if let lvm = mut self.live_vib.find(p) {
+                    lvm.travel = rem
+                    lvm.wheel_wake = 0
+                    lvm.dirty_listener = true
+                }
+            }
+        }
+        self.vib_parked.clear()
+        self.vib_wheel_chunks.clear()
+        for b in mut self.vib_wheel_buckets {
+            b.clear()
+        }
+        self.active_tickers_valid = false
+    }
+
+    fn unpark_vib_pos(mut self, p: i64, chunk_k: i64) {
+        if not self.vib_parked.contains(p) {
+            return
+        }
+        self.vib_parked.remove(p)
+        if let cnt = self.vib_wheel_chunks.get(chunk_k) {
+            if cnt <= 1 {
+                _ = self.vib_wheel_chunks.remove(chunk_k)
+            } else {
+                self.vib_wheel_chunks.insert(chunk_k, cnt - 1)
+            }
+        }
+        self.active_tickers_valid = false
+    }
+
+    fn remove_from_live_vib_chunks(mut self, k: i64, p: i64) {
+        var empty = false
+        if let list = mut self.live_vib_chunks.find(k) {
+            var i: usize = 0
+            while i < list.len() {
+                if list[i] == p {
+                    let last = list.len() - 1
+                    if i != last {
+                        list[i] = list[last]
+                    }
+                    _ = list.pop()
+                    break
+                }
+                i += 1
+            }
+            empty = list.is_empty()
+        }
+        if empty {
+            _ = self.live_vib_chunks.remove(k)
+        }
+    }
+
+    fn flush_vibration_at(mut self, p: i64) {
+        if self.live_vib.is_empty() {
+            return
+        }
+        let lv = self.live_vib.remove(p) else return
+        let k = lv.chunk_k
+        let pos = lv.pos
+        let rem = self.vib_current_travel(lv)
+        if lv.wheel_wake > 0 {
+            self.unpark_vib_pos(p, k)
+        }
+        self.remove_from_live_vib_chunks(k, p)
+        if not lv.dirty_listener and not lv.dirty_freq {
+            return
+        }
+        var flushed = lv
+        flushed.travel = rem
+        flushed.wheel_wake = 0
+        if self.columns.prepare_block_entities(k) {
+            self.mark_terrain_dirty(k)
+        }
+        var wrote = false
+        if let m = mut self.columns.block_entities.find(k) {
+            if let entry = mut m.find(pos) {
+                apply_vibration_live_with_travel(flushed, rem, mut entry)
+                wrote = true
+            }
+        }
+        if wrote {
+            self.mark_terrain_dirty(k)
+        }
+    }
+
+    fn drop_vibration_at(mut self, p: i64) {
+        if self.live_vib.is_empty() {
+            return
+        }
+        let lv = self.live_vib.remove(p) else return
+        if lv.wheel_wake > 0 {
+            self.unpark_vib_pos(p, lv.chunk_k)
+        }
+        self.remove_from_live_vib_chunks(lv.chunk_k, p)
+    }
+
+    fn flush_and_drop_chunk_vibrations(mut self, k: i64) {
+        let ps = self.live_vib_chunks.remove(k) else return
+        var any_dirty = false
+        var to_write = List<VibrationLive>()
+        for p in ps {
+            if let lv = self.live_vib.remove(p) {
+                let rem = self.vib_current_travel(lv)
+                if lv.wheel_wake > 0 {
+                    self.unpark_vib_pos(p, k)
+                }
+                if lv.dirty_listener or lv.dirty_freq {
+                    var flushed = lv
+                    flushed.travel = rem
+                    flushed.wheel_wake = 0
+                    to_write.push(flushed)
+                    any_dirty = true
+                }
+            }
+        }
+        if not any_dirty {
+            return
+        }
+        _ = self.columns.prepare_block_entities(k)
+        if let m = mut self.columns.block_entities.find(k) {
+            for flushed in to_write {
+                if let entry = mut m.find(flushed.pos) {
+                    apply_vibration_live_with_travel(flushed, flushed.travel, mut entry)
+                }
+            }
+        }
+        self.mark_terrain_dirty(k)
+    }
+
+    fn drop_chunk_vibrations(mut self, k: i64) {
+        let ps = self.live_vib_chunks.remove(k) else return
+        for p in ps {
+            if let lv = self.live_vib.remove(p) {
+                if lv.wheel_wake > 0 {
+                    self.unpark_vib_pos(p, k)
+                }
+            }
+        }
+    }
+
+    fn vib_data_changed_fast(mut self, f: Facts, pos: BlockPos, chunk_k: i64) -> bool {
+        self.touched_blocks_only(chunk_k)
+        if not self.has_nearby_comparator(pos.x, pos.y, pos.z) {
+            return false
+        }
+        match self.state(f, pos.x, pos.y, pos.z) {
+            ok(cur) => {
+                if cur != f.ids.air_state {
+                    match update_output_signal(f, mut self, f.block(cur), pos.x, pos.y, pos.z) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                }
+            },
+            err(thrown) => self.report(thrown.message),
+        }
+        return true
+    }
+
+    // Inline `VibrationSystem.Ticker.tick` operating directly on `live_vib` without NBT
+    // encode/decode or `push_context_values`. Returns true if the listener remains active (or
+    // parked in `vib_wheel`), false if idle and ready to be added to `idle_tickers`.
+    fn tick_vibration_inline(mut self, f: Facts, state: u32, pos: BlockPos, p: i64, chunk_k: i64, cur_idx: usize) -> bool {
+        if not self.live_vib.contains(p) {
+            if not self.block_entity_vibration_active(pos.x, pos.y, pos.z) {
+                return false
+            }
+            let block = f.block(state)
+            let fallback_kind = if block == f.ids.sculk_shrieker {
+                LISTENER_SHRIEKER
+            } else if block == f.ids.calibrated_sculk_sensor {
+                LISTENER_CALIBRATED
+            } else {
+                1u8
+            }
+            self.load_vibration_live(p, pos, chunk_k, fallback_kind)
+        }
+        // Step 1: check idle or launch queued candidate if `current == none`.
+        var launched = false
+        var launch_v: Vibration? = none
+        var launch_travel: i32 = 0
+        var is_idle = false
+        var wait_next_tick = false
+        {
+            if let lv = mut self.live_vib.find(p) {
+                if lv.current == none {
+                    if lv.selector.chosen == none {
+                        is_idle = true
+                    } else if let chosen = lv.selector.chosen_by(self.game_time) {
+                        let travel = mth_floor(f64(chosen.distance))
+                        lv.travel = travel
+                        lv.current = some(chosen.copy())
+                        lv.selector.start_over()
+                        lv.selector_freq = 0
+                        lv.dirty_listener = true
+                        launch_v = some(chosen)
+                        launch_travel = travel
+                        launched = true
+                    } else {
+                        wait_next_tick = true
+                    }
+                }
+            }
+        }
+        if is_idle {
+            return false
+        }
+        if wait_next_tick {
+            return true
+        }
+        var launch_had_comp = false
+        if let chosen = launch_v {
+            _ = self.send_vibration(chosen.x, chosen.y, chosen.z, (pos.x, pos.y, pos.z), launch_travel)
+            launch_had_comp = self.vib_data_changed_fast(f, pos, chunk_k)
+        }
+        // Step 2: advance `current` vibration.
+        var has_current = false
+        var travel_before: i32 = 0
+        var v_dist: f32 = 0.0f32
+        var v_x: f64 = 0.0
+        var v_y: f64 = 0.0
+        var v_z: f64 = 0.0
+        {
+            if let lv = self.live_vib.find(p) {
+                if let v = lv.current {
+                    has_current = true
+                    travel_before = lv.travel
+                    v_dist = v.distance
+                    v_x = v.x
+                    v_y = v.y
+                    v_z = v.z
+                }
+            }
+        }
+        if not has_current {
+            return false
+        }
+        let notify_before = travel_before > 0
+        let reload_pend = self.columns.reload_chunks.contains(chunk_k) and not self.columns.reloaded.contains(p) and not self.columns.unread.contains(p)
+        var still_reload_pend = reload_pend
+        if reload_pend {
+            let initial = mth_floor(f64(v_dist))
+            let alpha = 1.0 - f64(travel_before) / f64(initial)
+            let nx = v_x + alpha * (f64(pos.x) + 0.5 - v_x)
+            let ny = v_y + alpha * (f64(pos.y) + 0.5 - v_y)
+            let nz = v_z + alpha * (f64(pos.z) + 0.5 - v_z)
+            if self.send_vibration(nx, ny, nz, (pos.x, pos.y, pos.z), travel_before) {
+                self.columns.reloaded.insert(p)
+                still_reload_pend = false
+            }
+        }
+        let travel_after = if travel_before > 0 { travel_before - 1 } else { 0 }
+        if travel_after > 0 {
+            {
+                if let lv = mut self.live_vib.find(p) {
+                    lv.travel = travel_after
+                    lv.dirty_listener = true
+                }
+            }
+            var had_comp = false
+            if notify_before {
+                had_comp = self.vib_data_changed_fast(f, pos, chunk_k)
+            }
+            // Park ticks `2..N-1` in the 16-slot timing wheel when no comparator or reload particle
+            // requires per-tick side effects.
+            if travel_after > 1 and travel_after <= 15 and not had_comp and not still_reload_pend and self.post_center == none and self.region == none {
+                let wake = self.game_time + i64(travel_after)
+                self.park_vib_wheel(p, chunk_k, cur_idx, wake)
+            }
+            return true
+        }
+        // `travel_after <= 0`: arrival tick! Check `requiresAdjacentChunksToBeTicking`.
+        if not self.chunks_tick_around(pos.x >> 4, pos.z >> 4) {
+            if travel_before > 0 {
+                if let lv = mut self.live_vib.find(p) {
+                    lv.travel = 0
+                    lv.dirty_listener = true
+                }
+            }
+            return true
+        }
+        var arrived_opt: Vibration? = none
+        var kind: u8 = 1u8
+        var has_more = false
+        {
+            if let lv = mut self.live_vib.find(p) {
+                lv.travel = 0
+                arrived_opt = lv.current.take()
+                lv.dirty_listener = true
+                kind = lv.kind
+                has_more = lv.selector.chosen != none
+            }
+        }
+        let arrived = arrived_opt else return has_more
+        if kind == LISTENER_SHRIEKER {
+            let owner = self.source_of(arrived.owner)
+            let behind = if owner.id >= 0 and not owner.removed { owner.responsible } else { self.source_of(arrived.source).responsible }
+            self.shrieker_heard(pos.x, pos.y, pos.z, behind)
+            return has_more
+        }
+        let now = if launched and launch_had_comp {
+            self.own_state(chunk_k, pos.x, pos.y, pos.z) ?? f.ids.air_state
+        } else {
+            state
+        }
+        if f.sculk_phase_id(now) == 0u8 {
+            let frequency_of = frequency(arrived.event.copy())
+            if let lv = mut self.live_vib.find(p) {
+                lv.last_freq = frequency_of
+                lv.dirty_freq = true
+            }
+            let power = received_power(arrived, pos.x, pos.y, pos.z, kind == LISTENER_CALIBRATED)
+            let by = self.source_of(arrived.source)
+            match sculk_activate(f, mut self, now, pos.x, pos.y, pos.z, power, frequency_of, by) {
+                ok => {},
+                err(thrown) => self.report(thrown.message),
+            }
+        }
+        _ = self.vib_data_changed_fast(f, pos, chunk_k)
+        // Re-check live_vib in case `sculk_activate` or `force_step` added a new candidate.
+        if let lv = self.live_vib.find(p) {
+            return lv.current != none or lv.selector.chosen != none
+        }
+        return false
     }
 
     fn drain_woken_hopper_times(mut self, hoppers: mut Hoppers) {
@@ -16046,17 +16685,26 @@ impl Level {
                 return some((hx, hy, hz))
             }
         }
-        // O(active) skip over sleeping/cooling hoppers and idle tickers when at least 25% sleep.
-        let sleeping_total = self.hopper_sleep.len() + self.idle_tickers.len() + self.hopper_cool_until.len()
+        // O(active) skip over sleeping/cooling hoppers, parked vibrations, and idle tickers when at least 25% sleep.
+        let sleeping_total = self.hopper_sleep.len() + self.idle_tickers.len() + self.hopper_cool_until.len() + self.vib_parked.len()
         let use_active_skip = runs and self.columns.hopper_batch == none and sleeping_total > 0 and sleeping_total * 4 >= self.tickers.len()
         if use_active_skip and not self.active_tickers_valid {
             self.active_tickers.clear()
             self.idle_excluded.clear()
+            // Only populate `idle_excluded` when active tickers fit within the incremental cap
+            // (<= 1024); otherwise `wake_idle_ticker` invalidates anyway.
+            let track_idle_excl = self.tickers.len() > 256usize and self.tickers.len() - sleeping_total <= 1024usize
+            let has_hs = not self.hopper_sleep.is_empty()
+            let has_hc = not self.hopper_cool_until.is_empty()
+            let has_vp = not self.vib_parked.is_empty()
+            let has_idle = not self.idle_tickers.is_empty()
             for idx in 0..self.tickers.len() {
-                let tp = self.tickers[idx].pos.pack()
-                if not self.hopper_sleep.contains(tp) and not self.hopper_cool_until.contains(tp) {
-                    if self.idle_tickers.contains(tp) {
-                        self.idle_excluded.insert(tp, idx)
+                let tp = self.tickers[idx].packed
+                if (not has_hs or not self.hopper_sleep.contains(tp)) and (not has_hc or not self.hopper_cool_until.contains(tp)) and (not has_vp or not self.vib_parked.contains(tp)) {
+                    if has_idle and self.idle_tickers.contains(tp) {
+                        if track_idle_excl {
+                            self.idle_excluded.insert(tp, idx)
+                        }
                     } else {
                         self.active_tickers.push(idx)
                     }
@@ -16066,6 +16714,8 @@ impl Level {
         }
         var active_pos: usize = 0
         var last_be_k: i64 = i64.MIN
+        var last_tick_k: i64 = i64.MIN
+        var last_tick_ok = false
         while i < self.tickers.len() {
             if use_active_skip and self.active_tickers_valid {
                 while active_pos < self.active_tickers.len() and self.active_tickers[active_pos] < i {
@@ -16095,7 +16745,7 @@ impl Level {
             self.current_ticker_pos = cur_idx
             let t = self.tickers[cur_idx]
             i = cur_idx + 1
-            let p = t.pos.pack()
+            let p = t.packed
             let binding = self.bindings.get(p) else {
                 self.removed_tickers.push(cur_idx)
                 self.active_tickers_valid = false
@@ -16106,8 +16756,15 @@ impl Level {
                 self.active_tickers_valid = false
                 continue
             }
-            let chunk_k = t.pos.chunk().pack()
-            if not runs or not self.ticks_block_entity_in(t.pos, chunk_k) or (not self.quarantined.is_empty() and self.quarantined.contains(p)) {
+            let chunk_k = t.chunk_k
+            if not runs {
+                continue
+            }
+            if chunk_k != last_tick_k {
+                last_tick_k = chunk_k
+                last_tick_ok = self.dm.in_block_ticking_range(chunk_k) and self.ticking.contains(chunk_k) and self.entities_are_in(chunk_k)
+            }
+            if not last_tick_ok or not self.place.in_border(t.pos.x, t.pos.z) or (not self.quarantined.is_empty() and self.quarantined.contains(p)) {
                 continue
             }
             if not self.idle_tickers.is_empty() and self.idle_tickers.contains(p) {
@@ -16121,6 +16778,11 @@ impl Level {
                 continue
             }
             if not self.hopper_cool_until.is_empty() and self.hopper_cool_until.contains(p) {
+                self.tickers[cur_idx].first = false
+                self.tickers[cur_idx].logged_invalid = false
+                continue
+            }
+            if not self.vib_parked.is_empty() and self.vib_parked.contains(p) {
                 self.tickers[cur_idx].first = false
                 self.tickers[cur_idx].logged_invalid = false
                 continue
@@ -16214,6 +16876,29 @@ impl Level {
                 if self.fast_hopper_tick(f, state, t.pos, chunk_k, cur_idx) {
                     continue
                 }
+            }
+            // Fast inline path for sculk sensors and shriekers: operates directly on `live_vib`,
+            // parks intermediate travel ticks in `vib_wheel`, and avoids context frame alloc and
+            // per-tick NBT encode/decode.
+            if ticker == VIBRATION_TICKER {
+                let be_t0 = self.be_now()
+                let had = self.dropped.len()
+                let pushed_before = self.pushes.len()
+                if not self.tick_vibration_inline(f, state, t.pos, p, chunk_k, cur_idx) {
+                    self.idle_tickers.insert(p)
+                    if not self.active_tickers_valid or self.active_tickers.len() > 1024usize {
+                        self.active_tickers_valid = false
+                    }
+                }
+                self.be_done(be_t0, t.kind, t.pos)
+                self.stopped_for_push = self.pushes.len() > pushed_before
+                let dropped = not self.stopped_for_push and self.dropped.len() > had
+                if dropped or self.hearing_waits() or self.stopped_for_push {
+                    self.stopped_for_drops = dropped
+                    self.ticker_at = i
+                    return some((t.pos.x, t.pos.y, t.pos.z))
+                }
+                continue
             }
             if self.ticker_framed {
                 pop_context()
@@ -16484,6 +17169,7 @@ impl Level {
         self.current_ticker_pos = self.tickers.len()
         if not self.removed_tickers.is_empty() {
             self.flush_hoppers()
+            self.flush_all_vib_wheel()
             var kept = List<Ticker>()
             kept.reserve(self.tickers.len() - self.removed_tickers.len())
             var next = 0usize
@@ -16498,6 +17184,17 @@ impl Level {
             self.removed_tickers.clear()
             self.active_tickers_valid = false
             self.clear_hopper_sleep()
+        } else if self.active_tickers_valid and (not self.idle_tickers.is_empty() or not self.vib_parked.is_empty()) and self.active_tickers.len() <= 1024usize {
+            var kept_active = List<usize>()
+            for idx in self.active_tickers {
+                let tp = self.tickers[idx].packed
+                if self.idle_tickers.contains(tp) {
+                    self.idle_excluded.insert(tp, idx)
+                } else if not self.vib_parked.contains(tp) {
+                    kept_active.push(idx)
+                }
+            }
+            self.active_tickers = kept_active
         }
         if runs and self.columns.hopper_batch == none and self.batch_ticked == none and self.can_batch_hoppers() {
             if let pass = self.hopper_pass(f) {
@@ -16506,6 +17203,7 @@ impl Level {
             }
         }
         self.ticker_at = 0
+        self.be_ticked_time = self.game_time
         self.ticking_entities = false
         return none
     }
@@ -16767,6 +17465,8 @@ impl Level {
         let old = self.bindings.remove(p) else return
         if old.ticker == HOPPER_TICKER {
             self.hopper_pos_set.remove(p)
+        } else if old.ticker == VIBRATION_TICKER and self.vib_parked.contains(p) {
+            self.unpark_vib_pos(p, BlockPos.unpack(p).chunk().pack())
         }
         let k = BlockPos.unpack(p).chunk().pack()
         var empty = false
@@ -16802,7 +17502,7 @@ impl Level {
             self.chunk_tickers.insert(k, List<i64>())
         }
         self.chunk_tickers[k].push(p)
-        let t = Ticker { pos: pos, id: id, kind: kind, first: true }
+        let t = Ticker { pos: pos, packed: pos.pack(), chunk_k: pos.chunk().pack(), id: id, kind: kind, first: true }
         if self.ticking_entities {
             self.pending_tickers.push(t)
         } else {
@@ -16970,6 +17670,7 @@ impl Level {
     // them away, and its moving pistons with them.
     fn drop_tickers(mut self, k: i64) {
         self.flush_all_hopper_cooldowns()
+        self.flush_and_drop_chunk_vibrations(k)
         if not self.motions.is_empty() {
             var gone = List<i64>()
             for (p, _) in self.motions {
@@ -17583,21 +18284,52 @@ impl Level {
         if not self.debug_views.neighbors and not self.experimental_redstone and (self.max_chained < 0 or (self.max_chained >= 10000 and self.update_count + 1000 < self.max_chained)) {
             if let shared = self.env.copy() {
                 let Env { facts: f, .. } = shared.value
-                let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-                if (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.region == none and not self.peeking and self.post_center == none and self.read_cache_hit(k, READ_FULL, true) {
-                    let li = self.columns.rtick_live_idx
-                    var i = 0
-                    while i < 6 {
-                        let d = update_order(i)
-                        let s = self.columns.live_chunks[li].block((x + step_x(d)) & 15, y + step_y(d), (z + step_z(d)) & 15)
+                let cx = x >> 4
+                let cz = z >> 4
+                let k = pack_chunk(cx, cz)
+                let lx = x & 15
+                let lz = z & 15
+                let y_in = y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.read_cache_hit(k, READ_FULL, true)
+                var li_opt: usize? = none
+                if y_in {
+                    if self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k {
+                        li_opt = some(self.columns.rtick_live_idx)
+                    } else {
+                        li_opt = self.columns.live_idx_get(k)
+                    }
+                }
+                if not self.rule_claims.on and lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and (y & 15) >= 1 and (y & 15) <= 14 {
+                    if let li = li_opt {
+                        let (sw, se, sd, su, sn, ss) = self.columns.live_chunks[li].neighbours_6_inner(lx, y, lz)
+                        if f.is_plain_neighbour(f.block(sw)) and f.is_plain_neighbour(f.block(se)) and f.is_plain_neighbour(f.block(sd)) and f.is_plain_neighbour(f.block(su)) and f.is_plain_neighbour(f.block(sn)) and f.is_plain_neighbour(f.block(ss)) {
+                            return
+                        }
+                    }
+                }
+                var i = 0
+                while i < 6 {
+                    let d = update_order(i)
+                    let nx = x + step_x(d)
+                    let ny = y + step_y(d)
+                    let nz = z + step_z(d)
+                    let s_opt: u32? = if let li = li_opt {
+                        if (nx >> 4) == cx and (nz >> 4) == cz {
+                            some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                        } else {
+                            self.state_or_report(f, nx, ny, nz)
+                        }
+                    } else {
+                        self.state_or_report(f, nx, ny, nz)
+                    }
+                    if let s = s_opt {
                         if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
                             self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: i, o: none }, notify)
                             return
                         }
-                        i += 1
                     }
-                    return
+                    i += 1
                 }
+                return
             }
         }
         let o = self.initial_orientation(none, none)
@@ -18669,13 +19401,13 @@ impl Level {
     // flat one, or one not here yet (CAL-1350).
     fn sent_infos(self, k: i64) -> List<BlockEntityInfo> {
         if let idx = self.columns.live_idx.get(k) {
-            return self.infos(self.columns.block_entities_of(k), self.columns.live_chunks[idx])
+            return self.infos(self.block_entities_map_with_vib(k), self.columns.live_chunks[idx])
         }
         if not self.columns.slots.contains(k) {
             return List<BlockEntityInfo>()
         }
         return match self.columns.slots[k] {
-            Body.Saved(s) => self.infos(self.columns.block_entities_of(k), s.chunk.value),
+            Body.Saved(s) => self.infos(self.block_entities_map_with_vib(k), s.chunk.value),
             _ => List<BlockEntityInfo>(),
         }
     }
@@ -18892,6 +19624,7 @@ impl Level {
     // The block entities of the chunk `k`, each with where it is (CAL-415).
     fn block_entities_of(self, k: i64) -> List<(BlockPos, Tag)> {
         var out = List<(BlockPos, Tag)>()
+        let has_vib = self.live_vib_chunks.contains(k)
         if self.columns.block_entities.contains(k) {
             for (pos, t) in self.columns.block_entities[k] {
                 var cur = self.columns.current_tag(pos, t)
@@ -18902,13 +19635,28 @@ impl Level {
                         }
                     }
                 }
+                if has_vib {
+                    if let lv = self.live_vib.find(pos.pack()) {
+                        if lv.dirty_listener or lv.dirty_freq {
+                            self.apply_vibration_live(lv, mut cur)
+                        }
+                    }
+                }
                 out.push((pos, cur))
             }
             return out
         }
         for t in self.columns.rests.block_entities(k) {
             if let pos = place_of(t) {
-                out.push((pos, t.copy()))
+                var cur = t.copy()
+                if has_vib {
+                    if let lv = self.live_vib.find(pos.pack()) {
+                        if lv.dirty_listener or lv.dirty_freq {
+                            self.apply_vibration_live(lv, mut cur)
+                        }
+                    }
+                }
+                out.push((pos, cur))
             }
         }
         return out
@@ -18926,6 +19674,13 @@ impl Level {
             if let wake = self.hopper_cool_until.get(pos.pack()) {
                 if let Tag.Compound(fields) = mut cur {
                     fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(pos.pack(), wake))
+                }
+            }
+        }
+        if not self.live_vib.is_empty() {
+            if let lv = self.live_vib.find(pos.pack()) {
+                if lv.dirty_listener or lv.dirty_freq {
+                    self.apply_vibration_live(lv, mut cur)
                 }
             }
         }
@@ -18982,6 +19737,8 @@ impl Level {
     fn own_block_entity(mut self, k: i64, pos: BlockPos) {
         self.note_pos_mutated(pos.pack())
         self.promote_waiting(k, pos, true)
+        self.flush_vibration_at(pos.pack())
+        _ = self.columns.shared_block_entities.remove(k)
         // Timer writes in unrelated block entities cannot affect a transfer.
         let involved = if let batch = self.columns.hopper_batch {
             self.hopper_pos_set.contains(pos.pack()) or batch.roles.contains(pos)
@@ -19210,6 +19967,9 @@ impl Level {
 
     fn remove_block_entity_with_notice<F: FnMut(Level)>(mut self, k: i64, pos: BlockPos, effects: bool, old: u32, notify: F) {
         self.note_pos_mutated(pos.pack())
+        if not effects {
+            self.drop_vibration_at(pos.pack())
+        }
         // A moving piston's goes with what it moves and its ticker (CAL-125), and a container's
         // with who had it open (CAL-144).
         _ = self.motions.remove(pos.pack())
@@ -20688,6 +21448,7 @@ impl Level {
         // What waits in it promoted, as its save reads each place; nothing ticks after, so
         // nothing's registered (CAL-913).
         self.promote_for_save(k, false)
+        self.flush_and_drop_chunk_vibrations(k)
         if let gone = self.columns.take(k) {
             self.mark_terrain_dirty(k)
             _ = self.came_at.remove(k)
@@ -22549,6 +23310,7 @@ impl Level {
             self.placed_books.push((x, y, z))
         }
         self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
+        _ = self.columns.shared_block_entities.remove(k)
         if mark {
             self.touched(k)
         }
@@ -22589,6 +23351,9 @@ impl Level {
         let was = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         let changed = was != none
         self.table = some(t)
+        if changed {
+            _ = self.columns.occludes_masks.remove(k)
+        }
         self.block_edits += 1
         let flushed = self.refresh_rtick_live(k, li)
         if changed or flushed {
@@ -22931,6 +23696,7 @@ impl Level {
     }
 
     fn discard_unheld_read(mut self, k: i64) {
+        self.drop_chunk_vibrations(k)
         if self.columns.take(k) != none {
             self.mark_terrain_dirty(k)
         }
@@ -24054,6 +24820,7 @@ impl Level {
                 self.deferred_ghost_seeds.insert(k, DeferredGhostSeed { chunk: chunk, light: light, was_full: was_full })
             }
         }
+        self.flush_and_drop_chunk_vibrations(k)
         if let gone = self.columns.take(k) {
             self.stale(k)
             if self.opened {
@@ -24665,6 +25432,58 @@ impl Level {
         }
     }
 
+    // Like `touched(k)`, but marks mob terrain blocks-only so `shared_block_entities[k]` stays
+    // shared when `columns.block_entities[k]` itself was not mutated.
+    fn touched_blocks_only(mut self, k: i64) {
+        if self.spawn_audit and not self.terrain_marked(k) { self.spawn_audit_n[9] += 1 }
+        if not self.journaling and self.touched_tick == self.game_time {
+            if self.touched_last_k == k {
+                self.mark_terrain_blocks_only(k)
+                return
+            }
+            let slot = usize.wrap(((i32.wrap(k) * 31) ^ i32.wrap(k >> 32)) & 255)
+            if self.touched_fast_k[slot] == k {
+                self.touched_last_k = k
+                self.mark_terrain_blocks_only(k)
+                return
+            }
+            if self.touched_tick_set.contains(k) {
+                self.touched_fast_k[slot] = k
+                self.touched_last_k = k
+                self.mark_terrain_blocks_only(k)
+                return
+            }
+        }
+        self.mark_terrain_blocks_only(k)
+        if not self.saves_whole(k) {
+            return
+        }
+        self.unsaved.insert(k)
+        self.settled_saved.remove(k)
+        if not self.preflushed.is_empty() {
+            self.preflushed.remove(k)
+        }
+        _ = self.preflush_unloaded.remove(k)
+        self.save_soon(k)
+        if self.journaling {
+            _ = self.journal_unloaded.remove(k)
+            if not self.journal_dirty.contains(k) {
+                self.journal_dirty.insert(k)
+                self.journal_order.push_last(k)
+            }
+        } else {
+            if self.touched_tick != self.game_time {
+                self.touched_tick_set.clear()
+                self.touched_fast_k = [i64.MIN; 256]
+                self.touched_tick = self.game_time
+            }
+            self.touched_last_k = k
+            self.touched_tick_set.insert(k)
+            let slot = usize.wrap(((i32.wrap(k) * 31) ^ i32.wrap(k >> 32)) & 255)
+            self.touched_fast_k[slot] = k
+        }
+    }
+
     // The chunk at `k` changed in play, a block set in it or a block entity changed: it's
     // unsaved, as `markUnsaved` marks it, and to be saved soon, as its `UnsavedListener` has
     // `saveChunksEagerly` save it (CAL-145).
@@ -25206,6 +26025,14 @@ impl Level {
     // The chunk at `k` as it's saved now it's held whole, with its rest as it is: its block
     // entities, and its ticks if it's full; none if it isn't (CAL-145).
     fn snapshot(mut self, k: i64) -> Whole? {
+        if self.columns.hopper_batch == none and (self.columns.block_entities.contains(k) or self.live_vib_chunks.contains(k)) {
+            if not self.columns.block_entities.contains(k) {
+                _ = self.columns.ensure_block_entities(k)
+            }
+            if self.columns.block_entities.contains(k) and not self.columns.shared_block_entities.contains(k) {
+                self.columns.shared_block_entities.insert(k, Shared(self.columns.block_entities[k].copy()))
+            }
+        }
         if let idx = self.columns.live_idx.get(k) {
             self.columns.live_chunks[idx].share_own()
         }
@@ -25257,12 +26084,53 @@ impl Level {
         }
         let c = chunk else return none
         var r = rest else return none
-        if self.columns.block_entities.contains(k) {
+        var be_base: Shared<OpenHashMap<BlockPos, Tag>>? = none
+        var be_vib_patches = List<VibrationPatch>()
+        var be_hopper_cd = List<(BlockPos, i32)>()
+        var be_order: List<BlockPos>? = none
+        if self.columns.block_entities.contains(k) or self.live_vib_chunks.contains(k) {
             var order: List<BlockPos>? = none
             if let o = self.columns.save_orders.find(k) {
                 order = some(o.copy())
             }
-            r = r.with_block_entities(saved_in_order(self.columns.block_entities_of(k), order))
+            if self.columns.hopper_batch == none {
+                if let cached = self.columns.shared_block_entities.find(k) {
+                    be_base = some(cached.copy())
+                    be_order = order.copy()
+                    if let ps = self.live_vib_chunks.find(k) {
+                        for p in ps {
+                            if let lv = self.live_vib.find(p) {
+                                if lv.dirty_listener or lv.dirty_freq {
+                                    let listener_opt: Carried? = if lv.dirty_listener {
+                                        some(Carried {
+                                            current: lv.current.copy(),
+                                            travel: self.vib_current_travel(lv),
+                                            selector: lv.selector.copy(),
+                                            reload_particle: false,
+                                        })
+                                    } else {
+                                        none
+                                    }
+                                    let freq_val = if lv.dirty_freq { lv.last_freq } else { -1 }
+                                    be_vib_patches.push(VibrationPatch { pos: lv.pos, listener: listener_opt, last_freq: freq_val })
+                                }
+                            }
+                        }
+                    }
+                    if not self.hopper_cool_until.is_empty() {
+                        if let hoppers = self.columns.chunk_hoppers_held.find(k) {
+                            for hp in hoppers {
+                                if let wake = self.hopper_cool_until.get(hp) {
+                                    be_hopper_cd.push((BlockPos.unpack(hp), self.hopper_cool_remaining(hp, wake)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if be_base == none {
+                r = r.with_block_entities(saved_in_order(self.block_entities_map_with_vib(k), order))
+            }
         }
         if let t = self.ticks_now(k) {
             let (block, fluid) = t
@@ -25271,7 +26139,7 @@ impl Level {
         if self.old_chunk(k) {
             r = self.with_blending(k, r)
         }
-        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only })
+        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only, be_base: be_base, be_vib_patches: be_vib_patches, be_hopper_cd: be_hopper_cd, be_order: be_order })
     }
 
     fn inhabited_grid_slot(k: i64) -> usize {
@@ -25464,6 +26332,7 @@ impl Level {
         let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         let old = set else return false
+        _ = self.columns.occludes_masks.remove(k)
         self.block_edits += 1
         self.mark_weather_chunk(k)
         _ = self.refresh_rtick_live(k, li)
@@ -32449,18 +33318,174 @@ impl BlockLevel for Level {
         return self.debug_views.on(DEBUG_GAME_EVENTS)
     }
 
-    fn listeners_in_range(mut self, cx: i32, cz: i32, min_sy: i32, max_sy: i32, bx: i32, by: i32, bz: i32, wanted_mask: u8, check_applicable: bool) -> (List<ListenerEntry>, bool) {
+    fn game_event_tag_flags(mut self, event: String, idx: i32) -> u8 {
+        let shared = self.shared_items.copy() else return 0u8
+        if idx >= 0 and idx < 64 {
+            let bit = 1u64 << u64.wrap(idx)
+            var flags = 0u8
+            if (shared.value.ge_vib_mask & bit) != 0u64 { flags |= GE_TAG_VIBRATIONS }
+            if (shared.value.ge_sneak_mask & bit) != 0u64 { flags |= GE_TAG_IGNORE_SNEAKING }
+            if (shared.value.ge_shrieker_mask & bit) != 0u64 { flags |= GE_TAG_SHRIEKER }
+            if (shared.value.ge_warden_mask & bit) != 0u64 { flags |= GE_TAG_WARDEN }
+            if (shared.value.ge_allay_mask & bit) != 0u64 { flags |= GE_TAG_ALLAY }
+            return flags
+        }
+        var flags = 0u8
+        if shared.value.builtin_in_set("game_event", event.copy(), "#minecraft:vibrations") { flags |= GE_TAG_VIBRATIONS }
+        if shared.value.builtin_in_set("game_event", event.copy(), "#minecraft:ignore_vibrations_sneaking") { flags |= GE_TAG_IGNORE_SNEAKING }
+        if shared.value.builtin_in_set("game_event", event.copy(), "#minecraft:shrieker_can_listen") { flags |= GE_TAG_SHRIEKER }
+        if shared.value.builtin_in_set("game_event", event.copy(), "#minecraft:warden_can_listen") { flags |= GE_TAG_WARDEN }
+        if shared.value.builtin_in_set("game_event", event, "#minecraft:allay_can_listen") { flags |= GE_TAG_ALLAY }
+        return flags
+    }
+
+    fn touch_post_chunks(mut self, min_cx: i32, max_cx: i32, min_cz: i32, max_cz: i32) {
+        for cx in min_cx..(max_cx + 1) {
+            for cz in min_cz..(max_cz + 1) {
+                let pos = ChunkPos { x: cx, z: cz }
+                if self.post_asked {
+                    _ = self.full(pos)
+                } else {
+                    _ = self.chunk_now(pos)
+                }
+            }
+        }
+    }
+
+    fn listeners_in_range(mut self, cx: i32, cz: i32, min_sy: i32, max_sy: i32, bx: i32, by: i32, bz: i32, wanted_mask: u8, check_applicable: bool, out: mut List<ListenerEntry>) -> bool {
         let pos = ChunkPos { x: cx, z: cz }
         let full = if self.post_asked { self.full(pos) } else { self.chunk_now(pos) }
         if not full {
-            return (List<ListenerEntry>(), false)
+            return false
         }
         let k = pos.pack()
         self.columns.ensure_listeners(k)
-        return self.columns.listeners.collect_in_range(k, min_sy, max_sy, bx, by, bz, wanted_mask, check_applicable)
+        return self.columns.listeners.collect_in_range(k, min_sy, max_sy, bx, by, bz, wanted_mask, check_applicable, mut out)
     }
 
-    fn vibration_has_current(self, x: i32, y: i32, z: i32) -> bool {
+    fn region_has_occluder(mut self, f: Facts, min_cx: i32, max_cx: i32, min_cz: i32, max_cz: i32, min_sy: i32, max_sy: i32) -> bool {
+        if self.region != none or self.peeking or self.terrain != none or self.post_center != none or self.sections <= 0 {
+            return true
+        }
+        let lo_i = (min_sy - self.min_section).max(0)
+        let hi_i = (max_sy - self.min_section).min(self.sections - 1)
+        if lo_i > hi_i {
+            return false
+        }
+        if hi_i >= 64 {
+            return true
+        }
+        let width = hi_i - lo_i + 1
+        let span: u64 = if width >= 64 { u64.MAX } else { (1u64 << u64.wrap(width)) - 1u64 }
+        let want_bits: u64 = span << u64.wrap(lo_i)
+        let flags = f.vibration_flags_shared()
+        for cx in min_cx..(max_cx + 1) {
+            for cz in min_cz..(max_cz + 1) {
+                let k = pack_chunk(cx, cz)
+                if self.opened {
+                    if (self.columns.cf_get(k) & CF_FULL) == 0u8 {
+                        return true
+                    }
+                } else if not self.full(ChunkPos { x: cx, z: cz }) {
+                    return true
+                }
+                var mask: u64 = 0u64
+                if let cached = self.columns.occludes_masks.get(k) {
+                    mask = cached
+                } else {
+                    var computed = false
+                    if let li = self.columns.live_idx_get(k) {
+                        let n = self.columns.live_chunks[li].section_count()
+                        if n > 64usize {
+                            return true
+                        }
+                        for si in 0usize..n {
+                            if self.columns.live_chunks[li].section_has_any_flag(si, flags.value, VIB_FLAG_OCCLUDES) {
+                                mask = mask | (1u64 << u64(si))
+                            }
+                        }
+                        computed = true
+                    } else if let slot = self.columns.slots.find(k) {
+                        match slot {
+                            Body.Saved(s) => {
+                                let n = s.chunk.value.section_count()
+                                if n > 64usize {
+                                    return true
+                                }
+                                for si in 0usize..n {
+                                    if s.chunk.value.section_has_any_flag(si, flags.value, VIB_FLAG_OCCLUDES) {
+                                        mask = mask | (1u64 << u64(si))
+                                    }
+                                }
+                                computed = true
+                            },
+                            Body.Flat => {
+                                if let flat = self.columns.flat {
+                                    let n = flat.chunk.section_count()
+                                    if n > 64usize {
+                                        return true
+                                    }
+                                    for si in 0usize..n {
+                                        if flat.chunk.section_has_any_flag(si, flags.value, VIB_FLAG_OCCLUDES) {
+                                            mask = mask | (1u64 << u64(si))
+                                        }
+                                    }
+                                }
+                                computed = true
+                            },
+                            Body.Loading => return true,
+                        }
+                    } else {
+                        return true
+                    }
+                    if computed {
+                        self.columns.occludes_masks.insert(k, mask)
+                    }
+                }
+                if (mask & want_bits) != 0u64 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fn touch_ray_chunks(self, ox: i32, oz: i32, dx: i32, dz: i32) {
+        let ocx = ox >> 4
+        let ocz = oz >> 4
+        let dcx = dx >> 4
+        let dcz = dz >> 4
+        if ocx == dcx and ocz == dcz {
+            return
+        }
+        self.touch_full_chunk(pack_chunk(ocx, ocz))
+        if ocx != dcx and ocz != dcz {
+            let fx = f64(ox) + 0.5
+            let fz = f64(oz) + 0.5
+            let tx = f64(dx) + 0.5
+            let tz = f64(dz) + 0.5
+            let corner_x = f64(if dcx > ocx { dcx * 16 } else { ocx * 16 })
+            let corner_z = f64(if dcz > ocz { dcz * 16 } else { ocz * 16 })
+            let t_cx = (corner_x - fx) / (tx - fx)
+            let t_cz = (corner_z - fz) / (tz - fz)
+            if t_cx < t_cz {
+                self.touch_full_chunk(pack_chunk(dcx, ocz))
+            } else if t_cz < t_cx {
+                self.touch_full_chunk(pack_chunk(ocx, dcz))
+            } else {
+                self.touch_full_chunk(pack_chunk(dcx, ocz))
+                self.touch_full_chunk(pack_chunk(ocx, dcz))
+            }
+        }
+        self.touch_full_chunk(pack_chunk(dcx, dcz))
+    }
+
+    fn vibration_has_current_at(self, p: i64, x: i32, y: i32, z: i32) -> bool {
+        if not self.live_vib.is_empty() {
+            if let lv = self.live_vib.find(p) {
+                return lv.current != none
+            }
+        }
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
         if let m = self.columns.block_entities.find(k) {
@@ -32475,25 +33500,38 @@ impl BlockLevel for Level {
         return tag_vibration_has_current(saved)
     }
 
-    fn vibration_add_candidate(mut self, x: i32, y: i32, z: i32, v: own Vibration, now: i64) {
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-        let pos = BlockPos { x: x, y: y, z: z }
-        if not self.columns.block_entities.contains(k) or (not self.columns.block_entities[k].contains(pos) and self.waits(k, pos)) {
-            self.own_block_entity(k, pos)
+    fn vibration_add_candidate_fast(mut self, p: i64, x: i32, y: i32, z: i32, kind: u8, event: String, freq: i32, distance: f32, ox: f64, oy: f64, oz: f64, source: (i64, i64)?, owner: (i64, i64)?, now: i64) {
+        if not self.live_vib.contains(p) {
+            let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+            let pos = BlockPos { x: x, y: y, z: z }
+            self.load_vibration_live(p, pos, k, kind)
         }
         var updated = false
-        if let m = mut self.columns.block_entities.find(k) {
-            if let Tag.Compound(tags) = mut m.find(pos) {
-                var carried = if tags.contains("listener") { Carried.from_tag(tags["listener"]) } else { Carried {} }
-                if carried.selector.try_add(v, now) {
-                    tags.insert(String("listener"), carried.to_tag())
-                    updated = true
+        if let lv = mut self.live_vib.find(p) {
+            if let chosen = lv.selector.chosen {
+                if now != lv.selector.tick {
+                    return
+                }
+                if not (distance < chosen.distance or (not (distance > chosen.distance) and freq > lv.selector_freq)) {
+                    return
                 }
             }
+            lv.selector.chosen = some(Vibration {
+                event: event.copy(),
+                distance: distance,
+                x: ox,
+                y: oy,
+                z: oz,
+                source: source,
+                owner: owner,
+            })
+            lv.selector.tick = now
+            lv.selector_freq = freq
+            lv.dirty_listener = true
+            updated = true
         }
         if updated {
-            self.mark_terrain_dirty(k)
-            self.wake_idle_ticker(pos.pack())
+            self.wake_idle_ticker(p)
         }
     }
 
@@ -32503,6 +33541,24 @@ impl BlockLevel for Level {
         }
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        let p = pos.pack()
+        if not self.live_vib.is_empty() {
+            var decremented_live = false
+            if let lv = mut self.live_vib.find(p) {
+                if lv.wheel_wake <= 0 and lv.current != none and lv.travel > 1 {
+                    lv.travel -= 1
+                    lv.dirty_listener = true
+                    decremented_live = true
+                }
+            }
+            if decremented_live {
+                self.touched_blocks_only(k)
+                return true
+            }
+            if self.live_vib.contains(p) {
+                return false
+            }
+        }
         var decremented = false
         if let m = mut self.columns.block_entities.find(k) {
             if let Tag.Compound(tags) = mut m.find(pos) {
@@ -32524,8 +33580,19 @@ impl BlockLevel for Level {
     }
 
     fn read_vibration(self, x: i32, y: i32, z: i32) -> (u8, Carried) {
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        let p = pos.pack()
+        if not self.live_vib.is_empty() {
+            if let lv = self.live_vib.find(p) {
+                return (lv.kind, Carried {
+                    current: lv.current.copy(),
+                    travel: self.vib_current_travel(lv),
+                    selector: lv.selector.copy(),
+                    reload_particle: false,
+                })
+            }
+        }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         if let m = self.columns.block_entities.find(k) {
             if let tag = m.find(pos) {
                 return tag_read_vibration(tag)
@@ -32539,8 +33606,9 @@ impl BlockLevel for Level {
     }
 
     fn write_vibration(mut self, x: i32, y: i32, z: i32, value: own Tag) {
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        self.flush_vibration_at(pos.pack())
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         var wrote = false
         if let m = mut self.columns.block_entities.find(k) {
             if let Tag.Compound(tags) = mut m.find(pos) {
@@ -32558,6 +33626,19 @@ impl BlockLevel for Level {
     fn set_sensor_frequency(mut self, x: i32, y: i32, z: i32, freq: i32) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        let p = pos.pack()
+        if not self.live_vib.is_empty() {
+            var wrote_live = false
+            if let lv = mut self.live_vib.find(p) {
+                lv.last_freq = freq
+                lv.dirty_freq = true
+                wrote_live = true
+            }
+            if wrote_live {
+                self.touched_blocks_only(k)
+                return
+            }
+        }
         var wrote = false
         if let m = mut self.columns.block_entities.find(k) {
             if let Tag.Compound(tags) = mut m.find(pos) {
@@ -32773,6 +33854,13 @@ impl BlockLevel for Level {
     fn block_entity_int(self, x: i32, y: i32, z: i32, key: str) -> i32? {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        if key == "last_vibration_frequency" and not self.live_vib.is_empty() {
+            if let lv = self.live_vib.find(pos.pack()) {
+                if lv.dirty_freq and lv.last_freq >= 0 {
+                    return some(lv.last_freq)
+                }
+            }
+        }
         if key == "TransferCooldown" and not self.hopper_cool_until.is_empty() {
             if let wake = self.hopper_cool_until.get(pos.pack()) {
                 return some(self.hopper_cool_remaining(pos.pack(), wake))
@@ -32808,6 +33896,13 @@ impl BlockLevel for Level {
     fn block_entity_has(self, x: i32, y: i32, z: i32, key: str) -> bool {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        if (key == "listener" or key == "last_vibration_frequency") and not self.live_vib.is_empty() {
+            if let lv = self.live_vib.find(pos.pack()) {
+                if (key == "listener" and lv.dirty_listener) or (key == "last_vibration_frequency" and lv.dirty_freq and lv.last_freq >= 0) {
+                    return true
+                }
+            }
+        }
         if let m = self.columns.block_entities.find(k) {
             if let tag = m.find(pos) {
                 if let Tag.Compound(fields) = tag {
@@ -32869,8 +33964,13 @@ impl BlockLevel for Level {
     }
 
     fn block_entity_vibration_active(self, x: i32, y: i32, z: i32) -> bool {
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        if not self.live_vib.is_empty() {
+            if let lv = self.live_vib.find(pos.pack()) {
+                return lv.current != none or lv.selector.chosen != none
+            }
+        }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         if let m = self.columns.block_entities.find(k) {
             if let tag = m.find(pos) {
                 return tag_vibration_active(tag)
@@ -33242,6 +34342,7 @@ impl BlockLevel for Level {
         }
         let pos = BlockPos { x: x, y: y, z: z }
         let k = pos.chunk().pack()
+        self.drop_vibration_at(pos.pack())
         self.own_block_entities(k)
         let had_listener = if let prev = self.columns.block_entities[k].find(pos) { listens(prev) } else { false }
         self.columns.unmark_held_hopper(k, pos)
@@ -34207,9 +35308,12 @@ impl Level {
         let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         let old = set else return false
+        if f.occludes_vibration(old) or f.occludes_vibration(state) {
+            _ = self.columns.occludes_masks.remove(k)
+        }
         self.block_edits += 1
         self.columns.refresh_rtick_live_no_hopper(k, li)
-        self.touched(k)
+        self.touched_blocks_only(k)
         if not self.packets.is_empty() {
             _ = self.packets.remove(k)
         }
@@ -34568,10 +35672,10 @@ impl Level {
             let tbit = 1u32 << u32.wrap(exp_ci)
             if (self.exp_cache.touched_mask & tbit) == 0u32 {
                 self.exp_cache.touched_mask = self.exp_cache.touched_mask | tbit
-                self.touched(k)
+                self.touched_blocks_only(k)
             }
         } else {
-            self.touched(k)
+            self.touched_blocks_only(k)
         }
         if not self.packets.is_empty() {
             _ = self.packets.remove(k)
@@ -34590,6 +35694,12 @@ impl Level {
         let Env { facts: f, .. } = shared.value
         let block = f.block(state)
         let old_block = f.block(old)
+        if f.occludes_vibration(old) or f.occludes_vibration(state) {
+            _ = self.columns.occludes_masks.remove(k)
+        }
+        if not self.vib_parked.is_empty() and f.signal_kind(block) == SIGNAL_COMPARATOR {
+            self.flush_all_vib_wheel()
+        }
         if self.lighting {
             let nk = f.neighbour_kind(block)
             let same_light_sculk = ((block == f.ids.sculk_sensor or block == f.ids.calibrated_sculk_sensor or block == f.ids.sculk_shrieker) and f.state_waterlogged(old) == f.state_waterlogged(state)) or block == f.ids.sculk_catalyst
@@ -34636,8 +35746,11 @@ impl Level {
         }
         if flags & UPDATE_SKIP_ON_PLACE == 0 { self.ask_block(f, BLOCK_PLACE, state, x, y, z, old, moved) }
         if f.has_block_entity(state) and f.block(if hooks_ran or (state != AIR_STATE and f.is_air(state)) { self.block_state(x, y, z) ?? state } else { state }) == block {
-            self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
-            hooks_ran = true
+            let same_sculk_be = old_block == block and not hooks_ran and self.columns.hopper_batch == none and (block == f.ids.sculk_sensor or block == f.ids.calibrated_sculk_sensor or block == f.ids.sculk_shrieker or block == f.ids.sculk_catalyst) and self.bindings.contains(bp)
+            if not same_sculk_be {
+                self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
+                hooks_ran = true
+            }
         }
         let now = if hooks_ran { self.block_state(x, y, z) ?? state } else { state }
         if now != state {
@@ -34649,13 +35762,14 @@ impl Level {
         if self.sent_total() != before { notify(self) }
         let do_neighbours = flags & UPDATE_NEIGHBORS != 0
         let do_shapes = flags & UPDATE_KNOWN_SHAPE == 0 and limit > 0
-        if do_neighbours and do_shapes and not f.has_analog_output(block) and old_block != f.ids.redstone_wire and block != f.ids.redstone_wire {
+        let need_analog = f.has_analog_output(block) and self.has_nearby_comparator(x, y, z)
+        if do_neighbours and do_shapes and not need_analog and old_block != f.ids.redstone_wire and block != f.ids.redstone_wire {
             let shape_flags = flags & -34
             self.update_neighbours_and_shapes_fast_with_notice(f, state, x, y, z, old_block, shape_flags, limit - 1, li, k, notify)
         } else {
             if do_neighbours {
                 self.update_neighbours_at_fast_with_notice(f, x, y, z, old_block, li, k, notify)
-                if f.has_analog_output(block) {
+                if need_analog {
                     match update_output_signal_with_notice(f, mut self, block, x, y, z, notify) {
                         ok => {},
                         err(thrown) => self.report(thrown.message),

@@ -101,7 +101,7 @@ pub fn source_removed_with_notice<L: BlockAccess + BlockLevel + RandomSource, F:
         return true
     }
     if kind == "SculkSensorBlock" {
-        if sculk_phase(f, old) == "active" {
+        if f.sculk_phase_id(old) == 1u8 {
             sculk_neighbours_with_notice(mut level, block, x, y, z, notify)
         }
         return true
@@ -455,11 +455,6 @@ fn rod_neighbours_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLeve
     level.update_neighbours_oriented_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), f.block(state), o, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack()))
 }
 
-// The sculk sensor's `sculk_sensor_phase`.
-fn sculk_phase(f: Facts, state: u32) -> String {
-    return f.get_name(state, "sculk_sensor_phase") ?? String("inactive")
-}
-
 // `SculkSensorBlock.updateNeighbours`: the blocks around it told, then those around the block
 // under it.
 fn sculk_neighbours<L: BlockLevel>(level: mut L, block: u32, x: i32, y: i32, z: i32) {
@@ -475,19 +470,19 @@ fn sculk_neighbours_with_notice<L: BlockLevel, F: FnMut(L.NoticeLevel)>(level: m
 // ticking again 10 on, and the blocks around it and under it told; one cooling down goes
 // inactive, with its clicking stopping unless it's under water. What makes one active is a game
 // event it hears, which comes with entities.
-fn sculk_tick<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+pub fn sculk_tick<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     let block = f.block(state)
-    let phase = sculk_phase(f, state)
-    if phase == "active" {
-        let cooling = try f.with_int(try f.with_name(state, "sculk_sensor_phase", "cooldown"), "power", 0)
+    let phase = f.sculk_phase_id(state)
+    if phase == 1u8 {
+        let cooling = try f.sculk_with_cooldown(state)
         _ = level.set_block_limited(x, y, z, cooling, 3, UPDATE_LIMIT)
         level.schedule_block(block, x, y, z, 10, 0)
         sculk_neighbours(mut level, block, x, y, z)
         return
     }
-    if phase == "cooldown" {
-        _ = level.set_block_limited(x, y, z, try f.with_name(state, "sculk_sensor_phase", "inactive"), 3, UPDATE_LIMIT)
-        if not f.get_bool(state, "waterlogged") {
+    if phase == 2u8 {
+        _ = level.set_block_limited(x, y, z, try f.sculk_with_inactive(state), 3, UPDATE_LIMIT)
+        if not f.state_waterlogged(state) {
             let pitch = level.next_float() * 0.2f32 + 0.8f32
             level.play_sound(x, y, z, "block.sculk_sensor.clicking_stop", 1.0f32, pitch)
         }
@@ -501,14 +496,14 @@ fn sculk_tick<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L
 /// under water.
 pub fn sculk_activate<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, power: i32, frequency: i32, source: EventSource) ! Thrown {
     let block = f.block(state)
-    let active = try f.with_int(try f.with_name(state, "sculk_sensor_phase", "active"), "power", power)
+    let active = try f.sculk_with_active(state, power)
     _ = level.set_block_limited(x, y, z, active, 3, UPDATE_LIMIT)
-    let ticks = if f.is_a(block, String("CalibratedSculkSensorBlock")) { 10 } else { 30 }
+    let ticks = if block == f.ids.calibrated_sculk_sensor { 10 } else { 30 }
     level.schedule_block(block, x, y, z, ticks, 0)
     sculk_neighbours(mut level, block, x, y, z)
     try resonate(f, mut level, x, y, z, frequency, source)
     try post(f, mut level, String("minecraft:sculk_sensor_tendrils_clicking"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, source, none)
-    if not f.get_bool(state, "waterlogged") {
+    if not f.state_waterlogged(state) {
         let pitch = level.next_float() * 0.2f32 + 0.8f32
         level.play_sound_at(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, String("block.sculk_sensor.clicking"), 1.0f32, pitch)
     }
@@ -522,14 +517,24 @@ const RESONANCE_TONES: [i32; 16] = [0, 0, 2, 4, 6, 7, 9, 10, 12, 14, 15, 18, 19,
 // order, of `#vibration_resonators`, gives the frequency's resonance event, as `source`'s, and
 // plays its resonance.
 fn resonate<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32, frequency: i32, source: EventSource) ! Thrown {
-    let ways: List<(i32, i32, i32)> = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
-    for (dx, dy, dz) in ways {
-        let (rx, ry, rz) = (x + dx, y + dy, z + dz)
-        let near = try level.state(f, rx, ry, rz)
-        if not f.in_tag(near, "minecraft:vibration_resonators") {
+    var last_k: i64 = 0
+    var last_li: usize = 0
+    var has_last = false
+    for d in 0..6 {
+        let (rx, ry, rz) = (x + step_x(d), y + step_y(d), z + step_z(d))
+        let near = if level.in_height(ry) {
+            match level.ray_block_fast(rx, ry, rz, mut last_k, mut last_li, mut has_last) {
+                some(st) => st,
+                none => try level.state(f, rx, ry, rz),
+            }
+        } else {
+            try level.state(f, rx, ry, rz)
+        }
+        if not f.is_vibration_resonator(near) {
             continue
         }
         try post(f, mut level, resonance_event(frequency), f64(rx) + 0.5, f64(ry) + 0.5, f64(rz) + 0.5, source, some(near))
+        has_last = false
         let tone = RESONANCE_TONES[usize.wrap(frequency)]
         let pitch = f32.nearest(pow(2.0, f64(tone - 12) / 12.0))
         level.play_sound(rx, ry, rz, String("block.amethyst_block.resonate"), 1.0f32, pitch)
