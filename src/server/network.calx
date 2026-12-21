@@ -8936,6 +8936,10 @@ pub struct Network {
     // The creakings of hearts players broke, by level, UUID and the player's entity ID, killed
     // once the player's connection is back among the others, `kill_deferred` (CAL-412).
     heart_kills: List<(usize, (i64, i64), i32)> = List<(usize, (i64, i64), i32)>()
+    // The creakings of hearts broken in an owner's turn that another owner held, by level, UUID
+    // and what killed them, none where they tear down, in the order broken, done once no owner's
+    // turn runs, `split_creakings_done` (CAL-2624).
+    split_creakings: List<(usize, (i64, i64), Damage?)> = List<(usize, (i64, i64), Damage?)>()
     // Whether, replaying, the entity chunks come from the log, as the recording opened its
     // `entities` folders (CAL-148).
     entities_logged: bool = false
@@ -19961,6 +19965,9 @@ impl Network {
             self.ticking_entities = true
             self.tick_players(d)
             self.ticking_entities = false
+            // The creakings of hearts broken in an owner's turn that another owner held, now no
+            // owner's turn runs (CAL-2624).
+            self.split_creakings_done()
             self.refresh_listeners(d)
             self.profiler.add_dim_phase_since(d, PHASE_ENTITIES, p_ent_0)
             // What hoppers reach of the level's entities, given it as its block entities tick and
@@ -63495,12 +63502,63 @@ impl Network {
         }
     }
 
+    // Whether the creaking `id` of the level `d` is another owner's while an owner's turn runs,
+    // which only its owner changes, so its heart's `removeProtector` of `source`, or its tear down
+    // where that's none, waits for no owner's turn to run, `split_creakings` (CAL-2624).
+    fn split_creaking(mut self, d: usize, id: i32, source: Damage?) -> bool {
+        var remote = false
+        var u: (i64, i64)? = none
+        if let cx_eb_2624 = self.entities[d] {
+            let es = cx_eb_2624.value else panic("empty es")
+            if es.list.remote_entity(id) {
+                remote = true
+                u = es.list.uuid_of(id)
+            }
+        }
+        if let uuid = u {
+            self.split_creakings.push((d, uuid, source))
+        }
+        return remote
+    }
+
+    // The creakings of hearts broken in an owner's turn that another owner held, `split_creakings`,
+    // killed or torn down in the order their hearts broke, after the turns: where its own owner's
+    // turn ticked it after its heart broke, it ticked first, heartless, so dying, where a single
+    // owner's run has it dead or gone as its heart breaks. Each is found again by its UUID, so one
+    // tearing down or gone by now is left as it is; and what their deaths posted is heard now, as
+    // a single owner's run hears it before the block entities tick (CAL-2624).
+    fn split_creakings_done(mut self) {
+        if self.split_creakings.is_empty() {
+            return
+        }
+        let waiting = self.split_creakings.copy()
+        self.split_creakings.clear()
+        var levels = List<usize>()
+        for (d, u, source) in waiting {
+            if let s = source {
+                self.kill_creaking(d, u, s)
+            } else if let id = self.creaking_of(d, u) {
+                self.tear_down_creaking(d, id)
+            }
+            if not levels.any(|at| at == d) {
+                levels.push(d)
+            }
+        }
+        for d in levels {
+            self.hear_entities(d)
+        }
+    }
+
     // A creaking heart's `removeProtector(source)` of its creaking of the UUID `u` in the level `d`
     // (CAL-412): what it blames, its death, `die`, its slots' chances by the player who broke its
     // heart (CAL-883), and its twitch heard, `creakingDeathEffects`; tearing down, `setTearingDown`, and none of its health left. Its
-    // death goes to its level first, as `die` sends its event before the twitch's heard.
+    // death goes to its level first, as `die` sends its event before the twitch's heard. Another
+    // owner's creaking waits for no owner's turn to run (CAL-2624).
     fn kill_creaking(mut self, d: usize, u: (i64, i64), source: Damage) {
         let id = self.creaking_of(d, u) else return
+        if self.split_creaking(d, id, some(source)) {
+            return
+        }
         let lf = self.living_facts.take() else return
         let items = self.items.take() else {
             self.living_facts = some(lf)
@@ -63562,9 +63620,13 @@ impl Network {
     }
 
     // `Creaking.tearDown` of the creaking `id` of the level `d`, its heart's `removeProtector(null)`
-    // (CAL-412), what it shows and hears as it goes sent.
+    // (CAL-412), what it shows and hears as it goes sent. Another owner's creaking waits for no
+    // owner's turn to run (CAL-2624).
     fn tear_down_creaking(mut self, d: usize, id: i32) {
         let f = self.block_facts(d) else return
+        if self.split_creaking(d, id, none) {
+            return
+        }
         var es = self.take_entities(d)
         let lent = es.list.lend_mob(id) else {
             self.put_entities(d, es)
@@ -63586,6 +63648,29 @@ impl Network {
         _ = self.play_until(d, sounds, k, sounds.len())
         self.send_level_events(d)
         es = self.gone_now(es, d, id)
+        self.put_entities(d, es)
+    }
+
+    /// For tests (CAL-2624): the creaking `id` of the level `d` dead of an explosion where `blown`,
+    /// else torn down unless it's tearing down already, as its heart's `removeProtector` has it, in
+    /// the turn of the owner holding `turn_of`.
+    pub fn creaking_heart_gone_in_turn(mut self, d: usize, id: i32, blown: bool, turn_of: i32) {
+        var es = self.take_entities(d)
+        let k = es.list.owner_slot(turn_of) else panic("no owner holds {turn_of}")
+        let u = es.list.uuid_of(id) else panic("no entity {id}")
+        es.list.begin_owner(k)
+        self.put_entities(d, es)
+        if blown {
+            var source: Damage? = none
+            if let lf = self.living_facts {
+                source = some(Damage.of(lf.damage, "explosion"))
+            }
+            self.kill_creaking(d, u, source ?? panic("no living facts"))
+        } else if let torn = self.creaking_of(d, u) {
+            self.tear_down_creaking(d, torn)
+        }
+        es = self.take_entities(d)
+        es.list.end_owner()
         self.put_entities(d, es)
     }
 
