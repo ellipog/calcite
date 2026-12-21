@@ -4,13 +4,15 @@ Which vanilla behaviour some rig session runs, area by area (CAL-521, G6.5 in [D
 
 This map has what the audits thought of. [checklist.md](checklist.md) has every entry of vanilla's own registries, data and mob AI against the sessions, and what this map leaves out (CAL-529).
 
+It's a record from Phase 6, last updated on 2026-12-04. Sessions added since aren't in it, so a row that says none may be covered now. The file names in brackets are the audit's lists of gaps, which were removed once they were empty.
+
 ## Summary
 
 | Group | Area | Covered | None |
 |---|---|---|---|
 | Entities | Kept-as-NBT types, markers, interactions and displays (entities.md) | 14 | 0 |
 | Entities | Passive animals (entities.md) | 42 | 3 |
-| Entities | Tameables (entities.md) | 26 | 3 |
+| Entities | Tameables (entities.md) | 27 | 3 |
 | Entities | Equines (entities.md) | 18 | 1 |
 | Entities | Golems and helpers (entities.md) | 18 | 2 |
 | Entities | Water and ambient (entities.md) | 16 | 3 |
@@ -125,7 +127,7 @@ This map has what the audits thought of. [checklist.md](checklist.md) has every 
 | Areas the first audit called done | Random ticks and growth (first audit: done) | 8 | 2 |
 | Areas the first audit called done | Villages (first audit: done) | 12 | 1 |
 | Areas the first audit called done | Natural spawning (first audit: done) | 10 | 7 |
-| All | | 1693 | 354 |
+| All | | 1694 | 354 |
 
 ## Uncovered, by risk
 
