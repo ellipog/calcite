@@ -1,0 +1,232 @@
+---
+title: Råa paket och moddade klienter
+description: Fånga upp paketen som en klient skickar och får, kanaler för egna payloads, konfigurationsuppgifter och ommappning av register för moddade klienter.
+---
+
+# Råa paket och moddade klienter
+
+De här anropen arbetar med en klients anslutning före och utanför ticken: paketen som en klient skickar och de som den får, egna payloads, konfigurationsuppgifter som körs innan en spelare ansluter, och id:na som en klient får. Serverportar av klientmoddar använder dem för att upptäcka en mod, kontrollera dess version och synka dess register. Anrop för råa paket namnger paket efter deras nummer i en protokollversion, så en plugin som använder dem är låst till den versionen. Med ingenting registrerat beter sig nätverket exakt som vanillas.
+
+## Exempel {#example}
+
+En mod annonserar kanalen `hello_mod:version`. Klienter som har den får serverns version av moden skickad medan de konfigureras.
+
+```calx
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+pub struct HelloMod {
+    hello: Hello
+}
+
+pub struct Hello {}
+
+impl Part for Hello {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String("hello_mod:version"), 1u32 << PROTOCOL_STATE_CONFIGURATION)
+        _ = try ctx.config_task_register(String("greet"))
+    }
+
+    // Each connection runs the task once in configuration, after the registries are synced.
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_CONFIG_TASK {
+            return none
+        }
+        let ctx = NetCtx { token: token }
+        let current = Connection { raw: 0x0900000000000000 }
+        if announced(data, "hello_mod:version") {
+            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                return some(e.code)
+            }
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+            return some(e.code)
+        }
+        return some(0)
+    }
+}
+
+// The task's input is the channels the client announced, joined by NUL bytes.
+fn announced(data: List<u8>, channel: str) -> bool {
+    let text = String.from_utf8(data.copy()) ?? String()
+    for c in text.split("\u{0}") {
+        if c == channel {
+            return true
+        }
+    }
+    return false
+}
+```
+
+Pluginen begär `modded_clients` i `plugin.toml`, som operatören beviljar i `plugins/capabilities.toml`. En klient med moden får en byte, serverns version av den, och varje klient går vidare in i spelet. SDK:n har inget attribut för nätanrop ännu, så delen implementerar `Part` för hand.
+
+## Nätomfånget {#the-net-scope}
+
+Anrop för paket, konfigurationsuppgifter och egna payloads körs i nätomfånget, med en `NetCtx`, på nätverkstråden medan den hanterar anslutningen. De ligger utanför varje region: ett anrop vars referens inte listar nätomfånget, som varje världs-, entitets- eller inventarieanrop, misslyckas med `wrong_scope`. Spelaruppslag fungerar, mot spelarna som är inloggade vid tickens start.
+
+I ett nätanrop namnger handtaget `Connection { raw: 0x0900000000000000 }` anslutningen som anropet gäller. Dess eget aktiva handtag fungerar också. Varje annan anslutning misslyckas med `stale_handle`.
+
+Ersättningar, sändningar, slutförda uppgifter och ommappningar samlas under anropet och tillämpas på anslutningen när det returnerar. Om anropet returnerar en negativ status eller kraschar tillämpas inga av dem, och en konfigurationsuppgifts klient nekas.
+
+Ett nätanrop körs för varje paket som dess klient skickar. Det körs på pluginens budget för klienter i stället för dess tickbudget, och är en krasch bara om det ensamt överskrider tickbudgeten. Dess tid räknas mot det som den klienten får ta i ticken, och när klientens anrop passerar det väntar dess andra paket, i ordning, på en senare tick: se [Flöden](events.md#floods). Ett anrop för ett paket som servern skickar har en egen [budget](#budget).
+
+## Behörigheter och features {#capabilities-and-features}
+
+| Anrop | Behörighet | Feature |
+| --- | --- | --- |
+| `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
+| `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+
+Ingen av behörigheterna beviljas på begäran. Ett anrop utan sin behörighet misslyckas med `missing_capability`. Värden erbjuder featuren `raw_packets` bara till en plugin vars `plugin.toml` listar protokollen den är byggd för, så utan den listan misslyckas anropen för råa paket med `unsupported`.
+
+## Paket-id:n och protokollversioner {#packet-ids-and-protocol-versions}
+
+Ett paket-id är paketets nummer i dess protokolltillstånds paketlista, och numren flyttas mellan Minecraft-versioner: samma id namnger ett annat paket i en annan version. Calcite talar protokoll 779, Minecraft 26.4.1. En plugin som läser, ersätter eller bygger paket listar protokollen som den hanterar:
+
+```toml
+protocol = [779]
+```
+
+Värden kontrollerar den listan vid laddningen: en plugin vars lista inte innehåller 779 nekas och laddas inte. En plugin utan lista laddas, men utan featuren `raw_packets`. Kanaler, konfigurationsuppgifter och ommappning av register namnger saker via id med namnrymd, så de behöver ingen `protocol`-lista och fortsätter att fungera över versioner.
+
+## Fånga upp paket {#intercepting-packets}
+
+`packet_intercept(state, direction, packet, priority)` prenumererar vid laddningen på en typ av paket, i ett protokolltillstånd: handskakningen (`PROTOCOL_STATE_HANDSHAKE` och paket 0, vars id är detsamma i varje version), eller ett paket som en klient skickar eller får i status, konfiguration eller spel, efter dess id i den här protokollversionen. Inloggning, där inloggningens paket finns, misslyckas med `unsupported`. Paketen som servern skickar finns under [Paket som servern skickar](#packets-the-server-sends). Vissa paket som en klient skickar förblir Calcites:
+
+| Paket | Att fånga upp dem |
+| --- | --- |
+| Konfigurationens `finish_configuration` och spelets `configuration_acknowledged` | Misslyckas med `denied`. De flyttar klienten till ett annat tillstånd, vilket ändrar hur resten av det som den skickar läses. |
+| `keep_alive` och `pong` i konfiguration och spel, och `ping_request` i status och spel | Fungerar bara med `PRIORITY_OBSERVE`, och misslyckas med `denied` med alla andra prioriteter. Servern tar tid på anslutningen med dem. |
+
+Varje paket som en klient skickar går till varje uppfångning av dess typ som ett `CALL_KIND_PACKET`-anrop i nätomfånget, vars mål är prenumerationen. Anropen körs på nätverkstråden, i den ordning som klienten skickade sina paket, innan Calcite läser paketet, och i samma ordning hur många regionarbetare servern än kör. De körs efter prioritet, sedan i pluginernas laddningsordning, och var och en ser paketet som den föregående lämnade det. Ett avbrott kastar paketet: Calcite läser det aldrig, och ingen uppfångning efteråt ser det. En uppfångning med `PRIORITY_OBSERVE` ser paketet men kan inte ändra det. Det som ett anrop skickar går ut när det returnerar, innan Calcite svarar på paketet.
+
+En ersättning av ett paket som en klient skickar måste läsas som exakt ett paket av dess typ, som Calcite läser det. En som inte gör det ignoreras, paketet går vidare som det var, och serverloggen säger det första gången varje uppfångning gör det. Ett spelpaket som Calcite inte läser ännu tar vilken kropp som helst.
+
+Ersättningar i spelet passerar också de vanliga codec-kontrollerna för paketet, inklusive de för behållarklick och stackar i det kreativa inventariet. Senare uppfångningar ser den senast godtagna kroppen.
+
+För handskakningen delar Calcite sedan upp värdnamnet vid NUL-bytes, där Forge- och NeoForge-klienter lägger till markörer som `FML3`. Velocitys moderna vidarebefordran kommer senare, i inloggningen, och de här anropen rör den inte.
+
+Uppfångningar av det som en klient skickar körs på pluginens budget för klienter, som varje nätanrop för en klient gör. Deras tid räknas mot det som deras klient får ta i ticken, så en långsam uppfångning får den klientens senare paket att vänta på en senare tick, fortfarande i den ordning den skickade dem, och lämnar andra klienters paket i fred.
+
+Om en plugin fångar upp handskakningar kör Calcite uppfångningskedjan för högst 16 handskakningar per speltick, över alla motparter. När gränsen nås väntar återstående handskakningar och paketen som följer dem. I senare tickar körs väntande handskakningar i den ordning deras anslutningar godtogs. Utan uppfångning av handskakningar gäller inte den här gränsen.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `packet_intercept(state, direction, packet, priority)` | Prenumererar på en pakettyp, vid laddningen. Returnerar prenumerationen. | `unsupported` i inloggning. `bad_argument` för ett tillstånd eller en riktning som inte finns, ett id bortom tillståndets paket i den riktningen, eller en prioritet bortom `PRIORITY_OBSERVE`. `denied` för paketen ovan, och paketen som servern skickar som [förblir Calcites](#what-an-interception-may-change). `wrong_phase` efter laddningen. |
+| `packet_intercept_for(subscription, connection, on)` | Slår på eller av en uppfångning av ett paket som servern skickar för en anslutning, eller, med `connection` 0, för varje anslutning, vilket också rensar det som satts för enskilda anslutningar. Vid laddningen bara för varje anslutning. | `bad_handle` för en prenumeration som inte är en av pluginens uppfångningar av ett paket som servern skickar, eller en nyckel som inte är ett anslutningshandtag. `stale_handle` för en enskild anslutning vid laddningen, en annan anslutning i ett nätanrop, och från en region eller den globala instansen, en anslutning som inte är en inloggad spelares. `wrong_phase` i en mob-AI-leverantörs anrop. |
+| `handshake_read()` | Handskakningens kropp, utan dess längd och id: protokollversionen, värdnamnet, porten och avsikten, som klienten skrev dem eller den senaste uppfångningen lämnade dem. | `wrong_phase` utanför ett paketanrop för handskakningen. |
+| `handshake_replace(data)` | Ersätter handskakningens kropp, som en proxys vidarebefordran gör. En kropp som inte läses som exakt en handskakning ignoreras, och så gör varje ersättning med `PRIORITY_OBSERVE`. | `wrong_phase` utanför ett paketanrop för handskakningen. `budget_exceeded` när anropets köade ändringar passerar 8 MiB. |
+| `packet_read()` | Det uppfångade paketets kropp, utan dess längd och id, som klienten skrev den eller Calcite byggde den, eller som den senaste uppfångningen lämnade den. | `wrong_phase` utanför ett paketanrop. |
+| `packet_replace(data)` | Ersätter det uppfångade paketets kropp. För ett paket som en klient skickar ignoreras en kropp som inte läses som exakt ett paket av dess typ. Varje ersättning med `PRIORITY_OBSERVE` ignoreras. | `wrong_phase` utanför ett paketanrop. `budget_exceeded` när anropets köade ändringar passerar 8 MiB. För ett paket som servern skickar, `bad_argument` för en kropp över 1 MiB, och `denied` där det [inte tar någon ersättning](#what-an-interception-may-change). |
+| `packet_cancel()` | Kastar det uppfångade paketet. Ignoreras med `PRIORITY_OBSERVE`. | `wrong_phase` utanför ett paketanrop. `denied` för handskakningen, och för ett paket som servern skickar som [inte kan kastas](#what-an-interception-may-change). |
+| `packet_send(connection, state, packet, data)` | Skickar ett paket som pluginen byggt: se [Skicka paket](#sending-packets). | Se nedan. |
+
+## Paket som servern skickar {#packets-the-server-sends}
+
+En uppfångning av ett paket som servern skickar ser varje paket av dess typ som Calcite skickar till en anslutning i status, konfiguration eller spel: svar, världen och dess chunkar, entiteter, falska block, och det som Calcite skickar igen när något döljs eller visas. Bara det som en plugin skickar själv, med `packet_send` eller `custom_payload_send`, hoppar över uppfångningarna.
+
+Varje paket går till varje uppfångning av dess typ som är påslagen för anslutningen, som ett `CALL_KIND_PACKET`-anrop i nätomfånget för den anslutningen, vars mål är prenumerationen. Anropen körs på nätverkstråden när paketet skickas, i den ordning som Calcite skickar den anslutningen dess paket, och i samma ordning hur många regionarbetare servern än kör. De körs efter prioritet, sedan i pluginernas laddningsordning, och var och en ser paketet som den föregående lämnade det. Ett avbrott kastar paketet, och ingen uppfångning efteråt ser det. En uppfångning med `PRIORITY_OBSERVE` ser paketet men kan inte ändra det. Det som ett anrop skickar går ut direkt efter paketet, eller i dess ställe om anropet kastade det.
+
+Pluginernas falska block läggs över ett paket först, sedan körs uppfångningarna, och sedan sätter anslutningens [ommappning av register](#registry-remapping) in klientens id:n, så en uppfångning läser och skriver serverns id:n. En ersättning går ut som den angavs, upp till 1 MiB. Calcite läser den inte, så en kropp som klienten inte kan läsa kopplar från den klienten, som med `packet_send`. På en anslutning med ommappning av register går en ersättning som ommappningen inte kan läsa ut som paketet var före den, och serverloggen säger det första gången varje uppfångning gör det.
+
+Tre undantag finns redan i klientens id-rymd när uppfångningen körs: partiklarna och ljudet i `explode`, blocktillståndet i ett fallande blocks `add_entity`, och förtrollnings- och fyreffekt-id:na i `container_set_data`. Använd klientens id:n när du ersätter de fälten.
+
+Varje uppfångning av ett paket som servern skickar startar påslagen för varje anslutning. `packet_intercept_for` slår av eller på den för varje anslutning eller för en, så att en plugin kan fånga upp bara anslutningarna som den behöver. Från ett nätanrop gäller ändringen paketen som skickas efter att anropet returnerat, och från en region eller den globala instansen från början av nästa tick. En omladdning startar varje uppfångning igen som den nya versionens laddning sätter den, för varje anslutning.
+
+Calcite förbereder chunkar på andra trådar i förväg, men en anslutning med en påslagen uppfångning av `level_chunk_with_light` får sina chunkar förberedda på nätverkstråden när de skickas, så de kostar mer att skicka.
+
+### Vad en uppfångning får ändra {#what-an-interception-may-change}
+
+Vissa paket som servern skickar förblir Calcites, eller behåller fälten som Calcite och klienten båda förlitar sig på:
+
+| Paket | Uppfångning |
+| --- | --- |
+| Spelets `bundle_delimiter`, `start_configuration`, `chunk_batch_start` och `chunk_batch_finished`, och konfigurationens `finish_configuration` | `packet_intercept` misslyckas med `denied`. De ramar in paketen runt dem, eller flyttar klienten till ett annat tillstånd. |
+| Statusens `pong_response`. Konfigurationens `keep_alive`, `ping`, `registry_data`, `update_tags` och `update_enabled_features`. Spelets `keep_alive`, `ping`, `pong_response`, `login`, `respawn`, `player_position`, `set_chunk_cache_center`, `set_chunk_cache_radius`, `forget_level_chunk`, `block_changed_ack`, `set_held_slot`, `player_abilities`, `set_camera`, `commands`, `update_tags`, `game_event`, `player_chat`, `mount_screen_open`, `container_close`, `open_sign_editor`, `set_passengers` och `move_vehicle` | Bara med `PRIORITY_OBSERVE`. `packet_intercept` misslyckas med `denied` med alla andra prioriteter. Servern tar tid på anslutningen med dem, väntar på att klienten ska svara på dem, eller behåller en kopia av det som de talar om för klienten, som ett avbrott eller en ändring skulle lämna i otakt: nivån och dimensionen, spelarens plats, vy, hållna plats, förmågor och kamera, blockbekräftelser, kommandoträdet, Calcites egna skärmar och fordonet. Registren, taggarna och features anger hur klienten läser varje register-id som skickas efter dem, och en ändring bryter `player_chat`s signaturkedja. |
+| Konfigurationens `select_known_packs` och `code_of_conduct`. Spelets `set_cursor_item`, `player_info_update`, `set_time`, `map_item_data`, `set_health`, `set_experience`, `container_set_data`, `player_rotation` och `player_look_at` | `packet_cancel` misslyckas med `denied`. Servern väntar på att klienten ska svara på dem, eller behåller det som de talar om för den. |
+| Spelets `level_chunk_with_light` | Inget avbrott, och en ersättning behåller chunkens koordinater, som servern markerar som skickade. |
+| Konfigurationens `resource_pack_push` | Inget avbrott, och en ersättning behåller paketets UUID, som klienten svarar med. |
+| Spelets `open_screen` och `container_set_content` | Inget avbrott, och en ersättning behåller sina två första fält: behållar-id:t, sedan menytypen eller tillstånds-id:t. Klienten skickar tillbaka dem med varje klick. |
+| Spelets `container_set_slot` | Inget avbrott, och en ersättning behåller behållar-id:t, tillstånds-id:t och platsen. |
+| Spelets `set_player_inventory` och `player_combat_kill` | Inget avbrott, och en ersättning behåller platsen, eller spelarens entitets-id. |
+| Spelets `boss_event` | Inget avbrott, och en ersättning behåller mätarens UUID och åtgärden. |
+| Spelets `set_player_team` och `set_objective` | Inget avbrott, och en ersättning behåller namnet och metoden. |
+| Spelets `add_entity` | En ersättning behåller entitets-id:t, dess UUID och dess typ. |
+| Spelets `merchant_offers`, `update_recipes`, `recipe_book_add` och `recipe_book_remove` | `packet_replace` misslyckas med `denied`. Klienten svarar med platser i deras listor, som servern läser mot sina egna. |
+
+En ersättning som ändrar ett fält som den måste behålla ignoreras, paketet går vidare som det var, och serverloggen säger det första gången varje uppfångning gör det.
+
+### Budget {#budget}
+
+En plugins anrop för paket som servern skickar delar en egen budget i varje tick, lika lång som dess tickbudget (`plugin-tick-budget-ms`), skild från dess andra anrop, så att de inte kan förbruka dess tickhanterares tid. Den räknar processortid, med samma gräns i verklig tid som varje budget ([vad en budget mäter](capabilities-and-budgets.md#what-a-budget-measures)). Anropet som överskrider den är en krasch, och pluginens uppfångningar hoppas över resten av ticken, och deras paket går som de var. Serverloggen säger det första gången. Hur många paket en tick än skickar lägger en plugins uppfångningar till högst dess tickbudget, eller gränsen i verklig tid, och ett anrop till ticken, och tillräckligt många krascher (`plugin-fault-limit`, 5 inom 60 sekunder som standard) inaktiverar pluginen, vilket avslutar dess uppfångningar. Ett native anrop som lägger sin tid i värdens anrop upptäcks ha överskridit den först när det returnerar ([hur ett anrop stoppas](capabilities-and-budgets.md#how-a-call-is-stopped)).
+
+## Skicka paket {#sending-packets}
+
+`packet_send(connection, state, packet, data)` skickar klienten ett paket som pluginen byggt. `packet` är dess id i `state` i den här protokollversionen, och `data` är dess kropp, utan dess längd och id. Calcite läser inte kroppen, så en kropp som klienten inte kan läsa kopplar från den klienten, som varje dåligt paket gör. Det går ut på samma sätt som Calcites egna paket, komprimerat och krypterat med dem, och en anslutnings ommappning av register gäller också för det. Tre delar når klienten som de skrevs: partiklarna och ljudet i `explode`, blocktillståndet i ett fallande blocks `add_entity`, och värdena i `container_set_data`.
+
+Från ett nätanrop går det till anropets egen anslutning, i anslutningens aktuella tillstånd, när anropet returnerar, i ordning med anropets egna payloads. Från en region eller den globala instansen går det till en anslutning i spelet, genom det aktiva handtaget som `player_connection` ger. Framgång betyder att det har ställts i kö: nätverket skickar det när nästa tick startar, eller kastar det om anslutningen då är borta eller har lämnat spelet.
+
+| Misslyckas med | När |
+| --- | --- |
+| `unsupported` | `state` är inloggning. |
+| `bad_argument` | `state` har inget klientriktat paket med det id:t (handskakning och status har inga här), eller kroppen är över 1 MiB. |
+| `denied` | Paketet är spelets `bundle_delimiter` eller `start_configuration`, eller konfigurationens `finish_configuration`. De ändrar hur klienten läser det som följer, så bara Calcite skickar dem. |
+| `wrong_phase` | I ett nätanrop är `state` inte anslutningens tillstånd. Från en region eller den globala instansen är `state` inte spel. I en mob-AI-leverantörs anrop. |
+| `stale_handle` | I ett nätanrop, en annan anslutning. Från en region eller den globala instansen, handtaget för den aktuella anslutningen, eller en spelare som har lämnat eller håller på att lämna. |
+| `bad_handle` | `connection` är inte ett anslutningshandtag. |
+| `budget_exceeded` | Anropets köade ändringar passerar 8 MiB. |
+
+## Kanaler för egna payloads {#custom-payload-channels}
+
+`channel_register(channel, states)` registrerar en kanal vid laddningen, öppen i protokolltillstånden som `states` namnger, en bit per tillstånd: `1u32 << PROTOCOL_STATE_LOGIN`, `PROTOCOL_STATE_CONFIGURATION` eller `PROTOCOL_STATE_PLAY`. Calcite annonserar kanalerna som är öppna i konfiguration och i spel för varje klient i `minecraft:register` när den går in i de tillstånden, och behåller kanalerna som varje klient annonserar (upp till 256, på upp till 128 byte var).
+
+En payload som klienten skickar på pluginens kanal, i ett tillstånd som kanalen är öppen i, kommer som ett `CALL_KIND_MESSAGE`-anrop i nätomfånget med payloaden som indata. Medan pluginens egen konfigurationsuppgift körs går den till uppgiften i stället (se nedan). Payloads på kanaler som ingen registrerat kastas, som vanilla kastar dem.
+
+I inloggningen går en payload som pluginen skickar ut som en inloggningsfråga. Klientens svar kommer som ett meddelandeanrop på samma kanal, med tom indata när klienten inte förstod frågan.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `channel_register(channel, states)` | Registrerar en kanal, vid laddningen. Ett namn utan namnrymd får `minecraft:`. Att registrera samma kanal igen med samma tillstånd gör ingenting. | `bad_argument` för ett namn som inte är ett id med namnrymd, inga tillstånd, eller ett annat tillstånd än inloggning, konfiguration och spel. `conflict` för en annan plugins kanal, samma kanal med andra tillstånd, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` och `velocity:player_info`. `wrong_phase` efter laddningen. |
+| `custom_payload_send(connection, channel, payload)` | Skickar en payload på en av pluginens kanaler. I ett nätanrop går den ut när anropet returnerar. | `bad_argument` över 1 MiB. `not_found` för en kanal som ingen plugin registrerat. `denied` för en annan plugins kanal. I ett nätanrop, `wrong_phase` för en kanal som inte är öppen i anslutningens tillstånd, och `stale_handle` för en annan anslutning. |
+| `connection_player(connection)` | Spelaren på den aktuella anslutningen, i spelet, som den som skickade en payload. | `wrong_phase` utanför spelet. `stale_handle` för en annan anslutning. |
+
+Från en region eller den globala instansen betyder framgång att payloaden har ställts i kö. Nätverket skickar den efter anropet, eller kastar den om anslutningen är borta, dess tillstånd inte är ett som kanalen är öppen i, eller, i spelet, klienten inte har annonserat kanalen. De anropen behöver anslutningens aktiva handtag, som `player_connection` ger för en inloggad spelare. Handtaget för den aktuella anslutningen misslyckas med `stale_handle` där.
+
+Ett nätanrop kan inte röra världen. För att agera på en payload i spelet hämtar en hanterare dess avsändare med `connection_player` och skickar ett meddelande till den spelarens region med `message_send` (se [Uppgifter och meddelanden](tasks-and-messages.md)). Meddelandet går ut bara om anropet lyckas, och regionen får det vid nästa barriär. En `@message`-structs NBT och kanal fungerar som payloaden: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
+
+## Konfigurationsuppgifter {#configuration-tasks}
+
+`config_task_register(name)` registrerar en uppgift vid laddningen. Varje anslutning ställer pluginuppgifterna i kö när den går in i konfigurationen, kör dem i den ordning de registrerades när serverns register har synkats med klienten, och slutför inte konfigurationen förrän var och en är slutförd.
+
+En uppgift startar som ett `CALL_KIND_CONFIG_TASK`-anrop i nätomfånget, vars mål är uppgiftens handtag och vars indata är kanalerna som klienten har annonserat hittills, sammanfogade med NUL-bytes. Uppgiften kan slutföras i det anropet, eller vänta på klienten: medan den väntar kommer varje payload som klienten skickar på en av pluginens kanaler till uppgiften som ytterligare ett anrop, vars indata är kanalnamnet som en protokollsträng (dess längd som en VarInt, sedan UTF-8), sedan payloaden.
+
+En uppgift som inte slutförs inom 30 sekunder, eller vars plugin inaktiveras medan den väntar, kopplar från klienten med vanillas meddelande om inkompatibel klient.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `config_task_register(name)` | Registrerar en uppgift, vid laddningen, och returnerar dess handtag. Ett namn utan namnrymd får pluginens id som en. | `bad_argument` för ett namn i en annan namnrymd eller ett som inte är ett id. `conflict` för ett namn som är upptaget. `wrong_phase` efter laddningen. |
+| `config_task_finish(connection, task, accept, reason)` | Slutför uppgiften för anslutningen. `accept` låter konfigurationen gå vidare till nästa uppgift. Annars kopplas klienten från med `reason`, en NBT-textkomponent, eller vanillas meddelande om inkompatibel klient när `reason` är tom. | `bad_handle` för en `connection` eller `task` som inte är ett handtag av den sorten. `wrong_phase` utanför den här uppgiftens eget anrop, för varje uppgift utom den som anropet gäller, eller för en andra slutföring i samma anrop. `stale_handle` för en annan anslutning. `budget_exceeded` när anropets köade ändringar passerar 8 MiB. |
+
+## Ommappning av register {#registry-remapping}
+
+En klient vars moddar lägger till registerposter kan numrera dem annorlunda än servern. `registry_remap(connection, registry, mapping)` talar om för Calcite hur den anslutningens klient numrerar ett register, och från och med då översätts id:na som servern skickar till den klienten. `mapping` är par av little-endian `u32`, serverns id och sedan klientens. Id:n som den inte listar går ut oförändrade. En tom mappning tar bort anslutningens ommappning för det registret.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `registry_remap(connection, registry, mapping)` | Mappar om ett registers nätverks-id:n för en anslutning. Fungerar i varje nätanrop utom ett paketanrop. | `bad_argument` för ett okänt register, en längd som inte är en multipel av 8, ett server-id som listas två gånger, två server-id:n mappade till ett klient-id, ett klient-id utanför intervallet, eller ett datadrivet register vars par inte byter id:n sinsemellan. För block också `bad_argument` för ett id som inte är ett block, ett annat block än luft mappat till luft (0), eller ett block mappat på ett med ett annat antal tillstånd, om inte blocken byter id:n i en cykel. `wrong_phase` i ett paketanrop. `stale_handle` för en annan anslutning. |
+| `registry_remap_fallback(connection, registry, mapping)` | Sätter en utgående reservmappning, många till en, för en anslutning (till exempel att mappa nyare blocktillstånd till sten). Kräver `raw_packets`. För `block` är paren `(server_block_state_id, client_block_state_id)`; för andra register `(server_id, client_id)`. Tom rensar den. | `bad_argument` för ett okänt register, en längd som inte är delbar med 8, ett dubblerat server-id eller ett klient-id utanför intervallet. `stale_handle` för en annan anslutning. |
+
+## Protokollöversättning och anslutningstillstånd {#protocol-translation-and-connection-state}
+
+En plugin för protokollöversättning kan göra anspråk på en anslutning under dess handskakningspakets anrop med `connection_translate(connection, client_protocol, flags)` (kräver `raw_packets`). När anspråket är gjort:
+
+- Varje inkommande ram i status, inloggning, konfiguration och spel kommer som ett `CALL_KIND_FRAME`-anrop innan Calcite avkodar den, och varje utgående ram som Calcite skickar kommer som ett `CALL_KIND_FRAME`-anrop efter kodningen (inklusive paket som bara får observeras och paket som byter tillstånd).
+- `target` packar `state = target & 0xFF`, `direction = (target >> 8) & 0xFF` (`FrameDirection`: 0 serverriktad, 1 klientriktad, 2 stängd; `closed`-anrop är skrivskyddade) och `packet_id = target >> 16`. Om ett `CALL_KIND_FRAME`-anrop misslyckas stänger Calcite säkert och kopplar från klienten.
+- `packet_read()` returnerar paketets kropp; `packet_cancel()` kastar ramen; `packet_replace(data)` ersätter kroppen med samma id; `frame_replace(packet, data)` ersätter både id och kropp; `frame_emit(connection, direction, packet, data)` skickar extra ramar åt båda hållen (även från det globala omfånget).
+- Härledningen av sessionsnyckeln med X25519 i online-läge använder klientens ursprungliga handskakningsprotokoll (eller värdet som satts av `connection_translate` / `connection_protocol_set`), så att klienter för 26.4 (778) kan ansluta i online-läge efter att handskakningen skrivits om.
+- Under inloggningens `CALL_KIND_FRAME`-anrop (utom `closed`) får en översättningsplugin starta `async_http`- och `async_sql`-åtgärder. Att skicka `TRANSLATE_FLAG_OWN_LOGIN` lämnar hela inloggningens utbyte på tråden till pluginen: Calcite vidarebefordrar inloggningsramar till `CALL_KIND_FRAME` och låter pluginen styra `connection_set_encryption`, `connection_set_compression` (tillämpas i exakt anropsordning med `frame_emit`) och `connection_login_complete`.
+- `connection_state_read` och `connection_state_write` lagrar upp till 256 KiB privat plugintillstånd per anslutning mellan anrop (frigörs vid frånkoppling), `connection_info` returnerar metadata om anslutningen och serverns protokoll (inklusive det aktiva anslutningshandtaget), `connection_disconnect` skickar ett frånkopplingspaket som passar tillståndet (inklusive egna nekanden i handskakningen), `config_read` fungerar i nätomfånget, och `status_ping` kan ändra sitt `protocol`-fält.
+
+Referens: [net](api/net.md).
