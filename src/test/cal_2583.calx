@@ -1,0 +1,440 @@
+/// CAL-2583: a full chunk is saved with the same light layers on any number of chunk workers.
+///
+/// More chunk workers split light over the bulk light pool's threads, and the level hands each
+/// chunk's light between the pool and the single light thread as pregen starts and ends:
+/// `Export`, `decode_light_layers`, then `Came`. A layer that's empty, vanilla's `new
+/// DataLayer()`, which no save holds, went as the empty mask, came back as 2048 bytes of 0 and
+/// so as a layer that isn't empty (D247), and the chunk was saved with `SkyLight` and
+/// `BlockLight` of all 0 where one light thread saves none, the section below the world too.
+/// Here a 7 by 7 over four of the pool's tiles, which its three threads share, is lit on one
+/// thread and on three, handed either way as the level hands it, and each full chunk's light to
+/// save it with is the same as one thread lit with no handoff gives it: the same layers, empty or
+/// not, and the same bytes. One chunk came with layers of all 0 read from a save, which aren't
+/// empty and must stay so.
+module test.cal_2583
+
+import protocol.play.{LightData}
+import registry.builtin.{builtin_entries}
+import server.level.{decode_light_layers}
+import server.light_service.{LightAsk, LightBody, LightDone, LightRouter, LightService, LightSetup, SavedLight, copy_light_body}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{BlockStates, Chunk}
+import world.flat.{FlatChunk}
+import world.light.{Layer, LightStates, SkySources}
+import world.pos.{ChunkPos}
+
+// A section's place from the one below the world, for the overworld's 24 and one past them
+// either way.
+const TOTAL: i32 = 26
+const SHARDS: usize = 3
+// The chunk that comes with a layer of all 0 of each kind read from a save, in the section of
+// the stone at the bottom, which neither light reaches.
+const ZERO_X: i32 = -2
+const ZERO_Z: i32 = 2
+const ZERO_AT: usize = 1
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn block_state(name: str) -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no block {name}")
+}
+
+fn make_setup() -> (BlockStates, LightStates, LightSetup) {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let states = LightStates.new()
+    let flat_chunk = Chunk.new(table, -64, 24, 0u32)
+    var sources = SkySources.new(-64)
+    sources.fill_from(flat_chunk, states)
+    let flat = FlatChunk { chunk: flat_chunk, sources: sources, states: states.copy() }
+    let setup = LightSetup { min_section: -4, sections: 24, sky: true, flat: flat, table: table.copy() }
+    return (table, states, setup)
+}
+
+struct Blocks {
+    stone: u32
+    glowstone: u32
+    torch: u32
+}
+
+// A chunk with stone at the bottom of the world, so the section below it has a layer, a floor
+// at 63 that no sky reaches under, a torch on it, a roof over part of it by the tiles' seams,
+// and in one chunk glowstone in a pocket at the bottom.
+fn chunk_body(table: BlockStates, states: LightStates, b: Blocks, cx: i32, cz: i32) -> LightBody {
+    var ch = Chunk.new(table, -64, 24, 0u32)
+    for lx in 0..16 {
+        for lz in 0..16 {
+            for y in -64..-61 {
+                _ = ch.set_block(table, lx, y, lz, b.stone)
+            }
+            _ = ch.set_block(table, lx, 63, lz, b.stone)
+            if (cx == -1 or cx == 0) and lx < 10 {
+                _ = ch.set_block(table, lx, 74, lz, b.stone)
+            }
+        }
+    }
+    _ = ch.set_block(table, (cx * 5) & 15, 64, (cz * 3) & 15, b.torch)
+    if cx == 1 and cz == -1 {
+        _ = ch.set_block(table, 8, -61, 8, b.glowstone)
+    }
+    var src = SkySources.new(-64)
+    src.fill_from(ch, states)
+    return LightBody.Saved(ch.without_packed().into_shared(), src)
+}
+
+fn drain_service(svc: mut LightService, asks: mut Deque<LightAsk>) -> List<LightDone> {
+    var out = List<LightDone>()
+    loop {
+        if asks.is_empty() and not svc.pending() {
+            return out
+        }
+        let n = asks.len().min(4096)
+        if let d = svc.step(mut asks, n) {
+            out.push(d)
+        } else {
+            return out
+        }
+    }
+}
+
+fn drain_router(router: mut LightRouter) -> List<(usize, LightDone)> {
+    var out = List<(usize, LightDone)>()
+    loop {
+        router.flush()
+        if router.is_idle() {
+            return out
+        }
+        let sd = router.wait() else panic("the light pool's channel closed")
+        out.push((sd.shard, sd.done))
+    }
+}
+
+// The 7 by 7 about 0, 0, over four tiles, and its middle 5 by 5, made full.
+fn keys() -> (List<i64>, List<i64>) {
+    var all = List<i64>()
+    var full = List<i64>()
+    for cx in -3..4 {
+        for cz in -3..4 {
+            let k = ChunkPos { x: cx, z: cz }.pack()
+            all.push(k)
+            if cx >= -2 and cx <= 2 and cz >= -2 and cz <= 2 {
+                full.push(k)
+            }
+        }
+    }
+    return (all, full)
+}
+
+// The light of each of `ks`, to save it with, from one light thread.
+fn saves_of_service(svc: mut LightService, ks: List<i64>) -> OpenHashMap<i64, SavedLight> {
+    var asks = Deque<LightAsk>()
+    var order = Deque<i64>()
+    for k in ks {
+        asks.push_last(LightAsk.Save(k))
+        order.push_last(k)
+    }
+    var out = OpenHashMap<i64, SavedLight>()
+    for d in drain_service(mut svc, mut asks) {
+        var saves = d.saves.copy()
+        for i in 0..saves.len() {
+            let k = order.pop_first()!
+            out.insert(k, SavedLight { light: saves[i].light.take(), on: saves[i].on })
+        }
+    }
+    check(out.len() == ks.len(), "{out.len()} saves from one thread, want {ks.len()}")
+    return out
+}
+
+// The light of each of `ks`, to save it with, from the pool.
+fn saves_of_router(router: mut LightRouter, ks: List<i64>) -> OpenHashMap<i64, SavedLight> {
+    var order = List<Deque<i64>>()
+    for _ in 0..SHARDS {
+        order.push(Deque<i64>())
+    }
+    for k in ks {
+        router.send(LightAsk.Save(k))
+        order[router.owner_of(k)].push_last(k)
+    }
+    var out = OpenHashMap<i64, SavedLight>()
+    for (shard, d) in drain_router(mut router) {
+        var saves = d.saves.copy()
+        for i in 0..saves.len() {
+            let k = order[shard].pop_first()!
+            out.insert(k, SavedLight { light: saves[i].light.take(), on: saves[i].on })
+        }
+    }
+    check(out.len() == ks.len(), "{out.len()} saves from the pool, want {ks.len()}")
+    return out
+}
+
+fn exports_of_service(svc: mut LightService, ks: List<i64>) -> OpenHashMap<i64, SavedLight> {
+    var asks = Deque<LightAsk>()
+    for k in ks {
+        asks.push_last(LightAsk.Export(k))
+    }
+    var out = OpenHashMap<i64, SavedLight>()
+    for d in drain_service(mut svc, mut asks) {
+        var ex = d.exported.copy()
+        for i in 0..ex.len() {
+            out.insert(ex[i].0, SavedLight { light: ex[i].1.light.take(), on: ex[i].1.on })
+        }
+    }
+    check(out.len() == ks.len(), "{out.len()} exports from one thread, want {ks.len()}")
+    return out
+}
+
+fn exports_of_router(router: mut LightRouter, ks: List<i64>) -> OpenHashMap<i64, SavedLight> {
+    for k in ks {
+        router.send(LightAsk.Export(k))
+    }
+    var out = OpenHashMap<i64, SavedLight>()
+    for (_, d) in drain_router(mut router) {
+        var ex = d.exported.copy()
+        for i in 0..ex.len() {
+            out.insert(ex[i].0, SavedLight { light: ex[i].1.light.take(), on: ex[i].1.on })
+        }
+    }
+    check(out.len() == ks.len(), "{out.len()} exports from the pool, want {ks.len()}")
+    return out
+}
+
+// The chunk at `k` as the level hands it to the engine it moves to, `enable_light_pool` and
+// `disable_light_pool`: its body and its exported light, decoded as the level decodes it.
+fn handed(k: i64, body: own LightBody, exported: OpenHashMap<i64, SavedLight>) -> LightAsk {
+    let sl = exported[k].copy()
+    let ld = sl.light else panic("no light exported for {named(k)}")
+    let sky = decode_light_layers(ld.sky_mask, ld.empty_sky_mask, ld.sky, TOTAL)
+    let block = decode_light_layers(ld.block_mask, ld.empty_block_mask, ld.block, TOTAL)
+    return LightAsk.Came { k: k, body: body, sky: sky, block: block, lighted: sl.on }
+}
+
+fn named(k: i64) -> String {
+    let x = i32.wrap(k)
+    let z = i32.wrap(k >> 32)
+    return "{x}, {z}"
+}
+
+fn bit(bits: List<u8>, i: i32) -> bool {
+    let byte = usize.wrap(i >> 3)
+    if byte >= bits.len() {
+        return false
+    }
+    return (bits[byte] & u8.wrap(1 << (i & 7))) != 0u8
+}
+
+// What a save holds of one kind of light, a section at a time: `none` where it saves no layer,
+// as `SerializableChunkData` saves none for a layer that's empty, otherwise its bytes.
+fn saved_layers(mask: List<u8>, empty: List<u8>, layers: List<List<u8>>, what: String) -> List<List<u8>?> {
+    var out = List<List<u8>?>()
+    var at = 0usize
+    for i in 0..TOTAL {
+        if bit(mask, i) {
+            check(not bit(empty, i), "{what}: section {i} both empty and not")
+            check(at < layers.len(), "{what}: {layers.len()} layers for more sections")
+            check(layers[at].len() == 2048, "{what}: section {i} saved with {layers[at].len()} bytes")
+            out.push(some(layers[at].copy()))
+            at += 1
+        } else {
+            out.push(none)
+        }
+    }
+    check(at == layers.len(), "{what}: {layers.len()} layers for {at} sections")
+    return out
+}
+
+fn bytes_of(data: LightData, sky: bool) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    let layers = if sky { data.sky.copy() } else { data.block.copy() }
+    for l in layers {
+        out.push(l.data.copy())
+    }
+    return out
+}
+
+// Whether `got`, the light to save a chunk with, is `want`: on alike, and the same layers,
+// empty or not, and bytes, each kind a section at a time.
+fn same_saved(k: i64, want: SavedLight, got: SavedLight, what: String) {
+    check(want.on == got.on, "{what}: {named(k)} saved on {got.on}, want {want.on}")
+    let w = want.light else panic("{what}: no light for {named(k)} without the handoff")
+    let g = got.light else panic("{what}: no light for {named(k)}")
+    for sky in [true, false] {
+        let kind = if sky { "SkyLight" } else { "BlockLight" }
+        let wl = saved_layers(if sky { w.sky_mask.copy() } else { w.block_mask.copy() }, if sky { w.empty_sky_mask.copy() } else { w.empty_block_mask.copy() }, bytes_of(w, sky), "{what}: {named(k)} {kind} without the handoff")
+        let gl = saved_layers(if sky { g.sky_mask.copy() } else { g.block_mask.copy() }, if sky { g.empty_sky_mask.copy() } else { g.empty_block_mask.copy() }, bytes_of(g, sky), "{what}: {named(k)} {kind}")
+        for i in 0..TOTAL {
+            let at = usize.wrap(i)
+            let y = i - 5
+            check(wl[at] != none or gl[at] == none, "{what}: {named(k)} saved with {kind} at Y={y}, which one thread with no handoff saves none at")
+            check(wl[at] == none or gl[at] != none, "{what}: {named(k)} saved with no {kind} at Y={y}, which one thread with no handoff saves")
+            check(wl[at] == gl[at], "{what}: {named(k)} {kind} at Y={y} isn't the same as one thread with no handoff saves")
+            let we = if sky { bit(w.empty_sky_mask, i) } else { bit(w.empty_block_mask, i) }
+            let ge = if sky { bit(g.empty_sky_mask, i) } else { bit(g.empty_block_mask, i) }
+            check(we == ge, "{what}: {named(k)} {kind} at Y={y} empty {ge}, want {we}")
+        }
+    }
+}
+
+// How many of the saves' sections have an empty layer of the sky's, of the blocks', and of the
+// blocks' below the world.
+fn empties(saved: OpenHashMap<i64, SavedLight>, ks: List<i64>) -> (i32, i32, i32) {
+    var sky = 0
+    var block = 0
+    var below = 0
+    for k in ks {
+        let l = saved[k].light.copy() else continue
+        for i in 0..TOTAL {
+            if bit(l.empty_sky_mask, i) {
+                sky += 1
+            }
+            if bit(l.empty_block_mask, i) {
+                block += 1
+                if i == 0 {
+                    below += 1
+                }
+            }
+        }
+    }
+    return (sky, block, below)
+}
+
+// The chunk at `k` coming for the first time: unlit, with no saved light, but for the chunk at
+// `ZERO_X`, `ZERO_Z`, which has a layer of all 0 of each kind at `ZERO_AT`.
+fn fresh(k: i64, body: own LightBody) -> LightAsk {
+    let zero = ChunkPos { x: ZERO_X, z: ZERO_Z }.pack()
+    if k != zero {
+        return LightAsk.Came { k: k, body: body, sky: [], block: [], lighted: false }
+    }
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    for i in 0..usize.wrap(TOTAL) {
+        if i == ZERO_AT {
+            sky.push(some([0u8; 2048]))
+            block.push(some([0u8; 2048]))
+        } else {
+            sky.push(none)
+            block.push(none)
+        }
+    }
+    return LightAsk.Came { k: k, body: body, sky: sky, block: block, lighted: false }
+}
+
+// Whether the chunk at `k` is saved with a layer of all 0 of the sky's or the blocks' at `at`.
+fn zero_saved(saved: OpenHashMap<i64, SavedLight>, k: i64, at: usize, sky: bool) -> bool {
+    let l = saved[k].light.copy() else return false
+    let i = i32.wrap(at)
+    let mask = if sky { l.sky_mask.copy() } else { l.block_mask.copy() }
+    if not bit(mask, i) {
+        return false
+    }
+    var n = 0usize
+    for j in 0..i {
+        if bit(mask, j) {
+            n += 1
+        }
+    }
+    let layers = bytes_of(l, sky)
+    return layers[n] == [0u8; 2048]
+}
+
+// Sends the 7 by 7's chunks as `came` makes them, then makes the middle full.
+fn lay_out<F: Fn(i64) -> LightAsk>(all: List<i64>, full: List<i64>, came: F, asks: mut Deque<LightAsk>) {
+    for k in all {
+        asks.push_last(came(k))
+    }
+    for k in full {
+        asks.push_last(LightAsk.Full { k: k, full: true })
+    }
+}
+
+fn test_layer_handed() {
+    let empty = Layer.handed([])
+    check(empty.is_empty(), "a handed layer of no bytes isn't empty")
+    check(empty.bytes() == [0u8; 2048], "a handed layer of no bytes isn't all 0")
+    let zero = Layer.handed([0u8; 2048])
+    check(not zero.is_empty(), "a handed layer of 2048 bytes of 0 is empty, unlike a saved one (D247)")
+    let full = Layer.handed([0xFFu8; 2048])
+    check(not full.is_empty() and full.bytes() == [0xFFu8; 2048], "a handed layer of all 15 isn't")
+    var mixed: List<u8> = [0u8; 2048]
+    mixed[100] = 0x35u8
+    let m = Layer.handed(mixed.copy())
+    check(m.get(200) == 5 and m.get(201) == 3 and m.bytes() == mixed, "a handed layer of mixed bytes isn't them")
+    println("ok layer_handed")
+}
+
+fn test_handoffs() {
+    let (table, states, setup) = make_setup()
+    let b = Blocks { stone: block_state("stone"), glowstone: block_state("glowstone"), torch: block_state("torch") }
+    let (all, full) = keys()
+    var bodies = OpenHashMap<i64, LightBody>()
+    for k in all {
+        bodies.insert(k, chunk_body(table, states, b, i32.wrap(k), i32.wrap(k >> 32)))
+    }
+
+    // One thread, no handoff: what's saved with one chunk worker.
+    var one = setup.service(0)
+    var asks = Deque<LightAsk>()
+    lay_out(all, full, |k| fresh(k, copy_light_body(bodies[k])), mut asks)
+    _ = drain_service(mut one, mut asks)
+    let want = saves_of_service(mut one, full)
+    let (sky_empty, block_empty, below_empty) = empties(want, full)
+    check(sky_empty > 0, "no empty layer of the sky's to hand over")
+    check(block_empty > 0, "no empty layer of the blocks' to hand over")
+    check(below_empty > 0, "no empty layer of the blocks' below the world to hand over")
+    let zero = ChunkPos { x: ZERO_X, z: ZERO_Z }.pack()
+    check(zero_saved(want, zero, ZERO_AT, true), "no layer of all 0 of the sky's, read from a save, to hand over")
+    check(zero_saved(want, zero, ZERO_AT, false), "no layer of all 0 of the blocks', read from a save, to hand over")
+
+    // Lit in the pool, handed to one thread as pregen ends, as with 16 chunk workers.
+    var pool = LightRouter.new(setup.copy(), SHARDS, none)
+    var pool_asks = Deque<LightAsk>()
+    lay_out(all, full, |k| fresh(k, copy_light_body(bodies[k])), mut pool_asks)
+    while let a = pool_asks.pop_first() {
+        pool.send(a)
+    }
+    _ = drain_router(mut pool)
+    let from_pool = exports_of_router(mut pool, all)
+    var after = setup.service(0)
+    lay_out(all, full, |k| handed(k, copy_light_body(bodies[k]), from_pool), mut asks)
+    _ = drain_service(mut after, mut asks)
+    let got = saves_of_service(mut after, full)
+    for k in full {
+        same_saved(k, want[k].copy(), got[k].copy(), String("lit in the pool, handed to one thread"))
+    }
+
+    // Lit on one thread, handed to the pool as pregen starts, then back as it ends.
+    let from_one = exports_of_service(mut one, all)
+    var pool2 = LightRouter.new(setup.copy(), SHARDS, none)
+    lay_out(all, full, |k| handed(k, copy_light_body(bodies[k]), from_one), mut pool_asks)
+    while let a = pool_asks.pop_first() {
+        pool2.send(a)
+    }
+    _ = drain_router(mut pool2)
+    let in_pool = saves_of_router(mut pool2, full)
+    for k in full {
+        same_saved(k, want[k].copy(), in_pool[k].copy(), String("lit on one thread, handed to the pool"))
+    }
+    let back = exports_of_router(mut pool2, all)
+    var again = setup.service(0)
+    lay_out(all, full, |k| handed(k, copy_light_body(bodies[k]), back), mut asks)
+    _ = drain_service(mut again, mut asks)
+    let round = saves_of_service(mut again, full)
+    for k in full {
+        same_saved(k, want[k].copy(), round[k].copy(), String("lit on one thread, handed to the pool and back"))
+    }
+    println("ok handoffs ({sky_empty} empty sky layers, {block_empty} empty block layers, {below_empty} below the world, and layers of all 0 kept)")
+}
+
+pub fn main() {
+    test_layer_handed()
+    test_handoffs()
+    println("ok")
+}
