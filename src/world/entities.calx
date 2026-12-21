@@ -3153,7 +3153,7 @@ impl Entities {
     }
 
     fn refresh_hot_at(mut self, i: usize) {
-        if i >= self.hot.len() or self.cut_active {
+        if i >= self.hot.len() {
             return
         }
         let old_has_sec = self.hot[i].has_sec
@@ -3205,7 +3205,7 @@ impl Entities {
         if not self.skip_marked(k, off) {
             return none
         }
-        if self.commanding or not ((self.at.reader != none and self.running != some(k)) or self.shot_cause == some(i)) {
+        if not self.reads_cut(i) {
             return none
         }
         return some(self.stores[k].skipped[self.stores[k].skip_at[off] - 1usize])
@@ -3662,10 +3662,66 @@ impl Entities {
     // (commands, saves, tracking) runs between turns and sees committed state.
     fn source(self, i: usize) -> usize {
         let k = self.home[i]
-        if not self.commanding and ((self.at.reader != none and self.running != some(k)) or self.shot_cause == some(i)) {
+        if self.reads_cut(i) {
             return self.frozen_store_for(k, self.offset[i], "source")
         }
         return k
+    }
+
+    // Whether a read of the row `i` finds it as the cut held it, not its live row.
+    fn reads_cut(self, i: usize) -> bool {
+        return not self.commanding and ((self.at.reader != none and self.running != some(self.home[i])) or self.shot_cause == some(i))
+    }
+
+    // Whether the hot row `i`, where it's valid, may answer for a read of the row: it follows the
+    // live row, so not where `source` gives the cut's (CAL-2677).
+    fn reads_hot(self, i: usize) -> bool {
+        return i < self.hot.len() and not (self.cut_active and self.reads_cut(i))
+    }
+
+    /// Whether a read of the entity `id` now goes by its hot row, for a test (CAL-2677).
+    pub fn reads_hot_for_test(self, id: i32) -> bool {
+        let i = self.at.get(id) else return false
+        return self.reads_hot(i) and self.hot[i].valid
+    }
+
+    // The row `i` was pushed in place, `Entity.push`, so its tracker is to send it.
+    fn hot_pushed(mut self, i: usize) {
+        if i < self.hot.len() {
+            self.hot[i].needs_sync = true
+            self.hot[i].falling_clean = false
+        }
+    }
+
+    // With CALCITE_CHECK_ENTITIES set, stops the server where a valid hot row isn't what its live
+    // row makes (CAL-2677). One may ask for a send its row doesn't need.
+    fn check_hot(self, phase: str) {
+        if not self.check_entities {
+            return
+        }
+        for i in 0..self.hot.len() {
+            var had = self.hot[i]
+            if not had.valid {
+                continue
+            }
+            let row = self.stores[self.home[i]].rows[self.offset[i]] else panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is valid with no live row")
+            var now = hot_of_entity(row.value!)
+            if had.needs_sync {
+                had.needs_sync = now.needs_sync
+            }
+            if not had.falling_clean {
+                had.falling_clean = now.falling_clean
+            }
+            had.iso_pure = now.iso_pure
+            had.iso_wide = now.iso_wide
+            let at = self.section_of.get(now.entity_id)
+            now.has_sec = at != none
+            now.sec_key = at ?? had.sec_key
+            // One at a NaN place equals nothing, itself included.
+            if had != now and now == now {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is {had}, its live row makes {now}")
+            }
+        }
     }
 
     pub fn set_check_entities(mut self, on: bool) {
@@ -4091,6 +4147,7 @@ impl Entities {
     pub fn end_owner(mut self) {
         let k = self.running.take() else return
         self.stores[k].cursor = self.cursor
+        self.check_hot("end_owner")
         if self.oracle != none {
             self.verify_oracle("end_owner")
         }
@@ -4230,6 +4287,9 @@ impl Entities {
         }
         self.stores[k].rows[self.offset[i]] = row
         var effect = ctx.stores[0].yielded.take()!
+        if settled(effect.value.pause) {
+            self.refresh_hot_at(i)
+        }
         effect.value.at = i
         if let info = sample {
             effect.value.sample = some((info, elapsed))
@@ -6587,9 +6647,8 @@ impl Entities {
     /// `requiresCustomPersistence`, in the order they came, as `createState` counts them.
     pub fn counted(self) -> List<(i32, i32, f64, f64, f64, i32)> {
         var out = List<(i32, i32, f64, f64, f64, i32)>()
-        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
-            if use_hot {
+            if self.reads_hot(row) {
                 let h = self.hot[row]
                 if h.valid {
                     if h.counted_mob {
@@ -9851,7 +9910,7 @@ impl Entities {
         } else if not self.plugin_goal_ids.is_empty() {
             self.plugin_goal_ids.remove(id)
         }
-        if not self.cut_active and i < self.hot.len() {
+        if i < self.hot.len() {
             if let e = bx.value {
                 if let Entity.Mob(__mb107) = e {
                     let m = __mb107.value else panic("empty mob")
@@ -9909,7 +9968,7 @@ impl Entities {
         } else if not self.plugin_goal_ids.is_empty() {
             self.plugin_goal_ids.remove(id)
         }
-        if not self.cut_active and i < self.hot.len() {
+        if i < self.hot.len() {
             let old_has_sec = self.hot[i].has_sec
             let old_sec_key = self.hot[i].sec_key
             var he = hot_of_entity(wrapped)
@@ -10841,7 +10900,7 @@ impl Entities {
     /// (`needs_sync`, plus `effects_dirty` for living entities), for fast-skipping idle trackers.
     pub fn track_state(self, id: i32) -> (i32, i32, i32, bool)? {
         let idx = self.at.get(id) else return none
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 return some((i32.saturate(h.x.floor()) >> 4, i32.saturate(h.y.floor()) >> 4, i32.saturate(h.z.floor()) >> 4, h.needs_sync))
@@ -11393,7 +11452,7 @@ impl Entities {
             }
             let idx = self.at.get(id) else continue
             let tr_sec_changed = tr.section_changed
-            if not self.cut_active and idx < self.hot.len() {
+            if self.reads_hot(idx) {
                 let h = self.hot[idx]
                 if h.valid {
                     if not tr_sec_changed and not ticking and not h.needs_sync {
@@ -12138,7 +12197,7 @@ impl Entities {
     /// Whether a player touching mob `id` can have any effect (pufferfish, sulfur cube, or hurting slime).
     pub fn mob_touch_needed(self, id: i32) -> bool {
         let idx = self.at.get(id) else return false
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 return h.can_player_touch
@@ -12175,7 +12234,7 @@ impl Entities {
     /// Combined `(x, z, needs_settle)` lookup for `items_see` fast scan.
     pub fn track_place(self, id: i32) -> (f64, f64, bool)? {
         let idx = self.at.get(id) else return none
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
@@ -12190,7 +12249,7 @@ impl Entities {
 
     /// Fast `(x, z, needs_settle)` lookup using a cached `Entities.hot` index hint.
     pub fn track_place_hint(self, id: i32, hint: mut usize) -> (f64, f64, bool)? {
-        if not self.cut_active and hint < self.hot.len() {
+        if self.reads_hot(hint) {
             let h = self.hot[hint]
             if h.valid and h.entity_id == id {
                 let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
@@ -12199,7 +12258,7 @@ impl Entities {
         }
         let idx = self.at.get(id) else return none
         hint = idx
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
@@ -16194,11 +16253,13 @@ impl Entities {
                 push_in_place(mut ent, x, y, z)
             }
         }
+        self.hot_pushed(i)
     }
 
     pub fn push_tnt_free(mut self, id: i32, x: f64, y: f64, z: f64) -> bool {
         let i = self.at.get(id) else return true
         self.ensure_frozen_handle(i)
+        self.hot_pushed(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let ent = mut bx.value {
                 if let Entity.Tnt(p) = mut ent {
@@ -16216,6 +16277,7 @@ impl Entities {
     pub fn push_tnt_free_at(mut self, idx: usize, id: i32, x: f64, y: f64, z: f64) -> bool {
         if idx < self.home.len() {
             self.ensure_frozen_handle(idx)
+            self.hot_pushed(idx)
             if let bx = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let ent = mut bx.value {
                     if let Entity.Tnt(p) = mut ent {
@@ -17286,7 +17348,7 @@ impl Entities {
                             continue
                         }
                         var hit = false
-                        if not self.cut_active and idx < self.hot.len() {
+                        if self.reads_hot(idx) {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (8 | BOATS | CARTS)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
@@ -17359,7 +17421,7 @@ impl Entities {
                         if not all_local and self.nonlocal(idx) {
                             continue
                         }
-                        if not self.cut_active and idx < self.hot.len() {
+                        if self.reads_hot(idx) {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (8 | BOATS | CARTS)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
@@ -17431,7 +17493,7 @@ impl Entities {
                         if not all_local and self.nonlocal(idx) {
                             continue
                         }
-                        if not self.cut_active and idx < self.hot.len() {
+                        if self.reads_hot(idx) {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (1 | 2 | 8 | 16)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
@@ -17496,7 +17558,7 @@ impl Entities {
                         if not all_local and self.nonlocal(idx) {
                             continue
                         }
-                        if not self.cut_active and idx < self.hot.len() {
+                        if self.reads_hot(idx) {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (1 | 2 | 8 | 16)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
@@ -17689,7 +17751,7 @@ impl Entities {
             if not all_local and self.nonlocal(idx) {
                 continue
             }
-            if not self.cut_active and idx < self.hot.len() {
+            if self.reads_hot(idx) {
                 let h = self.hot[idx]
                 if h.valid {
                     if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
@@ -17738,9 +17800,9 @@ impl Entities {
     }
 
     fn resolve_section_idx(self, id: i32, cached_idx: u32) -> usize? {
-        if not self.cut_active and self.at.reader == none and cached_idx != u32.MAX {
+        if cached_idx != u32.MAX {
             let ci = usize(cached_idx)
-            if ci < self.hot.len() and self.hot[ci].valid and self.hot[ci].entity_id == id {
+            if self.reads_hot(ci) and self.hot[ci].valid and self.hot[ci].entity_id == id {
                 return some(ci)
             }
         }
@@ -17816,7 +17878,7 @@ impl Entities {
         if nonlocal != remote {
             return
         }
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
@@ -18302,13 +18364,12 @@ impl Entities {
         self.iso_early_ran = false
         self.iso_late_ran = false
         self.iso_done.clear()
-        if self.width == 1 {
-            for i in 0..self.hot.len() {
-                if not self.hot[i].valid {
-                    self.refresh_hot_at(i)
-                }
+        for i in 0..self.hot.len() {
+            if not self.hot[i].valid {
+                self.refresh_hot_at(i)
             }
         }
+        self.check_hot("begin_tick")
         if self.width > 1 {
             self.unsee_all()
             self.cut_active = true
@@ -18741,7 +18802,7 @@ impl Entities {
     // 0 where it isn't known, and its ID in its low half, which a crash report names it by, as
     // vanilla's `Entity Type` and `Entity ID` (CAL-1048).
     fn enter(mut self, i: usize) {
-        if self.crash_test == none and not self.cut_active and i < self.hot.len() {
+        if self.crash_test == none and self.reads_hot(i) {
             let h = self.hot[i]
             if h.valid and h.kind_bit == 8 and h.species >= 0 and h.species < 4096 {
                 let pos = BlockPos { x: i32.saturate(h.x.floor()), y: i32.saturate(h.y.floor()), z: i32.saturate(h.z.floor()) }.pack()
@@ -19326,7 +19387,7 @@ impl Entities {
             var found_res: (i32, bool, i32, i32, i32, usize)? = none
             var stop_now = false
             var hot_handled = false
-            if not self.cut_active and not need_type and ci < self.hot.len() {
+            if self.reads_hot(ci) and not need_type {
                 let h = self.hot[ci]
                 if h.valid {
                     if h.entered >= before {
@@ -19411,7 +19472,7 @@ impl Entities {
                         if not can_skip {
                             var slow = false
                             var slow_done = false
-                            if not self.cut_active and ci < self.hot.len() {
+                            if self.reads_hot(ci) {
                                 let h = self.hot[ci]
                                 if h.valid and h.fast_not_slow {
                                     slow_done = true
@@ -19441,7 +19502,7 @@ impl Entities {
     }
 
     fn classify_fast_row(self, id: i32, idx: usize, need_type: bool, codecs: ItemCodecs) -> (i32, bool, i32, i32, i32, usize)? {
-        if not self.cut_active and not need_type and idx < self.hot.len() {
+        if self.reads_hot(idx) and not need_type {
             let h = self.hot[idx]
             if h.valid and h.fast_not_slow {
                 return some((id, false, -1, i32.saturate(h.x.floor()) >> 4, i32.saturate(h.z.floor()) >> 4, idx))
@@ -20049,7 +20110,7 @@ impl Entities {
         let next_id = self.scheduled(self.cursor) else return false
         let i = self.at[next_id]
         self.enter(i)
-        let early_stop = if not self.cut_active and i < self.hot.len() and self.hot[i].valid {
+        let early_stop = if self.reads_hot(i) and self.hot[i].valid {
             self.hot[i].entered >= before
         } else {
             match self.stores[self.source(i)].rows[self.offset[i]] {
@@ -20069,7 +20130,7 @@ impl Entities {
         if self.stuck == some(next_id) {
             self.stuck = none
         }
-        let need_open = if not self.cut_active and i < self.hot.len() and self.hot[i].valid {
+        let need_open = if self.reads_hot(i) and self.hot[i].valid {
             let h = self.hot[i]
             if h.kind_bit == 32 {
                 true
@@ -23340,6 +23401,7 @@ impl Entities {
             }
             if has_no_passengers {
                 self.ensure_frozen_handle(oidx)
+                self.hot_pushed(oidx)
                 if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -23456,6 +23518,8 @@ impl Entities {
         var new_fast = false
         var new_veh = false
         var new_has_own_box = false
+        var new_portal = false
+        var new_end = false
         if let ent = mut bx.value {
             if let Entity.Falling(p) = mut ent {
                 was_falling = true
@@ -23513,6 +23577,8 @@ impl Entities {
                 new_fast = p.body.portal_process == none
                 new_veh = p.body.vehicle != none
                 new_has_own_box = p.body.own_box != none
+                new_portal = p.body.portal_open
+                new_end = p.body.end_open
                 if lands and p.body.moved_away {
                     self.fell_away.push(p.copy())
                 }
@@ -23526,7 +23592,7 @@ impl Entities {
         if removed {
             self.remove(id)
         } else {
-            if not self.cut_active and i < self.hot.len() {
+            if i < self.hot.len() {
                 if new_has_own_box {
                     self.refresh_hot_at(i)
                 } else {
@@ -23537,6 +23603,8 @@ impl Entities {
                     self.hot[i].falling_clean = new_clean
                     self.hot[i].fast_not_slow = new_fast
                     self.hot[i].has_vehicle = new_veh
+                    self.hot[i].portal_open = new_portal
+                    self.hot[i].end_open = new_end
                     self.hot[i].pos_sec_key = key
                     self.hot[i].x = new_x
                     self.hot[i].y = new_y
@@ -25345,9 +25413,8 @@ impl Entities {
         var hurters = List<(i64, i64)>()
         var seeking = List<(i32, (i32, i32, i32))>()
         var has_thrown = false
-        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
-            if use_hot {
+            if self.reads_hot(row) {
                 let h = self.hot[row]
                 if h.valid and not h.begin_scan_interesting {
                     continue
@@ -25391,9 +25458,8 @@ impl Entities {
     pub fn targets_away(mut self) -> List<i32> {
         var out = List<i32>()
         self.dependency_rows += self.home.len()
-        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
-            if use_hot {
+            if self.reads_hot(row) {
                 let h = self.hot[row]
                 if h.valid and not h.has_target {
                     continue
@@ -25426,9 +25492,8 @@ impl Entities {
     pub fn owners_away(mut self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         self.dependency_rows += self.home.len()
-        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
-            if use_hot {
+            if self.reads_hot(row) {
                 let h = self.hot[row]
                 if h.valid and not h.owner_away_maybe {
                     continue
@@ -26357,7 +26422,7 @@ impl Entities {
                 },
                 _ => none,
             }
-            if not self.cut_active and i < self.hot.len() {
+            if i < self.hot.len() {
                 if let MobPause.FastSlime((_, fkey, _)) = paused {
                     if let ev_h = bx.value {
                         if let Entity.Mob(__mb343) = ev_h {
@@ -26366,14 +26431,7 @@ impl Entities {
                         }
                     }
                 } else {
-                    let do_hot = match paused {
-                        none => true,
-                        some(MobPause.PutBack((_, do_rm))) => not do_rm,
-                        some(MobPause.DonePlain(_)) => true,
-                        some(MobPause.Done(d)) => not d.value.removed and not d.value.moved_away and not d.value.converting,
-                        _ => false,
-                    }
-                    if do_hot {
+                    if settled(paused) {
                         if let ev_h = bx.value {
                             if let Entity.Mob(__mb344) = ev_h {
                                 let mh = __mb344.value else panic("empty mob")
@@ -26670,14 +26728,13 @@ impl Entities {
             if sec.len() == 1usize and sec[0].0 == id {
                 return true
             }
-            if not self.cut_active and self.thrown_off.is_empty() and (self.running == none or self.commanding) {
-                let hlen = self.hot.len()
+            if self.thrown_off.is_empty() {
                 var all_hot_clear = true
                 for (oid, _, cached_idx) in sec {
                     if oid == id {
                         continue
                     }
-                    if cached_idx < hlen {
+                    if self.reads_hot(cached_idx) {
                         let h = self.hot[cached_idx]
                         if h.valid {
                             if (h.kind_bit & (8 | BOATS | CARTS)) != 0 and h.max_x > bb.min_x and h.min_x < bb.max_x and h.max_z > bb.min_z and h.min_z < bb.max_z and h.max_y > bb.min_y and h.min_y < bb.max_y {
@@ -30654,6 +30711,7 @@ impl Entities {
             var pushed_player: (f64, f64)? = none
             var found_mob = false
             self.ensure_frozen_handle(midx)
+            self.hot_pushed(midx)
             if let slot = mut self.stores[self.home[midx]].rows[self.offset[midx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -31006,6 +31064,7 @@ impl Entities {
     fn push_checked(mut self, idx: usize, xa: f64, za: f64) -> bool {
         let range = self.sensor_range
         self.ensure_frozen_handle(idx)
+        self.hot_pushed(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let value = mut slot.value {
                 match mut value {
@@ -31030,6 +31089,9 @@ impl Entities {
         let range = self.sensor_range
         var result: bool? = none
         self.ensure_frozen_handle(idx)
+        if push != none {
+            self.hot_pushed(idx)
+        }
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -31286,6 +31348,7 @@ impl Entities {
             let range = self.sensor_range
             var player_push: (f64, f64)? = none
             self.ensure_frozen_handle(oidx)
+            self.hot_pushed(oidx)
             if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -31864,6 +31927,10 @@ impl Entities {
         var fast_old_key: i64 = 0
         var fast_sync = false
         var fast_removed = false
+        var fast_no_portal = false
+        var fast_veh = false
+        var fast_portal = false
+        var fast_end = false
         if let ent = mut bx.value {
             if let Entity.Item(e) = mut ent {
                 was_item = true
@@ -31908,6 +31975,10 @@ impl Entities {
                     fast_z = e.body.z
                     fast_sync = e.body.needs_sync
                     fast_removed = e.body.removed
+                    fast_no_portal = e.body.portal_process == none
+                    fast_veh = e.body.vehicle != none
+                    fast_portal = e.body.portal_open
+                    fast_end = e.body.end_open
                 }
             }
         }
@@ -31932,7 +32003,12 @@ impl Entities {
                     self.hot[i].max_y = fast_y + f64(0.25f32)
                     self.hot[i].min_z = fast_z - half
                     self.hot[i].max_z = fast_z + half
+                    self.hot[i].pos_sec_key = key
                     self.hot[i].needs_sync = fast_sync
+                    self.hot[i].fast_not_slow = fast_no_portal
+                    self.hot[i].has_vehicle = fast_veh
+                    self.hot[i].portal_open = fast_portal
+                    self.hot[i].end_open = fast_end
                     self.hot[i].valid = true
                 }
                 if key != fast_old_key or not self.merge_boxes.is_empty() {
@@ -35592,6 +35668,17 @@ enum MobPause {
     FastSlime((i32, i64, bool))
     DonePlain((i32, i32, bool, bool, bool, i64))
     Done(Box<MobDone>)
+}
+
+// Whether a mob whose turn left off at `paused` stays as its row has it, so its hot row can be made.
+fn settled(paused: MobPause?) -> bool {
+    return match paused {
+        none => true,
+        some(MobPause.PutBack((_, do_rm))) => not do_rm,
+        some(MobPause.DonePlain(_)) => true,
+        some(MobPause.Done(d)) => not d.value.removed and not d.value.moved_away and not d.value.converting,
+        _ => false,
+    }
 }
 
 // Minimal vehicle body snapshot for `seat_info` without copying `Body` (CAL-589).

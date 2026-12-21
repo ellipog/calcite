@@ -31,3 +31,33 @@ layout stays byte-identical across worker counts and replay (D21). The
 `src/rig/live_bot_gate.calx` harness compares the raw packets and saved files,
 and with `cut` lowers the limits so each site's region is cut, failing if none
 is.
+
+## Why entities aren't run by cell
+
+Cutting a hub's entities along the same grid was tried and made them slower
+(CAL-2557). The hub had 16 players and 1024 mobs in nine cells, on a flat world
+with view and simulation distance 10 and natural spawning off. Entity time per
+tick, averaged over 120 ticks on the eight P-cores of an i9-13900K:
+
+| Mobs | Workers | One region | Nine cells |
+| --- | --- | --- | --- |
+| Mixed | 4 | 4.2 ms | 12.1 ms |
+| Mixed | 8 | 4.0 ms | 12.0 ms |
+| Passive | 4 | 2.8 and 3.0 ms | 10.4 and 10.2 ms |
+| Hostile | 4 | 5.9 ms (machine busy) | 13.1 ms |
+
+With one more player far away, so the hub was already one of two regions, the
+cells were slower in 8 of 10 pairs of runs, all on a busy machine.
+
+A level with one region keeps shortcuts that a split tick turns off, and cells
+that touch can't be sealed from each other, so each mob also needs a copy of its
+row for the others to read. These times are from before a split tick kept its hot
+rows (CAL-2677).
+
+## When mobs run on workers
+
+A split tick lends mobs to workers only while two or more regions each have a mob
+ready at the same moment, and then one mob from each region at a time. Where only
+one region has mobs, they all tick on the tick thread, however many workers there
+are. So one player far away from a hub, with no mobs near them, splits the level
+without moving any of the hub's mobs to a worker.
