@@ -1,0 +1,501 @@
+/// Checks a split weather worker's view of a flat world (CAL-2543): the light it reads where the
+/// level reads the flat world's, and its random ticks of flat and saved chunks against the level's
+/// own tick of the same chunk from the same randoms, in worlds with grass on a roof and, in some,
+/// wheat in the dark under it.
+module test.cal_2543
+
+import random.taped.{TapedRandom}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
+import server.level.{DeferredWeatherHit, Level, SPAWN_RADIUS}
+import server.regions.{Owners}
+import server.terrain_loan.{TerrainLoan}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.flat.{FlatWorld}
+import world.level_writer.{UPDATE_ALL, UPDATE_KNOWN_SHAPE, UPDATE_SKIP_ON_PLACE}
+import world.pos.{ChunkPos}
+import world.random_ticks.{BlockRandom, RandomTicks}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn motion_table() -> BlockStates {
+    var motion = List<i32>()
+    let entries = builtin_entries(5)
+    for name in ["stone", "grass_block", "dirt", "bedrock"] {
+        var found = false
+        for i in 0..entries.len() {
+            if full(entries[i].copy()).path == String(name) {
+                motion.push(i32.wrap(i))
+                found = true
+            }
+        }
+        if not found {
+            panic("no block {name}")
+        }
+    }
+    return BlockStates.new(motion.copy(), motion, 1)
+}
+
+fn make_context(table: BlockStates) -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn make_facts() -> Facts {
+    let plain = match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+    var snow = List<i32>()
+    for name in ["snow", "snow_block", "powder_snow"] {
+        snow.push(i32.wrap(plain.block(named(plain, name))))
+    }
+    var blocks = registry(5, "block")
+    blocks.tags.push(Tag { name: full("snow"), values: snow })
+    blocks.tags.push(Tag { name: full("supports_crops"), values: [i32.wrap(plain.block(named(plain, "farmland")))] })
+    blocks.tags.push(Tag { name: full("supports_vegetation"), values: [i32.wrap(plain.block(named(plain, "grass_block"))), i32.wrap(plain.block(named(plain, "dirt")))] })
+    var fluids = registry(2, "fluid")
+    fluids.tags.push(Tag { name: full("water"), values: [1] })
+    fluids.tags.push(Tag { name: full("lava"), values: [2] })
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+// From y -64: bedrock, dirt, then `crop` in section 0 under a stone roof at -49, and dirt and
+// grass in section 1 open to the sky.
+fn roofed_layers(f: Facts, crop: u32) -> List<u32> {
+    var layers: List<u32> = [named(f, "bedrock"), named(f, "dirt"), crop]
+    for _ in 0..12 {
+        layers.push(AIR_STATE)
+    }
+    layers.push(named(f, "stone"))
+    layers.push(named(f, "dirt"))
+    layers.push(named(f, "grass_block"))
+    return layers
+}
+
+// A flat world of `layers` from y -64, made as the network makes one, its bounds, its light, its
+// ground, then opened, with the chunks around spawn read, those in `saved` as a reloaded world's
+// saved chunks, of `saved_layers`. Light watches each chunk as it comes to be full, before its
+// neighbours come, so each has light from light. Unless `lit`, that's let go after, as a
+// pregenerated world's chunks came to be full unwatched, so each flat chunk among flat ones has
+// the flat world's light.
+fn flat_level(f: Facts, table: BlockStates, layers: List<u32>, saved_layers: List<u32>, saved: List<ChunkPos>, lit: bool) -> Level {
+    var saved_world = FlatWorld.layered(saved_layers, 0, table, -64, 24)
+    let saved_ground = saved_world.take_chunk() else panic("the saved world has no chunk")
+    var world = FlatWorld.layered(layers, 0, table, -64, 24)
+    var level = Level.new(10, 10)
+    level.set_bounds(-64, 384, 0)
+    level.set_flat_light(world.light())
+    let template = world.take_chunk() else panic("the flat world has no chunk")
+    level.ground(template)
+    level.open(none, make_context(table), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            let p = ChunkPos { x: x, z: z }
+            var loaded = Loaded.Generate
+            if saved.contains(p) {
+                loaded = Loaded.Saved(SavedChunk { chunk: saved_ground.chunk.copy().into_shared(), sources: none, sky: [], block: [], lighted: true, whole: true })
+            }
+            assert(level.read_chunk_unpumped(p, [], loaded, []), "chunk {x}, {z} wasn't asked for")
+        }
+    }
+    level.pump()
+    assert(level.full_around(spawn, SPAWN_RADIUS))
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    if not lit {
+        for x in -reach..reach + 1 {
+            for z in -reach..reach + 1 {
+                level.forget_light_for_test(ChunkPos { x: x, z: z })
+            }
+        }
+    }
+    return level
+}
+
+fn halo(pos: ChunkPos) -> OpenHashSet<i64> {
+    var keys = OpenHashSet<i64>()
+    for x in pos.x - 1..pos.x + 2 {
+        for z in pos.z - 1..pos.z + 2 {
+            keys.insert(ChunkPos { x: x, z: z }.pack())
+        }
+    }
+    return keys
+}
+
+// A worker's view of the chunk at `pos` and its halo, as a split weather turn makes it.
+fn view(level: mut Level, pos: ChunkPos) -> Level {
+    for x in pos.x - 1..pos.x + 2 {
+        for z in pos.z - 1..pos.z + 2 {
+            assert(level.weather_chunk_ready(ChunkPos { x: x, z: z }), "chunk {x}, {z} isn't ready for split weather")
+        }
+    }
+    var worker = Level.new(0, 0)
+    level.refresh_weather_loan(mut worker, halo(pos), true)
+    return worker
+}
+
+// The chunk at `pos` ticked on the level at `speed`, as `Network.tick_chunk_fast` ticks it, from
+// the block random `value` and the level's random from `seed`: the block random's value and the
+// level random's seed after.
+fn serial_tick(level: mut Level, ticks: RandomTicks, pos: ChunkPos, speed: i32, value: i32, seed: i64) -> (i32, i64) {
+    let env = level.shared_env()
+    level.set_random(TapedRandom.new(seed))
+    var random = BlockRandom { value: value }
+    for _ in 0..speed {
+        if level.roll_precip_48() {
+            _ = random.next_pos(pos.x * 16, 0, pos.z * 16, 15)
+        }
+    }
+    var deferred: DeferredWeatherHit? = none
+    let (_, _, flush, tall) = level.tick_chunk_random_step(some(ticks.copy()), env, pos, pos.pack(), speed, mut random, 0, 0, mut deferred)
+    assert(not flush and not tall and deferred == none)
+    let after = level.lend_random().raw_seed_if_untaped()!
+    level.set_random(TapedRandom.new(0))
+    return (random.value, after)
+}
+
+// The same on `worker`, a view of the level's: the block random's value and the worker random's
+// seed after, whether it stopped at a hit for the level to finish, and how many hits it ran
+// because they change nothing.
+fn worker_tick(level: Level, worker: mut Level, ticks: RandomTicks, pos: ChunkPos, speed: i32, value: i32, seed: i64) -> (i32, i64, bool, usize) {
+    level.start_weather_loan(mut worker, Shared(Owners.whole(1)), TerrainLoan.new(0, 1), TapedRandom.new(seed))
+    var random = BlockRandom { value: value }
+    var hit: DeferredWeatherHit? = none
+    assert(worker.trial_chunk_weather(pos, speed, none, some(ticks.copy()), level.shared_env(), none, mut random, mut hit))
+    assert(not worker.take_terrain_trial().has_writes())
+    let after = worker.lend_random().raw_seed_if_untaped()!
+    return (random.value, after, hit != none, worker.weather_idle_hits)
+}
+
+// Every chunk of `chunks` ticked on a view of its own and on the level, as `view_ticks_match`
+// ticks it.
+fn ticks_match(level: mut Level, ticks: RandomTicks, chunks: List<ChunkPos>, tries: i32) -> (i32, usize) {
+    var compared = 0
+    var idle: usize = 0
+    for pos in chunks {
+        var worker = view(mut level, pos)
+        let (n, ran) = view_ticks_match(mut level, mut worker, ticks, pos, tries)
+        compared += n
+        idle += ran
+    }
+    return (compared, idle)
+}
+
+// The chunk at `pos` ticked on `worker`, a view of it, and on the level, at speeds 1 and 3, from
+// `tries` block randoms each: the worker runs every hit itself and ends where the level does. How
+// many ticks it compared, and how many hits the worker ran because they change nothing.
+fn view_ticks_match(level: mut Level, worker: mut Level, ticks: RandomTicks, pos: ChunkPos, tries: i32) -> (i32, usize) {
+    var compared = 0
+    var idle: usize = 0
+    for speed in [1, 3] {
+        for value in 0..tries {
+            let seed = i64(value) * 7919 + 13
+            let (serial_value, serial_seed) = serial_tick(mut level, ticks, pos, speed, value * 104729, seed)
+            let (worker_value, worker_seed, stopped, ran) = worker_tick(level, mut worker, ticks, pos, speed, value * 104729, seed)
+            if stopped or worker_value != serial_value or worker_seed != serial_seed {
+                panic("chunk {pos.x}, {pos.z} at speed {speed} from {value}: the worker ended at {worker_value}, {worker_seed} (stopped {stopped}), the level at {serial_value}, {serial_seed}")
+            }
+            compared += 1
+            idle += ran
+        }
+    }
+    return (compared, idle)
+}
+
+// Each place of a new view of the chunk at `pos` reads the light on the worker it reads on the
+// level.
+fn light_reads_match(level: mut Level, pos: ChunkPos) {
+    let worker = view(mut level, pos)
+    view_light_matches(level, worker, pos)
+}
+
+// The light at each place of the chunk at `pos` on `worker`, a view of it, is the level's, at the
+// heights of the roofed world's layers and above. The chunks around it may read otherwise at the
+// edge of a view, which doesn't know theirs, but no random tick reads light out of its own chunk.
+fn view_light_matches(level: Level, worker: Level, pos: ChunkPos) {
+    for y in [-64, -63, -62, -61, -55, -50, -49, -48, -47, -46, 0, 200] {
+        for sky in [true, false] {
+            for (lx, lz) in [(0, 0), (5, 7), (15, 15)] {
+                let x = pos.x * 16 + lx
+                let z = pos.z * 16 + lz
+                let want = level.light_at(sky, x, y, z)
+                let got = worker.light_at(sky, x, y, z)
+                if got != want {
+                    panic("light (sky {sky}) at {x}, {y}, {z}: the worker reads {got}, the level {want}")
+                }
+            }
+        }
+    }
+}
+
+fn flat_light_reads_as_on_the_level() {
+    let f = make_facts()
+    let table = motion_table()
+    for lit in [false, true] {
+        var level = flat_level(f, table, roofed_layers(f, AIR_STATE), [], [], lit)
+        // Dark over the ground under the roof, and the sky's in the open above the grass.
+        assert(level.light_at(true, 37, -61, -9) == 0)
+        assert(level.light_at(true, 37, -46, -9) == 15)
+        light_reads_match(mut level, ChunkPos { x: 2, z: -1 })
+        light_reads_match(mut level, ChunkPos { x: -2, z: 2 })
+    }
+    println("ok 1 a weather worker reads a flat world's light as the level does")
+}
+
+fn flat_chunks_tick_as_on_the_level() {
+    let f = make_facts()
+    let table = motion_table()
+    let ticks = RandomTicks.new(f)!
+    for lit in [false, true] {
+        var level = flat_level(f, table, roofed_layers(f, AIR_STATE), [], [], lit)
+        let (compared, _) = ticks_match(mut level, ticks, [ChunkPos { x: 2, z: -1 }, ChunkPos { x: -1, z: 1 }], 64)
+        assert(compared == 256)
+    }
+    println("ok 2 a weather worker ticks a flat world's grass in and out of the dark as the level does")
+}
+
+fn dark_crops_run_on_the_worker() {
+    let f = make_facts()
+    let table = motion_table()
+    let ticks = RandomTicks.new(f)!
+    for lit in [false, true] {
+        var level = flat_level(f, table, roofed_layers(f, named(f, "wheat")), [], [], lit)
+        // The wheat's in the dark, so its tick changes nothing, and the worker has its light.
+        assert(level.light_at(true, -24, -62, 40) == 0)
+        let (compared, idle) = ticks_match(mut level, ticks, [ChunkPos { x: -2, z: 2 }], 32)
+        assert(compared == 64 and idle > 0)
+    }
+    println("ok 3 a weather worker runs a flat world's dark crops itself")
+}
+
+fn saved_chunks_tick_as_on_the_level() {
+    let f = make_facts()
+    let table = motion_table()
+    let ticks = RandomTicks.new(f)!
+    // A reloaded world: every chunk saved but a few never saved, which come flat.
+    var saved = List<ChunkPos>()
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            if (x + z) % 3 != 0 {
+                saved.push(ChunkPos { x: x, z: z })
+            }
+        }
+    }
+    let chunks: List<ChunkPos> = [ChunkPos { x: 1, z: 1 }, ChunkPos { x: 2, z: 1 }, ChunkPos { x: -2, z: 0 }]
+    let plain = roofed_layers(f, AIR_STATE)
+    for lit in [true, false] {
+        // Saved as the world's flat chunk is.
+        var level = flat_level(f, table, plain, plain, saved, lit)
+        for pos in chunks {
+            var worker = view(mut level, pos)
+            let (compared, _) = view_ticks_match(mut level, mut worker, ticks, pos, 64)
+            assert(compared == 128)
+            // As the ticks that hit a block left the worker holding it.
+            let (min_y, sections, mask) = worker.ticking_chunk_mask(pos)!
+            assert((min_y, sections, mask) == level.ticking_chunk_mask(pos)! and min_y == -64 and mask == 2u64)
+        }
+    }
+    // Saved with wheat the world's flat chunk doesn't have.
+    var planted = flat_level(f, table, plain, roofed_layers(f, named(f, "wheat")), saved, true)
+    assert(planted.light_at(true, 24, -62, 24) == 0)
+    let (compared, idle) = ticks_match(mut planted, ticks, chunks, 64)
+    assert(compared == 384 and idle > 0)
+    light_reads_match(mut planted, chunks[0])
+    println("ok 4 a weather worker ticks a reloaded flat world's saved and flat chunks as the level does")
+}
+
+fn kept_views_follow_the_level() {
+    let f = make_facts()
+    let table = motion_table()
+    let ticks = RandomTicks.new(f)!
+    let pos = ChunkPos { x: 0, z: 0 }
+    let quiet = UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE
+    for lit in [false, true] {
+        var level = flat_level(f, table, roofed_layers(f, named(f, "wheat")), [], [], lit)
+        level.track_weather_chunks()
+        var worker = view(mut level, pos)
+        view_light_matches(level, worker, pos)
+        // Another view, given only the chunks marked since it was made.
+        var marked = view(mut level, pos)
+        var around = List<i64>()
+        for k in halo(pos) {
+            around.push(k)
+        }
+        let made = level.weather_revisions().4
+        // A block set beside it, which leaves the chunk no longer among flat ones, before light's
+        // told of it and after.
+        assert(level.set_block(20, 0, 5, named(f, "stone"), quiet))
+        for pumped in [false, true] {
+            if pumped { level.pump() }
+            level.track_weather_chunks()
+            level.refresh_weather_loan(mut worker, halo(pos), false)
+            view_light_matches(level, worker, pos)
+            let (compared, idle) = view_ticks_match(mut level, mut worker, ticks, pos, 32)
+            assert(compared == 64 and idle > 0)
+            let (dirty, lost) = level.weather_dirty_since(made)
+            assert(not lost and not dirty.is_empty())
+            level.refresh_weather_loan_dirty(mut marked, around, dirty)
+            view_light_matches(level, marked, pos)
+            let (again, ran) = view_ticks_match(mut level, mut marked, ticks, pos, 32)
+            assert(again == 64 and ran > 0)
+        }
+        // A hole in its roof lets the sky's light in.
+        for y in [-47, -48, -49] {
+            assert(level.set_block(5, y, 7, AIR_STATE, quiet))
+        }
+        level.pump()
+        assert(level.light_at(true, 5, -61, 7) == 15)
+        level.track_weather_chunks()
+        level.refresh_weather_loan(mut worker, halo(pos), false)
+        view_light_matches(level, worker, pos)
+        let (dirty, lost) = level.weather_dirty_since(made)
+        assert(not lost)
+        level.refresh_weather_loan_dirty(mut marked, around, dirty)
+        view_light_matches(level, marked, pos)
+    }
+    println("ok 5 a weather worker's kept view follows the level as chunks beside it stop being flat")
+}
+
+// From y -64: bedrock, dirt and wheat in the dark under a stone roof at -49, then in section 1
+// dirt in the dark under grass open to the sky, two above it, which spreads down onto it.
+fn spreading_layers(f: Facts) -> List<u32> {
+    var layers = roofed_layers(f, named(f, "wheat"))
+    layers[17] = AIR_STATE
+    layers.push(named(f, "grass_block"))
+    return layers
+}
+
+// The heights a tick of the chunk at `pos` at speed 1 from `value` rolls in sections 0 and 1.
+fn rolled(pos: ChunkPos, value: i32) -> (i32, i32) {
+    var random = BlockRandom { value: value }
+    let (_, low, _) = random.next_pos(pos.x * 16, -64, pos.z * 16, 15)
+    let (_, high, _) = random.next_pos(pos.x * 16, -48, pos.z * 16, 15)
+    return (low, high)
+}
+
+// The first write to a flat chunk gives it and the flat chunks beside it the flat world's light as
+// their own on the level, so a worker that writes to one reads them dark for the rest of the wave.
+fn light_stays_past_a_first_write() {
+    let f = make_facts()
+    let table = motion_table()
+    let ticks = RandomTicks.new(f)!
+    let owners = Shared(Owners.whole(1))
+    let wrote = ChunkPos { x: 0, z: 0 }
+    let beside = ChunkPos { x: 1, z: 0 }
+    for lit in [false, true] {
+        var level = flat_level(f, table, spreading_layers(f), [], [], lit)
+        var keys = halo(wrote)
+        for k in halo(beside) {
+            keys.insert(k)
+        }
+        var worker = Level.new(0, 0)
+        level.refresh_weather_loan(mut worker, keys, true)
+        var loan = TerrainLoan.new(0, 1)
+        var value = 0
+        while not loan.has_writes() {
+            value += 104729
+            assert(value < 104729 * 4096, "no tick spread the grass")
+            let (_, high) = rolled(wrote, value)
+            if high != -46 { continue }
+            level.start_weather_loan(mut worker, owners.copy(), loan, TapedRandom.new(i64(value)))
+            // Tried and undone, it leaves the light as it was.
+            var undone = BlockRandom { value: value }
+            var hit: DeferredWeatherHit? = none
+            worker.begin_weather_chunk(TapedRandom.new(i64(value)))
+            assert(worker.trial_chunk_weather(wrote, 1, none, some(ticks.copy()), level.shared_env(), none, mut undone, mut hit) and hit == none)
+            worker.undo_weather_chunk()
+            view_light_matches(level, worker, wrote)
+            view_light_matches(level, worker, beside)
+            worker.begin_weather_chunk(TapedRandom.new(i64(value)))
+            var random = BlockRandom { value: value }
+            assert(worker.trial_chunk_weather(wrote, 1, none, some(ticks.copy()), level.shared_env(), none, mut random, mut hit) and hit == none)
+            worker.commit_weather_chunk()
+            loan = worker.take_terrain_trial()
+            let after = worker.lend_random().raw_seed_if_untaped()!
+            assert((random.value, after) == serial_tick(mut level, ticks, wrote, 1, value, i64(value)))
+        }
+        for pos in [wrote, beside] {
+            assert(level.light_at(true, pos.x * 16 + 5, -62, 7) == 0)
+            view_light_matches(level, worker, pos)
+            var idle: usize = 0
+            for n in 0..512 {
+                let v = n * 104729
+                let (low, high) = rolled(pos, v)
+                if low != -62 or high == -46 { continue }
+                let (serial_value, serial_seed) = serial_tick(mut level, ticks, pos, 1, v, 13)
+                let (worker_value, worker_seed, stopped, ran) = worker_tick(level, mut worker, ticks, pos, 1, v, 13)
+                assert(not stopped and worker_value == serial_value and worker_seed == serial_seed)
+                idle += ran
+            }
+            assert(idle > 0)
+        }
+        // What a view wrote that the level didn't is taken back as it's next refreshed.
+        var listed = List<i64>()
+        for k in keys {
+            listed.push(k)
+        }
+        level.start_weather_loan(mut worker, owners.copy(), TerrainLoan.new(0, 1), TapedRandom.new(0))
+        assert(worker.set_block(24, -48, 8, named(f, "grass_block"), UPDATE_ALL) and worker.spawn_state(24, -48, 8) == named(f, "grass_block"))
+        level.refresh_weather_loan_dirty(mut worker, listed, [])
+        assert(worker.spawn_state(24, -48, 8) == named(f, "dirt"))
+        view_light_matches(level, worker, beside)
+    }
+    println("ok 6 a weather worker reads a flat world's light as the level does past its own first write")
+}
+
+pub fn main() {
+    flat_light_reads_as_on_the_level()
+    flat_chunks_tick_as_on_the_level()
+    dark_crops_run_on_the_worker()
+    saved_chunks_tick_as_on_the_level()
+    kept_views_follow_the_level()
+    light_stays_past_a_first_write()
+    println("ok")
+}

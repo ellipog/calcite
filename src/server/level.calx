@@ -2277,9 +2277,8 @@ impl DeferredWeatherHit {
 // What a weather worker does with a random tick hit on a block, looked up once a wave
 // (`weather_hit_runs`): runs it, stops its chunk there for the level, or runs it only where
 // `RandomTicks.block_idle` finds it changes nothing (CAL-2580), and for a block whose check reads
-// the light, only where the worker has the chunk's light. Without it a worker reads the sky's 15
-// and no block light, where the level may read a flat world's layers, which a worker doesn't
-// have.
+// the light, only where the worker has the chunk's light, its own or the flat world's. Without it
+// a worker reads the sky's 15 and no block light.
 const WEATHER_HIT_UNKNOWN: u8 = 0u8
 const WEATHER_HIT_RUNS: u8 = 1u8
 const WEATHER_HIT_STOPS: u8 = 2u8
@@ -2358,6 +2357,100 @@ fn weather_loan_scans_saved_column_instead_of_flat_template() {
     var deferred: DeferredWeatherHit? = none
     _ = worker.tick_chunk_random_step(none, none, pos, k, speed, mut random, 0, 0, mut deferred)
     assert(random.value == expected)
+}
+
+// A level of five by five flat chunks, all lit, with the flat world's light 7 at each place, and
+// the chunks' keys.
+fn flat_weather_test_level() -> (Level, OpenHashSet<i64>) {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    level.ground(FlatChunk.of(Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0)))
+    var sky: List<u8> = []
+    for _ in 0..2048 { sky.push(0x77u8) }
+    level.set_flat_light(LightData { sky_mask: [2u8], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [LightLayer { data: sky }], block: [] })
+    var keys = OpenHashSet<i64>()
+    for x in -2..3 {
+        for z in -2..3 {
+            let k = ChunkPos { x: x, z: z }.pack()
+            level.accept(k, Loaded.Generate)
+            level.lit.insert(k)
+            keys.insert(k)
+        }
+    }
+    return (level, keys)
+}
+
+// A view's own first write leaves the chunks around it the flat world's light, till the view's next
+// refreshed and has what the level has (CAL-2543).
+@test
+fn weather_view_keeps_flat_light_past_its_write() {
+    let (made, keys) = flat_weather_test_level()
+    var level = made
+    var worker = Level.new(0, 0)
+    level.refresh_weather_loan(mut worker, keys, true)
+    let wrote = ChunkPos { x: 0, z: 0 }
+    let beside = ChunkPos { x: 1, z: 0 }.pack()
+    let edge = ChunkPos { x: 2, z: 0 }.pack()
+    assert(worker.has_weather_light(beside) and not worker.light_data.contains(beside) and not worker.has_weather_light(edge))
+    worker.keep_weather_flat_light(wrote)
+    assert(worker.made_live(wrote.pack()))
+    assert((worker.columns.cf_get(beside) & CF_FLAT_AROUND) == 0u8)
+    assert(worker.has_weather_light(beside) and worker.light_at(true, 19, 5, 3) == 7 and worker.light_at(true, 3, 5, 3) == 7)
+    // The chunk at the view's edge isn't among flat ones there, so a write beside it gives it none.
+    worker.keep_weather_flat_light(ChunkPos { x: 1, z: 0 })
+    assert(not worker.light_data.contains(edge))
+    var listed = List<i64>()
+    for k in keys { listed.push(k) }
+    level.refresh_weather_loan_dirty(mut worker, listed, [])
+    for k in keys { assert(not worker.light_data.contains(k)) }
+    assert(worker.light_at(true, 19, 5, 3) == 7 and worker.light_at(true, 3, 5, 3) == 7)
+}
+
+// A chunk whose light the level has asked for and waits for isn't given the flat world's as one
+// beside it is first written, on a view as on the level (CAL-2543).
+@test
+fn weather_view_leaves_light_the_level_waits_for() {
+    var (level, keys) = flat_weather_test_level()
+    level.lighting = true
+    level.track_weather_chunks()
+    var worker = Level.new(0, 0)
+    level.refresh_weather_loan(mut worker, keys, true)
+    var listed = List<i64>()
+    for k in keys { listed.push(k) }
+    let waits = ChunkPos { x: -1, z: 0 }.pack()
+    let released = ChunkPos { x: 0, z: 1 }.pack()
+    // Asked for once the view's made, and one of them not wanted any more after, each of which the
+    // view has as it's next given the chunks marked.
+    var seen = level.weather_revisions().4
+    level.watch(waits)
+    level.watch(released)
+    let (asked, _) = level.weather_dirty_since(seen)
+    level.refresh_weather_loan_dirty(mut worker, listed, asked)
+    assert(worker.watching.contains(waits) and worker.watching.contains(released))
+    seen = level.weather_revisions().4
+    level.lit.remove(released)
+    level.release(released)
+    level.lit.insert(released)
+    let (let_go, _) = level.weather_dirty_since(seen)
+    level.refresh_weather_loan_dirty(mut worker, listed, let_go)
+    assert(worker.watching.contains(waits) and not worker.watching.contains(released))
+    let wrote = ChunkPos { x: 0, z: 0 }
+    worker.keep_weather_flat_light(wrote)
+    assert(worker.made_live(wrote.pack()) and level.made_live(wrote.pack()))
+    for x in -1..2 {
+        for z in -1..2 {
+            let k = ChunkPos { x: x, z: z }.pack()
+            let want = if k == waits { 15 } else { 7 }
+            assert(level.light_at(true, x * 16 + 3, 5, z * 16 + 3) == want)
+            assert(worker.light_at(true, x * 16 + 3, 5, z * 16 + 3) == want)
+            assert(worker.has_weather_light(k) == (k != waits))
+        }
+    }
+    // A view that no longer has the chunk doesn't have that either.
+    keys.remove(waits)
+    level.refresh_weather_loan(mut worker, keys, true)
+    assert(worker.watching.is_empty())
 }
 
 @test
@@ -4763,6 +4856,18 @@ impl Level {
         self.set_full_chunk(k, ready)
     }
 
+    /// For tests: drops the chunk at `pos`'s light and stops watching it, as a pregenerated flat
+    /// world's chunks come to be full unwatched. A flat chunk among flat ones then has the flat
+    /// world's light (CAL-2543).
+    pub fn forget_light_for_test(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        _ = self.watching.remove(k)
+        if self.light_data.remove(k) != none {
+            self.clear_light_flag(k)
+            self.mark_terrain_dirty(k)
+        }
+    }
+
     fn tracks_weather_readiness(self) -> bool {
         if let readiness = self.weather_readiness { return readiness.complete }
         return false
@@ -4878,6 +4983,8 @@ impl Level {
             worker.light_data.insert(k, light.copy())
         } else {
             _ = worker.light_data.remove(k)
+            // Asked for and not here yet, which `keep_weather_flat_light` reads (CAL-2543).
+            if self.watching.contains(k) { worker.watching.insert(k, 0u64) } else { _ = worker.watching.remove(k) }
         }
     }
 
@@ -4933,6 +5040,7 @@ impl Level {
         _ = self.columns.remove_live(k)
         _ = self.columns.slots.remove(k)
         _ = self.light_data.remove(k)
+        _ = self.watching.remove(k)
         self.full_chunks.remove(k)
         let old_cf = self.columns.cf_get(k)
         cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL | CF_FLAT_SYNC_MASK)
@@ -4979,7 +5087,7 @@ impl Level {
             if fluid { self.weather_idle_hits += 1 }
             return true
         }
-        if kind == WEATHER_HIT_IF_IDLE_LIT and not self.light_data.contains(ChunkPos { x: x >> 4, z: z >> 4 }.pack()) { return false }
+        if kind == WEATHER_HIT_IF_IDLE_LIT and not self.has_weather_light(ChunkPos { x: x >> 4, z: z >> 4 }.pack()) { return false }
         if self.random_slot.is_empty() { return false }
         let seed = self.random_slot[0].raw_seed_if_untaped() else return false
         let peeking = self.peeking
@@ -5143,10 +5251,8 @@ impl Level {
             self.terrain_trial_failed = true
             return false
         }
-        if self.weather_loan_revisions.get(k) != some((0u64, false)) {
-            self.weather_written_keys.push(k)
-        }
-        self.weather_loan_revisions.insert(k, (0, false))
+        self.note_weather_written(k)
+        if not self.columns.has_live(k) { self.keep_weather_flat_light(chunk) }
         if not self.columns.slots.contains(k) or not self.made_live(k) {
             self.terrain_trial_failed = true
             return false
@@ -5164,6 +5270,43 @@ impl Level {
         self.columns.invalidate_rtick_at(k)
         _ = self.columns.live_chunks[idx].set_block(f.table, pos.x & 15, pos.y, pos.z & 15, state)
         return true
+    }
+
+    // Has the view's column at `k` made the level's again when the view's next refreshed.
+    fn note_weather_written(mut self, k: i64) {
+        if self.weather_loan_revisions.get(k) != some((0u64, false)) {
+            self.weather_written_keys.push(k)
+        }
+        self.weather_loan_revisions.insert(k, (0, false))
+    }
+
+    // Whether a weather view has the light of the chunk at `k`: its own, or the flat world's for
+    // one among flat ones (CAL-2543).
+    fn has_weather_light(self, k: i64) -> bool {
+        return self.light_data.contains(k) or (self.columns.cf_get(k) & CF_FLAT_AROUND) != 0u8
+    }
+
+    // Before a weather view first writes to `chunk`, which leaves it and those beside it no longer
+    // among flat ones, gives those that read the flat world's light that light as their own, as
+    // `made_live` gives it on the level, where light watches them from then on (CAL-2543). One whose
+    // light the level has asked for and waits for is left without, as `made_live` leaves it. A chunk
+    // that ticks is seldom so: it's asked for only while one of those around it isn't flat or isn't
+    // here, and light, which takes its asks in order, answers by the time it lights the last to
+    // come. Only light that lost its engine, or a pregen's shards, one behind another, answer later.
+    fn keep_weather_flat_light(mut self, chunk: ChunkPos) {
+        var light: Shared<CompactLight>? = none
+        for x in chunk.x - 1..chunk.x + 2 {
+            for z in chunk.z - 1..chunk.z + 2 {
+                let n = ChunkPos { x: x, z: z }.pack()
+                if (self.columns.cf_get(n) & CF_FLAT_AROUND) == 0u8 or self.light_data.contains(n) or self.watching.contains(n) { continue }
+                if light == none {
+                    let flat = self.flat_light.copy() else return
+                    light = some(Shared(CompactLight.of(flat)))
+                }
+                if let l = light { self.light_data.insert(n, l.copy()) }
+                self.note_weather_written(n)
+            }
+        }
     }
 
     // A neighbor in another owner's chunk is read as the wave started. During the wave, other
@@ -28016,6 +28159,10 @@ impl Level {
             return
         }
         self.send_light(LightAsk.Watch(k))
+        // A weather view has whether the level waits for a chunk's light (CAL-2543).
+        if not self.light_data.contains(k) {
+            self.mark_weather_chunk(k)
+        }
         let pool_at: u64? = if let pool = self.light_pool { some(pool.sent_of(pool.owner_of(k))) } else { none }
         if let at = pool_at {
             self.watching.insert(k, at)
@@ -28046,6 +28193,8 @@ impl Level {
         if self.light_data.remove(k) != none {
             self.clear_light_flag(k)
             self.mark_terrain_dirty(k)
+        } else {
+            self.mark_weather_chunk(k)
         }
         self.send_light(LightAsk.Release(k))
     }
