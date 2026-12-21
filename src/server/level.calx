@@ -4719,6 +4719,7 @@ impl Level {
     }
 
     fn put_column_body(mut self, k: i64, column: own Body) {
+        self.drop_chunk_vibrations(k)
         let tracked = self.tracks_weather_readiness()
         let before = tracked and self.weather_ready_key(k)
         self.columns.put(k, column)
@@ -15417,7 +15418,23 @@ impl Level {
             self.active_tickers_valid = false
         }
         if not self.vib_parked.is_empty() {
-            if not runs or self.ticking.len() != self.vib_wheel_ticking_len {
+            var must_flush = not runs or self.profile_be or not self.quarantined.is_empty() or self.be_ticked_time < 0 or self.game_time != self.be_ticked_time + 1 or self.ticking.len() != self.vib_wheel_ticking_len
+            if not must_flush {
+                for (ck, cnt) in self.vib_wheel_chunks {
+                    if cnt <= 0 {
+                        continue
+                    }
+                    let cx = i32.wrap(ck)
+                    let cz = i32.wrap(ck >> 32)
+                    let x0 = cx * 16
+                    let z0 = cz * 16
+                    if not self.dm.in_block_ticking_range(ck) or not self.ticking.contains(ck) or not self.entities_are_in(ck) or not self.place.in_border(x0, z0) or not self.place.in_border(x0 + 15, z0 + 15) {
+                        must_flush = true
+                        break
+                    }
+                }
+            }
+            if must_flush {
                 self.flush_all_vib_wheel()
             } else {
                 self.wake_due_vib_wheel()
@@ -15687,9 +15704,13 @@ impl Level {
         if lv.wheel_wake <= 0 {
             return lv.travel
         }
-        let passed = self.be_ticked_time == self.game_time or (self.ticking_entities and lv.wheel_idx < self.current_ticker_pos)
-        let rem = (lv.wheel_wake - self.game_time) + (if passed { 0 } else { 1 })
-        return i32.wrap(rem.max(0))
+        if self.ticking_entities {
+            let passed = lv.wheel_idx < self.current_ticker_pos
+            let rem = (lv.wheel_wake - self.game_time) + (if passed { 0 } else { 1 })
+            return i32.wrap(rem.max(0))
+        }
+        let base_t = if self.be_ticked_time >= 0 { self.be_ticked_time } else { self.game_time }
+        return i32.wrap((lv.wheel_wake - base_t).max(0))
     }
 
     fn apply_vibration_live(self, lv: VibrationLive, tag: mut Tag) {
@@ -15705,6 +15726,18 @@ impl Level {
                     if lv.dirty_listener or lv.dirty_freq {
                         if let entry = mut map.find(lv.pos) {
                             self.apply_vibration_live(lv, mut entry)
+                        }
+                    }
+                }
+            }
+        }
+        if not self.hopper_cool_until.is_empty() {
+            if let hoppers = self.columns.chunk_hoppers_held.find(k) {
+                for hp in hoppers {
+                    if let wake = self.hopper_cool_until.get(hp) {
+                        let hpos = BlockPos.unpack(hp)
+                        if let Tag.Compound(fields) = mut map.find(hpos) {
+                            fields.insert(String("TransferCooldown"), Tag.Int(self.hopper_cool_remaining(hp, wake)))
                         }
                     }
                 }
@@ -15793,6 +15826,7 @@ impl Level {
                 continue
             }
             var due = false
+            var keep_here = false
             var chunk_k: i64 = 0
             var w_idx: usize = 0
             if let lv = mut self.live_vib.find(p) {
@@ -15803,6 +15837,8 @@ impl Level {
                     chunk_k = lv.chunk_k
                     w_idx = lv.wheel_idx
                     due = true
+                } else if lv.wheel_wake > self.game_time and usize.wrap(lv.wheel_wake & 15) == b {
+                    keep_here = true
                 }
             }
             if due {
@@ -15815,7 +15851,7 @@ impl Level {
                     }
                 }
                 woke_indices.push(w_idx)
-            } else {
+            } else if keep_here {
                 self.vib_wheel_buckets[b].push(p)
             }
         }
@@ -16123,9 +16159,15 @@ impl Level {
             }
             // Park ticks `2..N-1` in the 16-slot timing wheel when no comparator or reload particle
             // requires per-tick side effects.
-            if travel_after > 1 and travel_after <= 15 and not had_comp and not still_reload_pend and self.post_center == none and self.region == none {
-                let wake = self.game_time + i64(travel_after)
-                self.park_vib_wheel(p, chunk_k, cur_idx, wake)
+            if travel_after > 1 and travel_after <= 15 and not had_comp and not still_reload_pend and not self.profile_be and self.quarantined.is_empty() and self.post_center == none and self.region == none {
+                let cx = pos.x >> 4
+                let cz = pos.z >> 4
+                let x0 = cx * 16
+                let z0 = cz * 16
+                if self.place.in_border(x0, z0) and self.place.in_border(x0 + 15, z0 + 15) {
+                    let wake = self.game_time + i64(travel_after)
+                    self.park_vib_wheel(p, chunk_k, cur_idx, wake)
+                }
             }
             return true
         }
@@ -16136,6 +16178,7 @@ impl Level {
                     lv.travel = 0
                     lv.dirty_listener = true
                 }
+                self.touched_blocks_only(chunk_k)
             }
             return true
         }
@@ -16153,6 +16196,7 @@ impl Level {
         }
         let arrived = arrived_opt else return has_more
         if kind == LISTENER_SHRIEKER {
+            self.touched_blocks_only(chunk_k)
             let owner = self.source_of(arrived.owner)
             let behind = if owner.id >= 0 and not owner.removed { owner.responsible } else { self.source_of(arrived.source).responsible }
             self.shrieker_heard(pos.x, pos.y, pos.z, behind)
@@ -16859,7 +16903,7 @@ impl Level {
             self.idle_excluded.clear()
             // Only populate `idle_excluded` when active tickers fit within the incremental cap
             // (<= 1024); otherwise `wake_idle_ticker` invalidates anyway.
-            let track_idle_excl = self.tickers.len() > 256usize and self.tickers.len() - sleeping_total <= 1024usize
+            let track_idle_excl = self.tickers.len() > 256usize and self.tickers.len() <= sleeping_total + 1024usize
             let has_hs = not self.hopper_sleep.is_empty()
             let has_hc = not self.hopper_cool_until.is_empty()
             let has_vp = not self.vib_parked.is_empty()
@@ -17051,9 +17095,11 @@ impl Level {
                 let had = self.dropped.len()
                 let pushed_before = self.pushes.len()
                 if not self.tick_vibration_inline(f, state, t.pos, p, chunk_k, cur_idx) {
-                    self.idle_tickers.insert(p)
-                    if not self.active_tickers_valid or self.active_tickers.len() > 1024usize {
-                        self.active_tickers_valid = false
+                    if self.ticker_id(p) == t.id {
+                        self.idle_tickers.insert(p)
+                        if not self.active_tickers_valid or self.active_tickers.len() > 1024usize {
+                            self.active_tickers_valid = false
+                        }
                     }
                 }
                 self.be_done(be_t0, t.kind, t.pos)
@@ -18447,7 +18493,7 @@ impl Level {
     }
 
     fn update_neighbours_at_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, notify: F, origin: i64? = none) {
-        if not self.debug_views.neighbors and not self.experimental_redstone and (self.max_chained < 0 or (self.max_chained >= 10000 and self.update_count + 1000 < self.max_chained)) {
+        if self.update_count == 0 and not self.rule_claims.on and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 {
             if let shared = self.env.copy() {
                 let Env { facts: f, .. } = shared.value
                 let cx = x >> 4
@@ -18464,38 +18510,51 @@ impl Level {
                         li_opt = self.columns.live_idx_get(k)
                     }
                 }
-                if not self.rule_claims.on and lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and (y & 15) >= 1 and (y & 15) <= 14 {
-                    if let li = li_opt {
+                if let li = li_opt {
+                    if lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and (y & 15) >= 1 and (y & 15) <= 14 {
                         let (sw, se, sd, su, sn, ss) = self.columns.live_chunks[li].neighbours_6_inner(lx, y, lz)
                         if f.is_plain_neighbour(f.block(sw)) and f.is_plain_neighbour(f.block(se)) and f.is_plain_neighbour(f.block(sd)) and f.is_plain_neighbour(f.block(su)) and f.is_plain_neighbour(f.block(sn)) and f.is_plain_neighbour(f.block(ss)) {
                             return
                         }
                     }
-                }
-                var i = 0
-                while i < 6 {
-                    let d = update_order(i)
-                    let nx = x + step_x(d)
-                    let ny = y + step_y(d)
-                    let nz = z + step_z(d)
-                    let s_opt: u32? = if let li = li_opt {
-                        if (nx >> 4) == cx and (nz >> 4) == cz {
+                    var i = 0
+                    var all_checked = true
+                    while i < 6 {
+                        let d = update_order(i)
+                        let nx = x + step_x(d)
+                        let ny = y + step_y(d)
+                        let nz = z + step_z(d)
+                        let ncx = nx >> 4
+                        let ncz = nz >> 4
+                        let s_opt: u32? = if ncx == cx and ncz == cz {
                             some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
                         } else {
-                            self.state_or_report(f, nx, ny, nz)
+                            let nk = pack_chunk(ncx, ncz)
+                            if (self.columns.cf_get(nk) & CF_FULL) != 0u8 and self.read_cache_hit(nk, READ_FULL, true) {
+                                if let nli = self.columns.live_idx_get(nk) {
+                                    some(self.columns.live_chunks[nli].block(nx & 15, ny, nz & 15))
+                                } else {
+                                    none
+                                }
+                            } else {
+                                none
+                            }
                         }
-                    } else {
-                        self.state_or_report(f, nx, ny, nz)
-                    }
-                    if let s = s_opt {
-                        if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
-                            self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: i, o: none }, notify)
-                            return
+                        if let s = s_opt {
+                            if not f.is_plain_neighbour(f.block(s)) {
+                                self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: i, o: none }, notify)
+                                return
+                            }
+                        } else {
+                            all_checked = false
+                            break
                         }
+                        i += 1
                     }
-                    i += 1
+                    if all_checked {
+                        return
+                    }
                 }
-                return
             }
         }
         let o = self.initial_orientation(none, none)
@@ -23519,6 +23578,9 @@ impl Level {
         self.table = some(t)
         if changed {
             _ = self.columns.occludes_masks.remove(k)
+            if not self.vib_parked.is_empty() {
+                self.flush_all_vib_wheel()
+            }
         }
         self.block_edits += 1
         let flushed = self.refresh_rtick_live(k, li)
@@ -26193,7 +26255,9 @@ impl Level {
     fn snapshot(mut self, k: i64) -> Whole? {
         if self.columns.hopper_batch == none and (self.columns.block_entities.contains(k) or self.live_vib_chunks.contains(k)) {
             if not self.columns.block_entities.contains(k) {
-                _ = self.columns.ensure_block_entities(k)
+                if self.columns.ensure_block_entities(k) {
+                    self.mark_terrain_dirty(k)
+                }
             }
             if self.columns.block_entities.contains(k) and not self.columns.shared_block_entities.contains(k) {
                 self.columns.shared_block_entities.insert(k, Shared(self.columns.block_entities[k].copy()))
@@ -26517,6 +26581,9 @@ impl Level {
         let Env { facts: f, .. } = shared
         let block = f.block(state)
         let old_block = f.block(old)
+        if not self.vib_parked.is_empty() and f.signal_kind(block) == SIGNAL_COMPARATOR {
+            self.flush_all_vib_wheel()
+        }
         let moved = flags & UPDATE_MOVE_BY_PISTON != 0
         var hooks_ran = false
         if old_block != block and f.has_block_entity(old) and not keeps_block_entity(f, old, state) {
@@ -33621,10 +33688,10 @@ impl BlockLevel for Level {
         let ocz = oz >> 4
         let dcx = dx >> 4
         let dcz = dz >> 4
+        self.touch_full_chunk(pack_chunk(ocx, ocz))
         if ocx == dcx and ocz == dcz {
             return
         }
-        self.touch_full_chunk(pack_chunk(ocx, ocz))
         if ocx != dcx and ocz != dcz {
             let fx = f64(ox) + 0.5
             let fz = f64(oz) + 0.5
@@ -35849,6 +35916,7 @@ impl Level {
         self.sight_block(x, y, z, old, state)
         let some_env = self.env.copy()
         let shared = some_env else {
+            _ = self.columns.occludes_masks.remove(k)
             if self.lighting {
                 self.send_light_block(k, x, y, z, state)
             }

@@ -45,22 +45,26 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
     let is_place_or_destroy = ev_idx == 5 or ev_idx == 8
 
     // Hoist event-level and source-level vibration validity once per post via precomputed tag masks.
-    let source_dampened = source.id >= 0 and (source.spectator or source.dampens)
+    // Match vanilla `VibrationSystem.User.isValidVibration` order: spectator short-circuits first,
+    // then `careful` + `#ignore_vibrations_sneaking` triggers `AVOID_VIBRATION` even on wool /
+    // `#dampens_vibrations`, and only after that do `source.dampens` / `state_dampened` apply.
+    let spectator = source.id >= 0 and source.spectator
+    let source_dampened = source.id >= 0 and source.dampens
     let state_dampened = if let s = state { f.dampens_vibration(s) } else { false }
-    let base_dampened = source_dampened or state_dampened
-    let tag_flags = if not base_dampened { level.game_event_tag_flags(event, ev_idx) } else { 0u8 }
-    let sneaking_ignored = not base_dampened and source.id >= 0 and source.careful and (tag_flags & GE_TAG_IGNORE_SNEAKING) != 0u8
+    let dampened = spectator or source_dampened or state_dampened
+    let tag_flags = if not spectator { level.game_event_tag_flags(event, ev_idx) } else { 0u8 }
+    let sneaking_ignored = not spectator and source.id >= 0 and source.careful and (tag_flags & GE_TAG_IGNORE_SNEAKING) != 0u8
     let avoids_player = sneaking_ignored and source.player
 
     var wanted_mask = 0u8
     if is_death {
         wanted_mask = wanted_mask | MASK_CATALYST
     }
-    if not base_dampened {
-        if (tag_flags & GE_TAG_VIBRATIONS) != 0u8 and ((not sneaking_ignored and freq != 0) or avoids_player) {
+    if not spectator {
+        if (tag_flags & GE_TAG_VIBRATIONS) != 0u8 and (avoids_player or (not dampened and not sneaking_ignored and freq != 0)) {
             wanted_mask = wanted_mask | MASK_SENSOR | MASK_CALIBRATED
         }
-        if not sneaking_ignored and source.responsible != none and (tag_flags & GE_TAG_SHRIEKER) != 0u8 {
+        if not dampened and not sneaking_ignored and source.responsible != none and (tag_flags & GE_TAG_SHRIEKER) != 0u8 {
             wanted_mask = wanted_mask | MASK_SHRIEKER
         }
     }
@@ -110,21 +114,10 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                     if not shrieker and is_place_or_destroy and cx == p.x and cy == p.y and cz == p.z {
                         continue
                     }
-                    var fast_sensor: u32? = none
-                    if not shrieker and level.in_height(p.y) {
-                        if let st = level.ray_block_fast(p.x, p.y, p.z, mut last_k, mut last_li, mut has_last) {
-                            if f.sculk_phase_id(st) != 0u8 {
-                                continue
-                            }
-                            fast_sensor = some(st)
-                        }
-                    }
                     if level.vibration_has_current_at(entry.packed, p.x, p.y, p.z) {
                         continue
                     }
-                    let sensor = if let st = fast_sensor {
-                        st
-                    } else if level.in_height(p.y) {
+                    let sensor = if level.in_height(p.y) {
                         match level.ray_block_fast(p.x, p.y, p.z, mut last_k, mut last_li, mut has_last) {
                             some(st) => st,
                             none => try level.state(f, p.x, p.y, p.z),
@@ -136,13 +129,16 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                         if f.get_bool(sensor, "shrieking") {
                             continue
                         }
-                    } else if fast_sensor == none {
+                    } else {
                         if f.sculk_phase_id(sensor) != 0u8 {
                             continue
                         }
                     }
-                    if kind == LISTENER_CALIBRATED and try calibrated_refuses(f, level, p, sensor, freq) {
-                        continue
+                    if kind == LISTENER_CALIBRATED {
+                        has_last = false
+                        if try calibrated_refuses(f, level, p, sensor, freq) {
+                            continue
+                        }
                     }
                     let (tx, ty, tz) = (f64(p.x) + 0.5, f64(p.y) + 0.5, f64(p.z) + 0.5)
                     if not region_occludes_known {
@@ -162,9 +158,11 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                             }
                         } else if (cx >> 4) != chunk_x or (cz >> 4) != chunk_z {
                             level.touch_ray_chunks(cx, cz, p.x, p.z)
+                            has_last = false
                         }
                     } else if (cx >> 4) != chunk_x or (cz >> 4) != chunk_z {
                         level.touch_ray_chunks(cx, cz, p.x, p.z)
+                        has_last = false
                     }
                     let (dx, dy, dz) = (x - tx, y - ty, z - tz)
                     let distance = f32.nearest((dx * dx + dy * dy + dz * dz).sqrt())
@@ -195,14 +193,14 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
             if far <= 256 {
                 applicable = true
             }
-            if far <= 256 and not l.busy and not base_dampened {
+            if far <= 256 and not l.busy and not spectator {
                 let listens = if l.warden { warden_listens } else { allay_listens }
                 if listens {
                     if sneaking_ignored {
                         if avoids_player and l.warden {
                             level.avoided_vibration(source.id)
                         }
-                    } else if not l.deaf {
+                    } else if not dampened and not l.deaf {
                         var takes = true
                         if let liked = l.liked {
                             takes = liked == (cx, cy, cz)
@@ -220,6 +218,7 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                                 blocked = try occluded_fast(f, level, (x, y, z), (l.x, l.y, l.z), mut last_k, mut last_li, mut has_last)
                             } else {
                                 level.touch_ray_chunks(cx, cz, lx, lz)
+                                has_last = false
                             }
                             if not blocked {
                                 let (ex, ey, ez) = (x - l.x, y - l.y, z - l.z)
