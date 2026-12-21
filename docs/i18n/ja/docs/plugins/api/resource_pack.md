@@ -27,7 +27,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | `source` | [`enum:PackSource`](types.md#packsource) | パックを作る元。 |
 | `data` | `bytes` | `file` と `folder` では `plugins/<id>/files/` からの相対パス（UTF-8）、`zip` では zip、`entries` では複合タグ。 |
 | `file_name` | `str` | ブラウザーがパックを保存するときの名前。空の場合は `<name>.zip` です。ASCII の英数字、空白、`._-()+` 以外の文字は `_` になります。 |
-| `callback` | `u32` | 完了時にプラグインの `on_call` が受け取るコールバック番号。その後 `async_result` は名前なし NBT 複合タグを返します。`ok` に続いて `sha1`（String、小文字の 16 進数）、`size`（Long）、`path`（String、`/<sha1>.zip`）、または `error` です。 |
+| `callback` | `u32` | 完了時にプラグインの `on_call` が受け取るコールバック番号。その後 `async_result` は名前なし NBT 複合タグを返します。`ok` と `name` に続いて `sha1`（String、小文字の 16 進数）、`size`（Long）、`path`（String、`/<sha1>.zip`）、または `error` です。 |
 
 結果: [`handle:async_op`](README.md#handles). 操作。完了前なら `async_cancel` で中止できます。
 
