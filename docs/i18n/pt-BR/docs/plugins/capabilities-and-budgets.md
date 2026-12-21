@@ -5,7 +5,7 @@ description: As capacidades que um plugin pede, o tempo e a memória que cada ch
 
 # Capacidades e orçamentos
 
-Um plugin pede capacidades no `plugin.toml` dele, e o operador concede as que não vêm só por pedir. Cada chamada ao plugin roda com um orçamento de tempo e dentro de um limite de memória. Uma chamada que entra em pânico ou estoura o orçamento é uma falha, e um plugin que falha com frequência demais é desativado até o servidor reiniciar.
+Um plugin pede capacidades no `plugin.toml` dele. Por padrão (`require-trusted-plugins=false`), os plugins recebem as capacidades que declaram, a menos que estejam em `deny` em `plugins/capabilities.toml`; com `require-trusted-plugins=true`, capacidades elevadas exigem concessões explícitas. Cada chamada ao plugin roda com um orçamento de tempo e dentro de um limite de memória. Uma chamada que entra em pânico ou estoura o orçamento é uma falha, e um plugin que falha com frequência demais é desativado até o servidor reiniciar.
 
 ## Capacidades {#capabilities}
 
@@ -18,7 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Das 26 capacidades, 9 são concedidas só por pedir. As outras 17 também precisam que o operador as conceda em `plugins/capabilities.toml`, onde `deny` tira uma das que vêm por pedir:
+Por padrão (`require-trusted-plugins=false`), qualquer capacidade conhecida listada em `plugin.toml` é concedida, a menos que esteja em `deny` em `plugins/capabilities.toml`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
+
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 26 capacidades são concedidas só por pedir e as outras 17 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]
@@ -26,9 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` e `protect_mining`, que só `grant` dá. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
-
-Carregar automaticamente um plugin nativo que não está na lista não concede capacidades extras do servidor. Essas concessões não isolam o código nativo.
+No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
 
 Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
 

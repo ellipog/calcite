@@ -5,7 +5,7 @@ description: The capabilities a plugin asks for, the time and memory each of its
 
 # Capabilities and budgets
 
-A plugin asks for capabilities in its `plugin.toml`, and the operator grants those that aren't granted on request. Each call into the plugin runs on a time budget and within a memory cap. A call that panics or runs past its budget faults, and a plugin that faults too often is disabled until the server restarts.
+A plugin asks for capabilities in its `plugin.toml`. By default (`require-trusted-plugins=false`), plugins get the capabilities they declare unless denied in `plugins/capabilities.toml`; with `require-trusted-plugins=true`, elevated capabilities require explicit grants. Each call into the plugin runs on a time budget and within a memory cap. A call that panics or runs past its budget faults, and a plugin that faults too often is disabled until the server restarts.
 
 ## Capabilities
 
@@ -18,7 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Of the 26 capabilities, 9 are granted on request. The other 17 also need the operator to grant them in `plugins/capabilities.toml`, where `deny` takes away one granted on request:
+By default (`require-trusted-plugins=false`), any known capability listed in `plugin.toml` is granted unless listed under `deny` in `plugins/capabilities.toml`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
+
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 26 capabilities are granted on request, and the other 17 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -26,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-A plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`, which require explicit grants. Auto-loading an unlisted native plugin grants no extra host capabilities, but these grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 
