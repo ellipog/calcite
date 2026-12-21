@@ -2142,8 +2142,7 @@ pub struct Entities {
     /// Test-only: `plan_skips` widens no row by its own reach, its follow range, blast, speed or
     /// enchantments, so a turn reaching past the gap reaches the stop (CAL-2305).
     pub debug_skip_reach: bool = false
-    /// With the rescue journal, the chunks an entity came into or went out of since it last took
-    /// them, so the chunks an entity moves between are journaled together (CAL-1040).
+    /// Track entity moves and hopper transfers for the next rescue batch (CAL-1040).
     pub journaling: bool = false
     journal_moved: Set<i64> = Set<i64>()
     /// The chunks whose sections are accessible, `Visibility.isAccessible`, by `ChunkPos.pack`, as
@@ -5690,6 +5689,12 @@ impl Entities {
         return (i32.wrap(key >> 42), key, at)
     }
 
+    fn journal_hopper_change(mut self, id: i32) {
+        if let key = self.section_of.get(id) {
+            self.journal_moved.insert(section_chunk(key).pack())
+        }
+    }
+
     /// What hoppers did to the entities here, `w`, put back (CAL-277): each item entity's stack
     /// that changed set again, `setItem`, sent again though it's the same; and each container's
     /// slots. The item entities all taken in, for the level to take out, `discard`.
@@ -5711,6 +5716,10 @@ impl Entities {
             var it = self.lend(i.id) else continue
             match i.stack.copy() {
                 some(stack) => {
+                    // A partial pickup changes the stack without moving or removing the entity.
+                    if self.journaling and it.stack != stack {
+                        self.journal_hopper_change(i.id)
+                    }
                     it.stack = stack
                     it.stack_changed = true
                     it.dampens_checked = false
@@ -5727,6 +5736,8 @@ impl Entities {
             if not c.changed {
                 continue
             }
+            // A failed pull can put the same stack back and still set changed.
+            var journal = false
             var updated = false
             if let idx = self.at.get(c.id) {
                 var in_place = false
@@ -5743,6 +5754,7 @@ impl Entities {
                         if let cx_ev = mut slot.value {
                             match mut cx_ev {
                                 Entity.Cart(cart) => {
+                                    journal = self.journaling and (c.unpacked or cart.items != c.slots)
                                     cart.items = c.slots.copy()
                                     if c.unpacked {
                                         cart.loot_table = none
@@ -5761,15 +5773,14 @@ impl Entities {
                         self.place_dirty = true
                         self.hopper_gen += 1
                         self.move_section(c.id, key)
-                        changed_carts.push(c.id)
                     }
                 }
             }
             if updated {
-                continue
-            }
-            if let lent = self.lend_cart(c.id) {
+                changed_carts.push(c.id)
+            } else if let lent = self.lend_cart(c.id) {
                 var cart = lent
+                journal = self.journaling and (c.unpacked or cart.items != c.slots)
                 cart.items = c.slots.copy()
                 if c.unpacked {
                     cart.loot_table = none
@@ -5780,12 +5791,16 @@ impl Entities {
                 changed_carts.push(c.id)
             } else if let lent = self.lend_boat(c.id) {
                 var boat = lent
+                journal = self.journaling and (c.unpacked or boat.items != c.slots)
                 boat.items = c.slots.copy()
                 if c.unpacked {
                     boat.loot_table = none
                     boat.loot_seed = 0
                 }
                 self.give_back_boat(boat)
+            }
+            if journal {
+                self.journal_hopper_change(c.id)
             }
         }
         return (gone, changed_carts)
@@ -9557,7 +9572,7 @@ impl Entities {
         }
     }
 
-    /// The chunks an entity came into or went out of since this was last asked (CAL-1040).
+    /// Entity chunks due to movement or hopper transfers since the last batch (CAL-1040).
     pub fn take_journal_moved(mut self) -> List<i64> {
         var out = List<i64>()
         for k in self.journal_moved {
