@@ -1,0 +1,166 @@
+/// A resource pack on its way to one client, for the server and for the gate, which each send some
+/// (`server.pack_serving`, `server.proxy`).
+///
+/// The system sends the bytes from the file, and is given a few MiB at a time, so a pack isn't held
+/// in memory once for each player. All of a process's feeds together take at most `RATE`, and one
+/// whose client stops reading, or reads slower than any connection worth waiting for, is given up.
+module server.pack_feed
+
+import std.bytes.{put_u64_be, u64_be}
+import std.fs.{File, open_read}
+import std.net.{Conn, Net}
+
+// How much of a pack is given to the system in one go, and how much of it may wait there.
+const PIECE: u64 = 262144
+const MOST_QUEUED: u64 = 2097152
+// The most bytes a second all downloads take together, and in one step.
+const RATE: u64 = 83886080
+const MOST_STEP: u64 = 4194304
+// A download none of which goes for this long is given up, and so is one that after this long has
+// gone slower than `SLOWEST` bytes a second.
+const STALLED_NS: u64 = 60000000000
+const SLOWEST: u64 = 8192
+
+/// Where a pack's bytes are.
+pub enum Body {
+    File(String)
+    Bytes(Shared<List<u8>>)
+}
+
+/// How a feed goes.
+pub enum Fed {
+    More
+    /// All of it has gone to the system.
+    Sent
+    /// Its client stopped reading, or reads too slowly, or the file couldn't be sent.
+    Stuck
+}
+
+enum Source {
+    File(File)
+    Bytes(Shared<List<u8>>)
+}
+
+/// A pack on its way to a client. It has its own handle to the file, so one that's withdrawn, and
+/// its copy removed, still gets there.
+pub struct Feed {
+    source: Source
+    size: u64
+    // How much of it the system was given, how much had gone when that last changed, and when.
+    given: u64 = 0
+    gone: u64 = 0
+    moved: u64
+    begun: u64
+}
+
+impl Feed {
+    /// Starts sending `size` bytes of `body` at `now`, in ns, or none where it can't be read.
+    pub fn open(body: Body, size: u64, now: u64) -> Feed? {
+        let source = match body {
+            Body.File(path) => match open_read(path.copy()) {
+                ok(f) => Source.File(f),
+                err(_) => return none,
+            },
+            Body.Bytes(b) => Source.Bytes(b.copy()),
+        }
+        return some(Feed { source: source, size: size, moved: now, begun: now })
+    }
+
+    /// Gives the system more of it, up to `room` bytes, and says how it goes and how much it gave.
+    pub fn step(mut self, net: Net, c: Conn, now: u64, room: u64) -> (Fed, u64) {
+        var queued = u64(net.queued(c))
+        let gone = self.given.saturating_sub(queued)
+        // With nothing waiting it's the server that's behind, not the client.
+        if gone > self.gone or queued == 0 {
+            self.gone = gone
+            self.moved = now
+        }
+        if gone >= self.size and queued == 0 { return (Fed.Sent, 0) }
+        let age = now.saturating_sub(self.begun)
+        if now.saturating_sub(self.moved) > STALLED_NS or (age > STALLED_NS and gone / (age / 1000000000) < SLOWEST) { return (Fed.Stuck, 0) }
+        var used: u64 = 0
+        while self.given < self.size and queued < MOST_QUEUED and used < room {
+            let n = PIECE.min(self.size - self.given)
+            match self.source {
+                Source.File(f) => {
+                    if not net.send_file(c, f, self.given, n) { return (Fed.Stuck, used) }
+                },
+                Source.Bytes(b) => net.write(c, b.value[usize.wrap(self.given)..usize.wrap(self.given + n)]),
+            }
+            self.given += n
+            queued += n
+            used += n
+        }
+        return (Fed.More, used)
+    }
+
+    /// Lets go of the file.
+    pub fn stop(own self) {
+        let source = self.source
+        if let Source.File(f) = source {
+            if let err(_) = f.close() {}
+        }
+    }
+}
+
+/// How much all feeds may give together, by how long it's been.
+pub struct Allowance {
+    room: u64 = 0
+    at: u64 = 0
+    /// Which of those that send is first the next time: the one after the last that got any.
+    pub turn: usize = 0
+}
+
+impl Allowance {
+    /// How much each of `n` feeds may give at `now`, in ns: its share of what there is, but at least
+    /// a piece, till `spend` has used it up.
+    pub fn share(mut self, n: usize, now: u64) -> u64 {
+        let since = now.saturating_sub(self.at).min(1000000000)
+        self.at = now
+        self.room = (self.room + since / 1000 * RATE / 1000000).min(MOST_STEP)
+        return PIECE.max(self.room / u64(n.max(1)))
+    }
+
+    pub fn left(self) -> bool {
+        return self.room > 0
+    }
+
+    pub fn spend(mut self, n: u64) {
+        self.room = self.room.saturating_sub(n)
+    }
+}
+
+/// The body of a `FILE` record: how long the file is, and its path.
+pub fn file_body(path: String, size: u64) -> List<u8> {
+    var out = List<u8>()
+    put_u64_be(mut out, size)
+    out.extend(path.to_bytes())
+    return out
+}
+
+/// What a `FILE` record says to send, or none if it can't be read.
+pub fn read_file_body(body: List<u8>) -> (String, u64)? {
+    if body.len() <= 8 { return none }
+    let path = String.from_utf8(body[8..].copy()) else return none
+    return some((path, u64_be(body, 0)))
+}
+
+@test
+fn a_file_record_reads_back() {
+    let body = file_body("/srv/cache/packs/a/1.zip", 67108864)
+    let (path, size) = read_file_body(body)!
+    assert(path == "/srv/cache/packs/a/1.zip" and size == 67108864)
+    assert(read_file_body(body[..8].copy()) == none and read_file_body(List<u8>()) == none)
+}
+
+@test
+fn the_allowance_is_shared_and_runs_out() {
+    var a = Allowance {}
+    let second: u64 = 1000000000
+    assert(a.share(1, second) == MOST_STEP and a.left(), "a long wait gives no more than a step")
+    a.spend(MOST_STEP)
+    assert(not a.left() and a.share(1, second) == PIECE and not a.left(), "nothing more in the same moment")
+    assert(a.share(4, second + 10000000) == PIECE and a.left(), "10 ms gives under a piece each")
+    a.spend(MOST_STEP)
+    assert(a.share(2, second + 50000000) == RATE * 40 / 1000 / 2)
+}
