@@ -61,7 +61,7 @@ Em um tradutor de protocolos, `frame-budget-ms` limita cada quadro de entrada ou
 
 ### O que um orçamento mede {#what-a-budget-measures}
 
-Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos 50 ms, estoura o orçamento seja qual for o tempo de CPU, então uma que dorme ou espera um lock ou E/S também não consegue segurar o tick.
+Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos 50 ms, estoura o orçamento seja qual for o tempo de CPU, então uma que dorme ou espera um lock ou E/S também não consegue segurar o tick. Um quadro de um tradutor tem pelo menos 1 segundo de tempo real, porque cada um que estoura o orçamento desconecta um jogador.
 
 ### Como uma chamada é interrompida {#how-a-call-is-stopped}
 
