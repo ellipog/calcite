@@ -634,6 +634,7 @@ fn apply_client_encryption(net: Net, c: mut Client, keys: SessionKeys) {
 // and removes the options byte. It never handles a secret or supplies a profile.
 struct LegacyTranslator {
     claim: i32
+    flags: u32
 }
 
 impl NetPlugins for LegacyTranslator {
@@ -644,7 +645,7 @@ impl NetPlugins for LegacyTranslator {
             var p = ClientIntention.read(mut r)!
             p.protocol_version = PROTOCOL_VERSION
             _ = out.replace(handshake_body(p))
-            out.translate_claim = some((self.claim, TRANSLATE_FLAG_LEGACY_LOGIN))
+            out.translate_claim = some((self.claim, self.flags))
         } else if kind == CALL_KIND_FRAME and u32.wrap(target & 255) == PROTOCOL_STATE_LOGIN and u32.wrap((target >> 8) & 255) == DIRECTION_CLIENTBOUND {
             match target >> 16 {
                 3 => {
@@ -663,10 +664,10 @@ impl NetPlugins for LegacyTranslator {
     }
 }
 
-fn legacy_hooks(protocol: i32) -> NetHooks {
+fn legacy_hooks(protocol: i32, flags: u32 = TRANSLATE_FLAG_LEGACY_LOGIN) -> NetHooks {
     var hooks = NetHooks()
     check("{hooks.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}")
-    hooks.plugins = LegacyTranslator { claim: protocol }
+    hooks.plugins = LegacyTranslator { claim: protocol, flags: flags }
     return hooks
 }
 
@@ -702,8 +703,7 @@ fn legacy_online(net: Net, protocol: i32) {
     var clients = List<Client>()
     let prefix = if ip { "ip=127.0.0.1&" } else { "" }
 
-    for name in ["Nobody", "Down", "Steve", "Unlisted"] {
-        if name == "Unlisted" { s.set_access(Access.empty(true)) }
+    for name in ["Nobody", "Down", "Steve"] {
         let a = legacy_start(net, mut s, port, mut clients, protocol, String(name))
         let hash = answer_legacy(net, mut clients[a], false)
         var seen = String()
@@ -729,7 +729,7 @@ fn legacy_online(net: Net, protocol: i32) {
             net.close(clients[a].conn)
             settle(net, mut s, mut clients)
         } else {
-            let reason = if name == "Nobody" { "unverified_username" } else if name == "Down" { "authservers_down" } else { "not_whitelisted" }
+            let reason = if name == "Nobody" { "unverified_username" } else { "authservers_down" }
             assert(clients[a].reason().contains("multiplayer.disconnect.{reason}"), "wrong encrypted refusal for {name}")
             check(clients[a].next(), "closed")
         }
@@ -747,7 +747,42 @@ fn legacy_online(net: Net, protocol: i32) {
     for url in web.asked {
         if url.starts_with("/hasJoined?") { requests += 1 }
     }
-    assert(requests == 4, "unexpected extra session lookup")
+    assert(requests == 3, "unexpected extra session lookup")
+
+    // Replay must use the key and challenges from the recorded connection.
+    _ = s.take_logs()
+    var replay = with_link(Link.replay(s.take_log())!, online_settings(ip), online_services(web.url("/discovery")))
+    replay.set_net_hooks(legacy_hooks(protocol))
+    let report = replay.replay_all()
+    assert(report.same(), "legacy login replay differs: {report.to_string()}")
+}
+
+fn legacy_admission(net: Net) {
+    var web = Web.new()
+    var s = online_server(net, web.url("/discovery"), false)
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    // Unclaimed protocols still get the normal incompatible-version response.
+    let old = legacy_start(net, mut s, port, mut clients, 777, "Old")
+    assert(clients[old].reason().contains("multiplayer.disconnect.incompatible"))
+
+    // Merely rewriting the handshake does not change the host's key exchange.
+    s.set_net_hooks(legacy_hooks(777, 0))
+    let normal = legacy_start(net, mut s, port, mut clients, 777, "Modern")
+    _ = server_key(mut clients[normal])
+    net.close(clients[normal].conn)
+    settle(net, mut s, mut clients)
+
+    // A verified session still has to pass the server's own admission checks.
+    s.set_net_hooks(legacy_hooks(777))
+    s.set_access(Access.empty(true))
+    let denied = legacy_start(net, mut s, port, mut clients, 777, "Unlisted")
+    let hash = answer_legacy(net, mut clients[denied], false)
+    var seen = String()
+    run_until(net, mut web, mut s, mut clients, denied, "", mut seen)
+    assert(web.asked.contains("/hasJoined?serverId={hash}&username=Unlisted"))
+    assert(clients[denied].reason().contains("multiplayer.disconnect.not_whitelisted"))
+    check(clients[denied].next(), "closed")
 }
 
 fn online(net: Net) {
@@ -1333,6 +1368,7 @@ pub fn main() {
     online(net)
     legacy_online(net, 776)
     legacy_online(net, 777)
+    legacy_admission(net)
     online_subprocess(net)
     unreachable(net)
     velocity(net)
