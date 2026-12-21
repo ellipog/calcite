@@ -14479,7 +14479,7 @@ impl Network {
     fn autosave(mut self) {
         self.autosave_in = self.autosave_interval()
         self.data_event(EVENT_AUTOSAVE)
-        self.save_all(false, false)
+        _ = self.save_all(false, false)
         if self.pregen_touched {
             self.save_pregen()
         }
@@ -14490,8 +14490,11 @@ impl Network {
     // `force`, whose data stays marked (CAL-957), then the world; with `flush`, runs the full
     // flush save path (`ServerChunkCache.save(true)` + `PersistentEntitySectionManager.saveAll()`)
     // and syncs all storage to disk before returning (`saved_synced`, CAL-1130, CAL-1418).
-    fn save_all(mut self, force: bool, flush: bool) {
+    fn save_all(mut self, force: bool, flush: bool) -> bool {
         self.note_alloc_activity()
+        if flush {
+            if let s = mut self.saving { s.begin_flush() }
+        }
         self.save_players()
         self.rpc_notify("server/saving", none)
         var complete = true
@@ -14522,11 +14525,12 @@ impl Network {
             self.journal_now()
         }
         self.journal_base(complete)
-        if flush {
-            self.saved_synced()
+        let saved = not flush or self.saved_synced()
+        if saved {
+            self.rpc_notify("server/saved", none)
         }
-        self.rpc_notify("server/saved", none)
         self.warn_low_disk()
+        return saved
     }
 
     // What a flush saved on the disk before it's done (CAL-1130), as `saveAllChunks(true)` ends
@@ -14537,18 +14541,33 @@ impl Network {
     // chunk IO thread writes all it holds, those waiting for the journal's next batch too, which
     // are no newer than the batch just written, and forces its region files to the disk; then
     // its entity thread the same.
-    fn saved_synced(mut self) {
+    fn saved_synced(mut self) -> bool {
         self.wait_saves()
+        let (journal_ok, live_ok) = if let s = mut self.saving { s.flush_status() } else { (true, true) }
+        // Never force gated writes past a failed journal.
+        if not journal_ok { return false }
+        var durable = live_ok
         for d in self.all_levels() {
-            self.levels[d].sync_saves()
-            var es = self.take_entities(d)
-            if let held = es.jobs.take() {
-                var jobs = held
-                jobs.sync()
-                es.jobs = some(jobs)
-            }
-            self.put_entities(d, es)
+            if not self.sync_level(d) { durable = false }
         }
+        return durable
+    }
+
+    fn saver_durable(self) -> bool {
+        let saving = self.saving else return true
+        var flusher = saving.flusher()
+        var reply = flusher.ask()
+        return reply.wait() ?? false
+    }
+
+    fn sync_level(mut self, d: usize) -> bool {
+        var durable = self.levels[d].sync_saves_checked()
+        var es = self.take_entities(d)
+        if let jobs = mut es.jobs {
+            if not jobs.sync_checked() { durable = false }
+        }
+        self.put_entities(d, es)
+        return durable
     }
 
     // Saves the pregen tasks, as they are, to `data/calcite/pregen.dat`.
@@ -37860,17 +37879,8 @@ impl Network {
         self.save_all_entity_chunks(d)
         self.save_level()
         self.journal_now()
-        if let saving = self.saving {
-            var flusher = saving.flusher()
-            var reply = flusher.ask()
-            if not (reply.wait() ?? false) { return STATUS_IO_ERROR }
-        }
-        if not self.levels[d].sync_for_world_unload() { return STATUS_IO_ERROR }
-        var es = self.take_entities(d)
-        var durable = true
-        if let jobs = mut es.jobs { durable = jobs.sync_checked() }
-        self.put_entities(d, es)
-        return if durable { STATUS_OK } else { STATUS_IO_ERROR }
+        if not self.saver_durable() or not self.sync_level(d) { return STATUS_IO_ERROR }
+        return STATUS_OK
     }
 
     fn close_dynamic_world(mut self, d: usize) {
@@ -127534,7 +127544,9 @@ impl Network {
     fn save_command(mut self, source: Source, what: i32) -> i32 ! Failure {
         if what == SAVE_ALL or what == SAVE_FLUSH {
             self.success(source, Component.translatable("commands.save.saving", []), false)
-            self.save_all(true, what == SAVE_FLUSH)
+            if not self.save_all(true, what == SAVE_FLUSH) {
+                fail Failure.alone(Component.translatable("commands.save.failed", []))
+            }
             self.success(source, Component.translatable("commands.save.success", []), true)
             return 1
         }
@@ -161906,8 +161918,7 @@ impl Admin for Network {
 
     // `saveEverything(true, flush, true)`: every player and level, the saving notified.
     fn rpc_save(mut self, flush: bool) -> bool {
-        self.save_all(true, flush)
-        return true
+        return self.save_all(true, flush)
     }
 
     // `halt(false)`: the server stops once the tick's run, as `stop` stops it.
