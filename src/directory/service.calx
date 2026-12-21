@@ -50,10 +50,11 @@ import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text, 
 import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, preview_headers, wrong_method as image_wrong_method}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
+import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
 import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
-import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
+import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, store_return, token_of, unanswered, user_of}
@@ -65,7 +66,7 @@ import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, valid_s
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, Download, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -114,6 +115,10 @@ fn unix_now() -> i64 {
 
 fn creator_key_json(key: CreatorKey) -> Json {
     return json.parse(#"{"id":#{Json.Str(key.id.copy())},"created":#{key.created}}"#)!
+}
+
+fn admin_key_json(key: AdminKey) -> Json {
+    return json.parse(#"{"id":#{Json.Str(key.id.copy())},"created":#{key.created},"expires":#{key.expires}}"#)!
 }
 
 fn mcp_store(store: DirectoryStore, owner: Owner, tool: Tool) -> McpResult ! StoreError {
@@ -193,8 +198,9 @@ enum StoreAsk {
     Download(u64, String, i64)
     Head(u64, String)
     // An inspected upload, its bytes, the publisher it's from, the CI run it came from if it
-    // did, and the uploader's language.
-    Stage(u64, Inspection, List<u8>, Owner, CiSource?, i64, Locale, UploadDraft?)
+    // did, and the uploader's language, and whether an admin verified the uploader, whose
+    // uploads are approved and published without review.
+    Stage(u64, Inspection, List<u8>, Owner, CiSource?, i64, Locale, UploadDraft?, bool)
     Mcp(u64, Tool, Owner)
     // The review of this digest, for the publisher who uploaded it.
     UploadState(u64, String, Owner)
@@ -236,8 +242,9 @@ enum StoreAsk {
     // The plugin ID's hand-over records.
     Handovers(u64, String, i64, usize)
     // An image taken in for the plugin ID as its icon or for its gallery, with its alt text,
-    // from this publisher, the most gallery images an ID has, and the image's preview token.
-    StageMedia(u64, String, MediaKind, Intake, String, Owner, usize, String, i64)
+    // from this publisher, the most gallery images an ID has, the image's preview token, and
+    // whether the publisher is verified, which approves it at once.
+    StageMedia(u64, String, MediaKind, Intake, String, Owner, usize, String, i64, bool)
     // The plugin ID's images, for its owner; its gallery put in an order, or an image of it
     // removed, by its owner.
     MediaOf(u64, String, Owner)
@@ -460,7 +467,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(info) => [StoreAnswer.BlobHead(t, info)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc, draft) => {
+        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc, draft, verified) => {
             var submission: Json? = none
             if let d = draft {
                 var out = LinkedMap<String, Json>()
@@ -490,7 +497,23 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             }
             let source = if let value = submission { some("{value}") } else { none }
             match store.stage(inspection, bytes, uploader, ci, now, loc, source) {
-                ok(s) => staged_answers(store, t, s, digest, before),
+                ok(s) => {
+                    var first: List<StoreAnswer> = []
+                    if verified {
+                        if let Staged.Accepted(r) = s.copy() {
+                            if r.decision == Decision.Pending {
+                                let (answers, approved) = verified_approval(store, signer, lifetime, r, uploader, now, mut resigned)
+                                first = answers
+                                if let a = approved {
+                                    first.push(StoreAnswer.Staged(t, Staged.Accepted(a)))
+                                    return first
+                                }
+                            }
+                        }
+                    }
+                    first.extend(staged_answers(store, t, s, digest, before))
+                    first
+                },
                 err(e) => [failed(t, e)],
             }
         },
@@ -534,7 +557,15 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 err(e) => return [failed(t, e)],
             }
             match store.decide_with_feedback(d.review.copy(), decision, confirms, feedback, admin, now) {
-                ok(true) => decided_answers(t, d, decision, owned),
+                ok(true) => {
+                    // An approval publishes the release at once.
+                    var out = decided_events(d.copy(), decision, owned)
+                    if decision != Decision.Rejected {
+                        out.extend(published_after(store, signer, lifetime, d.review.sha256.copy(), now, mut resigned))
+                    }
+                    out.push(StoreAnswer.Changed(t, some(true)))
+                    out
+                },
                 ok(false) => [StoreAnswer.Changed(t, some(false))],
                 err(e) => [failed(t, e)],
             }
@@ -655,8 +686,26 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(records) => [StoreAnswer.Handovers(t, records)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.StageMedia(t, id, what, intake, alt, uploader, gallery_max, token, now) => match store.stage_media(id, what, intake, alt, uploader, gallery_max, token, now) {
-            ok(s) => [StoreAnswer.MediaStaged(t, s)],
+        StoreAsk.StageMedia(t, id, what, intake, alt, uploader, gallery_max, token, now, verified) => match store.stage_media(id, what, intake, alt, uploader, gallery_max, token, now) {
+            ok(s) => {
+                // A verified publisher's image is approved at once, in their own name.
+                if verified {
+                    if let MediaStaged.Accepted(row) = s.copy() {
+                        if row.state == "pending" {
+                            match store.decide_media(row.id.copy(), row.sha256.copy(), true, none, uploader, now) {
+                                ok(true) => {
+                                    var approved = row.copy()
+                                    approved.state = String("approved")
+                                    return [StoreAnswer.MediaStaged(t, MediaStaged.Accepted(approved))]
+                                },
+                                ok(false) => {},
+                                err(e) => return [failed(0, e), StoreAnswer.MediaStaged(t, s)],
+                            }
+                        }
+                    }
+                }
+                [StoreAnswer.MediaStaged(t, s)]
+            },
             err(e) => [failed(t, e)],
         },
         StoreAsk.MediaOf(t, id, owner) => match store.media_of(id, owner) {
@@ -761,10 +810,10 @@ fn staged_answers(store: DirectoryStore, t: u64, s: own Staged, digest: String, 
     return out
 }
 
-// The answers to a decision `d` was before it was made, when it changed something: approved
-// or rejected, and for an ID with no owner before, which the approval made its publisher, a
-// new project.
-fn decided_answers(t: u64, d: ReviewDetails, decision: Decision, owned: bool) -> List<StoreAnswer> {
+// The events of a decision `d` was before it was made, when it changed something: approved or
+// rejected, and for an ID with no owner before, which the approval made its publisher, a new
+// project.
+fn decided_events(d: ReviewDetails, decision: Decision, owned: bool) -> List<StoreAnswer> {
     var out: List<StoreAnswer> = []
     let data = review_data(d.review.copy(), d.publisher.copy())
     if decision == Decision.Rejected {
@@ -775,8 +824,70 @@ fn decided_answers(t: u64, d: ReviewDetails, decision: Decision, owned: bool) ->
             out.push(StoreAnswer.Event(EventKind.ProjectCreated, project_data(d.review.id.copy(), d.publisher.copy(), none)))
         }
     }
-    out.push(StoreAnswer.Changed(t, some(true)))
     return out
+}
+
+// The answers a publish of the release `digest`, just approved, makes before the answer to the
+// ask that approved it: a new index when that changes what the index lists, with `Unserved`
+// when it couldn't be signed, then its event. One that can't go ahead, as for a release approved
+// before a hand-over, leaves it approved for an admin to publish; one that failed says why in
+// the operator's log.
+fn published_after(store: DirectoryStore, signer: OnlineKey, lifetime: i64, digest: String, now: i64, resigned: mut bool) -> List<StoreAnswer> {
+    let event = match release_event(store, digest.copy()) {
+        ok(e) => e,
+        err(e) => return [failed(0, e)],
+    }
+    let was = match store.published_blob(digest.copy()) {
+        ok(w) => w,
+        err(e) => return [failed(0, e)],
+    }
+    match store.publish(digest.copy(), signer, now) {
+        ok(true) => {
+            var out: List<StoreAnswer> = []
+            if was == none {
+                let index = next_index(store, signer, now, lifetime, mut resigned)
+                let unsigned = index.unsigned()
+                out.push(index)
+                if unsigned {
+                    out.push(StoreAnswer.Unserved(0, digest.copy()))
+                }
+            }
+            if let e = event {
+                out.push(e)
+            }
+            return out
+        },
+        ok(false) => return List<StoreAnswer>(),
+        err(e) => return [next_index(store, signer, now, lifetime, mut resigned), failed(0, e)],
+    }
+}
+
+// The pending review `r`, just staged by `uploader`, whom an admin verified: approved in
+// `uploader`'s name and published, with the answers that makes, and the approved review. No
+// review when it's staged for another publisher, as an upload from a repository the ID's owner
+// listed is, or can't be approved: it waits for an admin as any upload does.
+fn verified_approval(store: DirectoryStore, signer: OnlineKey, lifetime: i64, r: Review, uploader: Owner, now: i64, resigned: mut bool) -> (List<StoreAnswer>, Review?) {
+    let d = match store.details(r.sha256.copy()) {
+        ok(some(d)) => d,
+        ok(none) => return (List<StoreAnswer>(), none),
+        err(e) => return ([failed(0, e)].to_list(), none),
+    }
+    if d.publisher != uploader {
+        return (List<StoreAnswer>(), none)
+    }
+    let owned = match store.owner(r.id.copy()) {
+        ok(o) => o != none,
+        err(e) => return ([failed(0, e)].to_list(), none),
+    }
+    match store.decide(r.copy(), Decision.ManuallyApproved, false, uploader, now) {
+        ok(true) => {},
+        ok(false) => return (List<StoreAnswer>(), none),
+        err(e) => return ([failed(0, e)].to_list(), none),
+    }
+    var out = decided_events(d, Decision.ManuallyApproved, owned)
+    out.extend(published_after(store, signer, lifetime, r.sha256.copy(), now, mut resigned))
+    let approved = Review { id: r.id.copy(), version: r.version.copy(), sha256: r.sha256.copy(), decision: Decision.ManuallyApproved }
+    return (out, some(approved))
 }
 
 // The event a publish of `digest` makes if it changes anything: none when it's published
@@ -1089,7 +1200,7 @@ struct CiFacts {
 struct Parked {
     req: Request
     loc: Locale
-    media_rpc: Json? = none
+    rpc: Json? = none
 }
 
 // A sign-in callback, waiting for the provider: for the token while `user` is false, then for
@@ -1469,6 +1580,18 @@ impl Loop {
         }
     }
 
+    // Whether an admin verified `account`: false, with why in the log, when that can't be read,
+    // so its upload waits for review.
+    fn verified(self, account: Account) -> bool {
+        return match self.db.is_verified(account) {
+            ok(v) => v,
+            err(e) => {
+                self.note("{e}")
+                false
+            },
+        }
+    }
+
     fn login_of(self, owner: Owner) -> String? {
         return match self.db.login(Account { provider: owner.provider.copy(), account: owner.account.copy() }) {
             ok(l) => l,
@@ -1489,11 +1612,11 @@ impl Loop {
     }
 
     fn send(mut self, at: own Parked, res: own Response) {
-        if let id = at.media_rpc {
+        if let id = at.rpc {
             let doc = body_json(res.body) ?? Json.Null
             let reply = if res.status < 300 { mcp.result(id, McpResult.Data(doc)) } else {
                 let code = field(doc, "error")
-                mcp.tool_error_text(id, if code.is_empty() { String("media_unavailable") } else { code })
+                mcp.tool_error_text(id, if code.is_empty() { String("unavailable") } else { code })
             }
             self.server.respond(at.req, reply)
             return
@@ -1629,6 +1752,56 @@ impl Loop {
         self.send(at, refusal(400, "bad_request", directory_bad_request(loc)))
     }
 
+    // The answer to an admin's route about verified publishers or their own MCP keys, from
+    // `account`, which is an admin.
+    fn admin_reply(self, request: Route, account: Account, loc: Locale, now: i64) -> Response ! SqliteError {
+        match request {
+            Route.Verified => {
+                var items: List<Json> = []
+                for v in try self.db.verified_creators() {
+                    var m = LinkedMap<String, Json>()
+                    let login = try self.db.login(v.account.copy())
+                    m.insert(String("account"), account_json(owner_of(v.account.copy())))
+                    m.insert(String("login"), if let l = login { Json.Str(l) } else { Json.Null })
+                    m.insert(String("verified_by"), account_json(owner_of(v.by.copy())))
+                    m.insert(String("verified_at"), Json.Int(v.at))
+                    items.push(Json.Object(m))
+                }
+                return answer(200, wrapped("verified", Json.Array(items)))
+            },
+            Route.Verify(provider, who) => return try self.verified_reply(Account { provider: provider.copy(), account: who.copy() }, true, account, now),
+            Route.Unverify(provider, who) => return try self.verified_reply(Account { provider: provider.copy(), account: who.copy() }, false, account, now),
+            Route.AdminKeys => {
+                var items: List<Json> = []
+                for key in try self.db.admin_keys(account, now) { items.push(admin_key_json(key)) }
+                return answer(200, wrapped("keys", Json.Array(items)))
+            },
+            Route.IssueAdminKey => {
+                let (key, token) = try self.db.issue_admin_key(account, now) else {
+                    return refusal(409, "admin_key_limit", directory_unchanged(loc))
+                }
+                return answer(201, json.parse(#"{"key":#{admin_key_json(key)},"token":#{Json.Str(token)}}"#)!)
+            },
+            Route.RevokeAdminKey(id) => {
+                if try self.db.revoke_admin_key(account, id) {
+                    return Response.text("", 204).with_header(String("Cache-Control"), String("no-store"))
+                }
+                return refusal(404, "not_found", directory_not_found(loc))
+            },
+            _ => return refusal(404, "not_found", directory_not_found(loc)),
+        }
+    }
+
+    // `target` verified, or no longer, on the admin `by`'s say: whether it is now, and whether
+    // that changed anything.
+    fn verified_reply(self, target: Account, verify: bool, by: Account, now: i64) -> Response ! SqliteError {
+        let did = try self.db.set_verified(target, verify, by, now)
+        var body = LinkedMap<String, Json>()
+        body.insert(String("verified"), Json.Bool(verify))
+        body.insert(String("changed"), Json.Bool(did))
+        return answer(200, Json.Object(body))
+    }
+
     fn creator_key_reply(self, request: Route, account: Account, loc: Locale, now: i64) -> Response ! SqliteError {
         match request {
             Route.CreatorKeys => {
@@ -1659,6 +1832,10 @@ impl Loop {
             return
         }
         let token = bearer(at.req.header(String("Authorization"))) ?? String()
+        if token.starts_with("admin_") {
+            self.admin_mcp(at, token, now)
+            return
+        }
         let account = match self.db.creator_account(token) {
             ok(some(a)) => a,
             ok(none) => {
@@ -1712,7 +1889,7 @@ impl Loop {
                 }
             },
             mcp.Request.Work(id, Tool.Media(name, project, fields), _) => {
-                parked.media_rpc = some(id)
+                parked.rpc = some(id)
                 self.mcp_media(parked, name, project, fields, account, now)
             },
             mcp.Request.Work(id, tool, resource) => {
@@ -1723,6 +1900,64 @@ impl Loop {
                 let ticket = self.ticket()
                 self.store_asks.send(StoreAsk.Mcp(ticket, tool, owner_of(account)))
                 self.park(ticket, parked, Then.Mcp(id, resource))
+            },
+        }
+    }
+
+    // `POST /mcp` with an admin MCP key, which came from the directory's own origin or none: the
+    // key must be unexpired and its account still an admin. Each tool runs one admin route as
+    // that account, answered as the tool's result, and goes in the operator's log.
+    fn admin_mcp(mut self, at: own Parked, token: String, now: i64) {
+        let loc = at.loc
+        let (account, key) = match self.db.admin_account(token, now) {
+            ok(some(found)) => found,
+            ok(none) => {
+                self.send(at, refusal(401, "admin_key", directory_signed_out(loc)))
+                return
+            },
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        if not self.settings.is_admin(account.copy()) {
+            self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
+            return
+        }
+        let media = (at.req.header(String("Content-Type")) ?? String()).split(";")[0].trim().to_lower_root()
+        if media != "application/json" {
+            self.send(at, refusal(415, "content_type", directory_bad_request(loc)))
+            return
+        }
+        if at.req.body.len() > LONG_BODY_MAX {
+            self.send(at, refusal(413, "body_too_large", directory_bad_request(loc)))
+            return
+        }
+        var parked = at
+        let body = parked.req.body
+        parked.req.body = List<u8>()
+        match admin_mcp.read(body) {
+            admin_mcp.Request.Reply(reply) => self.send(parked, reply),
+            admin_mcp.Request.Work(id, made) => {
+                let r = route(made.method.copy(), made.path.copy(), self.callback.copy())
+                // Keys are issued and revoked only from a browser session, never with a key.
+                let keys = match r {
+                    Route.AdminKeys | Route.IssueAdminKey | Route.RevokeAdminKey(_) => true,
+                    _ => false,
+                }
+                if not r.admins_only() or keys {
+                    self.send(parked, mcp.tool_error(id, "invalid_tool_or_arguments"))
+                    return
+                }
+                eprintln(directory_log_admin_mcp(self.log, account.label(), key, made.name.copy()))
+                parked.req.method = made.method
+                parked.req.path = made.path
+                parked.req.query = made.query
+                parked.req.body = made.body
+                parked.rpc = some(id)
+                let session = Session { account: account.copy(), form_token: String(), expires: 0 }
+                self.account_route(parked, r, session, String(), true, now)
             },
         }
     }
@@ -1753,6 +1988,13 @@ impl Loop {
             }
         }
         let admin = self.settings.is_admin(session.account.copy())
+        self.account_route(at, r, session, token, admin, now)
+    }
+
+    // A route for `session`'s account, whose session cookie held `token`, checked as
+    // `signed_in_route` checks it but for the admin role, checked here, and the waiting bound.
+    fn account_route(mut self, at: own Parked, r: Route, session: Session, token: String, admin: bool, now: i64) {
+        let loc = at.loc
         if r.admins_only() and not admin {
             self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
             return
@@ -1766,6 +2008,15 @@ impl Loop {
             return
         }
         match r {
+            Route.Verified | Route.Verify(_, _) | Route.Unverify(_, _) | Route.AdminKeys | Route.IssueAdminKey | Route.RevokeAdminKey(_) => {
+                match self.admin_reply(r, session.account.copy(), loc, now) {
+                    ok(reply) => self.send(at, reply),
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                    },
+                }
+            },
             Route.Session => self.send(at, answer(200, session_json(session, admin))),
             Route.CreatorKeys | Route.IssueCreatorKey | Route.RevokeCreatorKey(_) => {
                 match self.creator_key_reply(r, session.account.copy(), loc, now) {
@@ -2552,7 +2803,8 @@ impl Loop {
                     let ci = if let f = u.ci { some(ci_source(f)) } else { none }
                     let t = self.ticket()
                     let draft = if let m = u.mcp { some(m.draft.copy()) } else { u.said.copy() }
-                    self.store_asks.send(StoreAsk.Stage(t, inspection, bytes, owner_of(u.account), ci, now, loc, draft))
+                    let verified = self.verified(u.account.copy())
+                    self.store_asks.send(StoreAsk.Stage(t, inspection, bytes, owner_of(u.account), ci, now, loc, draft, verified))
                     let then = if let m = u.mcp { Then.McpStaged(m.id.copy(), u.account.copy(), u.size) } else { Then.Staged(u.account.copy(), u.size) }
                     self.park(t, u.at, then)
                 },
@@ -2727,7 +2979,8 @@ impl Loop {
                 Taken.Good(_, intake) => {
                     let t = self.ticket()
                     let token = hex(random_bytes(16))
-                    self.store_asks.send(StoreAsk.StageMedia(t, u.id.copy(), u.what, intake, u.alt, owner_of(u.account), self.media_limits.gallery_images, token, now))
+                    let verified = self.verified(u.account.copy())
+                    self.store_asks.send(StoreAsk.StageMedia(t, u.id.copy(), u.what, intake, u.alt, owner_of(u.account), self.media_limits.gallery_images, token, now, verified))
                     self.park(t, u.at, Then.MediaStaged(u.id))
                 },
             }
@@ -2801,6 +3054,11 @@ impl Loop {
             },
             StoreAnswer.Failed(_, why) => self.note(why),
             StoreAnswer.Event(kind, data) => self.emit(kind, data, now),
+            // A publish that came with an approval isn't in the served index yet.
+            StoreAnswer.Unserved(_, digest) => {
+                self.note("the publish of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
+                self.timer.unserved(now)
+            },
             _ => {},
         }
     }
@@ -2977,8 +3235,17 @@ impl Loop {
                     self.send(at, refusal(404, "not_found", directory_not_found(loc)))
                     return
                 }
-                let login = match self.db.login(Account { provider: owner.provider.copy(), account: owner.account.copy() }) {
+                let who = Account { provider: owner.provider.copy(), account: owner.account.copy() }
+                let login = match self.db.login(who.copy()) {
                     ok(l) => l,
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                        return
+                    },
+                }
+                let verified = match self.db.is_verified(who) {
+                    ok(v) => v,
                     err(e) => {
                         self.note("{e}")
                         self.unavailable(at)
@@ -2988,6 +3255,7 @@ impl Loop {
                 var body = LinkedMap<String, Json>()
                 body.insert(String("publisher"), account_json(owner))
                 body.insert(String("login"), if let l = login { Json.Str(l) } else { Json.Null })
+                body.insert(String("verified"), Json.Bool(verified))
                 body.insert(String("profile"), profile ?? empty_profile())
                 self.send(at, answer(200, Json.Object(body)))
             },
@@ -3105,6 +3373,12 @@ fn signed_in_wait(r: Route) -> bool {
         Route.CreatorKeys => false,
         Route.IssueCreatorKey => false,
         Route.RevokeCreatorKey(_) => false,
+        Route.Verified => false,
+        Route.Verify(_, _) => false,
+        Route.Unverify(_, _) => false,
+        Route.AdminKeys => false,
+        Route.IssueAdminKey => false,
+        Route.RevokeAdminKey(_) => false,
         Route.SignOut => false,
         Route.Webhooks => false,
         Route.AddWebhook => false,

@@ -515,9 +515,11 @@ const RECORD = {
 };
 
 test('a publisher record keeps only what the pages can show safely', () => {
-	assert.deepEqual(publisherOf(RECORD), { account: RECORD.publisher, login: 'some-one', profile: RECORD.profile });
+	assert.deepEqual(publisherOf(RECORD), { account: RECORD.publisher, login: 'some-one', profile: RECORD.profile, verified: false });
+	assert.equal(publisherOf({ ...RECORD, verified: true })?.verified, true);
+	assert.equal(publisherOf({ ...RECORD, verified: 'yes' })?.verified, false);
 	const bare = publisherOf({ ...RECORD, login: '-lead', profile: { name: ' ', bio: '', website: 'http://plain.invalid', discord: 'javascript:alert(1)', x: 'not a handle' } });
-	assert.deepEqual(bare, { account: RECORD.publisher, profile: { name: '', bio: '' } });
+	assert.deepEqual(bare, { account: RECORD.publisher, profile: { name: '', bio: '' }, verified: false });
 	for (const account_id of ['0042', '', 'x', '1'.repeat(21)]) assert.equal(publisherOf({ ...RECORD, publisher: { provider: 'github', account_id } }), null, account_id);
 	assert.equal(publisherOf({ ...RECORD, publisher: { provider: 'gitlab', account_id: '4242' } }), null);
 	assert.equal(displayName(STORE_EN, bare), 'Creator');
@@ -626,4 +628,7 @@ test('a creator page shows the profile as text, with tabs only when there are bo
 	assert.match(empty, /0 downloads/);
 	assert.match(empty, /No published plugins yet/);
 	assert.doesNotMatch(empty, /class="portfolio"/);
+	assert.doesNotMatch(empty, /class="verified"/);
+	assert.match(render([], { ...RECORD, verified: true }), /class="verified".*Verified/);
+	assert.doesNotMatch(render([], { ...RECORD, verified: true }), /Remove verification|>Verify</, 'no admin button before the session says admin');
 });

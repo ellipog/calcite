@@ -27,6 +27,8 @@ export interface Publisher {
 	/** The GitHub login the publisher last signed in with. */
 	login?: string;
 	profile: Profile;
+	/** Whether an admin verified them: their releases and media skip review. */
+	verified: boolean;
 }
 
 /** A publisher in the catalogue, with their projects most downloaded first. */
@@ -68,6 +70,7 @@ export function publisherOf(v: unknown): Publisher | null {
 			...(discord ? { discord } : {}),
 			...(HANDLE.test(x) ? { x } : {}),
 		},
+		verified: v.verified === true,
 	};
 }
 

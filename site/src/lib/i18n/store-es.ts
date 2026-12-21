@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_ES: StoreDict = {
 	meta: { title: 'Tienda de plugins', description: 'Plugins y ports de mods para servidores Calcite.' },
 	tabs: { plugins: 'Plugins', ports: 'Ports de mods', label: 'Secciones del directorio' },
-	creators: { empty: 'Aún no hay creadores con proyectos publicados', noProjects: 'Aún no hay plugins publicados', title: 'Creadores', project: '1 proyecto', projects: '{n} proyectos', downloads: 'Descargas', website: 'Sitio web', discord: 'Discord', x: 'X', unnamed: 'Creador' },
+	creators: { empty: 'Aún no hay creadores con proyectos publicados', noProjects: 'Aún no hay plugins publicados', title: 'Creadores', project: '1 proyecto', projects: '{n} proyectos', downloads: 'Descargas', website: 'Sitio web', discord: 'Discord', x: 'X', unnamed: 'Creador', verified: 'Verificado', verify: 'Verificar', unverify: 'Quitar verificación' },
 	search: { label: 'Buscar', plugins: 'Buscar plugins', ports: 'Buscar ports de mods', one: '{n} resultado', many: '{n} resultados' },
 	featured: {
 		plugins: 'Plugins destacados',
@@ -167,6 +167,12 @@ export const STORE_ES: StoreDict = {
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
 		mediaReview: 'Archivos multimedia pendientes de revisión',
+		mcp: 'MCP',
+		adminKeys: 'Claves de administrador',
+		expires: 'Caduca',
+		verified: 'Creadores verificados',
+		noVerified: 'No hay creadores verificados',
+		unverified: 'Verificación quitada',
 		noMedia: 'No hay archivos multimedia pendientes',
 		title: 'Administración de la tienda',
 		nav: 'Administración de la tienda',

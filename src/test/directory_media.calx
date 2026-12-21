@@ -23,7 +23,7 @@ import std.bytes.{hex}
 import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http.{Header}
-import std.image.{Color, Image, Kind}
+import std.image.{Color, Filter, Image, Kind}
 import std.json
 import std.json.{Json}
 import std.sqlite.{Database, Value}
@@ -46,8 +46,42 @@ fn check(good: bool, what: String) {
 }
 
 // A `w` by `h` image of one colour, as a PNG or a JPEG.
+// A PNG with a color for each pixel, so it's never taken as pixel art.
 fn png(w: usize, h: usize, shade: u8) -> List<u8> {
-    return Image.new(w, h, Kind.Rgb, Color.rgb(shade, 120, 200)).encode_png()
+    var image = Image.new(w, h, Kind.Rgb, Color.rgb(shade, 120, 200))
+    for y in 0..h {
+        for x in 0..w {
+            image.set(x, y, Color.rgb(shade, u8.wrap(x), u8.wrap(y)))
+        }
+    }
+    return image.encode_png()
+}
+
+// Pixel art `w` by `h` from four colors, each pixel a `scale` by `scale` square.
+fn art(w: usize, h: usize, scale: usize) -> Image {
+    let colors = [Color.rgba(20, 20, 30, 255), Color.rgba(220, 60, 40, 255), Color.rgba(250, 210, 90, 255), Color.rgba(0, 0, 0, 0)]
+    var image = Image.new(w, h, Kind.Rgba, colors[0])
+    for y in 0..h {
+        for x in 0..w {
+            image.set(x, y, colors[(x * 7 + y * 13 + x * y) % 4])
+        }
+    }
+    return image.resize(w * scale, h * scale, Filter.Nearest)
+}
+
+// Whether `big` is `small` scaled up `times` times, each pixel a square of one color.
+fn scaled_from(big: Image, small: Image, times: usize) -> bool {
+    if big.width() != small.width() * times or big.height() != small.height() * times {
+        return false
+    }
+    for y in 0..big.height() {
+        for x in 0..big.width() {
+            if big.get(x, y) != small.get(x / times, y / times) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 fn jpeg(w: usize, h: usize, shade: u8) -> List<u8> {
@@ -161,6 +195,26 @@ fn intake() {
     let gray = Image.new(400, 400, Kind.Gray, Color.gray(90)).encode_png()
     let colour = taken(MediaKind.Gallery, gray)
     check(Image.decode(colour.bytes.copy())!.kind() == Kind.Rgb, "gray made colour")
+
+    // Pixel art is scaled up by whole numbers with each pixel kept square, never blurred.
+    let sprite = art(16, 16, 1)
+    let crisp = taken(MediaKind.Icon, sprite.encode_png())
+    check(crisp.ty == MediaType.Png and crisp.width == 512 and crisp.height == 512, "a 16 pixel icon scaled up to 512: {crisp.width}x{crisp.height}")
+    check(scaled_from(Image.decode(crisp.bytes.copy())!, sprite.copy(), 32), "each pixel a 32 pixel square")
+    let doubled = taken(MediaKind.Icon, art(16, 16, 3).encode_png())
+    check(doubled.sha256 == crisp.sha256, "art already scaled up is taken at its own pixels first")
+    let scene = art(64, 36, 2)
+    let wide_art = taken(MediaKind.Gallery, scene.encode_png())
+    check(wide_art.ty == MediaType.Png and wide_art.width == 1920 and wide_art.height == 1080, "gallery art fit to 1920 by 1080: {wide_art.width}x{wide_art.height}")
+    check(scaled_from(Image.decode(wide_art.bytes.copy())!, art(64, 36, 1), 30), "each pixel a 30 pixel square")
+    let odd = taken(MediaKind.Gallery, art(100, 70, 1).encode_png())
+    check(odd.width == 1500 and odd.height == 1050, "scaled by the largest whole number that fits: {odd.width}x{odd.height}")
+    let photo_small = taken(MediaKind.Gallery, png(300, 200, 7))
+    check(photo_small.width == 300 and photo_small.height == 200, "a small image that isn't pixel art is kept as it is")
+    let jpeg_art = taken(MediaKind.Icon, art(32, 32, 1).to(Kind.Rgb).encode_jpeg(95))
+    check(jpeg_art.width == 32, "a JPEG is never taken as pixel art")
+    let tiny = taken(MediaKind.Icon, png(16, 16, 8))
+    check(tiny.width == 512, "a small icon of few colors is taken as pixel art")
     println("ok intake")
 }
 
@@ -175,13 +229,13 @@ fn refusals() {
     check(refusal_of(MediaKind.Gallery, List<u8>(), std) == MediaRefusal.NotImage, "nothing")
 
     // Hostile headers: refused before a decoder sees them, so no pixels are ever allocated.
-    check(refusal_of(MediaKind.Gallery, png_header(100000, 100000, false), std) == MediaRefusal.Sides(320, 3840), "a PNG claiming 100000 by 100000")
+    check(refusal_of(MediaKind.Gallery, png_header(100000, 100000, false), std) == MediaRefusal.Sides(16, 3840), "a PNG claiming 100000 by 100000")
     check(refusal_of(MediaKind.Gallery, png_header(3840, 3840, false), std) == MediaRefusal.Pixels(8294400), "a PNG claiming too many pixels")
-    check(refusal_of(MediaKind.Icon, png_header(65535, 65535, false), std) == MediaRefusal.Sides(128, 2048), "an icon claiming 65535 square")
+    check(refusal_of(MediaKind.Icon, png_header(65535, 65535, false), std) == MediaRefusal.Sides(16, 2048), "an icon claiming 65535 square")
     check(unreadable(refusal_of(MediaKind.Gallery, png_header(640, 360, true), std), "CRC"), "a PNG whose IHDR CRC is wrong")
     check(unreadable(refusal_of(MediaKind.Gallery, png_header(0, 360, false), std), "can't be"), "a PNG with no width")
     check(unreadable(refusal_of(MediaKind.Gallery, png_header(640, 360, false)[..20].copy(), std), "ends"), "a PNG cut short")
-    check(refusal_of(MediaKind.Gallery, jpeg_header(0xC0, 60000, 60000), std) == MediaRefusal.Sides(320, 3840), "a JPEG claiming 60000 by 60000")
+    check(refusal_of(MediaKind.Gallery, jpeg_header(0xC0, 60000, 60000), std) == MediaRefusal.Sides(16, 3840), "a JPEG claiming 60000 by 60000")
     check(unreadable(refusal_of(MediaKind.Gallery, jpeg_header(0xC9, 640, 360), std), "arithmetic"), "an arithmetic-coded JPEG")
     check(unreadable(refusal_of(MediaKind.Gallery, jpeg_header(0xC3, 640, 360), std), "lossless"), "a lossless JPEG")
     let scan_first: List<u8> = [0xFF, 0xD8, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]
@@ -200,8 +254,8 @@ fn refusals() {
     check(padded.width == 640 and padded.height == 616, "a JPEG taller than its scan is its header's size: {padded.width}x{padded.height}")
 
     check(refusal_of(MediaKind.Icon, png(256, 200, 1), std) == MediaRefusal.NotSquare, "an icon not square")
-    check(refusal_of(MediaKind.Icon, png(64, 64, 1), std) == MediaRefusal.Sides(128, 2048), "an icon too small")
-    check(refusal_of(MediaKind.Gallery, png(300, 300, 1), std) == MediaRefusal.Sides(320, 3840), "a gallery image too small")
+    check(refusal_of(MediaKind.Icon, png(8, 8, 1), std) == MediaRefusal.Sides(16, 2048), "an icon too small")
+    check(refusal_of(MediaKind.Gallery, png(12, 12, 1), std) == MediaRefusal.Sides(16, 3840), "a gallery image too small")
     check(refusal_of(MediaKind.Gallery, png(1000, 350, 1), std) == MediaRefusal.Aspect, "too wide")
     check(refusal_of(MediaKind.Gallery, png(400, 900, 1), std) == MediaRefusal.Aspect, "too tall")
     check(refusal_of(MediaKind.Gallery, png(400, 400, 1), MediaLimits { output_bytes: 10 }) == MediaRefusal.Output(10), "too large once encoded")
