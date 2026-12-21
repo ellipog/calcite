@@ -10,20 +10,21 @@ import { ApiError, session, setVerified } from '@/lib/store/admin';
 import type { Project } from '@/lib/store/catalogue';
 import { STUDIO, type Tab } from '@/lib/store/config';
 import { CREATORS, creatorPath, displayName, type Creator, type Publisher } from '@/lib/store/creators';
-import { count } from '@/lib/store/format';
+import { downloadCount } from '@/lib/store/format';
 import { hostOf } from '@/lib/store/safe';
+import { Emblem } from './art';
 import { Avatar } from './avatar';
-import { BrowseNav } from './browse-nav';
 import { Card } from './card';
 import { useStore } from './context';
 import { DetailLink } from './detail-link';
 import { Icon } from './icons';
 import { useSaved } from './prefs';
+import { Gate } from './workspace';
 
 function Out({ href, children }: { href: string; children: React.ReactNode }) {
 	return (
 		<a className="link" href={href} target="_blank" rel="noopener noreferrer nofollow">
-			{children} &#8599;
+			{children}
 		</a>
 	);
 }
@@ -32,26 +33,27 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 	const { d, intl, href } = useStore();
 	return (
 		<div className="creators">
-			<BrowseNav tab="creators" />
 			<h1>{d.creators.title}</h1>
 			{!creators.length && (
-				<div className="creator-entry">
-					<h2>{d.creators.empty}</h2>
-					<Link className="action" href={href(STUDIO)}>{d.studio.publishPlugin} <Icon name="arrow" /></Link>
-				</div>
+				<Gate as="h2" seed="calcite-creators" title={d.creators.empty}>
+					<Link className="action" href={`${href(STUDIO)}/new`}>{d.studio.publishPlugin}</Link>
+				</Gate>
 			)}
 			{creators.length > 0 && <ul className="people">
 				{creators.map((c) => (
 					<li key={`${c.account.provider}/${c.account.account_id}`}>
 						<DetailLink href={href(creatorPath(c.account))}>
 							<Avatar account={c.account} />
-							<div>
-								<h2>{displayName(d, c.publisher)}</h2>
-								<small>
-									{c.projects.length === 1 ? d.creators.project : fill(d.creators.projects, { n: c.projects.length })} &middot; {fill(d.page.downloads, { n: count(intl, c.downloads) })}
-								</small>
-							</div>
-							<Icon name="arrow" size={20} />
+							<h2>{displayName(d, c.publisher)}</h2>
+							<span className="works">
+								{c.projects.slice(0, 5).map((p) => (
+									<span key={p.id} title={p.name}><Emblem listing={p.listing} /></span>
+								))}
+							</span>
+							<span className="tally">
+								<span>{c.projects.length === 1 ? d.creators.project : fill(d.creators.projects, { n: c.projects.length })}</span>
+								<span>{downloadCount(d, intl, c.downloads)}</span>
+							</span>
 						</DetailLink>
 					</li>
 				))}
@@ -123,7 +125,7 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 								<Icon name="shield" size={16} /> {d.creators.verified}
 							</span>
 						)}
-						<span>{fill(d.page.downloads, { n: count(intl, downloads) })}</span>
+						<span>{downloadCount(d, intl, downloads)}</span>
 						{adminToken && (
 							<button type="button" className="link" disabled={busy} onClick={toggle}>
 								{verified ? d.creators.unverify : d.creators.verify}
@@ -144,6 +146,7 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 				</nav>
 			)}
 			{!projects.length && <p className="creator-no-projects">{d.creators.noProjects}</p>}
+			{projects.length > 0 && <h2 className="sr-only">{d.browse.projects}</h2>}
 			{projects.length > 0 && <div className="portfolio">
 				{of[kind].map((p) => (
 					<Card key={p.id} project={p} saved={saved.has(p.id)} onSave={() => toggleSaved(p.id)} />

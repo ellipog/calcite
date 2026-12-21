@@ -28,7 +28,6 @@ export function Verified() {
 
 	return (
 		<section>
-			<h2>{d.admin.verified}</h2>
 			{creators &&
 				(creators.length ? (
 					<ul className="key-list">

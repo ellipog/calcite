@@ -2,14 +2,13 @@
 
 // Pieces the creator pages share: a project's state, its mark, and the bundle upload form.
 
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { size } from '@/lib/store/format';
-import type { ProjectStatus, Said, Staged } from '@/lib/store/studio';
+import { iconOf, mediaOf, mediaSrc, type ProjectStatus, type Said, type Staged } from '@/lib/store/studio';
 import { Requirement } from '../admin/shell';
-import { Identicon } from '../art';
+import { Crystal } from '../art';
 import { useStore } from '../context';
-import { Icon } from '../icons';
 import { useStudio } from './shell';
 
 export function StatusMark({ status }: { status: ProjectStatus }) {
@@ -21,12 +20,26 @@ export function StatusMark({ status }: { status: ProjectStatus }) {
 	);
 }
 
-export function Mark({ id, src }: { id: string; src?: string | null }) {
-	// eslint-disable-next-line @next/next/no-img-element
-	if (src) return <img className="emblem" alt="" src={src} />;
+/** A project's icon, the pending one first. Its media opens to the owner once a release of the ID is
+ *  approved; before that, and when it can't be read, it's the crystal drawn from the ID. It's read again when `edits` changes. */
+export function Mark({ id, owned, edits = 0 }: { id: string; owned: boolean; edits?: number }) {
+	const { version } = useStudio();
+	const [src, setSrc] = useState<string | null>(null);
+	useEffect(() => {
+		if (!owned) return;
+		let live = true;
+		mediaOf(id).then(
+			(media) => live && setSrc(mediaSrc(iconOf(media)?.url ?? null)),
+			() => {},
+		);
+		return () => {
+			live = false;
+		};
+	}, [id, owned, version, edits]);
 	return (
 		<span className="mark">
-			<Identicon seed={id} />
+			{/* eslint-disable-next-line @next/next/no-img-element */}
+			{src ? <img className="emblem" alt="" src={src} /> : <Crystal icon seed={id} className="emblem" />}
 		</span>
 	);
 }
@@ -79,7 +92,7 @@ export function UploadForm({ send, said = false, tag = false }: { send: (file: F
 			)}
 			<div className="form-actions">
 				<button className="action" disabled={busy || !file}>
-					{s.upload} <Icon name="arrow" />
+					{s.upload}
 				</button>
 			</div>
 		</form>

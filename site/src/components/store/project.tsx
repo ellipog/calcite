@@ -11,9 +11,11 @@ import { bundleUrl, type Project, type ProjectRelease } from '@/lib/store/catalo
 import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
 import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
 import { listedCapabilities, loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
-import { count, date, size } from '@/lib/store/format';
+import { date, downloadCount, size } from '@/lib/store/format';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
-import { Banner, Emblem } from './art';
+import { tagsOf } from '@/lib/store/search';
+import { Emblem, Picture } from './art';
+import { Avatar } from './avatar';
 import { useStore } from './context';
 import { Gallery } from './gallery';
 import { Icon } from './icons';
@@ -32,7 +34,7 @@ function Out({ href, children }: { href: string | undefined; children: ReactNode
 	if (!url) return <>{children}</>;
 	return (
 		<a className="link" href={url} target="_blank" rel="noopener noreferrer nofollow">
-			{children} &#8599;
+			{children}
 		</a>
 	);
 }
@@ -52,14 +54,24 @@ function Compatibility({ project, release }: { project: Project; release: Projec
 	const port = entry.port;
 	if (!port) {
 		return (
-			<div className="compat">
-				<b>{d.page.minecraft}</b>
-				<b>{d.page.calcite}</b>
-				<b>{d.page.serverDependencies}</b>
-				{entry.compatibility.map((c, n) => (
-					<Row key={`${n}/${c.mc_version}/${c.server.calcite_version}`} cells={[c.mc_version, c.server.calcite_version, dependencies(c.server.dependencies)]} />
-				))}
-			</div>
+			<table className="compat">
+				<thead>
+					<tr>
+						<th scope="col">{d.page.minecraft}</th>
+						<th scope="col">{d.page.calcite}</th>
+						<th scope="col">{d.page.serverDependencies}</th>
+					</tr>
+				</thead>
+				<tbody>
+					{entry.compatibility.map((c, n) => (
+						<tr key={`${n}/${c.mc_version}/${c.server.calcite_version}`}>
+							<td>{c.mc_version}</td>
+							<td>{c.server.calcite_version}</td>
+							<td>{dependencies(c.server.dependencies)}</td>
+						</tr>
+					))}
+				</tbody>
+			</table>
 		);
 	}
 	const client = (players: ClientMod, mc: string) => (
@@ -99,24 +111,12 @@ function Compatibility({ project, release }: { project: Project; release: Projec
 	);
 }
 
-function Row({ cells }: { cells: string[] }) {
-	return (
-		<>
-			{cells.map((c, i) => (
-				<span key={i}>{c}</span>
-			))}
-		</>
-	);
-}
-
 function Details({ entry }: { entry: Entry }) {
-	const { d, intl } = useStore();
+	const { d } = useStore();
 	return (
 		<dl>
 			<dt>{d.page.pluginApi}</dt>
 			<dd>{entry.api_version}</dd>
-			<dt>{d.page.size}</dt>
-			<dd>{size(intl, d, entry.approval.size)}</dd>
 			<dt>{d.page.signature}</dt>
 			<dd>{entry.signature.algorithm}</dd>
 			<dt>{d.page.sha256}</dt>
@@ -163,21 +163,59 @@ function Install({ project, release, onVersion }: { project: Project; release: P
 	const download = bundleUrl(release);
 	return (
 		<section className="install">
-			<div className="release">
-				<h2>{d.page.console}</h2>
+			<div className="install-head">
+				<h2>{d.page.install}</h2>
 				<Select label={d.page.version} value={release.version} onChange={onVersion} options={project.releases.map((r) => [r.version, `v${r.version}`])} />
 			</div>
-			<h3>{d.page.install}</h3>
+			<h3>{d.page.console}</h3>
 			<Command cmd={INSTALL_COMMAND.install} arg={`${project.id}@${release.version}`} />
-			{download && <a className="btn bundle-download" href={download} download><Icon name="download" /> {d.page.downloadBundle}</a>}
-			<details className="update-all">
+			{download && (
+				<a className="action" href={download} download>
+					<Icon name="download" /> {d.page.downloadBundle}
+				</a>
+			)}
+			<details>
 				<summary>
-					{d.page.updateAll} <Icon name="down" size={14} />
+					{d.page.updateAll} <Icon name="down" size={12} />
 				</summary>
 				<Command cmd={INSTALL_COMMAND.update} arg={INSTALL_COMMAND.updateArgs} />
 			</details>
-			<p className="note">{d.page.preview}</p>
+			<p>{d.page.preview}</p>
 		</section>
+	);
+}
+
+/** What a server needs to run this release, and what the project is filed under. */
+function Facts({ project, entry }: { project: Project; entry: Entry }) {
+	const { d, intl } = useStore();
+	const { listing } = project;
+	const calcite = [...new Set(entry.compatibility.map((c) => c.server.calcite_version))];
+	const targets = [...new Set(loadedBadges(entry).flatMap((b) => runsOn(entry, b)))];
+	return (
+		<dl className="project-facts">
+			<dt>{d.page.minecraft}</dt>
+			<dd>{mcVersions(entry).join(', ')}</dd>
+			<dt>{d.page.calcite}</dt>
+			<dd>{calcite.join(', ')}</dd>
+			<dt>{d.browse.facets.target}</dt>
+			<dd>{targets.map((t) => d.targets[t]).join(', ')}</dd>
+			{listing.license && !entry.port && (
+				<>
+					<dt>{d.studio.fields.license}</dt>
+					<dd>{listing.license}</dd>
+				</>
+			)}
+			<dt>{d.page.size}</dt>
+			<dd>{size(intl, d, entry.approval.size)}</dd>
+			{tagsOf(project).length > 0 && (
+				<>
+					<dt>{d.browse.facets.tag}</dt>
+					<dd>
+						<AllTags project={project} />
+					</dd>
+				</>
+			)}
+		</dl>
 	);
 }
 
@@ -187,54 +225,56 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 	const [before, after] = d.page.trustNative.split('{id}');
 	const [middle, end] = after.split('{setting}');
 	return (
-		<>
-			<section>
-				<h2>{d.page.trust}</h2>
-				{builds.map((b) => (
-					<div className="trust" key={b}>
-						<h3>
-							<Icon name="shield" size={18} />
-							{d.badges[b]}
-						</h3>
-						<p>{d.page.means[b]}</p>
-						<small>
-							{runsOn(entry, b)
-								.map((t) => d.targets[t])
-								.join(' · ')}
-						</small>
-					</div>
+		<section>
+			<h2>{d.page.trust}</h2>
+			{builds.map((b) => (
+				<div className="trust" key={b}>
+					<h3>
+						<Icon name="shield" size={20} />
+						{d.badges[b]}
+					</h3>
+					<p>{d.page.means[b]}</p>
+					{builds.length > 1 && <small>{runsOn(entry, b).map((t) => d.targets[t]).join(', ')}</small>}
+				</div>
+			))}
+			{entry.provenance_badge === 'Verified CI Build' && (
+				<div className="trust">
+					<h3>
+						<Icon name="shield" size={20} />
+						{d.badges['Verified CI Build']}
+					</h3>
+					<p>{d.page.means['Verified CI Build']}</p>
+				</div>
+			)}
+			{builds.some((b) => b !== 'WASM Sandboxed') && (
+				<p className="native">
+					{before}
+					<code>{project.id}</code>
+					{middle}
+					<code>trusted-plugins</code>
+					{end}
+				</p>
+			)}
+		</section>
+	);
+}
+
+function Capabilities({ entry }: { entry: Entry }) {
+	const { d } = useStore();
+	const listed = listedCapabilities(entry);
+	if (!listed.length) return null;
+	return (
+		<section>
+			<h2>{d.page.capabilities}</h2>
+			<ul className="capabilities">
+				{listed.map((c) => (
+					<li key={c}>
+						{d.capabilities[c]}
+						{(OWNER_GRANTED.has(c) || GRANTED.has(c)) && <small> {OWNER_GRANTED.has(c) ? d.page.ownerGrant : d.page.grant}</small>}
+					</li>
 				))}
-				{builds.some((b) => b !== 'WASM Sandboxed') && (
-					<p>
-						{before}
-						<code>{project.id}</code>
-						{middle}
-						<code>trusted-plugins</code>
-						{end}
-					</p>
-				)}
-				{entry.provenance_badge === 'Verified CI Build' && (
-					<div className="trust">
-						<h3>
-							<Icon name="shield" size={18} />
-							{d.badges['Verified CI Build']}
-						</h3>
-						<p>{d.page.means['Verified CI Build']}</p>
-					</div>
-				)}
-			</section>
-			<section>
-				<h2>{d.page.capabilities}</h2>
-				<ul>
-					{listedCapabilities(entry).map((c) => (
-						<li key={c}>
-							{d.capabilities[c]}
-							{OWNER_GRANTED.has(c) ? ` ${d.page.ownerGrant}` : GRANTED.has(c) ? ` ${d.page.grant}` : ''}
-						</li>
-					))}
-				</ul>
-			</section>
-		</>
+			</ul>
+		</section>
 	);
 }
 
@@ -256,7 +296,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 	const host = hostOf(port?.project_page);
 	const trailer = listing.video && <TrailerButton name={project.name} src={listing.video.url} poster={listing.gallery[0]?.url} label={d.page.play} />;
 	return (
-		<article>
+		<article className="project">
 			<div className="project-nav">
 				<Link
 					className="back"
@@ -272,42 +312,54 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 				</Link>
 				<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
 			</div>
-			<div className="identity">
+			<header className="identity">
 				<Emblem listing={listing} priority />
 				<div>
 					<h1 className={project.name.length > 32 ? 'long-name' : undefined}>{project.name}</h1>
-					<div className="byline">
-						<Link className="link" href={href(creatorPath(listing.publisher))}>
-							{displayName(d, publisher)}
-						</Link>
-						{httpsUrl(directory.source) && <Out href={directory.source}>{d.page.source}</Out>}
-						{httpsUrl(directory.homepage) && <Out href={directory.homepage}>{d.page.homepage}</Out>}
-						{httpsUrl(directory.issues) && <Out href={directory.issues}>{d.page.issues}</Out>}
-						{httpsUrl(listing.trailer) && <Out href={listing.trailer}>{d.page.trailer}</Out>}
-						{port ? (
-							<strong>
-								<StatusText project={project} />
-							</strong>
-						) : (
-							listing.license && <span>{listing.license}</span>
-						)}
-						<span>{fill(d.page.downloads, { n: count(intl, project.downloads) })}</span>
-					</div>
-				</div>
-				{!listing.gallery.length && trailer}
-				<div className="project-summary">
 					<p>{directory.summary}</p>
-					<AllTags project={project} />
 				</div>
-			</div>
+				<div className="byline">
+					<Link className="creator" href={href(creatorPath(listing.publisher))}>
+						<Avatar account={listing.publisher} /> {displayName(d, publisher)}
+					</Link>
+					<span>{downloadCount(d, intl, project.downloads)}</span>
+					{port && (
+						<strong>
+							<StatusText project={project} />
+						</strong>
+					)}
+					{httpsUrl(directory.source) && <Out href={directory.source}>{d.page.source}</Out>}
+					{httpsUrl(directory.homepage) && <Out href={directory.homepage}>{d.page.homepage}</Out>}
+					{httpsUrl(directory.issues) && <Out href={directory.issues}>{d.page.issues}</Out>}
+					{httpsUrl(listing.trailer) && <Out href={listing.trailer}>{d.page.trailer}</Out>}
+				</div>
+			</header>
 			<div className="columns">
 				<div className="about">
 					<div className="intro">
-						{!listing.gallery.length && <Banner listing={listing} />}
-						<Gallery project={project}>{trailer}</Gallery>
+						{listing.gallery.length ? (
+							<Gallery project={project}>{trailer}</Gallery>
+						) : (
+							<div className="shots">
+								{trailer}
+								<Picture listing={listing} large />
+							</div>
+						)}
 						{description}
 					</div>
-					<section className="compatibility">
+					{!!listing.commands?.length && (
+						<section>
+							<h2>{d.page.commands}</h2>
+							<ul className="cmds">
+								{listing.commands.map((c) => (
+									<li key={c}>
+										<code>{c}</code>
+									</li>
+								))}
+							</ul>
+						</section>
+					)}
+					<section>
 						<h2>
 							{port ? d.page.requirements : d.page.compatibility} <small>v{release.version}</small>
 						</h2>
@@ -327,16 +379,6 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 							</dl>
 						</section>
 					)}
-					{!!listing.commands?.length && (
-						<section>
-							<h2>{d.page.commands}</h2>
-							{listing.commands.map((c) => (
-								<code className="cmd" key={c}>
-									{c}
-								</code>
-							))}
-						</section>
-					)}
 					<section>
 						<h2>{d.page.releases}</h2>
 						{project.releases.map((r) => (
@@ -348,7 +390,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 						))}
 						<details className="signature">
 							<summary>
-								{d.page.releaseDetails} <Icon name="down" />
+								{d.page.releaseDetails} <Icon name="down" size={12} />
 							</summary>
 							<Details entry={release.entry} />
 						</details>
@@ -356,7 +398,9 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 				</div>
 				<div className="technical">
 					<Install project={project} release={release} onVersion={setVersion} />
+					<Facts project={project} entry={release.entry} />
 					<Trust project={project} entry={release.entry} />
+					<Capabilities entry={release.entry} />
 				</div>
 			</div>
 		</article>

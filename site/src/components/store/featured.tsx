@@ -1,152 +1,81 @@
 'use client';
 
-// The featured row: an admin's shelves of listings (CAL-1955), one slide at a time, with the
-// shelf's list beside it to jump between them.
+// The featured shelves an admin sets (CAL-1955): one shelf's listings beside the picture of the one
+// under the pointer or focus. Narrow screens show the shelf as a row of pictures to swipe.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { fill } from '@/lib/i18n/store-en';
+import { useState } from 'react';
 import type { Project } from '@/lib/store/catalogue';
 import { projectPath, type Tab } from '@/lib/store/config';
 import type { Shelf } from '@/lib/store/listing';
-import { Banner, Emblem } from './art';
+import { Emblem, Picture } from './art';
 import { useStore } from './context';
 import { DetailLink } from './detail-link';
-import { Icon } from './icons';
-import { StatusText, Tags } from './parts';
-import { StoreImage } from './store-image';
+import { StatusText } from './parts';
 import { cameFrom } from '@/lib/store/visits';
 
-const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion:reduce)').matches ? 'instant' : 'smooth');
-
-function Slide({ project, active, onTag }: { project: Project; active: boolean; onTag: (tag: string) => void }) {
-	const { d, href } = useStore();
-	const [peek, setPeek] = useState(0);
-	const shots = project.listing.gallery;
-	const options = shots.length > 1 ? shots.slice(0, 4) : [];
-	const url = href(projectPath(project.tab, project.id));
+function Row({ shelf, entries }: { shelf: Shelf; entries: Project[] }) {
+	const { href } = useStore();
+	const [[active, last], setActive] = useState<[number, number]>([0, 0]);
+	const show = (n: number) => setActive(([now, before]) => (n === now ? [now, before] : [n, now]));
+	const visit = () => cameFrom('featured');
 	return (
-		<div className="slide" inert={!active}>
-			<div className={peek ? 'stage alternate' : 'stage'}>
-				<DetailLink className="open-feature" href={url} aria-label={project.name} onNavigate={() => cameFrom('featured')}>
-					<Banner listing={project.listing} scene={options[peek]} featured={active} />
-				</DetailLink>
-				{options.length > 1 && (
-					<div className="peek">
-						{options.map((s, j) => (
-							<button
-								key={s.url}
-								type="button"
-								aria-label={fill(d.featured.preview, { n: j + 1 })}
-								aria-pressed={peek === j}
-								onClick={() => setPeek(j)}
-								onPointerOver={(e) => {
-									if (e.pointerType === 'mouse') setPeek(j);
-								}}
-							>
-								<StoreImage image={s} alt="" sizes="96px" />
-							</button>
-						))}
-					</div>
-				)}
+		<div className="shelf-row">
+			<div className="stage" aria-hidden="true">
+				{entries.map((p, i) => (
+					<DetailLink key={p.id} href={href(projectPath(p.tab, p.id))} tabIndex={-1} data-state={i === active ? 'on' : i === last ? 'last' : undefined} onNavigate={visit}>
+						<Picture listing={p.listing} large priority={i === 0} />
+					</DetailLink>
+				))}
 			</div>
-			<div className="pitch">
-				<div>
-					<h2 title={project.name} data-long={project.name.length > 13 ? '' : undefined}>
-						{project.name}
-					</h2>
-					{project.releases[0].entry.port && (
-						<small>
-							<StatusText project={project} />
-						</small>
-					)}
-				</div>
-				<p>{project.listing.directory.summary}</p>
-				<Tags project={project} limit={3} onTag={onTag} />
-				<DetailLink href={url} className="open-feature action" onNavigate={() => cameFrom('featured')}>
-					{project.tab === 'ports' ? d.featured.viewPort : d.featured.viewPlugin}
-					<Icon name="arrow" size={19} />
-				</DetailLink>
-			</div>
+			<ol data-ranked={shelf.ranked ? '' : undefined}>
+				{entries.map((p, i) => (
+					<li key={p.id} data-on={i === active ? '' : undefined} onPointerEnter={(e) => e.pointerType === 'mouse' && show(i)} onFocus={() => show(i)}>
+						<DetailLink href={href(projectPath(p.tab, p.id))} onNavigate={visit}>
+							<Picture listing={p.listing} large />
+							{shelf.ranked && <span className="place">{i + 1}</span>}
+							<Emblem listing={p.listing} />
+							<span className="what">
+								<span>
+									<b>{p.name}</b>
+									{p.releases[0].entry.port && (
+										<span className="official">
+											<StatusText project={p} />
+										</span>
+									)}
+								</span>
+								<span>{p.listing.directory.summary}</span>
+							</span>
+						</DetailLink>
+					</li>
+				))}
+			</ol>
 		</div>
 	);
 }
 
-export function Featured({ tab, shelves, projects, onTag }: { tab: Tab; shelves: Shelf[]; projects: Project[]; onTag: (tag: string) => void }) {
+export function Featured({ tab, shelves, projects }: { tab: Tab; shelves: Shelf[]; projects: Project[] }) {
 	const { d, locale } = useStore();
-	const [shelf, setShelf] = useState(0);
-	const [positions, setPositions] = useState<number[]>(() => shelves.map(() => 0));
-	const track = useRef<HTMLDivElement>(null);
-	const entries = (shelves[shelf]?.items ?? []).flatMap((id) => projects.filter((p) => p.id === id));
-	const active = Math.min(positions[shelf] ?? 0, Math.max(0, entries.length - 1));
-
-	const activate = useCallback(
-		(n: number) => setPositions((all) => all.map((p, i) => (i === shelf ? n : p))),
-		[shelf],
-	);
-	const move = useCallback(
-		(n: number, instant = false) => {
-			const el = track.current;
-			if (!el?.clientWidth || !entries.length) return;
-			const next = (n + entries.length) % entries.length;
-			el.scrollTo({ left: next * el.clientWidth, behavior: instant ? 'instant' : motion() });
-			activate(next);
-		},
-		[entries.length, activate],
-	);
-
-	// A new shelf starts where the reader left it.
-	useEffect(() => {
-		const el = track.current;
-		if (el?.clientWidth) el.scrollTo({ left: (positions[shelf] ?? 0) * el.clientWidth, behavior: 'instant' });
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [shelf]);
-
-	useEffect(() => {
-		const el = track.current;
-		if (!el) return;
-		const settle = () => {
-			if (el.clientWidth && el.isConnected) activate(Math.round(el.scrollLeft / el.clientWidth));
-		};
-		el.addEventListener('scrollend', settle);
-		return () => el.removeEventListener('scrollend', settle);
-	}, [activate]);
-
-	if (!entries.length) return null;
-	const current = shelves[shelf];
+	const [chosen, setChosen] = useState(0);
+	const filled = shelves
+		.map((shelf) => ({ shelf, entries: shelf.items.flatMap((id) => projects.filter((p) => p.id === id)) }))
+		.filter(({ entries }) => entries.length > 0);
+	const current = filled[Math.min(chosen, filled.length - 1)];
+	if (!current) return null;
+	const title = (s: Shelf) => s.title[locale] ?? s.title.en;
 	return (
 		<section id="featured" aria-label={tab === 'ports' ? d.featured.ports : d.featured.plugins}>
-			<div className="slides" ref={track}>
-				{entries.map((p, i) => (
-					<Slide key={p.id} project={p} active={i === active} onTag={onTag} />
-				))}
-			</div>
-			<div className="chart-switch">
-				{shelves.map((s, i) => (
-					<button key={s.id} type="button" aria-pressed={i === shelf} onClick={() => setShelf(i)}>
-						{s.title[locale] ?? s.title.en}
-					</button>
-				))}
-			</div>
-			<div className="queue">
-				{entries.map((p, i) => (
-					<button key={p.id} type="button" aria-pressed={i === active} onClick={() => move(i)}>
-						<small>{current.ranked ? String(i + 1).padStart(2, '0') : '+'}</small>
-						<Emblem listing={p.listing} />
-						<span title={p.name}>{p.name}</span>
-					</button>
-				))}
-			</div>
-			<div className="arrows">
-				<button type="button" className="btn" aria-label={d.featured.previous} onClick={() => move(active - 1)}>
-					<Icon name="back" size={18} />
-				</button>
-				<span aria-live="polite">
-					{active + 1} / {entries.length}
-				</span>
-				<button type="button" className="btn" aria-label={d.featured.next} onClick={() => move(active + 1)}>
-					<Icon name="arrow" size={18} />
-				</button>
-			</div>
+			{filled.length > 1 ? (
+				<div className="shelves">
+					{filled.map(({ shelf }, i) => (
+						<button key={shelf.id} type="button" aria-pressed={shelf === current.shelf} onClick={() => setChosen(i)}>
+							{title(shelf)}
+						</button>
+					))}
+				</div>
+			) : (
+				<h2>{title(current.shelf)}</h2>
+			)}
+			<Row key={current.shelf.id} shelf={current.shelf} entries={current.entries} />
 		</section>
 	);
 }

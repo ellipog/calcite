@@ -5,15 +5,15 @@
 
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
+import { useCallback, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { utc } from '@/lib/store/admin';
-import { projectPath, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
+import { projectPath, STUDIO, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
 import { listedCapabilities } from '@/lib/store/directory';
 import { size } from '@/lib/store/format';
-import { directoryText } from '@/lib/store/safe';
-import { emptyDraft, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
+import { emptyDraft, labelOf, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
 import { useStore } from '../context';
-import { Icon } from '../icons';
+import { WorkHead } from '../workspace';
 import { CopyField } from '../parts';
 import { DraftForm, TableOut } from './draft';
 import { MediaEditor, Preview } from './media';
@@ -32,7 +32,8 @@ export const releaseState = (u: Upload): ReleaseState =>
 				? 'published'
 				: 'approved';
 
-export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
+/** A release, with its project's `name` where releases of several are listed. */
+export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 	const { d, intl } = useStore();
 	const s = d.studio;
 	const state = releaseState(u);
@@ -40,7 +41,7 @@ export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 		<li className="release-row">
 			<div className="row-head">
 				<b>
-					{id && <code>{u.id} </code>}v{u.version}
+					{name && `${name} `}v{u.version}
 				</b>
 				<small className="state" data-state={state}>
 					{s.releaseStates[state]}
@@ -61,11 +62,13 @@ export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 				</>
 			)}
 			<small>
-				{size(intl, d, u.size)} · {d.admin.routes[u.route]}
+				<span>{size(intl, d, u.size)}</span> <span>{d.admin.routes[u.route]}</span>
 				{u.tag && (
 					<>
-						{' · '}
-						{s.gitTag} <code>{u.tag}</code>
+						{' '}
+						<span>
+							{s.gitTag} <code>{u.tag}</code>
+						</span>
 					</>
 				)}
 			</small>
@@ -85,7 +88,7 @@ function Overview({ p }: { p: StudioProject }) {
 	const shown = p.live ?? p.releases[0];
 	const targets = d.targets as Record<string, string>;
 	return (
-		<div className="admin-columns">
+		<div className="work-columns">
 			<div>
 				<section>
 					<div className="section-head">
@@ -141,7 +144,7 @@ function Releases({ p }: { p: StudioProject }) {
 	const s = d.studio;
 	const { token } = useStudio();
 	return (
-		<div className="admin-columns">
+		<div className="work-columns">
 			<section>
 				<h2>{s.uploadBundle}</h2>
 				<UploadForm send={(file, said) => uploadBundle(token, file, said)} said tag={Boolean(p.draft?.source)} />
@@ -170,27 +173,22 @@ export function ProjectStudio() {
 	const given = query.get('tab') ?? 'overview';
 	const tab: StudioTab = (STUDIO_TABS as readonly string[]).includes(given) ? (given as StudioTab) : 'overview';
 	const { projects, uploads } = useStudio();
+	const [edits, setEdits] = useState(0);
+	const onEdit = useCallback(() => setEdits((n) => n + 1), []);
 	const p = projects.find((x) => x.id === id);
 	if (!p) return uploads === null ? null : <p className="empty">{s.noProject}</p>;
 	const owned = p.releases.some((u) => u.state === 'approved');
-	const name = directoryText(p.name);
+	const name = labelOf(p.id, projects);
 	return (
 		<>
-			<div className="project-head">
-				<Mark id={p.id} />
-				<div>
-					<h2>{name}</h2>
-					<small>
-						{p.port ? d.tabs.ports : d.tabs.plugins} · <code>{p.id}</code>
-					</small>
-				</div>
+			<WorkHead title={name} back={[STUDIO, s.projects]} mark={<Mark id={p.id} owned={owned} edits={edits} />}>
 				<StatusMark status={p.status} />
 				{p.live && (
-					<Link className="link" href={href(projectPath(p.port ? 'ports' : 'plugins', p.id))}>
-						{s.viewInStore} <Icon name="arrow" />
+					<Link className="btn" href={href(projectPath(p.port ? 'ports' : 'plugins', p.id))}>
+						{s.viewInStore}
 					</Link>
 				)}
-			</div>
+			</WorkHead>
 			<nav className="tabs sub-tabs" aria-label={fill(s.projectNav, { name })}>
 				{STUDIO_TABS.map((t) => (
 					<Link key={t} href={href(studioPath(p.id, t))} aria-current={t === tab ? 'page' : undefined}>
@@ -200,7 +198,8 @@ export function ProjectStudio() {
 			</nav>
 			{tab === 'overview' && <Overview p={p} />}
 			{tab === 'releases' && <Releases p={p} />}
-			{tab === 'media' && (owned ? <MediaEditor id={p.id} /> : <p className="empty">{s.mediaAfterApproval}</p>)}
+			{tab === 'media' && (owned ? <MediaEditor id={p.id} onEdit={onEdit} /> : <p className="empty">{s.mediaAfterApproval}</p>)}
+			{tab === 'preview' && <h2 className="sr-only">{s.tabs.preview}</h2>}
 			{tab === 'preview' && <Preview p={p} />}
 			{tab === 'listing' && <DraftForm key={p.id} fixedId initial={p.draft ?? { ...emptyDraft(), id: p.id, name: p.name, port: p.port }} />}
 		</>
