@@ -92,7 +92,7 @@ På Windows kör du `.\start.cmd` från arkivet i stället för `calcite.exe`. H
 
 Första gången skriver den `server.properties` med alla inställningar som vanilla har, med standardvärden, och `eula.txt`, och stoppar, som vanilla. För att godkänna [Minecrafts EULA](https://aka.ms/MinecraftEULA), sätt `eula=true` i `eula.txt` och starta den igen. Sedan:
 
-- skriver den `calcite.properties` med Calcites egna inställningar ([Inställningar](../../../../guide/configuration.md), på engelska)
+- skriver den `calcite.properties` med Calcites egna inställningar ([Inställningar](configuration.md))
 - läser den vanillas data från Minecrafts klient-jar: från spelet, om Mojangs launcher, Prism Launcher eller Modrinth-appen har installerat det, och annars genom att ladda ner bara de 5,6 MB av jar-filen som innehåller datan från Mojang, kontrollerade mot den fastlåsta hashen och sparade i `cache/`
 - skriver den `banned-players.json`, `banned-ips.json`, `ops.json` och `whitelist.json`, alla tomma
 - skapar den världen i `world/`, eller i mappen som `level-name` anger, utifrån `level-seed` och `level-type`.
@@ -159,7 +159,7 @@ Första starten stoppar vid EULA:n, som på vilket system som helst: sätt `eula
 
 ## Nästa steg {#next}
 
-- [Inställningar](../../../../guide/configuration.md) (på engelska): vad du kan ställa in, och hur.
+- [Inställningar](configuration.md): vad du kan ställa in, och hur.
 - [Förgenerera chunkar](../pregen.md): skapa en världs chunkar innan någon går dit.
 - [Bakom en proxy](proxies.md): kör den bakom Velocity.
 - [Docker och hostingpaneler](../../../../guide/docker.md) (på engelska): avbildningen, Docker Compose, Pterodactyl och Pelican.
