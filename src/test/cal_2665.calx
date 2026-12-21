@@ -6,6 +6,11 @@
 /// The model here keeps each section's entities itself, from what's added, moved and removed, and
 /// is asked after every round, with crowded sections, negative ones and mobs with targets,
 /// attackers and owners in reach, out of it and gone.
+///
+/// What it says of each is what `living_follower` says then, though it's kept for the tick: after
+/// each way a mob's row changes, and for one that rides, whose box its vehicle moves.
+///
+/// And `listeners_touched` gives every listener that isn't as its mob is, after the same changes.
 module test.cal_2665
 
 import nbt.snbt.{parse_compound}
@@ -13,13 +18,17 @@ import registry.registries.{Registries}
 import server.play.{block_states}
 import std.random.{Random}
 import test.support.hostile.{Vanilla, load_vanilla_data}
+import world.brain.{MEMORY_LAST_SLEPT, Memo}
 import world.collision.{Aabb}
 import world.entities.{Entities}
 import world.item_entity.{ItemEntity}
 import world.leash.{Held, Leash}
-import world.living.{LivingFacts}
-import world.mob.{ENDER_DRAGON, EVOKER, FOX, IRON_GOLEM, Mob, SPECIES_TOP, TRADER_LLAMA, WOLF, ZOMBIE}
+import world.living.{Listening, LivingFacts}
+import world.mob.{ALLAY, COW, ENDER_DRAGON, EVOKER, FOX, IRON_GOLEM, Mob, PIG, SPECIES_TOP, TRADER_LLAMA, VILLAGER, WARDEN, WOLF, ZOMBIE}
+import world.pos.{ChunkPos}
+import world.scoreboard.{RULE_NEVER}
 import world.variants.{MobFacts}
+import world.vibrations.{EntityListener}
 import worldgen.facts.{Facts}
 
 fn check(good: bool, what: String) {
@@ -218,6 +227,15 @@ fn rounds(v: Vanilla, seed: u64, count: i32, spread: i64, zombies: bool) -> i64 
             } else if what == 5 and alive.contains(who) {
                 a.leash = some(Leash { holder: some(Held { id: who, uuid: es.mob(who).living.body.uuid }) })
             }
+            // Another changes as it looks, in its row or out of it.
+            let other = alive[usize.wrap(rng.range(0, i64.wrap(alive.len())))]
+            if rng.range(0, 3) == 0 {
+                es.push_entity(other, 0.25, 0.0, -0.125)
+            } else if rng.range(0, 3) == 0 {
+                var m = es.lend_mob(other) ?? panic("no mob {other}")
+                m.living.y_head_rot += 10.0f32
+                es.give_back_mob(m)
+            }
             let want = expected(es, alive, model, a, lf)
             var got = List<i32>()
             for p in es.prey_near(a, lf) {
@@ -234,6 +252,201 @@ fn rounds(v: Vanilla, seed: u64, count: i32, spread: i64, zombies: bool) -> i64 
     return found
 }
 
+// The zombie `id` as the golem finds it.
+fn seen_by(es: mut Entities, golem: i32, id: i32, lf: LivingFacts, what: str) {
+    let a = es.mob(golem).copy()
+    var found = false
+    for p in es.prey_near(a, lf) {
+        if p.value.id == id {
+            found = true
+            let now = es.living_follower(id) ?? panic("{what}: {id} is gone")
+            check(p.value == now, "{what}: {id} was seen as it was before")
+        }
+    }
+    check(found, "{what}: {id} wasn't found")
+}
+
+fn kept_records(v: Vanilla) {
+    let f = facts_of(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var es = Entities.new()
+    // Those that go first, for the rows after them to move.
+    for id in 1..=20 {
+        es.add_mob(Mob.made(lf, mf, COW, 0u32, id, i64(id), 100.5, 64.0, 0.5))
+    }
+    es.add_mob(Mob.made(lf, mf, IRON_GOLEM, 0u32, 30, 30i64, 0.5, 64.0, 0.5))
+    es.add_mob(Mob.made(lf, mf, ZOMBIE, 0u32, 31, 31i64, 4.5, 64.0, 0.5))
+    es.add_mob(Mob.made(lf, mf, ZOMBIE, 0u32, 32, 32i64, 6.5, 64.0, 0.5))
+    es.add_mob(Mob.made(lf, mf, PIG, 0u32, 33, 33i64, 6.5, 64.0, 0.5))
+    es.begin_tick()
+    seen_by(mut es, 30, 31, lf, "at first")
+    seen_by(mut es, 30, 31, lf, "again")
+    es.push_entity(31, 0.5, 0.0, 0.0)
+    seen_by(mut es, 30, 31, lf, "pushed")
+    var m = es.lend_mob(31) ?? panic("no zombie")
+    m.living.body.x += 1.0
+    es.give_back_mob(m)
+    seen_by(mut es, 30, 31, lf, "moved")
+    let uuid = es.mob(31).living.body.uuid
+    es.read_teams([(uuid, 1)], [(1, RULE_NEVER, true)], [])
+    seen_by(mut es, 30, 31, lf, "on a team")
+    es.read_teams([], [], [])
+    seen_by(mut es, 30, 31, lf, "off its team")
+    // One whose record the time changes: a villager a day after it last slept wants no golem.
+    var sleeper = Mob.made(lf, mf, VILLAGER, 0u32, 34, 34i64, 3.5, 64.0, 0.5)
+    var brain = sleeper.take_live_brain() ?? panic("no villager's brain")
+    brain.set(MEMORY_LAST_SLEPT, Memo.Long(100))
+    sleeper.put_live_brain(some(brain))
+    es.add_mob(sleeper)
+    es.game_time = 24099
+    seen_by(mut es, 31, 34, lf, "slept")
+    es.game_time = 24100
+    let woken = es.living_follower(34) ?? panic("no villager")
+    check(not woken.wants_golem, "a villager wants a golem a day after it slept")
+    seen_by(mut es, 31, 34, lf, "a day on")
+    // One that rides: its vehicle moves, and its own row doesn't change.
+    check(es.start_riding(32, 33, true), "the zombie to board")
+    seen_by(mut es, 30, 32, lf, "riding")
+    let before = es.living_follower(32) ?? panic("no rider")
+    var pig = es.lend_mob(33) ?? panic("no pig")
+    pig.living.body.y += 1.0
+    es.give_back_mob(pig)
+    let after = es.living_follower(32) ?? panic("no rider")
+    check(before != after, "the rider's box to be where its vehicle has it")
+    seen_by(mut es, 30, 32, lf, "carried")
+    for id in 1..=20 {
+        es.remove(id)
+    }
+    es.end_tick()
+    es.begin_tick()
+    seen_by(mut es, 30, 31, lf, "after those before it went")
+    seen_by(mut es, 30, 32, lf, "after those before it went")
+}
+
+// The listeners of `es`, each registered where it is, as `Network.follow_listeners` has them before
+// it says they're known.
+fn registered(es: mut Entities, alive: List<i32>) -> List<EntityListener> {
+    for id in alive {
+        var m = es.lend_mob(id) ?? panic("no mob {id}")
+        _ = m.living.listener_moved()
+        es.give_back_mob(m)
+    }
+    return es.listeners()
+}
+
+// How many listeners were touched, and how many were left alone and rightly so.
+fn listeners_followed(v: Vanilla) -> (i64, i64) {
+    let f = facts_of(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var rng = Random.new(6652u64)
+    var es = Entities.new()
+    var next = 1
+    var alive = List<i32>()
+    var touched_all = 0i64
+    var quiet = 0i64
+    var edits = 0u64
+    var listening = List<EntityListener>()
+    for cx in -4i32..4 {
+        for cz in -4i32..4 {
+            es.set_accessible(ChunkPos { x: cx, z: cz }.pack(), true)
+        }
+    }
+    for round in 0..400 {
+        if round % 40 == 0 {
+            for _ in 0..40 {
+                let (x, y, z) = place(mut rng, 60)
+                let kind = [ALLAY, WARDEN, COW][usize.wrap(rng.range(0, 3))]
+                var m = Mob.made(lf, mf, kind, 0u32, next, i64(next), x, y, z)
+                if kind != COW {
+                    m.living.listening = some(Listening { eyes: 0.36, radii: [16, 8], feet: some((cell(x), cell(y), cell(z))), at: some((cell(x), cell(y), cell(z))) })
+                }
+                es.add_mob(m)
+                alive.push(next)
+                next += 1
+            }
+            listening = registered(mut es, alive)
+            edits += 1
+            es.know_listeners(listening, edits)
+        }
+        // Most go, for the rows of the rest to move.
+        if round % 40 == 25 {
+            var left = List<i32>()
+            for id in alive {
+                if rng.range(0, 6) == 0 or left.is_empty() {
+                    left.push(id)
+                } else {
+                    es.remove(id)
+                }
+            }
+            alive = left
+        }
+        for _ in 0..rng.range(0, 3) {
+            let id = alive[usize.wrap(rng.range(0, i64.wrap(alive.len())))]
+            let what = rng.range(0, 20)
+            if what == 0 and alive.len() > 4 {
+                es.remove(id)
+                alive = alive.filter(|other| other != id)
+            } else if what < 6 {
+                es.push_entity(id, 0.25, 0.0, 0.0)
+            } else if what < 8 {
+                var m = es.lend_mob(id) ?? panic("no mob {id}")
+                m.living.set_health(lf, 0.0f32)
+                es.give_back_mob(m)
+            } else if what < 9 {
+                let c = ChunkPos { x: i32.wrap(rng.range(-4, 4)), z: i32.wrap(rng.range(-4, 4)) }.pack()
+                es.set_accessible(c, rng.range(0, 2) == 0)
+            } else {
+                var m = es.lend_mob(id) ?? panic("no mob {id}")
+                let (x, y, z) = place(mut rng, 60)
+                m.living.body.x = x
+                m.living.body.y = y
+                m.living.body.z = z
+                es.give_back_mob(m)
+            }
+        }
+        if round % 7 == 0 {
+            es.end_tick()
+            es.begin_tick()
+        }
+        // As `Network.listeners_hold` and `follow_listeners` go through them.
+        let known = es.listeners_touched(edits)
+        var again = known == none
+        for nth in 0..listening.len() {
+            let l = listening[nth]
+            let (now, moved) = es.peek_listener(l.id)
+            let same = now == some(l) and not moved and not es.hidden(l.id)
+            if let places = known {
+                if places.contains(nth) {
+                    touched_all += 1
+                } else {
+                    check(same, "round {round}: the listener of {l.id} changed and wasn't touched")
+                    quiet += 1
+                }
+            }
+            if let l_now = now {
+                if moved or es.hidden(l.id) {
+                    again = true
+                } else {
+                    listening[nth] = l_now
+                }
+            } else {
+                again = true
+            }
+        }
+        if again {
+            listening = registered(mut es, alive)
+            edits += 1
+            check(es.listeners_touched(edits) == none, "round {round}: listeners made anew were known")
+            es.know_listeners(listening, edits)
+        } else {
+            es.listeners_followed()
+        }
+    }
+    return (touched_all, quiet)
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     // Close together: more sections in reach than any species has. Then far apart, where a common
@@ -243,5 +456,10 @@ pub fn main() {
     let far = rounds(v, 5662u64, 400, 260, true)
     check(far > 1000, "only {far} found far apart")
     println("ok 1 prey_near finds what a search of every section does ({near} and {far} found)")
+    kept_records(v)
+    println("ok 2 a kept record is as its mob is")
+    let (touched, quiet) = listeners_followed(v)
+    check(touched > 100 and quiet > 1000, "only {touched} listeners touched and {quiet} left alone")
+    println("ok 3 every listener whose mob changed is touched ({touched}, and {quiet} left alone)")
     println("ok")
 }
