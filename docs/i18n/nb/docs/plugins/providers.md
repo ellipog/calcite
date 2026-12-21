@@ -417,7 +417,7 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 
 | Leverandør | Funksjon | Operasjoner | Hva de dekker |
 | --- | --- | --- | --- |
-| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | Generering av chunker i en dimensjon, samlet eller trinnvis. Se [Verdensgenerering](worldgen.md). |
+| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown`, 5 `locate_biome`, 6 `base_height` | Generering av chunker i en dimensjon, samlet eller trinnvis. Se [Verdensgenerering](worldgen.md). |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Hvor chunkene i en verden lagres. Lagerfiler støtter `storage_file_read_at`, `storage_file_write_at` og `storage_file_size`. Se [lagring av chunker](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | AI-en til en mobtype, med én fase som bare leser og én som kan endre, samt mål lagt til av plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Stisøk og nodekostnader for mobs. |

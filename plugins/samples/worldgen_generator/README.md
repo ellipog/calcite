@@ -33,5 +33,5 @@ Every preset has the same continents, ranges, biomes and villages for a seed.
 
 - `Land` is what the seed alone decides: the height before erosion, and the biomes, which are worked out from it so that lookups are quick.
 - Erosion runs on tiles of 129x129 points, 8 blocks apart, so each covers 1024x1024 blocks. Tiles start 512 blocks apart, and each fades into its neighbours, so there are no seams. Finished tiles and each chunk's heights are shared between workers with `worldgen_cache_put`.
-- The terrain stage keeps the chunk's highest point with it. The features stage starts streams there, and a `chunk_load` handler logs new summits of 200 blocks and up.
+- The terrain stage keeps the chunk's highest point with it. The features stage starts streams there, and a `chunk_load` handler logs new summits of 160 blocks and up.
 - Villages are vanilla's structures, started by the plugin and fitted to its heights through the base height operation. Ores, trees and plants are vanilla's features for each biome.
