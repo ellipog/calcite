@@ -62,7 +62,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, MineRequest, WorldChange}
+import plugin.host.{BanChange, MineRequest, MineUpdate, WorldChange}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.brain.{BrainEdit, BrainTable}
@@ -3209,6 +3209,9 @@ pub struct PluginHost {
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<(TerrainRequest, u64)> = []
     mines: List<(usize, u64, MineRequest)> = []
+    batch_mines: Deque<(usize, u64, MineRequest)> = Deque<(usize, u64, MineRequest)>()
+    batch_serial: i64 = 0
+    batch_expiry: Deque<(u64, usize, u64, i64)> = Deque<(u64, usize, u64, i64)>()
     pub ready_mines: List<(usize, u64, MineRequest)> = []
     pub settings: Settings
     pub plugins: List<Plugin>
@@ -5052,8 +5055,13 @@ impl PluginHost {
         if scope == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
             (kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND) or
                 (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_PLAYER_MINED and not self.bindings.secondary_break)) and
-            self.subscribed_to(i, EVENT_PLAYER_MINED) and self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) {
-                self.bindings.mining = some((id.copy(), 256usize - self.mines.len()))
+            self.subscribed_to(i, EVENT_PLAYER_MINED) {
+                if self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) { self.bindings.mining = some((id.copy(), 256usize - self.mines.len())) }
+                // Reserve distinct tickets even when a call fails or the plugin is reloaded.
+                if self.batch_serial <= 0x7fffffffffffffff - 4096 {
+                    self.bindings.batch_mining = some((id.copy(), 4096usize - self.batch_mines.len(), self.batch_serial + 1))
+                    self.batch_serial += 4096
+                }
             }
         // A service or permission provider called by the owner cannot act on its views.
         if scope == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
@@ -5072,6 +5080,7 @@ impl PluginHost {
         self.bindings.menu_owner = none
         self.bindings.menu_serial = 0
         self.bindings.mining = none
+        self.bindings.batch_mining = none
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -5107,6 +5116,10 @@ impl PluginHost {
             self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
             for request in out.effects.mines {
                 self.mines.push((i, self.plugins[i].reload_epoch, request))
+            }
+            for request in out.effects.batch_mines {
+                if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
+                self.batch_mines.push_last((i, self.plugins[i].reload_epoch, request))
             }
             if let answer = out.effects.auth_completion {
                 self.remove_auth_token(answer.token)
@@ -5327,6 +5340,9 @@ impl PluginHost {
         let id = self.plugins[i].manifest.id.copy()
         self.drop_services(id)
         self.plugins[i].enabled = false
+        let epoch = self.plugins[i].reload_epoch
+        self.discard_mining(i, epoch)
+        _ = self.update_batch(i, 0, MineUpdate.Clear)
         // Its lanes' heaps and stores go with it (CAL-1801).
         self.plugins[i].ahead.clear()
         if self.plugins[i].assets != none { self.assets_changed = true }
@@ -5741,18 +5757,61 @@ impl PluginHost {
         return some(if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default })
     }
 
+    // Remove only the retiring instance. Failed reloads leave its queue untouched.
+    fn discard_mining(mut self, owner: usize, epoch: u64) {
+        self.mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
+        self.ready_mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
+        let queued = self.batch_mines.len()
+        for _ in 0..queued {
+            let entry = self.batch_mines.pop_first()!
+            if entry.0 != owner or entry.1 != epoch { self.batch_mines.push_last(entry) }
+        }
+        let expiring = self.batch_expiry.len()
+        for _ in 0..expiring {
+            let entry = self.batch_expiry.pop_first()!
+            if entry.1 != owner or entry.2 != epoch { self.batch_expiry.push_last(entry) }
+        }
+    }
+
+    fn update_batch(mut self, owner: usize, ticket: i64, update: own MineUpdate) -> bool {
+        return match mut self.plugins[owner].backend {
+            Backend.Native(lib) => lib.update_batch(ticket, update),
+            Backend.Wasm(_, host) => host.update_batch(ticket, update),
+            _ => false,
+        }
+    }
+
+    pub fn batch_ready(mut self, owner: usize, request: MineRequest) -> bool {
+        return self.update_batch(owner, request.batch, MineUpdate.Ready(usize.wrap(request.request), request.parent))
+    }
+
+    pub fn batch_result(mut self, owner: usize, request: MineRequest, op: i64, reason: own String) {
+        _ = self.update_batch(owner, request.batch, MineUpdate.Append(request.pos, op, reason))
+        if usize.wrap(request.request) + 1 == request.count {
+            self.batch_expiry.push_last((self.permission_tick, owner, self.plugins[owner].reload_epoch, request.batch))
+        }
+    }
+
     /// Starts a new tick for every plugin's tick budget.
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.collect_terrain()
         // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
         self.call_clock.forget()
         // Keep the set fixed for the whole tick, including work queued by callbacks in it.
-        if self.ready_mines.is_empty() and not self.mines.is_empty() {
+        if self.ready_mines.is_empty() {
             // Limit work independently of queue space. A break may set off more callbacks.
             let count = self.mines.len().min(16)
             for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
+            for _ in 0..self.batch_mines.len().min(32 - count) { self.ready_mines.push(self.batch_mines.pop_first()!) }
         }
         self.permission_tick += 1
+        while let (tick, owner, epoch, ticket) = self.batch_expiry.first() {
+            if self.permission_tick.wrapping_sub(tick) <= 200 { break }
+            _ = self.batch_expiry.pop_first()
+            if owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch {
+                _ = self.update_batch(owner, ticket, MineUpdate.Forget)
+            }
+        }
         self.waiting_clients.clear()
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
@@ -8222,6 +8281,8 @@ impl PluginHost {
         old.enabled = false
         if old.assets != fresh.assets { self.assets_changed = true }
         old.guard.disable()
+        self.discard_mining(i, old.reload_epoch)
+        if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
         // The events the old version heard and the new one doesn't go as if no plugin heard them,

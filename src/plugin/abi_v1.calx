@@ -15,13 +15,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 5
+pub const ABI_MINOR: u32 = 6
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10005
+pub const ABI_VERSION: u32 = 0x10006
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 230
+pub const FN_COUNT: u32 = 232
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 65
 /// How many providers the ABI defines.
@@ -1678,6 +1678,10 @@ pub const FN_WORLDGEN_RAW_SEED: u32 = 227
 pub const FN_BRAIN_SENSOR_EDIT: u32 = 228
 /// The `brain_behavior_edit` function's ID.
 pub const FN_BRAIN_BEHAVIOR_EDIT: u32 = 229
+/// The `break_blocks_as_player` function's ID.
+pub const FN_BREAK_BLOCKS_AS_PLAYER: u32 = 230
+/// The `break_batch_result` function's ID.
+pub const FN_BREAK_BATCH_RESULT: u32 = 231
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -4873,6 +4877,8 @@ pub fn fn_info(id: u32) -> FnInfo? {
         227 => some(FnInfo { id: 227, name: "worldgen_raw_seed", group: "worldgen", scopes: 4, load_only: false, feature: 1, capability: -1, since_minor: 5, protocol: false, arity: 1, wire: "u64 out_i64" }),
         228 => some(FnInfo { id: 228, name: "brain_sensor_edit", group: "provider", scopes: 2, load_only: true, feature: 4, capability: 10, since_minor: 5, protocol: false, arity: 5, wire: "u64 cptr len cptr len i32" }),
         229 => some(FnInfo { id: 229, name: "brain_behavior_edit", group: "provider", scopes: 2, load_only: true, feature: 4, capability: 10, since_minor: 5, protocol: false, arity: 8, wire: "u64 cptr len cptr len cptr len u32 i32" }),
+        230 => some(FnInfo { id: 230, name: "break_blocks_as_player", group: "block", scopes: 1, load_only: false, feature: 0, capability: 21, since_minor: 6, protocol: false, arity: 7, wire: "u64 u64 u64 i64 cptr len i32 out_i64" }),
+        231 => some(FnInfo { id: 231, name: "break_batch_result", group: "block", scopes: 3, load_only: false, feature: 0, capability: 21, since_minor: 6, protocol: false, arity: 4, wire: "u64 i64 i32 mptr len" }),
         _ => none,
     }
 }
@@ -5110,6 +5116,8 @@ pub fn fn_by_name(name: String) -> u32? {
         "worldgen_raw_seed" => some(227),
         "brain_sensor_edit" => some(228),
         "brain_behavior_edit" => some(229),
+        "break_blocks_as_player" => some(230),
+        "break_batch_result" => some(231),
         _ => none,
     }
 }
@@ -7264,6 +7272,21 @@ pub interface HostV1 {
     fn brain_behavior_edit(mut self, ctx: CtxToken, target: String, activity: String, behavior: String, occurrence: u32, order: i32) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Queue 1 to 1024 distinct blocks in order after a direct survival harvest. Subscribe to
+    /// `player_mined`. The server validates the entire list before queuing it, then checks each
+    /// target again as it runs. A failed parent blocks its descendants. Poll `break_batch_result`
+    /// instead of waiting for `player_break_result`.
+    fn break_blocks_as_player(mut self, ctx: CtxToken, player: AbiHandle, world: AbiHandle, origin: i64, targets: List<u8>, reserve: i32, out: mut i64) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
+    /// Starting next tick, read up to 64 settled results in order. Advance by the number returned
+    /// until you reach the total `count`. Finished tickets last 200 ticks. Unknown, expired or
+    /// foreign tickets and tickets from before reload return `not_found`.
+    fn break_batch_result(mut self, ctx: CtxToken, ticket: i64, offset: i32, out: mut List<u8>) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -7568,6 +7591,8 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         227 => call_worldgen_raw_seed(mut host, mut mem, ctx, args),
         228 => call_brain_sensor_edit(mut host, mem, ctx, args),
         229 => call_brain_behavior_edit(mut host, mem, ctx, args),
+        230 => call_break_blocks_as_player(mut host, mut mem, ctx, args),
+        231 => call_break_batch_result(mut host, mut mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -10578,4 +10603,41 @@ fn call_brain_behavior_edit(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken
     let occurrence = u32.wrap(args[6])
     let order = i32.wrap(args[7])
     return host.brain_behavior_edit(ctx, target, activity, behavior, occurrence, order)
+}
+
+fn call_break_blocks_as_player(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let player = AbiHandle { raw: args[0] }
+    if not player.is(HANDLE_PLAYER) {
+        return STATUS_BAD_HANDLE
+    }
+    let world = AbiHandle { raw: args[1] }
+    if not world.is(HANDLE_WORLD) {
+        return STATUS_BAD_HANDLE
+    }
+    let origin = i64.wrap(args[2])
+    let targets = mem.read(args[3], args[4]) else return STATUS_BAD_ARGUMENT
+    let reserve = i32.wrap(args[5])
+    if not mem.fits(args[6], 8) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: i64 = 0
+    let status = host.break_blocks_as_player(ctx, player, world, origin, targets, reserve, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[6], le_i64(out)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
+}
+
+fn call_break_batch_result(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let ticket = i64.wrap(args[0])
+    let offset = i32.wrap(args[1])
+    if not mem.fits(args[2], args[3]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: List<u8> = []
+    let status = host.break_batch_result(ctx, ticket, offset, mut out)
+    return give(mut host, mut mem, ctx, status, args[2], args[3], out)
 }

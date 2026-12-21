@@ -271,3 +271,44 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición del bloque. |
 
 Resultado: `u32`. El ID de ejecución del estado del bloque.
+
+## break_blocks_as_player
+
+Tras extraer directamente un bloque en supervivencia, pon en cola de 1 a 1024 bloques distintos en orden. Suscríbete a `player_mined`. El servidor valida toda la lista antes de aceptarla y vuelve a comprobar cada bloque al procesarlo. Si falla un bloque padre, se bloquean sus descendientes. Consulta `break_batch_result` en vez de esperar `player_break_result`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.6 | region | `mine_as_player` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador que extrajo el bloque original. |
+| `world` | [`handle:world`](README.md#handles) | El mundo de ese jugador. |
+| `origin` | `i64` | La operación original de un evento `player_mined` directo. |
+| `targets` | `bytes` | Registros consecutivos de 20 bytes en orden little-endian con `x:i32`, `y:i32`, `z:i32`, `expected:u32` (estado exacto en tiempo de ejecución) y `parent:u32`. Usa cero para un bloque independiente o el índice, empezando por uno, de un bloque anterior que comparta una cara, arista o esquina. |
+| `reserve` | `i32` | Durabilidad mínima que debe conservar la herramienta. Cero aplica el desgaste normal. No se admiten valores negativos. |
+
+Resultado: `i64`. Un identificador para esta instancia del plugin. La aceptación en la cola no confirma la extracción.
+
+## break_batch_result
+
+Desde el siguiente tick, lee hasta 64 resultados ya resueltos en orden. Avanza tantos como hayas recibido hasta alcanzar el total `count`. Los identificadores duran 200 ticks tras completar el lote. Los desconocidos, caducados, de otra instancia o anteriores a una recarga devuelven `not_found`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region, global | `mine_as_player` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `ticket` | `i64` | El identificador que devolvió `break_blocks_as_player`. |
+| `offset` | `i32` | Índice inicial desde cero. Los valores inferiores a cero o superiores a `count` devuelven `bad_argument`. Al llegar al final de los resultados disponibles o superarlo, la página está vacía. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con `origin:Long`, `count:Int`, `offset:Int` y `results:List<Compound>`. Cada entrada incluye `pos:IntArray`, `op:Long` y `reason:String`. A los motivos de `player_break_result` se añaden `blocked` si falló el padre y `tool_reserve` para conservar la durabilidad mínima.

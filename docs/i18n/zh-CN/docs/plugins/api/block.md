@@ -271,3 +271,44 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块位置。 |
 
 结果： `u32`. 方块状态的运行时 ID。
+
+## break_blocks_as_player
+
+玩家在生存模式下直接挖掘成功后，按顺序将 1 至 1024 个不同的方块加入队列。请订阅 `player_mined`。服务器在入队前验证整个列表，执行时再逐个检查。父方块挖掘失败会阻止所有后代方块的挖掘。请查询 `break_batch_result`，无需等待 `player_break_result`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.6 | region | `mine_as_player` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 挖掘原方块的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 该玩家所在的世界。 |
+| `origin` | `i64` | 来自直接挖掘的 `player_mined` 事件的原始操作编号。 |
+| `targets` | `bytes` | 连续排列的 20 字节小端记录，依次包含 `x:i32`、`y:i32`、`z:i32`、`expected:u32`（精确的运行时状态）和 `parent:u32`。独立的目标填零，否则填写先前与目标共面、共边或共顶点的方块序号，从 1 开始。 |
+| `reserve` | `i32` | 工具须保留的最低耐久度。零表示正常损耗。负值无效。 |
+
+结果： `i64`. 当前插件实例的票据。入队成功不代表挖掘成功。
+
+## break_batch_result
+
+从下一刻起，按顺序读取最多 64 条已确定的结果。每次按实际返回的条数前进，直到达到总数 `count`。票据在全部处理完毕后保留 200 刻。未知、已过期、属于其他实例或重载前的票据会返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region, global | `mine_as_player` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `ticket` | `i64` | `break_blocks_as_player` 返回的票据。 |
+| `offset` | `i32` | 起始索引从零开始。负值或超过 `count` 的值返回 `bad_argument`。若有效索引大于或等于已确定的结果数，则返回空页。 |
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含 `origin:Long`、`count:Int`、`offset:Int` 和 `results:List<Compound>`。每条结果包含 `pos:IntArray`、`op:Long` 和 `reason:String`。除 `player_break_result` 的原因外，还包括父方块挖掘失败时的 `blocked` 和保留最低耐久度时的 `tool_reserve`。

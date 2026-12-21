@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 5u
-#define CALCITE_V1_ABI_VERSION 0x10005u
-#define CALCITE_V1_FN_COUNT 230u
+#define CALCITE_V1_ABI_MINOR 6u
+#define CALCITE_V1_ABI_VERSION 0x10006u
+#define CALCITE_V1_FN_COUNT 232u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1363,6 +1363,8 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_raw_seed)(void* host, uint64_t ctx, int64_t* out);
     int32_t (*brain_sensor_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
     int32_t (*brain_behavior_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+    int32_t (*break_blocks_as_player)(void* host, uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
+    int32_t (*break_batch_result)(void* host, uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2328,6 +2330,17 @@ CALCITE_V1_IMPORT("brain_sensor_edit") int32_t calcite_v1_brain_sensor_edit(uint
  * destination has no effect on that Brain. Goal-driven types are unsupported. (ID 229)
  */
 CALCITE_V1_IMPORT("brain_behavior_edit") int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+/* Queue 1 to 1024 distinct blocks in order after a direct survival harvest. Subscribe to
+ * `player_mined`. The server validates the entire list before queuing it, then checks each target
+ * again as it runs. A failed parent blocks its descendants. Poll `break_batch_result` instead of
+ * waiting for `player_break_result`. (ID 230)
+ */
+CALCITE_V1_IMPORT("break_blocks_as_player") int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
+/* Starting next tick, read up to 64 settled results in order. Advance by the number returned until
+ * you reach the total `count`. Finished tickets last 200 ticks. Unknown, expired or foreign
+ * tickets and tickets from before reload return `not_found`. (ID 231)
+ */
+CALCITE_V1_IMPORT("break_batch_result") int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

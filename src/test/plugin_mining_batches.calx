@@ -1,0 +1,367 @@
+// Two players submit a batch in the same packet phase. Match the completed
+// prefixes to committed harvests, both clients' block updates and tool wear.
+module test.plugin_mining_batches
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate, ServerboundPlayerAction}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const QUARRY: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, World}
+import calcite.attrs.{on, plugin, task}
+import calcite.kit.{BreakTarget, Event, TaskOn, TickCtx, poll_breaks, queue_breaks, schedule, to_bytes}
+import std.nbt.{Tag}
+
+// There is no player_break_result listener. Both tasks use the same ticket.
+@plugin(id: "quarry", api: "1.6")
+pub struct Quarry {
+    guard: Guard
+    mined: Mined
+    prefix: Prefix
+    finished: Finished
+}
+
+@on("player_break_check")
+pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos == [1, -60, -1] { try ctx.event_cancel(true) }
+}
+
+fn plan(x: i32, z: i32, state: u32) -> List<BreakTarget> {
+    var targets = List<BreakTarget>()
+    if z == 1 {
+        for dx in (-2)..2 {
+            for y in (-60)..(-56) {
+                for dz in 1..3 {
+                    if dx == 0 and y == -60 and dz == 1 { continue }
+                    targets.push(BreakTarget { pos: BlockPos { x: x + dx, y: y, z: dz }, expected: state })
+                }
+            }
+        }
+    } else if x == 0 {
+        // A veto, a replacement and a successful branch. Each child touches
+        // its parent only at a corner, except the grandchild of the veto.
+        for (tx, ty, tz, parent) in [(1, -60, -1, 0), (2, -59, -2, 1), (2, -58, -2, 2),
+            (-1, -60, -1, 0), (-2, -59, -2, 4), (0, -60, -2, 0), (1, -59, -3, 6)] {
+            targets.push(BreakTarget { pos: BlockPos { x: tx, y: ty, z: tz }, expected: state, parent: u32.wrap(parent) })
+        }
+    } else {
+        for dx in 0..2 {
+            targets.push(BreakTarget { pos: BlockPos { x: x + dx, y: -60, z: -2 }, expected: state })
+        }
+    }
+    return targets
+}
+
+@on("player_mined")
+pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
+    let actor = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Long(raw) = e.fields["world"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Int(original) = e.fields["state"] else fail AbiError { code: -1 }
+    let Tag.Long(op) = e.fields["op"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let Tag.Byte(secondary) = e.fields["secondary"] else fail AbiError { code: -1 }
+    let world = World { raw: u64.wrap(raw) }
+    let here = BlockPos { x: pos[0], y: pos[1], z: pos[2] }
+    if (try ctx.block_get(world, here)) != 0 or origin <= 0 or op < origin or (secondary == 0) != (op == origin) {
+        fail AbiError { code: -1 }
+    }
+    if secondary != 0 {
+        try ctx.log(LOG_LEVEL_INFO, "extra {pos[0]} {pos[1]} {pos[2]}")
+        return
+    }
+    let targets = plan(pos[0], pos[2], u32.wrap(original))
+    if pos == [0, -60, 1] {
+        // Every malformed submission must leave the original harvest usable.
+        let err(short) = ctx.break_blocks_as_player(actor, world, origin, [0u8], 0) else fail AbiError { code: -1 }
+        let first = targets[0]
+        let err(dup) = queue_breaks(ctx, actor, world, origin, [first, first], 0) else fail AbiError { code: -1 }
+        var far = targets[4]
+        far.parent = 1
+        let err(gap) = queue_breaks(ctx, actor, world, origin, [first, far], 0) else fail AbiError { code: -1 }
+        let err(index) = queue_breaks(ctx, actor, world, origin, [far], 0) else fail AbiError { code: -1 }
+        let err(negative) = queue_breaks(ctx, actor, world, origin, [first], -1) else fail AbiError { code: -1 }
+        var mismatch = targets[1]
+        mismatch.expected = 0
+        let err(stale) = queue_breaks(ctx, actor, world, origin, [first, mismatch], 0) else fail AbiError { code: -1 }
+        if stale.code != STATUS_CONFLICT { fail stale }
+        for code in [short.code, dup.code, gap.code, index.code, negative.code] {
+            if code != STATUS_BAD_ARGUMENT { fail AbiError { code: code } }
+        }
+    }
+    let reserve = if pos[0] == 8 and pos[2] == -1 { 2 } else { 0 }
+    let ticket = try queue_breaks(ctx, actor, world, origin, targets, reserve)
+    let err(early) = poll_breaks(ctx, ticket) else fail AbiError { code: -1 }
+    if early.code != STATUS_NOT_FOUND { fail early }
+    var capture = e.fields.copy()
+    capture.insert(String("ticket"), Tag.Long(ticket))
+    let data = to_bytes(Tag.Compound(capture))
+    _ = try schedule(ctx, TaskOn.Global, 1, 0, Prefix.callback(), data)
+    _ = try schedule(ctx, TaskOn.Player(actor), 2, 0, Finished.callback(), data)
+    try ctx.log(LOG_LEVEL_INFO, "queued {pos[0]}")
+}
+
+fn verify<C: TickCtx>(ctx: C, captures: List<u8>, done: bool) -> String ! AbiError {
+    let e = match Event.read(0u32, captures) { ok(value) => value, err(_) => fail AbiError { code: -1 } }
+    let Tag.Long(ticket) = e.fields["ticket"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let targets = plan(pos[0], pos[2], 0)
+    let batch = try poll_breaks(ctx, ticket)
+    let n = batch.results.len()
+    let err(negative) = poll_breaks(ctx, ticket, -1) else fail AbiError { code: -1 }
+    let err(past) = poll_breaks(ctx, ticket, batch.count + 1) else fail AbiError { code: -1 }
+    if negative.code != STATUS_BAD_ARGUMENT or past.code != STATUS_BAD_ARGUMENT { fail AbiError { code: -1 } }
+    let tail = try poll_breaks(ctx, ticket, i32.wrap(n))
+    if tail.offset != i32.wrap(n) or not tail.results.is_empty() or tail.complete() != batch.complete() { fail AbiError { code: -1 } }
+    if n > 0 {
+        let last = try poll_breaks(ctx, ticket, i32.wrap(n - 1))
+        if last.results.len() != 1 or last.results[0] != batch.results[n - 1] { fail AbiError { code: -1 } }
+    }
+    if batch != (try poll_breaks(ctx, ticket)) or batch.origin != origin or batch.count != i32.wrap(targets.len()) or
+        batch.complete() != (n == targets.len()) or (done and not batch.complete()) { fail AbiError { code: -1 } }
+    var previous = origin
+    for i in 0..n {
+        let row = batch.results[i].copy()
+        let reason = if pos[2] == 1 { "mined" } else if pos[0] == 0 {
+            ["denied", "blocked", "blocked", "stale", "blocked", "mined", "mined"][i]
+        } else { ["mined", "tool_reserve"][i] }
+        if row.pos != targets[i].pos or row.reason != reason { fail AbiError { code: -1 } }
+        if reason == "mined" or reason == "denied" {
+            if row.op <= previous { fail AbiError { code: -1 } }
+            previous = row.op
+        } else if row.op != 0 { fail AbiError { code: -1 } }
+    }
+    return "{pos[0]} {n}"
+}
+
+@task
+pub fn prefix(ctx: GlobalCtx, captures: List<u8>) ! AbiError {
+    let report = try verify(ctx, captures, false)
+    try ctx.log(LOG_LEVEL_INFO, "prefix {report}")
+}
+
+@task
+pub fn finished(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let report = try verify(ctx, captures, true)
+    try ctx.log(LOG_LEVEL_INFO, "finished {report}")
+}
+"#
+
+fn started(dir: String, runtime: String) -> Rig {
+    let vanilla = load_vanilla_data()
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("quarry")] }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server_on(vanilla, Link.live(net), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn air_updates(rig: Rig, at: usize) -> List<String> {
+    var out = List<String>()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in 0..raw.len() {
+        let (id, body) = raw[i].copy()
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body)
+        if name == "block_update" {
+            let u = ClientboundBlockUpdate.read(mut r)!
+            if u.state == 0 { out.push("{u.pos.x} {u.pos.y} {u.pos.z}") }
+        } else if name == "section_blocks_update" {
+            let u = ClientboundSectionBlocksUpdate.read(mut r)!
+            let sx = i32.wrap(u.section >> 42)
+            let sy = i32.wrap((u.section << 44) >> 44)
+            let sz = i32.wrap((u.section << 22) >> 42)
+            for k in 0..u.blocks.len() {
+                let b = u.blocks[k]
+                if (b >> 12) != 0 { continue }
+                let place = i32.wrap(b & 4095)
+                let x = sx * 16 + ((place >> 8) & 15)
+                let y = sy * 16 + (place & 15)
+                let z = sz * 16 + ((place >> 4) & 15)
+                out.push("{x} {y} {z}")
+            }
+        }
+    }
+    return out
+}
+
+fn notices(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { panic("fault in {f.plugin}") }
+            if let Notice.MiningBlocked(id) = n { panic("blocked plugin {id}") }
+        }
+    }
+    return lines
+}
+
+fn roots(rig: mut Rig, p: usize, q: usize, z: i32, seq: i32) {
+    rig.tick_n(3)
+    _ = notices(mut rig)
+    for at in [p, q] { rig.clients[at].play_bytes = some(List<(i32, List<u8>)>()) }
+    for (at, x) in [(p, 0), (q, 8)] {
+        let pos = BlockPos { x: x, y: -60, z: z }
+        rig.send(at, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: seq }, State.Play))
+    }
+    rig.tick()
+    let lines = notices(mut rig)
+    assert(lines.len() == 2 and lines.contains("queued 0") and lines.contains("queued 8"), "direct breaks: {lines}")
+}
+
+fn check_wear(rig: mut Rig, name: str, damage: i32) {
+    let result = answer(mut rig, "execute if items entity {name} weapon.mainhand minecraft:diamond_pickaxe[minecraft:damage={damage}]")
+    assert(result.contains("Test passed"), "{name}: expected {damage} wear, got {result}")
+}
+
+fn pair(rig: mut Rig, p: usize, q: usize) {
+    rig.console("fill -2 -60 1 1 -57 2 diamond_ore")
+    rig.console("fill 6 -60 1 9 -57 2 diamond_ore")
+    rig.console("item replace entity @a weapon.mainhand with diamond_pickaxe")
+    roots(mut rig, p, q, 1, 10)
+
+    rig.tick()
+    let first = notices(mut rig)
+    let left = first.contains("prefix 0 31") and first.contains("prefix 8 1")
+    let right = first.contains("prefix 8 31") and first.contains("prefix 0 1")
+    assert(first.len() == 34 and (left or right), "32 extra harvests and two prefixes: {first}")
+    rig.tick()
+    let second = notices(mut rig)
+    assert(second.len() == 32 and second.contains("finished 0 31") and second.contains("finished 8 31"), "last 30 and two tickets: {second}")
+    rig.tick()
+    assert(notices(mut rig).is_empty(), "completed batches ran again")
+
+    for at in [p, q] {
+        let air = air_updates(rig, at)
+        assert(air.len() == 64, "client {at}: {air}")
+        for base in [0, 8] {
+            for dx in (-2)..2 {
+                for y in (-60)..(-56) {
+                    for z in 1..3 {
+                        let place = "{base + dx} {y} {z}"
+                        assert(air.contains(place), "client {at} missed {place}")
+                        if dx == 0 and y == -60 and z == 1 { continue }
+                        let row = "extra {place}"
+                        assert(first.contains(row) or second.contains(row), "missing harvest at {place}")
+                    }
+                }
+            }
+        }
+    }
+    check_wear(mut rig, "Steve", 32)
+    check_wear(mut rig, "Alex", 32)
+}
+
+fn branches(rig: mut Rig, p: usize, q: usize) {
+    rig.console("fill -2 -60 -3 2 -58 -1 diamond_ore")
+    rig.console("fill 8 -60 -2 9 -60 -1 diamond_ore")
+    rig.console("item replace entity Steve weapon.mainhand with diamond_pickaxe")
+    // Four uses remain. The direct break and one extra leave two in reserve.
+    rig.console("item replace entity Alex weapon.mainhand with diamond_pickaxe[minecraft:damage=1557]")
+    roots(mut rig, p, q, -1, 11)
+    rig.console("setblock -1 -60 -1 gold_ore")
+    rig.tick()
+    let lines = notices(mut rig)
+    assert(lines.len() == 5 and lines.contains("prefix 0 7") and lines.contains("prefix 8 2") and
+        lines.contains("extra 0 -60 -2") and lines.contains("extra 1 -59 -3") and lines.contains("extra 8 -60 -2"), "branch harvests: {lines}")
+    rig.tick()
+    let done = notices(mut rig)
+    assert(done.len() == 2 and done.contains("finished 0 7") and done.contains("finished 8 2"), "finished: {done}")
+    for at in [p, q] {
+        let air = air_updates(rig, at)
+        assert(air.len() == 5, "client {at}: {air}")
+        for pos in ["0 -60 -1", "8 -60 -1", "0 -60 -2", "1 -59 -3", "8 -60 -2"] {
+            assert(air.contains(pos), "client {at} missed {pos}")
+        }
+    }
+    for pos in ["1 -60 -1", "2 -59 -2", "2 -58 -2", "-2 -59 -2", "9 -60 -2"] {
+        assert(answer(mut rig, "execute if block {pos} diamond_ore").contains("Test passed"), "consumed {pos}")
+    }
+    assert(answer(mut rig, "execute if block -1 -60 -1 gold_ore").contains("Test passed"), "mined the replacement")
+    check_wear(mut rig, "Steve", 3)
+    check_wear(mut rig, "Alex", 1559)
+}
+
+fn exercise(dir: String, runtime: String) {
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\"]\n")!
+    var rig = started(dir, runtime)
+    let p = rig.join("Steve")
+    let q = rig.join("Alex")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival @a")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Alex 8.5 -60 0.5")
+    rig.accept_pending(p)
+    rig.accept_pending(q)
+    for name in ["Steve", "Alex"] {
+        rig.console("attribute {name} minecraft:block_break_speed base set 1024")
+    }
+    pair(mut rig, p, q)
+    branches(mut rig, p, q)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MINING_BATCHES_DIR") {
+        let runtime = variable("CALCITE_MINING_BATCHES_RUNTIME")!
+        let workers = case_workers()
+        set_workers(workers)
+        exercise(dir, runtime.copy())
+        println("{runtime} batched mining, branch results and wear, {workers} workers")
+        return
+    }
+    let prebuilt = variable("CALCITE_MINING_BATCHES_FIXTURES")
+    let publish = "CALCITE_BUILD_MINING_BATCHES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["quarry"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "quarry", String(QUARRY), "\"events\", \"mine_as_player\", \"protect_mining\"", runtime == "wasm", "1.6"), "building quarry needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for workers in [1, 4] {
+                let child = Command.new(current_exe()).arg("plugin_mining_batches").env("CALCITE_MINING_BATCHES_DIR", dir.copy()).env("CALCITE_MINING_BATCHES_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+                assert(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

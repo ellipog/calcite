@@ -505,6 +505,47 @@ pub struct MineRequest {
     pub expected: u32
     pub origin: i64
     pub request: i64
+    pub batch: i64 = 0
+    pub count: usize = 0
+    pub parent: usize = 0
+    pub reserve: i32 = 0
+}
+
+// Keep receipts with the plugin instance. No other plugin, including a replacement
+// with the same name, can read them. Only accepted calls create a receipt.
+struct MineBatch {
+    origin: i64
+    count: usize
+    results: List<(BlockPos, i64, String)> = []
+}
+
+pub enum MineUpdate {
+    Start(i64, usize)
+    Ready(usize, usize)
+    Append(BlockPos, i64, String)
+    Forget
+    Clear
+}
+
+// A Wasm plugin should be able to decode a page within its normal callback budget.
+fn batch_bytes(batch: MineBatch, offset: i32) -> List<u8> ! i32 {
+    if offset < 0 or usize.wrap(offset) > batch.count { fail STATUS_BAD_ARGUMENT }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("origin"), Tag.Long(batch.origin))
+    fields.insert(String("count"), Tag.Int(i32.wrap(batch.count)))
+    fields.insert(String("offset"), Tag.Int(offset))
+    var results = List<Tag>()
+    let start = usize.wrap(offset).min(batch.results.len())
+    for i in start..(start + 64).min(batch.results.len()) {
+        let (pos, op, reason) = batch.results[i].copy()
+        var row = JavaHashMap<String, Tag>()
+        row.insert(String("pos"), Tag.IntArray([pos.x, pos.y, pos.z]))
+        row.insert(String("op"), Tag.Long(op))
+        row.insert(String("reason"), Tag.Str(reason))
+        results.push(Tag.Compound(row))
+    }
+    fields.insert(String("results"), Tag.List(results))
+    return try frame_event(fields)
 }
 
 // The effect bytes a block a call sets keeps until the server sets it.
@@ -1000,6 +1041,7 @@ pub struct Effects {
     pub blocks: List<BlockWrite> = List<BlockWrite>()
     pub terrain_requests: List<TerrainRequest> = []
     pub mines: List<MineRequest> = []
+    pub batch_mines: List<MineRequest> = []
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -1305,6 +1347,7 @@ pub struct Bindings {
     pub pending_views: Set<i64> = Set<i64>()
     // Only the plugin owning this top-level call can spend its queue budget.
     pub mining: (String, usize)? = none
+    pub batch_mining: (String, usize, i64)? = none
     pub secondary_break: bool = false
     pub bans: BanFrame? = none
     pub world_borders: Shared<Map<u64, WorldBorderState>>? = none
@@ -1599,6 +1642,7 @@ impl Bindings {
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
     last_mine_request: i64 = 0
+    mine_batches: Map<i64, MineBatch> = Map<i64, MineBatch>()
     id: String = String()
     bindings: Bindings? = none
     storage: (u64, StorageFiles)? = none
@@ -4915,6 +4959,75 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    fn break_blocks_as_player(mut self, ctx: CtxToken, player: AbiHandle, world: AbiHandle, origin: i64, targets: List<u8>, reserve: i32, out: mut i64) -> i32 {
+        if origin <= 0 or targets.is_empty() or targets.len() > 1024 * 20 or targets.len() % 20 != 0 or reserve < 0 { return STATUS_BAD_ARGUMENT }
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if p.info.world != world.raw { return STATUS_OUT_OF_REGION }
+        if p.mining_origin != origin { return STATUS_CONFLICT }
+        let count = targets.len() / 20
+        var requests = List<MineRequest>()
+        var seen = Set<(i32, i32, i32)>()
+        for i in 0..count {
+            let at = i * 20
+            let pos = BlockPos { x: i32_le(targets, at), y: i32_le(targets, at + 4), z: i32_le(targets, at + 8) }
+            let parent = usize(u32_le(targets, at + 16))
+            let key = (pos.x, pos.y, pos.z)
+            if parent > i or seen.contains(key) { return STATUS_BAD_ARGUMENT }
+            seen.insert(key)
+            if parent > 0 {
+                let from = requests[parent - 1].pos
+                if (i64(pos.x) - i64(from.x)).abs() > 1 or (i64(pos.y) - i64(from.y)).abs() > 1 or (i64(pos.z) - i64(from.z)).abs() > 1 {
+                    return STATUS_BAD_ARGUMENT
+                }
+            }
+            requests.push(MineRequest {
+                player: player.raw, world: world.raw, pos: pos, expected: u32_le(targets, at + 12),
+                origin: origin, request: i64.wrap(i), count: count, parent: parent, reserve: reserve,
+            })
+        }
+        for req in requests {
+            var state = 0u32
+            let status = self.block_get(ctx, world, req.pos, mut state)
+            if status != STATUS_OK { return status }
+            if state != req.expected { return STATUS_CONFLICT }
+        }
+        var s = unsafe { state_at(self.state) }
+        var capacity: (usize, i64)? = none
+        if let b = s.value.bindings {
+            if let (owner, left, serial) = b.batch_mining {
+                if owner == s.value.id and b.region_player == player.raw and not b.lent and not b.serving and b.subject == none and b.mob == none { capacity = some((left, serial)) }
+            }
+        }
+        let (left, serial) = capacity else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        if e.value.batch_mines.len() + count > left or not s.value.reserve(count * 96) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = serial + i64.wrap(e.value.batch_mines.len())
+        for i in 0..count { requests[i].batch = out }
+        e.value.batch_mines.extend(requests)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn break_batch_result(mut self, ctx: CtxToken, ticket: i64, offset: i32, out: mut List<u8>) -> i32 {
+        if ticket <= 0 { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_NOT_FOUND
+        if let found = s.value.mine_batches.find(ticket) {
+            match batch_bytes(found, offset) {
+                ok(bytes) => {
+                    out = bytes
+                    status = STATUS_OK
+                },
+                err(e) => status = e,
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     // Region calls read blocks in their own region, from the level as it is while the call runs:
     // a `mob_ai` call its mob's, another its world's (CAL-1832, CAL-2200). Not what the call set,
     // which waits until it returns. A chunk that isn't full reads as `not_found`.
@@ -7296,6 +7409,26 @@ pub struct HostBox {
 }
 
 impl HostBox {
+    pub fn update_batch(mut self, ticket: i64, update: own MineUpdate) -> bool {
+        match update {
+            MineUpdate.Start(origin, count) => {
+                self.state.value.mine_batches.insert(ticket, MineBatch { origin: origin, count: count })
+            },
+            MineUpdate.Ready(index, parent) => {
+                let batch = self.state.value.mine_batches.find(ticket) else return false
+                return batch.results.len() == index and (parent == 0 or batch.results[parent - 1].2 == "mined")
+            },
+            MineUpdate.Append(pos, op, reason) => {
+                var batch = self.state.value.mine_batches.remove(ticket) else return false
+                batch.results.push((pos, op, reason))
+                self.state.value.mine_batches.insert(ticket, batch)
+            },
+            MineUpdate.Forget => { _ = self.state.value.mine_batches.remove(ticket) },
+            MineUpdate.Clear => self.state.value.mine_batches.clear(),
+        }
+        return true
+    }
+
     pub fn state_addr(self) -> u64 {
         return self.ctx.value.state
     }
