@@ -172,6 +172,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `protect_mining` | 22 | no | Veto player mining before a block is removed. Requires an explicit operator grant, even for trusted plugins. |
 | `action_audit` | 23 | no | Inspect block entity and inventory data in action records and veto mining before simulation. Even trusted plugins need an explicit grant. |
 | `udp_listen` | 24 | no | Listen for live UDP datagrams and reply to recent peers. Even trusted plugins need an explicit grant. |
+| `mine_from_origin` | 25 | no | Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest. Requires explicit operator grants for both `mine_as_player` and `mine_from_origin`, even for trusted plugins. |
 
 ### Imports by capability
 

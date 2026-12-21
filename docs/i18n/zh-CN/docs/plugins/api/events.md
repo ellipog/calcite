@@ -903,6 +903,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `op` | `i64` | 否 | 此次破坏尝试的操作编号。若在破坏检查前被拒绝，则为零。 |
 | `pos` | `block_pos` | 否 | 请求挖掘的方块。 |
 | `reason` | `str` | 否 | 成功时为 `mined`。否则为 `denied`、`offline`、`interrupted`、`wrong_world`、`wrong_region`、`out_of_reach`、`unloaded`、`stale`、`tool_changed` 或 `not_harvestable`。 |
+| `check_failed` | `bool` | 否 | 仅当必需的采掘检查失败或无法运行时为真。原因仍为 `denied`。仅主动拒绝不会设置此字段。 可选。 |
 
 ## virtual_menu
 

@@ -172,6 +172,7 @@ En plugin ber om rettigheter i `plugin.toml`. Noen innvilges automatisk. Resten 
 | `protect_mining` | 22 | nei | Stopp spillerens utvinning før blokken fjernes. Operatøren må gi denne rettigheten eksplisitt, også til klarerte pluginer. |
 | `action_audit` | 23 | nei | Les data om blokkenheter og inventar i handlingslogger og stans utvinning før simulering. Også klarerte pluginer må få eksplisitt tillatelse. |
 | `udp_listen` | 24 | nei | Motta UDP-datagrammer i sanntid og svare nylige avsendere. Også betrodde programtillegg må ha uttrykkelig tillatelse. |
+| `mine_from_origin` | 25 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken. Operatøren må gi både `mine_as_player` og `mine_from_origin` uttrykkelig, også til betrodde programtillegg. |
 
 ### Importer etter rettighet {#imports-by-capability}
 

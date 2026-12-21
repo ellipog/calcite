@@ -282,6 +282,10 @@ Since API 1.4, set `instant_xp` on each `player_mined` call to deliver its queue
 
 Wait for a successful survival harvest with `secondary = false`. Call `try_break_as_player(player, world, pos, expected, origin)` in the region with the target’s exact block state and the original operation number. Only the latest direct harvest can authorize requests, for up to 200 ticks. Choose the targets and pace in your plugin. The server rechecks the player, world, region, reach, block and tool on a later tick.
 
+Normal reach still applies when the player moves. To finish a group outside that reach, request `mine_as_player` and `mine_from_origin` alongside `events` in an API 1.6 manifest. Even for a trusted plugin, the operator must explicitly grant both mining capabilities in `plugins/capabilities.toml`. The server also accepts targets up to 16 blocks from the original block, measured between centers in three dimensions. Additional breaks never move the center or extend the 200 ticks. Teleporting interrupts the series. Loading, region, tool and protection checks still apply.
+
+In API 1.6, a `player_break_result` with `reason = "denied"` and `check_failed = true` means a required `player_break_check` or `block_break_check` handler failed or could not run. An ordinary veto alone leaves the field absent. A skipped observer cannot set it. The field does not identify a specific budget.
+
 Send the request from the direct event, a region command or a scheduled task for that player. A broken tool, an expired origin or a changed target can return `STATUS_CONFLICT` immediately. A target that changes after queuing gives `stale`. The server queues up to 256 requests and processes up to 16 per tick.
 
 Keep the returned request number. Only the requesting plugin receives the result. Count a harvest only when `reason` is `mined`. A requested break carries its own `op` and the same `origin`. Ignore events with `secondary = true` when starting a series. Discard outstanding IDs on reload or disable. If you run out of callback budget, you can miss a result. Never assume a missing result means the block is still there.

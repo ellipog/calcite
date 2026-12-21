@@ -172,6 +172,7 @@ El plugin solicita capacidades en `plugin.toml`. Las que se conceden al solicita
 | `protect_mining` | 22 | no | Veta la extracción antes de retirar el bloque. Requiere permiso explícito del operador, incluso para los plugins de confianza. |
 | `action_audit` | 23 | no | Consultar datos de entidades de bloque e inventarios en los registros de acciones y vetar la minería antes de simularla. Incluso los plugins de confianza requieren una concesión explícita. |
 | `udp_listen` | 24 | no | Recibir datagramas UDP en vivo y responder a remitentes recientes. Incluso los plugins de confianza necesitan permiso explícito. |
+| `mine_from_origin` | 25 | no | Permite que `try_break_as_player` alcance bloques fuera del alcance normal a un máximo de 16 bloques de la extracción original. El operador debe conceder explícitamente `mine_as_player` y `mine_from_origin`, incluso a plugins de confianza. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 

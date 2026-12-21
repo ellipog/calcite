@@ -903,6 +903,7 @@ Resultatet av `try_break_as_player`. Bare pluginen som sendte forespørselen, f�
 | `op` | `i64` | nei | Operasjonsnummeret for forsøket, eller null hvis forsøket ble avvist før kontrollen. |
 | `pos` | `block_pos` | nei | Blokken forespørselen gjelder. |
 | `reason` | `str` | nei | `mined` ved suksess. Ellers `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` eller `not_harvestable`. |
+| `check_failed` | `bool` | nei | Sann bare hvis en obligatorisk gruvekontroll feilet eller ikke kunne kjøres. Årsaken er fortsatt `denied`. Et veto alene setter ikke dette feltet. Valgfritt. |
 
 ## virtual_menu
 

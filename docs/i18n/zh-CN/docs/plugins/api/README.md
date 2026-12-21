@@ -172,6 +172,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `protect_mining` | 22 | 否 | 在移除方块前否决玩家的挖掘。即使是受信任的插件，也需要管理员显式授予此能力。 |
 | `action_audit` | 23 | 否 | 读取操作记录中的方块实体和物品栏数据，并在模拟前否决挖掘。即使是受信任的插件也需要显式授权。 |
 | `udp_listen` | 24 | 否 | 实时接收 UDP 数据报并回复近期的发送方。即使是受信任的插件也需要明确授权。 |
+| `mine_from_origin` | 25 | 否 | 允许 `try_break_as_player` 在正常触及范围外开采距最初采掘位置不超过 16 格的方块。即使是受信任的插件，管理员也必须显式授予 `mine_as_player` 和 `mine_from_origin`。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 
