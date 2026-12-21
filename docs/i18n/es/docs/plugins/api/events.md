@@ -558,6 +558,8 @@ Un pistón va a extenderse o retraerse.
 | `pos` | `block_pos` | no | El pistón. |
 | `extending` | `bool` | no | Si el pistón se extiende. |
 | `blocks` | `list:block_pos` | no | Los bloques que mueve el pistón. |
+| `destroyed` | `list:block_pos` | no | Los bloques que rompe. Desde 1.5. |
+| `affected` | `list:block_pos` | no | Cada posición que cambiaría el movimiento, una sola vez: el pistón, su cabeza, las posiciones de origen y destino de los bloques movidos, los bloques rotos y dónde la retracción de un pistón pegajoso detiene un bloque que aún se mueve. Desde 1.5. |
 
 ## weather_change
 
@@ -939,3 +941,17 @@ Cuando la recogida de un objeto del suelo cambia el inventario del jugador, aunq
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `record` | `nbt` | no | Registro inmutable de la acción. La guía de eventos describe sus campos. |
+
+## world_restore_result
+
+El resultado de `world_restore`. Solo lo recibe el plugin que lo solicitó si sigue activo. Requiere `action_audit`. Un conflicto no cambia nada.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número de solicitud. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `record` | `nbt` | no | El resultado, la `key` del plan y los conflictos, si los hay. La guía de mundos y bloques describe sus campos. |

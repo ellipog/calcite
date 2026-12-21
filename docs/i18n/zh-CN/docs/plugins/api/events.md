@@ -558,6 +558,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 活塞。 |
 | `extending` | `bool` | 否 | 活塞是否伸出。 |
 | `blocks` | `list:block_pos` | 否 | 活塞移动的方块。 |
+| `destroyed` | `list:block_pos` | 否 | 活塞破坏的方块。自 1.5 起。 |
+| `affected` | `list:block_pos` | 否 | 此次移动会改变的每个位置，各列一次：活塞、活塞头、被移动方块的原位置和新位置、被破坏的方块，以及粘性活塞收回时让仍在移动的方块停下的位置。自 1.5 起。 |
 
 ## weather_change
 
@@ -939,3 +941,17 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `record` | `nbt` | 否 | 不可修改的操作记录。字段说明见事件指南。 |
+
+## world_restore_result
+
+`world_restore` 的结果。仅发送给提出请求且仍启用的插件。需要 `action_audit`。发生冲突时不做任何更改。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | 请求编号。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `record` | `nbt` | 否 | 结果、计划中的 `key` 以及所有冲突。字段说明见世界与方块指南。 |

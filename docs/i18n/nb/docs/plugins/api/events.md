@@ -558,6 +558,8 @@ Et stempel skal skyves ut eller trekkes inn.
 | `pos` | `block_pos` | nei | Stempelet. |
 | `extending` | `bool` | nei | Om stempelet skyves ut. |
 | `blocks` | `list:block_pos` | nei | Blokkene det flytter. |
+| `destroyed` | `list:block_pos` | nei | Blokkene det knuser. Fra 1.5. |
+| `affected` | `list:block_pos` | nei | Hver posisjon flyttingen ville endre, én gang hver: stempelet, stempelhodet, de flyttede blokkenes gamle og nye posisjoner, blokkene som knuses, og der et klebrig stempel som trekkes inn, stopper en blokk som fortsatt beveger seg. Fra 1.5. |
 
 ## weather_change
 
@@ -939,3 +941,17 @@ Etter at en spiller plukker opp gjenstander og inventaret endres, også ved delv
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+
+## world_restore_result
+
+Resultatet av `world_restore`. Bare pluginen som sendte forespørselen, får resultatet, og bare hvis den fortsatt er aktiv. Krever `action_audit`. En konflikt endrer ingenting.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Forespørselsnummeret. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `record` | `nbt` | nei | Utfallet, planens `key` og eventuelle konflikter. Feltene er beskrevet i veiledningen for verdener og blokker. |

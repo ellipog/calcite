@@ -1871,4 +1871,12 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
     return t->brain_behavior_edit(t->host, ctx, target_ptr, target_len, activity_ptr, activity_len, behavior_ptr, behavior_len, occurrence, order);
 }
 
+int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 230u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_restore) + sizeof(t->world_restore) || t->world_restore == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_restore(t->host, ctx, world, plan_ptr, plan_len, out);
+}
+
 #endif
