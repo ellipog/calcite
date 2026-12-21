@@ -9010,6 +9010,11 @@ pub struct Network {
     // and what killed them, none where they tear down, in the order broken, done once no owner's
     // turn runs, `split_creakings_done` (CAL-2624).
     split_creakings: List<(usize, (i64, i64), Damage?)> = List<(usize, (i64, i64), Damage?)>()
+    // The end crystals broken in an owner's turn while another owner held their level's dragon, by
+    // level, the dragon's UUID, whether the dragon was healed by the crystal and the player to
+    // blame as it broke, and the crystal, in the order broken, heard once no owner's turn runs,
+    // `split_crystals_done` (CAL-2625).
+    split_crystals: List<(usize, (i64, i64), bool, Follower?, CrystalGone)> = List<(usize, (i64, i64), bool, Follower?, CrystalGone)>()
     // Whether, replaying, the entity chunks come from the log, as the recording opened its
     // `entities` folders (CAL-148).
     entities_logged: bool = false
@@ -20122,6 +20127,9 @@ impl Network {
             // The creakings of hearts broken in an owner's turn that another owner held, now no
             // owner's turn runs (CAL-2624).
             self.split_creakings_done()
+            // The dragons that end crystals broken in another owner's turn had, now they hear of
+            // them (CAL-2625).
+            self.split_crystals_done()
             self.refresh_listeners(d)
             self.profiler.add_dim_phase_since(d, PHASE_ENTITIES, p_ent_0)
             // What hoppers reach of the level's entities, given it as its block entities tick and
@@ -72307,7 +72315,9 @@ impl Network {
     // `abortRespawnSequence`; any other has the fight count its spikes' crystals,
     // `updateCrystalCount`, its next count 100 ticks on (CAL-1138), and its dragon, where that's
     // in the level, hear of it, `EnderDragon.onCrystalDestroyed`, `dragon_hears_crystal`, with the
-    // fight back in its level.
+    // fight back in its level. Another owner's dragon, while an owner's turn runs, which only its
+    // owner changes, hears of it once no owner's turn runs, with whether it was healed by the
+    // crystal and the player to blame as it broke, `split_crystals` (CAL-2625).
     fn crystal_destroyed(mut self, d: usize, g: CrystalGone) {
         if g.explodes {
             self.crystal_explodes(d, g)
@@ -72321,6 +72331,7 @@ impl Network {
             }
         }
         var dragon: i32? = none
+        var held: ((i64, i64), bool)? = none
         if fight.respawn_stage != none and theirs {
             self.abort_respawn(d, mut fight)
             // What the exit portal made active broke drops as it's broken, among what's heard.
@@ -72331,25 +72342,112 @@ impl Network {
             if let u = fight.dragon {
                 let es = self.take_entities(d)
                 dragon = es.list.id_with_uuid((u.most, u.least))
+                if let id = dragon {
+                    if es.list.remote_entity(id) {
+                        held = some(((u.most, u.least), es.list.is_mob(id) and es.list.mob(id).dragon_crystal_nearest(g.id)))
+                        dragon = none
+                    }
+                }
                 self.put_entities(d, es)
             }
         }
         self.world.dims[d].fight = some(fight)
-        if let id = dragon {
-            self.dragon_hears_crystal(d, id, g)
+        if let (u, nearest) = held {
+            let shared = self.levels[d].shared_env() else return
+            let Env { facts: f, .. } = shared.value
+            let player = self.crystal_player(d, f, g)
+            self.split_crystals.push((d, u, nearest, player, g.copy()))
+        } else if let id = dragon {
+            self.dragon_hears_crystal(d, id, g, none)
+        }
+    }
+
+    // The end crystals broken in an owner's turn while another owner held their level's dragon,
+    // `split_crystals`, heard by the dragon in the order they broke, after the turns, each with
+    // whether it was healed by the crystal, `nearestCrystal`, and the player to blame as it broke,
+    // since the turns after may tick the dragon before it hears, and have it pick another crystal
+    // to be healed by, or move or kill that player, where a single owner's run has it hear first.
+    // Where its own owner's turn ticks it first, it ticks as though the crystal stood (CAL-2653).
+    // Each dragon is found again by its UUID, so one gone by now hears nothing; and what its hurt
+    // posted is heard now, as a single owner's run hears it before the block entities tick
+    // (CAL-2625).
+    fn split_crystals_done(mut self) {
+        if self.split_crystals.is_empty() {
+            return
+        }
+        let waiting = self.split_crystals.copy()
+        self.split_crystals.clear()
+        var levels = List<usize>()
+        for (d, u, nearest, player, g) in waiting {
+            var dragon: i32? = none
+            if let cx_eb_2625 = self.entities[d] {
+                let es = cx_eb_2625.value else panic("empty es")
+                dragon = es.list.id_with_uuid(u)
+            }
+            if let id = dragon {
+                self.dragon_hears_crystal(d, id, g, some((nearest, player.copy())))
+                if not levels.any(|at| at == d) {
+                    levels.push(d)
+                }
+            }
+        }
+        for d in levels {
+            self.hear_entities(d)
         }
     }
 
     // `EnderDragon.onCrystalDestroyed` of the ender dragon `dragon` of the level `d`, told the end
-    // crystal `g` is broken (CAL-167): the player to blame, where a player caused what broke it,
-    // else the nearest of the level's players it could see as an enemy to the crystal's block, as
-    // `getNearestPlayer` finds them for `forCombat` with no one looking, so none in peaceful and
-    // from any way off; where it's the crystal the dragon's healed by, `nearestCrystal`, its head
-    // hurt by 10 with the crystal's explosion, `explosion(crystal, player)`, through its part, as
-    // `hurt` does; then its phase told, `dragon_crystal_gone`.
-    fn dragon_hears_crystal(mut self, d: usize, dragon: i32, g: CrystalGone) {
-        let shared = self.levels[d].shared_env() else return
-        let Env { facts: f, .. } = shared.value
+    // crystal `g` is broken (CAL-167): the player to blame, `crystal_player`; where it's the
+    // crystal the dragon's healed by, `nearestCrystal`, its head hurt by 10 with the crystal's
+    // explosion, `explosion(crystal, player)`, through its part, as `hurt` does; then its phase
+    // told, `dragon_crystal_gone`. Where `heard` is some, it has whether the dragon was healed by
+    // the crystal and the player to blame as it broke (CAL-2625).
+    fn dragon_hears_crystal(mut self, d: usize, dragon: i32, g: CrystalGone, heard: (bool, Follower?)?) {
+        var nearest: bool? = none
+        var player: Follower? = none
+        if let (healed, by) = heard {
+            nearest = some(healed)
+            player = by.copy()
+        } else {
+            let shared = self.levels[d].shared_env() else return
+            let Env { facts: f, .. } = shared.value
+            player = self.crystal_player(d, f, g)
+        }
+        var es = self.take_entities(d)
+        if nearest == none {
+            if let lent = es.list.lend_mob(dragon) {
+                nearest = some(lent.dragon_crystal_nearest(g.id))
+                es.list.give_back_mob(lent)
+            }
+        }
+        let types = match self.living_facts {
+            some(lf) => some(lf.damage.copy()),
+            none => none,
+        }
+        if nearest ?? false {
+            if let t = types {
+                var source = Damage { kind: t.id("explosion"), direct: g.id, at: some(g.at) }
+                if let p = player {
+                    source = Damage { kind: t.id("player_explosion"), cause: p.id, direct: g.id, at: some(g.at), player: p.uuid, creative: p.creative }
+                }
+                let (back, _, _) = self.shoot_mob(es, d, dragon, source, 10.0f32, none, none, false, false, some(DRAGON_HEAD))
+                es = back
+            }
+        }
+        if let lent = es.list.lend_mob(dragon) {
+            var m = lent
+            m.dragon_crystal_gone(self.levels[d], self.world.dims[d].min_y, player)
+            es.list.give_back_mob(m)
+        }
+        self.put_entities(d, es)
+    }
+
+    // The player an ender dragon of the level `d` blames for the end crystal `g` broken,
+    // `EnderDragon.onCrystalDestroyed` (CAL-167): the player who caused what broke it, where a
+    // player did, else the nearest of the level's players it could see as an enemy to the
+    // crystal's block, as `getNearestPlayer` finds them for `forCombat` with no one looking, so
+    // none in peaceful and from any way off.
+    fn crystal_player(mut self, d: usize, f: Facts, g: CrystalGone) -> Follower? {
         let (x, y, z) = g.at
         let bx = f64(i32.saturate(x.floor()))
         let by = f64(i32.saturate(y.floor()))
@@ -72387,31 +72485,63 @@ impl Network {
                 }
             }
         }
+        return player
+    }
+
+    /// For tests (CAL-2625): the ender dragon `id` of the level `d` healed by the end crystal
+    /// `crystal`, its `nearestCrystal`, or by none.
+    pub fn heal_dragon_by(mut self, d: usize, id: i32, crystal: i32?) {
         var es = self.take_entities(d)
-        var nearest = false
-        if let lent = es.list.lend_mob(dragon) {
-            nearest = lent.dragon_crystal_nearest(g.id)
-            es.list.give_back_mob(lent)
+        var mob = es.list.lend_mob(id) else panic("no mob {id}")
+        var dr = mob.dragon.take() else panic("{id} isn't a dragon")
+        dr.nearest_crystal = crystal
+        mob.dragon = some(dr)
+        es.list.give_back_mob(mob)
+        self.put_entities(d, es)
+    }
+
+    /// For tests (CAL-2625): the ender dragon `id` of the level `d`'s phase, the entity ID of the
+    /// player it strafes and the end crystal it's healed by, none where it isn't there.
+    pub fn dragon_crystal_state(self, d: usize, id: i32) -> (i32, i32?, i32?)? {
+        let cx_eb = self.entities[d] else return none
+        let es = cx_eb.value else panic("empty es")
+        if not es.list.is_mob(id) {
+            return none
         }
-        let types = match self.living_facts {
-            some(lf) => some(lf.damage.copy()),
+        let dr = es.list.mob(id).dragon else return none
+        let target = match dr.strafe_target {
+            some(p) => some(p.id),
             none => none,
         }
-        if nearest {
-            if let t = types {
-                var source = Damage { kind: t.id("explosion"), direct: g.id, at: some(g.at) }
-                if let p = player {
-                    source = Damage { kind: t.id("player_explosion"), cause: p.id, direct: g.id, at: some(g.at), player: p.uuid, creative: p.creative }
-                }
-                let (back, _, _) = self.shoot_mob(es, d, dragon, source, 10.0f32, none, none, false, false, some(DRAGON_HEAD))
-                es = back
+        return some((dr.phase, target, dr.nearest_crystal))
+    }
+
+    /// For tests (CAL-2625): the end crystal `id` of the level `d` broken without its explosion in
+    /// the turn of the owner holding `turn_of`, by the player `by` where that's some, else by
+    /// nothing, as a hit breaks it, `hurtServer`: gone, then its fight told.
+    pub fn crystal_gone_in_turn(mut self, d: usize, id: i32, by: i32?, turn_of: i32) {
+        var source: Damage? = none
+        if let lf = self.living_facts {
+            source = some(Damage.of(lf.damage, "generic"))
+            if let p = by {
+                let slot = self.slot_of_entity(p) else panic("no player {p}")
+                let cx_cb = self.connections[slot] else panic("no connection for {p}")
+                let c = cx_cb.value else panic("empty conn")
+                let who = player_id(c)
+                source = some(Damage.player_attack(lf.damage, p, c.player.x, c.player.y, c.player.z, (who.most, who.least), c.player.abilities.instabuild))
             }
         }
-        if let lent = es.list.lend_mob(dragon) {
-            var m = lent
-            m.dragon_crystal_gone(self.levels[d], self.world.dims[d].min_y, player)
-            es.list.give_back_mob(m)
-        }
+        var es = self.take_entities(d)
+        let k = es.list.owner_slot(turn_of) else panic("no owner holds {turn_of}")
+        let c = es.list.lend_crystal(id) else panic("no end crystal {id}")
+        let gone = CrystalGone { id: id, uuid: c.body.uuid, at: (c.body.x, c.body.y, c.body.z), silent: c.data.flag(SILENT), source: source ?? panic("no living facts"), explodes: false, name: c.body.custom_name_tag() }
+        es.list.give_back_crystal(c)
+        es.list.begin_owner(k)
+        es = self.gone_now(es, d, id)
+        self.put_entities(d, es)
+        self.crystal_destroyed(d, gone)
+        es = self.take_entities(d)
+        es.list.end_owner()
         self.put_entities(d, es)
     }
 
