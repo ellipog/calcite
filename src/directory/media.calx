@@ -3,10 +3,13 @@
 ///
 /// Nothing an uploader sends is served as it came. The size its headers give is checked first,
 /// before any pixel is decoded, so a small file that claims a huge image is refused for what it
-/// claims. The image is then decoded, shrunk to the size the directory shows it at, never
-/// enlarged, and encoded again by the directory: an icon as a PNG, a gallery image as a PNG when
-/// it came as one and as a JPEG otherwise. Metadata, color profiles, extra chunks and anything
-/// after the image don't survive that, and the bytes served are the directory's own.
+/// claims. The image is then decoded, shrunk to the size the directory shows it at, and encoded
+/// again by the directory: an icon as a PNG, a gallery image as a PNG when it came as one and as
+/// a JPEG otherwise. Pixel art sent as a PNG (`pixel_art`) is the exception: it's brought to its
+/// own pixels, scaled up by the largest whole number that fits that size with each pixel kept a
+/// square of one color, and kept as a PNG, so no browser or image service ever blurs it.
+/// Metadata, color profiles, extra chunks and anything after the image don't survive that, and
+/// the bytes served are the directory's own.
 ///
 /// Only PNG and baseline, extended or progressive JPEG are taken, which `std.image` decodes. An
 /// ICO, a lossless, hierarchical or arithmetic-coded JPEG, and anything else is refused.
@@ -21,7 +24,7 @@ import plugin.escape.{hidden}
 import server.i18n.{Locale, directory_media_alt, directory_media_aspect, directory_media_container, directory_media_frame, directory_media_length, directory_media_output, directory_media_pixels, directory_media_sides, directory_media_square, directory_media_tracks, directory_media_type, directory_media_unreadable, directory_media_video, directory_too_large}
 import std.bytes.{hex}
 import std.hash.{sha256}
-import std.image.{Image, Kind}
+import std.image.{Color, Filter, Image, Kind}
 import std.zlib.{crc32_range}
 
 /// What a listing's media file is for.
@@ -63,13 +66,13 @@ pub struct MediaLimits {
     /// The largest file taken for an icon, its smallest and largest side, and the side it's
     /// shrunk to when it's bigger.
     pub icon_bytes: u64 = 2097152
-    pub icon_min: usize = 128
+    pub icon_min: usize = 16
     pub icon_max: usize = 2048
     pub icon_size: usize = 512
     /// The largest file taken for a gallery image, its smallest and largest side, and the most
     /// pixels it may have.
     pub gallery_bytes: u64 = 8388608
-    pub gallery_min: usize = 320
+    pub gallery_min: usize = 16
     pub gallery_max: usize = 3840
     pub gallery_pixels: u64 = 8294400
     /// The box a gallery image is shrunk to fit, its long side first.
@@ -228,19 +231,22 @@ pub fn take_image(kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> Inta
         _ => decoded,
     }
     var ty = MediaType.Png
-    match kind {
-        MediaKind.Icon => {
-            if w > limits.icon_size {
-                image = image.resize(limits.icon_size, limits.icon_size)
-            }
-        },
-        MediaKind.Gallery => {
-            image = if h > w { image.thumbnail(limits.gallery_short, limits.gallery_long) } else { image.thumbnail(limits.gallery_long, limits.gallery_short) }
-            if input == MediaType.Jpeg {
-                ty = MediaType.Jpeg
-            }
-        },
-        MediaKind.Trailer => {},
+    let (box_w, box_h) = match kind {
+        MediaKind.Icon => (limits.icon_size, limits.icon_size),
+        MediaKind.Gallery => if h > w { (limits.gallery_short, limits.gallery_long) } else { (limits.gallery_long, limits.gallery_short) },
+        MediaKind.Trailer => fail MediaRefusal.NotImage,
+    }
+    if let art = (if input == MediaType.Png { pixel_art(image) } else { none }) {
+        // Pixel art stays sharp: brought to its own pixels, then scaled up by the largest whole
+        // number that fits the box, each pixel a square of one color. It stays a PNG.
+        image = art
+        let times = (box_w / image.width()).min(box_h / image.height())
+        image = if times >= 1 { image.resize(image.width() * times, image.height() * times, Filter.Nearest) } else { image.thumbnail(box_w, box_h) }
+    } else {
+        image = image.thumbnail(box_w, box_h)
+        if kind == MediaKind.Gallery and input == MediaType.Jpeg {
+            ty = MediaType.Jpeg
+        }
     }
     let out = match ty {
         MediaType.Png => image.encode_png(),
@@ -284,6 +290,83 @@ pub fn take_trailer(bytes: List<u8>, limits: MediaLimits) -> Intake ! MediaRefus
         height: video.height,
         bytes: video.bytes,
     }
+}
+
+/// The longest side and the most colors a small image has that's taken as pixel art.
+pub const PIXEL_ART_SIDE: usize = 256
+pub const PIXEL_ART_COLORS: usize = 256
+
+/// `image` at its own pixels when it's pixel art, or none: one made of square blocks of one
+/// color, as art scaled up by a whole number is, with a pixel a block; or one at most
+/// `PIXEL_ART_SIDE` on its longer side with at most `PIXEL_ART_COLORS` colors, as it is. Taking
+/// a block as a pixel loses nothing, since every pixel of a block is the same.
+pub fn pixel_art(image: Image) -> Image? {
+    let w = image.width()
+    let h = image.height()
+    let k = block_side(image)
+    if k > 1 {
+        return some(image.resize(w / k, h / k, Filter.Nearest))
+    }
+    if w.max(h) <= PIXEL_ART_SIDE and colors_within(image, PIXEL_ART_COLORS) {
+        return some(image.copy())
+    }
+    return none
+}
+
+// The side of the largest square blocks of one color `image` is made of: 1 when it isn't made of
+// any. Every block is one color when each change of color along a row or a column falls on a
+// block's edge, so the side divides the image's sides and the place of every change.
+fn block_side(image: Image) -> usize {
+    let w = image.width()
+    let h = image.height()
+    var k = gcd(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let here = image.get(x, y)
+            if x > 0 and x % k != 0 and not same(here, image.get(x - 1, y)) {
+                k = gcd(k, x)
+            }
+            if y > 0 and y % k != 0 and not same(here, image.get(x, y - 1)) {
+                k = gcd(k, y)
+            }
+            if k == 1 {
+                return 1
+            }
+        }
+    }
+    return k
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    var x = a
+    var y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+// Whether two pixels look the same: clear ones always do.
+fn same(a: Color, b: Color) -> bool {
+    return (a.a == 0 and b.a == 0) or a == b
+}
+
+// Whether `image` has at most `max` colors, clear ones counted as one.
+fn colors_within(image: Image, max: usize) -> bool {
+    var seen = Set<u32>()
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            let c = image.get(x, y)
+            let key = if c.a == 0 { 0u32 } else { (u32(c.r) << 24) | (u32(c.g) << 16) | (u32(c.b) << 8) | u32(c.a) }
+            seen.insert(key)
+            if seen.len() > max {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 /// The file in `bytes`, uploaded as `kind`: an image as `take_image` takes it, a trailer as

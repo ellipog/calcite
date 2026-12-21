@@ -1,0 +1,230 @@
+/// The store admin's MCP tools, at the same `POST /mcp` as the creator tools but for an admin
+/// MCP key (`admin_...`), which only an admin issues for themselves from a signed-in session.
+/// Each tool is one of the admin API's own calls, which the service runs as the key's account
+/// once it has checked the key is unexpired and the account is still an admin, so a tool can
+/// do nothing that admin's pages can't.
+module directory.admin_mcp
+
+import directory.mcp.{failure, success, tool_error}
+import plugin.directory_canonical.{parse_strict}
+import plugin.directory_mcp.{field}
+import plugin.directory_handover.{Owner}
+import plugin.manifest.{id_problem}
+import std.http.server.{Response}
+import std.json.{Json, parse}
+import std.url.{form_encode}
+
+/// An admin API call a tool makes.
+pub struct Call {
+    /// The tool's name, for the operator's log.
+    pub name: String
+    pub method: String
+    pub path: String
+    pub query: String
+    pub body: List<u8>
+}
+
+pub enum Request {
+    Reply(Response)
+    Work(Json, Call)
+}
+
+fn schema(name: str, description: str, properties: String, required: str = "[]") -> String {
+    return #"{"name":"#{name}","description":"#{description}","inputSchema":{"type":"object","additionalProperties":false,"properties":{#{properties}},"required":#{required}}}"#
+}
+
+pub fn tools() -> Json {
+    let digest = #""sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}"#
+    let page = #""after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}"#
+    let feedback = #""feedback":{"type":"string","maxLength":4000}"#
+    let reason = #""reason":{"type":"string","minLength":1,"maxLength":1000}"#
+    let project = #""project":{"type":"string","minLength":1,"maxLength":64}"#
+    let account = #""account":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"GitHub numeric account ID"}"#
+    let definitions = [
+        schema("list_pending", "List releases waiting for review, oldest first. Pass the last sha256 as after for the next page.", String(page)),
+        schema("list_decisions", "List the releases decided last.", String()),
+        schema("approve_release", "Approve a pending release and publish it. official confirms a port as official.", #"#{digest},"official":{"type":"boolean"},#{feedback}"#, #"["sha256"]"#),
+        schema("reject_release", "Reject a pending release, with feedback for its publisher.", "{digest},{feedback}", #"["sha256"]"#),
+        schema("publish_release", "Publish an approved release that isn't published yet.", String(digest), #"["sha256"]"#),
+        schema("revoke_release", "Withdraw a published release for good.", "{digest},{reason}", #"["sha256"]"#),
+        schema("take_down_release", "Withdraw a release and delete its bundle.", "{digest},{reason}", #"["sha256","reason"]"#),
+        schema("list_pending_media", "List listing images and trailers waiting for review. Pass the last sha256/project as after for the next page.", String(page)),
+        schema("approve_media", "Approve a pending image or trailer.", "{project},{digest}", #"["project","sha256"]"#),
+        schema("reject_media", "Reject a pending image or trailer.", "{project},{digest},{reason}", #"["project","sha256","reason"]"#),
+        schema("take_down_media", "Take an image or trailer down from every listing.", "{digest},{reason}", #"["sha256","reason"]"#),
+        schema("list_verified", "List verified publishers, whose uploads are approved and published without review.", String()),
+        schema("verify_creator", "Verify a publisher by GitHub account ID.", String(account), #"["account"]"#),
+        schema("unverify_creator", "End a publisher's verification.", String(account), #"["account"]"#),
+    ]
+    return parse("[{definitions.join(",")}]")!
+}
+
+fn digest_ok(text: String) -> bool {
+    if text.len() != 64 { return false }
+    for b in text.to_bytes() {
+        if not ((b >= 0x30 and b <= 0x39) or (b >= 0x61 and b <= 0x66)) { return false }
+    }
+    return true
+}
+
+// Whether `args` has only members named in `allowed`, each a string but those in `others`.
+fn only(args: Json, allowed: List<str>, others: List<str> = []) -> bool {
+    let Json.Object(values) = args else return false
+    for (key, value) in values {
+        if not named(allowed, key.copy()) { return false }
+        if not named(others, key.copy()) and value.as_str() == none { return false }
+    }
+    return true
+}
+
+fn named(names: List<str>, key: String) -> bool {
+    for n in names {
+        if key == n { return true }
+    }
+    return false
+}
+
+fn admin_path(rest: String) -> String {
+    return "/api/v1/admin/{rest}"
+}
+
+fn body_of(members: List<(str, Json)>) -> List<u8> {
+    var m = LinkedMap<String, Json>()
+    for (k, v) in members {
+        m.insert(String(k), v.copy())
+    }
+    return "{Json.Object(m)}".to_bytes()
+}
+
+fn post(name: own String, path: own String, body: own List<u8>) -> Call {
+    return Call { name: name, method: String("POST"), path: path, query: String(), body: body }
+}
+
+// The query of a page: `after` as the admin API takes it for this kind of page, and `limit`.
+fn page_query(args: Json, media: bool) -> String? {
+    if not only(args.copy(), ["after", "limit"], ["limit"]) { return none }
+    var pairs: List<(String, String)> = []
+    let after = field(args.copy(), "after")
+    if not after.is_empty() {
+        let fits = if media {
+            if let slash = after.find("/") { digest_ok(after[..slash].copy()) and id_problem(after[slash + 1..].copy()) == none } else { false }
+        } else {
+            digest_ok(after.copy())
+        }
+        if not fits { return none }
+        pairs.push((String("after"), after))
+    }
+    if let given = args.get(String("limit")) {
+        let n = given.as_i64() ?? 0
+        if n < 1 or n > 100 { return none }
+        pairs.push((String("limit"), "{n}"))
+    }
+    return some(form_encode(pairs))
+}
+
+/// The admin API call the tool `name` makes with `args`, or none when there's no such tool or
+/// `args` don't fit it. Every digest, plugin ID and account is checked before it goes in a path.
+pub fn call(name: String, args: Json) -> Call? {
+    let Json.Object(_) = args else return none
+    let digest = field(args.copy(), "sha256")
+    let has_digest = digest_ok(digest.copy())
+    match name {
+        "list_pending" | "list_pending_media" => {
+            let query = page_query(args.copy(), name == "list_pending_media") else return none
+            let path = admin_path(String(if name == "list_pending" { "pending" } else { "media" }))
+            return some(Call { name: name.copy(), method: String("GET"), path: path, query: query, body: List<u8>() })
+        },
+        "list_decisions" | "list_verified" => {
+            if not only(args.copy(), []) { return none }
+            let path = admin_path(String(if name == "list_decisions" { "decisions" } else { "verified" }))
+            return some(Call { name: name.copy(), method: String("GET"), path: path, query: String(), body: List<u8>() })
+        },
+        "approve_release" | "reject_release" => {
+            let approve = name == "approve_release"
+            let allowed: List<str> = if approve { ["sha256", "official", "feedback"].to_list() } else { ["sha256", "feedback"].to_list() }
+            if not has_digest or not only(args.copy(), allowed, ["official"]) { return none }
+            var members: List<(str, Json)> = [("decision", Json.Str(String(if approve { "approve" } else { "reject" })))].to_list()
+            if let official = args.get(String("official")) {
+                let Json.Bool(_) = official else return none
+                members.push(("official", official.copy()))
+            }
+            if let feedback = args.get(String("feedback")) {
+                members.push(("feedback", feedback.copy()))
+            }
+            return some(post(name.copy(), admin_path("reviews/{digest}"), body_of(members)))
+        },
+        "publish_release" => {
+            if not has_digest or not only(args.copy(), ["sha256"]) { return none }
+            return some(post(name.copy(), admin_path("publish/{digest}"), List<u8>()))
+        },
+        "revoke_release" | "take_down_release" | "take_down_media" => {
+            if not has_digest or not only(args.copy(), ["sha256", "reason"]) { return none }
+            let reason = args.get(String("reason"))
+            if name != "revoke_release" and reason == none { return none }
+            var members: List<(str, Json)> = []
+            if let r = reason {
+                members.push(("reason", r.copy()))
+            }
+            let path = match name {
+                "revoke_release" => admin_path("revoke/{digest}"),
+                "take_down_release" => admin_path("takedown/{digest}"),
+                _ => admin_path("media/{digest}/takedown"),
+            }
+            return some(post(name.copy(), path, body_of(members)))
+        },
+        "approve_media" | "reject_media" => {
+            let approve = name == "approve_media"
+            let allowed: List<str> = if approve { ["project", "sha256"].to_list() } else { ["project", "sha256", "reason"].to_list() }
+            let project = field(args.copy(), "project")
+            if not has_digest or id_problem(project.copy()) != none or not only(args.copy(), allowed) { return none }
+            var members: List<(str, Json)> = [("id", Json.Str(project)), ("decision", Json.Str(String(if approve { "approve" } else { "reject" })))].to_list()
+            if let r = args.get(String("reason")) {
+                members.push(("reason", r.copy()))
+            }
+            return some(post(name.copy(), admin_path("media/{digest}"), body_of(members)))
+        },
+        "verify_creator" | "unverify_creator" => {
+            if not only(args.copy(), ["account"]) { return none }
+            let who = Owner { provider: String("github"), account: field(args.copy(), "account") }
+            if who.problem() != none { return none }
+            let method = String(if name == "verify_creator" { "PUT" } else { "DELETE" })
+            return some(Call { name: name.copy(), method: method, path: admin_path("verified/github/{who.account}"), query: String(), body: List<u8>() })
+        },
+        _ => return none,
+    }
+}
+
+/// The JSON-RPC request in `bytes`: answered at once, or the admin API call its tool makes.
+pub fn read(bytes: own List<u8>) -> Request {
+    let text = String.from_utf8(bytes) else return Request.Reply(failure(Json.Null, -32700, "Parse error"))
+    let doc = match parse_strict(text) {
+        ok(doc) => doc,
+        err(_) => return Request.Reply(failure(Json.Null, -32700, "Parse error")),
+    }
+    let method = field(doc.copy(), "method")
+    if field(doc.copy(), "jsonrpc") != "2.0" or method.is_empty() {
+        return Request.Reply(failure(Json.Null, -32600, "Invalid request"))
+    }
+    let id = doc.get(String("id")) else return Request.Reply(Response.text("", 202).with_header(String("Cache-Control"), String("no-store")))
+    if id.as_i64() == none and id.as_str() == none {
+        return Request.Reply(failure(Json.Null, -32600, "Invalid request ID"))
+    }
+    let params = doc.get(String("params")) ?? Json.Null
+    let value = match method {
+        "initialize" => {
+            let requested = field(params.copy(), "protocolVersion")
+            let version = if requested == "2025-03-26" or requested == "2025-06-18" { requested } else { String("2025-11-25") }
+            parse(#"{"protocolVersion":"#{version}","capabilities":{"tools":{}},"serverInfo":{"name":"calcite-directory-admin","version":"1"}}"#)!
+        },
+        "ping" => parse(#"{}"#)!,
+        "tools/list" => parse(#"{"tools":#{tools()}}"#)!,
+        "tools/call" => {
+            let name = field(params.copy(), "name")
+            let args = params.get(String("arguments")) ?? parse(#"{}"#)!
+            let made = call(name, args) else return Request.Reply(tool_error(id, "invalid_tool_or_arguments"))
+            return Request.Work(id, made)
+        },
+        _ => return Request.Reply(failure(id, -32601, "Method not found")),
+    }
+    return Request.Reply(success(id, value))
+}
