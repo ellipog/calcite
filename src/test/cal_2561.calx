@@ -1,0 +1,96 @@
+module test.cal_2561
+
+// A split level's random tick plan lets a worker take a chunk only once its whole 3x3 halo is
+// ready. It checks that again only for chunks new to the ticking list and around the chunks whose
+// readiness flipped since the last plan, and builds the halo keys again only for turns whose
+// chunks changed (CAL-2561). With the check on, every plan is compared with a check of every halo
+// and a dispatch from scratch, which must agree on every tick: while East goes where nothing is
+// loaded and its chunks come in over several ticks, walks a chunk at a time, goes back, and joins
+// West, which joins the level into one region and stops the level keeping flips, and leaves
+// again. Grass must spread over dirt in both claims and come out the same on 1 worker and on 3.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn go(rig: mut Rig, east: usize, x: i32, z: i32, ticks: i32) {
+    rig.console("tp East {x} -60 {z}")
+    rig.accept_pending(east)
+    rig.tick_n(ticks)
+}
+
+fn dirt(rig: mut Rig, x: i32, z: i32) {
+    let filled = answer(mut rig, "fill {x - 20} -61 {z - 20} {x + 20} -61 {z + 20} dirt")
+    check(filled.contains("Successfully filled"), "dirt at {x}, {z}: {filled}")
+    let seeded = answer(mut rig, "setblock {x} -61 {z} grass_block")
+    check(seeded.contains("Changed the block"), "grass at {x}, {z}: {seeded}")
+}
+
+// How many blocks of `snapshot` have the state of the grass seeded at `x`, 0.
+fn grass(snapshot: String, x: i32) -> usize {
+    let at = "{x},-61,0="
+    let start = snapshot.find(at) else return 0
+    let rest = snapshot[start + at.len()..]
+    let state = rest[..rest.find(";") ?? 0]
+    return snapshot.split("={state};").len() - 1
+}
+
+fn run(v: Vanilla, rsa: RsaKey, threads: usize) -> String {
+    set_workers(threads)
+    let (made, _) = one_player(v, rsa, "cal2561-{threads}", "West", true, some(100))
+    var rig = made
+    rig.server.enable_live_actors()
+    let east = rig.join("East", some(200))
+    go(mut rig, east, 1024, 0, 3)
+    check(rig.server.live_actor_count() == 2, "live actors did not split")
+    rig.server.reseed_levels(0, 2561)
+    rig.server.check_weather_admission_for_test()
+    rig.console("time set 1000")
+    rig.console("gamerule random_tick_speed 200")
+    dirt(mut rig, 0, 0)
+    dirt(mut rig, 1024, 0)
+    rig.tick_n(10)
+    check(rig.server.tracks_weather_readiness_for_test(0), "the split level keeps no readiness flips")
+    // Where nothing is loaded, chunks come in over several ticks.
+    go(mut rig, east, 2048, 0, 20)
+    for step in 1..5 {
+        go(mut rig, east, 2048 + step * 16, 0, 3)
+    }
+    go(mut rig, east, 1024, 0, 20)
+    // Joined into one region, the plan is dropped and the level stops keeping flips.
+    go(mut rig, east, 8, 0, 10)
+    check(rig.server.live_actor_count() == 1, "East and West did not join")
+    check(not rig.server.tracks_weather_readiness_for_test(0), "the joined level still keeps readiness flips")
+    go(mut rig, east, 1024, 0, 20)
+    check(rig.server.tracks_weather_readiness_for_test(0), "the split level keeps no readiness flips again")
+    let (plans, partial, checked, stale, stale_turns) = rig.server.weather_admission_for_test()
+    println("pool={unsafe { workers() }} plans={plans} partial={partial} checked={checked} stale={stale} stale_turns={stale_turns}")
+    check(stale == 0, "{stale} admissions disagreed with a check of every halo over {plans} plans")
+    check(stale_turns == 0, "{stale_turns} turns disagreed with a dispatch of their admissions over {plans} plans")
+    check(plans >= 60, "only {plans} split random tick plans")
+    check(partial * 2 > plans, "only {partial} of {plans} plans checked fewer than all their chunks")
+    let west = rig.server.block_box_snapshot(0, -20, -61, -20, 20, -61, 20).0
+    let home = rig.server.block_box_snapshot(0, 1004, -61, -20, 1044, -61, 20).0
+    stopped(mut rig)
+    let spread = (grass(west, 0), grass(home, 1024))
+    println("grass: west={spread.0} home={spread.1}")
+    check(spread.0 > 1 and spread.1 > 1, "the grass didn't spread: {spread.0} blocks in West, {spread.1} at East's home")
+    return "{west}\n{home}"
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let one = run(v, rsa, 1)
+    let three = run(v, rsa, 3)
+    set_workers(original)
+    check(one == three, "the grass differs between pool 1 and pool 3")
+    println("ok")
+}
