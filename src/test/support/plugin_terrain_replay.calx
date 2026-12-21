@@ -33,10 +33,12 @@ import std.process.{Command, Stdio, current_exe}
 import std.thread.{sleep}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, SavedTick}
+import storage.generator_pin.{GeneratorPin, PinProblem, generator_id, pins_tag, same_generators}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
 import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover}
+import storage.saved.{SavedFiles}
 import storage.world.{WorldFolder}
 import test.support.hostile.{Rig}
 import test.support.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child, terrain_server, terrain_server_halt, wasm_builds, wasm_fixture}
@@ -3243,6 +3245,9 @@ fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
     if stage == 5 {
         if at(all, 1, -63, 1) != 2 { return -28 }
         put(mut all, 2, -63, 2, 3)
+        // Only a world saved with other settings has any but 7.
+        var config = List<u8>()
+        if abi.worldgen_config(ctx, mut config) == 1 and config[0] != 7 { put(mut all, 2, -62, 2, u32(config[0])) }
     }
     return abi.worldgen_sections_write(ctx, all)
 }
@@ -3445,6 +3450,75 @@ fn exercise_owner(dir: String, builds: Builds) {
         assert(nothing == none, "a generator that has no structure search answered one")
         host.shutdown()
     }
+}
+
+fn pin(plugin: str, version: str, stages: u32, config: List<u8>) -> GeneratorPin {
+    return GeneratorPin { plugin: String(plugin), version: String(version), stages: stages, config: config.copy() }
+}
+
+fn refusal(host: mut PluginHost, dimension: String, files: SavedFiles) -> String {
+    var lines = List<Entry>()
+    return match host.settle_generators(dimension, files, mut lines) {
+        ok(_) => String("opened"),
+        err(PinProblem.Unreadable) => String("unreadable"),
+        err(PinProblem.NotSaved) => String("not saved"),
+        err(PinProblem.Missing(old)) => "missing {old.plugin}",
+        err(PinProblem.Changed(old, now)) => "{old.plugin} {old.version} {old.stages} to {now.plugin} {now.version} {now.stages}",
+        err(PinProblem.Added(now)) => "added {now.plugin}",
+    }
+}
+
+// A dimension is saved with its whole generators, runs them with the config it was saved with,
+// and doesn't open with others (CAL-2480).
+fn exercise_pins(dir: String, builds: Builds) {
+    var world = make_world_only()
+    world.setup.structures = true
+    var host = open_host(world, dir, builds, "owner", "pins", [String("ridge")], 40, false, terrain_inputs: false)
+    var lines = List<Entry>()
+    let files = SavedFiles.at("{dir}/pins/data")
+    let path = files.file(generator_id())!
+    let first = String("example:world_0")
+    // One with no whole generator has no file.
+    let (none_made, none_differ) = host.settle_generators("example:world_2", files, mut lines)!
+    assert(none_made.is_empty() and none_differ.is_empty() and not is_file(path), "a world with no generator was saved with one")
+    let (made, differ) = host.settle_generators(first, files, mut lines)!
+    assert(made.len() == 1 and made[0].plugin == "ridge" and made[0].version == "1" and made[0].stages == 111 and made[0].config == [7] and differ.is_empty() and is_file(path), "a new world's generator: {made.len()}")
+    let (again, unlike) = host.settle_generators(first, files, mut lines)!
+    assert(again.is_empty() and unlike.is_empty() and lines.is_empty(), "the same generator was saved again")
+    let refused: List<(List<GeneratorPin>, str)> = [
+        ([pin("ridge", "0", 111, [7])], "ridge 0 111 to ridge 1 111"),
+        ([pin("ridge", "1", 47, [7])], "ridge 1 47 to ridge 1 111"),
+        ([pin("valley", "1", 4, [])], "valley 1 4 to ridge 1 111"),
+        ([pin("valley", "1", 2048, [])], "missing valley"),
+        ([pin("ridge", "1", 111, [7]), pin("valley", "1", 2048, [])], "missing valley"),
+    ]
+    for (saved, want) in refused {
+        files.save(generator_id(), pins_tag(saved), mut lines)!
+        let got = refusal(mut host, first, files)
+        assert(got == want, "saved with {saved.len()}, {got} and not {want}")
+    }
+    match same_generators([pin("ridge", "1", 111, [7])], [pin("ridge", "1", 111, [7]), pin("valley", "2", 2048, [])]) {
+        err(PinProblem.Added(now)) => assert(now.plugin == "valley", "added {now.plugin}"),
+        _ => panic("a second generator joined a world"),
+    }
+    // Removing the plugin leaves the file, so vanilla doesn't go on with the world.
+    files.save(generator_id(), pins_tag([pin("ridge", "1", 111, [7])]), mut lines)!
+    assert(refusal(mut host, "example:world_2", files) == "missing ridge", "a world opened without its generator")
+    files.save(generator_id(), Tag.Compound(JavaHashMap<String, Tag>()), mut lines)!
+    assert(refusal(mut host, first, files) == "unreadable", "a file with no generators opened")
+    write_text(path.copy(), "no nbt")!
+    assert(refusal(mut host, first, files) == "unreadable", "a broken file opened")
+    assert(read_text(path)!! == "no nbt", "a broken file was written over")
+    write_text("{dir}/pins/file", "")!
+    assert(refusal(mut host, first, SavedFiles.at("{dir}/pins/file/data")) == "not saved", "a generator that can't be saved ran")
+    // The saved settings win over the plugin's.
+    files.save(generator_id(), pins_tag([pin("ridge", "1", 111, [5])]), mut lines)!
+    let (_, other) = host.settle_generators(first, files, mut lines)!
+    assert(other == [String("ridge")], "the plugin's other settings weren't told: {other}")
+    let (chunk, _) = owner_asks(world, host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!, "{dir}/pins/region", 1, 1)
+    let settled = chunk else panic("no chunk with the saved settings")
+    assert(settled.block(2, -62, 2) == 5 and settled.block(2, -63, 2) == 3, "the saved settings weren't used: {settled.block(2, -62, 2)}")
+    host.shutdown()
 }
 
 // A whole generator of `example:world_0` that uses every generation call, each status checked,
@@ -3759,6 +3833,7 @@ pub fn run_owner() {
     }
     if let (dir, builds) = child_builds(owner_sources()) {
         exercise_owner(dir, builds)
+        exercise_pins(dir, builds)
     }
 }
 

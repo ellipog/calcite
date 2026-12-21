@@ -126,7 +126,10 @@ import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
+import server.log.{Entry as LogEntry}
+import storage.generator_pin.{GeneratorPin, PinProblem, Pinned, settle_generators}
 import storage.pin.{Pin, pin_first, pin_read}
+import storage.saved.{SavedFiles}
 import world.chunk.{BlockStates, Chunk, RegionEdit}
 import worldgen.provider_starts.{encode_starts}
 import worldgen.shared_cache.{SharedCache}
@@ -3660,6 +3663,8 @@ pub struct PluginHost {
     // Those of whole generators disabled since their load, which still own their stages
     // (CAL-2663).
     held_claims: List<(usize, String, StageClaim)> = []
+    // What each dimension's generators were saved as, whose configs they run with (CAL-2480).
+    saved_generators: Map<String, List<GeneratorPin>> = Map<String, List<GeneratorPin>>()
     pub mob_ai_conflicts: List<Notice> = []
     // Which plugin runs each claimed mob type's AI, and how many claims it last chose among.
     mob_policy: Selection = Selection()
@@ -5231,7 +5236,7 @@ impl PluginHost {
         input.extend(args)
         let handler = if stage == WORLDGEN_LOCATE { String("worldgen.locate_structure") } else if stage == WORLDGEN_LOCATE_BIOME { String("worldgen.locate_biome") } else { String("worldgen.spawn_position") }
         self.bindings.worldgen_raw_seed = some(seed)
-        self.bindings.worldgen_config = self.claim_config(claim)
+        self.bindings.worldgen_config = self.claim_config(claim, world)
         self.bindings.worldgen_shared = self.plugins[i].shared_cache()
         self.bindings.worldgen_world = world
         let out = self.call(i, handler, SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
@@ -5312,6 +5317,42 @@ impl PluginHost {
         var owned = 0u32
         for (stage, _) in self.stage_owners(world) { owned |= 1u32 << stage }
         return owned
+    }
+
+    /// The whole generators that own stages of the dimension `key`, as it's saved with them, in
+    /// the order the plugins loaded, whether or not it's open (CAL-2480).
+    pub fn generators_of(self, key: String) -> List<GeneratorPin> {
+        var stages = Map<u64, u32>()
+        for stage in 0u32..=WORLDGEN_STAGE_CARVERS {
+            if stage != WORLDGEN_BASE_HEIGHT and (WORLDGEN_CHUNK_STAGES >> stage) & 1 == 0 { continue }
+            if let claim = self.stage_owner(key, stage) { stages.insert(claim.raw, (stages.get(claim.raw) ?? 0) | 1u32 << stage) }
+        }
+        var out = List<GeneratorPin>()
+        for (_, id, entry) in self.stage_claims {
+            let owned = stages.get(entry.claim.handle.raw) else continue
+            if let made = entry.generator { out.push(GeneratorPin { plugin: id.copy(), version: made.version.copy(), stages: owned, config: made.config.copy() }) }
+        }
+        return out
+    }
+
+    /// Has the dimension `key`, whose saved data is `files`, made by the generators it was saved
+    /// with, each with the config it had then, or saves those there are where none were. Returns
+    /// those saved just now, and the plugins that gave another config. Fails where it can't go on
+    /// with them (CAL-2480).
+    pub fn settle_generators(mut self, key: String, files: SavedFiles, lines: mut List<LogEntry>) -> (List<GeneratorPin>, List<String>) ! PinProblem {
+        let now = self.generators_of(key)
+        match try settle_generators(files, now, mut lines) {
+            Pinned.Nothing => return ([], []),
+            Pinned.New => return (now, []),
+            Pinned.Kept(saved) => {
+                var differ = List<String>()
+                for made in now {
+                    if saved.any(|old| old.plugin == made.plugin and old.stages == made.stages and old.config != made.config) and not differ.contains(made.plugin.copy()) { differ.push(made.plugin.copy()) }
+                }
+                self.saved_generators.insert(key.copy(), saved)
+                return ([], differ)
+            },
+        }
     }
 
     /// Whether a plugin's worldgen provider is selected for the dimension.
@@ -5400,7 +5441,7 @@ impl PluginHost {
         b.worlds = some(Shared(self.dimensions.copy()))
         var slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
         slot.ops = ops
-        slot.config = self.claim_config(claim)
+        slot.config = self.claim_config(claim, info.world)
         slot.shared = self.plugins[i].shared_cache()
         if self.plugins[i].pool == none {
             if self.settings.terrain_inputs { self.plugins[i].guard.input_time(0) }
@@ -5412,11 +5453,20 @@ impl PluginHost {
         return some(TerrainChoice { slot: Shared(slot), pool: self.plugins[i].pool!.copy() })
     }
 
-    // The config of the generator that made `claim`, none for another's (CAL-2663).
-    fn claim_config(self, claim: AbiHandle) -> Shared<List<u8>>? {
-        for (_, _, entry) in self.stage_claims {
+    // The config the generator that made `claim` runs with in `world`, the one saved with the
+    // world where there's one (CAL-2480), and none for another's claim (CAL-2663).
+    fn claim_config(self, claim: AbiHandle, world: u64) -> Shared<List<u8>>? {
+        for (_, id, entry) in self.stage_claims {
             if entry.claim.handle.raw != claim.raw { continue }
-            if let made = entry.generator { return some(Shared(made.config.copy())) }
+            let made = entry.generator else return none
+            for (handle, key) in self.dimensions {
+                if handle != world { continue }
+                let saved = self.saved_generators.find(key) else break
+                for old in saved {
+                    if old.plugin == id and old.stages & entry.stages != 0 { return some(Shared(old.config.copy())) }
+                }
+            }
+            return some(Shared(made.config.copy()))
         }
         return none
     }

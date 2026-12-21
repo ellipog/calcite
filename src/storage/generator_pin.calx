@@ -1,0 +1,151 @@
+/// Which plugins' whole generators make a dimension's chunks (CAL-2480), saved in its folder as
+/// `data/calcite/generator.dat`: `{data:{generators:[{plugin,version,stages,config}]}}`. It's
+/// written the first time a dimension opens with one, before a chunk is generated, and never
+/// where no plugin made a `worldgen_generator` claim, so other worlds have no such file. From then
+/// on the dimension opens only with the same generators, and each runs with the config saved here.
+module storage.generator_pin
+
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale, log_generator_added, log_generator_changed, log_generator_missing, log_generator_not_saved, log_generator_unreadable}
+import server.log.{Entry}
+import storage.saved.{SavedFiles}
+import storage.world.{exists}
+
+/// One plugin's whole generator, as `worldgen_generator` claimed it for the dimension.
+pub struct GeneratorPin {
+    pub plugin: String
+    /// The generator's own version, not the plugin's.
+    pub version: String
+    /// A bit for each stage it owns in the dimension.
+    pub stages: u32
+    pub config: List<u8>
+}
+
+/// Why a dimension can't open with the generators there are.
+pub enum PinProblem {
+    /// Its file can't be read.
+    Unreadable
+    /// Its file can't be written.
+    NotSaved
+    /// The saved one isn't among them.
+    Missing(GeneratorPin)
+    /// They'd make it otherwise: the second in place of the saved first.
+    Changed(GeneratorPin, GeneratorPin)
+    /// It wasn't among those the dimension was made with.
+    Added(GeneratorPin)
+}
+
+impl PinProblem {
+    /// What the console says of it for the dimension `world`, whose file is `name`.
+    pub fn words(self, loc: Locale, world: String, name: String) -> String {
+        return match self {
+            PinProblem.Unreadable => log_generator_unreadable(loc, world, name),
+            PinProblem.NotSaved => log_generator_not_saved(loc, world, name),
+            PinProblem.Missing(old) => log_generator_missing(loc, world, old.plugin, old.version, name),
+            PinProblem.Changed(old, now) => log_generator_changed(loc, world, old.plugin, old.version, now.plugin, now.version, name),
+            PinProblem.Added(now) => log_generator_added(loc, world, now.plugin, now.version, name),
+        }
+    }
+}
+
+/// What a dimension opens with.
+pub enum Pinned {
+    /// No plugin's generator, now or before.
+    Nothing
+    /// Those there are, which were saved just now.
+    New
+    /// Those saved, whose configs are the ones to run with.
+    Kept(List<GeneratorPin>)
+}
+
+/// The saved data's ID, which names its file.
+pub fn generator_id() -> Identifier { return Identifier { namespace: "calcite", path: "generator" } }
+
+/// What `root`, the file's root as `SavedFiles.load` reads it, holds, none where it can't be taken.
+pub fn pins_of(root: JavaHashMap<String, Tag>) -> List<GeneratorPin>? {
+    let data = root.find("data") else return none
+    let Tag.Compound(d) = data else return none
+    let list = d.find("generators") else return none
+    let Tag.List(entries) = list else return none
+    var out = List<GeneratorPin>()
+    for entry in entries {
+        let Tag.Compound(e) = entry else return none
+        let plugin_tag = e.find("plugin") else return none
+        let version_tag = e.find("version") else return none
+        let stages_tag = e.find("stages") else return none
+        let config_tag = e.find("config") else return none
+        let Tag.Str(plugin) = plugin_tag else return none
+        let Tag.Str(version) = version_tag else return none
+        let Tag.Int(stages) = stages_tag else return none
+        let Tag.ByteArray(bytes) = config_tag else return none
+        var config = List<u8>()
+        for b in bytes { config.push(u8.wrap(b)) }
+        out.push(GeneratorPin { plugin: plugin.copy(), version: version.copy(), stages: u32.wrap(stages), config: config })
+    }
+    return if out.is_empty() { none } else { some(out) }
+}
+
+/// What's saved of `pins`, the `data` of the file.
+pub fn pins_tag(pins: List<GeneratorPin>) -> Tag {
+    var entries = List<Tag>()
+    for pin in pins {
+        var config = List<i8>()
+        for b in pin.config { config.push(i8.wrap(b)) }
+        var e = JavaHashMap<String, Tag>()
+        e.insert(String("plugin"), Tag.Str(pin.plugin.copy()))
+        e.insert(String("version"), Tag.Str(pin.version.copy()))
+        e.insert(String("stages"), Tag.Int(i32.wrap(pin.stages)))
+        e.insert(String("config"), Tag.ByteArray(config))
+        entries.push(Tag.Compound(e))
+    }
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("generators"), Tag.List(entries))
+    return Tag.Compound(data)
+}
+
+/// Whether the generators `now` make what `saved` made, whatever config they'd have for a new
+/// world.
+pub fn same_generators(saved: List<GeneratorPin>, now: List<GeneratorPin>) ! PinProblem {
+    for old in saved {
+        var with: GeneratorPin? = none
+        for made in now {
+            if made.plugin == old.plugin and made.version == old.version and made.stages == old.stages { with = some(made.copy()) }
+        }
+        if with != none { continue }
+        // The same plugin's, or else what owns one of its stages.
+        for made in now {
+            if made.plugin == old.plugin { fail PinProblem.Changed(old.copy(), made.copy()) }
+        }
+        for made in now {
+            if made.stages & old.stages != 0 { fail PinProblem.Changed(old.copy(), made.copy()) }
+        }
+        fail PinProblem.Missing(old.copy())
+    }
+    for made in now {
+        if not saved.any(|old| old.plugin == made.plugin and old.stages == made.stages) { fail PinProblem.Added(made.copy()) }
+    }
+}
+
+/// Opens the dimension whose saved data is `files` with the generators `now`, saving them where
+/// it has none yet.
+pub fn settle_generators(files: SavedFiles, now: List<GeneratorPin>, lines: mut List<Entry>) -> Pinned ! PinProblem {
+    let path = match files.file(generator_id()) {
+        ok(p) => p,
+        err(_) => fail PinProblem.Unreadable,
+    }
+    if exists(path.copy()) {
+        let root = files.load(generator_id(), mut lines) else fail PinProblem.Unreadable
+        let saved = pins_of(root) else fail PinProblem.Unreadable
+        try same_generators(saved, now)
+        return Pinned.Kept(saved)
+    }
+    if now.is_empty() { return Pinned.Nothing }
+    let before = lines.len()
+    match files.save(generator_id(), pins_tag(now), mut lines) {
+        ok => {},
+        err(_) => fail PinProblem.NotSaved,
+    }
+    if lines.len() != before or not exists(path) { fail PinProblem.NotSaved }
+    return Pinned.New
+}
