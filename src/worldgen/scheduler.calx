@@ -152,6 +152,50 @@ fn forward_priority_is_between_urgent_and_background() {
 }
 
 @test
+fn urgent_center_advances_under_save_pressure_without_waiting_for_background_centers() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.by_asking = true
+    sched.ticket_level(0, 0, 31)
+    sched.ticket_level(50, 0, 32)
+    sched.want(0, 0)
+    sched.want(50, 0)
+    for x in [0, 50] {
+        let k = chunk_key(x, 0)
+        sched.centers[k].layer = CENTER_TERRAIN
+        sched.centers[k].waiting = true
+        sched.center_waits.push_last((k, sched.centers[k].sequence))
+        sched.nodes.insert(node(CENTER_TERRAIN, x, 0), Node { missing: 0, state: WAITING, dependents: [] })
+    }
+    for x in 47..54 {
+        for z in -3..4 {
+            sched.seeds.insert(chunk_key(x, z), SAVED_NOTHING)
+        }
+    }
+    sched.prioritize_chunks([chunk_key(50, 0)])
+    sched.complete(node(CENTER_TERRAIN, 50, 0))
+    sched.advance_centers()
+    assert(sched.centers.contains(chunk_key(0, 0)) and sched.centers[chunk_key(0, 0)].waiting, "background center must stay waiting")
+    assert(sched.centers[chunk_key(0, 0)].layer == CENTER_TERRAIN, "background center must stay at CENTER_TERRAIN")
+    assert(sched.center_waits.len() >= 1 and sched.center_waits[0].0 == chunk_key(0, 0), "background center must stay at front of center_waits")
+    assert(not sched.centers.contains(chunk_key(50, 0)) or sched.centers[chunk_key(50, 0)].layer > CENTER_TERRAIN, "urgent center must advance past CENTER_TERRAIN")
+    assert(sched.next(urgent_only: true) != none, "advanced urgent center must yield urgent jobs under save pressure")
+
+    // Ready urgent center jumps ahead of lower ticket level, and clearing restores its ticket level.
+    var rank_sched = Scheduler.new(Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }, List<RingSearch>())
+    rank_sched.by_asking = true
+    rank_sched.ticket_level(1, 0, 31)
+    rank_sched.ticket_level(2, 0, 33)
+    rank_sched.want(1, 0)
+    rank_sched.want(2, 0)
+    assert(rank_sched.next_ready_center() == some((1, 0)))
+    rank_sched.add_urgent_chunk(2, 0)
+    assert(rank_sched.next_ready_center() == some((2, 0)), "urgent ready center must jump ahead in center_ready")
+    rank_sched.prioritize_chunks([])
+    assert(rank_sched.next_ready_center() == some((1, 0)), "clearing urgent chunks must restore ticket level in center_ready")
+}
+
+@test
 fn center_continuations_rerank_before_claiming_features() {
     let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
     var sched = Scheduler.new(structures, List<RingSearch>())
@@ -680,7 +724,7 @@ impl Scheduler {
         self.next_center_sequence += 1
         let seq = self.next_center_sequence
         self.centers[k].sequence = seq
-        let level = self.ticket_levels.get(k) ?? i32.MAX
+        let level = if self.urgent_chunks.contains(k) { i32.MIN } else { self.ticket_levels.get(k) ?? i32.MAX }
         self.center_ready.push(CenterRank { key: (level, seq, x, z) })
         self.trace_center(CenterEvent.Enqueue((x, z), seq, self.centers[k].layer))
     }
@@ -750,6 +794,30 @@ impl Scheduler {
                     }
                 }
             }
+        } else if not self.urgent_chunks.is_empty() {
+            var remaining = Deque<(i64, u64)>()
+            while let head = self.center_waits.pop_first() {
+                let (k, seq) = head
+                var advanced = false
+                if self.urgent_chunks.contains(k) {
+                    if let active = self.centers.get(k) {
+                        let (x, z) = (i32.wrap(k), i32.wrap(k >> 32))
+                        let n = node(active.layer, x, z)
+                        if active.waiting and active.sequence == seq and self.nodes.contains(n) and self.nodes[n].state == DONE {
+                            _ = self.nodes.remove(n)
+                            self.trace_center(CenterEvent.Complete((x, z), active.layer))
+                            self.centers[k].layer += 1
+                            self.centers[k].waiting = false
+                            self.enqueue_center(x, z)
+                            advanced = true
+                        }
+                    }
+                }
+                if not advanced {
+                    remaining.push_last(head)
+                }
+            }
+            self.center_waits = remaining
         }
         while let (x, z) = self.next_ready_center() {
             let k = chunk_key(x, z)
@@ -803,14 +871,26 @@ impl Scheduler {
     }
 
     pub fn prioritize_chunks(mut self, keys: List<i64>) {
+        var old_keys = List<i64>()
+        if not self.urgent_chunks.is_empty() {
+            for k in self.urgent_chunks {
+                old_keys.push(k)
+            }
+        }
         self.urgent_chunks.clear()
         self.urgent_nodes.clear()
         self.urgent_ready.clear()
-        if keys.is_empty() {
-            return
-        }
         for k in keys {
             self.add_urgent_chunk(i32.wrap(k), i32.wrap(k >> 32))
+        }
+        for k in old_keys {
+            if not self.urgent_chunks.contains(k) {
+                if let center = self.centers.get(k) {
+                    if not center.waiting {
+                        self.enqueue_center(i32.wrap(k), i32.wrap(k >> 32))
+                    }
+                }
+            }
         }
     }
 
@@ -820,11 +900,16 @@ impl Scheduler {
                 self.urgent_ready.push(Deque<i64>())
             }
         }
-        self.urgent_chunks.insert(chunk_key(x, z))
+        let k = chunk_key(x, z)
+        let was_urgent = self.urgent_chunks.contains(k)
+        self.urgent_chunks.insert(k)
         self.prioritize_node(node(FINISH, x, z))
         self.prioritize_node(node(DECORATE, x, z))
-        if let center = self.centers.get(chunk_key(x, z)) {
+        if let center = self.centers.get(k) {
             self.prioritize_node(node(center.layer, x, z))
+            if not was_urgent and not center.waiting {
+                self.enqueue_center(x, z)
+            }
         }
     }
 
