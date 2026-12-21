@@ -2170,9 +2170,7 @@ pub struct DeferredWeatherHit {
     pub next_roll: i32
 }
 
-fn weather_hit_supported(f: Facts, state: u32, flags: u32) -> bool {
-    if flags & FLUID_RANDOMLY_TICKING != 0 { return false }
-    let block = f.block(state)
+fn weather_block_supported(f: Facts, block: u32) -> bool {
     if f.block_callbacks(block) != 0 { return false }
     let class = f.random_tick_class(block)
     return class == "BlockBehaviour" or class == "SpreadingSnowyBlock"
@@ -2312,6 +2310,67 @@ fn weather_level_revisions_follow_chunk_lifecycle() {
     assert(level.weather_chunk_revision(unrelated) == 0)
     level.set_bounds(-64, 384, 0)
     assert(level.weather_revisions() != before_bounds)
+}
+
+// Takes the readiness flips `level` kept, as whether they're complete and how many there are, and
+// whether `k` is one, and keeps them again from now on with `limit`.
+fn take_flips(level: mut Level, k: i64, limit: usize) -> (bool, usize, bool)? {
+    let taken = level.take_weather_readiness()
+    var flips: (bool, usize, bool)? = none
+    if let kept = taken { flips = some((kept.complete, kept.changes.len(), kept.changes.contains(k))) }
+    level.track_weather_readiness(taken, limit)
+    return flips
+}
+
+@test
+fn weather_loan_looks_up_blocks_again_each_wave() {
+    let level = Level.new(0, 0)
+    var worker = Level.new(0, 0)
+    worker.weather_hit_blocks.push(1u8)
+    // A plugin can give a block callbacks between waves.
+    level.start_weather_loan(mut worker, Shared(Owners.whole(1)), TerrainLoan.new(0, 1), TapedRandom.new(0))
+    assert(worker.weather_hit_blocks.is_empty())
+}
+
+@test
+fn weather_readiness_tracks_only_full_body_transitions() {
+    var level = Level.new(0, 0)
+    let pos = ChunkPos { x: 0, z: 0 }
+    let k = pos.pack()
+    // Nothing is kept before the plan first asks.
+    level.set_full_chunk(k, true)
+    level.put_column_body(k, Body.Flat)
+    assert(take_flips(mut level, k, 2) == none)
+    level.set_full_chunk(k, false)
+    _ = level.take_column_body(k)
+    assert(take_flips(mut level, k, 2) == some((true, 1, true)))
+    // Full but loading isn't ready, and a body over the same flips nothing.
+    level.set_full_chunk(k, true)
+    level.put_column_body(k, Body.Loading)
+    assert(take_flips(mut level, k, 2) == some((true, 0, false)))
+    level.put_column_body(k, Body.Flat)
+    assert(level.weather_chunk_ready(pos))
+    assert(take_flips(mut level, k, 2) == some((true, 1, true)))
+    level.mark_terrain_dirty(k)
+    level.put_column_body(k, Body.Flat)
+    assert(take_flips(mut level, k, 2) == some((true, 0, false)))
+    level.set_full_chunk(k, false)
+    assert(not level.weather_chunk_ready(pos))
+    assert(take_flips(mut level, k, 2) == some((true, 1, true)))
+    level.set_full_chunk(k, true)
+    assert(take_flips(mut level, k, 1) == some((true, 1, true)))
+    // At the limit the flips aren't complete, and none after are kept.
+    _ = level.take_column_body(k)
+    assert(not level.weather_chunk_ready(pos))
+    let other = ChunkPos { x: 5, z: -3 }
+    level.make_weather_ready_for_test(other, true)
+    assert(take_flips(mut level, other.pack(), 2) == some((false, 1, false)))
+    level.make_weather_ready_for_test(other, false)
+    assert(take_flips(mut level, other.pack(), 2) == some((true, 1, true)))
+    // Leaving split weather stops keeping them.
+    level.clear_weather_readiness_tracking()
+    level.put_column_body(k, Body.Flat)
+    assert(not level.keeps_weather_readiness())
 }
 
 @test
@@ -2936,6 +2995,14 @@ fn read_owner_slots_follow_layout() {
     assert(next.index(ChunkPos { x: 65, z: 0 }.pack()) == 2)
 }
 
+/// The chunks whose `weather_chunk_ready` flipped while a level kept them, so the split weather
+/// plan rechecks only the 3x3 halos around them (CAL-2561).
+pub struct WeatherReadiness {
+    pub changes: Set<i64> = Set<i64>()
+    /// False once there were too many to keep, when every chunk is checked instead.
+    pub complete: bool = true
+}
+
 pub struct Level {
     pub custom_block_entities: Shared<PluginRegistries>? = none
     pub straw_leave_default: bool = false
@@ -2947,9 +3014,16 @@ pub struct Level {
     trial_undo: List<(BlockPos, u32)> = List<(BlockPos, u32)>()
     trial_mark: (usize, usize) = (0, 0)
     trial_slots: [i64; 12] = [0i64; 12]
+    // By block, whether a weather worker runs its random tick itself: 0 not looked up yet, 1 yes,
+    // 2 no (CAL-2561).
+    weather_hit_blocks: List<u8> = List<u8>()
     weather_full_revision: u64 = 0
     weather_config_revision: u64 = 0
     weather_chunk_revisions: OpenHashMap<i64, u64>? = none
+    // While the split weather plan keeps one, the chunks whose `weather_chunk_ready` flipped since
+    // it last looked, until there are `weather_readiness_limit` of them (CAL-2561).
+    weather_readiness: WeatherReadiness? = none
+    weather_readiness_limit: usize = 0
     weather_loan_revisions: OpenHashMap<i64, (u64, bool)> = OpenHashMap<i64, (u64, bool)>()
     weather_sequence: u64 = 0
     region_reads: RegionReadCaches? = none
@@ -4406,6 +4480,80 @@ impl Level {
         }
     }
 
+    /// Takes the readiness flips kept since `track_weather_readiness`, or none if none were kept.
+    /// Nothing is kept until it's given back.
+    pub fn take_weather_readiness(mut self) -> WeatherReadiness? {
+        return self.weather_readiness.take()
+    }
+
+    /// Keeps readiness flips from now on in `given`, emptied, or a new set the first time, until
+    /// there are `limit` of them, when the plan checks every chunk instead.
+    pub fn track_weather_readiness(mut self, given: own WeatherReadiness?, limit: usize) {
+        var readiness = given ?? WeatherReadiness {}
+        readiness.changes.clear()
+        readiness.complete = true
+        self.weather_readiness = some(readiness)
+        self.weather_readiness_limit = limit
+    }
+
+    /// Stops keeping readiness flips, when the level leaves split weather.
+    pub fn clear_weather_readiness_tracking(mut self) {
+        self.weather_readiness = none
+    }
+
+    /// Whether readiness flips are kept, for tests.
+    pub fn keeps_weather_readiness(self) -> bool {
+        return match self.weather_readiness {
+            some(_) => true,
+            none => false,
+        }
+    }
+
+    /// For tests: makes the chunk at `pos` ready for split weather, a full chunk with a flat body,
+    /// or not full, through the paths that keep readiness flips (CAL-2561).
+    pub fn make_weather_ready_for_test(mut self, pos: ChunkPos, ready: bool) {
+        let k = pos.pack()
+        if ready and not self.columns.slots.contains(k) { self.put_column_body(k, Body.Flat) }
+        self.set_full_chunk(k, ready)
+    }
+
+    fn tracks_weather_readiness(self) -> bool {
+        if let readiness = self.weather_readiness { return readiness.complete }
+        return false
+    }
+
+    fn note_weather_readiness(mut self, k: i64, before: bool) {
+        if self.weather_ready_key(k) == before { return }
+        let limit = self.weather_readiness_limit
+        if let readiness = mut self.weather_readiness {
+            readiness.changes.insert(k)
+            if readiness.changes.len() >= limit { readiness.complete = false }
+        }
+    }
+
+    // `full_chunks`, the slots' bodies and what decides `weather_ready_key` change only here.
+    fn set_full_chunk(mut self, k: i64, full: bool) {
+        let tracked = self.tracks_weather_readiness()
+        let before = tracked and self.weather_ready_key(k)
+        if full { self.full_chunks.insert(k) } else { self.full_chunks.remove(k) }
+        if tracked { self.note_weather_readiness(k, before) }
+    }
+
+    fn put_column_body(mut self, k: i64, column: own Body) {
+        let tracked = self.tracks_weather_readiness()
+        let before = tracked and self.weather_ready_key(k)
+        self.columns.put(k, column)
+        if tracked { self.note_weather_readiness(k, before) }
+    }
+
+    fn take_column_body(mut self, k: i64) -> Body? {
+        let tracked = self.tracks_weather_readiness()
+        let before = tracked and self.weather_ready_key(k)
+        let column = self.columns.take(k)
+        if tracked { self.note_weather_readiness(k, before) }
+        return column
+    }
+
     pub fn refresh_weather_loan(mut self, worker: mut Level, keys: OpenHashSet<i64>, membership_changed: bool) {
         worker.opened = true
         worker.min_section = self.min_section
@@ -4477,6 +4625,21 @@ impl Level {
         worker.set_random(random)
         worker.terrain_trial_failed = false
         worker.terrain_trial = some((owners, loan))
+        // Plugins can change a block's callbacks between waves.
+        worker.weather_hit_blocks.clear()
+    }
+
+    // Whether this weather worker runs the random tick of `state` itself; the rest stop its chunk
+    // for the level to finish (CAL-2455). Each block is looked up once a wave.
+    fn weather_hit_supported(mut self, f: Facts, state: u32, flags: u32) -> bool {
+        if flags & FLUID_RANDOMLY_TICKING != 0 { return false }
+        let block = f.block(state)
+        let i = usize(block)
+        while self.weather_hit_blocks.len() <= i { self.weather_hit_blocks.push(0u8) }
+        if self.weather_hit_blocks[i] == 0u8 {
+            self.weather_hit_blocks[i] = if weather_block_supported(f, block) { 1u8 } else { 2u8 }
+        }
+        return self.weather_hit_blocks[i] == 1u8
     }
 
     /// Starts a chunk of a weather trial on its own random, `random`. If the chunk fails, what it
@@ -4525,7 +4688,10 @@ impl Level {
     }
 
     pub fn weather_chunk_ready(self, pos: ChunkPos) -> bool {
-        let key = pos.pack()
+        return self.weather_ready_key(pos.pack())
+    }
+
+    fn weather_ready_key(self, key: i64) -> bool {
         if not self.full_chunks.contains(key) { return false }
         let slot_body = self.columns.slots.find(key) else return false
         return match slot_body {
@@ -8900,7 +9066,7 @@ impl Level {
             self.columns.invalidate_rtick_at(k)
             self.full_level.insert(k)
             if self.loaded_chunks.contains(k) {
-                self.full_chunks.insert(k)
+                self.set_full_chunk(k, true)
                 cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
                 if not self.pregen_held.is_empty() and self.pregen_held.contains(k) {
                     self.pregen_ready.push(k)
@@ -8909,7 +9075,7 @@ impl Level {
         } else {
             self.columns.invalidate_rtick_at(k)
             self.full_level.remove(k)
-            self.full_chunks.remove(k)
+            self.set_full_chunk(k, false)
             cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
         }
         if let was = self.unconfirmed.find(k) {
@@ -11334,7 +11500,7 @@ impl Level {
             }
             if let t = ticks {
                 if let shared = env {
-                    if self.terrain_trial != none and not weather_hit_supported(shared.value.facts, state, flags) {
+                    if self.terrain_trial != none and not self.weather_hit_supported(shared.value.facts, state, flags) {
                         deferred = some(DeferredWeatherHit { pos: BlockPos { x: wx, y: wy, z: wz }, state: state, draw: next_rv, next_section: next_sec, next_roll: next_roll })
                         return (next_sec, next_roll, true, false)
                     }
@@ -20495,7 +20661,7 @@ impl Level {
         // What waits in it promoted, as its save reads each place; nothing ticks after, so
         // nothing's registered (CAL-913).
         self.promote_for_save(k, false)
-        if let gone = self.columns.take(k) {
+        if let gone = self.take_column_body(k) {
             self.mark_terrain_dirty(k)
             _ = self.came_at.remove(k)
             // `ChunkMap.save` flushes its points of interest first (CAL-960).
@@ -22738,7 +22904,7 @@ impl Level {
     }
 
     fn discard_unheld_read(mut self, k: i64) {
-        if self.columns.take(k) != none {
+        if self.take_column_body(k) != none {
             self.mark_terrain_dirty(k)
         }
         if let revisions = mut self.weather_chunk_revisions { _ = revisions.remove(k) }
@@ -22894,7 +23060,7 @@ impl Level {
         saved.sky = []
         saved.block = []
         if saved.init_only {
-            self.columns.put(k, Body.Saved(saved))
+            self.put_column_body(k, Body.Saved(saved))
             self.marked_unsaved(k)
             return
         }
@@ -22924,7 +23090,7 @@ impl Level {
         if saved.fresh and saved.whole {
             self.marked_unsaved(k)
         }
-        self.columns.put(k, Body.Saved(saved))
+        self.put_column_body(k, Body.Saved(saved))
         self.ensure_start_workers(k)
         self.set_waiting(k)
         self.wait_to_promote(k, waiting)
@@ -23443,7 +23609,7 @@ impl Level {
             self.mark_terrain_dirty(k)
             self.stale(k)
             if self.opened {
-                self.columns.put(k, Body.Loading)
+                self.put_column_body(k, Body.Loading)
                 self.reading.chunks.insert(k)
                 // At 34, decorated and no further, as vanilla's holder takes it to
                 // `INITIALIZE_LIGHT` (CAL-901).
@@ -23453,7 +23619,7 @@ impl Level {
                 }
                 self.ask(k)
             } else {
-                self.columns.put(k, Body.Flat)
+                self.put_column_body(k, Body.Flat)
                 self.came_loaded(k)
             }
         }
@@ -23807,7 +23973,7 @@ impl Level {
         self.finish_asked.remove(k)
         self.columns.invalidate_rtick_at(k)
         self.full_level.remove(k)
-        self.full_chunks.remove(k)
+        self.set_full_chunk(k, false)
         cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
         self.been_full.remove(k)
         _ = self.full_places.remove(k)
@@ -23861,7 +24027,7 @@ impl Level {
                 self.deferred_ghost_seeds.insert(k, DeferredGhostSeed { chunk: chunk, light: light, was_full: was_full })
             }
         }
-        if let gone = self.columns.take(k) {
+        if let gone = self.take_column_body(k) {
             self.stale(k)
             if self.opened {
                 // `ChunkMap.save` flushes its points of interest first (CAL-960).
@@ -25814,7 +25980,7 @@ impl Level {
                     self.tell_full(k, now_full)
                 }
                 self.sync_loaded(k)
-                self.columns.put(k, Body.Flat)
+                self.put_column_body(k, Body.Flat)
                 self.came(k, LightBody.Flat, [], [], false)
             },
             Loaded.Lit(s) => self.accept(k, Loaded.Saved(s)),
@@ -25870,7 +26036,7 @@ impl Level {
                 }
                 self.inhabited_set_k(k, saved.inhabited)
                 if not self.lighting {
-                    self.columns.put(k, Body.Saved(saved))
+                    self.put_column_body(k, Body.Saved(saved))
                     self.ensure_start_workers(k)
                     self.set_waiting(k)
                     self.wait_to_promote(k, waiting)
@@ -25884,7 +26050,7 @@ impl Level {
                 let light_chunk = if saved.chunk.value.has_packed() { saved.chunk.value.without_packed().into_shared() } else { saved.chunk.copy() }
                 let shape = LightBody.Saved(light_chunk, sources)
                 let lighted = saved.lighted
-                self.columns.put(k, Body.Saved(saved))
+                self.put_column_body(k, Body.Saved(saved))
                 self.ensure_start_workers(k)
                 self.set_waiting(k)
                 self.wait_to_promote(k, waiting)
@@ -25917,7 +26083,7 @@ impl Level {
         self.initialized.remove(k)
         self.lit.remove(k)
         self.loaded_chunks.remove(k)
-        self.full_chunks.remove(k)
+        self.set_full_chunk(k, false)
         cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
         self.relighting.remove(k)
         self.light_seeding.remove(k)
@@ -27127,7 +27293,7 @@ impl Level {
             let newly = not self.loaded_chunks.contains(k)
             self.loaded_chunks.insert(k)
             if self.full_level.contains(k) {
-                self.full_chunks.insert(k)
+                self.set_full_chunk(k, true)
                 cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
                 if not self.pregen_held.is_empty() and self.pregen_held.contains(k) {
                     self.pregen_ready.push(k)
@@ -27143,7 +27309,7 @@ impl Level {
         } else {
             self.columns.invalidate_rtick_at(k)
             self.loaded_chunks.remove(k)
-            self.full_chunks.remove(k)
+            self.set_full_chunk(k, false)
             cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
         }
     }
