@@ -271,6 +271,7 @@ Direction values packed into `(target >> 8) & 0xFF` for `CallKind.frame` invocat
 | `serverbound` | 0 | From the client to the server. |
 | `clientbound` | 1 | From the server to the client. |
 | `closed` | 2 | The connection closed. The invocation is read-only; mutating net calls return `wrong_phase`. |
+| `accepted` | 3 | Login accepted, before configuration or waiting for acknowledgement. The packet ID is zero. Input is the resolved profile as unnamed NBT with `name`, `uuid` (IntArray) and optional `properties`. Use `frame_emit` for the login reply. There is no packet to replace or cancel. |
 
 ### CallKind
 
@@ -301,6 +302,7 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 | Value | Number | Means |
 | --- | --- | --- |
 | `own_login` | 1 | The plugin owns the login wire exchange instead of Calcite's 26.4.1 X25519 flow. Calcite forwards all inbound login frames to `frame` calls and waits for `connection_login_complete` or `connection_disconnect`. |
+| `notify_accepted` | 4 | Requires `own_login`. Request one `accepted` frame after all admission checks and any duplicate login wait. No notice on refusal. |
 
 ### BlockCallback
 

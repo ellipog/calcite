@@ -271,6 +271,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `serverbound` | 0 | クライアントからサーバーへ。 |
 | `clientbound` | 1 | サーバーからクライアントへ。 |
 | `closed` | 2 | 接続が切断されました。呼び出しは読み取り専用で、変更系の net 呼び出しは `wrong_phase` を返します。 |
+| `accepted` | 3 | 構成に移る前のログイン許可。入力は `name`、`uuid`、任意の `properties` を含む確定済みの NBT プロフィールです。応答には `frame_emit` を使います。 |
 
 ### CallKind
 
@@ -301,6 +302,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
 | `own_login` | 1 | Calcite の 26.4.1 X25519 ログイン処理の代わりにプラグインがログイン通信全体を制御します。ログイン中の全受信フレームが `frame` 呼び出しに渡され、`connection_login_complete` または `connection_disconnect` を待ちます。 |
+| `notify_accepted` | 4 | `own_login` が必要です。重複接続の待機を含むすべての検査の後に `accepted` 通知を一度受け取ります。拒否時は通知されません。 |
 
 ### BlockCallback
 

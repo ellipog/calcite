@@ -271,6 +271,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `serverbound` | 0 | 从客户端发往服务端。 |
 | `clientbound` | 1 | 从服务端发往客户端。 |
 | `closed` | 2 | 连接已关闭。该调用只读，修改类 net 调用返回 `wrong_phase`。 |
+| `accepted` | 3 | 登录已获准，尚未进入配置阶段。输入是含 `name`、`uuid` 和可选 `properties` 的最终 NBT 档案。用 `frame_emit` 发送登录回复。 |
 
 ### CallKind
 
@@ -301,6 +302,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
 | `own_login` | 1 | 由插件接管登录阶段的线协议交互，替代 Calcite 的 26.4.1 X25519 登录流程。Calcite 将所有登录入站帧转发到 `frame` 调用，并等待 `connection_login_complete` 或 `connection_disconnect`。 |
+| `notify_accepted` | 4 | 需要 `own_login`。在所有准入检查和重复连接等待结束后接收一次 `accepted` 通知。拒绝时不通知。 |
 
 ### BlockCallback
 

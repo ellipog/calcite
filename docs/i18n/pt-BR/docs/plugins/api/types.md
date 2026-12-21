@@ -271,6 +271,7 @@ Valores de direção empacotados em `(target >> 8) & 0xFF` para invocações `Ca
 | `serverbound` | 0 | Do cliente para o servidor. |
 | `clientbound` | 1 | Do servidor para o cliente. |
 | `closed` | 2 | A conexão foi fechada. A invocação é somente leitura; chamadas net mutáveis retornam `wrong_phase`. |
+| `accepted` | 3 | Login aceito antes da configuração. A entrada é o perfil NBT final com `name`, `uuid` e `properties` opcionais. Responda com `frame_emit`. |
 
 ### CallKind
 
@@ -301,6 +302,7 @@ Opções passadas para `connection_translate` ao reivindicar uma conexão para t
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `own_login` | 1 | O plugin assume a troca de login na rede no lugar do fluxo X25519 26.4.1 do Calcite. O Calcite encaminha todos os quadros de login recebidos para chamadas `frame` e aguarda `connection_login_complete` ou `connection_disconnect`. |
+| `notify_accepted` | 4 | Requer `own_login`. Solicita um aviso `accepted` após todas as verificações de acesso e a espera pela conexão anterior. Nenhum aviso em caso de recusa. |
 
 ### BlockCallback
 

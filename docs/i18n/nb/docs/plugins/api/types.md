@@ -271,6 +271,7 @@ Retningsverdier pakket i `(target >> 8) & 0xFF` for `CallKind.frame`-kall.
 | `serverbound` | 0 | Fra klienten til serveren. |
 | `clientbound` | 1 | Fra serveren til klienten. |
 | `closed` | 2 | Tilkoblingen ble lukket. Kallet er skrivebeskyttet; endrende net-kall returnerer `wrong_phase`. |
+| `accepted` | 3 | Godkjent innlogging før konfigurasjon. Inndata er den endelige profilen i NBT med `name`, `uuid` og eventuelle `properties`. Send innloggingssvaret med `frame_emit`. |
 
 ### CallKind
 
@@ -301,6 +302,7 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
 | `own_login` | 1 | Pluginen styrer innloggingsutvekslingen i stedet for Calcites 26.4.1 X25519-flyt. Calcite sender alle innkommende login-rammer til `frame`-kall og venter på `connection_login_complete` eller `connection_disconnect`. |
+| `notify_accepted` | 4 | Krever `own_login`. Be om én `accepted`-melding etter alle adgangskontroller, også venting på en tidligere tilkobling. Ingen melding ved avslag. |
 
 ### BlockCallback
 

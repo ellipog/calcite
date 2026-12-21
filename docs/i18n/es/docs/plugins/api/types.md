@@ -271,6 +271,7 @@ Valores de dirección empaquetados en `(target >> 8) & 0xFF` para llamadas `Call
 | `serverbound` | 0 | Del cliente al servidor. |
 | `clientbound` | 1 | Del servidor al cliente. |
 | `closed` | 2 | La conexión se cerró. La invocación es de solo lectura; las llamadas net mutables devuelven `wrong_phase`. |
+| `accepted` | 3 | Inicio de sesión aceptado antes de la configuración. La entrada es el perfil NBT definitivo con `name`, `uuid` y `properties` opcionales. Usa `frame_emit` para responder. |
 
 ### CallKind
 
@@ -301,6 +302,7 @@ Opciones pasadas a `connection_translate` al reclamar una conexión para traducc
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `own_login` | 1 | El plugin controla el intercambio de inicio de sesión en lugar del flujo X25519 de 26.4.1 de Calcite. Calcite reenvía todas las tramas entrantes de login a llamadas `frame` y espera `connection_login_complete` o `connection_disconnect`. |
+| `notify_accepted` | 4 | Requiere `own_login`. Solicita un aviso `accepted` tras todos los controles de acceso y la espera por otra conexión. No se envía si se deniega el acceso. |
 
 ### BlockCallback
 

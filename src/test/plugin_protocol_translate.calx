@@ -18,11 +18,11 @@ import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{
     AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CAP_EVENTS, CAP_NET_HTTP,
     CAP_RAW_PACKETS, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, FEATURE_CORE,
-    FEATURE_RAW_PACKETS, FRAME_DIRECTION_CLOSED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION,
+    FEATURE_RAW_PACKETS, FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLOSED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION,
     PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE,
     PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_ITEM,
     SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_OK,
-    STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN,
+    STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN,
 }
 import plugin.block_views.{BlockView}
 import plugin.bundle.{native_ext}
@@ -300,7 +300,8 @@ fn host_v1_calls() {
     yes(read_nbt_compound(info_bytes)["protocol"] == Tag.Int(778i32), "connection_info protocol")
 
     check("{host.connection_translate(tok, current, 777, 0x80u32)}", "{STATUS_BAD_ARGUMENT}", "unknown translate flag")
-    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_OWN_LOGIN)}", "{STATUS_OK}", "connection_translate in handshake")
+    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_NOTIFY_ACCEPTED)}", "{STATUS_BAD_ARGUMENT}", "accepted requires login ownership")
+    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_NOTIFY_ACCEPTED)}", "{STATUS_OK}", "connection_translate in handshake")
     check("{host.connection_state_write(tok, current, [1u8, 2, 3])}", "{STATUS_OK}", "state write")
     var rdata = List<u8>()
     let rs = host.connection_state_read(tok, current, mut rdata)
@@ -1093,7 +1094,10 @@ fn tcp_own_login_encryption_and_compression() {
 // 6b. Live TCP: TRANSLATE_FLAG_OWN_LOGIN with enter_configuration = 0 & hot_restart_refused
 // ---------------------------------------------------------------------------
 
-struct OwnLoginAckTranslator {}
+struct OwnLoginAckTranslator {
+    notify: bool = false
+    enter: bool = false
+}
 
 impl NetPlugins for OwnLoginAckTranslator {
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
@@ -1105,19 +1109,58 @@ impl NetPlugins for OwnLoginAckTranslator {
             var p = ClientIntention.read(mut r)!
             p.protocol_version = PROTOCOL_VERSION
             _ = out.replace(body(p))
-            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN))
+            let flags = if self.notify { TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_NOTIFY_ACCEPTED } else { TRANSLATE_FLAG_OWN_LOGIN }
+            out.translate_claim = some((777, flags))
             return out
         }
         if kind != CALL_KIND_FRAME { return out }
         let state = u32.wrap(target & 0xFFu64)
         let dir = u32.wrap((target >> 8) & 0xFFu64)
         let pid = u32.wrap(target >> 16)
-        if state == PROTOCOL_STATE_LOGIN and dir == DIRECTION_SERVERBOUND and pid == 0x55 {
+        if dir == FRAME_DIRECTION_ACCEPTED {
+            yes(self.notify and state == PROTOCOL_STATE_LOGIN and pid == 0, "opted in, still in login")
+            let (p, _) = parse_login_profile(input)!
+            yes(p.name == "AckPlayer" and p.id.to_string() == "069a79f4-44e9-4726-a5be-fca90e38aaf5", "resolved non-offline UUID")
             _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x7A, [9u8])
-            out.frame_ops.push(FrameOp.CompleteLogin(profile_nbt("AckPlayer", none, some(false))))
+        }
+        if state == PROTOCOL_STATE_LOGIN and dir == DIRECTION_SERVERBOUND and pid == 0x55 {
+            if not self.notify { _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x7A, [9u8]) }
+            let uuid: str? = if self.notify { some("069a79f4-44e9-4726-a5be-fca90e38aaf5") } else { none }
+            out.frame_ops.push(FrameOp.CompleteLogin(profile_nbt("AckPlayer", uuid, some(self.enter))))
         }
         return out
     }
+}
+
+fn tcp_login_accepted(enter: bool) {
+    var h = NetHooks()
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    h.plugins = OwnLoginAckTranslator { notify: true, enter: enter }
+    h.freeze()
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
+    let hello = packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake)
+    rig.send(hello.copy())
+    rig.send(packet_bytes(0x55, []))
+    rig.tick(50)
+    var first = Reader.new(rig.clients[0].frame() ?? panic("missing acceptance reply"))
+    yes(first.varint()! == 0x7A and first.rest() == [9u8], "accepted before any configuration traffic")
+    if not enter { rig.send(packet(ServerboundLoginAcknowledged {}, State.Login)) }
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig.tick(50)
+    while let frame = rig.clients[0].frame() {
+        var rd = Reader.new(frame)
+        yes(rd.varint()! != 0x7A, "only one acceptance")
+    }
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    yes(rig.took(0, ClientboundLogin.id(State.Play)), "accepted login reaches play")
+    let second = rig.connect()
+    rig.send(hello, second)
+    rig.send(packet_bytes(0x55, []), second)
+    yes(not rig.took(second, 0x7A), "no success while the first player is still in the world")
+    rig.tick(50)
+    rig.tick(50)
+    yes(rig.took(second, 0x7A), "success after duplicate leaves")
 }
 
 fn tcp_own_login_ack_and_hot_restart_refused() {
@@ -1271,6 +1314,7 @@ fn tcp_own_login_ack_waits_until_max_login_ticks() {
 // ---------------------------------------------------------------------------
 
 struct OwnLoginCloseTracker {
+    accepted: Sender<u64>
     closed_states: Sender<u32>
 }
 
@@ -1284,13 +1328,14 @@ impl NetPlugins for OwnLoginCloseTracker {
             var p = ClientIntention.read(mut r)!
             p.protocol_version = PROTOCOL_VERSION
             _ = out.replace(body(p))
-            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN))
+            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_NOTIFY_ACCEPTED))
             return out
         }
         if kind != CALL_KIND_FRAME { return out }
         let state = u32.wrap(target & 0xFFu64)
         let dir = u32.wrap((target >> 8) & 0xFFu64)
         let pid = u32.wrap(target >> 16)
+        if dir == FRAME_DIRECTION_ACCEPTED { self.accepted.send(connection) }
         if dir == FRAME_DIRECTION_CLOSED {
             self.closed_states.send(state)
             return out
@@ -1307,7 +1352,8 @@ fn tcp_own_login_disconnect_mid_wait() {
     var closed_rx = Receiver<u32>()
     var h = NetHooks()
     check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
-    h.plugins = OwnLoginCloseTracker { closed_states: closed_rx.sender() }
+    var accepted = Receiver<u64>()
+    h.plugins = OwnLoginCloseTracker { accepted: accepted.sender(), closed_states: closed_rx.sender() }
     h.freeze()
     var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
 
@@ -1340,6 +1386,7 @@ fn tcp_own_login_disconnect_mid_wait() {
             saw_login_closed = true
         }
     }
+    yes(accepted.next() != none and accepted.next() == none, "only the first login was accepted")
     yes(saw_login_closed, "translator received FRAME_DIRECTION_CLOSED in Login when client dropped mid-wait")
     no_error_logs(mut rig.server, "disconnect mid WaitingForDupe wait")
 
@@ -1913,6 +1960,8 @@ pub fn main() {
     tcp_handshake_disconnect_and_online_778()
     tcp_raw_frame_translation()
     tcp_own_login_encryption_and_compression()
+    tcp_login_accepted(true)
+    tcp_login_accepted(false)
     tcp_own_login_ack_and_hot_restart_refused()
     tcp_own_login_ack_waits_for_duplicate()
     tcp_own_login_ack_waits_until_max_login_ticks()
