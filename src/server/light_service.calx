@@ -797,15 +797,17 @@ impl LightService {
         self.moved.clear()
     }
 
+    fn set_urgent_chunks(mut self, keys: List<i64>) {
+        self.urgent_chunks.clear()
+        for k in keys {
+            self.urgent_chunks.insert(k)
+        }
+    }
+
     // Takes an ask in.
     fn take(mut self, ask: own LightAsk, done: mut LightDone) {
         match ask {
-            LightAsk.ChunkWait(keys) => {
-                self.urgent_chunks.clear()
-                for k in keys {
-                    self.urgent_chunks.insert(k)
-                }
-            },
+            LightAsk.ChunkWait(keys) => self.set_urgent_chunks(keys),
             LightAsk.ForwardChunks(keys) => {
                 self.forward_chunks.clear()
                 for k in keys {
@@ -1557,6 +1559,39 @@ pub struct LightThread {
     pub waker: Waker
 }
 
+// Peeks the last `LightAsk.ChunkWait` before the first `RegistryBarrier` in `taken` without
+// reordering or dropping any asks, so `LightService.taken` and `done.covered` stay strictly
+// aligned with `light_sent` even across partial `LIGHT_ASKS` steps and panics. When multiple
+// `ChunkWait` asks appear in that prefix, updates earlier entries in-place to the latest keys so
+// an earlier step cannot overwrite the newer priority back to a stale list.
+fn peek_chunk_wait(taken: mut Deque<LightAsk>) -> List<i64>? {
+    if taken.is_empty() {
+        return none
+    }
+    var count: usize = 0
+    var prefix_len: usize = 0
+    var latest: List<i64>? = none
+    for ask in taken {
+        if let LightAsk.RegistryBarrier(_, _) = ask {
+            break
+        }
+        if let LightAsk.ChunkWait(keys) = ask {
+            count += 1
+            latest = some(keys.copy())
+        }
+        prefix_len += 1
+    }
+    let keys = latest else return none
+    if count > 1 {
+        for i in 0..prefix_len {
+            if let LightAsk.ChunkWait(_) = taken[i] {
+                taken[i] = LightAsk.ChunkWait(keys.copy())
+            }
+        }
+    }
+    return some(keys)
+}
+
 impl Task for LightThread {
     fn run(own self) {
         thread_name("Light")
@@ -1571,7 +1606,7 @@ impl Task for LightThread {
         var quiet = false
         var budget = Budget.new(Site.Light)
         loop {
-            while taken.len() < LIGHT_ASKS {
+            while taken.len() < LIGHT_ASKS * 8 {
                 var got = asks.next() else break
                 while let a = got.pop_first() {
                     taken.push_last(a)
@@ -1627,6 +1662,9 @@ impl Task for LightThread {
                     }
                 }
                 continue
+            }
+            if let urgent = peek_chunk_wait(mut taken) {
+                s.set_urgent_chunks(urgent)
             }
             let res = if n == taken.len() {
                 let batch = taken
@@ -1776,7 +1814,7 @@ impl Task for ShardThread {
         var quiet = false
         var budget = Budget.new(Site.Light)
         loop {
-            while taken.len() < LIGHT_ASKS {
+            while taken.len() < LIGHT_ASKS * 8 {
                 var got = asks.next() else break
                 while let a = got.pop_first() {
                     taken.push_last(a)
@@ -1834,6 +1872,9 @@ impl Task for ShardThread {
                     }
                 }
                 continue
+            }
+            if let urgent = peek_chunk_wait(mut taken) {
+                s.set_urgent_chunks(urgent)
             }
             let res = if n == taken.len() {
                 let batch = taken
@@ -2685,4 +2726,57 @@ impl LightRouter {
 // The chunk a packed position is.
 fn unpacked(k: i64) -> ChunkPos {
     return ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+}
+
+@test
+fn peek_chunk_wait_applies_latest_without_reordering() {
+    var q = Deque<LightAsk>()
+    q.push_last(LightAsk.Went { k: 1, save: false })
+    q.push_last(LightAsk.ChunkWait([10]))
+    q.push_last(LightAsk.Went { k: 2, save: false })
+    q.push_last(LightAsk.ChunkWait([20]))
+    q.push_last(LightAsk.Went { k: 3, save: false })
+    let latest = peek_chunk_wait(mut q)!
+    assert(latest.len() == 1 and latest[0] == 20)
+    // Length and positions are strictly preserved so `LightService.taken` stays exact.
+    assert(q.len() == 5)
+    if let LightAsk.Went { k, .. } = q.pop_first()! {
+        assert(k == 1)
+    } else {
+        panic("expected Went(1) at index 0")
+    }
+    if let LightAsk.ChunkWait(keys) = q.pop_first()! {
+        assert(keys.len() == 1 and keys[0] == 20, "earlier ChunkWait must be updated in-place")
+    } else {
+        panic("expected updated ChunkWait at index 1")
+    }
+    if let LightAsk.Went { k, .. } = q.pop_first()! {
+        assert(k == 2)
+    } else {
+        panic("expected Went(2) at index 2")
+    }
+    if let LightAsk.ChunkWait(keys) = q.pop_first()! {
+        assert(keys.len() == 1 and keys[0] == 20)
+    } else {
+        panic("expected ChunkWait([20]) at index 3")
+    }
+    if let LightAsk.Went { k, .. } = q.pop_first()! {
+        assert(k == 3)
+    } else {
+        panic("expected Went(3) at index 4")
+    }
+
+    var blocked = Deque<LightAsk>()
+    blocked.push_last(LightAsk.Went { k: 1, save: false })
+    let (_, barrier) = LightRegistryFence.new()
+    blocked.push_last(barrier)
+    blocked.push_last(LightAsk.ChunkWait([30]))
+    assert(peek_chunk_wait(mut blocked) == none, "must not peek past RegistryBarrier")
+    assert(blocked.len() == 3)
+
+    var plain = Deque<LightAsk>()
+    plain.push_last(LightAsk.Went { k: 4, save: false })
+    plain.push_last(LightAsk.Went { k: 5, save: false })
+    assert(peek_chunk_wait(mut plain) == none)
+    assert(plain.len() == 2)
 }
