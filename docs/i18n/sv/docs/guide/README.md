@@ -16,13 +16,13 @@ Calcite har klarat kraven för fas 0 till 5 i sin [plan](../../../../PLAN.md), o
 
 Riggen jämför var och en av dessa med vanillas egen server, paket för paket. De [skillnader](../../../../../rig/differences/README.md) som Calcite behåller med avsikt finns listade. Vanillas kommandon fungerar, bland dem `ban`, `whitelist` och `op`, tillsammans med funktioner, predikat, föremålsmodifierare och recept från datapaket, `/reload` och `/datapack`. En funktion som Calcite inte har ännu skrivs i konsolen när någon stöter på den, som ”… isn't in Calcite yet”. Pluginer kommer i fas 7.
 
-På Linux och macOS förblir spelarna anslutna medan servern startar om med en ny version, och genom en krasch, som kostar högst ungefär en kvarts sekund av spelet: se [Omstarter, krascher och hosting](../../../../hosting.md) (på engelska).
+På Linux och macOS förblir spelarna anslutna medan servern startar om med en ny version, och genom en krasch, som kostar högst ungefär en kvarts sekund av spelet: se [Omstarter, krascher och hosting](../hosting.md).
 
 ## Sidor {#pages}
 
 1. [Kom igång](start.md)
 2. [Inställningar](configuration.md)
-3. [Omstarter, krascher och hosting](../../../../hosting.md) (på engelska)
+3. [Omstarter, krascher och hosting](../hosting.md)
 4. [Docker och hostingpaneler](docker.md)
 5. [Förgenerera chunkar](../pregen.md)
 6. [Bakom en proxy](proxies.md)

@@ -172,7 +172,7 @@ console-style=vanilla
 auto-update=off
 ```
 
-Ändra dem i panelens filhanterare. En ominstallation behåller dem. [Hot restart](../../../../hosting.md#hot-restarts) (på engelska), heartbeat och uppladdning av profiler behåller Calcites standardvärden (på).
+Ändra dem i panelens filhanterare. En ominstallation behåller dem. [Hot restart](../hosting.md#hot-restarts), heartbeat och uppladdning av profiler behåller Calcites standardvärden (på).
 
 Servrar som installerats med en tidigare version av ägget har `heartbeat=false`, `profile-upload=false` och `hot-restart=false` i `calcite.properties`, och en ominstallation behåller dem. Installationsloggen nämner de som finns. För att slå på dem, ta bort de raderna och starta om servern.
 
@@ -192,7 +192,7 @@ Automatisk uppdatering är avstängd från början i en panel, eftersom ägget u
 
 ### Hot restart och automatisk uppdatering {#hot-restart-and-auto-update}
 
-[Hot restart](../../../../hosting.md#hot-restarts) (på engelska) är på i avbildningen och äggen. I avbildningen ägs Calcite i `/opt/calcite` av root, så servern kan inte ersätta det: `restart`, eller `docker kill --signal USR2 calcite`, startar samma program igen. För att starta om till ett nytt bygge utan en ny container, lägg det på volymen och sätt `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`. Tidigare avbildningar skrev `hot-restart=false` i `calcite.properties`, och en befintlig volym behåller den raden. För att slå på hot restart där, ta bort raden eller starta containern med `-e CALCITE_PROPERTY_HOT_RESTART=true`.
+[Hot restart](../hosting.md#hot-restarts) är på i avbildningen och äggen. I avbildningen ägs Calcite i `/opt/calcite` av root, så servern kan inte ersätta det: `restart`, eller `docker kill --signal USR2 calcite`, startar samma program igen. För att starta om till ett nytt bygge utan en ny container, lägg det på volymen och sätt `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`. Tidigare avbildningar skrev `hot-restart=false` i `calcite.properties`, och en befintlig volym behåller den raden. För att slå på hot restart där, ta bort raden eller starta containern med `-e CALCITE_PROPERTY_HOT_RESTART=true`.
 
 Automatisk uppdatering är av i avbildningen och äggen: avbildningens tagg eller äggets variabler väljer versionen. Avbildningen skriver `auto-update=off` bara där `calcite.properties` inte anger den, så ett värde som du anger där står kvar. 26.3-byggena har ingen automatisk uppdatering. I avbildningen misslyckas `auto-update=apply` ensamt med ”binary folder /opt/calcite isn't writable”. För att låta den uppdatera sig själv, kopiera programmet till volymen en gång och peka omstarter mot det:
 
