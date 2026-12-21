@@ -73,6 +73,51 @@ fn def(snbt: String) -> List<u8> {
     return out
 }
 
+// An entity definition with a data-slot default that holds raw NUL bytes. The input is legal
+// NBT, but each NUL takes two bytes when written in Modified UTF-8, growing the string to 65,536.
+fn nul_default_definition() -> List<u8> {
+    var text = String()
+    for _ in 0..32765 {
+        text.push('x')
+    }
+    text.push('\u{0800}')
+    text.push('\u{0800}')
+    var slot = JavaHashMap<String, Tag>()
+    slot.insert(String("name"), Tag.Str(String("v")))
+    slot.insert(String("index"), Tag.Int(8))
+    slot.insert(String("serializer"), Tag.Int(4))
+    slot.insert(String("codec"), Tag.Str(String("string")))
+    slot.insert(String("default"), Tag.Str(text.copy()))
+    var slots = List<Tag>()
+    slots.push(Tag.Compound(slot))
+    var definition = JavaHashMap<String, Tag>()
+    definition.insert(String("data"), Tag.List(slots))
+    var bytes = List<u8>()
+    Tag.Compound(definition).write_any(mut bytes)!
+    var start: usize? = none
+    for i in 0..bytes.len() - 32765 + 1 {
+        if bytes[i] != 120u8 {
+            continue
+        }
+        var same = true
+        for k in 1usize..32765 {
+            if bytes[i + k] != 120u8 {
+                same = false
+                break
+            }
+        }
+        if same {
+            start = some(i)
+            break
+        }
+    }
+    let at = start ?? panic("placeholder run missing")
+    for i in 0usize..32765 {
+        bytes[at + i] = 0u8
+    }
+    return bytes
+}
+
 fn register(r: mut PluginRegistries, registry: u32, name: str, snbt: str) -> AbiHandle {
     let (status, h) = r.register(7, "testmod", registry, String(name), def(String(snbt)))
     check("{status}", "0", "registering {name}: {r.last_error}")
@@ -127,6 +172,37 @@ fn codecs() {
     check(wire_round_trip(Codec.Float, "1.5f"), "1.5f", "a float")
     for pos in ["[I;-33554432,2047,33554431]", "[I;33554431,-2048,-33554432]"] {
         check(wire_round_trip(Codec.BlockPos, pos), String(pos), "packed block position limits")
+    }
+    // Saved strings are limited by their Modified UTF-8 byte count, not their UTF-16 unit count.
+    var wide = String()
+    for _ in 0..32767 {
+        wide.push('\u{0800}')
+    }
+    if let ok = Codec.Str.check(Tag.Str(wide.copy())) {
+        panic("a string over 65,535 Modified UTF-8 bytes was accepted")
+    }
+    var boundary = String()
+    for _ in 0..21845 {
+        boundary.push('\u{0800}')
+    }
+    if let err(e) = Codec.Str.check(Tag.Str(boundary.copy())) {
+        panic("a string of 65,535 Modified UTF-8 bytes was refused: {e}")
+    }
+    var expanded = String()
+    for _ in 0..32765 {
+        expanded.push('\u{0}')
+    }
+    expanded.push('\u{0800}')
+    expanded.push('\u{0800}')
+    if let ok = Codec.Str.check(Tag.Str(expanded.copy())) {
+        panic("a string that grows past 65,535 Modified UTF-8 bytes was accepted")
+    }
+    let one = Codec.parse(parse(String("\{type: \"record\", fields: [\{name: \"speed\", type: \"int\"\}]\}"))!)!
+    var keyed = JavaHashMap<String, Tag>()
+    keyed.insert(String("speed"), Tag.Int(1))
+    keyed.insert(wide.copy(), Tag.Int(1))
+    if let ok = one.check(Tag.Compound(keyed)) {
+        panic("a compound key over 65,535 Modified UTF-8 bytes was accepted")
     }
     for shape in ["unit", "\{type:record,fields:[]\}"] {
         let list = Codec.parse(parse("\{type:list,of:{shape}\}")!)!
@@ -1012,6 +1088,8 @@ fn entity_templates() {
         let (status, _) = r.register_budgeted(7, "testmod", REGISTRY_ENTITY_TYPE, String(name), def(String(definition)), mut left, none, modded)
         check("{status}", "{want}", "{name}: {r.last_error}")
     }
+    let (overlong, _) = r.register_budgeted(7, "testmod", REGISTRY_ENTITY_TYPE, String("overlong"), nul_default_definition(), mut left, none, false)
+    check("{overlong}", "{STATUS_BAD_ARGUMENT}", "an overlong default: {r.last_error}")
     let (status, handle) = r.register_budgeted(7, "testmod", REGISTRY_ENTITY_TYPE, "zone", def("\{template: 'interaction', width: 0f, height: 0f, data: [\{name: 'extra', index: 11, serializer: 1, codec: 'varint', default: 9\}, \{name: 'response', index: 10, serializer: 8, codec: 'bool', default: 1b\}, \{name: 'width', index: 8, serializer: 3, codec: 'float', default: 2.0f\}]\}"), mut left, none, false)
     check("{status}", "{STATUS_OK}", "template with matching data and an extra slot")
     let (_, id) = entry_of(handle) else panic("no zone")
