@@ -50,6 +50,61 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 | `inventory_get(inventory, slot)` | Stabelen på plassen som NBT, eller en tom bytesekvens hvis plassen er tom. | `bad_argument` for en plass etter 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `stale_handle`, `out_of_region`. |
 
+## Egendefinerte gjenstander
+
+Registrer typen ved innlasting med tillatelsen `registries`. Både native og Wasm bruker samme SDK. Serveren lagrer `smith:charm`. En vanlig klient ser en smaragd hvis den mangler modellen i ressurspakken. Bruk `creative: false` når bare serveren skal dele ut gjenstanden.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{plugin}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Part}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", name: "Smith", version: "0.1.0")
+pub struct Smith {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var charm = ItemType { base: "minecraft:emerald", max_stack: 1, creative: false }
+        charm.components.insert("smith:charges", Tag.Int(7))
+        _ = try charm.register(ctx, "charm")
+    }
+}
+
+pub fn make_charm(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var item = try new_item("smith:charm")
+    try item.named("Aurora")
+    try item.model("smith:aurora")
+    try item.glint(true)
+    return try item.build(ctx)
+}
+
+pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
+    if stack.is_empty() { return none }
+    var item = try edit_item(ctx, stack)
+    if item.item_id() != "smith:charm" { return none }
+    let Tag.Int(n) = try item.component(ctx, "smith:charges") else return none
+    if n < 1 { return none }
+    try item.set("smith:charges", Tag.Int(n - 1))
+    return some(try item.build(ctx))
+}
+```
+
+`player_item_lore` erstatter linjene ett tillegg viser én spiller. Bruk `ViewerLore.put` med en lokal sti og `send` for å sende hele tabellen fra spillerens region. Send den på nytt ved endringer eller tom for å fjerne den. Registrert ID er standardnøkkelen. `viewer_key` setter den synlige nøkkelen `calcite:lore` i `custom_data` på en stabel. Bruk nøkkelen bare til visning. Kreativ modus viser lagret tekst. Tabellen slettes ved frakobling eller ny innlasting av tillegget.
+
+Send gjeldende plass fra `inventory_get` til `spend` i samme regionkall. Kall bare `inventory_set` ved `some`. `build` kontrollerer hele stabelen uten å endre beholdningen. Ikke skriv tilbake en kopi fra et tidligere kall.
+
+`change` leser endringen og `component` den gjeldende verdien. `unset` skjuler en standardverdi, `reset` gjenoppretter den, og `copy_component` kopierer én beregnet verdi. Bruk `set` for lagrede komponenter som kodeken godtar. Reglene i `Tool` avgjør fart og utbytte hver for seg i rekkefølge. `modifier` erstatter ett par av attributt og ID. `on_consume` legger til en effekt.
+
+`put_data` og `put_tag` lagrer `custom_data` med navnerom som klienten kan se. Ikke stol på disse verdiene for ladninger eller eierskap. Andre programtillegg på serveren kan lese private komponenter. Klienten får dem ikke.
+
 ## Items og beholdere {#items-and-containers}
 
 | Kall | Hva det gjør | Mulige feil |

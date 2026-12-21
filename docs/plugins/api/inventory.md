@@ -238,3 +238,22 @@ int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t seq
 | `items` | `bytes` | One unnamed NBT list of 1 to 36 valid item stacks, up to 262144 bytes. Each stack must fit its own limit. |
 
 Returns 0 on success.
+
+## player_item_lore
+
+Replace this plugin's display lore for one viewer's inventory and open container. Matches the stack's calcite:lore key in custom_data, or its registered item ID when no key is present. Only the calling plugin's namespace is accepted. The saved stack stays unchanged. Creative mode shows the original. Changes last until replaced, plugin reload or disconnect.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 246 | 1.7 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The viewer in this region. |
+| `rows` | `bytes` | An NBT compound from up to 32 namespaced IDs to lists of up to 16 literal strings, 256 UTF-8 bytes per line and 8192 bytes total. An empty list hides the lore. Empty bytes clear all this plugin's overrides for this viewer. |
+
+Returns 0 on success.

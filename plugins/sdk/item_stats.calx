@@ -1,0 +1,146 @@
+/// Plugin-defined stats on equipment. The component stores one contribution
+/// per stack. Plugins sharing the definition can read it and decide when its
+/// effects apply. These values do not register new vanilla attributes.
+module item_stats
+
+import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_DENIED}
+import item_types.{register_private_component}
+import items.{ItemEdit}
+import kit.{Ctx, plugin_id}
+import std.nbt.{Tag}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+// Keep both component and source keys explicit. In particular, a bare
+// name must never default to a vanilla component.
+fn valid_key(id: String) -> bool {
+    if id.len() > 256 { return false }
+    let parts = id.split(":")
+    if parts.len() != 2 or parts[0].is_empty() or parts[1].is_empty() or parts[0].len() > 64 { return false }
+    for side in 0..parts.len() {
+        for i in 0..parts[side].len() {
+            let c = parts[side].byte_at(i)
+            if c >= b'a' and c <= b'z' { continue }
+            if side == 0 and i == 0 { return false }
+            if (c >= b'0' and c <= b'9') or c == b'_' or c == b'-' { continue }
+            if side == 1 and (c == b'.' or c == b'/') { continue }
+            return false
+        }
+    }
+    return true
+}
+
+pub struct Stat {
+    pub id: String
+    pub base: f64
+    pub minimum: f64
+    pub maximum: f64
+}
+
+impl Stat {
+    fn validate(self) ! AbiError {
+        if not valid_key(self.id) or self.id.starts_with("minecraft:") or self.id.starts_with("calcite:") or not self.base.is_finite() or not self.minimum.is_finite() or not self.maximum.is_finite() or self.minimum > self.maximum {
+            fail invalid()
+        }
+    }
+
+    fn check_owner<C: Ctx>(self, ctx: C) ! AbiError {
+        try self.validate()
+        let owner = try plugin_id(ctx)
+        if not self.id.starts_with("{owner}:") { fail AbiError { code: STATUS_DENIED } }
+    }
+
+    /// Register the persistent server-only component once during load.
+    /// Reserve a distinct ID in your namespace for each stat.
+    pub fn register(self, ctx: GlobalCtx) ! AbiError {
+        try self.check_owner(ctx)
+        _ = try register_private_component(ctx, self.id.copy(), Tag.String("double"))
+    }
+
+    /// Edit the detached stack. The caller still validates and commits it.
+    pub fn write<C: Ctx>(self, ctx: C, item: mut ItemEdit, amount: f64) ! AbiError {
+        try self.check_owner(ctx)
+        if not amount.is_finite() { fail invalid() }
+        try item.set(self.id.copy(), Tag.Double(amount))
+    }
+
+    /// A missing contribution differs from a zero contribution. Propagate
+    /// an unknown registry entry or malformed value instead of treating it as zero.
+    pub fn read<C: Ctx>(self, ctx: C, item: ItemEdit) -> f64? ! AbiError {
+        try self.validate()
+        let value = try item.component(ctx, self.id.copy()) else return none
+        let Tag.Double(n) = value else fail invalid()
+        if not n.is_finite() { fail invalid() }
+        return some(n)
+    }
+
+    /// Start a fresh total for one player, for example on equipment changes.
+    pub fn total(self) -> StatTotal ! AbiError {
+        try self.validate()
+        return StatTotal { stat: self.copy() }
+    }
+}
+
+pub enum StatOp {
+    Add
+    MultiplyBase
+    MultiplyTotal
+}
+
+struct Contribution {
+    op: StatOp
+    amount: f64
+}
+
+/// One contribution per source, up to 64. Use different keys for each
+/// equipped slot and set bonus. Never take a source key from the client.
+pub struct StatTotal {
+    stat: Stat
+    sources: LinkedMap<String, Contribution> = LinkedMap<String, Contribution>()
+}
+
+impl StatTotal {
+    pub fn put(mut self, source: String, op: StatOp, amount: f64) ! AbiError {
+        if not valid_key(source) or not amount.is_finite() { fail invalid() }
+        if self.sources.len() >= 64 and not self.sources.contains(source) { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        self.sources.insert(source.copy(), Contribution { op: op, amount: amount })
+    }
+
+    pub fn remove(mut self, source: String) ! AbiError {
+        if not valid_key(source) { fail invalid() }
+        _ = self.sources.remove(source.copy())
+    }
+
+    /// Replace the contribution for a slot. Empty slots and items with no
+    /// matching component remove its old contribution. A failed read leaves it intact.
+    pub fn equip<C: Ctx>(mut self, ctx: C, source: String, op: StatOp, item: ItemEdit?) ! AbiError {
+        if let stack = item {
+            if let amount = try self.stat.read(ctx, stack) {
+                try self.put(source, op, amount)
+                return
+            }
+        }
+        try self.remove(source)
+    }
+
+    /// Add flat amounts first. Base multipliers each use that same subtotal,
+    /// then total multipliers compound in insertion order. Use 0.25 for +25%.
+    /// Clamp once at the end. Overflow is an error, even with a cap.
+    pub fn value(self) -> f64 ! AbiError {
+        var subtotal = self.stat.base
+        for (_, entry) in self.sources {
+            if let StatOp.Add = entry.op { subtotal += entry.amount }
+        }
+        var result = subtotal
+        for (_, entry) in self.sources {
+            if let StatOp.MultiplyBase = entry.op { result += subtotal * entry.amount }
+        }
+        for (_, entry) in self.sources {
+            if let StatOp.MultiplyTotal = entry.op { result *= 1.0 + entry.amount }
+        }
+        if not result.is_finite() { fail invalid() }
+        if result < self.stat.minimum { return self.stat.minimum }
+        if result > self.stat.maximum { return self.stat.maximum }
+        return result
+    }
+}

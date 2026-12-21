@@ -22,6 +22,8 @@ import world.implicit_components.{op_only}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
+import plugin.abi_v1.{EVENT_PLAYER_EQUIPMENT_CHANGED}
+import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
@@ -711,6 +713,8 @@ pub enum PlayerChange {
     Experience(u64, i32)
     Food(u64, FoodStatus)
     Title(u64, List<u8>, List<u8>, i32, i32, i32)
+    ItemLore(u64, u64, JavaHashMap<String, Tag>)
+    EquipmentEffects(u64, u64, i64, List<(i32, i32)>)
     ClearTitle(u64, bool)
     OpenBook(u64, SentStack)
     // Where to, as `/tp` takes them, into another world too.
@@ -4531,6 +4535,79 @@ impl HostV1 for CoreHost {
         let at = registry.value.find(key.to_string()) else return STATUS_NOT_FOUND
         out = done.value.contains(at)
         return STATUS_OK
+    }
+
+    fn player_equipment_effects(mut self, ctx: CtxToken, player: AbiHandle, revision: i64, rows: List<u8>) -> i32 {
+        if let err(e) = self.local_player(player, true) { return e }
+        if revision <= 0 or rows.len() > 1024 { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let call = s.value.event()
+        let epoch = s.value.reload_epoch
+        unsafe { _ = s.into_ptr() }
+        let event = call else return STATUS_WRONG_PHASE
+        if event.event != EVENT_PLAYER_EQUIPMENT_CHANGED { return STATUS_WRONG_PHASE }
+        var input = List<u8>()
+        let status = self.invocation_input(ctx, mut input)
+        if status != STATUS_OK { return status }
+        let ok(Tag.Compound(fields)) = component_tag(input) else return STATUS_BAD_LAYOUT
+        let Tag.Long(raw) = fields.find(String("player")) else return STATUS_BAD_LAYOUT
+        let Tag.Long(rev) = fields.find(String("revision")) else return STATUS_BAD_LAYOUT
+        if raw != i64.wrap(player.raw) { return STATUS_DENIED }
+        if rev != revision or fields.contains("unavailable") { return STATUS_CONFLICT }
+        var bonuses = List<(i32, i32)>()
+        if not rows.is_empty() {
+            var at: usize = 0
+            var budget = Accounter.new(4096, 4)
+            let ok(tag) = read_any(rows, mut at, mut budget) else return STATUS_BAD_LAYOUT
+            if at != rows.len() { return STATUS_BAD_LAYOUT }
+            let Tag.Compound(m) = tag else return STATUS_BAD_ARGUMENT
+            if m.len() > 8 { return STATUS_BAD_ARGUMENT }
+            for (name, value) in m {
+                // No instant, damaging, absorption or on-death effects.
+                match name {
+                    "minecraft:speed" | "minecraft:haste" | "minecraft:strength" | "minecraft:jump_boost" => {},
+                    "minecraft:resistance" | "minecraft:fire_resistance" | "minecraft:water_breathing" => {},
+                    "minecraft:night_vision" | "minecraft:slow_falling" | "minecraft:dolphins_grace" => {},
+                    _ => return STATUS_BAD_ARGUMENT,
+                }
+                let id = gear_effect_id(name.copy()) else return STATUS_BAD_ARGUMENT
+                let Tag.Int(amp) = value else return STATUS_BAD_ARGUMENT
+                if amp < 0 or amp > 255 { return STATUS_BAD_ARGUMENT }
+                bonuses.push((id, amp))
+            }
+        }
+        return self.queue_player(PlayerChange.EquipmentEffects(player.raw, epoch, revision, bonuses), rows.len(), some(player))
+    }
+
+    fn player_item_lore(mut self, ctx: CtxToken, player: AbiHandle, rows: List<u8>) -> i32 {
+        if let err(e) = self.local_player(player) { return e }
+        if rows.len() > 8192 { return STATUS_BAD_ARGUMENT }
+        var owner = String()
+        _ = self.plugin_id(ctx, mut owner)
+        var values = JavaHashMap<String, Tag>()
+        if not rows.is_empty() {
+            var at: usize = 0
+            var budget = Accounter.new(65536, 4)
+            let ok(tag) = read_any(rows, mut at, mut budget) else return STATUS_BAD_LAYOUT
+            if at != rows.len() { return STATUS_BAD_LAYOUT }
+            let Tag.Compound(entries) = tag else return STATUS_BAD_ARGUMENT
+            if entries.len() > 32 { return STATUS_BAD_ARGUMENT }
+            for (key, value) in entries {
+                let ok(id) = Identifier.parse(key.copy()) else return STATUS_BAD_ARGUMENT
+                if id.namespace != owner or id.to_string() != key { return STATUS_DENIED }
+                let Tag.List(lines) = value else return STATUS_BAD_ARGUMENT
+                if lines.len() > 16 { return STATUS_BAD_ARGUMENT }
+                for line in lines {
+                    let Tag.Str(text) = line else return STATUS_BAD_ARGUMENT
+                    if text.len() > 256 { return STATUS_BAD_ARGUMENT }
+                }
+                values.insert(key.copy(), value.copy())
+            }
+        }
+        let state = unsafe { state_at(self.state) }
+        let epoch = state.value.reload_epoch
+        unsafe { _ = state.into_ptr() }
+        return self.queue_player(PlayerChange.ItemLore(player.raw, epoch, values), rows.len(), some(player))
     }
 
     fn player_send_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>, subtitle: List<u8>, fade_in: i32, stay: i32, fade_out: i32) -> i32 {

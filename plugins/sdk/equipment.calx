@@ -1,0 +1,97 @@
+/// Helpers for committed equipment snapshots. Count a set by distinct
+/// slots, including only the pieces the plugin named. Call once per event.
+module equipment
+
+import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT}
+import kit.{Event, to_bytes}
+import item_nbt.{item_bytes}
+import items.{ItemEdit, edit_item}
+import std.nbt.{Tag}
+
+pub enum Slot {
+    MainHand
+    OffHand
+    Head
+    Chest
+    Legs
+    Feet
+    Body
+    Saddle
+}
+
+fn key(slot: Slot) -> String {
+    return match slot {
+        Slot.MainHand => "mainhand",
+        Slot.OffHand => "offhand",
+        Slot.Head => "head",
+        Slot.Chest => "chest",
+        Slot.Legs => "legs",
+        Slot.Feet => "feet",
+        Slot.Body => "body",
+        Slot.Saddle => "saddle",
+    }
+}
+
+fn snapshot(e: Event, previous: bool) -> LinkedMap<String, Tag> ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if e.id != EVENT_PLAYER_EQUIPMENT_CHANGED or (e.get<bool>("unavailable") ?? false) { fail bad }
+    let name = if previous { "before" } else { "after" }
+    let Tag.Compound(parts) = e.fields.find(name) else fail bad
+    return parts.copy()
+}
+
+/// Access item components through the usual codec and registry checks.
+pub fn equipped(ctx: RegionCtx, e: Event, slot: Slot, previous: bool = false) -> ItemEdit? ! AbiError {
+    let parts = try snapshot(e, previous)
+    let item = parts.find(key(slot)) else return none
+    return some(try edit_item(ctx, try item_bytes(item)))
+}
+
+pub struct Piece {
+    pub slot: Slot
+    pub item: String
+}
+
+/// Compare the returned count to each tier's threshold. A repeated slot
+/// is a configuration error, never a second matching piece.
+pub fn set_count(e: Event, pieces: List<Piece>, previous: bool = false) -> usize ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    if pieces.is_empty() or pieces.len() > 8 { fail bad }
+    let parts = try snapshot(e, previous)
+    var seen = List<String>()
+    var count: usize = 0
+    for piece in pieces {
+        let slot = key(piece.slot)
+        if piece.item.is_empty() or seen.contains(slot) { fail bad }
+        seen.push(slot.copy())
+        let Tag.Compound(stack) = parts.find(slot) else continue
+        let Tag.String(id) = stack.find("id") else continue
+        if id == piece.item { count += 1 }
+    }
+    return count
+}
+
+/// Merge overlapping set and single-piece bonuses before submitting one
+/// replacement for this plugin. Other plugins keep their own contributions.
+pub struct Bonuses {
+    entries: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+impl Bonuses {
+    pub fn offer(mut self, effect: String, amplifier: i32 = 0) ! AbiError {
+        if amplifier < 0 or amplifier > 255 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        if let Tag.Int(old) = self.entries.find(effect.copy()) {
+            if old >= amplifier { return }
+        } else if self.entries.len() >= 8 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        self.entries.insert(effect.copy(), Tag.Int(amplifier))
+    }
+
+    pub fn apply(self, ctx: RegionCtx, e: Event) ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        if e.id != EVENT_PLAYER_EQUIPMENT_CHANGED { fail bad }
+        if e.get<bool>("unavailable") ?? false { fail AbiError { code: STATUS_CONFLICT } }
+        let player = e.player("player") else fail bad
+        let revision = e.get<i64>("revision") else fail bad
+        try ctx.player_equipment_effects(player, revision, to_bytes(Tag.Compound(self.entries.copy())))
+    }
+}
