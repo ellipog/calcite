@@ -541,6 +541,71 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
+// Claims the zombie's AI and walks it to 9.5, 2.5 (CAL-2555). Its store counts the `sense` calls
+// it took since its last `act`, and the 13th, one more than a crowd's zombies, runs past its fuel,
+// or traps with @TRAPS@, either of which leaves the store unusable. Its own instance never gets
+// there, as a tick's `sense` calls, one a zombie, all come before their `act`s, but a lane, which
+// takes no `act`, does: on a lane with two calls a tick, the first of every seventh tick.
+const POISONER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_OK, Vec3}
+import std.bytes.{u32_le}
+import std.memory.{Global}
+import std.registration
+
+const TRAPS: bool = @TRAPS@
+
+// The `sense` calls its store took since its last `act`.
+struct Senses {
+    n: u32
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    if abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h) != STATUS_OK { return -1 }
+    if not registration.set(1, i64.wrap(h)) { return -1 }
+    return STATUS_OK
+}
+
+// Traps with `TRAPS`, and otherwise spins with no host call till its fuel runs out.
+fn stop() -> i32 {
+    if TRAPS { panic("the 13th sense call traps") }
+    var h = 1u64
+    var n = 0u64
+    while n < 1000000000 {
+        h = (h * 31 + n) % 1000003
+        n += 1
+    }
+    return i32.wrap(h % 2)
+}
+
+fn sense(ctx: u64) -> i32 {
+    let taken = unsafe { Global<Senses>.take() } ?? Senses { n: 0 }
+    let n = taken.n + 1
+    unsafe { Global.put(Senses { n: n }) }
+    if n == 13 { return stop() }
+    return abi.invocation_output(ctx, [1u8])
+}
+
+fn act(ctx: u64, me: EntitySnapshot) -> i32 {
+    unsafe { Global.put(Senses { n: 0 }) }
+    return abi.mob_navigate(ctx, me.entity, Vec3 { x: 9.5, y: me.y, z: 2.5 }.encode(), 1.0)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    let claimed = registration.get(1) ?? 0
+    if kind != CALL_KIND_PROVIDER or target != u64.wrap(claimed) { return -2 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -3 }
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx) }
+    if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, EntitySnapshot.read(input, 4)) }
+    return -5
+}
+"#
+
 // Claims the zombie's AI (CAL-1799). Its `sense` checks that targeting, attacks, damage, healing
 // and effects return `wrong_phase` and hands `act` the first other mob around. Its `act` checks
 // what those calls refuse, then has the zombie target, chase and hit that mob while it lives,
@@ -1182,6 +1247,9 @@ fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
         let hoarder = join(plugins.copy(), "hoarder")
         build(dir.copy(), calx.copy(), "hoarder", "herd", String(HOARDER), hoarder.copy(), wasm: true, own_unsafe: true)
         write_text(join(hoarder, "capabilities.toml"), "[plugins.herd]\nheap-mb = 8\n")!
+        for (folder, traps) in [("poisoner-burn", "false"), ("poisoner-trap", "true")] {
+            build(dir.copy(), calx.copy(), folder, "herd", source(POISONER, [("@TRAPS@", traps)]), join(plugins.copy(), folder), wasm: true, own_unsafe: true)
+        }
     }
     build(dir, calx, "limits", "limits", String(LIMITS), join(plugins, "limits"), wasm: wasm)
 }
@@ -1709,7 +1777,7 @@ pub fn said(notices: List<Notice>) -> String {
 }
 
 // The pig and the skeleton went as they did with no plugin, and the herd never faulted.
-fn untouched(plain: Scene, other: Scene, what: str) {
+fn untouched(plain: Scene, other: Scene, what: String) {
     let faults = faults_of(other.notices, "herd")
     assert(faults.is_empty(), "the herd faulted beside {what}: {faults}")
     same_lines(plain.pig, other.pig, "the pig beside {what}")
@@ -2960,6 +3028,42 @@ fn lane_replays(v: Vanilla, dir: String, plugins: String) {
     assert(taken.tape == turns.tape and taken.plugins == turns.plugins, "the hoarder replayed with no lanes otherwise: {turns.plugins} against {taken.plugins}")
 }
 
+// A lane whose store a `sense` call left unusable, run past its fuel or trapped, runs none of its
+// later calls that tick, which run in their turns, and has its store made again for the next
+// (CAL-2555): the poisoners' crowd, whose lanes with two calls a tick lose their store on the
+// first of every seventh tick, comes to the same on one worker, on four, sensing in their turns,
+// and recorded and replayed with lanes and without.
+fn poisoned_lanes(v: Vanilla, dir: String, plugins: String) {
+    // A `sense` for each zombie each tick from the one after it was summoned.
+    let calls = u64(CROWD) * u64.wrap(SCENE_TICKS - 1)
+    for (folder, one_name, four_name, turns_name, recorded_name, replayed_name, back_name) in [
+        ("poisoner-burn", "poison-burn-1", "poison-burn-4", "poison-burn-turns", "poison-burn-recorded", "poison-burn-replayed", "poison-burn-back"),
+        ("poisoner-trap", "poison-trap-1", "poison-trap-4", "poison-trap-turns", "poison-trap-recorded", "poison-trap-replayed", "poison-trap-back"),
+    ] {
+        let poisoner = join(plugins.copy(), folder)
+        let one = live_scene(v, dir.copy(), some(poisoner.copy()), one_name, 1, wasm: true, zombies: CROWD)
+        let four = live_scene(v, dir.copy(), some(poisoner.copy()), four_name, 4, wasm: true, zombies: CROWD)
+        let turns = live_scene(v, dir.copy(), some(poisoner.copy()), turns_name, 4, wasm: true, ahead: false, zombies: CROWD)
+        assert(one.ahead > 0 and one.ahead < calls and four.ahead == one.ahead and turns.ahead == 0, "{folder}'s sense ran ahead {one.ahead} times of {calls} on one worker, {four.ahead} on four and {turns.ahead} with that off")
+        for (s, what) in [(four, "on four workers"), (turns, "sensing in their turns")] {
+            untouched(one, s, "{folder} {what}")
+            same_lines(one.zombie, s.zombie, "the zombies {folder} claimed {what}")
+            assert(one.tape == s.tape and one.plugins == s.plugins, "{folder} {what} went otherwise: {s.plugins} against {one.plugins}")
+        }
+        let faults = faults_of(one.notices, "herd")
+        assert(faults.is_empty(), "{folder} faulted: {faults}")
+        let recorded = recorded_scene(v, dir.copy(), poisoner.copy(), recorded_name, 5000, wasm: true, zombies: CROWD)
+        let replayed = replayed_scene(v, dir.copy(), poisoner.copy(), replayed_name, 5000, recorded.log.copy(), wasm: true)
+        let back = replayed_scene(v, dir.copy(), poisoner, back_name, 5000, recorded.log.copy(), wasm: true, ahead: false)
+        assert(recorded.ahead == one.ahead and replayed.ahead == recorded.ahead and back.ahead == recorded.ahead, "{folder}'s sense ran ahead {recorded.ahead} times recorded, {replayed.ahead} replayed with lanes and {back.ahead} without, against {one.ahead} live")
+        for s in [replayed, back] {
+            same_lines(recorded.zombie, s.zombie, "the zombies {folder} claimed, replayed")
+            assert(recorded.tape == s.tape and recorded.plugins == s.plugins, "{folder} replayed otherwise: {s.plugins} against {recorded.plugins}")
+        }
+        same_lines(one.zombie, recorded.zombie, "the zombies {folder} claimed, recorded")
+    }
+}
+
 fn query_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     let queries = join(plugins, "queries")
     let live = recorded_scene(v, dir.copy(), queries.copy(), "query-live", 5000, herd_ns: 1, wasm: wasm)
@@ -3518,7 +3622,10 @@ fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     query_replay(v, dir.copy(), plugins.copy(), wasm)
     act_service_replay(v, dir.copy(), plugins.copy(), wasm)
     act_service_fallback(v, dir.copy(), plugins.copy(), wasm)
-    if wasm { lane_replays(v, dir.copy(), plugins.copy()) }
+    if wasm {
+        lane_replays(v, dir.copy(), plugins.copy())
+        poisoned_lanes(v, dir.copy(), plugins.copy())
+    }
     clocks(v, dir, plugins, wasm)
 }
 
@@ -3590,7 +3697,7 @@ fn suite_in(dir: String) -> bool {
         copy_dir_all(root, plugins.copy())!
         let wasm = join(plugins.copy(), "reader-wasm/reader.wasm")
         assert(is_file(wasm.copy()) and metadata(wasm)!.size > 0, "the published fixtures have no reader for Wasmtime")
-        for file in ["herd/herd", "calm/herd", "idle/idle", "rivals/herd", "rivals/rival", "faulty/herd", "faulty/faulty", "limits/limits", "hoarder/herd"] {
+        for file in ["herd/herd", "calm/herd", "idle/idle", "rivals/herd", "rivals/rival", "faulty/herd", "faulty/faulty", "limits/limits", "hoarder/herd", "poisoner-burn/herd", "poisoner-trap/herd"] {
             let path = join(plugins.copy(), "core-wasm/{file}.wasm")
             assert(is_file(path.copy()) and metadata(path)!.size > 0, "missing or empty fixture: {path}")
         }
