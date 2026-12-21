@@ -23,7 +23,7 @@ På Linux och macOS förblir spelarna anslutna medan servern startar om med en n
 1. [Kom igång](start.md)
 2. [Inställningar](configuration.md)
 3. [Omstarter, krascher och hosting](../../../../hosting.md) (på engelska)
-4. [Docker och hostingpaneler](../../../../guide/docker.md) (på engelska)
+4. [Docker och hostingpaneler](docker.md)
 5. [Förgenerera chunkar](../pregen.md)
 6. [Bakom en proxy](proxies.md)
 7. [Konsolen](console.md)

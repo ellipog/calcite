@@ -132,7 +132,7 @@ För att stoppa servern, skriv `stop` i dess konsol eller tryck Ctrl+C. SIGTERM,
 
 ## Docker {#docker}
 
-Calcite har en egen avbildning, `ghcr.io/ellipog/calcite`, och ägg för Pterodactyl och Pelican: se [Docker och hostingpaneler](../../../../guide/docker.md) (på engelska). För att bygga en avbildning själv på en annan bas:
+Calcite har en egen avbildning, `ghcr.io/ellipog/calcite`, och ägg för Pterodactyl och Pelican: se [Docker och hostingpaneler](docker.md). För att bygga en avbildning själv på en annan bas:
 
 En minimal avbildning behöver libcurl och CA-certifikaten tillagda. Den här `Dockerfile` kör nightly-versionen med sina filer i `/data`, och väljer `calcite-linux-x64.tar.gz` eller `calcite-linux-arm64.tar.gz` utifrån Dockers `TARGETARCH`, så att samma fil kan byggas på både x86-64 och ARM64:
 
@@ -162,4 +162,4 @@ Första starten stoppar vid EULA:n, som på vilket system som helst: sätt `eula
 - [Inställningar](configuration.md): vad du kan ställa in, och hur.
 - [Förgenerera chunkar](../pregen.md): skapa en världs chunkar innan någon går dit.
 - [Bakom en proxy](proxies.md): kör den bakom Velocity.
-- [Docker och hostingpaneler](../../../../guide/docker.md) (på engelska): avbildningen, Docker Compose, Pterodactyl och Pelican.
+- [Docker och hostingpaneler](docker.md): avbildningen, Docker Compose, Pterodactyl och Pelican.

@@ -38,7 +38,7 @@ Det finns ingen utgåva ännu. Varje natt byggs den senaste commit som klarade t
 ## Dokumentation
 
 - [Köra Calcite](sv/docs/guide/README.md): bygga och starta en server, dess inställningar, proxyer, konsolen, inspelning och flytt av världar
-- [Docker och hostingpaneler](../guide/docker.md) (på engelska): avbildningen, Docker Compose och äggen för Pterodactyl och Pelican
+- [Docker och hostingpaneler](sv/docs/guide/docker.md): avbildningen, Docker Compose och äggen för Pterodactyl och Pelican
 - [Byggplan](../PLAN.md): faser, uppgifter och krav
 - [Beslutslogg](../decisions.md): allt som är bestämt, och varför
 - [Förgenerera chunkar](sv/docs/pregen.md): `/pregen`, Chunky inbyggt
