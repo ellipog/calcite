@@ -398,7 +398,7 @@ Resultat: `i32`. Y-koordinaten over den høyeste blokken som passer.
 
 ## terrain_request
 
-Legger en midlertidig lastetillatelse for målchunken i kø etter et vellykket kall. Tillatelsen tas i bruk i en senere tick uten å flytte spilleren. Sjekk om chunken er klar med `terrain_top_y` eller `terrain_block_get`. Returnerer `budget_exceeded` hvis serveren allerede har 16 ventende eller aktive tillatelser.
+Legger en midlertidig lastetillatelse for målchunken i kø etter et vellykket kall. Tillatelsen tas i bruk i en senere tick uten å flytte spilleren. Sjekk om chunken er klar med `terrain_top_y` eller `terrain_block_get`. Returnerer `budget_exceeded` når det samlede antallet ventende og aktive tillatelser på serveren når grensen i `plugin-terrain-tickets`. Standardgrensen er 16.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

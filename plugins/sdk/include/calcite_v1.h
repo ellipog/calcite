@@ -2355,8 +2355,8 @@ CALCITE_V1_IMPORT("terrain_block_get") int32_t calcite_v1_terrain_block_get(uint
 CALCITE_V1_IMPORT("terrain_top_y") int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* Queues a temporary loading ticket for one destination chunk after a successful call. Applies on
  * a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or
- * terrain_block_get. At most 16 tickets may be pending or active across the server; returns
- * budget_exceeded when full. (ID 226)
+ * terrain_block_get. Returns budget_exceeded when pending and active tickets reach the server-wide
+ * plugin-terrain-tickets limit, which defaults to 16. (ID 226)
  */
 CALCITE_V1_IMPORT("terrain_request") int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
 /* The unmodified seed of the world being generated. Vanilla dimensions share the world seed;
