@@ -55,6 +55,8 @@ worldgen-budget-ms = 1000
 heap-mb = 512
 ```
 
+For a protocol translator, `frame-budget-ms` sets a separate limit for each incoming or outgoing frame and the close notice (1 to 60000 ms). Omit it to inherit that plugin's tick limit. Incoming frames still count against the sending client's share. A translator fault still disconnects the client.
+
 ### What a budget measures
 
 A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up.

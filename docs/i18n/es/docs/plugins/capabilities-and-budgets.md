@@ -57,6 +57,8 @@ worldgen-budget-ms = 1000
 heap-mb = 512
 ```
 
+En un traductor de protocolos, `frame-budget-ms` limita cada trama entrante o saliente y el aviso de cierre (de 1 a 60000 ms). Si se omite, se aplica el límite de tick del plugin. Las tramas entrantes siguen consumiendo la cuota del cliente que las envía. Un fallo del traductor desconecta al cliente.
+
 ### Qué mide un presupuesto {#what-a-budget-measures}
 
 Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick.

@@ -119,8 +119,11 @@ pub enum Budget {
     /// for itself. It spends its client's part, so a flood of them skips that client's own calls
     /// on `Client`, but not the budget for clients, so it skips no other client's.
     Packet
+    /// A serverbound translator frame. Charged to its client like Packet, with the
+    /// translator's per-frame limit.
+    InboundFrame
     /// A server-initiated protocol translator `CALL_KIND_FRAME` call (clientbound or close
-    /// notice): always starts with the tick budget for itself so outbound bursts do not corrupt
+    /// notice): always starts with its own frame budget so outbound bursts do not corrupt
     /// the wire stream or stall the client's inbound packets in `waiting_clients`.
     Frame
     /// A raw network hook's call for a packet the server sends (CAL-2072): the tick budget, shared
@@ -1454,7 +1457,8 @@ impl Guard {
                 if theirs >= self.client_part_ns() or (self.client_pool_spent(all) and not first) { 0 } else { i64(self.budgets.tick_ms) }
             },
             Budget.Packet => i64(self.budgets.tick_ms),
-            Budget.Frame => i64(self.budgets.tick_ms),
+            Budget.Frame => i64(self.budgets.frame_ms ?? self.budgets.tick_ms),
+            Budget.InboundFrame => i64(self.budgets.frame_ms ?? self.budgets.tick_ms),
         }
     }
 
@@ -1825,7 +1829,7 @@ impl Guard {
         // `Budget.Outbound`'s. A call on any other budget, `Budget.Client`'s and `Budget.Packet`'s
         // too, is held to its own time alone.
         let spent = self.charged_ns(budget, ms, ns, start, excluded_cpu)
-        if budget == Budget.Client or budget == Budget.Packet {
+        if budget == Budget.Client or budget == Budget.Packet or budget == Budget.InboundFrame {
             // A raw hook's call spends only its client's part: a flood of them skips no other
             // client's calls. What it's charged, as a stall of the host's thread in it isn't its
             // client's doing (CAL-1967).
@@ -1986,6 +1990,23 @@ impl Guard {
         if deferred { self.deferred_notice = some(fault.copy()) }
         return fault
     }
+}
+
+@test
+fn translator_budget_keeps_packet_accounting() {
+    var g = Guard.new(String("frames"), Budgets { tick_ms: 7, frame_ms: some(12) }, 5, 60, native: false)!
+    g.client = 1
+    assert(g.call_ms(Budget.Tick) == 7 and g.call_ms(Budget.Packet) == 7)
+    assert(g.call_ms(Budget.Frame) == 12 and g.left_ns(Budget.InboundFrame) == 12000000)
+    let sent = g.settle(String("net"), Budget.Frame, true, 12, some(0), none, 9000000)
+    assert(sent.fault == none and g.clients.get(1) == none)
+    let received = g.settle(String("net"), Budget.InboundFrame, true, 12, some(0), none, 9000000)
+    assert(received.fault == none and g.clients.get(1) == some(9000000u64))
+    assert(g.client_spent_ns == 0 and g.call_ms(Budget.Tick) == 7 and g.call_ms(Budget.Outbound) == 7)
+    let late = g.settle(String("net"), Budget.Frame, true, 12, some(0), none, 13000000)
+    assert(late.fault != none)
+    var inherited = Guard.new(String("default"), Budgets { tick_ms: 6 }, 5, 60, native: false)!
+    assert(inherited.call_ms(Budget.Frame) == 6 and inherited.call_ms(Budget.InboundFrame) == 6)
 }
 
 @test
