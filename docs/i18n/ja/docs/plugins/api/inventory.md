@@ -238,3 +238,22 @@ int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t seq
 | `items` | `bytes` | 有効なアイテムスタック1〜36個の無名NBTリスト。上限は262144バイトで、各スタックは個別の上限以内にします。 |
 
 成功時は 0 を返します。
+
+## player_item_lore
+
+このプラグインによるアイテム説明文をプレイヤーの所持品と開いているコンテナに置き換えます。custom_data 内の calcite:lore の値、または未設定時は登録済みアイテム ID で照合し、呼び出し元プラグイン自身の名前空間のキーのみ受け付けます。保存内容は変えず、クリエイティブでは元の説明を表示します。再読み込みや切断で解除されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 246 | 1.7 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `rows` | `bytes` | NBT 複合タグ。最大 32 ID、各 16 行、1 行は UTF-8 で 256 バイト、全体は 8192 バイトまで。空のリストで非表示、ゼロバイトで全解除。 |
+
+成功時は 0 を返します。

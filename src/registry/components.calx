@@ -68,7 +68,7 @@ fn make_patch(c: mut Codecs) -> Codec {
     let map_key = c.add(Codec.Custom(read_map_key))
     let map = c.add(Codec.Dispatched(Dispatched { key: map_key, values: exact }))
     c.name(String("component map"), map)
-    let raw = c.add(Codec.Dispatched(Dispatched { key: key, values: values }))
+    let raw = c.add(Codec.Dispatched(Dispatched { key: key, values: values, patch_key: true }))
     c.name(String("component patch record"), raw)
     return Codec.Nested(read_patch)
 }
@@ -302,6 +302,13 @@ pub struct ItemCodecs {
     // stays O(1).
     enchantment_effects: Shared<List<List<String>>> = Shared(List<List<String>>())
     default_max_stacks: Shared<Map<String, i32>> = Shared(Map<String, i32>())
+    // Precomputed 64-bit masks of built-in `minecraft:game_event` entry IDs (0..60) for the five
+    // vibration tags checked on every `game_events.post`.
+    pub ge_vib_mask: u64 = 0u64
+    pub ge_sneak_mask: u64 = 0u64
+    pub ge_shrieker_mask: u64 = 0u64
+    pub ge_warden_mask: u64 = 0u64
+    pub ge_allay_mask: u64 = 0u64
 }
 
 /// An item's components and a dialog in a text component's JSON written as their codecs write
@@ -378,7 +385,7 @@ impl ItemCodecs {
         c.share_defs()
         let enchantment_effects = Shared(effect_components(registries.value))
         let default_max_stacks = Shared(default_max_stacks_of(registries.value))
-        return ItemCodecs {
+        var made = ItemCodecs {
             codecs: c,
             registries: registries,
             stack_at: stack,
@@ -394,6 +401,12 @@ impl ItemCodecs {
             enchantment_effects: enchantment_effects,
             default_max_stacks: default_max_stacks,
         }
+        made.ge_vib_mask = made.game_event_tag_mask("minecraft:vibrations")
+        made.ge_sneak_mask = made.game_event_tag_mask("minecraft:ignore_vibrations_sneaking")
+        made.ge_shrieker_mask = made.game_event_tag_mask("minecraft:shrieker_can_listen")
+        made.ge_warden_mask = made.game_event_tag_mask("minecraft:warden_can_listen")
+        made.ge_allay_mask = made.game_event_tag_mask("minecraft:allay_can_listen")
+        return made
     }
 
     /// Every item's default components read now, as `read_item_defaults` reads them, so a
@@ -961,6 +974,45 @@ impl ItemCodecs {
             _ => {},
         }
         return out
+    }
+
+    /// Bitmask of built-in `minecraft:game_event` entry IDs (0..60) contained in `tag_name`
+    /// (without `#`), for O(1) tag membership checks in `game_events.post`.
+    pub fn game_event_tag_mask(self, tag_name: str) -> u64 {
+        var bi = 0usize
+        if self.registries.value.builtin.len() == 0 or self.registries.value.builtin[0].name.path != "game_event" {
+            let found = self.registries.value.find_builtin(String("game_event")) else return 0u64
+            bi = found
+        }
+        let name = String(tag_name)
+        var mask = 0u64
+        for tag in self.registries.value.builtin[bi].tags {
+            if tag.name.is_named(name) {
+                for v in tag.values {
+                    if v >= 0 and v < 64 {
+                        mask = mask | (1u64 << u64.wrap(v))
+                    }
+                }
+                return mask
+            }
+        }
+        return 0u64
+    }
+
+    /// Whether the entry named `name` in the built-in registry `registry` is in `set` (either a
+    /// tag starting with `#` or an entry name), without allocating a `Tag`.
+    pub fn builtin_in_set(self, registry: str, name: String, set: str) -> bool {
+        var bi = 0usize
+        if self.registries.value.builtin.len() == 0 or self.registries.value.builtin[0].name.path != registry {
+            let found = self.registries.value.find_builtin(String(registry)) else return false
+            bi = found
+        }
+        let entry = self.registries.value.builtin[bi].id_named(name) else return false
+        if set.starts_with("#") {
+            let tag_name = String(set)
+            return self.registries.value.builtin[bi].tag_has(tag_name[1..], entry)
+        }
+        return self.registries.value.builtin[bi].id_named(String(set)) == some(entry)
     }
 
     /// Whether the entry `entry` of the built-in registry `registry` is in `set`, a `HolderSet` as
@@ -1732,15 +1784,25 @@ fn field_of(value: Json, name: str) -> Json? {
     return none
 }
 
-/// `r` with a view for each custom item that has a base, read with codecs over `r`: the base's
-/// default components and the ones every item shares (CAL-2079). `r` as it was where no custom
-/// item has a base, so a server without one writes nothing differently.
+/// `r` with each custom item's default components checked by the component map codec, and a view
+/// for each custom item that has a base, read with codecs over `r`: the base's default components
+/// and the ones every item shares (CAL-2079). `r` as it was where no custom item has a base and
+/// no plugin item defaults were installed, so a server without one writes nothing differently.
 pub fn bind_item_views(r: own Registries) -> Registries ! String {
     let ext = r.item_extensions.copy() else return r
-    if ext.value.bases.is_empty() {
+    if ext.value.bases.is_empty() and ext.value.defaults.is_empty() {
         return r
     }
     var codecs = ItemCodecs.new(Shared(r.copy()))
+    for (entry_name, defaults_map) in ext.value.defaults {
+        let (_, problem) = codecs.component_map_reporting(defaults_map.copy())
+        if let message = problem {
+            fail "{entry_name}'s default components don't read: {message}"
+        }
+    }
+    if ext.value.bases.is_empty() {
+        return r
+    }
     codecs.bind_defaults()
     let shared = match codecs.codecs.shared_defaults {
         some(s) => match s.value {
@@ -2791,6 +2853,36 @@ fn player_fields(c: mut Codecs) {
 // Codec.INT)`; a test instance's `data`, `TestInstanceBlockEntity.Data.CODEC`, and `errors`,
 // `ErrorMarker.LIST_CODEC`.
 fn block_entity_fields(c: mut Codecs) {
+    let spawn = spawn_data_codec(mut c)
+    c.name(String("block entity field SpawnData"), spawn)
+    // `Weighted.codec`: each entry's data and its weight, `NON_NEGATIVE_INT`, in a list that may
+    // be empty, `entryToListCodec`.
+    let weighted = weighted_list_codec(mut c, spawn)
+    block_entity_field(mut c, "SpawnPotentials", weighted)
+    let recipe = id(mut c)
+    let count = i32_codec(mut c)
+    block_entity_field(mut c, "RecipesUsed", Codec.MapOf(MapOf { key: recipe, value: count, before: "ResourceKey[minecraft:recipe / ", after: "]" }))
+    let place = vec3i(mut c)
+    let message = text(mut c)
+    let rotations = c.add(Codec.Names(["none", "clockwise_90", "180", "counterclockwise_90"]))
+    let statuses = c.add(Codec.Names(["cleared", "running", "finished"]))
+    let data_fields: List<Field> = [
+        opt("test", id(mut c)),
+        req("size", place),
+        req("rotation", rotations),
+        req("ignore_entities", bool_codec(mut c)),
+        req("status", statuses),
+        opt("error_message", message),
+    ]
+    block_entity_field(mut c, "data", Codec.Record(data_fields))
+    let marker_fields: List<Field> = [req("pos", place), req("text", message)]
+    let marker = c.add(Codec.Record(marker_fields))
+    block_entity_field(mut c, "errors", Codec.ListOf(Many { of: marker }))
+}
+
+// `SpawnData.CODEC`: its entity's data, a compound, then its custom spawn rules, `CustomSpawnRules.CODEC`,
+// and its equipment, `EquipmentTable.CODEC`, each an optional field.
+fn spawn_data_codec(c: mut Codecs) -> usize {
     // `CustomSpawnRules.CODEC`: each light limit `InclusiveRange.INT`, `lenientOptionalFieldOf`
     // with [0, 15], then `validate`d within it.
     let range = int_interval(mut c, i32.MIN, i32.MAX)
@@ -2814,32 +2906,62 @@ fn block_entity_fields(c: mut Codecs) {
     let table = c.add(Codec.Record(table_fields))
     let compound = c.add(Codec.Custom(read_compound_tag))
     let spawn_fields: List<Field> = [req("entity", compound), opt("custom_spawn_rules", rules), opt("equipment", table)]
-    let spawn = c.add(Codec.Record(spawn_fields))
-    c.name(String("block entity field SpawnData"), spawn)
-    // `Weighted.codec`: each entry's data and its weight, `NON_NEGATIVE_INT`, in a list that may
-    // be empty, `entryToListCodec`.
-    let weighted_fields: List<Field> = [req("data", spawn), req("weight", non_negative_int(mut c))]
+    return c.add(Codec.Record(spawn_fields))
+}
+
+// `WeightedList.codec` of `of`: entries `{data, weight}`, a list that may be empty.
+fn weighted_list_codec(c: mut Codecs, of: usize) -> Codec {
+    let weighted_fields: List<Field> = [req("data", of), req("weight", non_negative_int(mut c))]
     let weighted = c.add(Codec.Record(weighted_fields))
-    block_entity_field(mut c, "SpawnPotentials", Codec.ListOf(Many { of: weighted }))
-    let recipe = id(mut c)
-    let count = i32_codec(mut c)
-    block_entity_field(mut c, "RecipesUsed", Codec.MapOf(MapOf { key: recipe, value: count }))
-    let place = vec3i(mut c)
-    let message = text(mut c)
-    let rotations = c.add(Codec.Names(["none", "clockwise_90", "180", "counterclockwise_90"]))
-    let statuses = c.add(Codec.Names(["cleared", "running", "finished"]))
-    let data_fields: List<Field> = [
-        opt("test", id(mut c)),
-        req("size", place),
-        req("rotation", rotations),
-        req("ignore_entities", bool_codec(mut c)),
-        req("status", statuses),
-        opt("error_message", message),
+    return Codec.ListOf(Many { of: weighted })
+}
+
+/// The message `TrialSpawnerConfig.DIRECT_CODEC` reads `t`, a config given in full, with, as
+/// `TagValueInput` reports it, or none where it reads whole: each field's failure in the record's
+/// order, later fields first, joined by `; `.
+pub fn trial_spawner_config_error(t: Tag) -> String? {
+    var c = Codecs.new()
+    c.nbt = true
+    c.frozen = true
+    let at = trial_spawner_config_codec(mut c)
+    var refs = Refs.new()
+    let got = c.read(at, t.to_typed_json(), Registries { synced: [], builtin: [] }, mut refs)
+    return got.error
+}
+
+// `TrialSpawnerConfig.DIRECT_CODEC`: each field left out at its default, `optionalFieldOf`, the
+// spawn range from 1 to 128, the mob counts `floatRange` from 0 to `Float.MAX_VALUE`, the ticks
+// between spawns from 0 to `Integer.MAX_VALUE`, the spawns `SpawnData.LIST_CODEC`, the loot
+// tables to eject `WeightedList.codec(LootTable.KEY_CODEC)`, and the ominous drop's table an ID.
+fn trial_spawner_config_codec(c: mut Codecs) -> usize {
+    let mobs = c.add(Codec.Float(FloatRange { min: 0.0f32, max: f32.MAX, checked: true, before: "Value ", after: " outside of range [0.0:3.4028235E38]" }))
+    let range = c.add(Codec.Int(IntRange { min: 1, max: 128, before: "Value ", after: " outside of range [1:128]" }))
+    let ticks = c.add(Codec.Int(IntRange { min: 0, max: i32.MAX, before: "Value ", after: " outside of range [0:2147483647]" }))
+    let key = id(mut c)
+    let spawn = spawn_data_codec(mut c)
+    let potentials_codec = weighted_list_codec(mut c, spawn)
+    let potentials = c.add(potentials_codec)
+    let tables_codec = weighted_list_codec(mut c, key)
+    let tables = c.add(tables_codec)
+    var default_tables = List<Tag>()
+    for name in ["minecraft:spawners/trial_chamber/consumables", "minecraft:spawners/trial_chamber/key"] {
+        var entry = JavaHashMap<String, Tag>()
+        entry.insert(String("data"), Tag.Str(String(name)))
+        entry.insert(String("weight"), Tag.Int(1))
+        default_tables.push(Tag.Compound(entry))
+    }
+    let fields: List<Field> = [
+        def("spawn_range", range, Tag.Int(4)),
+        def("total_mobs", mobs, Tag.Float(6.0f32)),
+        def("simultaneous_mobs", mobs, Tag.Float(2.0f32)),
+        def("total_mobs_added_per_player", mobs, Tag.Float(2.0f32)),
+        def("simultaneous_mobs_added_per_player", mobs, Tag.Float(1.0f32)),
+        def("ticks_between_spawn", ticks, Tag.Int(40)),
+        def("spawn_potentials", potentials, Tag.List([])),
+        def("loot_tables_to_eject", tables, Tag.List(default_tables)),
+        def("items_to_drop_when_ominous", key, Tag.Str(String("minecraft:spawners/trial_chamber/items_to_drop_when_ominous"))),
     ]
-    block_entity_field(mut c, "data", Codec.Record(data_fields))
-    let marker_fields: List<Field> = [req("pos", place), req("text", message)]
-    let marker = c.add(Codec.Record(marker_fields))
-    block_entity_field(mut c, "errors", Codec.ListOf(Many { of: marker }))
+    return c.add(Codec.Record(fields))
 }
 
 // `CustomSpawnRules.checkLightBoundaries` on each limit, a `validate` after its lenient field:

@@ -1,0 +1,92 @@
+/// Plugin-side cooldowns. Keep one table per actor on its owning region.
+/// Share the same group and settings across triggers that spend the same
+/// charges. Use the server tick, never client time. Discard the table when
+/// its clock resets. It does not persist or affect vanilla item cooldowns.
+module item_cooldowns
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT}
+
+pub struct Cooldown {
+    pub group: String
+    /// Ticks to recover one charge. The first use starts the timer.
+    pub ticks: i64
+    pub charges: i32 = 1
+}
+
+pub struct Charges {
+    pub available: i32
+    /// Ticks until one more charge returns, or zero when full.
+    pub refill_in: i64
+}
+
+struct Timer {
+    rule: Cooldown
+    spent: i32
+    start: i64
+}
+
+impl Timer {
+    fn advance(mut self, tick: i64) {
+        // Subtract ordered, nonnegative ticks. A deadline computed by
+        // adding a delay to the current tick could overflow.
+        let elapsed = tick - self.start
+        let recovered = elapsed / self.rule.ticks
+        if recovered >= i64(self.spent) {
+            self.spent = 0
+        } else if recovered > 0 {
+            self.spent -= i32.wrap(recovered)
+            self.start = tick - (elapsed % self.rule.ticks)
+        }
+    }
+}
+
+pub struct Cooldowns {
+    last: i64 = 0
+    groups: List<Timer> = []
+}
+
+impl Cooldowns {
+    pub fn new() -> Cooldowns { return Cooldowns {} }
+
+    fn find(mut self, tick: i64, rule: Cooldown) -> usize? ! AbiError {
+        if tick < self.last or rule.group.is_empty() or rule.group.len() > 128 or rule.ticks <= 0 or rule.charges <= 0 {
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        }
+        if tick != self.last {
+            for timer in mut self.groups { timer.advance(tick) }
+            self.groups.retain(|entry| entry.spent != 0)
+            self.last = tick
+        }
+        for (index, timer) in self.groups.enumerate() {
+            if timer.rule.group != rule.group { continue }
+            if timer.rule.ticks != rule.ticks or timer.rule.charges != rule.charges {
+                fail AbiError { code: STATUS_CONFLICT }
+            }
+            return some(index)
+        }
+        return none
+    }
+
+    /// Reading advances time but never starts a timer. Changing a group's
+    /// period or capacity while it is recovering returns conflict.
+    pub fn read(mut self, tick: i64, rule: Cooldown) -> Charges ! AbiError {
+        if let i = try self.find(tick, rule) {
+            return Charges { available: rule.charges - self.groups[i].spent, refill_in: rule.ticks - (tick - self.groups[i].start) }
+        }
+        return Charges { available: rule.charges, refill_in: 0 }
+    }
+
+    /// Spend one charge after conditions pass. A full table rejects new
+    /// groups and retains all live timers. External rewards still need
+    /// their own delivery and recovery checks.
+    pub fn claim(mut self, tick: i64, rule: Cooldown) -> bool ! AbiError {
+        if let i = try self.find(tick, rule) {
+            if self.groups[i].spent == rule.charges { return false }
+            self.groups[i].spent += 1
+        } else {
+            if self.groups.len() >= 64 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+            self.groups.push(Timer { rule: rule.copy(), spent: 1, start: tick })
+        }
+        return true
+    }
+}

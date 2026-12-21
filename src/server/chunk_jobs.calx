@@ -64,7 +64,8 @@ import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack
 import storage.section_delta.{SectionState, read_section_state}
 import storage.store.{RecordKind, RecordStore, StoreId, take_late}
 import world.biome_palette.{BiomeContainer}
-import world.block_entity_updates.{pos_from_tag}
+import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
+import world.vibrations.{Carried as VibCarried}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
 import world.light.{LightStates, SkySources}
@@ -892,6 +893,14 @@ pub fn lit_as_saved(loaded: own Loaded, mobs: bool, legacy: bool) -> Loaded {
 /// A chunk the server holds whole, as it's saved: the chunk, and the rest of what it saves
 /// (D258, D288), with the game time it's saved at, `LastUpdate`, its inhabited time (CAL-145),
 /// and whether its mobs are still to spawn, so it's saved before `minecraft:spawn` (CAL-161).
+/// Deferred vibration overlay carried on `Whole` so snapshot serialization happens off the main
+/// tick thread without copying or invalidating `columns.shared_block_entities`.
+pub struct VibrationPatch {
+    pub pos: BlockPos
+    pub listener: VibCarried? = none
+    pub last_freq: i32 = -1
+}
+
 pub struct Whole {
     pub chunk: Shared<Chunk>
     pub rest: PackedRest
@@ -908,12 +917,108 @@ pub struct Whole {
     pub part_way: Shared<ChunkData>? = none
     /// Whether this whole chunk is held at `minecraft:initialize_light` (lazy `part_way`).
     pub init_only: bool = false
+    /// Optional shared base block-entity map and lightweight per-tick patches materialized on the
+    /// saver/journal worker threads instead of blocking the main tick thread.
+    pub be_base: Shared<OpenHashMap<BlockPos, Tag>>? = none
+    pub be_vib_patches: List<VibrationPatch> = List<VibrationPatch>()
+    pub be_hopper_cd: List<(BlockPos, i32)> = List<(BlockPos, i32)>()
+    pub be_order: List<BlockPos>? = none
+}
+
+fn apply_whole_be_patches(pos: BlockPos, raw: Tag, vib_map: OpenHashMap<BlockPos, VibrationPatch>, cd_map: OpenHashMap<BlockPos, i32>) -> Tag? {
+    let Tag.Compound(found) = raw else return none
+    var tags = found.copy()
+    if not vib_map.is_empty() {
+        if let vp = vib_map.find(pos) {
+            if let l = vp.listener {
+                tags.insert(String("listener"), l.to_tag())
+            }
+            if vp.last_freq >= 0 {
+                tags.insert(String("last_vibration_frequency"), Tag.Int(vp.last_freq))
+            }
+        }
+    }
+    if not cd_map.is_empty() {
+        if let cd = cd_map.get(pos) {
+            tags.insert(String("TransferCooldown"), Tag.Int(cd))
+        }
+    }
+    tags.insert(String("keepPacked"), Tag.Byte(0))
+    return some(Tag.Compound(tags))
 }
 
 impl Whole {
+    fn resolved_block_entities(self) -> List<Tag> {
+        let base = self.be_base else return List<Tag>()
+        if self.be_vib_patches.is_empty() and self.be_hopper_cd.is_empty() {
+            if let o = self.be_order {
+                return saved_block_entities_in(base.value, o.copy())
+            }
+            return saved_block_entities(base.value)
+        }
+        var vib_map = OpenHashMap<BlockPos, VibrationPatch>()
+        for vp in self.be_vib_patches {
+            vib_map.insert(vp.pos, vp.copy())
+        }
+        var cd_map = OpenHashMap<BlockPos, i32>()
+        for (pos, cd) in self.be_hopper_cd {
+            cd_map.insert(pos, cd)
+        }
+        var out = List<Tag>()
+        out.reserve(base.value.len())
+        if let o = self.be_order {
+            var seen_pos = JavaHashSet<BlockPos>()
+            for pos in o {
+                if seen_pos.contains(pos) or not base.value.contains(pos) {
+                    continue
+                }
+                seen_pos.insert(pos)
+                if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                    out.push(tag)
+                }
+            }
+            var rest_pos = OpenHashMap<BlockPos, bool>()
+            for (pos, _) in base.value {
+                if not seen_pos.contains(pos) {
+                    rest_pos.insert(pos, true)
+                }
+            }
+            var places = JavaHashMap<BlockPos, bool>()
+            for (pos, _) in rest_pos {
+                places.insert(pos, true)
+            }
+            for (pos, _) in places {
+                if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                    out.push(tag)
+                }
+            }
+            return out
+        }
+        var places = JavaHashMap<BlockPos, bool>()
+        for (pos, _) in base.value {
+            places.insert(pos, true)
+        }
+        for (pos, _) in places {
+            if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                out.push(tag)
+            }
+        }
+        return out
+    }
+
+    fn resolved_rest(self) -> PackedRest {
+        if self.be_base == none {
+            return self.rest.copy()
+        }
+        return self.rest.with_block_entities(self.resolved_block_entities())
+    }
+
     /// Its rest unpacked, with what its upgrade has still to do, to be saved.
     fn unpacked_rest(self) -> ChunkRest {
         var r = self.rest.unpack()
+        if self.be_base != none {
+            r.block_entities = self.resolved_block_entities()
+        }
         r.upgrade = self.upgrade.copy()
         return r
     }
@@ -2687,7 +2792,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                             none => none,
                         }
                         let existed = s.recent.contains(key)
-                        s.recent.insert(key, RecentFull { chunk: whole.chunk.copy(), rest: whole.rest.copy(), inhabited: whole.inhabited, light_on: whole.light_on, light: shared_light.copy() })
+                        s.recent.insert(key, RecentFull { chunk: whole.chunk.copy(), rest: whole.resolved_rest(), inhabited: whole.inhabited, light_on: whole.light_on, light: shared_light.copy() })
                         if not existed {
                             s.recent_order.push_last(key)
                             while s.recent.len() > RECENT_FULL_MAX {
@@ -5121,7 +5226,7 @@ fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
     var cache = given
     encode_test(shared.value, pos)
     let data = if whole.part_way == none and not sections {
-        saved_data_packed(shared.value, pos, whole.chunk.value, whole.rest, whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only)
+        saved_data_packed(shared.value, pos, whole.chunk.value, whole.resolved_rest(), whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only)
     } else {
         saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only)
     }
@@ -5637,7 +5742,9 @@ enum GenIn {
     Time(GenTime)
     /// Whether bulk idle pregeneration is active (disables flight-trail throttling).
     Bulk(bool)
-    Pregen(bool)
+    /// Whether the generator orders its work as pregeneration does, in turn with the asks
+    /// (CAL-2564).
+    Pregen(bool, u64)
     /// Whether the IO thread's save-encoding queue is backlogged above `SAVE_BACKLOG_HIGH`
     /// (CAL-1791).
     SavePressure(bool)
@@ -5739,6 +5846,7 @@ enum PendingSeq {
     RefsSaved(ChunkPos)
     Drop(ChunkPos)
     Claim(i32, i32, String)
+    Pregen(bool)
 }
 
 // A chunk to generate, with what the IO thread logged and read, and what the worker logged.
@@ -6491,8 +6599,8 @@ struct GenState {
     // them.
     asked: Map<i64, List<GenWork>> = Map<i64, List<GenWork>>()
     // Next `ChunkJobs.ask_chunk` sequence expected in order, out-of-order `GenIn.Make` arrivals
-    // waiting for earlier asks, and sequences already served from disk without generation
-    // (CAL-1795).
+    // (and the other sequenced asks, `PendingSeq`) waiting for earlier asks, and sequences
+    // already served from disk without generation (CAL-1795).
     next_ask_seq: u64 = 1
     pending_seq: Map<u64, PendingSeq> = Map<u64, PendingSeq>()
     done_asks: Set<u64> = Set<u64>()
@@ -6698,7 +6806,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
         GenIn.TicketLevel(_, _, _) => false,
         GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
         _ => true,
     }
 }
@@ -7087,8 +7195,16 @@ impl GenOut {
                     release_thread_mem()
                 }
             },
-            GenIn.Pregen(active) => {
-                s.pregen = some(active)
+            GenIn.Pregen(active, seq) => {
+                if seq == 0 or seq <= s.next_ask_seq {
+                    if seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
+                    }
+                    s.pregen = some(active)
+                    self.drain_pending_seq(mut s)
+                } else {
+                    s.pending_seq.insert(seq, PendingSeq.Pregen(active))
+                }
             },
             GenIn.SavePressure(pressured) => {
                 s.save_pressured = pressured
@@ -8363,6 +8479,7 @@ impl GenOut {
                             sched.claim(x, z, id)
                         }
                     },
+                    PendingSeq.Pregen(active) => s.pregen = some(active),
                 }
                 continue
             }
@@ -9913,8 +10030,12 @@ pub struct ChunkJobs {
     asked: usize = 0
     asked_seen: usize = 0
     fence_open: bool = false
-    // Monotonic sequence stamped onto each `ask_chunk` when a generator is present (CAL-1795).
+    // Monotonic sequence stamped onto each `ask_chunk` when a generator is present (CAL-1795),
+    // and the other asks the generator takes in turn with them, `set_pregen_order`'s among them.
     next_ask_seq: u64 = 0
+    // Whether the generator's to leave pregeneration's order once the asks before it are sent
+    // (CAL-2564).
+    pregen_off_due: bool = false
     // Whether the IO thread is closing the region files.
     closing_away: usize = 0
     close_requested: bool = false
@@ -10287,11 +10408,36 @@ impl ChunkJobs {
         self.to_gen = some(g)
     }
 
+    /// Has the generator order its work as pregeneration does, or not. Leaving that order renews
+    /// its scheduler, which saves the chunks it holds part-way with their references, so it's
+    /// held back to the end of the level's next dispatch, `flush_pregen_off`: the let gos of the
+    /// pass that ended the pregeneration are read back first, on any number of workers
+    /// (CAL-2564). A pregeneration starting before then keeps the generator in that order.
     pub fn set_pregen_order(mut self, active: bool) {
+        if self.to_gen == none { return }
+        if not active {
+            self.pregen_off_due = true
+            return
+        }
+        self.pregen_off_due = false
+        self.send_pregen(true)
+    }
+
+    fn send_pregen(mut self, active: bool) {
         let held = self.to_gen.take() else return
+        self.next_ask_seq += 1
         var g = held
-        g.send(GenIn.Pregen(active))
+        g.send(GenIn.Pregen(active, self.next_ask_seq))
         self.to_gen = some(g)
+    }
+
+    /// Sends the leaving of pregeneration's order held back for the asks before it: the level
+    /// calls it as its dispatch ends, with asks or none, never from a managed read's
+    /// `retry_terrain` (CAL-2564). Asks held for a read that waits go after, as they did.
+    pub fn flush_pregen_off(mut self) {
+        if not self.pregen_off_due { return }
+        self.pregen_off_due = false
+        self.send_pregen(false)
     }
 
     /// Tells the generator whether any joining player currently has pending `PlayerSpawn` or
@@ -10818,6 +10964,7 @@ impl ChunkJobs {
         self.closing_away += 1
         self.expand_savers_for_stop(false)
         if self.drains() {
+            self.flush_pregen_off()
             if let held = self.to_gen.take() {
                 var g = held
                 g.send(GenIn.Close)
@@ -11097,7 +11244,8 @@ impl ChunkJobs {
             self.add_saver(tables)
         }
         let context = self.context_shared()
-        let to_gen = self.to_gen else return
+        let to_gen = self.to_gen.take() else return
+        self.to_gen = some(to_gen.share())
         if self.savers > 0 {
             var g = to_gen.share()
             g.send(GenIn.SaverCount(self.savers))
@@ -11106,7 +11254,7 @@ impl ChunkJobs {
             var g = to_gen.share()
             g.send(GenIn.Time(pending))
         }
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen.share(), to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take() }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take() }) }
     }
 
     // The context the threads started from here share, made once, and again after a registry
@@ -11505,6 +11653,119 @@ pub fn check_renewed_ask_order(waker: Waker) {
     assert(not s.want_full.contains(chunk_key(last - 2, 0)), "renewal upgraded the queued decoration-only ask")
     assert(s.want_queue.pop_first() == some((last - 2, 0, true, u64.wrap(last) - 1)))
     assert(s.want_queue.pop_first() == some((last - 1, 0, false, u64.wrap(last))))
+}
+
+// What `jobs` sent its generator, in order, for the CAL-2564 tests.
+fn sent_to_gen(sent: mut Receiver<GenIn>) -> String {
+    var told = List<String>()
+    while let m = sent.next() {
+        match m {
+            GenIn.Pregen(active, seq) => told.push("pregen {active} {seq}"),
+            GenIn.RefsSaved(p, seq) => told.push("refs {p.x},{p.z} {seq}"),
+            GenIn.Claim(x, z, _, seq) => told.push("claim {x},{z} {seq}"),
+            GenIn.Close => told.push(String("close")),
+            _ => told.push(String("other")),
+        }
+    }
+    return told.join(", ")
+}
+
+/// What a test's jobs sent their generator's thread, from `gen_sent_for_test` (CAL-2564).
+pub struct GenSent {
+    rx: Receiver<GenIn>
+}
+
+impl GenSent {
+    /// What was sent since it was last asked, in order.
+    pub fn told(mut self) -> String {
+        return sent_to_gen(mut self.rx)
+    }
+}
+
+/// Has `jobs` start no IO thread and send what's for its generator's thread to what's given
+/// back, for a test (CAL-2564).
+pub fn gen_sent_for_test(jobs: mut ChunkJobs) -> GenSent {
+    _ = jobs.storage.take()
+    let sent = Receiver<GenIn>()
+    jobs.to_gen = some(sent.sender())
+    return GenSent { rx: sent }
+}
+
+/// Where the generator's told a pregeneration ended, for its test (CAL-2564): at the end of the
+/// level's next dispatch, after the let gos it sends, which the generator takes in first however
+/// they come. Empty where it is, else what's wrong.
+pub fn check_pregen_off_after_refs_saved(jobs: own ChunkJobs, waker: Waker) -> String {
+    var faults = List<String>()
+    var j = jobs
+    var sent = gen_sent_for_test(mut j)
+    let pos = ChunkPos { x: -4, z: -3 }
+    j.set_pregen_order(true)
+    // The dispatch the pregeneration ends in: its let go's pushed before, and sent after. A
+    // managed read's `retry_terrain` sends asks without ending it.
+    j.set_pregen_order(false)
+    j.refs_saved(pos)
+    j.queue_terrain(false)
+    var told = sent.told()
+    if told != "pregen true 1, refs -4,-3 2" {
+        faults.push("a managed read's asks after a pregeneration ended were sent as {told}")
+    }
+    j.flush_pregen_off()
+    // A dispatch with nothing held back sends nothing.
+    j.flush_pregen_off()
+    told = sent.told()
+    if told != "pregen false 3" {
+        faults.push("a dispatch's end after a pregeneration ended sent {told}")
+    }
+    // A pregeneration starting again before the dispatch: the generator never leaves its order.
+    j.set_pregen_order(false)
+    j.set_pregen_order(true)
+    j.flush_pregen_off()
+    told = sent.told()
+    if told != "pregen true 4" {
+        faults.push("a pregeneration started again before a dispatch was sent as {told}")
+    }
+    // What's asked of the generator outside a dispatch goes before the end, which waits for it.
+    j.set_pregen_order(false)
+    j.claim(1, 2, String("minecraft:mineshaft"))
+    told = sent.told()
+    if told != "claim 1,2 5" {
+        faults.push("a claim after a pregeneration ended was sent as {told}")
+    }
+    j.flush_pregen_off()
+    told = sent.told()
+    if told != "pregen false 6" {
+        faults.push("a dispatch after a claim sent {told}")
+    }
+    // A stop sends it before its close.
+    j.set_pregen_order(false)
+    j.close()
+    told = sent.told()
+    if told != "pregen false 7, close" {
+        faults.push("a stop after a pregeneration ended was sent as {told}")
+    }
+
+    // The generator's thread takes the end in after the let go, though it came first, as asks
+    // the IO thread hands on can.
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(Scheduler.new(structures, [])), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, next_ask_seq: 2, pregen: some(true) }
+    out.take_in(mut s, GenIn.Pregen(false, 3))
+    if s.pregen != some(true) {
+        faults.push("the generator left pregeneration's order before the let go sent before it")
+    }
+    out.take_in(mut s, GenIn.RefsSaved(pos, 2))
+    if s.pregen != some(false) {
+        faults.push("the generator didn't leave pregeneration's order after the let go")
+    }
+    if s.sched!.refs_read_count() != 1 {
+        faults.push("the generator didn't read back the let go's references")
+    }
+    if s.next_ask_seq != 4 or not s.pending_seq.is_empty() {
+        faults.push("the generator's next ask is {s.next_ask_seq}, with {s.pending_seq.len()} waiting")
+    }
+    return faults.join("; ")
 }
 
 /// End-to-end regression check for CAL-1879: an older held write in `PendingWrites` (still held

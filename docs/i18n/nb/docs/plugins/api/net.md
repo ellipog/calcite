@@ -308,7 +308,7 @@ Returnerer 0 når kallet lykkes.
 
 ## frame_emit
 
-Sender en rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`. `clientbound`-rammer går rett til klienten i kallrekkefølge med `connection_set_encryption` og `connection_set_compression`; `serverbound`-rammer mates rett inn i Calcites pakkehåndterer uten å kalle `frame` på nytt. Fra `global`-kontekst anvendes rammen på nettverkstråden. Gir `denied` hvis pluginen ikke eier tilkoblingen eller i `PRIORITY_OBSERVE`, `wrong_phase` ved `closed` eller autentiseringsleverandørkall, `bad_argument` ved ugyldig retning, ID over `0x7FFFFFFF` eller kropp over 2 MiB, `stale_handle` hvis tilkoblingen er borte, og `budget_exceeded` over 8 MiB.
+Sender en rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`. `clientbound`-rammer går rett til klienten i kallrekkefølge med `connection_set_encryption` og `connection_set_compression`; `serverbound`-rammer mates rett inn i Calcites pakkehåndterer uten å kalle `frame` på nytt. Fra `global`-kontekst anvendes rammen på nettverkstråden. Gir `denied` hvis pluginen ikke eier tilkoblingen eller i `PRIORITY_OBSERVE`, `wrong_phase` ved `closed`, autentiseringsleverandørkall eller `serverbound` ved `accepted`, `bad_argument` ved ugyldig retning, ID over `0x7FFFFFFF` eller kropp over 2 MiB, `stale_handle` hvis tilkoblingen er borte, og `budget_exceeded` over 8 MiB.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_protocol_set
 
-Setter klientens protokollversjon registrert på gjeldende tilkobling, som `connection_info` rapporterer og X25519-nøkkelutledningen bruker i online-modus. Gir `denied` i `PRIORITY_OBSERVE` eller hvis en annen plugin tok tilkoblingen med `connection_translate`, `bad_argument` for ikke-positiv protokoll, `wrong_phase` ved `closed`, autentiseringsleverandørkall, etter at kryptering starter eller i configuration/play, og `stale_handle` for en annen tilkobling.
+Setter klientens protokollversjon registrert på gjeldende tilkobling, som `connection_info` rapporterer og X25519-nøkkelutledningen bruker i online-modus. Gir `denied` i `PRIORITY_OBSERVE` eller hvis en annen plugin tok tilkoblingen med `connection_translate`, `bad_argument` for ikke-positiv protokoll, `wrong_phase` ved `closed`, `accepted`, autentiseringsleverandørkall, etter at kryptering starter eller i configuration/play, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ Returnerer 0 når kallet lykkes.
 
 ## registry_remap_fallback
 
-Setter en utgående mange-til-én-reservetilordning for et register på gjeldende tilkobling, slik at flere server-ID-er kan peke til samme klient-ID (for eksempel nye blokker til stein). Erstatter enhver eksisterende bijektiv eller reservetilordning på det registeret. For `block` er parene `(server_block_state_id, client_block_state_id)`; for øvrige registre `(server_id, client_id)`. Tom tilordning fjerner en aktiv reservetilordning uten å røre en bijektiv `registry_remap`. Gir `denied` i `PRIORITY_OBSERVE`, `wrong_phase` i pakkehooker utenfor handshake, `closed` eller autentiseringsleverandørkall, `bad_argument` ved ugyldige argumenter og `stale_handle` for en annen tilkobling.
+Setter en utgående mange-til-én-reservetilordning for et register på gjeldende tilkobling, slik at flere server-ID-er kan peke til samme klient-ID (for eksempel nye blokker til stein). Erstatter enhver eksisterende bijektiv eller reservetilordning på det registeret. For `block` er parene `(server_block_state_id, client_block_state_id)`; for øvrige registre `(server_id, client_id)`. Tom tilordning fjerner en aktiv reservetilordning uten å røre en bijektiv `registry_remap`. Gir `denied` i `PRIORITY_OBSERVE`, `wrong_phase` i pakkehooker utenfor handshake, `closed`, `accepted` eller autentiseringsleverandørkall, `bad_argument` ved ugyldige argumenter og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

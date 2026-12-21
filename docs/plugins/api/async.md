@@ -11,7 +11,7 @@ Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` 
 
 ## async_http
 
-Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed`) may start one.
+Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Result: [`handle:async_op`](README.md#handles). The operation.
 
 ## async_sql
 
-Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed`) may start one.
+Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

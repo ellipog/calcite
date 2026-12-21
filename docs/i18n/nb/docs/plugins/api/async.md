@@ -11,7 +11,7 @@ I/O utenfor ticken. Resultatene tas opp som inndata til ticken, slik at `--repla
 
 ## async_http
 
-Starter en HTTP- eller HTTPS-forespørsel utenfor ticken. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed`) gjøre dette.
+Starter en HTTP- eller HTTPS-forespørsel utenfor ticken. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) gjøre dette.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultat: [`handle:async_op`](README.md#handles). Operasjonen.
 
 ## async_sql
 
-Kjører en SQL-setning på pluginens egen SQLite-database utenfor ticken. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed`) gjøre dette.
+Kjører en SQL-setning på pluginens egen SQLite-database utenfor ticken. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) gjøre dette.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

@@ -270,6 +270,14 @@ fn remote(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> String ! AbiErro
         let height = match ctx.world_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE) { ok(_) => 0, err(e) => e.code }
         return "local {block} {height}."
     }
+    if mode == 5 {
+        for i in 0..y {
+            try ctx.terrain_request(world, x + 16 * i, z)
+        }
+        if y > 0 { try ctx.terrain_request(world, x, z) }
+        let refusal = match ctx.terrain_request(world, x + 16 * y, z) { ok => 0, err(e) => e.code }
+        return "batch {y} {refusal}."
+    }
     let block = try ctx.terrain_block_get(world, pos)
     let height = try ctx.terrain_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE)
     return "remote {block} {height}."
@@ -795,11 +803,7 @@ fn prepared(rig: mut Rig) -> usize {
     return steve
 }
 
-// What player `at` is told after running `line`.
-fn said(rig: mut Rig, at: usize, line: String) -> String {
-    rig.clients[at].command_packets = some([])
-    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
-    rig.tick()
+fn read_reply(rig: mut Rig, at: usize, line: String) -> String {
     var reply: String? = none
     for _ in 0..400 {
         if let packets = mut rig.clients[at].command_packets {
@@ -814,10 +818,186 @@ fn said(rig: mut Rig, at: usize, line: String) -> String {
         rig.wait_step()
     }
     let got = reply else panic("no answer to {line}")
+    return got
+}
+
+// What player `at` is told after running `line`.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    let got = read_reply(mut rig, at, line)
     // A command counts 20 towards the spam kick, which falls one a tick.
     rig.tick_n(20)
     rig.settle()
     return got
+}
+
+fn tick_raw(rig: mut Rig) {
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    rig.drain()
+}
+
+fn single_ticket_left(rig: Rig, context: str) -> u64 {
+    let tickets = rig.server.driver.value!.host.terrain_tickets.copy()
+    check(tickets.len() == 1, "{context}: expected 1 terrain ticket, got {tickets.len()}")
+    return tickets[0].left
+}
+
+fn terrain_ticket_limits(rig: mut Rig, steve: usize) {
+    _ = expect(mut rig, steve, "bterrain 3 14 -61 14", "budget -15.")
+    _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "status -15.")
+    if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ticket_limit = 17 }
+    _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "queued -18.")
+    _ = expect(mut rig, steve, "bterrain 1 4112 -61 0", "status -15.")
+    // Full chunks keep their tickets by default. A shorter limit frees the slots for new requests.
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 17, String("terrain tickets expired early"))
+    if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ready_ticks = 2 }
+    rig.tick()
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 17, String("ready tickets expired on the first tick"))
+    rig.tick()
+    check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("ready tickets were not released"))
+
+    // Lowering the limit below the active count blocks new distinct chunks until the active count
+    // drops below the new limit, while refreshes of already-active chunks stay OK.
+    if let driver = mut rig.server.driver.value {
+        driver.host.settings.terrain_ticket_limit = 3
+        driver.host.settings.terrain_ready_ticks = 100
+    }
+    _ = expect(mut rig, steve, "bterrain 1 14 -61 14", "queued 0.")
+    _ = expect(mut rig, steve, "bterrain 1 30 -61 14", "queued 0.")
+    _ = expect(mut rig, steve, "bterrain 1 46 -61 14", "queued 0.")
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 3, String("expected three active terrain tickets"))
+    if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ticket_limit = 2 }
+    _ = expect(mut rig, steve, "bterrain 1 46 -61 14", "queued 0.")
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 3, String("duplicate refresh changed active ticket count"))
+    _ = expect(mut rig, steve, "bterrain 1 62 -61 14", "status -15.")
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 2, String("oldest ticket did not expire to two"))
+    _ = expect(mut rig, steve, "bterrain 1 62 -61 14", "status -15.")
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 1, String("second ticket did not expire to one"))
+    _ = expect(mut rig, steve, "bterrain 1 62 -61 14", "queued 0.")
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 1, String("distinct chunk did not queue once active count dropped"))
+
+    // `terrain_ready_ticks = 1` releases a full chunk on the very next tick.
+    if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ready_ticks = 1 }
+    rig.tick()
+    check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("ready_ticks = 1 did not release full chunk on the next tick"))
+
+    // While a requested chunk is not yet full, `terrain_ready_ticks = 1` does not shorten its
+    // 100-tick wait; once it becomes full with `left < ready_ticks`, its deadline is not extended.
+    check(not rig.server.chunk_full_for_test(0, 512, 0), String("chunk 512,0 was already full"))
+    if let driver = mut rig.server.driver.value {
+        driver.host.settings.terrain_ticket_limit = 16
+        driver.host.settings.terrain_ready_ticks = 1
+    }
+    rig.clients[steve].command_packets = some([])
+    rig.send(steve, packet(ServerboundChatCommand { command: String("bterrain 1 8192 -61 0") }, State.Play))
+    let stall = rig.server.stall_chunk_io_for_test(0) else panic("overworld chunk IO did not start")
+    tick_raw(mut rig)
+    let queued = read_reply(mut rig, steve, String("bterrain 1 8192 -61 0"))
+    check(queued.contains("queued -18."), "bterrain 1 8192 -61 0: {queued}, not queued -18.")
+    if rig.server.driver.value!.host.terrain_tickets.is_empty() {
+        tick_raw(mut rig)
+    }
+    check(not rig.server.chunk_full_for_test(0, 512, 0), String("stalled chunk became full immediately"))
+    check(single_ticket_left(rig, "after queueing") == 100u64, String("stalled terrain ticket did not start at 100 ticks"))
+    for _ in 0..75 {
+        tick_raw(mut rig)
+    }
+    check(not rig.server.chunk_full_for_test(0, 512, 0), String("stalled chunk became full before release"))
+    check(single_ticket_left(rig, "while not full") == 25u64, String("terrain_ready_ticks shortened pre-full wait"))
+    if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ready_ticks = 50 }
+    var release = stall
+    release.send(true)
+    var left = 25u64
+    while not rig.server.chunk_full_for_test(0, 512, 0) and left > 5 {
+        rig.tick()
+        left -= 1
+        let got = single_ticket_left(rig, "while loading")
+        check(got == left, "ticket ttl changed unexpectedly while loading: {got} vs {left}")
+    }
+    check(rig.server.chunk_full_for_test(0, 512, 0) and left > 2 and left < 50, "released chunk did not become full with left < ready_ticks (left {left})")
+    // One full tick with `left < ready_ticks` must still count down without extending.
+    rig.tick()
+    left -= 1
+    let after_full = single_ticket_left(rig, "after becoming full")
+    check(after_full == left, "full chunk extended ticket past remaining ttl: {after_full} vs {left}")
+    while left > 1 {
+        rig.tick()
+        left -= 1
+    }
+    check(single_ticket_left(rig, "before deadline") == 1u64, String("ticket expired before the 100-tick deadline"))
+    rig.tick()
+    check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("ticket stayed active past the 100-tick deadline"))
+
+    // `terrain_ready_ticks > 100` keeps a full chunk loaded past tick 100 and expires at tick 120.
+    if let driver = mut rig.server.driver.value {
+        driver.host.settings.terrain_ticket_limit = 16
+        driver.host.settings.terrain_ready_ticks = 120
+    }
+    rig.clients[steve].command_packets = some([])
+    rig.send(steve, packet(ServerboundChatCommand { command: String("bterrain 1 14 -61 14") }, State.Play))
+    tick_raw(mut rig)
+    let long_reply = read_reply(mut rig, steve, String("bterrain 1 14 -61 14"))
+    check(long_reply.contains("queued 0."), "bterrain 1 14 -61 14: {long_reply}, not queued 0.")
+    if rig.server.driver.value!.host.terrain_tickets.is_empty() {
+        tick_raw(mut rig)
+    }
+    check(single_ticket_left(rig, "queued with ready_ticks = 120") == 100u64, String("ready_ticks = 120 ticket did not start at 100"))
+    tick_raw(mut rig)
+    check(single_ticket_left(rig, "full with ready_ticks = 120") == 119u64, String("ready_ticks = 120 did not extend full chunk to 120 ticks"))
+    for _ in 0..100 {
+        tick_raw(mut rig)
+    }
+    check(single_ticket_left(rig, "past tick 100") == 19u64, String("ready_ticks = 120 did not stay active past tick 100"))
+    for _ in 0..18 {
+        tick_raw(mut rig)
+    }
+    check(single_ticket_left(rig, "before tick 120") == 1u64, String("ready_ticks = 120 expired before tick 120"))
+    tick_raw(mut rig)
+    check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("ready_ticks = 120 stayed active past tick 120"))
+
+    // Lowering `terrain_ready_ticks` at runtime still caps an already-ready extended ticket.
+    rig.clients[steve].command_packets = some([])
+    rig.send(steve, packet(ServerboundChatCommand { command: String("bterrain 1 14 -61 14") }, State.Play))
+    tick_raw(mut rig)
+    _ = read_reply(mut rig, steve, String("bterrain 1 14 -61 14"))
+    if rig.server.driver.value!.host.terrain_tickets.is_empty() {
+        tick_raw(mut rig)
+    }
+    tick_raw(mut rig)
+    check(single_ticket_left(rig, "before runtime lowering") == 119u64, String("extended ticket did not reach 119 ticks"))
+    if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ready_ticks = 2 }
+    tick_raw(mut rig)
+    check(single_ticket_left(rig, "after runtime lowering") == 1u64, String("runtime lowering did not cap extended ticket to 2 ticks"))
+    tick_raw(mut rig)
+    check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("lowered extended ticket was not released"))
+
+    // `terrain_ticket_limit` above the old 512 cap accepts a 600-chunk batch and rejects the 601st.
+    if let driver = mut rig.server.driver.value {
+        driver.host.settings.terrain_ticket_limit = 600
+        driver.host.settings.terrain_ready_ticks = 1
+    }
+    rig.clients[steve].command_packets = some([])
+    rig.send(steve, packet(ServerboundChatCommand { command: String("bterrain 5 16 600 16") }, State.Play))
+    tick_raw(mut rig)
+    let batch_reply = read_reply(mut rig, steve, String("bterrain 5 16 600 16"))
+    check(batch_reply.contains("batch 600 -15."), "bterrain 5 16 600 16: {batch_reply}, not batch 600 -15.")
+    if rig.server.driver.value!.host.terrain_tickets.is_empty() {
+        tick_raw(mut rig)
+    }
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 600, String("expected 600 active terrain tickets above old 512 cap"))
+    for _ in 0..120 {
+        if rig.server.driver.value!.host.terrain_tickets.is_empty() { break }
+        rig.tick()
+    }
+    check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("600-ticket batch did not clear"))
+    rig.tick_n(20)
+    if let driver = mut rig.server.driver.value {
+        driver.host.settings.terrain_ticket_limit = 16
+        driver.host.settings.terrain_ready_ticks = 100
+    }
 }
 
 // `line`'s answer, which must hold `want`.
@@ -1179,8 +1359,7 @@ fn exercise(dir: String, runtime: String) {
     check(suggested == s.stone, "the suggestion's block: {suggested}, stone {s.stone}")
 
     loot_and_heal(mut rig, steve, runtime)
-    _ = expect(mut rig, steve, "bterrain 3 14 -61 14", "budget -15.")
-    _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "status -15.")
+    terrain_ticket_limits(mut rig, steve)
     chunk_data_roundtrip(mut rig, steve, s.stone)
     discarded_chunk_data(mut rig, steve, s.stone)
     check(faults(mut rig) == [String("failed")], String("the faulted chunk callback was not reported"))

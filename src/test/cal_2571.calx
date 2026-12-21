@@ -1,0 +1,285 @@
+module test.cal_2571
+
+// CAL-2571: an advancement's function reward runs as it's granted, in a player's tick or between
+// entity turns, while a split tick's cut is open, and nothing bounds what its commands do, so a
+// split tick seals no owner while any loaded advancement has one. Vanilla's advancements have
+// none, and an advancement without one, whatever else it rewards, keeps the seal. In a world split
+// between two players 720 blocks apart, a data pack a `/reload` adds, whose advancement's function
+// runs as the West player's tick grants it, teleporting a mob of each region into the other and
+// angering each region's wolf at a mob of the other region by UUID, seals nothing from the reload
+// on, and the run sends the same raw play bytes and keeps the same entity state on 1 and 4 workers
+// as a run that keeps every cut copy and as the eager deep-copy reference. A `/reload` dropping
+// the pack seals both owners again. With the check off, an angered wolf's turn reads a row of the
+// other region that kept no cut copy and stops the server; with CALCITE_FREEZE_ALL set nothing is
+// sealed.
+
+import nbt.snbt.{parse}
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.advancements.{Advancement, Advancements}
+import server.log.{Entry}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The pack's advancement: the West player's tick grants it once they're tagged "pull".
+const PULL: str = #"{"criteria":{"pull":{"trigger":"minecraft:tick","conditions":{"player":{"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:nbt":"{Tags:[\"pull\"]}"}}}}},"requirements":[["pull"]],"rewards":{"function":"cal2571:pull"}}"#
+
+// Its function: the East pig onto the West pig and the West calf onto the East cow, and each
+// region's wolf angry at the other region's pig or cow, which nothing named as the tick began.
+const PULL_FN: str = "tag @s remove pull\ntp @e[tag=e_pig] 2.9 -60 2.9\ntp @e[tag=w_cow] 712.9 -60 6.9\ndata merge entity @e[tag=w_wolf,limit=1] \{anger_end_time:100000L,angry_at:[I;0,2,0,2]\}\ndata merge entity @e[tag=e_wolf,limit=1] \{anger_end_time:100000L,angry_at:[I;0,1,0,1]\}\n"
+
+// The pack, in the world's data pack folder `packs`.
+fn write_pack(packs: String) {
+    let dir = join(packs, "pull")
+    make_dir_all(join(dir.copy(), "data/cal2571/advancement"))!
+    make_dir_all(join(dir.copy(), "data/cal2571/function"))!
+    write_text(join(dir.copy(), "pack.mcmeta"), String(#"{"pack":{"description":"cal2571","min_format":129,"max_format":129}}"#))!
+    write_text(join(dir.copy(), "data/cal2571/advancement/pull.json"), String(PULL))!
+    write_text(join(dir, "data/cal2571/function/pull.mcfunction"), String(PULL_FN))!
+}
+
+// The world's data pack folder `packs`, emptied.
+fn clear_packs(packs: String) {
+    if is_dir(packs.copy()) {
+        remove_dir_all(packs.copy())!
+    }
+    make_dir_all(packs)!
+}
+
+// The x the console gave for an entity's `Pos[0]`.
+fn x_of(got: String) -> f64 {
+    let colon = got.find(": ") ?? panic("unexpected Pos[0]: {got}")
+    return f64.parse(got[colon + 2..].trim_suffix("d")) ?? panic("could not parse x from {got}")
+}
+
+// Vanilla's advancements reward no function, and the flag follows each advancement's rewards.
+fn check_flag(v: Vanilla) {
+    check(not v.advancements.value.has_function_rewards(), String("vanilla's advancements rewarded a function"))
+    var logs = List<Entry>()
+    let plain = Advancement.of(String("t:plain"), parse(#"{criteria:{t:{trigger:"minecraft:tick"}},requirements:[["t"]],rewards:{experience:3,recipes:["minecraft:stick"],loot:["minecraft:chests/simple_dungeon"]}}"#)!)
+    let runs = Advancement.of(String("t:runs"), parse(#"{criteria:{t:{trigger:"minecraft:tick"}},requirements:[["t"]],rewards:{function:"t:go"}}"#)!)
+    check(not Advancements.made([plain.copy()], mut logs).has_function_rewards(), String("experience, recipes and loot counted as a function reward"))
+    check(Advancements.made([plain.copy(), runs.copy()], mut logs).has_function_rewards(), String("an advancement's function reward went uncounted"))
+    check(not Advancements().has_function_rewards(), String("no advancements counted a function reward"))
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+    marks: List<String>
+}
+
+// `ticks` ticks, marking after each whether the owners the West and East players are homed in
+// were sealed: "W" or "-", then "E" or "-".
+fn phase(rig: mut Rig, marks: mut List<String>, west: i32, east: i32, name: str, ticks: i32) {
+    var line = String(name)
+    for _ in 0..ticks {
+        rig.tick_n(1)
+        let w = if rig.server.mob_home_sealed(0, west) { "W" } else { "-" }
+        let e = if rig.server.mob_home_sealed(0, east) { "E" } else { "-" }
+        line = "{line} {w}{e}"
+    }
+    marks.push(line)
+}
+
+// Two creative players 720 blocks apart at night with quiet mobs around each: a quiet phase; the
+// pack added by a `/reload`, a phase with it loaded, then the West player tagged so their tick
+// grants it; the pack dropped by a `/reload`, and a quiet phase again. `ignore` turns the check off.
+// `packs` is the world's data pack folder.
+fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, ignore: bool, packs: String) -> Run {
+    set_workers(threads)
+    clear_packs(packs.copy())
+    let (made, west_at) = one_player(v, rsa, "cal2571-{mode}-{threads}", "West", true, some(100))
+    var rig = made
+    rig.server.find_packs_at_start()
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    let west = rig.clients[west_at].id
+    let east = rig.clients[east_at].id
+    rig.server.set_eager_cut(mode == "eager")
+    if mode != "env" {
+        rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    }
+    rig.server.ignore_function_rewards_for_test(ignore)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    var marks = List<String>()
+    for c in ["summon pig 2 -60 2 \{UUID:[I;0,1,0,1],Tags:[\"w_pig\"]\}", "summon cow 4 -60 6 \{Age:-24000,Tags:[\"w_cow\"]\}", "summon wolf 8 -60 -6 \{Tags:[\"w_wolf\"]\}", "summon pig 722 -60 2 \{Age:-24000,Tags:[\"e_pig\"]\}", "summon cow 712 -60 6 \{UUID:[I;0,2,0,2],Tags:[\"e_cow\"]\}", "summon wolf 716 -60 -6 \{Tags:[\"e_wolf\"]\}"] {
+        rig.console(String(c))
+    }
+    phase(mut rig, mut marks, west, east, "quiet", 6)
+    write_pack(packs.copy())
+    rig.console(String("reload"))
+    phase(mut rig, mut marks, west, east, "loaded", 4)
+    let loaded = rig.server.function_rewards_loaded()
+    rig.console(String("tag West add pull"))
+    phase(mut rig, mut marks, west, east, "pull", 6)
+    let pig_x = x_of(answer(mut rig, String("data get entity @e[tag=e_pig,limit=1] Pos[0]")))
+    let calf_x = x_of(answer(mut rig, String("data get entity @e[tag=w_cow,limit=1] Pos[0]")))
+    let w_angry = answer(mut rig, String("data get entity @e[tag=w_wolf,limit=1] angry_at"))
+    let e_angry = answer(mut rig, String("data get entity @e[tag=e_wolf,limit=1] angry_at"))
+    check(pig_x < 100.0 and calf_x > 620.0 and w_angry.contains("0, 2, 0, 2") and e_angry.contains("0, 1, 0, 1"), "the reward function never pulled the East pig and West calf across or angered the wolves: pig x {pig_x}, calf x {calf_x}\n{w_angry}\n{e_angry}")
+    let pulled = "{pig_x} {calf_x}\n{w_angry}\n{e_angry}"
+    rig.console(String("kill @e[type=wolf]"))
+    rig.tick_n(25)
+    clear_packs(packs.copy())
+    rig.console(String("reload"))
+    phase(mut rig, mut marks, west, east, "dropped", 6)
+    check(not rig.server.function_rewards_loaded() and loaded, "the reloads never added or dropped the pack's function reward: loaded {loaded}")
+
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2571 test never split into two mob waves"))
+    var state = pulled
+    for tag in ["w_pig", "e_pig", "w_cow", "e_cow"] {
+        state = "{state}\n{answer(mut rig, "data get entity @e[tag={tag},limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag={tag},limit=1] Health")}"
+    }
+    let skips = rig.server.mob_skips(0).0
+    let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    clear_packs(packs)
+    return Run { west: w_bytes, east: e_bytes, state: state, skips: skips, marks: marks }
+}
+
+fn ticks_of(r: Run, at: usize) -> List<String> {
+    var out = List<String>()
+    let parts = r.marks[at].split(" ")
+    for j in 1..parts.len() {
+        out.push(parts[j].copy())
+    }
+    return out
+}
+
+fn every_tick(r: Run, at: usize, want: str, what: str) {
+    for m in ticks_of(r, at) {
+        check(m == want, "{what}: {r.marks[at]}, want {want} each tick")
+    }
+}
+
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    let left = if i < a.len() { "ID {a[i].0}, {a[i].1.len()} bytes" } else { String("none") }
+    let right = if i < b.len() { "ID {b[i].0}, {b[i].1.len()} bytes" } else { String("none") }
+    return "first at packet {i} ({left} vs {right})"
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west)}")
+    check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east)}")
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+}
+
+const QUIET: usize = 0
+const LOADED: usize = 1
+const PULLED: usize = 2
+const DROPPED: usize = 3
+
+// The child `mode` run with its data pack folder in `dir`.
+fn check_child(mode: str, dir: String, freeze_all: bool, fails: bool, expected: str) {
+    var command = Command.new(current_exe()).arg("cal_2571").env("CALCITE_CAL2571_NEG", String(mode)).env("CALCITE_CAL2571_PACKS", join(dir, mode))
+    if freeze_all {
+        command = command.env("CALCITE_FREEZE_ALL", "1")
+    }
+    let child = command.output()!
+    let combined = "{child.text()}\n{child.error_text()}"
+    check(child.status.success() != fails, "child {mode} exited {child.status.success()}, want failure {fails}:\n{combined}")
+    check(combined.contains(expected), "child {mode} gave unexpected output:\n{combined}")
+}
+
+// `base` with its data packs in `packs`.
+fn with_packs(base: Vanilla, packs: String) -> Vanilla {
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup {
+        datapacks: packs.copy(),
+        make: false,
+        safe: false,
+        init: true,
+        features: VANILLA_FEATURES,
+        config: DataPacks { enabled: [String("vanilla")], disabled: [] },
+    })
+    v.world.allow = some(AllowList.nothing())
+    return v
+}
+
+pub fn main() {
+    if let mode = variable("CALCITE_CAL2571_NEG") {
+        let packs = variable("CALCITE_CAL2571_PACKS") ?? panic("CALCITE_CAL2571_PACKS unset")
+        let v = with_packs(load_vanilla_data(), packs.copy())
+        if mode == "ignored" {
+            _ = run_split(v, RsaKey.generate(1024), 1usize, "ignored", true, packs)
+        } else if mode == "freeze_env" {
+            let r = run_split(v, RsaKey.generate(1024), 1usize, "env", false, packs)
+            var sealed: usize = 0
+            for at in 0..r.marks.len() {
+                for m in ticks_of(r, at) {
+                    if m != "--" {
+                        sealed += 1
+                    }
+                }
+            }
+            println("cal_2571 freeze env skips {r.skips} sealed {sealed} of {r.marks.len()} phases")
+        }
+        return
+    }
+
+    let base = load_vanilla_data()
+    check_flag(base)
+    // Each run's data packs, and each child's, in a folder of this run's own.
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "main")
+    let v = with_packs(base, packs.copy())
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let skip1 = run_split(v, rsa, 1usize, "skip", false, packs.copy())
+    let skip4 = run_split(v, rsa, 4usize, "skip", false, packs.copy())
+    let full1 = run_split(v, rsa, 1usize, "freeze_all", false, packs.copy())
+    let full4 = run_split(v, rsa, 4usize, "freeze_all", false, packs.copy())
+    let eager = run_split(v, rsa, 1usize, "eager", false, packs)
+    set_workers(original)
+
+    check(not skip1.west.is_empty() and not skip1.east.is_empty(), String("clients received no play packets"))
+    check(skip1.skips > 0u64 and skip4.skips == skip1.skips, "skipping runs kept every cut copy or differed: {skip1.skips} vs {skip4.skips}")
+    check(full1.skips == 0u64 and full4.skips == 0u64 and eager.skips == 0u64, "CALCITE_FREEZE_ALL or the eager cut skipped: {full1.skips}, {full4.skips}, {eager.skips}")
+    every_tick(skip1, QUIET, "WE", "vanilla's advancements left the regions unsealed")
+    every_tick(skip1, LOADED, "--", "a loaded advancement's function reward left an owner sealed")
+    every_tick(skip1, PULLED, "--", "a function reward granted in the West player's tick left an owner sealed")
+    every_tick(skip1, DROPPED, "WE", "a reload dropping the function reward left the regions unsealed")
+    check(skip1.marks == skip4.marks, "1 and 4 workers sealed differently: {skip1.marks} vs {skip4.marks}")
+    for i in 0..full1.marks.len() {
+        every_tick(full1, i, "--", "CALCITE_FREEZE_ALL sealed an owner")
+        every_tick(full4, i, "--", "CALCITE_FREEZE_ALL sealed an owner on 4 workers")
+        every_tick(eager, i, "--", "the eager cut sealed an owner")
+    }
+    check_same(skip1, full1, "skip vs CALCITE_FREEZE_ALL (1 worker)")
+    check_same(skip4, full4, "skip vs CALCITE_FREEZE_ALL (4 workers)")
+    check_same(skip1, eager, "skip vs eager reference (1 worker)")
+    check_same(skip1, skip4, "skip 1 worker vs 4 workers")
+
+    check_child("ignored", dir.copy(), false, true, "kept no cut copy, as no other owner could read it, but one did")
+    check_child("freeze_env", dir.copy(), true, false, "cal_2571 freeze env skips 0 sealed 0 of 4 phases")
+    remove_dir_all(dir)!
+    println("cal_2571: {skip1.skips} lent mobs kept no cut copy; marks {skip1.marks}; West {skip1.west.len()} and East {skip1.east.len()} packets identical (skip vs freeze-all on 1 and 4 workers, eager); with the check off a wolf the function angered read a sealed row and stopped the server; CALCITE_FREEZE_ALL sealed nothing")
+    println("ok")
+}

@@ -398,7 +398,7 @@ Resultado: `i32`. La Y por encima del bloque válido más alto.
 
 ## terrain_request
 
-Encola un ticket temporal de carga para un chunk de destino tras una llamada correcta. Se aplica en un tick posterior sin mover al jugador. Comprueba si está listo con `terrain_top_y` o `terrain_block_get`. Devuelve `budget_exceeded` si ya hay 16 tickets pendientes o activos en el servidor.
+Encola un ticket temporal de carga para un chunk de destino tras una llamada correcta. Se aplica en un tick posterior sin mover al jugador. Comprueba si está listo con `terrain_top_y` o `terrain_block_get`. Devuelve `budget_exceeded` cuando el total de tickets pendientes y activos del servidor alcanza el límite de `plugin-terrain-tickets`, que por defecto es 16.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

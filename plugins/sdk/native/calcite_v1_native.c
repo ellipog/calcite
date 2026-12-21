@@ -9,6 +9,15 @@
 
 static const CalciteHostV1* calcite_global_table;
 static _Thread_local const CalciteHostV1* calcite_worker_table;
+/* The host supplies one opaque box per frame, 1 for a new connection.
+ * Zero outside dispatch. Only the SDK takes the box, once, while it runs. */
+static _Thread_local uint64_t frame_root;
+CALCITE_V1_EXPORT uint64_t calcite_sdk_frame_root(uint64_t value) {
+    uint64_t old = frame_root;
+    frame_root = value;
+    return old;
+}
+
 
 /* Optional SDK hook, not a host ABI slot. Never rebind the global instance. */
 CALCITE_V1_EXPORT uint32_t calcite_sdk_worker_table(const CalciteHostV1* host) {
@@ -1997,6 +2006,22 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->break_batch_result(t->host, ctx, ticket, offset, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 246u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_item_lore) + sizeof(t->player_item_lore) || t->player_item_lore == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_item_lore(t->host, ctx, player, rows_ptr, rows_len);
+}
+
+int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 247u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_equipment_effects) + sizeof(t->player_equipment_effects) || t->player_equipment_effects == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_equipment_effects(t->host, ctx, player, revision, rows_ptr, rows_len);
 }
 
 #endif

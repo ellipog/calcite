@@ -1,0 +1,553 @@
+module test.cal_2628
+
+// CAL-2628: in a split tick, one owner's turn telling another owner's mob of something changes
+// it once that owner may: its own turn, or the coordinator after the turns. Two pigs, each with a
+// path east, one each of two owners: blocks owner 0's turn places, one on owner 1's pig's path
+// and one beside it, tell owner 0's pig then and there and owner 1's pig as owner 1's turn next
+// reads blocks sent again, though the level let them go between the turns, as a single-owner list
+// tells them: it finds its path again for the first and waits for the second. Owner 0's turn with
+// no navigating mob of its own goes on to tell no one, and the coordinator tells owner 1's pig
+// after it. A command in owner 0's turn tells both then and there. Owners the barrier renumbers
+// keep what each pig is still to be told of. Owner 0's turn reads no row of another owner's, so
+// not owner 1's pig a sealed turn lent with no cut copy (CAL-2305). In the rig, a pig that
+// crossed beside the West player while the East owner still holds it, walking a path there, is
+// told of the two stones a West pig places as a single-owner run tells it; and a horse that
+// crossed the same way, its lead held by a West happy ghast, tells the ghast it holds a quad
+// leash, which shows it as holding one the next tick, as a single-owner run shows it. Each split
+// run gives the same with 1 and 4 workers, skipping cut copies as CAL-2305 does or keeping every
+// one; as the crossing rows are beside the other owner's, no owner is sealed, so both keep them.
+
+import protocol.play.{ClientboundSetEntityData}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry, Tag as RegistryTag}
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.cal_1580.{before_delivery, split_players, tagged}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.attributes.{Wearing}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.collision.{CollisionBlocks}
+import world.entities.{Entities, EntityTicking}
+import world.entity_facts.{path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names}
+import world.experience_orb.{Follower}
+import world.living.{LivingFacts, Shown}
+import world.mob.{Mob, MobLight, PIG}
+import world.movement.{MovementStates}
+import world.navigation.{NavLevel, SentBlock}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The block facts, from the built-in block and fluid registries, with the tags paths read and
+// `#entity_floatable`, as vanilla's data has them.
+fn facts() -> Facts {
+    var blocks = Registry.new(full("block"), false)
+    for e in builtin_entries(5) {
+        blocks.add(full(e), none)
+    }
+    let names = path_block_tag_names()
+    let held = path_block_tag_blocks()
+    for i in 0..names.len() {
+        blocks.tags.push(RegistryTag { name: full(names[i].copy()), values: held[i].copy() })
+    }
+    var fluids = Registry.new(full("fluid"), false)
+    for e in builtin_entries(2) {
+        fluids.add(full(e), none)
+    }
+    let fluid_names = path_fluid_tag_names()
+    let fluid_held = path_fluid_tag_fluids()
+    for i in 0..fluid_names.len() {
+        fluids.tags.push(RegistryTag { name: full(fluid_names[i].copy()), values: fluid_held[i].copy() })
+    }
+    fluids.tags.push(RegistryTag { name: full("entity_floatable"), values: [1, 2] })
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+struct NoWear {}
+
+impl Wearing for NoWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+// Stone below y 1 and air above, but for the blocks set; its game time 100; the blocks it sent
+// again since it last let them go, and how many it let go; every chunk ticking, dark, under the
+// sky.
+struct World {
+    set: List<(i32, i32, i32, u32)>
+    stone: u32
+    sent: List<SentBlock> = List<SentBlock>()
+    gone: u64 = 0
+}
+
+impl CollisionBlocks for World {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        for (bx, by, bz, s) in self.set {
+            if bx == x and by == y and bz == z {
+                return some(s)
+            }
+        }
+        return some(if y < 1 { self.stone } else { AIR_STATE })
+    }
+}
+
+impl NavLevel for World {
+    fn level_time(self) -> i64 {
+        return 100
+    }
+
+    fn top_y(self) -> i32 {
+        return 319
+    }
+
+    fn sent_first(self) -> u64 {
+        return self.gone
+    }
+
+    fn sent_total(self) -> u64 {
+        return self.gone + u64(self.sent.len())
+    }
+
+    fn sent_at(self, i: u64) -> SentBlock {
+        return self.sent[usize.wrap(i - self.gone)]
+    }
+}
+
+impl EntityTicking for World {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+}
+
+impl MobLight for World {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 {
+        _ = (x, y, z)
+        return 0.0f32
+    }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return true
+    }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
+        _ = (x, y, z)
+        return none
+    }
+    fn bright_outside(self) -> bool {
+        return false
+    }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+}
+
+// Stone set at x, 1, z and sent again.
+fn place(w: mut World, x: i32, z: i32) {
+    w.set.push((x, 1, z, w.stone))
+    w.sent.push(SentBlock { x: x, y: 1, z: z, old: AIR_STATE, now: w.stone })
+}
+
+// The blocks sent again let go, as the level does after each owner's run.
+fn let_go(w: mut World) {
+    w.gone += u64(w.sent.len())
+    w.sent.clear()
+}
+
+struct Units {
+    f: Facts
+    m: MovementStates
+    lf: LivingFacts
+    kinds: List<String>
+    stone: u32
+}
+
+fn pig(u: Units, id: i32, x: f64, z: f64) -> Mob {
+    var kind: u32 = 0
+    for i in 0..u.kinds.len() {
+        if u.kinds[i] == String("pig") {
+            kind = u32.wrap(i)
+        }
+    }
+    var out = Mob.made(u.lf, MobFacts.vanilla(4, [1], [2]), PIG, kind, id, i64(150 + id), x, 1.0, z)
+    out.living.body.on_ground = true
+    return out
+}
+
+// Pig 1 at x 0.5, z 0.5 and pig 2 at x `east` + 0.5, z 4.5, each with a path 8 blocks east where
+// `paths` says, last found long ago; where `split`, owner 0 holds pig 1 and owner 1 pig 2, the
+// tick begun.
+fn pigs(u: Units, w: World, split: bool, paths: (bool, bool), east: f64 = 0.0) -> Entities {
+    var list = Entities.new()
+    list.add_mob(pig(u, 1, 0.5, 0.5))
+    list.add_mob(pig(u, 2, east + 0.5, 4.5))
+    if paths.0 {
+        check(list.setup_mob_nav_for_test(1, u.lf, u.f, u.m, w, -64, 8.5, 1.0, 0.5, 0, false), String("pig 1 found no path"))
+    }
+    if paths.1 {
+        check(list.setup_mob_nav_for_test(2, u.lf, u.f, u.m, w, -64, east + 8.5, 1.0, 4.5, 0, false), String("pig 2 found no path"))
+    }
+    if split {
+        var homes = Map<i32, usize>()
+        homes.insert(1, 0)
+        homes.insert(2, 1)
+        list.migrate(homes, 2)
+        list.begin_tick()
+    }
+    return list
+}
+
+// The mobs' navigations, as `nav_audit_for_test` gives them, without the path types read.
+fn navigations(list: Entities) -> String {
+    let audit = list.nav_audit_for_test()
+    let at = audit.find("|mobs=") ?? panic("no mobs in {audit}")
+    return audit[at..]
+}
+
+// The navigation of the mob `id` among `audit`'s, its random's seed with it.
+fn entry(audit: String, id: i32) -> String {
+    let key = "[{id}:"
+    let at = audit.find(key) ?? panic("no navigation of {id}: {audit}")
+    let rest = audit[at..]
+    let end = rest.find("]") ?? panic("no end to the navigation of {id}: {audit}")
+    return rest[..end]
+}
+
+// The pigs as a single-owner list leaves them, each block of `blocks` told as it's placed.
+fn single(u: Units, blocks: List<(i32, i32)>, paths: (bool, bool)) -> String {
+    var w = World { set: List<(i32, i32, i32, u32)>(), stone: u.stone }
+    var list = pigs(u, w, false, paths)
+    for (x, z) in blocks {
+        place(mut w, x, z)
+        _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    }
+    let out = navigations(list)
+    check(entry(out, 2).contains("last=100"), "single owner: pig 2 wasn't told: {out}")
+    return out
+}
+
+// Owner 0's turn places stone on pig 2's path, then beside it; pig 2 is told of both as owner 1's
+// turn next reads blocks sent again.
+fn own_turn(u: Units) {
+    let blocks: List<(i32, i32)> = [(4, 4), (4, 8)]
+    let expected = single(u, blocks, (true, true))
+    check(entry(expected, 2).contains("delayed=true"), "single owner: pig 2 didn't wait for the second stone: {expected}")
+    var w = World { set: List<(i32, i32, i32, u32)>(), stone: u.stone }
+    var list = pigs(u, w, true, (true, true))
+    let before = navigations(list)
+    list.begin_owner(0)
+    for (x, z) in blocks {
+        place(mut w, x, z)
+        _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    }
+    list.end_owner()
+    let_go(mut w)
+    let turned = navigations(list)
+    check(entry(turned, 1) == entry(expected, 1), "owner 0's turn didn't tell its own pig as a single owner does: {turned} vs {expected}")
+    check(entry(turned, 2) == entry(before, 2), "owner 0's turn changed owner 1's pig: {turned}")
+    list.begin_owner(1)
+    _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    list.end_owner()
+    let after = navigations(list)
+    check(after == expected, "owner 1's turn: {after} vs single owner {expected}")
+    list.end_tick()
+}
+
+// Owner 0's turn, none of its mobs navigating, places stone on pig 2's path, and as `renavigate`
+// asks first, goes on to tell no one; the coordinator tells pig 2 after the turns.
+fn coordinator(u: Units) {
+    let expected = single(u, [(4, 4)], (false, true))
+    var w = World { set: List<(i32, i32, i32, u32)>(), stone: u.stone }
+    var list = pigs(u, w, true, (false, true))
+    list.begin_owner(0)
+    place(mut w, 4, 4)
+    check(not list.renavigate_needs_mobs(w), String("owner 0's turn, no mob of its own navigating, went on to tell owner 1's pig"))
+    check(not list.renavigate_needs_mobs(w), String("owner 0's turn, told of every block, went on again"))
+    list.end_owner()
+    let_go(mut w)
+    check(list.renavigate_needs_mobs(w), String("the coordinator found nothing to tell owner 1's pig of"))
+    check(list.renavigate_changed(u.lf, u.f, u.m, w, -64), String("the coordinator didn't tell owner 1's pig"))
+    let after = navigations(list)
+    check(after == expected, "the coordinator: {after} vs single owner {expected}")
+    check(not list.renavigate_needs_mobs(w), String("the coordinator went on to tell owner 1's pig again"))
+    list.end_tick()
+}
+
+// A command in owner 0's turn tells both pigs then and there, and owner 1's turn not again.
+fn command(u: Units) {
+    let expected = single(u, [(4, 4)], (true, true))
+    var w = World { set: List<(i32, i32, i32, u32)>(), stone: u.stone }
+    var list = pigs(u, w, true, (true, true))
+    list.begin_owner(0)
+    list.commanding = true
+    place(mut w, 4, 4)
+    _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    list.commanding = false
+    list.end_owner()
+    let_go(mut w)
+    let told = navigations(list)
+    check(told == expected, "a command in owner 0's turn: {told} vs single owner {expected}")
+    list.begin_owner(1)
+    _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    list.end_owner()
+    check(navigations(list) == expected, String("owner 1's pig, told by a command, told again"))
+    list.end_tick()
+}
+
+// The barrier gives pig 2 to owner 0 and pig 1 to owner 1 before pig 2 is told of the stone owner
+// 0's turn placed: owner 0 tells it, and owner 1 doesn't tell pig 1 again.
+fn migrated(u: Units) {
+    let expected = single(u, [(4, 4)], (true, true))
+    var w = World { set: List<(i32, i32, i32, u32)>(), stone: u.stone }
+    var list = pigs(u, w, true, (true, true))
+    list.begin_owner(0)
+    place(mut w, 4, 4)
+    _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    list.end_owner()
+    let_go(mut w)
+    list.end_tick()
+    var homes = Map<i32, usize>()
+    homes.insert(1, 1)
+    homes.insert(2, 0)
+    list.migrate(homes, 2)
+    list.begin_tick()
+    list.begin_owner(1)
+    _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    list.end_owner()
+    let first = navigations(list)
+    check(entry(first, 1) == entry(expected, 1), "pig 1, renumbered, told again: {first} vs {expected}")
+    list.begin_owner(0)
+    _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    list.end_owner()
+    let after = navigations(list)
+    check(after == expected, "renumbered: {after} vs single owner {expected}")
+    list.end_tick()
+}
+
+// Owner 1, 1024 blocks east and sealed, lent pig 2 to a worker turn with no cut copy (CAL-2305).
+// Owner 0's turn, none of its mobs navigating and reading the cut, places stone on pig 2's path,
+// as a block's change tells the mobs, then beside it, as `renavigate` asks first, and reads no row
+// of owner 1's either time, as a read of pig 2 stops the server.
+fn skipped(u: Units) {
+    var w = World { set: List<(i32, i32, i32, u32)>(), stone: u.stone }
+    var list = pigs(u, w, true, (false, true), 1024.0)
+    list.debug_skip_census = true
+    list.debug_skip_reach = true
+    list.plan_skips(w, List<Follower>(), some(u.lf.copy()), true)
+    check(list.sealed_owner(1) and not list.sealed_owner(0), String("owner 1 wasn't sealed alone, 1024 blocks from owner 0"))
+    var ctx = Entities.new()
+    _ = list.lend_turn(1, mut ctx, u.lf, u.f, w, NoWear {}, List<Follower>())
+    check(list.skipped_count() == 1, String("owner 1's sealed turn kept a cut copy of pig 2"))
+    list.begin_owner(0)
+    list.read_cut(0)
+    place(mut w, 1028, 4)
+    check(not list.renavigate_changed(u.lf, u.f, u.m, w, -64), String("owner 0's turn told owner 1's lent pig"))
+    place(mut w, 1028, 8)
+    check(not list.renavigate_needs_mobs(w), String("owner 0's turn, no mob of its own navigating, went on to tell owner 1's pig"))
+    list.close_cut()
+    list.end_owner()
+}
+
+fn block_state(name: str) -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no block {name}")
+}
+
+// The West player alone, or with the East player 1024 blocks away, each with an owner of their
+// own; the West player's client first.
+fn made(v: Vanilla, rsa: RsaKey, folder: String, split: bool, mode: str) -> Rig {
+    var rig = if split { split_players(v, rsa, folder).0 } else { one_player(v, rsa, folder, "West", true).0 }
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    return rig
+}
+
+// The navigation of the mob `id` as `nav_audit_for_test` has it, without its random's seed,
+// which the runs' spawns leave apart; where `start` is given, the time it last found its path
+// counted from that game time, as the split rig's clock is ahead of the single-owner one's.
+fn navigation_of(rig: Rig, id: i32, start: i32? = none) -> String {
+    let audit = rig.server.nav_audit_for_test(0)
+    let key = "[{id}:"
+    let at = audit.find(key) ?? panic("no navigation of {id}: {audit}")
+    let rest = audit[at + key.len()..]
+    let end = rest.find("|rng=") ?? panic("no seed in the navigation of {id}: {audit}")
+    let nav = rest[..end]
+    let t = start else return nav
+    let from = nav.find("last=") ?? panic("no last time in the navigation of {id}: {nav}")
+    let tail = nav[from + 5..]
+    let comma = tail.find(",") ?? panic("no end to the last time in the navigation of {id}: {nav}")
+    let last = i64.parse(tail[..comma])!
+    return "{nav[..from]}last=start+{last - i64(t)}{tail[comma..]}"
+}
+
+struct Paths {
+    before: String
+    told: String
+    after: String
+}
+
+// The pig's navigation as its path is set, as the tick the stones are placed ends, and after the
+// barrier.
+fn renavigated(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str) -> Paths {
+    set_workers(threads)
+    var rig = made(v, rsa, "cal2628-nav-{threads}-{split}-{mode}", split, mode)
+    // The walker starts where the East player is, then crosses beside the West player, so its
+    // turn still runs on the East owner.
+    let far = if split { 1030 } else { 30 }
+    rig.console("summon pig {far}.5 -60 10.5 \{NoAI:1b,Tags:[\"walker\"]\}")
+    rig.console(#"summon pig 0.5 -60 4.5 {NoAI:1b,Tags:["placer"]}"#)
+    rig.tick()
+    let start = rig.game_time()
+    rig.console("tp @e[tag=walker] 0.5 -60 10.5")
+    let walker = tagged(rig, "walker").id
+    let placer = tagged(rig, "placer").id
+    check((rig.server.entity_region(0, walker) != rig.server.entity_region(0, placer)) == split, "split={split}: wrong owners for the walker and the placer")
+    check(rig.server.setup_mob_nav_for_test(0, walker, 10.5, -60.0, 10.5, -100, false), "{threads} {mode} split={split}: the walker found no path")
+    let before = navigation_of(rig, walker)
+    let stone = block_state("stone")
+    rig.server.stage_mob_callback(0, placer, Shown.Placed((5, -60, 10, stone)))
+    rig.server.stage_mob_callback(0, placer, Shown.Placed((5, -60, 4, stone)))
+    before_delivery(mut rig)
+    let told = navigation_of(rig, walker, some(start))
+    rig.server.barrier()
+    let after = navigation_of(rig, walker, some(start))
+    stopped(mut rig)
+    return Paths { before: before, told: told, after: after }
+}
+
+// The happy ghast's `IS_LEASH_HOLDER` as each of `packets` sets it on its own, its data's item 18;
+// all of its data, as a player starts to see it, left out.
+fn holder_flags(packets: List<(i32, List<u8>)>, ghast: i32) -> String {
+    let pid = ClientboundSetEntityData.id(State.Play)
+    var out = String()
+    for (id, body) in packets {
+        if id != pid {
+            continue
+        }
+        var r = Reader.new(body.copy())
+        if let ok(eid) = r.varint() {
+            if eid != ghast {
+                continue
+            }
+            if let ok(index) = r.u8() {
+                if index != 18u8 {
+                    continue
+                }
+                if let ok(_) = r.varint() {
+                    if let ok(value) = r.u8() {
+                        out.push_str(if value == 1u8 { "on " } else { "off " })
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// What the West player sees of the ghast holding the horse's lead each tick from the one the
+// horse crosses.
+fn leashed(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str) -> String {
+    set_workers(threads)
+    var rig = made(v, rsa, "cal2628-leash-{threads}-{split}-{mode}", split, mode)
+    let far = if split { 1030 } else { 30 }
+    // The ghast first, so in a single-owner run it ticks before the horse.
+    rig.console(#"summon happy_ghast 0.5 -60 20.5 {NoAI:1b,UUID:[I;0,7,0,8],Tags:["ghast"]}"#)
+    rig.console("summon horse {far}.5 -60 16.5 \{NoAI:1b,Tags:[\"horse\"]\}")
+    rig.tick()
+    rig.console("tp @e[tag=horse] 0.5 -60 16.5")
+    rig.console(#"data merge entity @e[tag=horse,limit=1] {leash:{UUID:[I;0,7,0,8]}}"#)
+    let ghast = tagged(rig, "ghast").id
+    let horse = tagged(rig, "horse").id
+    check((rig.server.entity_region(0, ghast) != rig.server.entity_region(0, horse)) == split, "split={split}: wrong owners for the ghast and the horse")
+    rig.clients[0].play_bytes = some(List<(i32, List<u8>)>())
+    var seen = List<String>()
+    for t in 0..4 {
+        rig.tick()
+        let got = rig.clients[0].play_bytes.take() ?? List<(i32, List<u8>)>()
+        rig.clients[0].play_bytes = some(List<(i32, List<u8>)>())
+        seen.push("{t}: {holder_flags(got, ghast)}")
+    }
+    let lead = answer(mut rig, "data get entity @e[tag=horse,limit=1] leash")
+    stopped(mut rig)
+    check(lead.contains("[I; 0, 7, 0, 8]"), "{threads} {mode} split={split}: the horse's lead was let go: {lead}")
+    return "{seen}"
+}
+
+pub fn main() {
+    let f = facts()
+    let m = MovementStates.new(f)
+    let lf = LivingFacts.new(f)
+    let stone_at = f.block_named(String("minecraft:stone")) else panic("no stone")
+    let stone = f.default_state(stone_at)
+    let u = Units { f: f, m: m, lf: lf, kinds: builtin_entries(7), stone: stone }
+    own_turn(u)
+    coordinator(u)
+    command(u)
+    migrated(u)
+    skipped(u)
+
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let paths = renavigated(v, rsa, 1usize, false, "skip")
+    check(paths.before.contains("last=-100,delayed=false"), "single owner: the walker's path wasn't set: {paths.before}")
+    check(paths.told.contains("delayed=true") and not paths.told.contains("last=start+-"), "single owner: the stones didn't tell the walker, then make it wait: {paths.before} then {paths.told}")
+    let held = leashed(v, rsa, 1usize, false, "skip")
+    check(held.contains("on"), "single owner: the ghast never showed it holds a quad leash: {held}")
+    for threads in [1usize, 4usize] {
+        for mode in ["skip", "freeze_all"] {
+            let split = renavigated(v, rsa, threads, true, mode)
+            check(split.before == paths.before, "{threads} {mode}: split walker's path {split.before} vs single owner {paths.before}")
+            check(split.told == paths.told, "{threads} {mode}: split walker told {split.told} vs single owner {paths.told}")
+            check(split.after == paths.after, "{threads} {mode}: split walker after the barrier {split.after} vs single owner {paths.after}")
+            let shown = leashed(v, rsa, threads, true, mode)
+            check(shown == held, "{threads} {mode}: split ghast showed {shown} vs single owner {held}")
+        }
+    }
+    set_workers(original)
+    println("cal_2628: pigs told on their owners' turns, by the coordinator and by a command, and renumbered; walker told {paths.told}; ghast {held}")
+    println("ok")
+}

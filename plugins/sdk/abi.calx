@@ -15,12 +15,45 @@ extern "C" fn calx_write(stream: u32, ptr: *const u8, len: usize)
 extern "C" fn calx_random(ptr: *u8, len: usize)
 
 const STATUS_INTERNAL: i32 = -19
+const FRAME_DIRECTION_CLOSED: u64 = 2
 
 /// The ABI version this SDK was generated for, as `major << 16 | minor`. The host reads it before
 /// anything else and refuses another major version (D35).
 @export_c("calcite_v1_plugin_abi")
 fn plugin_abi() -> u32 {
-    return 0x10006
+    return 0x10007
+}
+
+/// A native translator's state, owned by one claimed connection. The SDK calls the
+/// factory on the first frame and reuses that value until close or a fault.
+pub interface ConnectionFrames {
+    fn frame(mut self, ctx: u64, target: u64, input_len: u32) -> i32
+}
+
+struct FrameRoot {
+    handler: dyn ConnectionFrames
+}
+
+extern "C" fn calcite_sdk_frame_root(value: u64) -> u64
+
+/// Dispatch a CALL_KIND_FRAME with TRANSLATE_FLAG_CONNECTION_HEAP. The root is
+/// inaccessible during dispatch, including to a recursive call. Only this module
+/// can turn it into a box. A trap abandons the entire instance.
+pub fn connection_frame(ctx: u64, target: u64, input_len: u32, create: fn() -> dyn ConnectionFrames) -> i32 {
+    let raw = unsafe { calcite_sdk_frame_root(0) }
+    if raw == 0 {
+        if ((target >> 8) & 0xFFu64) == FRAME_DIRECTION_CLOSED { return 0 }
+        return STATUS_INTERNAL
+    }
+    let cell: [u64; 1] = [raw]
+    var root = if raw == 1 {
+        Box(FrameRoot { handler: create() })
+    } else {
+        unsafe { cell.as_ptr().cast<*FrameRoot>().read().to_box() }
+    }
+    let result = root.value.handler.frame(ctx, target, input_len)
+    unsafe { _ = calcite_sdk_frame_root(u64(root.into_ptr().addr())) }
+    return result
 }
 
 fn wire_bool(b: bool) -> u32 {
@@ -1644,7 +1677,8 @@ pub fn virtual_destroy(ctx: u64, object: u64) -> i32 {
 extern "C" fn calcite_v1_async_http(ctx: u64, request_ptr: *const u8, request_len: usize, callback: u32, out: *u64) -> i32
 
 /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
-/// callback and a translator plugin's login `frame` calls (excluding `closed`) may start one.
+/// callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may
+/// start one.
 pub fn async_http(ctx: u64, request: List<u8>, callback: u32, out: mut u64) -> i32 {
     var cell: [u64; 1] = [0]
     let status = unsafe { calcite_v1_async_http(ctx, request.as_ptr(), request.len(), callback, cell.as_mut_ptr()) }
@@ -1673,8 +1707,8 @@ pub fn async_file(ctx: u64, op: u32, path: String, data: List<u8>, callback: u32
 extern "C" fn calcite_v1_async_sql(ctx: u64, sql_ptr: *const u8, sql_len: usize, params_ptr: *const u8, params_len: usize, callback: u32, out: *u64) -> i32
 
 /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth
-/// provider's login callback and a translator plugin's login `frame` calls (excluding `closed`) may
-/// start one.
+/// provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and
+/// `accepted`) may start one.
 pub fn async_sql(ctx: u64, sql: String, params: List<u8>, callback: u32, out: mut u64) -> i32 {
     var cell: [u64; 1] = [0]
     let status = unsafe { calcite_v1_async_sql(ctx, sql.as_ptr(), sql.len(), params.as_ptr(), params.len(), callback, cell.as_mut_ptr()) }
@@ -2851,10 +2885,10 @@ extern "C" fn calcite_v1_frame_emit(ctx: u64, connection: u64, direction: u32, p
 /// `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed
 /// directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope,
 /// the frame is applied on the network thread. Returns `denied` if this plugin did not claim the
-/// connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider calls,
-/// `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB,
-/// `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change
-/// limit.
+/// connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed`, auth-provider calls, or
+/// `serverbound` on `accepted`, `bad_argument` for an invalid direction, packet ID over
+/// `0x7FFFFFFF` or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded`
+/// past the call's 8 MiB change limit.
 pub fn frame_emit(ctx: u64, connection: u64, direction: u32, packet: u32, data: List<u8>) -> i32 {
     return unsafe { calcite_v1_frame_emit(ctx, connection, direction, packet, data.as_ptr(), data.len()) }
 }
@@ -2897,8 +2931,8 @@ extern "C" fn calcite_v1_connection_protocol_set(ctx: u64, connection: u64, prot
 /// Sets the client protocol version recorded on the current connection, which `connection_info`
 /// reports and online-mode X25519 session key derivation uses in login. Returns `denied` in
 /// `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`,
-/// `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, auth-provider calls,
-/// after login encryption starts, or in configuration/play, and `stale_handle` for another
+/// `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, `accepted`, auth-provider
+/// calls, after login encryption starts, or in configuration/play, and `stale_handle` for another
 /// connection.
 pub fn connection_protocol_set(ctx: u64, connection: u64, protocol: i32) -> i32 {
     return unsafe { calcite_v1_connection_protocol_set(ctx, connection, protocol) }
@@ -2993,9 +3027,9 @@ extern "C" fn calcite_v1_registry_remap_fallback(ctx: u64, connection: u64, regi
 /// are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are
 /// `(server_id, client_id)`. An empty mapping clears an active fallback without disturbing a
 /// bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` in
-/// non-handshake packet hooks, `closed`, or auth-provider calls, `bad_argument` for an unknown
-/// registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and
-/// `stale_handle` for another connection.
+/// non-handshake packet hooks, `closed`, `accepted`, or auth-provider calls, `bad_argument` for an
+/// unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client
+/// ID, and `stale_handle` for another connection.
 pub fn registry_remap_fallback(ctx: u64, connection: u64, registry: u32, mapping: List<u8>) -> i32 {
     return unsafe { calcite_v1_registry_remap_fallback(ctx, connection, registry, mapping.as_ptr(), mapping.len()) }
 }
@@ -3120,8 +3154,8 @@ extern "C" fn calcite_v1_terrain_request(ctx: u64, world: u64, x: i32, z: i32) -
 
 /// Queues a temporary loading ticket for one destination chunk after a successful call. Applies on
 /// a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or
-/// terrain_block_get. At most 16 tickets may be pending or active across the server; returns
-/// budget_exceeded when full.
+/// terrain_block_get. Returns budget_exceeded when pending and active tickets reach the server-wide
+/// plugin-terrain-tickets limit, which defaults to 16.
 pub fn terrain_request(ctx: u64, world: u64, x: i32, z: i32) -> i32 {
     return unsafe { calcite_v1_terrain_request(ctx, world, x, z) }
 }
@@ -3418,4 +3452,28 @@ pub fn break_batch_result(ctx: u64, ticket: i64, offset: i32, out: mut List<u8>)
         n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
     }
     return filled(mut out, n)
+}
+
+/// The raw import of `player_item_lore`.
+@import_module("calcite_v1", "player_item_lore")
+extern "C" fn calcite_v1_player_item_lore(ctx: u64, player: u64, rows_ptr: *const u8, rows_len: usize) -> i32
+
+/// Replace this plugin's display lore for one viewer's inventory and open container. Matches the
+/// stack's calcite:lore key in custom_data, or its registered item ID when no key is present. Only
+/// the calling plugin's namespace is accepted. The saved stack stays unchanged. Creative mode shows
+/// the original. Changes last until replaced, plugin reload or disconnect.
+pub fn player_item_lore(ctx: u64, player: u64, rows: List<u8>) -> i32 {
+    return unsafe { calcite_v1_player_item_lore(ctx, player, rows.as_ptr(), rows.len()) }
+}
+
+/// The raw import of `player_equipment_effects`.
+@import_module("calcite_v1", "player_equipment_effects")
+extern "C" fn calcite_v1_player_equipment_effects(ctx: u64, player: u64, revision: i64, rows_ptr: *const u8, rows_len: usize) -> i32
+
+/// Replace this plugin's passive bonuses for the current player_equipment_changed snapshot.
+/// Ordinary effects of the same type take priority. The highest gear amplifier wins. Bonuses expire
+/// on gear change, death, disconnect, grant loss or plugin reload and are never saved. Stale queued
+/// changes are discarded.
+pub fn player_equipment_effects(ctx: u64, player: u64, revision: i64, rows: List<u8>) -> i32 {
+    return unsafe { calcite_v1_player_equipment_effects(ctx, player, revision, rows.as_ptr(), rows.len()) }
 }

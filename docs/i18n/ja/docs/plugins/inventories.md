@@ -50,6 +50,61 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。 |
 | `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。`stale_handle`、`out_of_region`。 |
 
+## カスタムアイテム
+
+読み込み時に `registries` 権限で型を登録します。ネイティブ版と Wasm 版のプラグインで同じ SDK を使えます。サーバーは `smith:charm` として保存します。リソースパックのモデルがない場合、バニラクライアントにはエメラルドとして表示されます。サーバーだけが配布するアイテムには `creative: false` を指定します。
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{plugin}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Part}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", name: "Smith", version: "0.1.0")
+pub struct Smith {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var charm = ItemType { base: "minecraft:emerald", max_stack: 1, creative: false }
+        charm.components.insert("smith:charges", Tag.Int(7))
+        _ = try charm.register(ctx, "charm")
+    }
+}
+
+pub fn make_charm(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var item = try new_item("smith:charm")
+    try item.named("Aurora")
+    try item.model("smith:aurora")
+    try item.glint(true)
+    return try item.build(ctx)
+}
+
+pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
+    if stack.is_empty() { return none }
+    var item = try edit_item(ctx, stack)
+    if item.item_id() != "smith:charm" { return none }
+    let Tag.Int(n) = try item.component(ctx, "smith:charges") else return none
+    if n < 1 { return none }
+    try item.set("smith:charges", Tag.Int(n - 1))
+    return some(try item.build(ctx))
+}
+```
+
+`player_item_lore` はプレイヤーごとにプラグインの説明文を置き換えます。`ViewerLore.put` にローカルパスを指定し、プレイヤーのリージョンで `send` を使って表全体を送ります。変更時に再送し、空の表で解除します。既定のキーは登録済み ID です。`viewer_key` は任意のスタックの `custom_data` に表示専用の `calcite:lore` を設定します。クリエイティブでは保存済みの説明が表示されます。切断またはプラグインの再読み込みで表を破棄します。
+
+同じリージョンコールバックの中で `inventory_get` から現在のスロットの内容を取得し、`spend` に渡します。`some` が返ったときだけ `inventory_set` を呼びます。`build` はインベントリを変更せずにスタック全体を検証します。前の呼び出しで得た値を書き戻さないでください。
+
+`change` は変更内容、`component` は実際の値を返します。`unset` は既定値を無効化し、`reset` は既定値に戻し、`copy_component` は解決済みの値を一つコピーします。`set` にはコーデックが受け付ける永続コンポーネントを指定できます。`Tool` のルールは速度とドロップを個別に順番に判定します。`modifier` は属性と ID の組を一つ置き換え、`on_consume` は効果を追加します。
+
+`put_data` と `put_tag` はクライアントから見える名前空間付きの `custom_data` を保存します。残り回数や所有者の判定には使わないでください。非公開コンポーネントはサーバー内に留まり、他のサーバープラグインからも読み取れます。
+
 ## アイテムとコンテナ {#items-and-containers}
 
 | 呼び出し | 動作 | 失敗するステータス |

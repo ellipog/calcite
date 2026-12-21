@@ -26,7 +26,7 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
@@ -51,7 +51,7 @@ import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
-import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, WorldgenCall, WorldgenContinuation}
+import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, TerrainTicket, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
@@ -66,7 +66,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, MineRequest, MineUpdate, WorldChange}
+import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, MineRequest, MineUpdate, WorldChange}
 import plugin.restore.{RestoreRequest}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
@@ -74,7 +74,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameCall, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
@@ -158,6 +158,8 @@ pub struct Settings {
     pub wasm_all: bool = false
     /// `plugin-tick-budget-ms`, `plugin-worldgen-budget-ms` and `plugin-heap-mb`.
     pub budgets: Budgets = Budgets {}
+    pub terrain_ticket_limit: usize = DEFAULT_TERRAIN_TICKETS
+    pub terrain_ready_ticks: u64 = 100
     /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
     pub fault_limit: i32 = 5
     pub fault_window_seconds: i32 = 60
@@ -348,6 +350,8 @@ pub enum Notice {
     /// its native build (CAL-2091).
     RunsNative(String)
     AutoNative(String)
+    /// Elevated capabilities granted automatically because `require-trusted-plugins` is false.
+    AutoCapabilities(String, List<String>)
     UnknownWasmPlugin(String)
     PermissionConflict(String, List<String>)
     WorldgenConflict(String, String, List<String>)
@@ -2837,6 +2841,7 @@ struct Candidate {
     artifact: Artifact
     trusted: bool
     granted: u64
+    auto_elevated: List<String> = []
     // Filled in by `prepare`.
     mapped: MappedLib? = none
     compiled: (bool, u64)? = none
@@ -3516,7 +3521,8 @@ pub struct PluginHost {
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
     pub terrain_requests: List<TerrainRequest> = []
-    pub terrain_tickets: List<(TerrainRequest, u64)> = []
+    pub terrain_tickets: List<TerrainTicket> = []
+    terrain_held_cache: Shared<Set<TerrainRequest>>? = none
     mines: List<(usize, u64, MineRequest)> = []
     batch_mines: MiningQueue = MiningQueue {}
     batch_serial: i64 = 0
@@ -3659,7 +3665,7 @@ impl PluginHost {
     pub fn upgrade_wasm_artifacts(settings: Settings) -> List<(String, Artifact)> {
         let (found, _) = discover(settings.dir.copy())
         if found.is_empty() or settings.wasm == none { return [] }
-        let ok(policy) = Policy.load(join(settings.dir.copy(), CAPABILITIES_FILE), settings.trusted.copy(), settings.budgets) else return []
+        let ok(policy) = Policy.load(join(settings.dir.copy(), CAPABILITIES_FILE), settings.trusted.copy(), settings.budgets, settings.require_trusted) else return []
         var host = PluginHost { settings: settings.copy(), plugins: [], bindings: Bindings.empty(none) }
         var refused = 0usize
         let candidates = host.check(found, policy, mut refused, false)
@@ -3680,7 +3686,7 @@ impl PluginHost {
     pub fn prewarm(settings: Settings) -> (WarmPlugins, List<(String, Artifact, bool)>) {
         var host = PluginHost { settings: settings.copy(), plugins: [], bindings: Bindings.empty(none) }
         let (found, _) = discover(settings.dir.copy())
-        let ok(policy) = Policy.load(join(settings.dir.copy(), CAPABILITIES_FILE), settings.trusted.copy(), settings.budgets) else return (WarmPlugins {}, [])
+        let ok(policy) = Policy.load(join(settings.dir.copy(), CAPABILITIES_FILE), settings.trusted.copy(), settings.budgets, settings.require_trusted) else return (WarmPlugins {}, [])
         var refused = 0usize
         var candidates = host.check(found, policy, mut refused, false)
         var manifests: List<Manifest> = []
@@ -3712,7 +3718,7 @@ impl PluginHost {
                     warm.modules.insert(c.artifact.hash.copy(), code)
                 }
             }
-            packs.push((c.manifest.id.copy(), c.artifact.copy(), c.trusted and not c.foreign))
+            packs.push((c.manifest.id.copy(), c.artifact.copy(), (c.trusted or not settings.require_trusted) and not c.foreign))
         }
         return (warm, packs)
     }
@@ -3786,7 +3792,7 @@ impl PluginHost {
             host.notices.push(Notice.Refused(host.settings.dir.copy(), problem))
             refused += 1
         }
-        let policy = match Policy.load(join(host.settings.dir.copy(), CAPABILITIES_FILE), host.settings.trusted.copy(), host.settings.budgets) {
+        let policy = match Policy.load(join(host.settings.dir.copy(), CAPABILITIES_FILE), host.settings.trusted.copy(), host.settings.budgets, host.settings.require_trusted) {
             ok(p) => p,
             err(e) => {
                 if found.is_empty() {
@@ -3930,7 +3936,7 @@ impl PluginHost {
             if not d.denied.is_empty() or not d.unknown.is_empty() {
                 self.notices.push(Notice.Denied(m.id.copy(), d.denied.copy(), d.unknown.copy()))
             }
-            out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, wasm_missed: pick == WasmPick.Native })
+            out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, auto_elevated: d.auto_elevated.copy(), wasm_missed: pick == WasmPick.Native })
         }
         if peek_native {
             for id in self.settings.wasm_only {
@@ -4199,6 +4205,9 @@ impl PluginHost {
                 self.notices.push(Notice.AutoNative(id.copy()))
             } else if c.wasm_missed and runtime == "native" {
                 self.notices.push(Notice.RunsNative(id.copy()))
+            }
+            if not c.auto_elevated.is_empty() {
+                self.notices.push(Notice.AutoCapabilities(id.copy(), c.auto_elevated.copy()))
             }
             self.notices.push(Notice.Loaded(id.copy(), "{p.manifest.version}", runtime, total))
             if total / 1000 > SLOW_LOAD_MS {
@@ -5375,16 +5384,31 @@ impl PluginHost {
         return runs
     }
 
+    pub fn invalidate_terrain_held(mut self) {
+        self.terrain_held_cache = none
+    }
+
+    fn held_terrain_requests(mut self) -> Shared<Set<TerrainRequest>> {
+        if let cached = self.terrain_held_cache {
+            return cached.copy()
+        }
+        var held = Set<TerrainRequest>()
+        for request in self.terrain_requests { held.insert(request) }
+        for ticket in self.terrain_tickets { held.insert(ticket.request) }
+        let shared = Shared(held)
+        self.terrain_held_cache = some(shared.copy())
+        return shared
+    }
+
     pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
         if i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
         }
         self.bindings.plugin = u32.wrap(i)
+        self.bindings.terrain_ticket_limit = self.settings.terrain_ticket_limit
         self.bindings.terrain_requests_open = (self.bindings.levels != none or self.bindings.terrain_levels != none) and slot != SLOT_SUGGEST
         if self.bindings.terrain_requests_open and (not self.terrain_requests.is_empty() or not self.terrain_tickets.is_empty()) {
-            var held = self.terrain_requests.copy()
-            for (request, _) in self.terrain_tickets { held.push(request) }
-            self.bindings.terrain_held = some(Shared(held))
+            self.bindings.terrain_held = some(self.held_terrain_requests())
         }
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND)
@@ -5524,6 +5548,7 @@ impl PluginHost {
         if not out.effects.blocks.is_empty() { self.block_writes.extend(out.effects.blocks) }
         if out.fault == none and out.status != none and out.code() >= 0 and not out.effects.terrain_requests.is_empty() {
             self.terrain_requests.extend(out.effects.terrain_requests)
+            self.terrain_held_cache = none
         }
         if not out.effects.world_opens.is_empty() {
             if let active = self.bindings.world_opens.copy() {
@@ -5553,6 +5578,9 @@ impl PluginHost {
         if let f = out.fault {
             if f.disabled { self.disable_plugin(i) }
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
+        }
+        if let reason = out.reject_reason {
+            self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), LOG_LEVEL_WARN, reason.copy()))
         }
         self.resolve_after_disables(claims)
         return out
@@ -7510,6 +7538,7 @@ impl Candidate {
             artifact: self.artifact.copy(),
             trusted: self.trusted,
             granted: self.granted,
+            auto_elevated: self.auto_elevated.copy(),
             mapped: self.mapped.take(),
             compiled: self.compiled,
             foreign: self.foreign,
@@ -7882,7 +7911,10 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 },
                 Entry.Call => {
                     let at = lib.call_entry()
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, service_clock: bindings.service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
+                    let frame = if scope == SCOPE_NET and kind == CALL_KIND_FRAME and bindings.net.connection_heap and lib.frame_root != 0 {
+                        some(FrameCall { connection: bindings.net.connection, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call })
+                    } else { none }
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: bindings.service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
                 },
             }
             lib.end(load and out.fault == none and out.code() >= 0)
@@ -8162,7 +8194,7 @@ impl Task for Readying {
 fn ready_versions(s: Settings, ids: List<String>, run: String, serial: u32, compiler: WasmCompiler?) -> List<Readied> {
     var out = List<Readied>()
     let (found, _) = discover(s.dir.copy())
-    let policy = match Policy.load(join(s.dir.copy(), CAPABILITIES_FILE), s.trusted.copy(), s.budgets) {
+    let policy = match Policy.load(join(s.dir.copy(), CAPABILITIES_FILE), s.trusted.copy(), s.budgets, s.require_trusted) {
         ok(p) => p,
         err(e) => {
             for id in ids {
@@ -9039,7 +9071,12 @@ impl NetPlugins for Driver {
             info.handle = connection
             info.state = self.state
         }
-        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace, observe: self.observe }
+        if usize(plugin) >= self.host.plugins.len() { return NetActions { failed: true } }
+        let capable = if let Backend.Native(lib) = self.host.plugins[usize(plugin)].backend { lib.frame_root != 0 } else { false }
+        let persistent = if let info = self.host.bindings.net_info {
+            info.translator == some(plugin) and (info.translate_flags & TRANSLATE_FLAG_CONNECTION_HEAP) != 0
+        } else { false }
+        self.host.bindings.net = NetCall { connection_heap: if kind == CALL_KIND_FRAME { persistent } else { capable }, connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace, observe: self.observe }
         // A net call is for the connection the network set as the host's client, and always
         // starts: a skipped one would refuse the client or lose what it sent (CAL-2019). One for a
         // packet the server sends is on the plugin's budget for those, which a skip leaves the
@@ -9060,6 +9097,9 @@ impl NetPlugins for Driver {
         }
         let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
+        if kind == CALL_KIND_FRAME and persistent and (((target >> 8) & 0xFF) == u64(FRAME_DIRECTION_CLOSED) or out.fault != none or out.status == none or out.code() < 0) {
+            self.host.plugins[usize(plugin)].guard.release_connection(connection)
+        }
         if let fault = out.fault {
             if fault.disabled { self.disabled_during_dispatch = true }
         }

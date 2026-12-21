@@ -1,0 +1,141 @@
+/// Typed routing for one item gesture. Subscribe to the events you need with
+/// @on. Treat a use as an item request, not proof the player aimed at air.
+/// A swing is a separate, non-cancellable observation, not an attack.
+module item_abilities
+
+import calcite.{AbiError, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, EVENT_PLAYER_USE_ITEM, HAND_MAIN, HAND_OFF, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import kit.{Event, Nbt, compound, field, one_tag, to_bytes}
+import std.nbt.{Tag}
+
+/// Match an exact registered ID. An omitted filter accepts either value.
+/// The host can apply a cooldown only to a handled player_use_item.
+pub struct Ability {
+    pub item: String
+    pub trigger: u32 = EVENT_PLAYER_USE_ITEM
+    pub hand: u32? = none
+    pub sneaking: bool? = none
+    pub cooldown_ticks: i32 = 0
+}
+
+/// Valid for this callback only. For a block or entity, read the target from
+/// the original event. Check any permissions and private components before
+/// claiming the action. Never use a client-visible name as authorization.
+pub struct AbilityInput {
+    pub player: Player
+    pub trigger: u32
+    pub hand: u32
+    pub slot: u32
+    pub sneaking: bool
+    pub item: String
+    pub stack: List<u8>
+    invocation: u64
+    consumed: bool = false
+}
+
+fn bad() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+/// Empty hands, unrelated events and previous claims are ignored.
+pub fn ability_input(ctx: RegionCtx, e: Event) -> AbilityInput? ! AbiError {
+    let use = e.id == EVENT_PLAYER_USE_ITEM
+    let swing = e.id == EVENT_PLAYER_SWING
+    if not use and not swing and e.id != EVENT_PLAYER_INTERACT_BLOCK and e.id != EVENT_PLAYER_INTERACT_ENTITY { return none }
+    if not swing and (try ctx.event_cancelled()) { return none }
+    if use and (e.get<bool>("handled") ?? true) { return none }
+    let p = e.player("player") else fail bad()
+    let hand = e.get<u32>("hand") else fail bad()
+    if hand != HAND_MAIN and hand != HAND_OFF { fail bad() }
+    let slot = if hand == HAND_OFF { 40u32 } else { try ctx.player_selected_slot(p) }
+    let bag = try ctx.player_inventory(p)
+    let bytes = try ctx.inventory_get(bag, slot)
+    if bytes.is_empty() { return none }
+    let current = try one_tag(bytes)
+    if e.id != EVENT_PLAYER_INTERACT_ENTITY {
+        let snapshot = e.fields.find("item") else return none
+        if current != snapshot { return none }
+    }
+    let Tag.Compound(fields) = current else fail bad()
+    let Tag.String(id) = fields.find("id") else fail bad()
+    var shifted = false
+    if use or swing {
+        let flag = e.get<bool>("sneaking") else fail bad()
+        shifted = flag
+    } else {
+        let me = try ctx.entity_snapshot(try ctx.player_entity(p))
+        shifted = (me.flags & 2u32) != 0
+    }
+    return some(AbilityInput { player: p, trigger: e.id, hand: hand, slot: slot, sneaking: shifted, item: id.copy(), stack: bytes, invocation: ctx.token })
+}
+
+impl AbilityInput {
+    pub fn matches(self, rule: Ability) -> bool {
+        if self.consumed or self.trigger != rule.trigger or self.item != rule.item { return false }
+        if let hand = rule.hand {
+            if self.hand != hand { return false }
+        }
+        if let shifted = rule.sneaking {
+            if self.sneaking != shifted { return false }
+        }
+        return true
+    }
+
+    /// Claim at most one matching rule per input. Recheck the slot first.
+    /// Call before performing the ability. The host only applies the timer
+    /// if the stack is still unchanged after all handlers finish.
+    pub fn claim(mut self, ctx: RegionCtx, rule: Ability) -> bool ! AbiError {
+        if ctx.token != self.invocation or not self.matches(rule) { return false }
+        let ticks = rule.cooldown_ticks
+        if ticks < 0 or ticks > 72000 or (ticks != 0 and self.trigger != EVENT_PLAYER_USE_ITEM) {
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        }
+        if self.trigger != EVENT_PLAYER_SWING and (try ctx.event_cancelled()) { return false }
+        if self.hand == HAND_MAIN and (try ctx.player_selected_slot(self.player)) != self.slot { return false }
+        let bag = try ctx.player_inventory(self.player)
+        if (try ctx.inventory_get(bag, self.slot)) != self.stack { return false }
+        if self.trigger == EVENT_PLAYER_USE_ITEM {
+            // More than one router can hold the original event snapshot.
+            // Check staged changes before touching the first handler's timer.
+            let ok(live) = Event.read(self.trigger, try ctx.invocation_input()) else fail bad()
+            if live.get<bool>("handled") ?? true { return false }
+            try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(ticks)))
+            try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
+        } else if self.trigger != EVENT_PLAYER_SWING {
+            try Event.cancel(ctx, true)
+        }
+        self.consumed = true
+        return true
+    }
+}
+
+/// Optional debounce for handlers that bind both an interaction and a use.
+/// Keep one gate per player and logical action in region-local state. Discard
+/// on logout. This limits activations, not vanilla behavior, to one per tick.
+pub struct AbilityGate {
+    last: i64? = none
+}
+
+impl AbilityGate {
+    pub fn new() -> AbilityGate { return AbilityGate {} }
+
+    pub fn claim(mut self, ctx: RegionCtx, input: mut AbilityInput, rule: Ability) -> bool ! AbiError {
+        if not input.matches(rule) { return false }
+        let tick = try ctx.server_tick()
+        if self.last == some(tick) { return false }
+        if not (try input.claim(ctx, rule)) { return false }
+        self.last = some(tick)
+        return true
+    }
+}
+
+impl Nbt for AbilityGate {
+    fn to_nbt(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        if let tick = self.last { m.insert(String("last"), Tag.Long(tick)) }
+        return Tag.Compound(m)
+    }
+
+    fn from_nbt(tag: Tag) -> AbilityGate ! String {
+        let m = try compound(tag)
+        let last: i64? = try field(m, ["last"])
+        return AbilityGate { last: last }
+    }
+}
