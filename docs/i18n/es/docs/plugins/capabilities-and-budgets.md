@@ -44,7 +44,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | Una [capa](providers.md#wraps) de `"mob_ai"` a la que la capa anterior le pasa una llamada | Lo que le queda al presupuesto de tick del plugin, como en sus otras llamadas del tick, y nunca más de lo que le queda a quien llama menos 1 ms. Su tiempo no se cobra a quien llama. |
 | `on_load` y `on_unload` | 5 s |
 
-Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo.
+Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
 El plazo del tick del servidor es independiente del presupuesto del plugin. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
 

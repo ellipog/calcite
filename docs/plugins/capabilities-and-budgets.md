@@ -44,7 +44,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
 | `on_load` and `on_unload` | 5 s |
 
-Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault.
+Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
 
 The server's tick deadline is separate from a plugin's budget. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
 

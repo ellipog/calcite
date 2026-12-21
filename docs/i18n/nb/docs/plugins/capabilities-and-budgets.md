@@ -44,7 +44,7 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
 | `on_load` og `on_unload` | 5 s |
 
-Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil.
+Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
 
 Serverens tick-frist er uavhengig av pluginens budsjett. Hvis fristen stanser et kall før pluginen har brukt opp budsjettet, forkaster verten virkningene som kallet ennå ikke har tatt i bruk. Stansen teller ikke som en feil og deaktiverer ikke pluginen. Ved avspilling stoppes kallet på det registrerte stedet.
 
