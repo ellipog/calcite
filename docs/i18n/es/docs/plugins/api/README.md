@@ -201,7 +201,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
-| `mine_as_player` | `try_break_as_player` |
+| `mine_as_player` | `try_break_as_player`, `break_blocks_as_player`, `break_batch_result` |
 | `udp_listen` | `async_udp_listen` |
 
 ## Exportaciones {#exports}

@@ -29,7 +29,7 @@ module plugin.loader
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK_CHECK}
+import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
@@ -65,7 +65,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, MineRequest, WorldChange}
+import plugin.host.{BanChange, MineRequest, MineUpdate, WorldChange}
 import plugin.restore.{RestoreRequest}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
@@ -3242,6 +3242,194 @@ enum PluginChange {
     Budget
 }
 
+// One turn per live player handle, even if several plugins or tickets queued
+// work for that player. The ring survives tick boundaries and never iterates
+// the map, so the next player is deterministic even with more than 32 miners.
+struct MiningQueue {
+    turns: Deque<u64> = Deque<u64>()
+    lanes: Map<u64, Deque<(usize, u64, MineRequest, u64)>> = Map<u64, Deque<(usize, u64, MineRequest, u64)>>()
+    queued: usize = 0
+}
+
+impl MiningQueue {
+    fn capacity(self, player: u64) -> usize {
+        let used = if let lane = self.lanes.find(player) { lane.len() } else { 0usize }
+        return (4096usize - self.queued).min(2048usize - used)
+    }
+
+    fn push(mut self, owner: usize, epoch: u64, request: MineRequest, queued_tick: u64 = 0) {
+        let player = request.player
+        if not self.lanes.contains(player) {
+            self.lanes.insert(player, Deque<(usize, u64, MineRequest, u64)>())
+            self.turns.push_last(player)
+        }
+        self.lanes[player].push_last((owner, epoch, request, queued_tick))
+        self.queued += 1
+    }
+
+    fn pop(mut self) -> (usize, u64, MineRequest) {
+        let player = self.turns.pop_first()!
+        let (owner, epoch, request, _) = self.lanes[player].pop_first()!
+        self.queued -= 1
+        if self.lanes[player].is_empty() {
+            _ = self.lanes.remove(player)
+        } else {
+            self.turns.push_last(player)
+        }
+        return (owner, epoch, request)
+    }
+
+    fn pop_eligible(mut self, current_tick: u64) -> (usize, u64, MineRequest)? {
+        let count = self.turns.len()
+        for _ in 0..count {
+            let player = self.turns.pop_first()!
+            let front = self.lanes[player].first()!
+            if front.3 == current_tick {
+                self.turns.push_last(player)
+                continue
+            }
+            let (owner, epoch, request, _) = self.lanes[player].pop_first()!
+            self.queued -= 1
+            if self.lanes[player].is_empty() {
+                _ = self.lanes.remove(player)
+            } else {
+                self.turns.push_last(player)
+            }
+            return some((owner, epoch, request))
+        }
+        return none
+    }
+
+    fn drop_turn(mut self, player: u64) {
+        let count = self.turns.len()
+        for _ in 0..count {
+            let next = self.turns.pop_first()!
+            if next != player { self.turns.push_last(next) }
+        }
+    }
+
+    fn take_player(mut self, player: u64, origin: i64? = none) -> List<(usize, u64, MineRequest)> {
+        var out = List<(usize, u64, MineRequest)>()
+        var lane = self.lanes.remove(player) else return out
+        if let match_origin = origin {
+            let pending = lane.len()
+            for _ in 0..pending {
+                let entry = lane.pop_first()!
+                if entry.2.origin == match_origin {
+                    self.queued -= 1
+                    out.push((entry.0, entry.1, entry.2))
+                } else {
+                    lane.push_last(entry)
+                }
+            }
+            if lane.is_empty() {
+                self.drop_turn(player)
+            } else {
+                self.lanes.insert(player, lane)
+            }
+            return out
+        }
+        self.queued -= lane.len()
+        self.drop_turn(player)
+        while let (owner, epoch, request, _) = lane.pop_first() {
+            out.push((owner, epoch, request))
+        }
+        return out
+    }
+
+    fn discard(mut self, owner: usize, epoch: u64) {
+        let players = self.turns.len()
+        for _ in 0..players {
+            let player = self.turns.pop_first()!
+            var lane = self.lanes.remove(player)!
+            let pending = lane.len()
+            for _ in 0..pending {
+                let entry = lane.pop_first()!
+                if entry.0 == owner and entry.1 == epoch { self.queued -= 1 } else { lane.push_last(entry) }
+            }
+            if not lane.is_empty() {
+                self.lanes.insert(player, lane)
+                self.turns.push_last(player)
+            }
+        }
+    }
+}
+
+@test
+fn mining_queue_evicts_player_lane_and_skips_same_tick_entries() {
+    var queue = MiningQueue {}
+    for player in 1u64..4u64 {
+        for i in 0..4usize {
+            let origin = if player == 2 and i >= 2 { 20i64 } else { 10i64 }
+            let tick = if player == 3 { 5u64 } else { 4u64 }
+            queue.push(0, 1, MineRequest {
+                player: player, world: 1, pos: BlockPos { x: i32.wrap(i) }, expected: 1, origin: origin,
+                request: i64.wrap(i), batch: i64.wrap(player), count: 4,
+            }, tick)
+        }
+    }
+    assert(queue.queued == 12)
+    let dropped_origin = queue.take_player(2, some(10))
+    assert(dropped_origin.len() == 2 and dropped_origin[0].2.request == 0 and dropped_origin[1].2.request == 1)
+    assert(queue.queued == 10 and queue.lanes.contains(2) and queue.capacity(2) == 2046)
+    let dropped_all = queue.take_player(1)
+    assert(dropped_all.len() == 4 and dropped_all[3].2.request == 3)
+    assert(queue.queued == 6 and not queue.lanes.contains(1) and queue.capacity(1) == 2048)
+    let first = queue.pop_eligible(5)!
+    assert(first.2.player == 2 and first.2.request == 2)
+    let second = queue.pop_eligible(5)!
+    assert(second.2.player == 2 and second.2.request == 3)
+    assert(queue.pop_eligible(5) == none)
+    assert(queue.queued == 4 and queue.turns.len() == 1 and queue.turns.first() == some(3u64))
+    let third = queue.pop_eligible(6)!
+    assert(third.2.player == 3 and third.2.request == 0)
+}
+
+@test
+fn mining_turns_cross_ticks_and_keep_the_next_player_on_reload() {
+    var host = PluginHost.empty()
+    var request = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
+    for player in 1u64..41u64 {
+        request.player = player
+        host.batch_mines.push(0, 1, request)
+        host.batch_mines.push(0, 2, request)
+    }
+    host.new_tick()
+    assert(host.ready_mines.len() == 32)
+    for i in 0..32usize { assert(host.ready_mines[i].2.player == u64(i) + 1) }
+    host.ready_mines.clear()
+    host.discard_mining(0, 1)
+    assert(host.batch_mines.queued == 40)
+    host.new_tick()
+    for i in 0..32usize {
+        assert(host.ready_mines[i].1 == 2 and host.ready_mines[i].2.player == (u64(i) + 32) % 40 + 1)
+    }
+    host.discard_mining(0, 2)
+    assert(host.ready_mines.is_empty() and host.batch_mines.queued == 0)
+    assert(host.batch_mines.turns.is_empty() and host.batch_mines.lanes.is_empty())
+}
+
+@test
+fn mining_capacity_counts_all_tickets_for_the_same_player() {
+    var queue = MiningQueue {}
+    for player in 1u64..3u64 {
+        assert(queue.capacity(player) == 2048)
+        for i in 0..2048usize {
+            queue.push(i % 2, 1, MineRequest {
+                player: player, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: i64.wrap(i % 1024),
+                batch: i64.wrap(i / 1024) + 1, count: 1024,
+            })
+        }
+        assert(queue.capacity(player) == 0)
+    }
+    assert(queue.capacity(3) == 0)
+    assert(queue.pop().2.player == 1)
+    assert(queue.capacity(1) == 1 and queue.capacity(2) == 0 and queue.capacity(3) == 1)
+    queue.discard(0, 1)
+    assert(queue.queued == 2048 and queue.capacity(3) == 2048)
+    assert(queue.pop().2.player == 2 and queue.pop().2.player == 1)
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -3328,6 +3516,9 @@ pub struct PluginHost {
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<(TerrainRequest, u64)> = []
     mines: List<(usize, u64, MineRequest)> = []
+    batch_mines: MiningQueue = MiningQueue {}
+    batch_serial: i64 = 0
+    batch_expiry: Deque<(u64, usize, u64, i64)> = Deque<(u64, usize, u64, i64)>()
     pub ready_mines: List<(usize, u64, MineRequest)> = []
     // The restores the region calls queued, each with its plugin and reload epoch, those the next
     // tick runs, and the results of those run that a plugin's budget left no time to tell it, with
@@ -5205,8 +5396,13 @@ impl PluginHost {
         if scope == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
             (kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND) or
                 (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_PLAYER_MINED and not self.bindings.secondary_break)) and
-            self.subscribed_to(i, EVENT_PLAYER_MINED) and self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) {
-                self.bindings.mining = some((id.copy(), 256usize - self.mines.len()))
+            self.subscribed_to(i, EVENT_PLAYER_MINED) {
+                if self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) { self.bindings.mining = some((id.copy(), 256usize - self.mines.len())) }
+                // Reserve distinct tickets even when a call fails or the plugin is reloaded.
+                if self.batch_serial <= 0x7fffffffffffffff - 4096 {
+                    self.bindings.batch_mining = some((id.copy(), self.batch_mines.capacity(self.bindings.region_player), self.batch_serial + 1))
+                    self.batch_serial += 4096
+                }
             }
         // A restore needs its result event to say how it went (CAL-2537). With 256 waiting, those
         // this tick runs and results not yet told among them, a call has no room, and fails with
@@ -5235,6 +5431,7 @@ impl PluginHost {
         self.bindings.menu_owner = none
         self.bindings.menu_serial = 0
         self.bindings.mining = none
+        self.bindings.batch_mining = none
         self.bindings.restoring = none
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
@@ -5271,6 +5468,10 @@ impl PluginHost {
             self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
             for request in out.effects.mines {
                 self.mines.push((i, self.plugins[i].reload_epoch, request))
+            }
+            for request in out.effects.batch_mines {
+                if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
+                self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
             }
             for request in out.effects.restores {
                 self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
@@ -5502,6 +5703,9 @@ impl PluginHost {
         let id = self.plugins[i].manifest.id.copy()
         self.drop_services(id)
         self.plugins[i].enabled = false
+        let epoch = self.plugins[i].reload_epoch
+        self.discard_mining(i, epoch)
+        _ = self.update_batch(i, 0, MineUpdate.Clear)
         self.brew_policy_epoch += 1
         // Its lanes' heaps and stores go with it (CAL-1801).
         self.plugins[i].ahead.clear()
@@ -5957,22 +6161,95 @@ impl PluginHost {
         return some(if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default })
     }
 
+    // Remove only the retiring instance. Failed reloads leave its queue untouched.
+    fn discard_mining(mut self, owner: usize, epoch: u64) {
+        self.mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
+        self.ready_mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
+        self.batch_mines.discard(owner, epoch)
+        let expiring = self.batch_expiry.len()
+        for _ in 0..expiring {
+            let entry = self.batch_expiry.pop_first()!
+            if entry.1 != owner or entry.2 != epoch { self.batch_expiry.push_last(entry) }
+        }
+    }
+
+    fn update_batch(mut self, owner: usize, ticket: i64, update: own MineUpdate) -> bool {
+        return match mut self.plugins[owner].backend {
+            Backend.Native(lib) => lib.update_batch(ticket, update),
+            Backend.Wasm(_, host) => host.update_batch(ticket, update),
+            _ => false,
+        }
+    }
+
+    pub fn batch_ready(mut self, owner: usize, request: MineRequest) -> bool {
+        return self.update_batch(owner, request.batch, MineUpdate.Ready(usize.wrap(request.request), request.parent))
+    }
+
+    pub fn batch_result(mut self, owner: usize, request: MineRequest, op: i64, reason: own String) {
+        _ = self.update_batch(owner, request.batch, MineUpdate.Append(request.pos, op, reason))
+        if usize.wrap(request.request) + 1 == request.count {
+            self.batch_expiry.push_last((self.permission_tick, owner, self.plugins[owner].reload_epoch, request.batch))
+        }
+    }
+
+    pub fn batch_mines_queued(self) -> usize {
+        return self.batch_mines.queued
+    }
+
+    pub fn pop_eligible_batch(mut self) -> (usize, u64, MineRequest)? {
+        return self.batch_mines.pop_eligible(self.permission_tick)
+    }
+
+    pub fn settle_player_batches(mut self, player: u64, origin: i64?, reason: String) -> usize {
+        if self.ready_mines.is_empty() and not self.batch_mines.lanes.contains(player) { return 0 }
+        var settled = List<(usize, u64, MineRequest)>()
+        if not self.ready_mines.is_empty() {
+            var kept = List<(usize, u64, MineRequest)>()
+            for entry in self.ready_mines {
+                let req = entry.2
+                if req.batch != 0 and req.player == player and (origin == none or req.origin == origin!) {
+                    settled.push(entry)
+                } else {
+                    kept.push(entry)
+                }
+            }
+            self.ready_mines = kept
+        }
+        settled.extend(self.batch_mines.take_player(player, origin))
+        for (owner, epoch, req) in settled {
+            if owner < self.plugins.len() and self.plugins[owner].enabled and self.plugins[owner].reload_epoch == epoch {
+                let outcome = if self.batch_ready(owner, req) { reason.copy() } else { String("blocked") }
+                self.batch_result(owner, req, 0, outcome)
+            }
+        }
+        return settled.len()
+    }
+
     /// Starts a new tick for every plugin's tick budget.
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.collect_terrain()
         // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
         self.call_clock.forget()
+        self.permission_tick += 1
         // Keep the set fixed for the whole tick, including work queued by callbacks in it.
-        if self.ready_mines.is_empty() and not self.mines.is_empty() {
+        if self.ready_mines.is_empty() {
             // Limit work independently of queue space. A break may set off more callbacks.
             let count = self.mines.len().min(16)
             for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
+            let extra = self.batch_mines.queued.min(32 - count)
+            for _ in 0..extra { self.ready_mines.push(self.batch_mines.pop()) }
+        }
+        while let (tick, owner, epoch, ticket) = self.batch_expiry.first() {
+            if self.permission_tick.wrapping_sub(tick) <= 200 { break }
+            _ = self.batch_expiry.pop_first()
+            if owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch {
+                _ = self.update_batch(owner, ticket, MineUpdate.Forget)
+            }
         }
         if self.ready_restores.is_empty() and not self.restores.is_empty() {
             let count = self.restores.len().min(16)
             for _ in 0..count { self.ready_restores.push(self.restores.remove(0)) }
         }
-        self.permission_tick += 1
         self.waiting_clients.clear()
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
@@ -8468,6 +8745,8 @@ impl PluginHost {
         old.enabled = false
         if old.assets != fresh.assets { self.assets_changed = true }
         old.guard.disable()
+        self.discard_mining(i, old.reload_epoch)
+        if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
