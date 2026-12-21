@@ -51,7 +51,7 @@ export { TINT };
 // The text blues, in globals.css as --text-color-*: solid, for text only, never a fill.
 const TEXT: { name: string; cls: string; hex: string; role: string; sample: string; font: 'display' | 'text' | 'mono' }[] = [
 	{ name: 'cobalt', cls: 'text-ink', hex: '#1838D0', role: 'the mark, the name, headings, links, labels, buttons, numbers; code keywords', sample: 'calcite', font: 'display' },
-	{ name: 'deep', cls: 'text-deep', hex: '#1A2766', role: 'running text: paragraphs, list items, table cells; code', sample: 'Every region ticks on its own core.', font: 'text' },
+	{ name: 'deep', cls: 'text-deep', hex: '#1A2766', role: 'running text: paragraphs, list items, table cells; code', sample: 'World generation runs on worker threads.', font: 'text' },
 	{ name: 'soft', cls: 'text-soft', hex: '#4A5689', role: 'secondary text, captions; code punctuation', sample: 'on our benchmark machine', font: 'text' },
 	{ name: 'faint', cls: 'text-faint', hex: '#5F6A99', role: 'code comments, asides', sample: '// players come first', font: 'mono' },
 	{ name: 'ice', cls: 'text-ice', hex: '#006E7A', role: 'code strings', sample: '"homes.use"', font: 'mono' },
@@ -161,7 +161,7 @@ const SCALE: [string, string, string, string][] = [
 	['Display', '800 · 96 / 0.88 · −0.045em', 'font-display text-[clamp(52px,8vw,96px)] leading-[0.88] font-extrabold tracking-display', 'Made of dots.'],
 	['Title', '800 · 64 / 0.94 · −0.04em', 'font-display text-[clamp(40px,6vw,64px)] leading-[0.94] font-extrabold tracking-title', 'The same world, made faster.'],
 	['Heading', '800 · 44 / 1 · −0.04em', 'font-display text-[clamp(32px,4.4vw,44px)] leading-none font-extrabold tracking-title', 'Pregenerating chunks'],
-	['Subhead', '600 · 26 / 1.25 · −0.02em', 'font-display text-[26px] leading-tight font-semibold tracking-tight', 'Every region on its own core, ticking in lockstep.'],
+	['Subhead', '600 · 26 / 1.25 · −0.02em', 'font-display text-[26px] leading-tight font-semibold tracking-tight', 'Worldgen, lighting and saves on worker threads.'],
 	['Text', '400 · 17 / 1.6', 'max-w-[62ch]', "With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's. The blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either."],
 	['Small', '400 · 14 / 1.5', 'max-w-[70ch] text-sm leading-normal', "On the benchmarks' reference machine, an i9-13900K. Calcite targets Minecraft: Java Edition."],
 ];
@@ -228,7 +228,7 @@ export function Voice() {
 						<br />
 						written in Calx
 						<br />
-						every region on its own core
+						worldgen on worker threads
 						<br />
 						chunks in view
 					</p>

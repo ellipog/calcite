@@ -27,13 +27,15 @@ Start a recording in chat or the console:
 /profile stop --local
 ```
 
+`start` takes an optional length, such as `30s` or `2m`, after which the recording stops by itself, and `--share` or `--local`, which `stop` can override. Without a length it runs until `/profile stop`. `/profile stop --private` uploads without sharing, whatever `start` said.
+
 While running, Calcite measures every tick phase per dimension (between ticks, scheduled tasks, datapack functions, block and fluid ticks, chunk ticking subphases, block events, entities, block entities, network, and persistence), every ticked entity type, every ticking block entity type, per-chunk spatial hotspots, datapack functions, each plugin's time per handler, and anti-xray's time by part.
 
 When stopped:
 
 - The full report is saved locally under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - Unless `--local` is passed or `profile-upload=false` is set in `calcite.properties`, Calcite uploads a gzipped copy in the background (never blocking a tick) to `profile-url` (default `https://calcitemc.com`) and prints a clickable link.
-- By default, uploaded profiles are **ephemeral**: anyone with the random URL can read the link while open (up to 2 hours), and the first browser tab that opens it owns the session and deletes it 15 seconds after closing. Click **Share for 24h** in the viewer (or run `/profile stop --share`) to create a world-readable link that lasts 24 hours.
+- By default, uploaded profiles are **ephemeral**: anyone with the random URL can read the link while open (up to 2 hours), and the first browser tab that opens it owns the session and deletes it 15 seconds after closing. A link nobody opens is deleted after 15 minutes. Click **Share for 24h** in the viewer (or run `/profile stop --share`) to create a world-readable link that lasts 24 hours.
 - Profiles never include player names, UUIDs, or IP addresses. They do include busy chunk coordinates, dimension IDs, datapack function IDs, OS/CPU/RAM counts, and the server commit.
 
 Other `/profile` subcommands:
