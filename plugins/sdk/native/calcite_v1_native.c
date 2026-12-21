@@ -2024,4 +2024,12 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
     return t->player_equipment_effects(t->host, ctx, player, revision, rows_ptr, rows_len);
 }
 
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 248u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_current_handle) + sizeof(t->storage_current_handle) || t->storage_current_handle == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->storage_current_handle(t->host, ctx, out);
+}
+
 #endif

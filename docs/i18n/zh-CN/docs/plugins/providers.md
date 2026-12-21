@@ -420,7 +420,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | 提供者 | 功能 | 操作 | 覆盖范围 |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | 某个维度的区块生成，可整体接管或按阶段接管。见[世界生成](worldgen.md)。 |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。存储文件支持 `storage_file_read_at`、`storage_file_write_at` 和 `storage_file_size`。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。存储文件支持 `storage_file_read_at`、`storage_file_write_at` 和 `storage_file_size`。`storage_current_handle` 可在任何存储调用中返回存储句柄。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | 某种生物的 AI，分为只读阶段和修改阶段，以及插件添加的 goal。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然生成器和特殊生成器。 |

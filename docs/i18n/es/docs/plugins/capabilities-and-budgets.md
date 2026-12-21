@@ -61,7 +61,7 @@ En un traductor de protocolos, `frame-budget-ms` limita cada trama entrante o sa
 
 ### Qué mide un presupuesto {#what-a-budget-measures}
 
-Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick.
+Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador.
 
 ### Cómo se detiene una llamada {#how-a-call-is-stopped}
 

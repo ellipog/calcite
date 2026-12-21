@@ -418,7 +418,7 @@ Varje leverantör namnger featuren som den behöver. En plugin kan kontrollera e
 | Leverantör | Feature | Åtgärder | Vad den täcker |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | Chunkgenerering för en dimension, hel eller per steg. Se [Världsgenerering](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Var en världs chunkar förvaras. Lagerfiler stöder `storage_file_read_at`, `storage_file_write_at` och `storage_file_size`. Se [chunklagring](../../../../../docs/plugins/STORAGE.md) (på engelska). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Var en världs chunkar förvaras. Lagerfiler stöder `storage_file_read_at`, `storage_file_write_at` och `storage_file_size`. `storage_current_handle` returnerar lagringshandtaget i alla lagringsanrop. Se [chunklagring](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | En mobtyps AI, i en skrivskyddad fas och en ändrande fas, och målen som pluginer lägger till. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Vägsökningar och nodkostnader för mobbar. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturliga och särskilda spawners. |
