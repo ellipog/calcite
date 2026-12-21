@@ -1244,6 +1244,99 @@ const PICK_AXOLOTL_PREY: i32 = 13
 const PICK_TARGET: i32 = 14
 // A piglin brute's nemesis, a wither skeleton or a wither, `PiglinBruteSpecificSensor` (CAL-714).
 const PICK_NEMESIS: i32 = 15
+
+// What a brain's searches tell those near it apart by, `sort_of`, in one word each: its kind and
+// its mob category, and a bit for each thing else a `PICK_` asks that doesn't change as its brain
+// ticks (CAL-2665).
+const SORT_SPECIES: u32 = 0x3FFu32
+const SORT_CATEGORY: u32 = 0x3C00u32
+const SORT_BABY: u32 = 1u32 << 14u32
+const SORT_IN_LOVE: u32 = 1u32 << 15u32
+const SORT_PANICKING: u32 = 1u32 << 16u32
+const SORT_CAN_BREED: u32 = 1u32 << 17u32
+const SORT_LOVED: u32 = 1u32 << 18u32
+const SORT_FOLLOWABLE: u32 = 1u32 << 19u32
+const SORT_FROG_FOOD: u32 = 1u32 << 20u32
+const SORT_AXOLOTL_PREY: u32 = 1u32 << 21u32
+const SORT_NAUTILUS_PREY: u32 = 1u32 << 22u32
+const SORT_NEMESIS: u32 = 1u32 << 23u32
+const SORT_HOSTILE: u32 = 1u32 << 24u32
+// No prey of a zoglin's, which are another zoglin and a creeper.
+const SORT_NO_PREY: u32 = 1u32 << 25u32
+
+// How many a search may find at most for it to look for just those, `search_near`.
+const NEAR_FEW: usize = 4
+
+// A search of those near a brain, `search_near`'s: the bits it asks for and what they are in one
+// it may find; and, where they're `few`, those that are, by ID and place in `near`.
+struct NearSearch {
+    mask: u32
+    want: u32
+    // Whether it looks at those its brain holds that went this tick too, `near_went`.
+    went: bool
+    few: bool = false
+    count: usize = 0
+    ids: [i32; 4] = [0; 4]
+    places: [usize; 4] = [0; 4]
+}
+
+impl NearSearch {
+    // Whether nobody near fits it.
+    fn empty(self) -> bool {
+        return self.few and self.count == 0
+    }
+}
+
+fn species_sort(species: i32) -> u32 {
+    return u32.wrap(species + 2) & SORT_SPECIES
+}
+
+fn category_sort(category: i32) -> u32 {
+    return (u32.wrap(category) << 10u32) & SORT_CATEGORY
+}
+
+fn sort_of(n: Near) -> u32 {
+    let s = n.species
+    var sort = species_sort(s) | category_sort(n.category)
+    if n.baby {
+        sort = sort | SORT_BABY
+    }
+    if n.in_love {
+        sort = sort | SORT_IN_LOVE
+    }
+    if n.panicking {
+        sort = sort | SORT_PANICKING
+    }
+    if n.can_breed {
+        sort = sort | SORT_CAN_BREED
+    }
+    if n.loved {
+        sort = sort | SORT_LOVED
+    }
+    if n.followable {
+        sort = sort | SORT_FOLLOWABLE
+    }
+    if n.frog_food {
+        sort = sort | SORT_FROG_FOOD
+    }
+    if n.axolotl_hostile or n.axolotl_prey {
+        sort = sort | SORT_AXOLOTL_PREY
+    }
+    if n.nautilus_hostile {
+        sort = sort | SORT_NAUTILUS_PREY
+    }
+    if s == WITHER_SKELETON or s == WITHER_BOSS {
+        sort = sort | SORT_NEMESIS
+    }
+    if hostile_distance(s) > 0.0 {
+        sort = sort | SORT_HOSTILE
+    }
+    if s == ZOGLIN or s == CREEPER {
+        sort = sort | SORT_NO_PREY
+    }
+    return sort
+}
+
 // `ShootTongue`'s states (CAL-207).
 const TONGUE_MOVE: i32 = 0
 const TONGUE_CATCH: i32 = 1
@@ -2517,6 +2610,16 @@ pub struct Mob {
     /// `LivingEntity.tick` skipped `aiStep` and it pushes nothing (CAL-823).
     pub gone_before_ai: bool = false
     pub near: List<Shared<Near>> = List<Shared<Near>>()
+    // Those in `near` as its brain's searches ask for them, in the same order, made at the first of
+    // a brain's tick and dropped as it ends, `sort_near` (CAL-2665): each one's ID, and its kind,
+    // category and what else a search tells them apart by, `SORT_` bits. Where `near_place` found
+    // the last it was asked for, as the next is mostly the one after; how many weren't there; and
+    // each one's place by its ID, made once that many weren't.
+    near_ids: List<i32> = List<i32>()
+    near_sorts: List<u32> = List<u32>()
+    near_sorted: bool = false
+    near_last: usize = 0
+    near_missed: i32 = 0
     near_idx: Map<i32, usize> = Map<i32, usize>()
     near_idx_ready: bool = false
     /// The players in other levels its walk and look targets follow, as they are there, which an
@@ -15065,10 +15168,14 @@ impl Mob {
 
     /// The living entity `id` near it, as its level found it for its brain this tick, if it did.
     pub fn near_of(self, id: i32) -> Near? {
-        if self.near_idx_ready and not self.near_idx.is_empty() {
-            if let idx = self.near_idx.get(id) {
-                if idx < self.near.len() and self.near[idx].value.id == id {
-                    return some(self.near[idx].value)
+        if self.near_idx_ready {
+            if let k = self.near_idx.get(id) {
+                return some(self.near[k].value)
+            }
+        } else if self.near_sorted {
+            for k in 0..self.near_ids.len() {
+                if self.near_ids[k] == id {
+                    return some(self.near[k].value)
                 }
             }
         } else {
@@ -15078,6 +15185,12 @@ impl Mob {
                 }
             }
         }
+        return self.near_besides(id)
+    }
+
+    // The living entity or item `id` near it that isn't in `near`: an item, or a player gone since,
+    // `ghosts`.
+    fn near_besides(self, id: i32) -> Near? {
         for n in self.near_items {
             if n.id == id {
                 return some(n)
@@ -15091,77 +15204,200 @@ impl Mob {
         return none
     }
 
-    fn ensure_near_idx(mut self) {
-        if self.near_idx_ready or self.near.len() <= 8 {
+    // Drops what `sort_near` made of `near`, which is about to be another's.
+    fn unsort_near(mut self) {
+        self.near_sorted = false
+        self.near_last = 0
+        self.near_missed = 0
+        self.near_idx_ready = false
+        if not self.near_idx.is_empty() {
+            self.near_idx.clear()
+        }
+    }
+
+    // `near_ids` and `near_sorts`, made of `near` where they aren't yet this brain's tick.
+    fn sort_near(mut self) {
+        if self.near_sorted {
             return
         }
-        self.near_idx.clear()
-        for k in 0..self.near.len() {
-            if not self.near_idx.contains(self.near[k].value.id) {
-                self.near_idx.insert(self.near[k].value.id, k)
-            }
+        self.near_ids.clear()
+        self.near_sorts.clear()
+        for held in self.near {
+            self.near_ids.push(held.value.id)
+            self.near_sorts.push(sort_of(held.value))
         }
-        self.near_idx_ready = true
+        self.near_last = 0
+        self.near_sorted = true
     }
 
     // Where the living entity `id` is in `near`, so that it's read there and not from a copy;
-    // none where its level didn't find it for its brain (CAL-2665).
+    // none where its level didn't find it for its brain (CAL-2665). Its brain's lists have them in
+    // the order `near` has them but where a sensor found them anew this tick, so it looks at the
+    // one it found last and the one after first, and by ID once that's failed often enough to pay
+    // for the index.
     fn near_place(mut self, id: i32) -> usize? {
-        self.ensure_near_idx()
-        if self.near_idx_ready and not self.near_idx.is_empty() {
-            let k = self.near_idx.get(id) else return none
-            return if k < self.near.len() and self.near[k].value.id == id { some(k) } else { none }
+        self.sort_near()
+        let n = self.near_ids.len()
+        let last = self.near_last
+        if last < n and self.near_ids[last] == id {
+            return some(last)
         }
-        for k in 0..self.near.len() {
-            if self.near[k].value.id == id {
-                return some(k)
+        if last + 1 < n and self.near_ids[last + 1] == id {
+            self.near_last = last + 1
+            return some(last + 1)
+        }
+        if not self.near_idx_ready {
+            self.near_missed += 1
+            if n <= 8 or self.near_missed <= 8 {
+                for k in 0..n {
+                    if self.near_ids[k] == id {
+                        self.near_last = k
+                        return some(k)
+                    }
+                }
+                return none
+            }
+            for k in 0..n {
+                self.near_idx.insert(self.near_ids[k], k)
+            }
+            self.near_idx_ready = true
+        }
+        let k = self.near_idx.get(id) else return none
+        self.near_last = k
+        return some(k)
+    }
+
+    // The living entity `id` near it, `near_of`, as it's kept and not a copy of it.
+    fn near_shared(mut self, id: i32) -> Shared<Near>? {
+        if let k = self.near_place(id) {
+            return some(self.near[k].copy())
+        }
+        let n = self.near_besides(id) else return none
+        return some(Shared(n))
+    }
+
+    // One its brain holds that isn't in `near`: `near_besides`, or as it was as it went.
+    fn held_besides(self, id: i32) -> Near? {
+        if let n = self.near_besides(id) {
+            return some(n)
+        }
+        for n in self.near_went {
+            if n.id == id {
+                return some(n)
             }
         }
         return none
     }
 
-    // Whether the living entity at `k` in `near` can be one `pick` and `which` ask
-    // `find_closest_among` for, by what doesn't change as it's asked.
-    fn may_pick(self, k: usize, pick: i32, which: i32) -> bool {
-        let s = self.near[k].value.species
+    // The bits of `near_sorts` that `pick` and `which` ask a search for, and what they are in one
+    // it may find: what it tells them apart by that doesn't change as it looks. The rest, where
+    // they are and whether it may see or attack them, the search asks of those.
+    fn sort_wanted(self, pick: i32, which: i32) -> (u32, u32) {
+        let mine = species_sort(self.species)
+        if pick == PICK_PLAYER {
+            return (SORT_SPECIES, species_sort(PLAYER))
+        }
+        if pick == PICK_ADULT {
+            return (SORT_SPECIES | SORT_BABY, mine)
+        }
+        if pick == PICK_PARTNER {
+            return (SORT_SPECIES | SORT_IN_LOVE | SORT_PANICKING, mine | SORT_IN_LOVE)
+        }
+        if pick == PICK_FRIENDLY_ADULT {
+            return (SORT_FOLLOWABLE | SORT_BABY, SORT_FOLLOWABLE)
+        }
         if pick == PICK_SPECIES {
-            return s == which
+            return (SORT_SPECIES, species_sort(which))
         }
         if pick == PICK_BREEDABLE {
-            return s == which and self.near[k].value.can_breed
+            return (SORT_SPECIES | SORT_CAN_BREED, species_sort(which) | SORT_CAN_BREED)
         }
         if pick == PICK_CATEGORY {
-            return self.near[k].value.category == which
+            return (SORT_CATEGORY, category_sort(which))
         }
         if pick == PICK_LOVED {
-            return s == PLAYER and self.near[k].value.loved
+            return (SORT_SPECIES | SORT_LOVED, species_sort(PLAYER) | SORT_LOVED)
         }
         if pick == PICK_NEMESIS {
-            return s == WITHER_SKELETON or s == WITHER_BOSS
+            return (SORT_NEMESIS, SORT_NEMESIS)
         }
         if pick == PICK_HOSTILE {
-            return hostile_distance(s) > 0.0
+            return (SORT_HOSTILE, SORT_HOSTILE)
+        }
+        if pick == PICK_ZOGLIN_PREY {
+            return (SORT_NO_PREY, 0u32)
         }
         if pick == PICK_FROG_FOOD {
-            return self.near[k].value.frog_food
+            return (SORT_FROG_FOOD, SORT_FROG_FOOD)
         }
         if pick == PICK_AXOLOTL_PREY {
-            return self.near[k].value.axolotl_hostile or self.near[k].value.axolotl_prey
+            return (SORT_AXOLOTL_PREY, SORT_AXOLOTL_PREY)
         }
         if pick == PICK_NAUTILUS_PREY {
-            return self.near[k].value.nautilus_hostile
+            return (SORT_NAUTILUS_PREY, SORT_NAUTILUS_PREY)
         }
-        return true
+        return (0u32, 0u32)
     }
 
-    fn near_of_mut(mut self, id: i32) -> Near? {
-        self.ensure_near_idx()
-        return self.near_of(id)
+    // A search of its brain's visible living entities for those that are `want` in the bits
+    // `mask`, `sort_wanted`'s: which of `near` they are where they're few, so that it needn't look
+    // the others up one by one. Where its brain may hold one that isn't in `near`, a player that
+    // respawned or, asked of `went`, one gone this tick, or many fit, it looks at each.
+    fn search_near(mut self, mask: u32, want: u32, went: bool) -> NearSearch {
+        self.sort_near()
+        var s = NearSearch { mask: mask, want: want, went: went }
+        if mask == 0u32 or not self.ghosts.is_empty() or (went and not self.near_went.is_empty()) {
+            return s
+        }
+        var fit: usize = 0
+        for sort in self.near_sorts {
+            if sort & mask == want {
+                fit += 1
+            }
+        }
+        if fit > NEAR_FEW {
+            return s
+        }
+        s.few = true
+        if fit != 0 {
+            for k in 0..self.near_sorts.len() {
+                if self.near_sorts[k] & mask == want {
+                    s.ids[s.count] = self.near_ids[k]
+                    s.places[s.count] = k
+                    s.count += 1
+                }
+            }
+        }
+        return s
     }
 
-    fn held_near_mut(mut self, id: i32) -> Near? {
-        self.ensure_near_idx()
-        return self.held_near(id)
+    // The next of `ids`, from `from` on, that the search `s` may find, and what it is: its place
+    // among `ids` and itself. It passes over those that can't be found, as they aren't near
+    // it, nor held, nor of the sort it looks for.
+    fn next_near(mut self, s: NearSearch, ids: List<i32>, from: usize) -> (usize, Shared<Near>)? {
+        if s.few {
+            if s.count == 0 {
+                return none
+            }
+            for i in from..ids.len() {
+                for j in 0..s.count {
+                    if s.ids[j] == ids[i] {
+                        return some((i, self.near[s.places[j]].copy()))
+                    }
+                }
+            }
+            return none
+        }
+        for i in from..ids.len() {
+            if let k = self.near_place(ids[i]) {
+                if self.near_sorts[k] & s.mask == s.want {
+                    return some((i, self.near[k].copy()))
+                }
+            } else if let n = if s.went { self.held_besides(ids[i]) } else { self.near_besides(ids[i]) } {
+                return some((i, Shared(n)))
+            }
+        }
+        return none
     }
 
     /// The player `id` respawned, `ghost` the `ServerPlayer` that went (CAL-1356): each of its
@@ -15526,7 +15762,10 @@ impl Mob {
             return seen.seen[i] == 1i8
         }
         var fine = false
-        if let e = self.held_near_mut(seen.ids[i]) {
+        if let k = self.near_place(seen.ids[i]) {
+            let held = self.near[k].copy()
+            fine = self.targetable(brain, f, m, blocks, held.value)
+        } else if let e = self.held_besides(seen.ids[i]) {
             fine = self.targetable(brain, f, m, blocks, e)
         }
         seen.seen[i] = if fine { 1i8 } else { 0i8 }
@@ -15593,16 +15832,18 @@ impl Mob {
     // a grown one of its own kind; and `PICK_PARTNER` one of its kind in love, as it is, not
     // panicking, `canMate`.
     fn find_closest<B: CollisionBlocks>(mut self, brain: mut Brain, pick: i32, within: f64, f: Facts, m: MovementStates, blocks: B) -> i32? {
+        let (mask, want) = self.sort_wanted(pick, 0)
+        let search = self.search_near(mask, want, true)
+        if search.empty() {
+            return none
+        }
         var seen = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) else return none
         var out: i32? = none
-        for i in 0..seen.ids.len() {
-            if let k = self.near_place(seen.ids[i]) {
-                let s = self.near[k].value.species
-                if (pick == PICK_PLAYER and s != PLAYER) or (pick != PICK_PLAYER and pick != PICK_FRIENDLY_ADULT and s != self.species) {
-                    continue
-                }
-            }
-            let e = self.held_near_mut(seen.ids[i]) else continue
+        var from: usize = 0
+        loop {
+            let (i, held) = self.next_near(search, seen.ids, from) else break
+            from = i + 1
+            let e = held.value
             var fits = false
             if pick == PICK_PLAYER {
                 fits = e.species == PLAYER and self.distance_sqr_to(e.x, e.y, e.z) <= within
@@ -15644,17 +15885,11 @@ impl Mob {
         // Its behaviors steer what it rides, where it does, with that one's navigation and move
         // control, `getNavigation` and `getMoveControl`, as its goals do (D710, CAL-713); its own
         // back after, for its own controls' tick.
-        self.near_idx_ready = false
-        if not self.near_idx.is_empty() {
-            self.near_idx.clear()
-        }
+        self.unsort_near()
         self.steer(true)
         let stopped = self.brain_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
         self.steer(false)
-        self.near_idx_ready = false
-        if not self.near_idx.is_empty() {
-            self.near_idx.clear()
-        }
+        self.unsort_near()
         return stopped
     }
 
@@ -15869,10 +16104,7 @@ impl Mob {
         // Its behaviors steer what it rides, where it does, with that one's navigation and move
         // control, `getNavigation` and `getMoveControl`, as its goals do (D710, CAL-713); its own
         // back after, for its own controls' tick.
-        self.near_idx_ready = false
-        if not self.near_idx.is_empty() {
-            self.near_idx.clear()
-        }
+        self.unsort_near()
         self.steer(true)
         let claimed = self.ai_claimed or self.ai_wrapped
         let stopped = if not claimed or self.live_ai[0].brain_after != none {
@@ -15887,10 +16119,7 @@ impl Mob {
             }
         }
         self.steer(false)
-        self.near_idx_ready = false
-        if not self.near_idx.is_empty() {
-            self.near_idx.clear()
-        }
+        self.unsort_near()
         return stopped or ordered_hit
     }
 
@@ -16138,7 +16367,8 @@ impl Mob {
             self.sense(mut brain, SENSOR_NEAREST_LIVING, lf, f, m, blocks, players, List<EntitySound>())
             var found: i32? = none
             for id in brain.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
-                let n = self.near_of_mut(id) else continue
+                let held = self.near_shared(id) else continue
+                let n = held.value
                 if n.creative or n.spectator {
                     continue
                 }
@@ -16159,7 +16389,8 @@ impl Mob {
             var player: i32? = none
             var other: i32? = none
             for id in brain.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
-                let n = self.near_of_mut(id) else continue
+                let held = self.near_shared(id) else continue
+                let n = held.value
                 if not self.warden_may_target(n) {
                     continue
                 }
@@ -16202,8 +16433,8 @@ impl Mob {
             } else {
                 var scared = false
                 for id in brain.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
-                    if let n = self.near_of_mut(id) {
-                        if self.scared_by(n) {
+                    if let held = self.near_shared(id) {
+                        if self.scared_by(held.value) {
                             scared = true
                             break
                         }
@@ -16236,7 +16467,8 @@ impl Mob {
             var visible: i32? = none
             var attackable = List<i32>()
             for id in ids {
-                let n = self.near_of_mut(id) else continue
+                let held = self.near_shared(id) else continue
+                let n = held.value
                 if self.targetable(brain, f, m, blocks, n) {
                     if visible == none {
                         visible = some(id)
@@ -16310,15 +16542,14 @@ impl Mob {
             // `VillagerBabiesSensor`: its visible living entities that are baby villagers, which
             // it may see, in their order.
             var babies = List<i32>()
-            if let held = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) {
-                var seen = held
-                for i in 0..seen.ids.len() {
-                    if let k = self.near_place(seen.ids[i]) {
-                        if self.near[k].value.species != VILLAGER or not self.near[k].value.baby {
-                            continue
-                        }
-                    }
-                    let e = self.near_of_mut(seen.ids[i]) else continue
+            let search = self.search_near(SORT_SPECIES | SORT_BABY, species_sort(VILLAGER) | SORT_BABY, false)
+            if let lent = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) {
+                var seen = lent
+                var from: usize = 0
+                loop {
+                    let (i, held) = self.next_near(search, seen.ids, from) else break
+                    from = i + 1
+                    let e = held.value
                     if e.species == VILLAGER and e.baby and self.visible_at(brain, mut seen, i, f, m, blocks) {
                         babies.push(e.id)
                     }
@@ -16339,10 +16570,11 @@ impl Mob {
             var hoglins = List<i32>()
             var piglin: i32? = none
             var piglins = 0
-            if let held = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) {
-                var seen = held
+            if let lent = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) {
+                var seen = lent
                 for j in 0..seen.ids.len() {
-                    let e = self.near_of_mut(seen.ids[j]) else continue
+                    let held = self.near_shared(seen.ids[j]) else continue
+                    let e = held.value
                     if (e.species == HOGLIN or e.species == PIGLIN) and not e.baby and self.visible_at(brain, mut seen, j, f, m, blocks) {
                         if e.species == PIGLIN {
                             piglins += 1
@@ -16375,7 +16607,8 @@ impl Mob {
             }
             var piglins = List<i32>()
             for id in brain.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
-                if let e = self.near_of_mut(id) {
+                if let held = self.near_shared(id) {
+                    let e = held.value
                     if (e.species == PIGLIN_BRUTE or e.species == PIGLIN) and not e.baby {
                         piglins.push(id)
                     }
@@ -16404,10 +16637,11 @@ impl Mob {
             var holding: i32? = none
             var hoglins = 0
             var adults = List<i32>()
-            if let held = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) {
-                var seen = held
+            if let lent = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) {
+                var seen = lent
                 for j in 0..seen.ids.len() {
-                    let e = self.near_of_mut(seen.ids[j]) else continue
+                    let held = self.near_shared(seen.ids[j]) else continue
+                    let e = held.value
                     if not self.visible_at(brain, mut seen, j, f, m, blocks) {
                         continue
                     }
@@ -16443,7 +16677,8 @@ impl Mob {
             }
             var near = List<i32>()
             for id in brain.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
-                if let e = self.near_of_mut(id) {
+                if let held = self.near_shared(id) {
+                    let e = held.value
                     if (e.species == PIGLIN_BRUTE or e.species == PIGLIN) and not e.baby {
                         near.push(id)
                     }
@@ -16496,12 +16731,7 @@ impl Mob {
         let ids = brain.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) else return
         for id in ids.value {
             if let k = self.near_place(id) {
-                if self.near[k].value.species != IRON_GOLEM {
-                    continue
-                }
-            }
-            if let e = self.near_of_mut(id) {
-                if e.species == IRON_GOLEM {
+                if self.near[k].value.species == IRON_GOLEM {
                     brain.set_for(MEMORY_GOLEM_DETECTED_RECENTLY, Memo.Flag(true), 599)
                     return
                 }
@@ -16579,15 +16809,18 @@ impl Mob {
     // `find_closest_of`, its own passengers left out unless `riders_too`, as `SetEntityLookTarget`
     // leaves them out, `!body.hasPassenger(mob)` (CAL-530).
     fn find_closest_among<B: CollisionBlocks>(mut self, brain: mut Brain, pick: i32, which: i32, within: f64, riders_too: bool, f: Facts, m: MovementStates, blocks: B) -> i32? {
+        let (mask, want) = self.sort_wanted(pick, which)
+        let search = self.search_near(mask, want, true)
+        if search.empty() {
+            return none
+        }
         var seen = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) else return none
         var out: i32? = none
-        for i in 0..seen.ids.len() {
-            if let k = self.near_place(seen.ids[i]) {
-                if not self.may_pick(k, pick, which) {
-                    continue
-                }
-            }
-            let e = self.held_near_mut(seen.ids[i]) else continue
+        var from: usize = 0
+        loop {
+            let (i, held) = self.next_near(search, seen.ids, from) else break
+            from = i + 1
+            let e = held.value
             if not riders_too and self.living.body.passengers.contains(e.id) {
                 continue
             }
@@ -16657,16 +16890,19 @@ impl Mob {
     // Preserves exact `seen.seen[i]` and `sensing` side effects even if entities moved since the
     // sensor tick.
     fn find_any_and_within<B: CollisionBlocks>(mut self, brain: mut Brain, pick: i32, which: i32, within: f64, f: Facts, m: MovementStates, blocks: B) -> (bool, i32?) {
+        let (mask, want) = self.sort_wanted(pick, which)
+        let search = self.search_near(mask, want, true)
+        if search.empty() {
+            return (false, none)
+        }
         var seen = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) else return (false, none)
         var any_found = false
         var in_range: i32? = none
-        for i in 0..seen.ids.len() {
-            if let k = self.near_place(seen.ids[i]) {
-                if not self.may_pick(k, pick, which) {
-                    continue
-                }
-            }
-            let e = self.held_near_mut(seen.ids[i]) else continue
+        var from: usize = 0
+        loop {
+            let (i, held) = self.next_near(search, seen.ids, from) else break
+            from = i + 1
+            let e = held.value
             let fits = if pick == PICK_BREEDABLE { e.species == which and e.can_breed } else { e.species == which }
             if not fits {
                 continue
@@ -19165,12 +19401,12 @@ impl Mob {
         var keeper_xp = self.villager_xp
         let ids = brain.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) else return
         for id in ids.value {
-            if let row = self.near_place(id) {
-                if self.near[row].value.species != VILLAGER {
-                    continue
-                }
+            let row = self.near_place(id) else continue
+            if self.near_sorts[row] & SORT_SPECIES != species_sort(VILLAGER) {
+                continue
             }
-            let n = self.near_of_mut(id) else continue
+            let held = self.near[row].copy()
+            let n = held.value
             if id == me or n.species != VILLAGER or not n.alive {
                 continue
             }
@@ -19246,12 +19482,12 @@ impl Mob {
         let pos = g.pos.pack()
         let ids = brain.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) else return true
         for id in ids.value {
-            if let row = self.near_place(id) {
-                if self.near[row].value.species != VILLAGER {
-                    continue
-                }
+            let row = self.near_place(id) else continue
+            if self.near_sorts[row] & SORT_SPECIES != species_sort(VILLAGER) {
+                continue
             }
-            let n = self.near_of_mut(id) else continue
+            let held = self.near[row].copy()
+            let n = held.value
             if id == me or n.species != VILLAGER or not n.alive or n.seeks_job_site {
                 continue
             }
@@ -19349,15 +19585,12 @@ impl Mob {
         let (x, y, z) = door
         let ids = brain.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) else return false
         for id in ids.value {
-            if let k = self.near_place(id) {
-                if self.near[k].value.species != self.species {
-                    continue
-                }
-            }
-            let n = self.near_of_mut(id) else continue
-            if n.species != self.species {
+            let k = self.near_place(id) else continue
+            if self.near_sorts[k] & SORT_SPECIES != species_sort(self.species) {
                 continue
             }
+            let held = self.near[k].copy()
+            let n = held.value
             let dx = f64(x) + 0.5 - n.x
             let dy = f64(y) + 0.5 - n.y
             let dz = f64(z) + 0.5 - n.z
