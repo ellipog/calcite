@@ -50,6 +50,61 @@ En spelares inventarium har 41 platser: 0 till 8 snabbfältet, 9 till 35 resten,
 | `inventory_get(inventory, slot)` | Stacken på en plats som NBT, eller tomma bytes för en tom plats. | `bad_argument` för en plats efter 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `stale_handle`, `out_of_region`. |
 
+## Egna föremål {#custom-items}
+
+Registrera typen vid laddningen med behörigheten `registries`. Både native- och Wasm-pluginer kan använda samma SDK. Servern sparar `smith:charm`. En vanlig klient ser en smaragd om inte ett resurspaket tillhandahåller den egna modellen. Sätt `creative: false` för ett föremål som spelare bara ska kunna få från servern.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{plugin}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Part}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", name: "Smith", version: "0.1.0")
+pub struct Smith {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var charm = ItemType { base: "minecraft:emerald", max_stack: 1, creative: false }
+        charm.components.insert("smith:charges", Tag.Int(7))
+        _ = try charm.register(ctx, "charm")
+    }
+}
+
+pub fn make_charm(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var item = try new_item("smith:charm")
+    try item.named("Aurora")
+    try item.model("smith:aurora")
+    try item.glint(true)
+    return try item.build(ctx)
+}
+
+pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
+    if stack.is_empty() { return none }
+    var item = try edit_item(ctx, stack)
+    if item.item_id() != "smith:charm" { return none }
+    let Tag.Int(n) = try item.component(ctx, "smith:charges") else return none
+    if n < 1 { return none }
+    try item.set("smith:charges", Tag.Int(n - 1))
+    return some(try item.build(ctx))
+}
+```
+
+`player_item_lore` ersätter en plugins visade rader för en betraktare. Använd `ViewerLore.put` med en lokal sökväg och skicka sedan hela tabellen med `send` från betraktarens region. Skicka om den efter en ändring, eller skicka en tom tabell för att rensa den. För ett eget föremål är nyckeln som standard dess registrerade id. `viewer_key` sätter den synliga väljaren `calcite:lore` i `custom_data` på vilken stack som helst. Använd bara den här väljaren för visning. Kreativt läge visar den sparade beskrivningen. En frånkoppling eller omladdning av pluginen rensar tabellen.
+
+I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` till `spend`. Anropa bara `inventory_set` om den returnerar `some`. `build` kontrollerar hela stacken utan att röra inventariet. Skriv aldrig tillbaka en ögonblicksbild från ett tidigare återanrop.
+
+`change` granskar patchen. `component` läser det gällande värdet. `unset` döljer ett standardvärde, `reset` återställer det och `copy_component` för över ett beräknat värde. Använd `set` för varje sparad komponent som dess codec godtar. `Tool`-regler avgör hastighet och drops var för sig i ordning. `modifier` ersätter ett par av attribut och id. `on_consume` lägger till en effekt.
+
+`put_data` och `put_tag` lagrar klientvisad `custom_data` med namnrymd. Lita aldrig på den för laddningar eller ägarskap. En privat komponent stannar på servern och kan läsas av andra serverpluginer.
+
 ## Föremål och behållare {#items-and-containers}
 
 | Anrop | Gör | Misslyckas med |

@@ -50,6 +50,61 @@ El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 
 | `inventory_get(inventory, slot)` | El stack de una ranura como NBT, o bytes vacíos para una ranura vacía. | `bad_argument` para una ranura por encima de 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Pone un stack en una ranura, o la vacía con bytes vacíos. Requiere `world_write`. | `bad_argument` para una ranura por encima de 40, un stack sin un `id` de tipo cadena o componentes que no coinciden con sus codecs. `bad_layout` si `item` no es NBT. `stale_handle`, `out_of_region`. |
 
+## Objetos personalizados
+
+Registra el tipo durante la carga con el permiso `registries`. Los plugins nativos y Wasm usan el mismo SDK. El servidor guarda `smith:charm`. El cliente de vanilla ve una esmeralda si no tiene el modelo del paquete de recursos. Usa `creative: false` si solo el servidor debe entregar el objeto.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{plugin}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Part}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", name: "Smith", version: "0.1.0")
+pub struct Smith {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var charm = ItemType { base: "minecraft:emerald", max_stack: 1, creative: false }
+        charm.components.insert("smith:charges", Tag.Int(7))
+        _ = try charm.register(ctx, "charm")
+    }
+}
+
+pub fn make_charm(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var item = try new_item("smith:charm")
+    try item.named("Aurora")
+    try item.model("smith:aurora")
+    try item.glint(true)
+    return try item.build(ctx)
+}
+
+pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
+    if stack.is_empty() { return none }
+    var item = try edit_item(ctx, stack)
+    if item.item_id() != "smith:charm" { return none }
+    let Tag.Int(n) = try item.component(ctx, "smith:charges") else return none
+    if n < 1 { return none }
+    try item.set("smith:charges", Tag.Int(n - 1))
+    return some(try item.build(ctx))
+}
+```
+
+`player_item_lore` sustituye las líneas que un plugin muestra a un jugador. Usa `ViewerLore.put` con una ruta local y `send` para enviar la tabla completa desde la región del jugador. Reenvíala al cambiar o envíala vacía para borrarla. La clave predeterminada es el ID registrado. `viewer_key` establece el selector visible `calcite:lore` en `custom_data` de cualquier objeto. Úsalo solo para presentación. El modo creativo muestra la descripción guardada. La tabla se elimina al desconectar o recargar el plugin.
+
+En una misma llamada de región, pasa la ranura actual de `inventory_get` a `spend`. Usa `inventory_set` solo si devuelve `some`. `build` valida la pila entera sin modificar el inventario. No escribas datos de una llamada anterior.
+
+`change` consulta el parche y `component` el valor efectivo. `unset` oculta el valor predeterminado, `reset` lo restaura y `copy_component` copia un valor resuelto. `set` acepta los componentes persistentes que valide su códec. Las reglas de `Tool` deciden por separado la velocidad y las recompensas en orden. `modifier` sustituye el par de atributo e ID. `on_consume` añade un efecto.
+
+`put_data` y `put_tag` guardan `custom_data` con espacio de nombres visible para el cliente. No lo uses para comprobar cargas ni propietarios. Los demás plugins del servidor pueden leer los componentes privados, que no se envían al cliente.
+
 ## Objetos y contenedores {#items-and-containers}
 
 | Llamada | Hace | Falla con |

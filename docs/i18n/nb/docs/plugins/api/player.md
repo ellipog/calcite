@@ -933,3 +933,23 @@ int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uin
 | `levels` | `i32` | Antall nivåer å trekke. Negativ pris gir `bad_argument`. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_equipment_effects
+
+Erstatter de passive bonusene fra dette programtillegget for gjeldende player_equipment_changed. Vanlige effekter av samme type har forrang. Blant utstyrsbonusene vinner høyeste forsterker. Bonusene lagres aldri og opphører ved utstyrsbytte, død, frakobling, tap av tilgang eller ny innlasting. Utdaterte endringer i køen forkastes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 247 | 1.7 | region | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne utstyrshendelsen. |
+| `revision` | `i64` | Den positive revisjonen fra gjeldende hendelse. |
+| `rows` | `bytes` | Sammensatt NBT-tagg med opptil åtte effekt-ID-er fra minecraft og forsterkere av typen Int fra 0 til 255. En tom tagg fjerner bonusene. Støttede effekter (speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace). |
+
+Returnerer 0 når kallet lykkes.

@@ -1,0 +1,557 @@
+/// Detached editors for saved item stacks. Leave the inventory untouched until
+/// every edit has passed the same codecs as item_make.
+module items
+
+import abi
+import calcite.{AbiError, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import item_nbt.{item_bytes}
+import kit.{Ctx, Nbt, checked, one_tag, plugin_id}
+import std.nbt.{Tag}
+
+fn invalid() -> AbiError {
+    return AbiError { code: STATUS_BAD_ARGUMENT }
+}
+
+fn qualified(name: String) -> String ! AbiError {
+    if name.is_empty() or name.starts_with("!") { fail invalid() }
+    if name.starts_with(":") { return "minecraft:{name[1..]}" }
+    if name.contains(":") { return name.copy() }
+    return "minecraft:{name}"
+}
+
+fn handle<C: Ctx>(ctx: C, registry: u32, name: String) -> u64 ! AbiError {
+    var raw = 0u64
+    _ = try checked(abi.id_resolve(ctx.token_of(), registry, name, mut raw))
+    return raw
+}
+
+/// A component can be explicitly absent, inherited from the item, or
+/// overridden on just this stack. An inherited value can itself be absent.
+pub enum Change {
+    Inherit
+    Removed
+    Value(Tag)
+}
+
+/// The four channels of a resource pack's custom_model_data component.
+pub struct ModelData {
+    pub floats: List<f32> = []
+    pub flags: List<bool> = []
+    pub strings: List<String> = []
+    pub colors: List<i32> = []
+}
+
+/// An attribute and modifier ID together identify one entry. Use the
+/// plugin's own namespace for the ID. Other modifiers keep their order.
+pub struct Modifier {
+    pub attribute: String
+    pub id: String
+    pub amount: f64
+    pub operation: String = "add_value"
+    pub slot: String = "any"
+}
+
+/// Match a single block, a list of blocks, or one block tag. The first
+/// matching speed and first matching drop decision win independently.
+pub struct ToolRule {
+    pub blocks: List<String> = []
+    pub block_tag: String? = none
+    pub speed: f32? = none
+    pub correct_for_drops: bool? = none
+}
+
+impl ToolRule {
+    fn as_tag(self) -> Tag ! AbiError {
+        var m = LinkedMap<String, Tag>()
+        if let id = self.block_tag {
+            if not self.blocks.is_empty() or id.starts_with("#") { fail invalid() }
+            let name = try qualified(id.copy())
+            m.insert("blocks", Tag.String("#{name}"))
+        } else {
+            if self.blocks.is_empty() { fail invalid() }
+            var ids = List<Tag>()
+            for id in self.blocks {
+                if id.starts_with("#") { fail invalid() }
+                ids.push(Tag.String(try qualified(id.copy())))
+            }
+            m.insert("blocks", Tag.List(ids))
+        }
+        if let speed = self.speed {
+            if not speed.is_finite() or speed <= 0.0f32 { fail invalid() }
+            m.insert("speed", Tag.Float(speed))
+        }
+        if let drops = self.correct_for_drops {
+            m.insert("correct_for_drops", Tag.Byte(if drops { 1 } else { 0 }))
+        }
+        return Tag.Compound(m)
+    }
+}
+
+pub struct Tool {
+    pub rules: List<ToolRule>
+    pub default_speed: f32 = 1.0f32
+    pub damage_per_block: i32 = 1
+    pub creative: bool = true
+}
+
+impl Tool {
+    /// Use on either a registered definition or one stack.
+    pub fn as_tag(self) -> Tag ! AbiError {
+        if self.damage_per_block < 0 or not self.default_speed.is_finite() or self.default_speed < 0.0f32 { fail invalid() }
+        var rules = List<Tag>()
+        for rule in self.rules { rules.push(try rule.as_tag()) }
+        var m = LinkedMap<String, Tag>()
+        m.insert("rules", Tag.List(rules))
+        m.insert("default_mining_speed", Tag.Float(self.default_speed))
+        m.insert("damage_per_block", Tag.Int(self.damage_per_block))
+        m.insert("can_destroy_blocks_in_creative", Tag.Byte(if self.creative { 1 } else { 0 }))
+        return Tag.Compound(m)
+    }
+}
+
+pub struct ItemEffect {
+    pub id: String
+    pub ticks: i32
+    pub amplifier: i32 = 0
+    pub particles: bool = true
+    pub icon: bool = true
+}
+
+impl ItemEffect {
+    fn as_tag(self) -> Tag ! AbiError {
+        if self.ticks < -1 or self.amplifier < 0 or self.amplifier > 255 { fail invalid() }
+        var m = LinkedMap<String, Tag>()
+        m.insert("id", Tag.String(try qualified(self.id.copy())))
+        m.insert("duration", Tag.Int(self.ticks))
+        m.insert("amplifier", Tag.Int(self.amplifier))
+        m.insert("show_particles", Tag.Byte(if self.particles { 1 } else { 0 }))
+        m.insert("show_icon", Tag.Byte(if self.icon { 1 } else { 0 }))
+        return Tag.Compound(m)
+    }
+}
+
+/// A complete set of label overrides for one viewer. Send a fresh table when
+/// the underlying player state changes. No plugin code runs during encoding.
+pub struct ViewerLore {
+    rows: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+impl ViewerLore {
+    /// Key is the unqualified item ID or a path assigned by viewer_key.
+    pub fn put(mut self, ctx: RegionCtx, key: String, lines: List<String>) ! AbiError {
+        let id = try data_key(ctx, key)
+        if lines.len() > 16 or (self.rows.len() >= 32 and not self.rows.contains(id)) { fail invalid() }
+        var entries = List<Tag>()
+        for line in lines {
+            if line.len() > 256 { fail invalid() }
+            entries.push(Tag.String(line.copy()))
+        }
+        self.rows.insert(id, Tag.List(entries))
+    }
+
+    /// Sending an empty table restores this plugin's original item lore.
+    pub fn send(self, ctx: RegionCtx, player: Player) ! AbiError {
+        if self.rows.is_empty() {
+            try ctx.player_item_lore(player, [])
+        } else {
+            try ctx.player_item_lore(player, try item_bytes(Tag.Compound(self.rows.copy())))
+        }
+    }
+}
+
+pub struct ItemEdit {
+    id: String
+    count: i32
+    patch: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+/// Begin with the registered defaults. The host checks the final count
+/// against the finished stack, so a size change and a count change can coexist.
+pub fn new_item(id: String, count: i32 = 1) -> ItemEdit ! AbiError {
+    return ItemEdit { id: try qualified(id), count: count }
+}
+
+fn unpack(bytes: List<u8>) -> ItemEdit ! AbiError {
+    if bytes.is_empty() or bytes.len() > 2097152 { fail invalid() }
+    let Tag.Compound(root) = try one_tag(bytes) else fail invalid()
+    let Tag.String(id) = root.find("id") else fail invalid()
+    var edit = try new_item(id.copy())
+    for (key, value) in root {
+        if key == "id" { continue }
+        if key == "count" {
+            let Tag.Int(n) = value else fail invalid()
+            edit.count = n
+        } else if key == "components" {
+            let Tag.Compound(parts) = value else fail invalid()
+            for (name, part) in parts {
+                let removed = name.starts_with("!")
+                let canonical = try qualified(if removed { name[1..] } else { name.copy() })
+                if edit.patch.contains(canonical) or edit.patch.contains("!{canonical}") { fail invalid() }
+                if removed {
+                    let Tag.Compound(empty) = part else fail invalid()
+                    if not empty.is_empty() { fail invalid() }
+                    edit.patch.insert("!{canonical}", part.copy())
+                } else {
+                    edit.patch.insert(canonical, part.copy())
+                }
+            }
+        } else {
+            // Refuse a container slot record rather than silently strip its metadata.
+            fail invalid()
+        }
+    }
+    return edit
+}
+
+/// Open a nonempty stack returned by the host. Reject malformed or
+/// unsupported components before an edit can obscure the bad input.
+pub fn edit_item<C: Ctx>(ctx: C, bytes: List<u8>) -> ItemEdit ! AbiError {
+    let edit = try unpack(bytes)
+    return try unpack(try edit.build(ctx))
+}
+
+impl ItemEdit {
+    pub fn item_id(self) -> String { return self.id.copy() }
+    pub fn amount(self) -> i32 { return self.count }
+    pub fn set_amount(mut self, count: i32) { self.count = count }
+
+    /// Inspect a pending change without expanding the item's default.
+    pub fn change(self, name: String) -> Change ! AbiError {
+        let key = try qualified(name)
+        if let part = self.patch.find(key) { return Change.Value(part.copy()) }
+        if self.patch.contains("!{key}") { return Change.Removed }
+        return Change.Inherit
+    }
+
+    /// Remove a pending override or removal. Restore the registered default.
+    pub fn reset(mut self, name: String) ! AbiError {
+        let key = try qualified(name)
+        _ = self.patch.remove(key.copy())
+        _ = self.patch.remove("!{key}")
+    }
+
+    /// Mask a component even when supplied by the item type.
+    pub fn unset(mut self, name: String) ! AbiError {
+        let key = try qualified(name)
+        _ = self.patch.remove(key.copy())
+        self.patch.insert("!{key}", Tag.Compound(LinkedMap<String, Tag>()))
+    }
+
+    /// Any persistable vanilla or plugin component. Use unset for removals.
+    pub fn set(mut self, name: String, value: Tag) ! AbiError {
+        let key = try qualified(name)
+        if let Tag.End = value { fail invalid() }
+        _ = self.patch.remove("!{key}")
+        self.patch.insert(key, value.copy())
+    }
+
+    /// Keep the original item ID and unrelated components. Never writes a slot.
+    pub fn build<C: Ctx>(self, ctx: C) -> List<u8> ! AbiError {
+        let raw = try handle(ctx, REGISTRY_ITEM, self.id.copy())
+        let parts = try item_bytes(Tag.Compound(self.patch.copy()))
+        var out = List<u8>()
+        _ = try checked(abi.item_make(ctx.token_of(), raw, self.count, parts, mut out))
+        return out
+    }
+
+    /// Resolve the effective, codec-normalized value, including inherited defaults.
+    pub fn component<C: Ctx>(self, ctx: C, name: String) -> Tag? ! AbiError {
+        let key = try qualified(name)
+        let raw = try handle(ctx, REGISTRY_DATA_COMPONENT_TYPE, key)
+        let bytes = try self.build(ctx)
+        var out = List<u8>()
+        _ = try checked(abi.item_component(ctx.token_of(), bytes, raw, mut out))
+        if out.is_empty() { return none }
+        return some(try one_tag(out))
+    }
+
+    /// Copy one resolved value. Absence also overrides the destination's default.
+    pub fn copy_component<C: Ctx>(mut self, ctx: C, other: ItemEdit, name: String) ! AbiError {
+        if let value = try other.component(ctx, name.copy()) {
+            try self.set(name, value)
+        } else {
+            try self.unset(name)
+        }
+    }
+
+    pub fn named(mut self, text: String) ! AbiError {
+        try self.set("custom_name", Tag.String(text.copy()))
+    }
+
+    pub fn lore(mut self, lines: List<String>) ! AbiError {
+        var tags = List<Tag>()
+        for line in lines { tags.push(Tag.String(line.copy())) }
+        try self.set("lore", Tag.List(tags))
+    }
+
+    /// Mark a vanilla stack for per-viewer lore. A visible marker never
+    /// proves ownership or authorizes an ability.
+    pub fn viewer_key<C: Ctx>(mut self, ctx: C, key: String) ! AbiError {
+        let id = try data_key(ctx, key)
+        var data = try self.fields(ctx, "custom_data")
+        data.insert("calcite:lore", Tag.String(id))
+        try self.set("custom_data", Tag.Compound(data))
+    }
+
+    /// Replace a line, append at the end, or remove with none. Preserve
+    /// formatting on every other line. Indices are zero based.
+    pub fn lore_line<C: Ctx>(mut self, ctx: C, index: usize, text: Tag?) ! AbiError {
+        if let value = text {
+            if let Tag.End = value { fail invalid() }
+        }
+        let current = try self.component(ctx, "lore") ?? Tag.List(List<Tag>())
+        let Tag.List(old) = current else fail invalid()
+        if index > old.len() or (index == old.len() and (text == none or index >= 256)) { fail invalid() }
+        var changed = List<Tag>()
+        for (i, line) in old.enumerate() {
+            if i != index { changed.push(line.copy()) }
+            else if let value = text { changed.push(value.copy()) }
+        }
+        if index == old.len() {
+            let line = text else fail invalid()
+            changed.push(line.copy())
+        }
+        try self.set("lore", Tag.List(changed))
+    }
+
+    pub fn model(mut self, id: String) ! AbiError {
+        try self.set("item_model", Tag.String(try qualified(id)))
+    }
+
+    pub fn model_data(mut self, data: ModelData) ! AbiError {
+        var parts = LinkedMap<String, Tag>()
+        var numbers = List<Tag>()
+        for value in data.floats {
+            if not value.is_finite() { fail invalid() }
+            numbers.push(Tag.Float(value))
+        }
+        var flags = List<Tag>()
+        for value in data.flags { flags.push(Tag.Byte(if value { 1 } else { 0 })) }
+        var strings = List<Tag>()
+        for value in data.strings { strings.push(Tag.String(value.copy())) }
+        var colors = List<Tag>()
+        for value in data.colors {
+            if value < 0 or value > 16777215 { fail invalid() }
+            colors.push(Tag.Int(value))
+        }
+        parts.insert("floats", Tag.List(numbers))
+        parts.insert("flags", Tag.List(flags))
+        parts.insert("strings", Tag.List(strings))
+        parts.insert("colors", Tag.List(colors))
+        try self.set("custom_model_data", Tag.Compound(parts))
+    }
+
+    /// Replace this component's tooltip visibility without disturbing the
+    /// other hidden entries or an item's whole-tooltip setting.
+    pub fn show_component<C: Ctx>(mut self, ctx: C, name: String, visible: bool) ! AbiError {
+        let key = try qualified(name)
+        _ = try handle(ctx, REGISTRY_DATA_COMPONENT_TYPE, key.copy())
+        var options = try self.fields(ctx, "tooltip_display")
+        var hidden = List<Tag>()
+        var found = false
+        if let prior = options.find("hidden_components") {
+            let Tag.List(entries) = prior else fail invalid()
+            for entry in entries {
+                let Tag.String(id) = entry else fail invalid()
+                if id == key { found = true } else { hidden.push(entry.copy()) }
+            }
+        }
+        if found != visible { return }
+        if not visible { hidden.push(Tag.String(key)) }
+        options.insert("hidden_components", Tag.List(hidden))
+        try self.set("tooltip_display", Tag.Compound(options))
+    }
+
+    pub fn cooldown(mut self, seconds: f32, group: String? = none) ! AbiError {
+        if not seconds.is_finite() or seconds <= 0.0f32 { fail invalid() }
+        var m = LinkedMap<String, Tag>()
+        m.insert("seconds", Tag.Float(seconds))
+        if let id = group { m.insert("cooldown_group", Tag.String(try qualified(id.copy()))) }
+        try self.set("use_cooldown", Tag.Compound(m))
+    }
+
+    /// Configure nutrition and the consumption animation, keeping any
+    /// existing sound, particles and effects. Time is in seconds.
+    pub fn food<C: Ctx>(mut self, ctx: C, nutrition: i32, saturation: f32, seconds: f32 = 1.6f32, always: bool = false, drink: bool = false) ! AbiError {
+        if nutrition < 0 or not saturation.is_finite() or not seconds.is_finite() or seconds < 0.0f32 { fail invalid() }
+        var use = try self.fields(ctx, "consumable")
+        use.insert("consume_seconds", Tag.Float(seconds))
+        use.insert("animation", Tag.String(if drink { String("drink") } else { String("eat") }))
+        var stats = LinkedMap<String, Tag>()
+        stats.insert("nutrition", Tag.Int(nutrition))
+        stats.insert("saturation", Tag.Float(saturation))
+        stats.insert("can_always_eat", Tag.Byte(if always { 1 } else { 0 }))
+        try self.set("consumable", Tag.Compound(use))
+        try self.set("food", Tag.Compound(stats))
+    }
+
+    /// Append one independently rolled effect without replacing prior effects.
+    pub fn on_consume<C: Ctx>(mut self, ctx: C, effect: ItemEffect, chance: f32 = 1.0f32) ! AbiError {
+        if not chance.is_finite() or chance < 0.0f32 or chance > 1.0f32 { fail invalid() }
+        var use = try self.fields(ctx, "consumable")
+        var effects = List<Tag>()
+        if let prior = use.remove("on_consume_effects") {
+            let Tag.List(list) = prior else fail invalid()
+            effects = list
+        }
+        var rule = LinkedMap<String, Tag>()
+        rule.insert("type", Tag.String("minecraft:apply_effects"))
+        rule.insert("probability", Tag.Float(chance))
+        rule.insert("effects", Tag.List([try effect.as_tag()]))
+        effects.push(Tag.Compound(rule))
+        use.insert("on_consume_effects", Tag.List(effects))
+        try self.set("consumable", Tag.Compound(use))
+    }
+
+    /// Set the equipment slot. Omit asset to keep any existing visual asset.
+    pub fn equip<C: Ctx>(mut self, ctx: C, slot: String, asset: String? = none) ! AbiError {
+        var opts = try self.fields(ctx, "equippable")
+        opts.insert("slot", Tag.String(slot.copy()))
+        if let id = asset { opts.insert("asset_id", Tag.String(try qualified(id.copy()))) }
+        try self.set("equippable", Tag.Compound(opts))
+    }
+
+    pub fn modifier<C: Ctx>(mut self, ctx: C, entry: Modifier) ! AbiError {
+        if not entry.amount.is_finite() { fail invalid() }
+        try self.update_modifier(ctx, entry.attribute.copy(), entry.id.copy(), some(entry.copy()))
+    }
+
+    pub fn remove_modifier<C: Ctx>(mut self, ctx: C, attribute: String, id: String) ! AbiError {
+        try self.update_modifier(ctx, attribute, id, none)
+    }
+
+    fn update_modifier<C: Ctx>(mut self, ctx: C, attribute: String, id: String, edit: Modifier?) ! AbiError {
+        let kind = try qualified(attribute)
+        let key = try qualified(id)
+        let existing = try self.component(ctx, "attribute_modifiers") ?? Tag.List(List<Tag>())
+        let Tag.List(list) = existing else fail invalid()
+        var result = List<Tag>()
+        var found = false
+        for value in list {
+            let Tag.Compound(m) = value else fail invalid()
+            let Tag.String(k) = m.find("type") else fail invalid()
+            let Tag.String(n) = m.find("id") else fail invalid()
+            if k != kind or n != key {
+                result.push(value.copy())
+                continue
+            }
+            if found { fail invalid() }
+            found = true
+            if let entry = edit {
+                var changed = m.copy()
+                changed.insert("amount", Tag.Double(entry.amount))
+                changed.insert("operation", Tag.String(entry.operation.copy()))
+                changed.insert("slot", Tag.String(entry.slot.copy()))
+                result.push(Tag.Compound(changed))
+            }
+        }
+        if not found {
+            let entry = edit else return
+            var m = LinkedMap<String, Tag>()
+            m.insert("type", Tag.String(kind))
+            m.insert("id", Tag.String(key))
+            m.insert("amount", Tag.Double(entry.amount))
+            m.insert("operation", Tag.String(entry.operation.copy()))
+            m.insert("slot", Tag.String(entry.slot.copy()))
+            result.push(Tag.Compound(m))
+        }
+        try self.set("attribute_modifiers", Tag.List(result))
+    }
+
+    /// Replace mining rules in their supplied order. Use reset("tool") to
+    /// restore the registered rules, or unset("tool") to remove them.
+    pub fn tool(mut self, spec: Tool) ! AbiError {
+        try self.set("tool", try spec.as_tag())
+    }
+
+    /// Attack damage comes from attribute modifiers. This component controls
+    /// wear per hit and how long an attack disables blocking.
+    pub fn weapon(mut self, wear: i32 = 1, disable_seconds: f32 = 0.0f32) ! AbiError {
+        if wear < 0 or not disable_seconds.is_finite() or disable_seconds < 0.0f32 { fail invalid() }
+        var m = LinkedMap<String, Tag>()
+        m.insert("item_damage_per_attack", Tag.Int(wear))
+        m.insert("disable_blocking_for_seconds", Tag.Float(disable_seconds))
+        try self.set("weapon", Tag.Compound(m))
+    }
+
+    pub fn glint(mut self, enabled: bool) ! AbiError {
+        try self.set("enchantment_glint_override", Tag.Byte(if enabled { 1 } else { 0 }))
+    }
+
+    pub fn durability(mut self, maximum: i32, damage: i32 = 0) ! AbiError {
+        if maximum < 1 or damage < 0 or damage > maximum { fail invalid() }
+        try self.set("max_stack_size", Tag.Int(1))
+        try self.set("max_damage", Tag.Int(maximum))
+        try self.set("damage", Tag.Int(damage))
+    }
+
+    pub fn unbreakable(mut self, enabled: bool) ! AbiError {
+        if enabled { try self.set("unbreakable", Tag.Compound(LinkedMap<String, Tag>())) }
+        else { try self.unset("unbreakable") }
+    }
+
+    fn fields<C: Ctx>(self, ctx: C, component_name: String) -> LinkedMap<String, Tag> ! AbiError {
+        let value = try self.component(ctx, component_name) else return LinkedMap<String, Tag>()
+        let Tag.Compound(parts) = value else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return parts.copy()
+    }
+
+    /// Level zero removes one enchantment. Other enchantments survive.
+    pub fn enchant<C: Ctx>(mut self, ctx: C, name: String, level: i32) ! AbiError {
+        if level < 0 or level > 255 { fail invalid() }
+        let key = try qualified(name)
+        var levels = try self.fields(ctx, "enchantments")
+        if level == 0 {
+            if levels.remove(key) == none { return }
+        } else {
+            levels.insert(key, Tag.Int(level))
+        }
+        try self.set("enchantments", Tag.Compound(levels))
+    }
+
+    /// Caller-namespaced custom_data, visible to clients. For authoritative
+    /// state use a server-only registered component instead.
+    pub fn put_data<C: Ctx, T: Nbt>(mut self, ctx: C, key: String, value: T) ! AbiError {
+        try self.put_tag(ctx, key, value.to_nbt())
+    }
+
+    /// Raw values include strings, records, arrays and lists of records.
+    pub fn put_tag<C: Ctx>(mut self, ctx: C, key: String, value: Tag) ! AbiError {
+        let id = try data_key(ctx, key)
+        if let Tag.End = value { fail invalid() }
+        var fields = try self.fields(ctx, "custom_data")
+        fields.insert(id, value.copy())
+        try self.set("custom_data", Tag.Compound(fields))
+    }
+
+    pub fn data_tag<C: Ctx>(self, ctx: C, key: String) -> Tag? ! AbiError {
+        let id = try data_key(ctx, key)
+        let fields = try self.fields(ctx, "custom_data")
+        let value = fields.find(id) else return none
+        return some(value.copy())
+    }
+
+    pub fn data<C: Ctx, T: Nbt>(self, ctx: C, key: String) -> T? ! AbiError {
+        let value = try self.data_tag(ctx, key) else return none
+        return match T.from_nbt(value) {
+            ok(t) => some(t),
+            err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+        }
+    }
+
+    pub fn remove_data<C: Ctx>(mut self, ctx: C, key: String) ! AbiError {
+        let id = try data_key(ctx, key)
+        var fields = try self.fields(ctx, "custom_data")
+        if fields.remove(id) == none { return }
+        if fields.is_empty() { try self.unset("custom_data") }
+        else { try self.set("custom_data", Tag.Compound(fields)) }
+    }
+}
+
+fn data_key<C: Ctx>(ctx: C, key: String) -> String ! AbiError {
+    if key.is_empty() or key.contains(":") { fail invalid() }
+    let owner = try plugin_id(ctx)
+    let id = "{owner}:{key}"
+    if id == "calcite:item" { fail invalid() }
+    return id
+}

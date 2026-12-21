@@ -177,6 +177,8 @@ Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen av
 
 Budsjettene måler CPU-tiden kallene bruker på tråden sin. Tid maskinen bruker på annet arbeid, for eksempel ved overbelastning eller veksling til disk, belastes ikke pluginen. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes budsjettet likevel som overskredet. Slik fanges også plugins som sover eller venter på en lås eller I/O.
 
+`plugin-terrain-tickets` begrenser det samlede antallet ventende og aktive [terrengforespørsler](../plugins/api/world.md#terrain_request) for alle plugins. Standardverdien er 16, og minsteverdien er 1. Hver tillatelse venter i opptil 100 tick på at chunken skal bli ferdig lastet. Når chunken er ferdig lastet, styrer `plugin-terrain-ready-ticks` (standard 100, minst 1) hvor lenge tillatelsen holdes aktiv: verdier på 100 eller lavere begrenser den gjenværende tiden uten å forlenge den, mens verdier over 100 holder den ferdig lastede chunken i så mange tick. Kort varighet passer for bakgrunnsgenerering, men serveren kan laste ut chunken før pluginen får lest den. Høyere verdier lar serveren generere eller holde flere chunker lastet samtidig, og kan øke minnebruken og størrelsen på verdenen.
+
 Som standard (`require-trusted-plugins=false`) får plugins de kjente rettighetene som står i `plugin.toml`, med mindre de står i `deny`, og utvidede rettigheter skrives til oppstartsloggen. Med `require-trusted-plugins=true` gis utvidede rettigheter i `plugins/capabilities.toml`. Filen kan også trekke tilbake rettigheter eller gi en plugin egne budsjetter. Hvis filen finnes, men ikke kan leses eller tolkes, lastes ingen plugins før den er rettet:
 
 ```toml

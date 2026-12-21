@@ -1081,3 +1081,20 @@ Nettoförlust av hållbarhet efter förtrollningar och reparationer under samma 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `changes` | `nbt` | nej | Lista med compounds med `slot` (spelarmenyns index 0-45, eller 46 för den öppna menyns markör), `item` (stacken före det föremålets första hållbarhetsändring under ticken), `max` och `left` (återstående hållbarhet, 0 när det gått sönder). |
+
+## player_equipment_changed
+
+En spelares slutliga utrustning vid pluginbarriären. Den första observationen, återuppståndelse och omladdning av pluginen börjar med en ny ögonblicksbild. Senare notifieringar slår ihop ändringar, inklusive antal och komponenter. Tomma platser utelämnas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 72 | 1.7 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som bär eller håller föremålen. |
+| `revision` | `i64` | nej | Positivt observationsnummer för den här anslutningen. En nyare revision ersätter hela den tidigare ögonblicksbilden. |
+| `initial` | `bool` | nej | Sant vid en ny ögonblicksbild, även när varje plats är tom. |
+| `before` | `nbt` | nej | Tidigare utrustning per plats, eller ett tomt compound vid en ny ögonblicksbild. |
+| `after` | `nbt` | nej | Aktuella stackar med nycklarna mainhand, offhand, feet, legs, chest, head, body och saddle. |
+| `unavailable` | `bool` | nej | Sant om den aktuella utrustningen inte får plats i en händelse. Båda compounden är tomma. Kasta tidigare bonusar och vänta på en ny ögonblicksbild. Valfritt. |

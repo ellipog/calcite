@@ -238,3 +238,22 @@ int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t seq
 | `items` | `bytes` | En namnlös NBT-lista med 1 till 36 giltiga föremålsstackar, upp till 262144 byte. Varje stack måste rymmas inom sin egen gräns. |
 
 Returnerar 0 vid framgång.
+
+## player_item_lore
+
+Ersätter den här pluginens visade beskrivning i en betraktares inventarium och öppna behållare. Matchar stackens nyckel calcite:lore i custom_data, eller dess registrerade föremåls-id när ingen nyckel finns. Bara den anropande pluginens namnrymd godtas. Den sparade stacken förblir oförändrad. Kreativt läge visar originalet. Ändringarna gäller tills de ersätts, pluginen laddas om eller spelaren kopplar från.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 246 | 1.7 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Betraktaren i den här regionen. |
+| `rows` | `bytes` | Ett NBT-compound från upp till 32 id:n med namnrymd till listor med upp till 16 ordagranna strängar, 256 UTF-8-byte per rad och 8192 byte totalt. En tom lista döljer beskrivningen. Tomma bytes rensar alla den här pluginens åsidosättningar för betraktaren. |
+
+Returnerar 0 vid framgång.

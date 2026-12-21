@@ -933,3 +933,23 @@ int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uin
 | `levels` | `i32` | Nivåer att dra. En negativ kostnad returnerar `bad_argument`. |
 
 Returnerar 0 vid framgång.
+
+## player_equipment_effects
+
+Ersätter den här pluginens passiva bonusar för den aktuella ögonblicksbilden av player_equipment_changed. Vanliga effekter av samma sort har företräde. Den högsta förstärkaren från utrustning vinner. Bonusar upphör vid utrustningsbyte, död, frånkoppling, förlorad tilldelning eller omladdning av pluginen och sparas aldrig. Inaktuella köade ändringar kastas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 247 | 1.7 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här utrustningshändelsen. |
+| `revision` | `i64` | Den positiva revisionen från den aktuella händelsen. |
+| `rows` | `bytes` | NBT-compound med upp till åtta minecraft-effekt-id:n till Int-förstärkare (0 till 255). Tomt rensar. Stöder speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling och dolphins_grace. |
+
+Returnerar 0 vid framgång.

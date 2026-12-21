@@ -398,7 +398,7 @@ Resultat: `i32`. Y ovanför det högsta matchande blocket.
 
 ## terrain_request
 
-Ställer en tillfällig inläsningsbiljett för en målchunk i kö efter ett lyckat anrop. Gäller vid en senare tick; ingen spelare flyttas. Framgång betyder inte att chunken är redo. Fråga terrain_top_y eller terrain_block_get. Högst 16 biljetter kan vara väntande eller aktiva på hela servern; returnerar budget_exceeded när det är fullt.
+Ställer en tillfällig inläsningsbiljett för en målchunk i kö efter ett lyckat anrop. Gäller vid en senare tick; ingen spelare flyttas. Framgång betyder inte att chunken är redo. Fråga terrain_top_y eller terrain_block_get. Returnerar budget_exceeded när väntande och aktiva biljetter når servergränsen plugin-terrain-tickets, som är 16 som standard.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

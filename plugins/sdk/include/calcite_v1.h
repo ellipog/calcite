@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 7u
 #define CALCITE_V1_ABI_VERSION 0x10007u
-#define CALCITE_V1_FN_COUNT 246u
+#define CALCITE_V1_FN_COUNT 248u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -485,6 +485,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_CRAFTED 69u
 #define CALCITE_V1_EVENT_PLAYER_EFFECT_REMOVED 70u
 #define CALCITE_V1_EVENT_PLAYER_ITEM_WEAR 71u
+#define CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED 72u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1409,6 +1410,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_teleport_cost)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
     int32_t (*break_blocks_as_player)(void* host, uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
     int32_t (*break_batch_result)(void* host, uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+    int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2357,8 +2360,8 @@ CALCITE_V1_IMPORT("terrain_block_get") int32_t calcite_v1_terrain_block_get(uint
 CALCITE_V1_IMPORT("terrain_top_y") int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* Queues a temporary loading ticket for one destination chunk after a successful call. Applies on
  * a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or
- * terrain_block_get. At most 16 tickets may be pending or active across the server; returns
- * budget_exceeded when full. (ID 226)
+ * terrain_block_get. Returns budget_exceeded when pending and active tickets reach the server-wide
+ * plugin-terrain-tickets limit, which defaults to 16. (ID 226)
  */
 CALCITE_V1_IMPORT("terrain_request") int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
 /* The unmodified seed of the world being generated. Vanilla dimensions share the world seed;
@@ -2466,6 +2469,18 @@ CALCITE_V1_IMPORT("break_blocks_as_player") int32_t calcite_v1_break_blocks_as_p
  * tickets and tickets from before reload return `not_found`. (ID 245)
  */
 CALCITE_V1_IMPORT("break_batch_result") int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+/* Replace this plugin's display lore for one viewer's inventory and open container. Matches the
+ * stack's calcite:lore key in custom_data, or its registered item ID when no key is present. Only
+ * the calling plugin's namespace is accepted. The saved stack stays unchanged. Creative mode shows
+ * the original. Changes last until replaced, plugin reload or disconnect. (ID 246)
+ */
+CALCITE_V1_IMPORT("player_item_lore") int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+/* Replace this plugin's passive bonuses for the current player_equipment_changed snapshot.
+ * Ordinary effects of the same type take priority. The highest gear amplifier wins. Bonuses expire
+ * on gear change, death, disconnect, grant loss or plugin reload and are never saved. Stale queued
+ * changes are discarded. (ID 247)
+ */
+CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

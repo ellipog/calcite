@@ -177,6 +177,8 @@ Eles são lidos em paralelo quando o servidor inicia e carregados na ordem que s
 
 Os orçamentos contam o tempo de CPU que as chamadas de um plugin usam na thread delas, então o tempo que a máquina gasta com outras coisas, como quando está sobrecarregada ou usando swap, não conta contra o plugin. Passado o quádruplo de um orçamento em tempo real, e nunca menos de 50 ms, um plugin estoura o orçamento seja qual for o tempo de CPU, o que pega um que dorme ou espera um lock ou E/S.
 
+`plugin-terrain-tickets` limita o total de [solicitações de terreno](../plugins/api/world.md#terrain_request) pendentes e ativas de todos os plugins. O padrão é 16 e o mínimo é 1. Cada ticket aguarda até 100 ticks para o chunk terminar de carregar. Quando o chunk está completo, `plugin-terrain-ready-ticks` (padrão 100, mínimo 1) define por quanto tempo o ticket permanece ativo: valores até 100 limitam o tempo restante sem estendê-lo, enquanto valores acima de 100 mantêm o chunk carregado por essa quantidade de ticks. Um prazo curto serve para geração em segundo plano, mas pode descarregar o chunk antes que o plugin o leia. Aumentar qualquer uma dessas opções permite gerar ou manter mais chunks carregados ao mesmo tempo e pode aumentar o uso de memória e o tamanho do mundo.
+
 Por padrão (`require-trusted-plugins=false`), os plugins recebem as capacidades conhecidas declaradas em `plugin.toml`, salvo as listadas em `deny`, e capacidades elevadas são registradas na inicialização. Com `require-trusted-plugins=true`, capacidades elevadas são concedidas em `plugins/capabilities.toml`, que também pode revogar capacidades ou dar orçamentos próprios a um plugin (se o arquivo existir mas não puder ser lido ou analisado, nenhum plugin carrega até que seja corrigido):
 
 ```toml

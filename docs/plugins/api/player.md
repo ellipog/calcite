@@ -933,3 +933,23 @@ int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uin
 | `levels` | `i32` | Levels to charge. A negative cost returns `bad_argument`. |
 
 Returns 0 on success.
+
+## player_equipment_effects
+
+Replace this plugin's passive bonuses for the current player_equipment_changed snapshot. Ordinary effects of the same type take priority. The highest gear amplifier wins. Bonuses expire on gear change, death, disconnect, grant loss or plugin reload and are never saved. Stale queued changes are discarded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 247 | 1.7 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this equipment event. |
+| `revision` | `i64` | The positive revision from the current event. |
+| `rows` | `bytes` | NBT compound of up to eight minecraft effect IDs to Int amplifiers (0 to 255). Empty clears. Supports speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling and dolphins_grace. |
+
+Returns 0 on success.
