@@ -8313,6 +8313,8 @@ pub struct Network {
     // `connections` meanwhile, so what's sent to all who see something can be sent them too where
     // vanilla's would (CAL-214).
     playing_slot: usize? = none
+    active_batch_player: u64 = 0
+    pending_batch_evicts: List<(u64, i64?, String)> = []
     death_event_client: u64 = 0
     post_reload: bool = false
     // Where the library starts among `functions`: after the ones `/reload` replaced while the
@@ -29066,6 +29068,10 @@ impl Network {
         }
         self.drop_deferred_auth(mut con)
         self.notify_translator_closed(mut con)
+        if con.phase == Phase.Play {
+            con.mining_origin = none
+            self.settle_player_batches(plugin_player(con), none, "offline")
+        }
         con.closing = true
         con.out.end()
         self.list(mut con)
@@ -29080,6 +29086,10 @@ impl Network {
         }
         self.drop_deferred_auth(mut con)
         self.notify_translator_closed(mut con)
+        if con.phase == Phase.Play {
+            con.mining_origin = none
+            self.settle_player_batches(plugin_player(con), none, "offline")
+        }
         con.closing = true
         con.out.end_lingering()
         self.list(mut con)
@@ -36870,7 +36880,10 @@ impl Network {
         let expired = if let origin = c.mining_origin {
             self.driver.value == none or self.driver.value!.host.permission_tick.wrapping_sub(origin.tick) > 200
         } else { false }
-        if expired { c.mining_origin = none }
+        if expired {
+            c.mining_origin = none
+            self.settle_player_batches(plugin_player(c), none, "interrupted")
+        }
         if let (owner, _) = c.player.session_level {
             if not self.plugin_enabled(owner) {
                 c.player.session_level = none
@@ -47225,6 +47238,7 @@ impl Network {
             con.player.entered_nether = some((con.player.x, con.player.y, con.player.z))
         }
         con.mining_origin = none
+        self.settle_player_batches(plugin_player(con), none, "wrong_world")
         con.player.dim = to
         con.player.plugin_entity = 0
         self.combat_party_moved(mut con)
@@ -47387,6 +47401,8 @@ impl Network {
         con.player.vy = if relatives & 64 != 0 { my + 0.0 } else { 0.0 }
         con.player.vz = if relatives & 128 != 0 { mz + 0.0 } else { 0.0 }
         con.player.awaiting_time = con.player.tick_count
+        con.mining_origin = none
+        self.settle_player_batches(plugin_player(con), none, "interrupted")
         con.player.teleport_id += 1
         if con.player.teleport_id == 2147483647 {
             con.player.teleport_id = 0
@@ -101469,7 +101485,10 @@ impl Network {
     // the block dug, if not air, breaks it where it's dug 0.7 of the way, its cracks taken off,
     // or keeps digging it till it's through, unless one's kept already. Aborting stops.
     fn block_break_action(mut self, con: mut Connection, x: i32, y: i32, z: i32, action: i32, direction: i32) {
-        if action == START_DESTROY_BLOCK or action == ABORT_DESTROY_BLOCK { con.mining_origin = none }
+        if action == START_DESTROY_BLOCK or action == ABORT_DESTROY_BLOCK {
+            con.mining_origin = none
+            self.settle_player_batches(plugin_player(con), none, "interrupted")
+        }
         // A demo that's over digs nothing, `DemoMode.handleBlockBreakAction` (CAL-507).
         if self.demo_over(mut con) {
             return
@@ -101647,26 +101666,84 @@ impl Network {
         return true
     }
 
-    fn requested_breaks(mut self) {
-        var pending = List<(usize, u64, MineRequest)>()
+    fn settle_player_batches(mut self, player: u64, origin: i64?, reason: String) {
+        if self.active_batch_player == player {
+            self.pending_batch_evicts.push((player, origin, reason.copy()))
+            return
+        }
         if let d = mut self.driver.value {
-            if d.host.ready_mines.is_empty() { return }
-            pending = d.host.ready_mines.copy()
-            d.host.ready_mines.clear()
-        } else { return }
-        for (owner, epoch, req) in pending {
+            _ = d.host.settle_player_batches(player, origin, reason)
+        }
+    }
+
+    fn flush_batch_evicts(mut self) {
+        if self.pending_batch_evicts.is_empty() { return }
+        let evicts = self.pending_batch_evicts.copy()
+        self.pending_batch_evicts.clear()
+        for (player, origin, reason) in evicts {
+            if let d = mut self.driver.value {
+                _ = d.host.settle_player_batches(player, origin, reason)
+            }
+        }
+    }
+
+    fn stale_batch_reason(self, req: MineRequest) -> (String, bool)? {
+        let slot = self.plugin_teleport_slot(req.player) else return some((String("offline"), true))
+        let d = self.plugin_world_slot(req.world) else return some((String("wrong_world"), false))
+        let cell = self.connections[slot] else return some((String("offline"), true))
+        let con = cell.value else return some((String("offline"), true))
+        if con.player.dim != d { return some((String("wrong_world"), false)) }
+        let base = con.mining_origin else return some((String("interrupted"), true))
+        let tick = if let drv = self.driver.value { drv.host.permission_tick } else { 0u64 }
+        let gone = base.world != req.world or tick.wrapping_sub(base.tick) > 200 or
+            con.player.entity_id != base.entity_id or con.player.teleport_id != base.teleport or
+            con.phase != Phase.Play or not player_alive(con) or con.player.mode != GameType.Survival
+        if gone { return some((String("interrupted"), true)) }
+        if base.op != req.origin { return some((String("interrupted"), false)) }
+        return none
+    }
+
+    fn requested_breaks(mut self) {
+        var executed = 0usize
+        loop {
+            var next: (usize, u64, MineRequest)? = none
+            if let d = mut self.driver.value {
+                if not d.host.ready_mines.is_empty() {
+                    next = some(d.host.ready_mines.remove(0))
+                } else if executed < 32 and d.host.batch_mines_queued() > 0 {
+                    next = d.host.pop_eligible_batch()
+                }
+            }
+            let (owner, epoch, req) = next else break
             if self.plugin_epoch(owner) != some(epoch) { continue }
+            if req.batch != 0 {
+                if let (stale, all) = self.stale_batch_reason(req) {
+                    if let d = mut self.driver.value {
+                        let outcome = if d.host.batch_ready(owner, req) { stale.copy() } else { String("blocked") }
+                        d.host.batch_result(owner, req, 0, outcome)
+                        let origin: i64? = if all { none } else { some(req.origin) }
+                        _ = d.host.settle_player_batches(req.player, origin, stale)
+                    }
+                    continue
+                }
+            }
+            executed += 1
             var attempt = MiningAttempt { origin: req.origin }
             var ready = req.batch == 0
             if not ready {
                 if let d = mut self.driver.value { ready = d.host.batch_ready(owner, req) }
             }
+            if req.batch != 0 { self.active_batch_player = req.player }
             let reason = if ready { self.requested_break(req, mut attempt) } else { String("blocked") }
-            if self.plugin_epoch(owner) != some(epoch) { continue }
             if req.batch != 0 {
-                if let d = mut self.driver.value { d.host.batch_result(owner, req, attempt.op, reason) }
+                if self.plugin_epoch(owner) == some(epoch) {
+                    if let d = mut self.driver.value { d.host.batch_result(owner, req, attempt.op, reason) }
+                }
+                self.active_batch_player = 0
+                self.flush_batch_evicts()
                 continue
             }
+            if self.plugin_epoch(owner) != some(epoch) { continue }
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("request"), Tag.Long(req.request))
             fields.insert(String("origin"), Tag.Long(req.origin))
@@ -101787,10 +101864,15 @@ impl Network {
             }
             // Check the ordinary cost without drawing the Unbreaking roll twice.
             if req.reserve > 0 and items.component(held, String("minecraft:unbreakable")) == none {
-                if let limit = items.component(held, String("minecraft:max_damage")) {
-                    if let damage = items.component(held, String("minecraft:damage")) {
+                if let limit_tag = items.component(held, String("minecraft:max_damage")) {
+                    let limit = limit_tag.number_int() ?? 0
+                    if limit > 0 {
+                        let damage = match items.component(held, String("minecraft:damage")) {
+                            some(t) => t.number_int() ?? 0,
+                            none => 0,
+                        }
                         let cost = mining_damage(some(held.copy()), f, state, items) ?? 0
-                        if i64(limit.number_int() ?? 0) - i64(damage.number_int() ?? 0) - i64(cost) < i64(req.reserve) { return String("tool_reserve") }
+                        if i64(limit) - i64(damage) - i64(cost) < i64(req.reserve) { return String("tool_reserve") }
                     }
                 }
             }
@@ -126231,6 +126313,7 @@ impl Network {
         let was_spectator = con.player.mode == GameType.Spectator
         con.player.previous_mode = some(con.player.mode)
         con.mining_origin = none
+        self.settle_player_batches(plugin_player(con), none, "interrupted")
         con.player.mode = mode
         con.player.abilities.update(mode)
         if con.player.abilities.flying and mode != GameType.Spectator and self.near_ground(con) {
@@ -147923,6 +148006,8 @@ impl Network {
     // sits on their shoulders let go (CAL-745). Their team's death messages, `deathCount` scores
     // and the deaths and kill stats among those. `source` is the damage that killed them.
     fn player_dies(mut self, con: mut Connection, types: DamageTypes, source: Damage) {
+        con.mining_origin = none
+        self.settle_player_batches(plugin_player(con), none, "interrupted")
         let d = con.player.dim
         // The blow that killed them, the source `die` is given (CAL-464, CAL-712).
         let blow = self.player_blow(d, con, types, source)
@@ -149643,6 +149728,8 @@ impl Network {
         // client, `dropChunk` asking `isAlive`, as one alive whom the End's credits take out is
         // (D586).
         con.player.removed = true
+        con.mining_origin = none
+        self.settle_player_batches(plugin_player(con), none, "interrupted")
         con.player.plugin_entity = 0
         self.combat_party_moved(mut con)
         if let p = con.profile {
@@ -150492,6 +150579,8 @@ impl Network {
             if let view = open.tracked.take() { self.virtual_menu_gone(view, VIRTUAL_MENU_PHASE_CLOSED) }
         }
         self.drop_rank(mut con)
+        con.mining_origin = none
+        self.settle_player_batches(plugin_player(con), none, "offline")
         con.player.session_level = none
         let id = player_id(con)
         self.refresh_authority(mut con, id, leaving: true)

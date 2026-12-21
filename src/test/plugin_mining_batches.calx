@@ -35,6 +35,10 @@ pub struct Quarry {
     mined: Mined
     prefix: Prefix
     finished: Finished
+    evict_check: EvictCheck
+    retain_ok: RetainOk
+    retain_gone: RetainGone
+    reserve_check: ReserveCheck
 }
 
 @on("player_break_check")
@@ -43,8 +47,65 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
     if pos == [1, -60, -1] { try ctx.event_cancel(true) }
 }
 
+fn large_evict_plan(base_x: i32, state: u32, for_disconnect: bool) -> List<BreakTarget> {
+    var targets = List<BreakTarget>()
+    if for_disconnect {
+        // First 16 targets are within reach and mine on tick 1 before disconnect.
+        for y in (-60)..(-58) {
+            for z in 10..12 {
+                for x in (base_x - 2)..(base_x + 2) {
+                    if x == base_x and y == -60 and z == 10 { continue }
+                    targets.push(BreakTarget { pos: BlockPos { x: x, y: y, z: z }, expected: state })
+                }
+            }
+        }
+        targets.push(BreakTarget { pos: BlockPos { x: base_x, y: -58, z: 10 }, expected: state })
+        // Target 16 fails with offline on tick 2; target 17 is its adjacent child (blocked).
+        targets.push(BreakTarget { pos: BlockPos { x: base_x + 1, y: -58, z: 11 }, expected: state })
+        targets.push(BreakTarget { pos: BlockPos { x: base_x + 2, y: -58, z: 11 }, expected: state, parent: 17 })
+        for x in (base_x - 4)..(base_x + 5) {
+            for y in (-60)..(-54) {
+                for z in 10..20 {
+                    if x == base_x and y == -60 and z == 10 { continue }
+                    if y < -58 and z < 12 and x >= base_x - 2 and x < base_x + 2 { continue }
+                    if y == -58 and ((x == base_x and z == 10) or ((x == base_x + 1 or x == base_x + 2) and z == 11)) { continue }
+                    targets.push(BreakTarget { pos: BlockPos { x: x, y: y, z: z }, expected: state })
+                }
+            }
+        }
+        return targets
+    }
+    // Target 0 fails with interrupted after teleport; target 1 is its adjacent child (blocked).
+    targets.push(BreakTarget { pos: BlockPos { x: base_x + 1, y: -60, z: 10 }, expected: state })
+    targets.push(BreakTarget { pos: BlockPos { x: base_x + 2, y: -60, z: 10 }, expected: state, parent: 1 })
+    for x in (base_x - 4)..(base_x + 5) {
+        for y in (-60)..(-54) {
+            for z in 10..20 {
+                if y == -60 and z == 10 and (x == base_x or x == base_x + 1 or x == base_x + 2) { continue }
+                targets.push(BreakTarget { pos: BlockPos { x: x, y: y, z: z }, expected: state })
+            }
+        }
+    }
+    return targets
+}
+
 fn plan(x: i32, z: i32, state: u32, part: i32 = 0) -> List<BreakTarget> {
     var targets = List<BreakTarget>()
+    if z == 10 {
+        if x == 8 {
+            // 79 targets (>64) all within survival reach for multi-page polling.
+            for dx in (-2)..3 {
+                for y in (-60)..(-56) {
+                    for dz in 10..14 {
+                        if dx == 0 and y == -60 and dz == 10 { continue }
+                        targets.push(BreakTarget { pos: BlockPos { x: x + dx, y: y, z: dz }, expected: state })
+                    }
+                }
+            }
+            return targets
+        }
+        return large_evict_plan(x, state, x == 16)
+    }
     if z > 0 {
         for dx in (-2)..2 {
             // On the second pass Steve splits his block of ore into two
@@ -73,6 +134,27 @@ fn plan(x: i32, z: i32, state: u32, part: i32 = 0) -> List<BreakTarget> {
     return targets
 }
 
+fn reserve_targets(ctx: RegionCtx, world: World, x: i32) -> (List<BreakTarget>, i32) ! AbiError {
+    var coords = List<BlockPos>()
+    var reserve = 3
+    if x == 0 {
+        coords = [BlockPos { x: 1, y: -60, z: -10 }, BlockPos { x: 0, y: -60, z: -11 }]
+        reserve = 3
+    } else if x == 4 {
+        coords = [BlockPos { x: 5, y: -60, z: -10 }, BlockPos { x: 4, y: -60, z: -11 }, BlockPos { x: 5, y: -60, z: -11 }]
+        reserve = 2
+    } else {
+        coords = [BlockPos { x: 9, y: -60, z: -10 }, BlockPos { x: 8, y: -60, z: -11 }]
+        reserve = 3
+    }
+    var targets = List<BreakTarget>()
+    for pos in coords {
+        let expected = try ctx.block_get(world, pos)
+        targets.push(BreakTarget { pos: pos, expected: expected })
+    }
+    return (targets, reserve)
+}
+
 @on("player_mined")
 pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let actor = e.player("player") else fail AbiError { code: -1 }
@@ -91,7 +173,26 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         try ctx.log(LOG_LEVEL_INFO, "extra {pos[0]} {pos[1]} {pos[2]}")
         return
     }
+    if pos[2] == -10 {
+        let (targets, reserve) = try reserve_targets(ctx, world, pos[0])
+        let ticket = try queue_breaks(ctx, actor, world, origin, targets, reserve)
+        var capture = e.fields.copy()
+        capture.insert(String("ticket"), Tag.Long(ticket))
+        _ = try schedule(ctx, TaskOn.Global, 1, 0, ReserveCheck.callback(), to_bytes(Tag.Compound(capture)))
+        try ctx.log(LOG_LEVEL_INFO, "queued_reserve {pos[0]}")
+        return
+    }
     var targets = plan(pos[0], pos[2], u32.wrap(original))
+    if pos[2] == 10 {
+        let ticket = try queue_breaks(ctx, actor, world, origin, targets, 0)
+        var capture = e.fields.copy()
+        capture.insert(String("ticket"), Tag.Long(ticket))
+        let data = to_bytes(Tag.Compound(capture))
+        let wait = if pos[0] == 0 { 1u32 } else if pos[0] == 16 { 2u32 } else { 3u32 }
+        _ = try schedule(ctx, TaskOn.Global, wait, 0, EvictCheck.callback(), data)
+        try ctx.log(LOG_LEVEL_INFO, "queued_large {pos[0]} {targets.len()}")
+        return
+    }
     if pos == [0, -60, 1] {
         // Every malformed submission must leave the original harvest usable.
         let err(short) = ctx.break_blocks_as_player(actor, world, origin, [0u8], 0) else fail AbiError { code: -1 }
@@ -173,6 +274,88 @@ pub fn prefix(ctx: GlobalCtx, captures: List<u8>) ! AbiError {
 pub fn finished(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let report = try verify(ctx, captures, true)
     try ctx.log(LOG_LEVEL_INFO, "finished {report}")
+}
+
+@task
+pub fn evict_check(ctx: GlobalCtx, captures: List<u8>) ! AbiError {
+    let e = match Event.read(0u32, captures) { ok(value) => value, err(_) => fail AbiError { code: -1 } }
+    let Tag.Long(ticket) = e.fields["ticket"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let targets = plan(pos[0], pos[2], 0)
+    var offset = 0i32
+    var pages = 0usize
+    var harvested = 0usize
+    var failed = 0usize
+    var blocked = 0usize
+    var previous = origin
+    loop {
+        let page = try poll_breaks(ctx, ticket, offset)
+        if page.origin != origin or page.count != i32.wrap(targets.len()) or page.offset != offset { fail AbiError { code: -1 } }
+        if page.results.is_empty() { fail AbiError { code: -1 } }
+        pages += 1
+        for i in 0..page.results.len() {
+            let idx = usize.wrap(offset) + i
+            let row = page.results[i].copy()
+            if row.pos != targets[idx].pos { fail AbiError { code: -1 } }
+            let want = if pos[0] == 8 { "mined" } else if pos[0] == 0 {
+                if idx == 1 { "blocked" } else { "interrupted" }
+            } else {
+                if idx < 16 { "mined" } else if idx == 17 { "blocked" } else { "offline" }
+            }
+            if row.reason != want { fail AbiError { code: -1 } }
+            if want == "mined" {
+                if row.op <= previous { fail AbiError { code: -1 } }
+                previous = row.op
+                harvested += 1
+            } else {
+                if row.op != 0 { fail AbiError { code: -1 } }
+                if want == "blocked" { blocked += 1 } else { failed += 1 }
+            }
+        }
+        offset += i32.wrap(page.results.len())
+        if page.complete() { break }
+    }
+    if usize.wrap(offset) != targets.len() { fail AbiError { code: -1 } }
+    let tail = try poll_breaks(ctx, ticket, offset)
+    if not tail.results.is_empty() or not tail.complete() { fail AbiError { code: -1 } }
+    if pos[0] == 16 {
+        _ = try schedule(ctx, TaskOn.Global, 200, 0, RetainOk.callback(), captures.copy())
+        _ = try schedule(ctx, TaskOn.Global, 201, 0, RetainGone.callback(), captures)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "evict {pos[0]} {pages} {offset} {harvested} {failed} {blocked}")
+}
+
+@task
+pub fn retain_ok(ctx: GlobalCtx, captures: List<u8>) ! AbiError {
+    let e = match Event.read(0u32, captures) { ok(value) => value, err(_) => fail AbiError { code: -1 } }
+    let Tag.Long(ticket) = e.fields["ticket"] else fail AbiError { code: -1 }
+    let page = try poll_breaks(ctx, ticket, 0)
+    if page.count != 539 or page.results.len() != 64 { fail AbiError { code: -1 } }
+    try ctx.log(LOG_LEVEL_INFO, "retain_200 ok")
+}
+
+@task
+pub fn retain_gone(ctx: GlobalCtx, captures: List<u8>) ! AbiError {
+    let e = match Event.read(0u32, captures) { ok(value) => value, err(_) => fail AbiError { code: -1 } }
+    let Tag.Long(ticket) = e.fields["ticket"] else fail AbiError { code: -1 }
+    let err(gone) = poll_breaks(ctx, ticket, 0) else fail AbiError { code: -1 }
+    if gone.code != STATUS_NOT_FOUND { fail gone }
+    try ctx.log(LOG_LEVEL_INFO, "retain_201 not_found")
+}
+
+@task
+pub fn reserve_check(ctx: GlobalCtx, captures: List<u8>) ! AbiError {
+    let e = match Event.read(0u32, captures) { ok(value) => value, err(_) => fail AbiError { code: -1 } }
+    let Tag.Long(ticket) = e.fields["ticket"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let page = try poll_breaks(ctx, ticket, 0)
+    if not page.complete() { fail AbiError { code: -1 } }
+    var out = "reserve {pos[0]}"
+    for row in page.results {
+        out.push_str(" {row.reason}")
+    }
+    try ctx.log(LOG_LEVEL_INFO, out)
 }
 "#
 
@@ -344,6 +527,168 @@ fn branches(rig: mut Rig, p: usize, q: usize) {
     check_wear(mut rig, "Alex", 1559)
 }
 
+fn queued_batches(rig: Rig) -> usize {
+    return if let d = rig.server.driver.value { d.host.batch_mines_queued() } else { 0usize }
+}
+
+fn count_extras(lines: List<String>) -> usize {
+    var n = 0usize
+    for line in lines {
+        if line.starts_with("extra ") { n += 1 }
+    }
+    return n
+}
+
+fn reserve_edges(rig: mut Rig, p: usize) {
+    // 1) Custom/modified tool with max_damage and omitted minecraft:damage still enforces reserve.
+    rig.console("tp Steve 0.5 -60 -9.5")
+    rig.accept_pending(p)
+    rig.console("setblock 0 -60 -10 slime_block")
+    rig.console("setblock 1 -60 -10 slime_block")
+    rig.console("setblock 0 -60 -11 diamond_ore")
+    rig.console("item replace entity Steve weapon.mainhand with diamond_pickaxe[!minecraft:damage,minecraft:max_damage=3]")
+    rig.tick_n(2)
+    _ = notices(mut rig)
+    rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: -10 }, direction: 2u8, sequence: 30 }, State.Play))
+    rig.tick()
+    let q0 = notices(mut rig)
+    assert(q0 == ["queued_reserve 0"], "omitted damage root: {q0}")
+    let before = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(not before.contains("\"minecraft:damage\":"), "slime root should keep minecraft:damage omitted: {before}")
+    rig.tick()
+    let r0 = notices(mut rig)
+    assert(r0.contains("reserve 0 mined tool_reserve") and r0.contains("extra 1 -60 -10") and not r0.contains("extra 0 -60 -11"),
+        "omitted damage reserve: {r0}")
+    assert(answer(mut rig, "execute if block 1 -60 -10 air").contains("Test passed"), "cost-0 slime_block should mine at reserve == remaining")
+    assert(answer(mut rig, "execute if block 0 -60 -11 diamond_ore").contains("Test passed"), "diamond_ore must be held by tool_reserve")
+
+    // 2) Exact reserve == remaining boundary and instant-break cost == 0 after reaching reserve.
+    rig.console("tp Steve 4.5 -60 -9.5")
+    rig.accept_pending(p)
+    rig.console("setblock 4 -60 -10 slime_block")
+    rig.console("setblock 5 -60 -10 diamond_ore")
+    rig.console("setblock 4 -60 -11 slime_block")
+    rig.console("setblock 5 -60 -11 diamond_ore")
+    rig.console("item replace entity Steve weapon.mainhand with diamond_pickaxe[minecraft:max_damage=4,minecraft:damage=1]")
+    rig.tick_n(2)
+    _ = notices(mut rig)
+    rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 4, y: -60, z: -10 }, direction: 2u8, sequence: 31 }, State.Play))
+    rig.tick()
+    let q4 = notices(mut rig)
+    assert(q4 == ["queued_reserve 4"], "boundary root: {q4}")
+    rig.tick()
+    let r4 = notices(mut rig)
+    assert(r4.contains("reserve 4 mined mined tool_reserve"), "reserve boundary: {r4}")
+    assert(answer(mut rig, "execute if block 5 -60 -10 air").contains("Test passed"), "first ore reaches reserve == remaining")
+    assert(answer(mut rig, "execute if block 4 -60 -11 air").contains("Test passed"), "cost-0 block allowed at reserve == remaining")
+    assert(answer(mut rig, "execute if block 5 -60 -11 diamond_ore").contains("Test passed"), "cost-1 ore below reserve rejected")
+    check_wear(mut rig, "Steve", 2)
+
+    // 3) Unbreakable tools bypass tool_reserve even when max_damage and damage would trigger it.
+    rig.console("tp Steve 8.5 -60 -9.5")
+    rig.accept_pending(p)
+    rig.console("setblock 8 -60 -10 slime_block")
+    rig.console("setblock 9 -60 -10 diamond_ore")
+    rig.console("setblock 8 -60 -11 diamond_ore")
+    rig.console(#"item replace entity Steve weapon.mainhand with diamond_pickaxe[minecraft:max_damage=4,minecraft:damage=3,minecraft:unbreakable={}]"#)
+    rig.tick_n(2)
+    _ = notices(mut rig)
+    rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 8, y: -60, z: -10 }, direction: 2u8, sequence: 32 }, State.Play))
+    rig.tick()
+    let q8 = notices(mut rig)
+    assert(q8 == ["queued_reserve 8"], "unbreakable root: {q8}")
+    rig.tick()
+    let r8 = notices(mut rig)
+    assert(r8.contains("reserve 8 mined mined"), "unbreakable reserve: {r8}")
+    assert(answer(mut rig, "execute if block 9 -60 -10 air").contains("Test passed"), "unbreakable first ore")
+    assert(answer(mut rig, "execute if block 8 -60 -11 air").contains("Test passed"), "unbreakable second ore")
+    check_wear(mut rig, "Steve", 3)
+}
+
+fn evict_and_retain(rig: mut Rig, p: usize, q: usize) {
+    // Teleport fast-eviction: Steve queues 539 targets, Alex queues 79 (>64 multi-page).
+    rig.console("tp Steve 0.5 -60 9.5")
+    rig.console("tp Alex 8.5 -60 9.5")
+    rig.accept_pending(p)
+    rig.accept_pending(q)
+    rig.console("fill -4 -60 10 4 -55 19 diamond_ore")
+    rig.console("fill 6 -60 10 10 -57 13 diamond_ore")
+    rig.console("item replace entity @a weapon.mainhand with diamond_pickaxe")
+    rig.tick_n(3)
+    _ = notices(mut rig)
+    rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 10 }, direction: 2u8, sequence: 40 }, State.Play))
+    rig.send(q, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 8, y: -60, z: 10 }, direction: 2u8, sequence: 41 }, State.Play))
+    rig.tick()
+    let queued = notices(mut rig)
+    assert(queued.len() == 2 and queued.contains("queued_large 0 539") and queued.contains("queued_large 8 79"), "large queue: {queued}")
+    assert(queued_batches(rig) == 618, "expected 618 queued, got {queued_batches(rig)}")
+
+    // Teleporting Steve frees all 539 of his slots immediately without starving Alex.
+    rig.console("tp Steve 0.5 -60 8.5")
+    rig.accept_pending(p)
+    assert(queued_batches(rig) == 79, "teleport must free Steve's 539 slots immediately, got {queued_batches(rig)}")
+    rig.tick()
+    let tp_t1 = notices(mut rig)
+    assert(tp_t1.contains("evict 0 9 539 0 538 1"), "teleported 9-page receipt: {tp_t1}")
+    assert(count_extras(tp_t1) == 32, "Alex must get all 32 breaks on tick 1 after Steve teleports: {tp_t1.len()}")
+    assert(queued_batches(rig) == 47, "47 Alex targets left, got {queued_batches(rig)}")
+    rig.tick()
+    let tp_t2 = notices(mut rig)
+    assert(count_extras(tp_t2) == 32 and queued_batches(rig) == 15, "Alex tick 2: {tp_t2.len()} / {queued_batches(rig)}")
+    rig.tick()
+    let tp_t3 = notices(mut rig)
+    assert(count_extras(tp_t3) == 15 and tp_t3.contains("evict 8 2 79 79 0 0") and queued_batches(rig) == 0,
+        "Alex multi-page receipt: {tp_t3}")
+
+    // Disconnect fast-eviction mid-batch: Charlie and Alex both mine 16 on tick 1, then Charlie disconnects.
+    let c = rig.join("Charlie")
+    rig.console("gamemode survival Charlie")
+    rig.console("attribute Charlie minecraft:block_break_speed base set 1024")
+    rig.console("tp Charlie 16.5 -60 9.5")
+    rig.accept_pending(c)
+    rig.console("fill 12 -60 10 20 -55 19 diamond_ore")
+    rig.console("fill 6 -60 10 10 -57 13 diamond_ore")
+    rig.console("item replace entity @a weapon.mainhand with diamond_pickaxe")
+    rig.tick_n(3)
+    _ = notices(mut rig)
+    rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 16, y: -60, z: 10 }, direction: 2u8, sequence: 42 }, State.Play))
+    rig.send(q, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 8, y: -60, z: 10 }, direction: 2u8, sequence: 43 }, State.Play))
+    rig.tick()
+    let dc_q = notices(mut rig)
+    assert(dc_q.len() == 2 and dc_q.contains("queued_large 16 539") and dc_q.contains("queued_large 8 79"), "disconnect queue: {dc_q}")
+    assert(queued_batches(rig) == 618, "expected 618 queued for Charlie+Alex, got {queued_batches(rig)}")
+
+    rig.tick()
+    let dc_t1 = notices(mut rig)
+    assert(count_extras(dc_t1) == 32 and queued_batches(rig) == 586, "tick 1 splits 16+16: {dc_t1.len()} / {queued_batches(rig)}")
+
+    // Close Charlie's connection before tick 2: tick 2 must evict all 523 remaining targets and give Alex all 32 turns.
+    let conn = rig.clients[c].conn
+    rig.net.close(conn)
+    rig.clients[c].closed = true
+    rig.settle()
+    rig.tick()
+    let dc_t2 = notices(mut rig)
+    assert(dc_t2.contains("evict 16 9 539 16 522 1"), "disconnected 9-page receipt: {dc_t2}")
+    assert(count_extras(dc_t2) == 32, "Alex must get all 32 breaks on the tick Charlie disconnects: {dc_t2.len()}")
+    assert(queued_batches(rig) == 31, "Charlie's 523 slots must free immediately on tick 2, got {queued_batches(rig)}")
+
+    rig.tick()
+    let dc_t3 = notices(mut rig)
+    assert(count_extras(dc_t3) == 31 and dc_t3.contains("evict 8 2 79 79 0 0") and queued_batches(rig) == 0,
+        "Alex finishes on tick 3: {dc_t3}")
+
+    // 200-tick ticket retention expiry boundary: completed on tick 2, now at T + 1.
+    rig.tick_n(198)
+    assert(notices(mut rig).is_empty(), "ticket retention checks fired early")
+    rig.tick()
+    let at_200 = notices(mut rig)
+    assert(at_200 == ["retain_200 ok"], "ticket must remain readable at T + 200: {at_200}")
+    rig.tick()
+    let at_201 = notices(mut rig)
+    assert(at_201 == ["retain_201 not_found"], "ticket must expire at T + 201: {at_201}")
+}
+
 fn exercise(dir: String, runtime: String) {
     write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\"]\n")!
     var rig = started(dir, runtime)
@@ -362,6 +707,8 @@ fn exercise(dir: String, runtime: String) {
     pair(mut rig, p, q, 1)
     pair(mut rig, p, q, 2)
     branches(mut rig, p, q)
+    reserve_edges(mut rig, p)
+    evict_and_retain(mut rig, p, q)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }

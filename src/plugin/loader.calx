@@ -3129,7 +3129,7 @@ enum PluginChange {
 // the map, so the next player is deterministic even with more than 32 miners.
 struct MiningQueue {
     turns: Deque<u64> = Deque<u64>()
-    lanes: Map<u64, Deque<(usize, u64, MineRequest)>> = Map<u64, Deque<(usize, u64, MineRequest)>>()
+    lanes: Map<u64, Deque<(usize, u64, MineRequest, u64)>> = Map<u64, Deque<(usize, u64, MineRequest, u64)>>()
     queued: usize = 0
 }
 
@@ -3139,26 +3139,84 @@ impl MiningQueue {
         return (4096usize - self.queued).min(2048usize - used)
     }
 
-    fn push(mut self, owner: usize, epoch: u64, request: MineRequest) {
+    fn push(mut self, owner: usize, epoch: u64, request: MineRequest, queued_tick: u64 = 0) {
         let player = request.player
         if not self.lanes.contains(player) {
-            self.lanes.insert(player, Deque<(usize, u64, MineRequest)>())
+            self.lanes.insert(player, Deque<(usize, u64, MineRequest, u64)>())
             self.turns.push_last(player)
         }
-        self.lanes[player].push_last((owner, epoch, request))
+        self.lanes[player].push_last((owner, epoch, request, queued_tick))
         self.queued += 1
     }
 
     fn pop(mut self) -> (usize, u64, MineRequest) {
         let player = self.turns.pop_first()!
-        let entry = self.lanes[player].pop_first()!
+        let (owner, epoch, request, _) = self.lanes[player].pop_first()!
         self.queued -= 1
         if self.lanes[player].is_empty() {
             _ = self.lanes.remove(player)
         } else {
             self.turns.push_last(player)
         }
-        return entry
+        return (owner, epoch, request)
+    }
+
+    fn pop_eligible(mut self, current_tick: u64) -> (usize, u64, MineRequest)? {
+        let count = self.turns.len()
+        for _ in 0..count {
+            let player = self.turns.pop_first()!
+            let front = self.lanes[player].first()!
+            if front.3 == current_tick {
+                self.turns.push_last(player)
+                continue
+            }
+            let (owner, epoch, request, _) = self.lanes[player].pop_first()!
+            self.queued -= 1
+            if self.lanes[player].is_empty() {
+                _ = self.lanes.remove(player)
+            } else {
+                self.turns.push_last(player)
+            }
+            return some((owner, epoch, request))
+        }
+        return none
+    }
+
+    fn drop_turn(mut self, player: u64) {
+        let count = self.turns.len()
+        for _ in 0..count {
+            let next = self.turns.pop_first()!
+            if next != player { self.turns.push_last(next) }
+        }
+    }
+
+    fn take_player(mut self, player: u64, origin: i64? = none) -> List<(usize, u64, MineRequest)> {
+        var out = List<(usize, u64, MineRequest)>()
+        var lane = self.lanes.remove(player) else return out
+        if let match_origin = origin {
+            let pending = lane.len()
+            for _ in 0..pending {
+                let entry = lane.pop_first()!
+                if entry.2.origin == match_origin {
+                    self.queued -= 1
+                    out.push((entry.0, entry.1, entry.2))
+                } else {
+                    lane.push_last(entry)
+                }
+            }
+            if lane.is_empty() {
+                self.drop_turn(player)
+            } else {
+                self.lanes.insert(player, lane)
+            }
+            return out
+        }
+        self.queued -= lane.len()
+        self.drop_turn(player)
+        while let (owner, epoch, request, _) = lane.pop_first() {
+            out.push((owner, epoch, request))
+        }
+        return out
     }
 
     fn discard(mut self, owner: usize, epoch: u64) {
@@ -3177,6 +3235,36 @@ impl MiningQueue {
             }
         }
     }
+}
+
+@test
+fn mining_queue_evicts_player_lane_and_skips_same_tick_entries() {
+    var queue = MiningQueue {}
+    for player in 1u64..4u64 {
+        for i in 0..4usize {
+            let origin = if player == 2 and i >= 2 { 20i64 } else { 10i64 }
+            let tick = if player == 3 { 5u64 } else { 4u64 }
+            queue.push(0, 1, MineRequest {
+                player: player, world: 1, pos: BlockPos { x: i32.wrap(i) }, expected: 1, origin: origin,
+                request: i64.wrap(i), batch: i64.wrap(player), count: 4,
+            }, tick)
+        }
+    }
+    assert(queue.queued == 12)
+    let dropped_origin = queue.take_player(2, some(10))
+    assert(dropped_origin.len() == 2 and dropped_origin[0].2.request == 0 and dropped_origin[1].2.request == 1)
+    assert(queue.queued == 10 and queue.lanes.contains(2) and queue.capacity(2) == 2046)
+    let dropped_all = queue.take_player(1)
+    assert(dropped_all.len() == 4 and dropped_all[3].2.request == 3)
+    assert(queue.queued == 6 and not queue.lanes.contains(1) and queue.capacity(1) == 2048)
+    let first = queue.pop_eligible(5)!
+    assert(first.2.player == 2 and first.2.request == 2)
+    let second = queue.pop_eligible(5)!
+    assert(second.2.player == 2 and second.2.request == 3)
+    assert(queue.pop_eligible(5) == none)
+    assert(queue.queued == 4 and queue.turns.len() == 1 and queue.turns.first() == some(3u64))
+    let third = queue.pop_eligible(6)!
+    assert(third.2.player == 3 and third.2.request == 0)
 }
 
 @test
@@ -5219,7 +5307,7 @@ impl PluginHost {
             }
             for request in out.effects.batch_mines {
                 if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
-                self.batch_mines.push(i, self.plugins[i].reload_epoch, request)
+                self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
             }
             if let answer = out.effects.auth_completion {
                 self.remove_auth_token(answer.token)
@@ -5888,11 +5976,45 @@ impl PluginHost {
         }
     }
 
+    pub fn batch_mines_queued(self) -> usize {
+        return self.batch_mines.queued
+    }
+
+    pub fn pop_eligible_batch(mut self) -> (usize, u64, MineRequest)? {
+        return self.batch_mines.pop_eligible(self.permission_tick)
+    }
+
+    pub fn settle_player_batches(mut self, player: u64, origin: i64?, reason: String) -> usize {
+        if self.ready_mines.is_empty() and not self.batch_mines.lanes.contains(player) { return 0 }
+        var settled = List<(usize, u64, MineRequest)>()
+        if not self.ready_mines.is_empty() {
+            var kept = List<(usize, u64, MineRequest)>()
+            for entry in self.ready_mines {
+                let req = entry.2
+                if req.batch != 0 and req.player == player and (origin == none or req.origin == origin!) {
+                    settled.push(entry)
+                } else {
+                    kept.push(entry)
+                }
+            }
+            self.ready_mines = kept
+        }
+        settled.extend(self.batch_mines.take_player(player, origin))
+        for (owner, epoch, req) in settled {
+            if owner < self.plugins.len() and self.plugins[owner].enabled and self.plugins[owner].reload_epoch == epoch {
+                let outcome = if self.batch_ready(owner, req) { reason.copy() } else { String("blocked") }
+                self.batch_result(owner, req, 0, outcome)
+            }
+        }
+        return settled.len()
+    }
+
     /// Starts a new tick for every plugin's tick budget.
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.collect_terrain()
         // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
         self.call_clock.forget()
+        self.permission_tick += 1
         // Keep the set fixed for the whole tick, including work queued by callbacks in it.
         if self.ready_mines.is_empty() {
             // Limit work independently of queue space. A break may set off more callbacks.
@@ -5901,7 +6023,6 @@ impl PluginHost {
             let extra = self.batch_mines.queued.min(32 - count)
             for _ in 0..extra { self.ready_mines.push(self.batch_mines.pop()) }
         }
-        self.permission_tick += 1
         while let (tick, owner, epoch, ticket) = self.batch_expiry.first() {
             if self.permission_tick.wrapping_sub(tick) <= 200 { break }
             _ = self.batch_expiry.pop_first()
