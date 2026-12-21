@@ -85,6 +85,12 @@ On the offline root machine, use src/directory/keys.calx new and public for the 
 
 Rotate the online key before its expiry. Sign a new key list using --previous with a higher sequence, deploy the new online key and list together, and check health. For a compromised key, have the root signer drop it and issue a list whose index floor is above every index signed under the old list. Plan official root rotation with the Calcite client pin before deploying it.
 
+## Verified creators and admin MCP
+
+An admin verifies a creator with Verify on the creator's page, or with the admin MCP's `verify_creator`. A verified creator's releases and media are approved and published as they upload; the Verified tab in Store admin lists them and ends a verification. Approving a release in Store admin or over MCP publishes it.
+
+Store admin's MCP tab issues admin keys for `POST /mcp` on the directory's hostname: at most three per admin, each shown once and valid for 30 days. A key works only while its account is in STORE_ADMINS, and the directory log records every admin MCP call. Revoke a key there, or end the account's sessions to revoke all of them.
+
 ## Takedowns and launch
 
 - After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Caddy allows up to 50 MiB for trailer uploads and 8 MiB for image uploads; the directory also enforces each media kind's limit. Verify trailer range playback through the media hostname.

@@ -237,6 +237,7 @@ import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.c.{CLibrary}
+import std.memory.{Global}
 import std.io.{is_terminal}
 import std.crypto.{RsaKey, RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_f32_le, put_u32_le, put_u64_le, u64_le}
@@ -244,7 +245,7 @@ import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{Command, current_exe, memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
 import std.pool.{Pool, workers}
-import std.env.{args as program_args, variable}
+import std.env.{args as program_args, os, variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
@@ -464,18 +465,39 @@ fn trim_all_mem(flush_pool: bool) {
     trim_system_malloc()
 }
 
+// libc, which `trim_system_malloc` opens on the first trim and keeps for the process, rather
+// than opening it again on every trim (CAL-2587). It's never closed: closing a library has the
+// runtime write out every live panic trace with frames in it, nearly every trace for libc, under
+// the lock a native plugin call takes as it leaves its heap after a panic or with a reset, which
+// held plugin calls up for seconds while the chunk workers' helpers closed theirs (CAL-2578).
+// Dropping one leaves it loaded. None where Linux has no libc.so.6 to open, so later trims don't
+// look for it again.
+struct TrimLibc {
+    lib: CLibrary?
+}
+
+// glibc's `malloc_trim(0)`, handing the system's allocator's free pages back. Only the tick
+// thread calls it, outside a `parallel for` or a plugin call, where a `Global` would panic.
 fn trim_system_malloc() {
+    if os() != "linux" {
+        return
+    }
     unsafe {
-        match CLibrary.open(String("libc.so.6")) {
-            ok(lib) => {
-                let sym = lib.symbol(String("malloc_trim"))
-                if not sym.is_null() {
-                    let f = sym.to_fn<extern "C" fn(usize) -> i32>()
-                    _ = f(0)
-                }
-            },
-            err(_) => {},
+        let libc = match Global<TrimLibc>.take() {
+            some(held) => held,
+            none => TrimLibc { lib: match CLibrary.open(String("libc.so.6")) {
+                ok(lib) => some(lib),
+                err(_) => none,
+            } },
         }
+        if let lib = libc.lib {
+            let sym = lib.symbol(String("malloc_trim"))
+            if not sym.is_null() {
+                let f = sym.to_fn<extern "C" fn(usize) -> i32>()
+                _ = f(0)
+            }
+        }
+        Global<TrimLibc>.put(libc)
     }
 }
 
@@ -4275,6 +4297,35 @@ struct WeatherRedo {
     index: usize
     hit: DeferredWeatherHit? = none
     random: TapedRandom? = none
+}
+
+// For the weather audit: the chunks workers stopped at a hit, by the random tick class of that
+// hit, and how long the level took to finish them (CAL-2580).
+struct DeferredClass {
+    class: String
+    chunks: usize = 0
+    nanos: u64 = 0
+}
+
+fn tally_deferred_class(tally: mut List<DeferredClass>, class: own String, nanos: u64) {
+    for entry in mut tally {
+        if entry.class == class {
+            entry.chunks += 1
+            entry.nanos += nanos
+            return
+        }
+    }
+    tally.push(DeferredClass { class: class, chunks: 1, nanos: nanos })
+}
+
+// `class:chunks:nanos` for each class, in the order the level first met them.
+fn deferred_classes_text(tally: List<DeferredClass>) -> String {
+    var text = String()
+    for entry in tally {
+        if not text.is_empty() { text.push_str(",") }
+        text.push_str("{entry.class}:{entry.chunks}:{entry.nanos}")
+    }
+    return text
 }
 
 struct WeatherTurn {
@@ -8945,6 +8996,10 @@ pub struct Network {
     // The creakings of hearts players broke, by level, UUID and the player's entity ID, killed
     // once the player's connection is back among the others, `kill_deferred` (CAL-412).
     heart_kills: List<(usize, (i64, i64), i32)> = List<(usize, (i64, i64), i32)>()
+    // The creakings of hearts broken in an owner's turn that another owner held, by level, UUID
+    // and what killed them, none where they tear down, in the order broken, done once no owner's
+    // turn runs, `split_creakings_done` (CAL-2624).
+    split_creakings: List<(usize, (i64, i64), Damage?)> = List<(usize, (i64, i64), Damage?)>()
     // Whether, replaying, the entity chunks come from the log, as the recording opened its
     // `entities` folders (CAL-148).
     entities_logged: bool = false
@@ -10072,6 +10127,10 @@ struct HotRestart {
     restarting: bool = false
     update_asked: UpdateAsk? = none
     upgrade_asked: UpgradeAsk? = none
+    // Who asked for each, `plugin_player`'s handle for a player in chat, or 0 (`restart_asker`).
+    restart_by: u64 = 0
+    update_by: u64 = 0
+    upgrade_by: u64 = 0
     staged: List<Connection> = List<Connection>()
     // The staged players' advancements being made, `load_progress`, and how many are to come.
     progress: Receiver<(Uuid, PlayerAdvancements, List<Entry>)>? = none
@@ -10293,10 +10352,17 @@ impl Network {
     /// Asks for a restart, as `restart` and SIGUSR2 do (CAL-909). The server's loop takes it
     /// between ticks, `take_restart`. One asked for while another waits or is already prewarming
     /// is the same restart (CAL-1553).
-    pub fn ask_restart(mut self, ask: own RestartAsk) {
+    pub fn ask_restart(mut self, ask: own RestartAsk, by: u64 = 0) {
         if self.hot.asked == none and not self.hot.restarting {
             self.hot.asked = some(ask)
+            self.hot.restart_by = by
         }
+    }
+
+    /// The player who asked for the restart waiting or running, `plugin_player`'s handle for
+    /// them, or 0 where the console, RCON, a signal or an update asked.
+    pub fn restart_asker(self) -> u64 {
+        return self.hot.restart_by
     }
 
     /// Whether a restart is already queued or currently prewarming/running (CAL-1553).
@@ -10346,9 +10412,10 @@ impl Network {
     }
 
     /// Queues an `update` command for the server loop's background updater (CAL-1544).
-    pub fn ask_update(mut self, ask: own UpdateAsk) {
+    pub fn ask_update(mut self, ask: own UpdateAsk, by: u64 = 0) {
         if self.hot.update_asked == none {
             self.hot.update_asked = some(ask)
+            self.hot.update_by = by
         }
     }
 
@@ -10357,7 +10424,20 @@ impl Network {
         return self.hot.update_asked.take()
     }
 
-    pub fn tell_plugin_directory(mut self, client: u64, message: String) {
+    /// The player who asked for the `update` `take_update` gives, `plugin_player`'s handle for
+    /// them, or 0 for the console and RCON, whose answer is the log's.
+    pub fn update_asker(self) -> u64 {
+        return self.hot.update_by
+    }
+
+    /// Tells the owner `client` is, `plugin_player`'s handle, what came of a command they ran that
+    /// the server's loop or the updater answers later than the command: an `update`, `upgrade` or
+    /// `restart` from chat, whose answer would otherwise be in the console alone. One who's gone,
+    /// or isn't an owner now, is told nothing.
+    pub fn tell_asker(mut self, client: u64, message: String) {
+        if client == 0 {
+            return
+        }
         for slot in 0..self.connections.len() {
             let matches = if let cx_cb = self.connections[slot] {
                 if let con = cx_cb.value {
@@ -10371,16 +10451,37 @@ impl Network {
         }
     }
 
+    // Who `tell_asker` tells what came of a command `source` ran: the player whose chat it came
+    // from, or 0, as the console and RCON have the log, and a silent run is told nothing.
+    fn asker_of(self, source: Source) -> u64 {
+        if source.silent {
+            return 0
+        }
+        let Output.Player(slot) = source.output else return 0
+        if slot >= self.connections.len() {
+            return 0
+        }
+        let cx = self.connections[slot] else return 0
+        let con = cx.value else return 0
+        return plugin_player(con)
+    }
+
     /// Queues an `upgrade` command for the server loop's background updater (CAL-1545).
-    pub fn ask_upgrade(mut self, ask: own UpgradeAsk) {
+    pub fn ask_upgrade(mut self, ask: own UpgradeAsk, by: u64 = 0) {
         if self.hot.upgrade_asked == none {
             self.hot.upgrade_asked = some(ask)
+            self.hot.upgrade_by = by
         }
     }
 
     /// Takes a queued `upgrade` command, if any.
     pub fn take_upgrade(mut self) -> UpgradeAsk? {
         return self.hot.upgrade_asked.take()
+    }
+
+    /// The player who asked for the `upgrade` `take_upgrade` gives, as `update_asker` is.
+    pub fn upgrade_asker(self) -> u64 {
+        return self.hot.upgrade_by
     }
 
     /// Cleanly disconnects all players with `reason`, saves the world, and halts the server so
@@ -14407,7 +14508,7 @@ impl Network {
     fn autosave(mut self) {
         self.autosave_in = self.autosave_interval()
         self.data_event(EVENT_AUTOSAVE)
-        self.save_all(false, false)
+        _ = self.save_all(false, false)
         if self.pregen_touched {
             self.save_pregen()
         }
@@ -14418,8 +14519,11 @@ impl Network {
     // `force`, whose data stays marked (CAL-957), then the world; with `flush`, runs the full
     // flush save path (`ServerChunkCache.save(true)` + `PersistentEntitySectionManager.saveAll()`)
     // and syncs all storage to disk before returning (`saved_synced`, CAL-1130, CAL-1418).
-    fn save_all(mut self, force: bool, flush: bool) {
+    fn save_all(mut self, force: bool, flush: bool) -> bool {
         self.note_alloc_activity()
+        if flush {
+            if let s = mut self.saving { s.begin_flush() }
+        }
         self.save_players()
         self.rpc_notify("server/saving", none)
         var complete = true
@@ -14450,11 +14554,12 @@ impl Network {
             self.journal_now()
         }
         self.journal_base(complete)
-        if flush {
-            self.saved_synced()
+        let saved = not flush or self.saved_synced()
+        if saved {
+            self.rpc_notify("server/saved", none)
         }
-        self.rpc_notify("server/saved", none)
         self.warn_low_disk()
+        return saved
     }
 
     // What a flush saved on the disk before it's done (CAL-1130), as `saveAllChunks(true)` ends
@@ -14465,18 +14570,33 @@ impl Network {
     // chunk IO thread writes all it holds, those waiting for the journal's next batch too, which
     // are no newer than the batch just written, and forces its region files to the disk; then
     // its entity thread the same.
-    fn saved_synced(mut self) {
+    fn saved_synced(mut self) -> bool {
         self.wait_saves()
+        let (journal_ok, live_ok) = if let s = mut self.saving { s.flush_status() } else { (true, true) }
+        // Never force gated writes past a failed journal.
+        if not journal_ok { return false }
+        var durable = live_ok
         for d in self.all_levels() {
-            self.levels[d].sync_saves()
-            var es = self.take_entities(d)
-            if let held = es.jobs.take() {
-                var jobs = held
-                jobs.sync()
-                es.jobs = some(jobs)
-            }
-            self.put_entities(d, es)
+            if not self.sync_level(d) { durable = false }
         }
+        return durable
+    }
+
+    fn saver_durable(self) -> bool {
+        let saving = self.saving else return true
+        var flusher = saving.flusher()
+        var reply = flusher.ask()
+        return reply.wait() ?? false
+    }
+
+    fn sync_level(mut self, d: usize) -> bool {
+        var durable = self.levels[d].sync_saves_checked()
+        var es = self.take_entities(d)
+        if let jobs = mut es.jobs {
+            if not jobs.sync_checked() { durable = false }
+        }
+        self.put_entities(d, es)
+        return durable
     }
 
     // Saves the pregen tasks, as they are, to `data/calcite/pregen.dat`.
@@ -19921,7 +20041,7 @@ impl Network {
             self.maps_to(d, bev_watery)
             self.levels[d].start_block_events()
             loop {
-                let ran = if self.dry == none and self.plugins_listen(EVENT_PISTON_MOVE) {
+                let ran = if self.dry == none and self.plugins_listen(EVENT_PISTON_MOVE) and self.levels[d].has_block_event() {
                     self.step_piston_events(d)
                 } else {
                     let navigation = self.begin_block_navigation(d)
@@ -19986,6 +20106,9 @@ impl Network {
             self.ticking_entities = true
             self.tick_players(d)
             self.ticking_entities = false
+            // The creakings of hearts broken in an owner's turn that another owner held, now no
+            // owner's turn runs (CAL-2624).
+            self.split_creakings_done()
             self.refresh_listeners(d)
             self.profiler.add_dim_phase_since(d, PHASE_ENTITIES, p_ent_0)
             // What hoppers reach of the level's entities, given it as its block entities tick and
@@ -27745,9 +27868,11 @@ impl Network {
         }
         let audit_join = unsafe { Instant.now() }
         var changes = Mail<TerrainDestination, BlockChange>.new()
+        var idle_hits = 0usize
         for turn in mut plan.turns {
             if not turn.chunks.is_empty() {
                 self.levels[d].accept_mob_reads(turn.level!.value)
+                idle_hits += turn.level!.value.weather_idle_hits
                 if let loan = mut turn.loan { loan.collect(mut changes) }
             }
         }
@@ -27778,11 +27903,13 @@ impl Network {
         // own random: a failed one from its start, a stopped one from the hit it stopped at.
         var deferred_chunks = 0usize
         var failed_chunks = 0usize
+        var deferred_classes = List<DeferredClass>()
         for turn in mut plan.turns {
             for redo in mut turn.redo {
                 let pos = turn.chunks[redo.index]
                 let base = self.levels[d].lend_random()
                 var navigation: List<NavigationNotice>? = none
+                let redo_start = if self.weather_loan_audit and redo.hit != none { some(unsafe { Instant.now() }) } else { none }
                 if let hit = redo.hit {
                     deferred_chunks += 1
                     self.levels[d].give_back_random(redo.random.take()!)
@@ -27803,6 +27930,11 @@ impl Network {
                 }
                 self.finish_chunk_navigation(d, mut navigation)
                 self.levels[d].give_back_random(base)
+                if let at = redo_start {
+                    if let shared = env {
+                        tally_deferred_class(mut deferred_classes, redo.hit!.class_name(shared.value.facts), unsafe { Instant.now() }.nanos_since(at))
+                    }
+                }
             }
         }
         self.weather_redone = (self.weather_redone.0 + u64(failed_chunks), self.weather_redone.1 + u64(deferred_chunks))
@@ -27816,7 +27948,7 @@ impl Network {
         }
         let audit_end = unsafe { Instant.now() }
         if self.weather_loan_audit {
-            println("audit-weather-deferred tick={self.ticks} dim={d} chunks={deferred_chunks} failed={failed_chunks} resume={audit_retry.nanos_since(audit_resume)} foreign={foreign} stale={stale}")
+            println("audit-weather-deferred tick={self.ticks} dim={d} chunks={deferred_chunks} failed={failed_chunks} resume={audit_retry.nanos_since(audit_resume)} foreign={foreign} stale={stale} idle={idle_hits} classes={deferred_classes_text(deferred_classes)}")
             println("audit-weather tick={self.ticks} dim={d} setup={audit_dispatch.nanos_since(audit_start) - audit_check} admission={admission_end.nanos_since(admission_start)} alloc={alloc} views={views} dispatch={audit_join.nanos_since(audit_dispatch)} post={audit_retry.nanos_since(audit_join)} serial={audit_end.nanos_since(audit_retry)} chunks={ticking.value.len()} retry={plan.fallback + failed_chunks} border={plan.border} missing={plan.missing} turns={plan.turns.len()} reused={if reused { 1 } else { 0 }} new_levels={new_levels} new_loans={new_loans} checked={plan.checked} admission_stale={admission_stale} turns_stale={turns_stale} route={plan.steps.0} check={plan.steps.1} assign={plan.steps.2} flips={flips} owners_changed={if ownership_changed { 1 } else { 0 }}")
         }
         self.weather_plans[d] = some(plan)
@@ -37785,17 +37917,8 @@ impl Network {
         self.save_all_entity_chunks(d)
         self.save_level()
         self.journal_now()
-        if let saving = self.saving {
-            var flusher = saving.flusher()
-            var reply = flusher.ask()
-            if not (reply.wait() ?? false) { return STATUS_IO_ERROR }
-        }
-        if not self.levels[d].sync_for_world_unload() { return STATUS_IO_ERROR }
-        var es = self.take_entities(d)
-        var durable = true
-        if let jobs = mut es.jobs { durable = jobs.sync_checked() }
-        self.put_entities(d, es)
-        return if durable { STATUS_OK } else { STATUS_IO_ERROR }
+        if not self.saver_durable() or not self.sync_level(d) { return STATUS_IO_ERROR }
+        return STATUS_OK
     }
 
     fn close_dynamic_world(mut self, d: usize) {
@@ -63668,12 +63791,63 @@ impl Network {
         }
     }
 
+    // Whether the creaking `id` of the level `d` is another owner's while an owner's turn runs,
+    // which only its owner changes, so its heart's `removeProtector` of `source`, or its tear down
+    // where that's none, waits for no owner's turn to run, `split_creakings` (CAL-2624).
+    fn split_creaking(mut self, d: usize, id: i32, source: Damage?) -> bool {
+        var remote = false
+        var u: (i64, i64)? = none
+        if let cx_eb_2624 = self.entities[d] {
+            let es = cx_eb_2624.value else panic("empty es")
+            if es.list.remote_entity(id) {
+                remote = true
+                u = es.list.uuid_of(id)
+            }
+        }
+        if let uuid = u {
+            self.split_creakings.push((d, uuid, source))
+        }
+        return remote
+    }
+
+    // The creakings of hearts broken in an owner's turn that another owner held, `split_creakings`,
+    // killed or torn down in the order their hearts broke, after the turns: where its own owner's
+    // turn ticked it after its heart broke, it ticked first, heartless, so dying, where a single
+    // owner's run has it dead or gone as its heart breaks. Each is found again by its UUID, so one
+    // tearing down or gone by now is left as it is; and what their deaths posted is heard now, as
+    // a single owner's run hears it before the block entities tick (CAL-2624).
+    fn split_creakings_done(mut self) {
+        if self.split_creakings.is_empty() {
+            return
+        }
+        let waiting = self.split_creakings.copy()
+        self.split_creakings.clear()
+        var levels = List<usize>()
+        for (d, u, source) in waiting {
+            if let s = source {
+                self.kill_creaking(d, u, s)
+            } else if let id = self.creaking_of(d, u) {
+                self.tear_down_creaking(d, id)
+            }
+            if not levels.any(|at| at == d) {
+                levels.push(d)
+            }
+        }
+        for d in levels {
+            self.hear_entities(d)
+        }
+    }
+
     // A creaking heart's `removeProtector(source)` of its creaking of the UUID `u` in the level `d`
     // (CAL-412): what it blames, its death, `die`, its slots' chances by the player who broke its
     // heart (CAL-883), and its twitch heard, `creakingDeathEffects`; tearing down, `setTearingDown`, and none of its health left. Its
-    // death goes to its level first, as `die` sends its event before the twitch's heard.
+    // death goes to its level first, as `die` sends its event before the twitch's heard. Another
+    // owner's creaking waits for no owner's turn to run (CAL-2624).
     fn kill_creaking(mut self, d: usize, u: (i64, i64), source: Damage) {
         let id = self.creaking_of(d, u) else return
+        if self.split_creaking(d, id, some(source)) {
+            return
+        }
         let lf = self.living_facts.take() else return
         let items = self.items.take() else {
             self.living_facts = some(lf)
@@ -63735,9 +63909,13 @@ impl Network {
     }
 
     // `Creaking.tearDown` of the creaking `id` of the level `d`, its heart's `removeProtector(null)`
-    // (CAL-412), what it shows and hears as it goes sent.
+    // (CAL-412), what it shows and hears as it goes sent. Another owner's creaking waits for no
+    // owner's turn to run (CAL-2624).
     fn tear_down_creaking(mut self, d: usize, id: i32) {
         let f = self.block_facts(d) else return
+        if self.split_creaking(d, id, none) {
+            return
+        }
         var es = self.take_entities(d)
         let lent = es.list.lend_mob(id) else {
             self.put_entities(d, es)
@@ -63759,6 +63937,29 @@ impl Network {
         _ = self.play_until(d, sounds, k, sounds.len())
         self.send_level_events(d)
         es = self.gone_now(es, d, id)
+        self.put_entities(d, es)
+    }
+
+    /// For tests (CAL-2624): the creaking `id` of the level `d` dead of an explosion where `blown`,
+    /// else torn down unless it's tearing down already, as its heart's `removeProtector` has it, in
+    /// the turn of the owner holding `turn_of`.
+    pub fn creaking_heart_gone_in_turn(mut self, d: usize, id: i32, blown: bool, turn_of: i32) {
+        var es = self.take_entities(d)
+        let k = es.list.owner_slot(turn_of) else panic("no owner holds {turn_of}")
+        let u = es.list.uuid_of(id) else panic("no entity {id}")
+        es.list.begin_owner(k)
+        self.put_entities(d, es)
+        if blown {
+            var source: Damage? = none
+            if let lf = self.living_facts {
+                source = some(Damage.of(lf.damage, "explosion"))
+            }
+            self.kill_creaking(d, u, source ?? panic("no living facts"))
+        } else if let torn = self.creaking_of(d, u) {
+            self.tear_down_creaking(d, torn)
+        }
+        es = self.take_entities(d)
+        es.list.end_owner()
         self.put_entities(d, es)
     }
 
@@ -116870,7 +117071,8 @@ impl Network {
                         _ => false,
                     }
                     self.success_i18n(source, AdminNotice.RestartStarting(transfer), true)
-                    self.ask_restart(ask)
+                    let by = self.asker_of(source)
+                    self.ask_restart(ask, by)
                     result = 1
                 }
             },
@@ -116897,7 +117099,7 @@ impl Network {
                     done = some(Failure.alone(Component.literal(cmd_update_rcon_denied(self.source_locale(source)))))
                 } else {
                     let loc = self.source_locale(source)
-                    let client = if let Output.Player(slot) = source.output { plugin_player(self.connections[slot]!.value!) } else { 0 }
+                    let client = self.asker_of(source)
                     let asked = match ask {
                         UpdateAsk.PluginSearch(query, _) => UpdateAsk.PluginSearch(query.copy(), client),
                         UpdateAsk.PluginInstall(release, _) => UpdateAsk.PluginInstall(release.copy(), client),
@@ -116910,7 +117112,7 @@ impl Network {
                         UpdateAsk.PluginSearch(_, _) => self.success(source, Component.literal(cmd_plugin_directory_checking(loc)), false),
                         UpdateAsk.PluginInstall(_, _) => self.success(source, Component.literal(cmd_plugin_directory_checking(loc)), false),
                     }
-                    self.ask_update(asked)
+                    self.ask_update(asked, client)
                     result = 1
                 }
             },
@@ -116933,7 +117135,8 @@ impl Network {
                         UpgradeAsk.Check => self.success(source, Component.literal(cmd_upgrade_checking(loc)), false),
                         UpgradeAsk.Apply(_, _, _, _) => self.success_i18n(source, AdminNotice.UpgradeApply, true),
                     }
-                    self.ask_upgrade(ask)
+                    let by = self.asker_of(source)
+                    self.ask_upgrade(ask, by)
                     result = 1
                 }
             },
@@ -127379,7 +127582,9 @@ impl Network {
     fn save_command(mut self, source: Source, what: i32) -> i32 ! Failure {
         if what == SAVE_ALL or what == SAVE_FLUSH {
             self.success(source, Component.translatable("commands.save.saving", []), false)
-            self.save_all(true, what == SAVE_FLUSH)
+            if not self.save_all(true, what == SAVE_FLUSH) {
+                fail Failure.alone(Component.translatable("commands.save.failed", []))
+            }
             self.success(source, Component.translatable("commands.save.success", []), true)
             return 1
         }
@@ -161751,8 +161956,7 @@ impl Admin for Network {
 
     // `saveEverything(true, flush, true)`: every player and level, the saving notified.
     fn rpc_save(mut self, flush: bool) -> bool {
-        self.save_all(true, flush)
-        return true
+        return self.save_all(true, flush)
     }
 
     // `halt(false)`: the server stops once the tick's run, as `stop` stops it.
@@ -164782,6 +164986,59 @@ fn plugin_session_game_rule_feedback() {
     var reader = Reader.new(sender.carried.captured[0].copy())
     assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
     assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("commands.gamerule.set"))
+}
+
+// What the updater and a restart say of an `update`, `upgrade` or `restart` an owner typed in chat
+// goes to that owner's chat, and the console's own asks are answered in the log alone.
+@test
+fn chat_update_answers_the_owner_who_asked() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.player.level = OWNERS
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.put_conn(slot, c)
+    let player = server.player_source(slot)!
+
+    server.run_command(player, String("update check"), [])
+    assert(server.update_asker() == h, "a player's update check didn't keep who asked")
+    let UpdateAsk.Check = server.take_update()! else panic("expected an update check")
+    server.run_command(player, String("upgrade check"), [])
+    assert(server.upgrade_asker() == h, "a player's upgrade check didn't keep who asked")
+    _ = server.take_upgrade()
+    server.run_command(player, String("restart"), [])
+    assert(server.restart_asker() == h, "a player's restart didn't keep who asked")
+    _ = server.take_restart()
+    server.set_restarting(false)
+
+    let console = server.console_source()
+    server.run_command(console, String("update check"), [])
+    assert(server.update_asker() == 0, "the console's update check was taken for a player's")
+    _ = server.take_update()
+    server.run_command(console, String("upgrade check"), [])
+    assert(server.upgrade_asker() == 0, "the console's upgrade check was taken for a player's")
+    _ = server.take_upgrade()
+
+    let before = server.connections[slot]!.value!.carried.captured.len()
+    server.tell_asker(0, String("for the log alone"))
+    server.tell_asker(h + 1, String("for someone else"))
+    assert(server.connections[slot]!.value!.carried.captured.len() == before, "a line that wasn't theirs reached the player")
+    server.tell_asker(h, String("You're on the newest build"))
+    let captured = server.connections[slot]!.value!.carried.captured.copy()
+    assert(captured.len() == before + 1, "the player who asked wasn't told")
+    var reader = Reader.new(captured[before].copy())
+    assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
+    assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("You're on the newest build"))
+
+    // One who's no longer an owner isn't told.
+    var demoted = server.take_conn(slot)!
+    demoted.player.level = 0
+    server.put_conn(slot, demoted)
+    server.tell_asker(h, String("not for a player"))
+    assert(server.connections[slot]!.value!.carried.captured.len() == before + 1, "a player who isn't an owner was told")
 }
 
 @test

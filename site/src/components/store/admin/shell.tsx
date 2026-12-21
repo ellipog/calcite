@@ -131,6 +131,8 @@ export function AdminShell({ children }: { children: ReactNode }) {
 		[ADMIN, d.admin.reviews, pending && <small>{pending.length}</small>],
 		[`${ADMIN}/webhooks`, d.admin.webhooks, null],
 		[`${ADMIN}/featured`, d.admin.featured, null],
+		[`${ADMIN}/verified`, d.admin.verified, null],
+		[`${ADMIN}/mcp`, d.admin.mcp, null],
 	];
 
 	return (

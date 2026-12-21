@@ -124,7 +124,7 @@ import world.post_process.{post_process}
 import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
 import world.push_ups.{PushUps}
-import world.random_ticks.{BlockRandom, RandomTicks, TickPlace}
+import world.random_ticks.{BlockRandom, RandomTicks, TickPlace, lava_idle}
 import server.terrain_loan.{BlockChange, TerrainLoan}
 import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{container_id_matches, container_signal_of, slots_signal}
@@ -2293,10 +2293,34 @@ pub struct DeferredWeatherHit {
     pub next_roll: i32
 }
 
-fn weather_block_supported(f: Facts, block: u32) -> bool {
-    if f.block_callbacks(block) != 0 { return false }
+impl DeferredWeatherHit {
+    /// For the weather audit, the random tick class of the block the worker stopped at, with
+    /// `+fluid` where its fluid ticks at random but the block isn't a liquid (CAL-2580).
+    pub fn class_name(self, f: Facts) -> String {
+        let class = f.random_tick_class(f.block(self.state))
+        if f.flags(self.state) & FLUID_RANDOMLY_TICKING != 0 and class != "LiquidBlock" { return "{class}+fluid" }
+        return class
+    }
+}
+
+// What a weather worker does with a random tick hit on a block, looked up once a wave
+// (`weather_hit_runs`): runs it, stops its chunk there for the level, or runs it only where
+// `RandomTicks.block_idle` finds it changes nothing (CAL-2580), and for a block whose check reads
+// the light, only where the worker has the chunk's light. Without it a worker reads the sky's 15
+// and no block light, where the level may read a flat world's layers, which a worker doesn't
+// have.
+const WEATHER_HIT_UNKNOWN: u8 = 0u8
+const WEATHER_HIT_RUNS: u8 = 1u8
+const WEATHER_HIT_STOPS: u8 = 2u8
+const WEATHER_HIT_IF_IDLE: u8 = 3u8
+const WEATHER_HIT_IF_IDLE_LIT: u8 = 4u8
+
+fn weather_hit_kind(f: Facts, ticks: RandomTicks, block: u32) -> u8 {
+    if f.block_callbacks(block) != 0 { return WEATHER_HIT_STOPS }
     let class = f.random_tick_class(block)
-    return class == "BlockBehaviour" or class == "SpreadingSnowyBlock"
+    if class == "BlockBehaviour" or class == "SpreadingSnowyBlock" { return WEATHER_HIT_RUNS }
+    if not ticks.checks_idle(block) { return WEATHER_HIT_STOPS }
+    return if ticks.idle_reads_light(block) { WEATHER_HIT_IF_IDLE_LIT } else { WEATHER_HIT_IF_IDLE }
 }
 
 @test
@@ -2450,9 +2474,22 @@ fn weather_loan_looks_up_blocks_again_each_wave() {
     let level = Level.new(0, 0)
     var worker = Level.new(0, 0)
     worker.weather_hit_blocks.push(1u8)
+    worker.weather_idle_hits = 3
     // A plugin can give a block callbacks between waves.
     level.start_weather_loan(mut worker, Shared(Owners.whole(1)), TerrainLoan.new(0, 1), TapedRandom.new(0))
     assert(worker.weather_hit_blocks.is_empty())
+    // The audit counts each wave's idle hits on their own.
+    assert(worker.weather_idle_hits == 0)
+}
+
+@test
+fn undone_weather_chunk_takes_back_its_idle_hits() {
+    var worker = Level.new(0, 0)
+    worker.weather_idle_hits = 2
+    worker.begin_weather_chunk(TapedRandom.new(0))
+    worker.weather_idle_hits = 5
+    worker.undo_weather_chunk()
+    assert(worker.weather_idle_hits == 2)
 }
 
 @test
@@ -3173,9 +3210,14 @@ pub struct Level {
     trial_undo: List<(BlockPos, u32)> = List<(BlockPos, u32)>()
     trial_mark: (usize, usize) = (0, 0)
     trial_slots: [i64; 12] = [0i64; 12]
-    // By block, whether a weather worker runs its random tick itself: 0 not looked up yet, 1 yes,
-    // 2 no (CAL-2561).
+    // By block, whether a weather worker runs its random tick itself, a `WEATHER_HIT_` kind
+    // (CAL-2561, CAL-2580).
     weather_hit_blocks: List<u8> = List<u8>()
+    /// For the weather audit, the hits a weather worker ran this wave because they change
+    /// nothing, `weather_hit_runs`, in the chunks it kept (CAL-2580), and their count as the
+    /// trial's current chunk began.
+    pub weather_idle_hits: usize = 0
+    weather_idle_mark: usize = 0
     weather_full_revision: u64 = 0
     weather_config_revision: u64 = 0
     weather_chunk_revisions: OpenHashMap<i64, u64>? = none
@@ -4800,6 +4842,11 @@ impl Level {
         worker.place.darken = self.place.darken
         worker.place.raining = self.place.raining
         worker.place.max_snow = self.place.max_snow
+        // What `lava_idle` and vines' `block_idle` read (CAL-2580).
+        worker.place.fire_radius = self.place.fire_radius
+        worker.place.unspectating = self.place.unspectating.copy()
+        worker.spread_vines = self.spread_vines
+        worker.weather_idle_hits = 0
         worker.env = self.env.copy()
         worker.asked_chunks.clear()
         worker.set_random(random)
@@ -4809,17 +4856,36 @@ impl Level {
         worker.weather_hit_blocks.clear()
     }
 
-    // Whether this weather worker runs the random tick of `state` itself; the rest stop its chunk
-    // for the level to finish (CAL-2455). Each block is looked up once a wave.
-    fn weather_hit_supported(mut self, f: Facts, state: u32, flags: u32) -> bool {
-        if flags & FLUID_RANDOMLY_TICKING != 0 { return false }
-        let block = f.block(state)
+    // Whether this weather worker runs the random tick hit on `state` at x, y, z itself; the rest
+    // stop its chunk for the level to finish (CAL-2455). Each block's class is looked up once a
+    // wave. A hit whose tick changes something only at times runs here where it changes nothing,
+    // as `block_idle` and `lava_idle` find, reading without asking for chunks and on a random put
+    // back after, so the tick draws and reads here as on the level (CAL-2580).
+    fn weather_hit_runs(mut self, ticks: RandomTicks, e: Env, state: u32, flags: u32, x: i32, y: i32, z: i32) -> bool {
+        let block = e.facts.block(state)
         let i = usize(block)
-        while self.weather_hit_blocks.len() <= i { self.weather_hit_blocks.push(0u8) }
-        if self.weather_hit_blocks[i] == 0u8 {
-            self.weather_hit_blocks[i] = if weather_block_supported(f, block) { 1u8 } else { 2u8 }
+        while self.weather_hit_blocks.len() <= i { self.weather_hit_blocks.push(WEATHER_HIT_UNKNOWN) }
+        if self.weather_hit_blocks[i] == WEATHER_HIT_UNKNOWN {
+            self.weather_hit_blocks[i] = weather_hit_kind(e.facts, ticks, block)
         }
-        return self.weather_hit_blocks[i] == 1u8
+        let kind = self.weather_hit_blocks[i]
+        if kind == WEATHER_HIT_STOPS { return false }
+        let fluid = flags & FLUID_RANDOMLY_TICKING != 0
+        if fluid and not lava_idle(self, x, y, z) { return false }
+        if kind == WEATHER_HIT_RUNS or flags & RANDOMLY_TICKING == 0 {
+            if fluid { self.weather_idle_hits += 1 }
+            return true
+        }
+        if kind == WEATHER_HIT_IF_IDLE_LIT and not self.light_data.contains(ChunkPos { x: x >> 4, z: z >> 4 }.pack()) { return false }
+        if self.random_slot.is_empty() { return false }
+        let seed = self.random_slot[0].raw_seed_if_untaped() else return false
+        let peeking = self.peeking
+        self.peeking = true
+        let idle = ticks.block_idle(e, mut self, state, x, y, z)
+        self.peeking = peeking
+        self.random_slot[0].set_raw_seed_untaped(seed)
+        if idle { self.weather_idle_hits += 1 }
+        return idle
     }
 
     /// Starts a chunk of a weather trial on its own random, `random`. If the chunk fails, what it
@@ -4830,6 +4896,7 @@ impl Level {
         self.trial_undo.clear()
         self.trial_mark = (self.asked_chunks.pending(), self.lines.len())
         self.trial_slots = self.asked_chunks.slots()
+        self.weather_idle_mark = self.weather_idle_hits
     }
 
     /// Keeps what the chunk begun last changed.
@@ -4857,6 +4924,7 @@ impl Level {
         self.asked_chunks.keep(reads)
         self.asked_chunks.restore_slots(self.trial_slots)
         self.lines.truncate(lines)
+        self.weather_idle_hits = self.weather_idle_mark
         self.reported.clear()
         while let _ = self.queue.pop() {}
         self.dropped.clear()
@@ -11716,7 +11784,7 @@ impl Level {
             }
             if let t = ticks {
                 if let shared = env {
-                    if self.terrain_trial != none and not self.weather_hit_supported(shared.value.facts, state, flags) {
+                    if self.terrain_trial != none and not self.weather_hit_runs(t, shared.value, state, flags, wx, wy, wz) {
                         deferred = some(DeferredWeatherHit { pos: BlockPos { x: wx, y: wy, z: wz }, state: state, draw: next_rv, next_section: next_sec, next_roll: next_roll })
                         return (next_sec, next_roll, true, false)
                     }
@@ -15210,6 +15278,10 @@ impl Level {
         self.block_events_later.clear()
     }
 
+    pub fn has_block_event(self) -> bool {
+        return self.block_events_head < self.block_events.len()
+    }
+
     /// Runs the next waiting block event, deferring non-ticking ones to `finish_block_events`
     /// (CAL-1421).
     pub fn step_block_event(mut self) -> bool {
@@ -15230,7 +15302,7 @@ impl Level {
             return false
         }
         let Env { facts: f, .. } = shared.value
-        if self.block_events_head >= self.block_events.len() {
+        if not self.has_block_event() {
             self.block_events.clear()
             self.block_events_head = 0
             return false
@@ -22330,19 +22402,10 @@ impl Level {
     /// region files to the disk, and waits till they have, as `saveAllChunks(true)` ends with
     /// `synchronize(true).join()` (CAL-1130, CAL-1418).
     pub fn sync_saves(mut self) {
-        if let held = self.jobs.take() {
-            var jobs = held
-            jobs.sync()
-            self.jobs = some(jobs)
-        }
-        if let held = self.poi_jobs.take() {
-            var jobs = held
-            jobs.sync()
-            self.poi_jobs = some(jobs)
-        }
+        _ = self.sync_saves_checked()
     }
 
-    pub fn sync_for_world_unload(mut self) -> bool {
+    pub fn sync_saves_checked(mut self) -> bool {
         var durable = true
         if let held = self.jobs.take() {
             var jobs = held

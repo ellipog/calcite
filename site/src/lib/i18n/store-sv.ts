@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_SV: StoreDict = {
 	meta: { title: 'Pluginbutik', description: 'Pluginer och porterade moddar för Calcite-servrar.' },
 	tabs: { plugins: 'Pluginer', ports: 'Porterade moddar', label: 'Delar av katalogen' },
-	creators: { empty: 'Inga utvecklare har publicerat något ännu', noProjects: 'Inga publicerade pluginer ännu', title: 'Utvecklare', project: '1 projekt', projects: '{n} projekt', downloads: 'Nedladdningar', website: 'Webbplats', discord: 'Discord', x: 'X', unnamed: 'Utvecklare' },
+	creators: { empty: 'Inga utvecklare har publicerat något ännu', noProjects: 'Inga publicerade pluginer ännu', title: 'Utvecklare', project: '1 projekt', projects: '{n} projekt', downloads: 'Nedladdningar', website: 'Webbplats', discord: 'Discord', x: 'X', unnamed: 'Utvecklare', verified: 'Verifierad', verify: 'Verifiera', unverify: 'Ta bort verifiering' },
 	search: { label: 'Sök', plugins: 'Sök efter pluginer', ports: 'Sök efter porterade moddar', one: '{n} träff', many: '{n} träffar' },
 	featured: {
 		plugins: 'Utvalda pluginer',
@@ -162,6 +162,12 @@ export const STORE_SV: StoreDict = {
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
 		mediaReview: 'Media som väntar på granskning',
+		mcp: 'MCP',
+		adminKeys: 'Adminnycklar',
+		expires: 'Går ut',
+		verified: 'Verifierade utvecklare',
+		noVerified: 'Inga verifierade utvecklare',
+		unverified: 'Verifiering borttagen',
 		noMedia: 'Inga media väntar på granskning',
 		title: 'Butiksadministration',
 		nav: 'Butiksadministration',

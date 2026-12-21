@@ -1529,15 +1529,20 @@ pub enum UpdateMsg {
     Rollback
     RememberStaged { tag: String, commit: String }
     SetLocale(Locale)
+    /// Sent just before the message a player asked for from chat, with `plugin_player`'s handle
+    /// for them: what that message logs comes back as `PluginLog` for them, so they're told too.
+    ReplyTo(u64)
     Stop
 }
 
 /// Events sent back from the background `Updater` worker to the server main loop.
 pub enum UpdateEvent {
     Log(Level, String)
+    /// A line for the console that the player whose handle it carries is told as well, as they
+    /// asked for what it's about.
     PluginLog(Level, String, u64)
-    ReadyHotRestart { tag: String, commit: String, auto: bool }
-    ReadyColdPluginUpdate { tag: String, commit: String, with_binary: bool }
+    ReadyHotRestart { tag: String, commit: String, auto: bool, client: u64 }
+    ReadyColdPluginUpdate { tag: String, commit: String, with_binary: bool, client: u64 }
     ReadyColdUpgrade { target_version: String, tag: String, reason: String }
 }
 
@@ -1874,7 +1879,7 @@ impl UpdaterWorker {
         if self.apply_plugins(blobs, with_binary, new_only: new_only) {
             let tag = if with_binary { self.staged_tag.copy() } else if self.setup.current_tag.is_empty() { String("plugins") } else { self.setup.current_tag.copy() }
             let commit = if with_binary { self.staged_commit.copy() } else { self.setup.current_commit.copy() }
-            self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: tag, commit: commit, with_binary: with_binary })
+            self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: tag, commit: commit, with_binary: with_binary, client: self.plugin_client })
         }
     }
 
@@ -1997,7 +2002,7 @@ impl UpdaterWorker {
                 if not blobs.files.is_empty() {
                     self.apply_plugins_only(blobs)
                 } else if not auto {
-                    self.out.send(UpdateEvent.ReadyHotRestart { tag: line.tag, commit: line.commit, auto: false })
+                    self.out.send(UpdateEvent.ReadyHotRestart { tag: line.tag, commit: line.commit, auto: false, client: self.plugin_client })
                 }
                 return
             }
@@ -2033,9 +2038,9 @@ impl UpdaterWorker {
                 self.log(Level.Info, updater_staged(loc, chosen_tag.copy(), swapped.prev.copy()))
                 self.log_library(chosen_tag.copy(), swapped.library, swapped.unsettled.copy())
                 if plugins {
-                    self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: chosen_tag, commit: chosen_commit, with_binary: true })
+                    self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: chosen_tag, commit: chosen_commit, with_binary: true, client: self.plugin_client })
                 } else {
-                    self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto })
+                    self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto, client: if auto { 0u64 } else { self.plugin_client } })
                 }
             },
             err(e) => self.log(Level.Error, updater_update_failed(loc, e)),
@@ -2245,9 +2250,9 @@ impl UpdaterWorker {
             self.log(Level.Info, updater_plugins_rollback_restart(loc))
         }
         if plugins_only {
-            self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: String("previous"), commit: String(), with_binary: false })
+            self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: String("previous"), commit: String(), with_binary: false, client: self.plugin_client })
         } else {
-            self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
+            self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false, client: self.plugin_client })
         }
     }
 
@@ -2312,22 +2317,48 @@ impl Task for UpdaterWorker {
             }
             let m = msg else continue
             match m {
-                UpdateMsg.Stop => return,
-                UpdateMsg.SetLocale(loc) => me.setup.locale = loc,
-                UpdateMsg.CheckUpdate => me.handle_check_update(false),
-                UpdateMsg.CheckUpgrade => me.handle_check_upgrade(),
-                UpdateMsg.SearchPlugins(query, client) => {
+                // The message it's for was sent with it, so it's there now, and no auto tick
+                // comes between: only what that message logs goes to the player who asked.
+                UpdateMsg.ReplyTo(client) => {
+                    let asked = me.inbox.wait() else return
                     me.plugin_client = client
-                    if let err(e) = me.search_plugins(query) { me.log(Level.Error, e) }
+                    let go_on = me.serve(asked)
                     me.plugin_client = 0
+                    if not go_on {
+                        return
+                    }
                 },
-                UpdateMsg.RememberStaged { tag, commit } => {
-                    me.staged_tag = tag
-                    me.staged_commit = commit
+                other => {
+                    if not me.serve(other) {
+                        return
+                    }
                 },
-                _ => me.change(m, false),
             }
         }
+    }
+}
+
+impl UpdaterWorker {
+    // Does what `m` asks; false where it's `Stop`.
+    fn serve(mut self, m: own UpdateMsg) -> bool {
+        match m {
+            UpdateMsg.Stop => return false,
+            UpdateMsg.SetLocale(loc) => self.setup.locale = loc,
+            UpdateMsg.CheckUpdate => self.handle_check_update(false),
+            UpdateMsg.CheckUpgrade => self.handle_check_upgrade(),
+            UpdateMsg.SearchPlugins(query, client) => {
+                self.plugin_client = client
+                if let err(e) = self.search_plugins(query) { self.log(Level.Error, e) }
+                self.plugin_client = 0
+            },
+            UpdateMsg.RememberStaged { tag, commit } => {
+                self.staged_tag = tag
+                self.staged_commit = commit
+            },
+            UpdateMsg.ReplyTo(_) => {},
+            _ => self.change(m, false),
+        }
+        return true
     }
 }
 

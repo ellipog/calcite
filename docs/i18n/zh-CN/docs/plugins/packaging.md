@@ -13,7 +13,7 @@ description: 用 Calx 原生库及其清单创建、检查和安装 .calcite 压
 
 用 `update_project` 修改条目名称、摘要、Markdown 描述、分类、标签、链接和各语言译文（`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv`）。`delete_project` 只能删除私有草稿，不能删除已发布的版本。用 `list_releases`、`get_release` 和 `list_events` 查看审核状态与反馈。只有商店管理员可以批准或发布版本。
 
-首个版本获批后，用 `list_media` 查看媒体的摘要值和审核状态。用 `upload_media` 提交 `icon` 图标、`gallery` 图片或 `trailer` 视频，提供一个可直接访问、不重定向的公开 HTTPS `url`，或提供 `base64` 字符串。图片需要 `alt` 文本。媒体仍须审核。新图标或视频获批后会替换旧文件。更换图库图片时先上传新图，再用 `delete_media` 删除旧图；图库已满时先删除一张。用 `order_media` 按摘要值调整图片顺序，用 `focus_media` 设置横幅裁剪位置。
+首个版本获批后，用 `list_media` 查看媒体的摘要值和审核状态。用 `upload_media` 提交 `icon` 图标、`gallery` 图片或 `trailer` 视频，提供一个可直接访问、不重定向的公开 HTTPS `url`，或提供 `base64` 字符串。图片需要 `alt` 文本。媒体仍须审核，除非商店管理员已认证你的账号：已认证账号上传的版本和媒体会直接获批并发布。以 PNG 提交的像素画会按整数倍放大，保持清晰。新图标或视频获批后会替换旧文件。更换图库图片时先上传新图，再用 `delete_media` 删除旧图；图库已满时先删除一张。用 `order_media` 按摘要值调整图片顺序，用 `focus_media` 设置横幅裁剪位置。
 
 在 `plugins/` 之外新建一个目录，放入已为 Linux x86-64 编译好的 Calx 插件（`libhello.so`）和对应的 UTF-8 清单 `plugin.toml`。下面是示例清单。打包自己的插件时，请保留原有的 ID、版本、API 版本、依赖项和能力声明。
 

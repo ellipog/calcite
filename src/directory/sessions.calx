@@ -84,6 +84,29 @@ pub struct CreatorKey {
     pub created: i64
 }
 
+/// How long an admin MCP key lasts, in seconds: 30 days from when it was issued.
+pub const ADMIN_KEY_SECONDS: i64 = 2592000
+/// The most admin MCP keys one admin holds at once.
+pub const ADMIN_KEYS_MAX: i64 = 3
+
+/// An admin's MCP key, without its token, which is shown once.
+pub struct AdminKey {
+    pub id: String
+    pub created: i64
+    pub expires: i64
+}
+
+/// A publisher an admin verified: their uploads are approved and published without review.
+pub struct VerifiedCreator {
+    pub account: Account
+    pub by: Account
+    pub at: i64
+}
+
+fn account_values(account: Account) -> List<Value> {
+    return [Value.Text(account.provider.copy()), Value.Text(account.account.copy())]
+}
+
 impl ServiceDb {
     /// The database at `path`, made if nothing is there.
     pub fn open(path: String) -> ServiceDb ! SqliteError {
@@ -144,6 +167,23 @@ impl ServiceDb {
                 login TEXT NOT NULL,
                 PRIMARY KEY (provider, account)
             );
+            CREATE TABLE IF NOT EXISTS verified_creators (
+                provider TEXT NOT NULL,
+                account TEXT NOT NULL,
+                by_provider TEXT NOT NULL,
+                by_account TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                PRIMARY KEY (provider, account)
+            );
+            CREATE TABLE IF NOT EXISTS admin_keys (
+                id TEXT PRIMARY KEY NOT NULL,
+                digest TEXT UNIQUE NOT NULL,
+                provider TEXT NOT NULL,
+                account TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                expires INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS admin_keys_by_account ON admin_keys (provider, account);
             "#) {
             if let err(_) = db.close() {}
             fail e
@@ -298,6 +338,88 @@ impl ServiceDb {
         return none
     }
 
+    /// A new admin MCP key for `account`, which the caller checked is an admin, and its token,
+    /// shown once: none when it holds `ADMIN_KEYS_MAX` unexpired keys already. Expired keys
+    /// go first.
+    pub fn issue_admin_key(self, account: Account, now: i64) -> (AdminKey, String)? ! SqliteError {
+        _ = try self.db.execute("DELETE FROM admin_keys WHERE expires <= ?", [Value.Int(now)])
+        let id = random_token()
+        let token = "admin_{random_token()}"
+        let expires = now + ADMIN_KEY_SECONDS
+        var values = [Value.Text(id.copy()), Value.Text(hashed(token.copy()))].to_list()
+        values.extend(account_values(account.copy()))
+        values.extend([Value.Int(now), Value.Int(expires)].to_list())
+        values.extend(account_values(account))
+        values.push(Value.Int(ADMIN_KEYS_MAX))
+        let added = try self.db.execute(#"
+            INSERT INTO admin_keys (id,digest,provider,account,created,expires)
+            SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM admin_keys WHERE provider=? AND account=?) < ?
+            "#, values)
+        return if added == 1 { some((AdminKey { id: id, created: now, expires: expires }, token)) } else { none }
+    }
+
+    /// `account`'s unexpired admin MCP keys, oldest first.
+    pub fn admin_keys(self, account: Account, now: i64) -> List<AdminKey> ! SqliteError {
+        var values = account_values(account)
+        values.push(Value.Int(now))
+        var keys: List<AdminKey> = []
+        for row in try self.db.query("SELECT id,created,expires FROM admin_keys WHERE provider=? AND account=? AND expires>? ORDER BY created,id", values) {
+            if let (Value.Text(id), Value.Int(at), Value.Int(until)) = (row[0].copy(), row[1].copy(), row[2].copy()) {
+                keys.push(AdminKey { id: id, created: at, expires: until })
+            }
+        }
+        return keys
+    }
+
+    pub fn revoke_admin_key(self, account: Account, id: String) -> bool ! SqliteError {
+        var values = [Value.Text(id.copy())].to_list()
+        values.extend(account_values(account))
+        return (try self.db.execute("DELETE FROM admin_keys WHERE id=? AND provider=? AND account=?", values)) == 1
+    }
+
+    /// The account an unexpired admin MCP key belongs to, and the key's ID. The caller still
+    /// checks the account is an admin on each call, so removing it from the admins ends its keys.
+    pub fn admin_account(self, token: String, now: i64) -> (Account, String)? ! SqliteError {
+        if token.len() != 49 or not token.starts_with("admin_") { return none }
+        let row = try self.db.query_one("SELECT provider,account,id FROM admin_keys WHERE digest=? AND expires>?",
+            [Value.Text(hashed(token)), Value.Int(now)]) else return none
+        if let (Value.Text(provider), Value.Text(account), Value.Text(id)) = (row[0].copy(), row[1].copy(), row[2].copy()) {
+            return some((Account { provider: provider, account: account }, id))
+        }
+        return none
+    }
+
+    /// Whether an admin verified `account`.
+    pub fn is_verified(self, account: Account) -> bool ! SqliteError {
+        return (try self.db.query_one("SELECT 1 FROM verified_creators WHERE provider=? AND account=?", account_values(account))) != none
+    }
+
+    /// Verifies `account` on `by`'s say at `now`, or ends its verification: whether that
+    /// changed anything.
+    pub fn set_verified(self, account: Account, verified: bool, by: Account, now: i64) -> bool ! SqliteError {
+        if not verified {
+            return (try self.db.execute("DELETE FROM verified_creators WHERE provider=? AND account=?", account_values(account))) == 1
+        }
+        var values = account_values(account)
+        values.extend(account_values(by))
+        values.push(Value.Int(now))
+        return (try self.db.execute(#"
+            INSERT INTO verified_creators (provider,account,by_provider,by_account,at) VALUES (?,?,?,?,?)
+            ON CONFLICT(provider,account) DO NOTHING
+            "#, values)) == 1
+    }
+
+    /// Every verified publisher, most recently verified first.
+    pub fn verified_creators(self) -> List<VerifiedCreator> ! SqliteError {
+        var out: List<VerifiedCreator> = []
+        for row in try self.db.query("SELECT provider,account,by_provider,by_account,at FROM verified_creators ORDER BY at DESC,provider,account") {
+            if let (Value.Text(p), Value.Text(a), Value.Text(bp), Value.Text(ba), Value.Int(at)) = (row[0].copy(), row[1].copy(), row[2].copy(), row[3].copy(), row[4].copy()) {
+                out.push(VerifiedCreator { account: Account { provider: p, account: a }, by: Account { provider: bp, account: ba }, at: at })
+            }
+        }
+        return out
+    }
+
     /// Ends every session and revokes every creator key for `account`, as when an admin bans it.
     pub fn end_sessions_of(self, account: Account) ! SqliteError {
         try self.db.begin()
@@ -312,6 +434,7 @@ impl ServiceDb {
         let identity: List<Value> = [Value.Text(account.provider.copy()), Value.Text(account.account.copy())]
         _ = try self.db.execute("DELETE FROM sessions WHERE provider = ? AND account = ?", identity)
         _ = try self.db.execute("DELETE FROM creator_keys WHERE provider = ? AND account = ?", identity)
+        _ = try self.db.execute("DELETE FROM admin_keys WHERE provider = ? AND account = ?", identity)
     }
 
     /// The latest persisted time at which the CI token sweep could drop an ID.
