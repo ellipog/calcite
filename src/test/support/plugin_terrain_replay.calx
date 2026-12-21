@@ -47,6 +47,7 @@ import world.chunk.{BlockStates, Chunk, Section, WORLD_SURFACE}
 import world.flat.{FlatWorld}
 import world.light.{LightStates}
 import world.pos.{BlockPos, ChunkPos}
+import world.states.{StateCodec}
 import worldgen.flat_gen.{FlatGen}
 import worldgen.density.{DensitySource, Functions}
 import worldgen.generator.{StartOutput, TerrainRegistries, GenSetup, Job, Made, TerrainHook, TerrainProvider, TerrainResult, Worker, setup_data}
@@ -463,7 +464,7 @@ struct Replayed {
 // Process each arrival before reading the next input, as Network.given does. With `lookups`, the
 // generator looks up the noise biomes ahead of each chunk it makes, as a command might, which
 // takes no chunk's terrain record (CAL-1696).
-fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<String>?, asks: List<ChunkPos>, lookups: bool = false, owned: u32 = 0) -> Replayed {
+fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<String>?, asks: List<ChunkPos>, lookups: bool = false, owned: u32 = 0, carvers: bool = false) -> Replayed {
     var link = match Link.replay(log.copy()) {
         ok(l) => l,
         err(e) => panic("the log doesn't replay: {e}"),
@@ -474,7 +475,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
     level.ground(flat.take_chunk()!)
     level.open(none, world.ctx.copy(), some(world.setup.copy()))
     level.light_as_recorded()
-    if let selected = ids { level.replay_terrain(selected.copy(), owned) }
+    if let selected = ids { level.replay_terrain(selected.copy(), owned, carvers) }
     for p in asks { level.load_now(p) }
     let sections = usize.wrap(world.setup.height / 16)
     var ticks = 0u64
@@ -627,7 +628,7 @@ fn load(ctx: u64) -> i32 {
     var claim = 0u64
     var seed = 0i64
     if abi.worldgen_raw_seed(ctx, mut seed) != STATUS_WRONG_SCOPE { return -1 }
-    return abi.worldgen_claim(ctx, "*", 1, 0, 463, mut claim)
+    return abi.worldgen_claim(ctx, "*", 1, 0, 975, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
@@ -639,6 +640,11 @@ fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
     if abi.worldgen_raw_seed(ctx, mut raw) != 0 or raw != -173 { return -1 }
     if op == 1 { return abi.invocation_output(ctx, BlockPos { x: 64, y: 100, z: 64 }.encode()) }
     if op == 2 { return abi.invocation_output(ctx, BlockPos { x: 456, y: 80, z: -321 }.encode()) }
+    if op == 5 {
+        // One asked for has its name in the input, a tag's its first.
+        let found = input.windows(16).any(|w| w == "minecraft:desert".to_bytes())
+        return if found { abi.invocation_output(ctx, BlockPos { x: 654, y: 70, z: -987 }.encode()) } else { 0 }
+    }
     var stage = List<u8>()
     if abi.worldgen_stage(ctx, mut stage) != 40 { return -1 }
     var derived = 0u64
@@ -1731,6 +1737,14 @@ fn generation_commands(world: World, dir: String, builds: Builds, wasm: String?)
     let synchronous = server.rcon_reply()
     assert(synchronous.contains("456") and synchronous.contains("-321"), "{kind}: synchronous /locate missed the provider: {synchronous}")
     _ = server.take_logs()
+    server.rcon("locate biome minecraft:desert")
+    let biome = server.rcon_reply()
+    assert(biome.contains("654") and biome.contains("-987"), "{kind}: /locate biome missed the provider: {biome}")
+    _ = server.take_logs()
+    server.rcon("locate biome minecraft:plains")
+    let no_biome = server.rcon_reply()
+    assert(no_biome.contains("minecraft:plains") and not no_biome.contains("654"), "{kind}: /locate biome found one the provider hasn't got: {no_biome}")
+    _ = server.take_logs()
     server.rcon("pregen silent")
     _ = server.take_logs()
     server.rcon("pregen center 8 8")
@@ -1779,6 +1793,10 @@ fn generation_commands(world: World, dir: String, builds: Builds, wasm: String?)
         assert(replay.replay_step(), "{kind}: missing scoreboard command")
         _ = replay.take_logs()
         assert(replay.replay_step() and replay.rcon_reply() == synchronous, "{kind}: replay did not use the synchronous /locate answer")
+        _ = replay.take_logs()
+        assert(replay.replay_step() and replay.rcon_reply() == biome, "{kind}: replay did not use the /locate biome answer")
+        _ = replay.take_logs()
+        assert(replay.replay_step() and replay.rcon_reply() == no_biome, "{kind}: replay found a biome the recording didn't")
         _ = replay.take_logs()
         let report = replay.replay_all()
         assert(report.same(), "{kind}: command replay at {workers} workers diverged: {report.to_string()}")
@@ -2987,7 +3005,7 @@ fn exercise_slow_open(world: World, dir: String, builds: Builds, wasm: String?) 
 }
 
 fn stage_sources() -> List<(str, String)> {
-    return [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH)), ("ridge_lifecycle", String(LIFECYCLE)), ("ridge_density", density_source(false)), ("ridge_density_legacy", density_source(true)), ("ridge_worker_cache", String(WORKER_CACHE))]
+    return [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH)), ("ridge_lifecycle", String(LIFECYCLE)), ("ridge_density", density_source(false)), ("ridge_density_legacy", density_source(true)), ("ridge_worker_cache", String(WORKER_CACHE)), ("ridge_calls", calls_source(true))]
 }
 
 fn lifecycle_sources() -> List<(str, String)> {
@@ -3139,6 +3157,7 @@ pub fn run_replay_stages_wasm() {
             for (pos, chunk) in native_cache { same(chunk, wasm_cache[pos], "native and WASM worker cache") }
             live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))
             pass_through_chunks(make_world_only(), dir, builds, some(wasm.copy()))
+            exercise_calls(dir, builds, some(wasm.copy()))
             for legacy in [false, true] { density_chunks(make_world_only(), dir, builds, some(wasm.copy()), legacy) }
             generation_commands(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm.copy()))
@@ -3424,6 +3443,311 @@ fn exercise_owner(dir: String, builds: Builds) {
         assert(nothing == none, "a generator that has no structure search answered one")
         host.shutdown()
     }
+}
+
+// A whole generator of `example:world_0` that uses every generation call, each status checked,
+// and a wrap of `example:world_1` that checks vanilla's own answers against what vanilla makes.
+const CALLS: str = #"
+import calcite.abi
+import calcite.{BlockPos, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_STRUCTURE, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_WRONG_PHASE}
+import std.bytes.{i32_le, put_i32_le, put_u32_le, set_u32_le, u32_le}
+
+const TOP: i32 = 100
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    let made = abi.worldgen_generator(ctx, "example:world_0", 0, 3695, "1", [9, 8, 7], mut claim)
+    if made != 0 { return made }
+    return abi.worldgen_claim(ctx, "example:world_1", 0, 0, 38, mut claim)
+}
+
+fn at(all: List<u8>, x: usize, y: i32, z: usize) -> u32 {
+    let section = usize.wrap((y + 64) / 16)
+    return u32_le(all, section * 16648 + (usize.wrap((y + 64) & 15) * 256 + z * 16 + x) * 4)
+}
+
+fn put(all: mut List<u8>, x: usize, y: i32, z: usize, state: u32) {
+    let section = usize.wrap((y + 64) / 16)
+    set_u32_le(mut all, section * 16648 + (usize.wrap((y + 64) & 15) * 256 + z * 16 + x) * 4, state)
+}
+
+// `{v: value}` as unnamed NBT.
+fn record(value: i32) -> List<u8> {
+    let v = u32.wrap(value)
+    return [10, 3, 0, 1, 118, u8.wrap(v >> 24), u8.wrap(v >> 16), u8.wrap(v >> 8), u8.wrap(v), 0]
+}
+
+fn block(ctx: u64, x: i32, y: i32, z: i32) -> i32 {
+    var state = 0u32
+    let status = abi.worldgen_block_get(ctx, BlockPos { x: x, y: y, z: z }.encode(), mut state)
+    return if status < 0 { status } else { i32.wrap(state) }
+}
+
+fn checks(ctx: u64, target: u64, input: List<u8>, info: List<u8>) -> i32 {
+    var out = List<u8>()
+    let status = abi.provider_call_next(ctx, target, input, mut out)
+    if status < 0 { return status }
+    let cx = i32_le(info, 16)
+    let cz = i32_le(info, 20)
+    let stage = i32_le(info, 32)
+    var config = List<u8>()
+    if abi.worldgen_config(ctx, mut config) >= 0 { return -60 }
+    var all = List<u8>()
+    if abi.worldgen_sections_read(ctx, mut all) != 24 * 16648 { return -61 }
+    if stage == 1 {
+        for (qx, y, qz) in [(0i32, -60i32, 0i32), (3, 64, 1), (1, 200, 3)] {
+            var biome = 0u32
+            let at = BlockPos { x: cx * 16 + qx * 4, y: y, z: cz * 16 + qz * 4 }
+            if abi.worldgen_biome_at(ctx, at.encode(), mut biome) != 0 { return -62 }
+            let quart = usize.wrap((((y & 15) >> 2) * 4 + qz) * 4 + qx)
+            if u32_le(all, usize.wrap((y + 64) / 16) * 16648 + 16384 + quart * 4) != biome { return -63 }
+            var climate = List<u8>()
+            if abi.worldgen_climate(ctx, at.encode(), mut climate) != 48 { return -64 }
+        }
+    }
+    if stage == 2 {
+        var sea = 0i32
+        if abi.worldgen_sea_level(ctx, mut sea) != 0 or sea != 63 { return -65 }
+        for (x, z) in [(0usize, 0usize), (7, 9), (15, 15)] {
+            var column = List<u8>()
+            if abi.worldgen_column_read(ctx, cx * 16 + i32.wrap(x), cz * 16 + i32.wrap(z), mut column) != 384 * 4 { return -66 }
+            var surface = -64
+            var floor = -64
+            for y in -64..320 {
+                let state = at(all, x, y, z)
+                let given = u32_le(column, usize.wrap(y + 64) * 4)
+                // The generator's stone where a chunk may have an ore vein.
+                if (given == 0) != (state == 0) { return -67 }
+                if given != 0 { surface = y + 1 }
+                if given == 1 { floor = y + 1 }
+            }
+            var height = 0i32
+            if abi.worldgen_height_at(ctx, cx * 16 + i32.wrap(x), cz * 16 + i32.wrap(z), 0, mut height) != 0 or height != surface { return -68 }
+            if abi.worldgen_height_at(ctx, cx * 16 + i32.wrap(x), cz * 16 + i32.wrap(z), 2, mut height) != 0 or height != floor { return -69 }
+        }
+    }
+    if stage == 5 {
+        // Vanilla's features ran already.
+        if abi.worldgen_place_vanilla(ctx, 2) != STATUS_CONFLICT { return -70 }
+        // What vanilla placed is read, and a write over it stays.
+        if abi.worldgen_block_set(ctx, BlockPos { x: cx * 16 + 9, y: 300, z: cz * 16 + 9 }.encode(), 5, 2) != 0 { return -71 }
+        if block(ctx, cx * 16 + 9, 300, cz * 16 + 9) != 5 { return -72 }
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 4 { return -20 }
+    let op = u32_le(input, 0)
+    if op == 5 { return abi.invocation_output(ctx, BlockPos { x: 777, y: 90, z: -888 }.encode()) }
+    if op == 6 {
+        if input.len() != 24 { return -21 }
+        var height = List<u8>()
+        put_i32_le(mut height, TOP)
+        return abi.invocation_output(ctx, height)
+    }
+    if op != 0 { return -22 }
+    var info = List<u8>()
+    if abi.worldgen_stage(ctx, mut info) != 40 { return -23 }
+    if i32_le(info, 0) == 1 { return checks(ctx, target, input, info) }
+    let cx = i32_le(info, 16)
+    let cz = i32_le(info, 20)
+    let x0 = cx * 16
+    let z0 = cz * 16
+    let stage = i32_le(info, 32)
+    var config = List<u8>()
+    if abi.worldgen_config(ctx, mut config) != 3 or config[0] != 9 or config[2] != 7 { return -24 }
+    var kept = List<u8>()
+    if stage == 0 {
+        if abi.worldgen_data_write(ctx, "k", record(1)) != STATUS_WRONG_PHASE { return -25 }
+        if cx != 0 or cz != 0 { return 0 }
+        var outpost = 0u64
+        if abi.id_resolve(ctx, REGISTRY_STRUCTURE, "minecraft:pillager_outpost", mut outpost) != 0 { return -26 }
+        return abi.worldgen_start_structure(ctx, outpost, true)
+    }
+    if stage == 6 {
+        if abi.worldgen_data_read(ctx, cx, cz, "k", mut kept) != 10 or kept != record(cx * 1000 + cz) { return -27 }
+        return 0
+    }
+    var all = List<u8>()
+    if abi.worldgen_sections_read(ctx, mut all) != 24 * 16648 { return -28 }
+    if stage == 1 {
+        var plains = 0u64
+        if abi.id_resolve(ctx, REGISTRY_BIOME, "minecraft:plains", mut plains) != 0 { return -29 }
+        for section in 0..24usize {
+            for quart in 0..64usize { set_u32_le(mut all, section * 16648 + 16384 + quart * 4, u32.wrap(plains)) }
+        }
+        return abi.worldgen_sections_write(ctx, all)
+    }
+    var stone = 0u64
+    if abi.id_resolve(ctx, REGISTRY_BLOCK, "minecraft:stone", mut stone) != 0 { return -30 }
+    if stage == 2 {
+        for y in -64..TOP {
+            for z in 0..16usize {
+                for x in 0..16usize { put(mut all, x, y, z, 1) }
+            }
+        }
+        if abi.worldgen_sections_write(ctx, all) != 0 { return -31 }
+        if block(ctx, x0 + 3, TOP - 1, z0 + 3) != 1 or block(ctx, x0 + 3, TOP, z0 + 3) != 0 { return -32 }
+        if block(ctx, x0 + 16, 0, z0) != STATUS_OUT_OF_REGION { return -33 }
+        if abi.worldgen_block_set(ctx, BlockPos { x: x0, y: 0, z: z0 }.encode(), 1, 2) != STATUS_WRONG_PHASE { return -34 }
+        if abi.worldgen_schedule_tick(ctx, BlockPos { x: x0 + 4, y: 99, z: z0 + 4 }.encode(), stone, -1) != 0 { return -35 }
+        if abi.worldgen_schedule_tick(ctx, BlockPos { x: x0 + 16, y: 99, z: z0 + 4 }.encode(), stone, 0) != STATUS_OUT_OF_REGION { return -36 }
+        // Every worker that has the row shares the same bytes.
+        var name = List<u8>()
+        put_i32_le(mut name, cz >> 4)
+        var shared = List<u8>()
+        let had = abi.worldgen_cache_get(ctx, name, mut shared)
+        if had == STATUS_NOT_FOUND {
+            put_u32_le(mut shared, u32.wrap(cz >> 4) ^ 0xABCD)
+            if abi.worldgen_cache_put(ctx, name, shared) != 0 { return -37 }
+            shared.clear()
+            if abi.worldgen_cache_get(ctx, name, mut shared) != 4 { return -38 }
+        } else if had != 4 { return -39 }
+        if u32_le(shared, 0) != u32.wrap(cz >> 4) ^ 0xABCD { return -40 }
+        if abi.worldgen_data_read(ctx, cx, cz, "k", mut kept) != STATUS_NOT_FOUND { return -41 }
+        if abi.worldgen_data_write(ctx, "k", record(5)) != 0 { return -42 }
+        return abi.worldgen_data_write(ctx, "k", record(cx * 1000 + cz))
+    }
+    if stage == 3 {
+        if abi.worldgen_data_read(ctx, cx, cz, "k", mut kept) != 10 or kept != record(cx * 1000 + cz) { return -43 }
+        if at(all, 1, TOP - 1, 1) != 1 { return -44 }
+        put(mut all, 1, TOP - 1, 1, 2)
+        if abi.worldgen_place_vanilla(ctx, 1) != STATUS_WRONG_PHASE { return -45 }
+        return abi.worldgen_sections_write(ctx, all)
+    }
+    if stage == 11 {
+        if at(all, 1, TOP - 1, 1) != 2 { return -46 }
+        for y in TOP - 10..TOP { put(mut all, 8, y, 8, 0) }
+        return abi.worldgen_sections_write(ctx, all)
+    }
+    if stage != 5 { return -47 }
+    for (dx, dz) in [(0i32, 0i32), (1, 0), (-1, 1), (0, -1)] {
+        let bx = x0 + dx * 16
+        let bz = z0 + dz * 16
+        if block(ctx, bx + 8, TOP - 5, bz + 8) != 0 or block(ctx, bx + 1, TOP - 1, bz + 1) != 2 or block(ctx, bx, 0, bz) != 1 { return -48 }
+        if abi.worldgen_data_read(ctx, cx + dx, cz + dz, "k", mut kept) != 10 or kept != record((cx + dx) * 1000 + cz + dz) { return -49 }
+        var section = List<u8>()
+        if abi.worldgen_section_read_at(ctx, cx + dx, 0, cz + dz, mut section) != 16648 or u32_le(section, 0) != 1 { return -50 }
+    }
+    if block(ctx, x0 + 32, 0, z0) != STATUS_OUT_OF_REGION { return -51 }
+    // In the chunk east of it, and its own.
+    if abi.worldgen_block_set(ctx, BlockPos { x: x0 + 16 + 5, y: TOP, z: z0 + 5 }.encode(), 3, 2) != 0 { return -52 }
+    if abi.worldgen_block_set(ctx, BlockPos { x: x0 + 6, y: TOP, z: z0 + 6 }.encode(), 4, 2) != 0 { return -53 }
+    if block(ctx, x0 + 16 + 5, TOP, z0 + 5) != 3 or block(ctx, x0 + 6, TOP, z0 + 6) != 4 { return -54 }
+    if abi.worldgen_schedule_tick(ctx, BlockPos { x: x0 + 16 + 4, y: 98, z: z0 + 4 }.encode(), stone, 2) != 0 { return -55 }
+    var water = 0u64
+    if abi.id_resolve(ctx, REGISTRY_FLUID, "minecraft:water", mut water) != 0 { return -56 }
+    if abi.worldgen_schedule_tick(ctx, BlockPos { x: x0 + 2, y: 98, z: z0 + 2 }.encode(), water, 0) != 0 { return -57 }
+    if abi.worldgen_place_feature(ctx, "minecraft:no_such_feature", BlockPos { x: x0, y: TOP, z: z0 }.encode(), 1) != STATUS_NOT_FOUND { return -58 }
+    if cx == 8 and cz == 0 {
+        let laid = abi.worldgen_place_feature(ctx, "minecraft:pile_melon", BlockPos { x: x0 + 11, y: TOP, z: z0 + 11 }.encode(), 3)
+        if laid != 0 { return laid }
+        let built = abi.worldgen_place_template(ctx, "minecraft:igloo/top", BlockPos { x: x0 + 1, y: 200, z: z0 + 1 }.encode(), 0, 0, 1.0f32, 5, true)
+        if built != 0 { return built }
+    }
+    let pieces = abi.worldgen_place_vanilla(ctx, 1)
+    if pieces != 0 { return pieces }
+    return if abi.worldgen_place_vanilla(ctx, 1) == STATUS_CONFLICT { 0 } else { -59 }
+}
+"#
+
+fn blocks_of(chunk: Chunk, state: u32, from: i32, to: i32) -> i32 {
+    var n = 0
+    for y in from..to {
+        for z in 0..16 {
+            for x in 0..16 {
+                if chunk.block(x, y, z) == state { n += 1 }
+            }
+        }
+    }
+    return n
+}
+
+fn state_named(world: World, name: str) -> u32 {
+    let id = world.setup.blocks.id_named(name) else panic("no block {name}")
+    return StateCodec.new(world.setup.blocks).default_state(u32.wrap(id))
+}
+
+fn calls_host(world: World, dir: String, builds: Builds, wasm: String?, name: String, replays: bool) -> PluginHost {
+    if let w = wasm { return wasm_host(world, "{dir}/{name}", builds, w, "ridge_calls", replays, true) }
+    return open_host(world, dir, builds, "calls", name, [String("ridge")], 40, replays)
+}
+
+// With the names of the worlds the hosts of the WASM fixtures have.
+fn calls_source(wasm: bool) -> String {
+    let source = String(CALLS)
+    return if wasm { source.replace("example:world_0", "minecraft:overworld").replace("example:world_1", "example:moon") } else { source }
+}
+
+// The chunk at `p` as the `CALLS` generator makes it.
+fn called_chunk(world: World, rec: Recording, p: ChunkPos, what: String) {
+    let chunk = rec.chunks.find(key(p.x, p.z)) else panic("{what}: no chunk")
+    assert(chunk.block(0, -64, 0) == 1 and chunk.block(1, 99, 1) == 2 and chunk.block(8, 95, 8) == 0 and chunk.block(8, 89, 8) == 1, "{what}: terrain, surface or carvers missing")
+    assert(chunk.block(5, 100, 5) == 3, "{what}: nothing from the chunk west of it: {chunk.block(5, 100, 5)}")
+    assert(chunk.block(6, 100, 6) == 4, "{what}: its own block is {chunk.block(6, 100, 6)}")
+    let ticks = rec.scheduled.find(p.pack()) else panic("{what}: no ticks")
+    assert(ticks.blocks.len() == 2 and ticks.fluids.len() == 1, "{what}: {ticks.blocks.len()} block ticks and {ticks.fluids.len()} fluid ticks")
+    let (_, details) = rec.details[p.pack()]
+    assert(details.contains("calcite:generation_data"), "{what}: its record isn't with it: {details}")
+    if p.x == 8 {
+        assert(blocks_of(chunk, state_named(world, "minecraft:melon"), 100, 103) > 0, "{what}: no feature")
+        assert(blocks_of(chunk, state_named(world, "minecraft:snow_block"), 200, 206) > 20, "{what}: no template")
+    }
+    if p.x == 0 {
+        let starts = "{rec.starts[p.pack()]}"
+        assert(starts.contains("minecraft:pillager_outpost"), "{what}: no outpost started: {starts}")
+        // Its first piece stands on the height the plugin gave, not on vanilla's.
+        assert(starts.contains(",100,") or starts.contains(", 100, ") or starts.contains("99"), "{what}: the outpost isn't at the plugin's height: {starts}")
+    } else {
+        assert(not "{rec.starts[p.pack()]}".contains("minecraft:pillager_outpost"), "{what}: an outpost started too")
+    }
+}
+
+// The generation calls, on one worker and three, live and replayed (CAL-2663).
+fn exercise_calls(dir: String, builds: Builds, wasm: String? = none) {
+    var world = make_world_only()
+    world.setup.structures = true
+    let set = "calls"
+    let kind = if wasm == none { "native" } else { "wasm" }
+    if wasm == none { plugins("{dir}/{set}", [("ridge", calls_source(false))]) }
+    for workers in [1, 3] {
+        for d in [0usize, 1usize] {
+            let what = "{kind} generation calls of world {d} on {workers} workers"
+            var live = calls_host(world, dir, builds, wasm, "{set}-live-{d}-{workers}", false)
+            let hook = live.terrain_hook(d, 3, world.type_id, world.setup.seed, -64, 384)!
+            let rec = record_waves(world, mut live, some(hook), "{dir}/{set}-{kind}-chunks-{d}-{workers}", workers, [row(0)], false, false, save_generated: true)
+            assert(live.plugins[0].guard.faults == 0 and rec.warnings.is_empty(), "{what}: {rec.seen.ticked} {rec.warnings}")
+            live.shutdown()
+            for p in row(0) {
+                if d == 0 {
+                    called_chunk(world, rec, p, "{what}, chunk {p.x}")
+                } else {
+                    let chunk = rec.chunks.find(key(p.x, p.z)) else panic("{what}: no chunk")
+                    assert(chunk.block(9, 300, 9) == 5, "{what}: the block set after vanilla's features is {chunk.block(9, 300, 9)}")
+                }
+            }
+            var replay = calls_host(world, dir, builds, wasm, "{set}-back-{d}-{workers}", true)
+            let selected = replay.replay_terrain(d, 3, world.type_id, world.setup.seed, -64, 384)
+            let owned = replay.owned_stages(d)
+            let carvers = replay.carvers_claimed(d)
+            assert(carvers == (d == 0), "{what}: carvers claimed {carvers}")
+            let back = replay_log(world, rec.log, mut replay, selected, row(0), owned: owned, carvers: carvers)
+            matches(rec, back, row(0), what)
+            replay.shutdown()
+        }
+    }
+}
+
+pub fn run_calls() {
+    if not in_child() {
+        run_child("plugin_worldgen_calls")
+        return
+    }
+    if let (dir, builds) = child_builds([("ridge", calls_source(false))]) { exercise_calls(dir, builds) }
 }
 
 pub fn run_owner() {

@@ -258,7 +258,7 @@ Result: `bytes`. The settings.
 
 ## worldgen_block_get
 
-A block of the chunk being generated, with this call's own section and block writes. In `features`, the eight chunks around it can be read too, as they are when the call starts. After `provider_call_vanilla`, reads see vanilla's result.
+A block of the chunk being generated, with this call's own section and block writes. In `features`, the eight chunks around it can be read too, as they are when the call starts. Their terrain and caves are always there, but their own features may not be. After `provider_call_vanilla`, reads see vanilla's result.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -316,7 +316,7 @@ Result: [`layout:ChunkSection`](types.md#chunksection). The section.
 
 ## worldgen_schedule_tick
 
-Schedules a block or fluid tick, which runs once the chunk is loaded in the world. Works in `biomes`, `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features` reaches the eight chunks around the chunk.
+Schedules a block or fluid tick, which runs once the chunk is loaded in the world. Works in `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features` reaches the eight chunks around the chunk.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -380,7 +380,7 @@ Returns 0 on success.
 
 ## worldgen_place_vanilla
 
-Runs parts of vanilla's own work over the result of the call. `structures` and `features` work in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`, once per call. Other combinations return `wrong_phase`.
+Runs parts of vanilla's own work over the result of the call. `structures` and `features` work in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`, and does nothing where a plugin claims the `carvers` stage. Other combinations return `wrong_phase`. A part that was asked for before in the call, or that ran with `provider_call_vanilla`, returns `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -398,7 +398,7 @@ Returns 0 on success.
 
 ## worldgen_start_structure
 
-Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla lays out its pieces. A structure that already starts there or can't fit is left out.
+Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla lays out its pieces, at the heights `base_height` gives where a plugin claims them. A structure that already starts there or can't fit is left out.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -506,7 +506,7 @@ Result: `i32`. The Y.
 
 ## worldgen_data_write
 
-Keeps data of this plugin's with the chunk being generated. Later stages read it with `worldgen_data_read`. Once the chunk is in the world, `data_read` has it under the same key for the chunk. Not available in `structure_starts`.
+Keeps data of this plugin's with the chunk being generated. Later stages read it with `worldgen_data_read`. Once the chunk is in the world, before its `chunk_load` event, it's the chunk's saved data, which `data_read` has under the same key. Not available in `structure_starts` and `biomes`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

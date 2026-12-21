@@ -2537,7 +2537,8 @@ CALCITE_V1_IMPORT("worldgen_generator") int32_t calcite_v1_worldgen_generator(ui
  */
 CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* A block of the chunk being generated, with this call's own section and block writes. In
- * `features`, the eight chunks around it can be read too, as they are when the call starts. After
+ * `features`, the eight chunks around it can be read too, as they are when the call starts. Their
+ * terrain and caves are always there, but their own features may not be. After
  * `provider_call_vanilla`, reads see vanilla's result. (ID 250)
  */
 CALCITE_V1_IMPORT("worldgen_block_get") int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -2551,8 +2552,8 @@ CALCITE_V1_IMPORT("worldgen_block_set") int32_t calcite_v1_worldgen_block_set(ui
  */
 CALCITE_V1_IMPORT("worldgen_section_read_at") int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
 /* Schedules a block or fluid tick, which runs once the chunk is loaded in the world. Works in
- * `biomes`, `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features` reaches
- * the eight chunks around the chunk. (ID 253)
+ * `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features` reaches the eight
+ * chunks around the chunk. (ID 253)
  */
 CALCITE_V1_IMPORT("worldgen_schedule_tick") int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
 /* Places a placed feature, or a feature if there's no placed feature with that ID, in `features`
@@ -2566,12 +2567,15 @@ CALCITE_V1_IMPORT("worldgen_place_feature") int32_t calcite_v1_worldgen_place_fe
  */
 CALCITE_V1_IMPORT("worldgen_place_template") int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
 /* Runs parts of vanilla's own work over the result of the call. `structures` and `features` work
- * in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`, once per
- * call. Other combinations return `wrong_phase`. (ID 256)
+ * in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`, and does
+ * nothing where a plugin claims the `carvers` stage. Other combinations return `wrong_phase`. A
+ * part that was asked for before in the call, or that ran with `provider_call_vanilla`, returns
+ * `conflict`. (ID 256)
  */
 CALCITE_V1_IMPORT("worldgen_place_vanilla") int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
 /* Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla lays out its
- * pieces. A structure that already starts there or can't fit is left out. (ID 257)
+ * pieces, at the heights `base_height` gives where a plugin claims them. A structure that already
+ * starts there or can't fit is left out. (ID 257)
  */
 CALCITE_V1_IMPORT("worldgen_start_structure") int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
 /* The biome vanilla's generator for the dimension has at a block, anywhere in the world. Custom
@@ -2593,8 +2597,9 @@ CALCITE_V1_IMPORT("worldgen_column_read") int32_t calcite_v1_worldgen_column_rea
 /* The sea level of vanilla's generator for the dimension. (ID 262) */
 CALCITE_V1_IMPORT("worldgen_sea_level") int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 /* Keeps data of this plugin's with the chunk being generated. Later stages read it with
- * `worldgen_data_read`. Once the chunk is in the world, `data_read` has it under the same key for
- * the chunk. Not available in `structure_starts`. (ID 263)
+ * `worldgen_data_read`. Once the chunk is in the world, before its `chunk_load` event, it's the
+ * chunk's saved data, which `data_read` has under the same key. Not available in
+ * `structure_starts` and `biomes`. (ID 263)
  */
 CALCITE_V1_IMPORT("worldgen_data_write") int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 /* Reads data an earlier stage or this call kept with a chunk. In `features`, the eight chunks
