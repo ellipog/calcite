@@ -21,11 +21,12 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.regions.{Owners}
 import server.status.{ServerStatus}
 import std.bytes.{put_u32_le, u32_le}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{copy, copy_dir_all, is_dir, is_file, make_dir_all, metadata, remove_dir_all, remove_file, temp_dir, write_text}
 import std.net.{Net}
 import std.panic.{isolate}
 import std.path.{join}
+import std.plugin.{Heap, memory}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import storage.level.{Spawn}
@@ -602,6 +603,49 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     let op = u32_le(input, 0)
     if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx) }
     if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, EntitySnapshot.read(input, 4)) }
+    return -5
+}
+"#
+
+// Claims the zombie's AI and walks each zombie to 9.5, 2.5, its `sense` handing its `act` whether
+// the zombie is there. It keeps nothing from its load, so it imports no registrations, and its
+// stores take none of std.plugin's heap slots (CAL-2556).
+const WANDERER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, Vec3}
+import std.bytes.{u32_le}
+
+const GOAL_X: f64 = 9.5
+const GOAL_Z: f64 = 2.5
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+fn sense(ctx: u64, me: EntitySnapshot) -> i32 {
+    let (dx, dz) = (GOAL_X - me.x, GOAL_Z - me.z)
+    let there: u8 = if dx * dx + dz * dz < 1.0 { 1 } else { 0 }
+    return abi.invocation_output(ctx, [there])
+}
+
+fn act(ctx: u64, me: EntitySnapshot, input: List<u8>) -> i32 {
+    let at = 4 + ENTITY_SNAPSHOT_SIZE
+    if input.len() != at + 1 { return -30 }
+    if input[at] == 1 { return abi.mob_stop(ctx, me.entity) }
+    return abi.mob_navigate(ctx, me.entity, Vec3 { x: GOAL_X, y: me.y, z: GOAL_Z }.encode(), 1.0)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return -2 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -3 }
+    let me = EntitySnapshot.read(input, 4)
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx, me) }
+    if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, me, input) }
     return -5
 }
 "#
@@ -1250,6 +1294,7 @@ fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
         for (folder, traps) in [("poisoner-burn", "false"), ("poisoner-trap", "true")] {
             build(dir.copy(), calx.copy(), folder, "herd", source(POISONER, [("@TRAPS@", traps)]), join(plugins.copy(), folder), wasm: true, own_unsafe: true)
         }
+        build(dir.copy(), calx.copy(), "wanderer", "herd", String(WANDERER), join(plugins.copy(), "wanderer"), wasm: true)
     }
     build(dir, calx, "limits", "limits", String(LIMITS), join(plugins, "limits"), wasm: wasm)
 }
@@ -1664,8 +1709,9 @@ pub fn scene_of(server: mut Network) -> Scene {
 // The scene played live with the plugins in `plugins`, if any, on `threads` workers, their `sense`
 // calls running ahead on the workers where they can unless `ahead` is false, with `sandboxed` the
 // `calx` that builds a source folder's plugins in the sandbox, with `untrusted` a prebuilt herd
-// not on the trusted list, `zombies` zombies, and with `live` the live region actors on.
-fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, fault_limit: i32 = 5, wasm: bool = false, ahead: bool = true, sandboxed: String? = none, untrusted: bool = false, zombies: usize = 1, live: bool = false) -> Scene {
+// not on the trusted list, `zombies` zombies, with `live` the live region actors on, and with
+// `full` every std.plugin heap slot its plugins left free held while it plays.
+fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, fault_limit: i32 = 5, wasm: bool = false, ahead: bool = true, sandboxed: String? = none, untrusted: bool = false, zombies: usize = 1, live: bool = false, full: bool = false) -> Scene {
     let original = unsafe { workers() }
     set_workers(threads)
     let net = Net.new()!
@@ -1682,8 +1728,11 @@ fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usi
         server.install_plugins(host)
     }
     var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    var held = if full { every_slot() } else { List<Heap>() }
     play_scene(mut rig, zombies)
     var scene = scene_of(mut rig.server)
+    assert(not full or memory().1 == 1024, "{name}: a std.plugin heap slot came free while every one was held")
+    held.clear()
     loaded.extend(scene.notices)
     scene.notices = loaded
     stopped(mut rig)
@@ -1715,9 +1764,11 @@ pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_
 
 // The recording `log` replayed with the plugins in `plugins`, `tick_ms` a tick, their host bound to
 // vanilla's registries with `registries`, each call into the herd taking `herd_ns` where that isn't
-// 0, its `sense` calls running ahead on the workers unless `ahead` is false: it must send and log
-// what the recording did.
-pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false, sandboxed: String? = none, ahead: bool = true) -> Scene {
+// 0, its `sense` calls running ahead on the workers unless `ahead` is false, and with `full` every
+// std.plugin heap slot its plugins left free held while it replays: it must send and log what the
+// recording did, or with `unfollowed`, differ from it only in that its turns couldn't take runs
+// ahead the recording's took.
+pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false, sandboxed: String? = none, ahead: bool = true, full: bool = false, unfollowed: bool = false) -> Scene {
     var server = mob_server(v, Link.replay(log.copy())!, join(dir.copy(), "world-{name}"))
     var host = mob_host(dir, plugins, name, tick_ms, 1000, true, true, wasm, sandboxed: sandboxed)
     host.runs_ahead = ahead
@@ -1725,9 +1776,24 @@ pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_
     time_herd(mut host, herd_ns)
     _ = host.take_notices()
     server.install_plugins(host)
+    var held = if full { every_slot() } else { List<Heap>() }
     let report = server.replay_all()
-    assert(report.same(), "{name}: the replay differs: {report.to_string()}")
+    assert(not full or memory().1 == 1024, "{name}: a std.plugin heap slot came free while every one was held")
+    held.clear()
+    if unfollowed {
+        assert(report.differences == 1 and report.stopped == none and report.to_string().contains("runs ahead the replay's couldn't take"), "{name}: the replay should differ only in the runs ahead it couldn't take: {report.to_string()}")
+    } else {
+        assert(report.same(), "{name}: the replay differs: {report.to_string()}")
+    }
     return scene_of(mut server)
+}
+
+// Every std.plugin heap slot not taken yet, held as busy chunk workers can hold them all
+// (CAL-2556).
+fn every_slot() -> List<Heap> {
+    var held = List<Heap>()
+    while memory().1 < 1024 { held.push(Heap.new(1048576)) }
+    return held
 }
 
 // Times `host`'s calls on a set clock, each call into the herd taking `herd_ns`, so whether they
@@ -3064,6 +3130,49 @@ fn poisoned_lanes(v: Vanilla, dir: String, plugins: String) {
     }
 }
 
+// A WASM lane's store takes one of std.plugin's heap slots, which the chunk workers share, only
+// where its module registers (CAL-2556). With every slot held, as busy chunk workers can hold
+// them all, the wanderer, which registers nothing, still runs its crowd's `sense` calls ahead and
+// comes to the same as with slots free and as sensing in their turns, and a recording made with
+// slots free replays the same with lanes and without, the calls its lanes don't take each in a
+// store of its own. The herd, which registers its claim, runs each in its turn instead, and its
+// replay says its turns couldn't take the runs ahead its recording took.
+fn full_slots(v: Vanilla, dir: String, plugins: String) {
+    // Only Linux reserves the heap slots without committing a MiB each.
+    if os() != "linux" { return }
+    // A `sense` for each zombie each tick from the one after it was summoned.
+    let calls = u64(CROWD) * u64.wrap(SCENE_TICKS - 1)
+    let wanderer = join(plugins.copy(), "wanderer")
+    let free = live_scene(v, dir.copy(), some(wanderer.copy()), "wander-free", 4, wasm: true, zombies: CROWD)
+    let full = live_scene(v, dir.copy(), some(wanderer.copy()), "wander-full", 4, wasm: true, zombies: CROWD, full: true)
+    let turns = live_scene(v, dir.copy(), some(wanderer.copy()), "wander-turns", 4, wasm: true, ahead: false, zombies: CROWD)
+    assert(free.ahead >= calls and full.ahead == free.ahead and turns.ahead == 0, "the wanderer's sense ran ahead {free.ahead} times of {calls} with slots free, {full.ahead} with every slot held and {turns.ahead} with that off")
+    for (s, what) in [(full, "the wanderer with every slot held"), (turns, "the wanderer sensing in its turns")] {
+        untouched(free, s, String(what))
+        same_lines(free.zombie, s.zombie, "the zombies of {what}")
+        assert(free.tape == s.tape and free.plugins == s.plugins, "{what} went otherwise: {s.plugins} against {free.plugins}")
+    }
+    let recorded = recorded_scene(v, dir.copy(), wanderer.copy(), "wander-recorded", 5000, wasm: true, zombies: CROWD)
+    let replayed = replayed_scene(v, dir.copy(), wanderer.copy(), "wander-replayed", 5000, recorded.log.copy(), wasm: true, full: true)
+    let back = replayed_scene(v, dir.copy(), wanderer, "wander-back", 5000, recorded.log.copy(), wasm: true, ahead: false, full: true)
+    assert(recorded.ahead == free.ahead and replayed.ahead == recorded.ahead and back.ahead == recorded.ahead, "the wanderer's sense ran ahead {recorded.ahead} times recorded, and with every slot held {replayed.ahead} replayed with lanes and {back.ahead} without")
+    for s in [replayed, back] {
+        same_lines(recorded.zombie, s.zombie, String("the zombies the wanderer claimed, replayed with every slot held"))
+        assert(recorded.tape == s.tape and recorded.plugins == s.plugins, "the wanderer replayed with every slot held otherwise: {s.plugins} against {recorded.plugins}")
+    }
+
+    let herd = join(plugins, "herd")
+    let herd_free = live_scene(v, dir.copy(), some(herd.copy()), "held-herd-free", 4, wasm: true, zombies: CROWD)
+    let herd_full = live_scene(v, dir.copy(), some(herd.copy()), "held-herd-full", 4, wasm: true, zombies: CROWD, full: true)
+    assert(herd_free.ahead >= calls and herd_full.ahead == 0, "the herd's sense ran ahead {herd_free.ahead} times of {calls} with slots free and {herd_full.ahead} with every slot held")
+    untouched(herd_free, herd_full, String("the herd with every slot held"))
+    same_lines(herd_free.zombie, herd_full.zombie, String("the zombies the herd claimed with every slot held"))
+    assert(herd_free.tape == herd_full.tape and herd_free.plugins == herd_full.plugins, "the herd with every slot held went otherwise: {herd_full.plugins} against {herd_free.plugins}")
+    let herd_recorded = recorded_scene(v, dir.copy(), herd.copy(), "held-herd-recorded", 5000, wasm: true, zombies: CROWD)
+    let herd_replayed = replayed_scene(v, dir, herd, "held-herd-replayed", 5000, herd_recorded.log.copy(), wasm: true, full: true, unfollowed: true)
+    assert(herd_recorded.ahead >= calls and herd_replayed.ahead == 0, "the herd's sense ran ahead {herd_recorded.ahead} times of {calls} recorded and {herd_replayed.ahead} replayed with every slot held")
+}
+
 fn query_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     let queries = join(plugins, "queries")
     let live = recorded_scene(v, dir.copy(), queries.copy(), "query-live", 5000, herd_ns: 1, wasm: wasm)
@@ -3625,6 +3734,7 @@ fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     if wasm {
         lane_replays(v, dir.copy(), plugins.copy())
         poisoned_lanes(v, dir.copy(), plugins.copy())
+        full_slots(v, dir.copy(), plugins.copy())
     }
     clocks(v, dir, plugins, wasm)
 }
@@ -3697,7 +3807,7 @@ fn suite_in(dir: String) -> bool {
         copy_dir_all(root, plugins.copy())!
         let wasm = join(plugins.copy(), "reader-wasm/reader.wasm")
         assert(is_file(wasm.copy()) and metadata(wasm)!.size > 0, "the published fixtures have no reader for Wasmtime")
-        for file in ["herd/herd", "calm/herd", "idle/idle", "rivals/herd", "rivals/rival", "faulty/herd", "faulty/faulty", "limits/limits", "hoarder/herd", "poisoner-burn/herd", "poisoner-trap/herd"] {
+        for file in ["herd/herd", "calm/herd", "idle/idle", "rivals/herd", "rivals/rival", "faulty/herd", "faulty/faulty", "limits/limits", "hoarder/herd", "poisoner-burn/herd", "poisoner-trap/herd", "wanderer/herd"] {
             let path = join(plugins.copy(), "core-wasm/{file}.wasm")
             assert(is_file(path.copy()) and metadata(path)!.size > 0, "missing or empty fixture: {path}")
         }
