@@ -4270,6 +4270,35 @@ struct WeatherRedo {
     random: TapedRandom? = none
 }
 
+// For the weather audit: the chunks workers stopped at a hit, by the random tick class of that
+// hit, and how long the level took to finish them (CAL-2580).
+struct DeferredClass {
+    class: String
+    chunks: usize = 0
+    nanos: u64 = 0
+}
+
+fn tally_deferred_class(tally: mut List<DeferredClass>, class: own String, nanos: u64) {
+    for entry in mut tally {
+        if entry.class == class {
+            entry.chunks += 1
+            entry.nanos += nanos
+            return
+        }
+    }
+    tally.push(DeferredClass { class: class, chunks: 1, nanos: nanos })
+}
+
+// `class:chunks:nanos` for each class, in the order the level first met them.
+fn deferred_classes_text(tally: List<DeferredClass>) -> String {
+    var text = String()
+    for entry in tally {
+        if not text.is_empty() { text.push_str(",") }
+        text.push_str("{entry.class}:{entry.chunks}:{entry.nanos}")
+    }
+    return text
+}
+
 struct WeatherTurn {
     owner: u32
     chunks: List<ChunkPos> = []
@@ -27723,9 +27752,11 @@ impl Network {
         }
         let audit_join = unsafe { Instant.now() }
         var changes = Mail<TerrainDestination, BlockChange>.new()
+        var idle_hits = 0usize
         for turn in mut plan.turns {
             if not turn.chunks.is_empty() {
                 self.levels[d].accept_mob_reads(turn.level!.value)
+                idle_hits += turn.level!.value.weather_idle_hits
                 if let loan = mut turn.loan { loan.collect(mut changes) }
             }
         }
@@ -27756,11 +27787,13 @@ impl Network {
         // own random: a failed one from its start, a stopped one from the hit it stopped at.
         var deferred_chunks = 0usize
         var failed_chunks = 0usize
+        var deferred_classes = List<DeferredClass>()
         for turn in mut plan.turns {
             for redo in mut turn.redo {
                 let pos = turn.chunks[redo.index]
                 let base = self.levels[d].lend_random()
                 var navigation: List<NavigationNotice>? = none
+                let redo_start = if self.weather_loan_audit and redo.hit != none { some(unsafe { Instant.now() }) } else { none }
                 if let hit = redo.hit {
                     deferred_chunks += 1
                     self.levels[d].give_back_random(redo.random.take()!)
@@ -27781,6 +27814,11 @@ impl Network {
                 }
                 self.finish_chunk_navigation(d, mut navigation)
                 self.levels[d].give_back_random(base)
+                if let at = redo_start {
+                    if let shared = env {
+                        tally_deferred_class(mut deferred_classes, redo.hit!.class_name(shared.value.facts), unsafe { Instant.now() }.nanos_since(at))
+                    }
+                }
             }
         }
         self.weather_redone = (self.weather_redone.0 + u64(failed_chunks), self.weather_redone.1 + u64(deferred_chunks))
@@ -27794,7 +27832,7 @@ impl Network {
         }
         let audit_end = unsafe { Instant.now() }
         if self.weather_loan_audit {
-            println("audit-weather-deferred tick={self.ticks} dim={d} chunks={deferred_chunks} failed={failed_chunks} resume={audit_retry.nanos_since(audit_resume)} foreign={foreign} stale={stale}")
+            println("audit-weather-deferred tick={self.ticks} dim={d} chunks={deferred_chunks} failed={failed_chunks} resume={audit_retry.nanos_since(audit_resume)} foreign={foreign} stale={stale} idle={idle_hits} classes={deferred_classes_text(deferred_classes)}")
             println("audit-weather tick={self.ticks} dim={d} setup={audit_dispatch.nanos_since(audit_start) - audit_check} admission={admission_end.nanos_since(admission_start)} alloc={alloc} views={views} dispatch={audit_join.nanos_since(audit_dispatch)} post={audit_retry.nanos_since(audit_join)} serial={audit_end.nanos_since(audit_retry)} chunks={ticking.value.len()} retry={plan.fallback + failed_chunks} border={plan.border} missing={plan.missing} turns={plan.turns.len()} reused={if reused { 1 } else { 0 }} new_levels={new_levels} new_loans={new_loans} checked={plan.checked} admission_stale={admission_stale} turns_stale={turns_stale} route={plan.steps.0} check={plan.steps.1} assign={plan.steps.2} flips={flips} owners_changed={if ownership_changed { 1 } else { 0 }}")
         }
         self.weather_plans[d] = some(plan)
