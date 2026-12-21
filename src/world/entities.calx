@@ -3109,11 +3109,30 @@ impl Entities {
     // Where `id` is another owner's row while an owner's turn runs, `what`, which lends it,
     // mailed to the barrier to show as the row's own, and true: only a row's owner changes it
     // in a split tick, and what left it, a mob or boat a leash came off or a dragon whose
-    // breath ended, may be gone by then, through death or a portal (CAL-2544).
+    // breath ended, may be gone by then, through death or a portal (CAL-2544). A row another
+    // owner added this tick has no cut copy to name it, so it goes by its live UUID: a knot
+    // another owner's mob made on a fence this tick, which a mob here found and held, is still
+    // checked when that mob's leash leaves it (CAL-2568).
     pub fn defer_own(mut self, id: i32, what: Shown) -> bool {
-        let uuid = self.remote_impact(id) else return false
+        var to = self.remote_impact(id)
+        if to == none {
+            to = self.fresh_remote(id)
+        }
+        let uuid = to else return false
         self.mail_area(id, uuid, AreaEffect.Callback(id, uuid, Box(what.copy())))
         return true
+    }
+
+    // The live UUID of `id` where it's another owner's row, while an owner's turn runs, that
+    // owner added past its cut this tick (CAL-2568).
+    fn fresh_remote(self, id: i32) -> (i64, i64)? {
+        let i = self.remote_row(id) else return none
+        let k = self.home[i]
+        if self.offset[i] < self.stores[k].cut_len {
+            return none
+        }
+        let row = self.stores[k].rows[self.offset[i]] else return none
+        return some(uuid_of_entity(row.value!))
     }
 
     // Transfer the pause itself, not just the first recipient. The next
@@ -6360,16 +6379,11 @@ impl Entities {
     }
 
     /// Gives the mob `id` the orders a plugin's `mob_ai` `act` gave it as its turn began, which it
-    /// follows as it thinks (CAL-1568).
+    /// follows as it thinks (CAL-1568). Another owner's mob, while an owner's turn runs, gets none
+    /// (CAL-2568).
     pub fn give_orders(mut self, id: i32, orders: own List<MobOrder>) {
-        if not self.at.contains(id) {
-            return
-        }
-        let i = self.at[id]
-        if self.source(i) != self.home[i] {
-            return
-        }
-        var taken = self.take_live_row(i) else return
+        let (i, lent) = self.take_own_row(id) else return
+        var taken = lent
         match taken.value.take() {
             some(Entity.Mob(mb)) => {
                 var given = mb
@@ -7858,14 +7872,14 @@ impl Entities {
     }
 
     /// The mob `mob` told the knot `knot` holds its leash, for its tick to tie it to (CAL-179), as
-    /// `restoreLeashFromSave` ties it to the one it gets or makes.
+    /// `restoreLeashFromSave` ties it to the one it gets or makes. Only the mob's owner tells it
+    /// (CAL-2568).
     pub fn hold_knot(mut self, mob: i32, knot: i32) {
         if not self.at.contains(mob) {
             return
         }
         let h = self.knot_hold(knot) else return
-        let i = self.at[mob]
-        let taken_bx = self.take_live_row(i) else return
+        let (i, taken_bx) = self.take_own_row(mob) else return
         let taken = unbox_entity(taken_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
             Entity.Mob(__mb92) => {
@@ -8737,16 +8751,10 @@ impl Entities {
         }
     }
 
-    /// Takes the boxed mob `id` out without unboxing or copying `Mob`.
+    /// Takes the boxed mob `id` out without unboxing or copying `Mob`, as `lend_mob` does.
     pub fn lend_mob_box(mut self, id: i32) -> Box<Entity?>? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        if self.source(i) != self.home[i] {
-            return none
-        }
-        var taken_bx = self.take_live_row(i) else return none
+        let (i, lent) = self.take_own_row(id) else return none
+        var taken_bx = lent
         var is_mob = false
         if let e = mut taken_bx.value {
             if let Entity.Mob(__mb105) = mut e {
@@ -8800,16 +8808,13 @@ impl Entities {
         }
     }
 
-    /// Takes the mob `id` out to be worked on, as `lend` takes an item.
+    /// Takes the mob `id` out to be worked on, as `lend` takes an item. Another owner's mob, while
+    /// an owner's turn runs, gets none, as `take_own_row` has it, whether the turn reads the cut or
+    /// not and whatever the cut kept of it: a split tick's callbacks run with no cut read, where
+    /// `source` gives the live row, and a skipped row has no cut copy to give (CAL-2568).
     pub fn lend_mob(mut self, id: i32) -> Mob? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        if self.source(i) != self.home[i] {
-            return none
-        }
-        var taken_bx = self.take_live_row(i) else return none
+        let (i, row) = self.take_own_row(id) else return none
+        var taken_bx = row
         match taken_bx.value.take() {
             some(Entity.Mob(mb)) => {
                 // With the range any mob's sensors last set, which what it's asked of what it sees
@@ -22030,7 +22035,8 @@ impl Entities {
             self.give_back_cart(o)
         } else {
             let oidx = self.at.get(other) else return
-            if self.source(oidx) != self.home[oidx] {
+            // Not another owner's mob, as `lend_mob` has it (CAL-2568).
+            if self.nonlocal(oidx) {
                 return
             }
             var has_no_passengers = false
@@ -22058,6 +22064,13 @@ impl Entities {
                 }
             }
         }
+    }
+
+    /// `boat_push_removed` of `other` by the removed boat `me`, from where `other` is, for a test
+    /// (CAL-2568).
+    pub fn boat_push_removed_for_test<B: CollisionBlocks + EntityTicking>(mut self, me: Body, other: i32, lf: LivingFacts, f: Facts, blocks: B) {
+        let ob = self.body_at(other) else return
+        self.boat_push_removed(me, other, ob.bounding_box().min_y, ob.x, ob.z, lf, f, blocks)
     }
 
     /// The boxes of the boats and living shulkers meeting `area`, but the one the player `player`
