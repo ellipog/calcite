@@ -52,7 +52,7 @@ Bugs and requests go to [GitHub issues](https://github.com/ellipog/calcite/issue
 - **Grow Calx on demand.** Add a language feature when a Calcite phase needs it, with tests and docs, instead of building the whole language up front. The foundations Phase 0 settles are the exception.
 - **Same inputs, same answer.** From the first multi-region test on, the same input log must give identical results with one region thread and with many (D21).
 - **Track performance from Phase 3,** not just in Phase 8 (D34).
-- **Stay on 26.3** until Phase 5 is done. As of Oct 26, 2026, 26.4 is at snapshot 5.
+- **One version on `main`.** `main` follows one Minecraft version at a time, 26.4.1 now. See [Moving to new Minecraft versions](#moving-to-new-minecraft-versions).
 
 ## Phase 0: Design on paper
 
@@ -87,11 +87,11 @@ Settle the language, the tick model and the plugin API on paper before writing a
 
 **Done when**
 
-- [ ] **G0.1** All five addons and all three sketches are written without hand-waving over a missing feature
-- [ ] **G0.2** `CALX_SPEC.md` v0 settles every "Must" in it
-- [ ] **G0.3** The host API sketch covers every call the five addons make
-- [ ] **G0.4** Every entry in the global-systems inventory has a home
-- [ ] **G0.5** The benchmark is defined
+- [x] **G0.1** All five addons and all three sketches are written without hand-waving over a missing feature
+- [x] **G0.2** `CALX_SPEC.md` v0 settles every "Must" in it
+- [x] **G0.3** The host API sketch covers every call the five addons make
+- [x] **G0.4** Every entry in the global-systems inventory has a home
+- [x] **G0.5** The benchmark is defined
 
 ## Phase 1: Oracle rig
 
@@ -99,15 +99,15 @@ Build the rig before any server code, so every feature is measured from the day 
 
 **How**
 
-- **P1.1** Keep your own `server-26.3.jar` in the gitignored `oracle/jars/` folder. It's already there, downloaded from Mojang and checked against the SHA-1 in Mojang's manifest.
+- **P1.1** Keep your own `server-<version>.jar` in the gitignored `oracle/jars/` folder, downloaded from Mojang and checked against the SHA-1 in Mojang's manifest. `oracle/fetch.calx` does it (P2.4).
 - **P1.2** Write the vanilla adapter in Java 25: boot, a probe dispatcher over stdin/stdout, and the first probes (RNG, NBT, text components). The jar has been unobfuscated since 26.1, so the adapter calls vanilla by its real names, with no mapping step.
-- **P1.3** Write the runner in Python: case files, golden recording, hashes in `expected/26.3/`, the self-check and the scoreboard.
+- **P1.3** Write the runner: case files, golden recording, hashes in `expected/<version>/`, the self-check and the scoreboard. Done: `rig/runner/rig.calx`, first in Python and in Calx since D637.
 - **P1.4** Make the self-check vary everything vanilla itself might be sensitive to, not just run it twice: JVM restarts, worker thread counts and generation order. Quarantine anything that varies, or list it as a deliberate difference. Done: generation order does change vanilla's answer, so it's tested by cases in each order rather than by a variant, and Calcite matches each (D278).
 - **P1.5** Add a `Math` against `StrictMath` probe for every transcendental function vanilla calls (`sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `pow` and so on), and run it on Windows and on Linux. Done: HotSpot's x86-64 intrinsics differ from `StrictMath`, and can't be matched without copying GPL code. So the rig's reference is vanilla with the intrinsics off, where `Math` is exactly `StrictMath`, and default vanilla is recorded too, to measure the gap (D60).
 - **P1.6** Add a Calcite adapter stub that answers "unimplemented" to every probe.
 - **P1.7** Write `rig/PROTOCOL.md` for the adapter wire format: a JSON header plus raw byte blobs, sharing no code with Calcite.
 - **P1.8** Keep a registry of deliberate differences in `rig/differences/`: each fixed vanilla bug or exploit, the cases it affects, and why. The scoreboard reports these separately instead of counting them as failures.
-- **P1.9** Set up CI on Windows and Linux. For now it runs the runner's own tests. Compiler tests, doc tests and Calcite checks against the committed hashes come later. Because only hashes are committed, CI can check Calcite without the vanilla jar.
+- **P1.9** Set up CI on Windows and Linux. Because only hashes are committed, CI can check Calcite without the vanilla jar. Done: it runs Calcite's tests, the runner's own tests and the committed hashes. `tools/ci_plan.calx` picks what a change needs.
 
 **Add later, just before the phase that needs it**
 
@@ -124,9 +124,9 @@ Build the rig before any server code, so every feature is measured from the day 
 
 **Done when**
 
-- [ ] **G1.1** Vanilla agrees with itself on every pure probe under the varied self-check, with any nondeterministic cases quarantined
-- [ ] **G1.2** The scoreboard shows Calcite at 0% across the board
-- [ ] **G1.3** CI runs on Windows and Linux
+- [x] **G1.1** Vanilla agrees with itself on every pure probe under the varied self-check, with any nondeterministic cases quarantined
+- [x] **G1.2** The scoreboard shows Calcite at 0% across the board
+- [x] **G1.3** CI runs on Windows and Linux
 
 ## Phase 2: Generated data tables
 
@@ -134,16 +134,16 @@ Generate every table from the vanilla jar instead of typing it, so moving to a n
 
 **How**
 
-- **P2.1** Run Mojang's data generator: `java -DbundlerMainClass=net.minecraft.data.Main -jar server-26.3.jar --all --output <dir>`. This was checked on 26.3 with Java 25. The options are `--all`, `--reports`, `--server`, `--dev`, `--validate`, `--input` and `--output`. The bundler unpacks its libraries into the working directory, so run it from the gitignored `oracle/work/`. Done: `oracle/datagen/datagen.py` runs it, fetching the jar first, and drops the generator's timestamped `.cache/` (see [`oracle/datagen/README.md`](../oracle/datagen/README.md)).
-- **P2.2** Write a converter that turns the reports into neutral input for Calx codegen: block states with global IDs and properties, registries, packet IDs per protocol state, the command tree and items. Done: `oracle/datagen/convert.py` writes eight canonical tables, keeping every number's original text. Block states turned out to be pure arithmetic: consecutive IDs per block, mixed radix over the properties in name order. The converter checks all 35,723 states against that rule, and the `block_state` probe confirms it against the live game.
+- **P2.1** Run Mojang's data generator: `java -DbundlerMainClass=net.minecraft.data.Main -jar server-<version>.jar --all --output <dir>`, with Java 25. The options are `--all`, `--reports`, `--server`, `--dev`, `--validate`, `--input` and `--output`. The bundler unpacks its libraries into the working directory, so run it from the gitignored `oracle/work/`. Done: `oracle/datagen/datagen.calx` runs it, fetching the jar first, and drops the generator's timestamped `.cache/` (see [`oracle/datagen/README.md`](../oracle/datagen/README.md)).
+- **P2.2** Write a converter that turns the reports into neutral input for Calx codegen: block states with global IDs and properties, registries, packet IDs per protocol state, the command tree and items. Done: `oracle/datagen/convert.calx` writes eight canonical tables, keeping every number's original text. Block states turned out to be pure arithmetic: consecutive IDs per block, mixed radix over the properties in name order. The converter checks every state against that rule, and the `block_state` probe confirms it against the live game.
 - **P2.3** Split what is compiled in (block states, packet IDs) from what is loaded at startup (data packs: worldgen settings, loot tables, tags, recipes), so Calcite reads data packs the way vanilla does. Done: D61. What vanilla defines in code is compiled in, including item default components and the code-defined biome parameter lists. What its built-in data pack holds is loaded from the jar at startup.
 - **P2.4** Write the jar fetch step for the build (D30), shared with the rig: read Mojang's version manifest, download the jar and check its SHA-1. Calcite gets its own runtime version in Phase 5. Done: `oracle/fetch.calx` (first `fetch.py`, D629), used by the adapter's build and the data generator step. The manifest is read once, to pin a version's URL, size and SHA-1 in the committed `oracle/versions.json`, so builds verify offline (D62).
 - **P2.5** Write the cases for a block-state lookup probe (ID to properties and back), ready for when Calx can run them. Done: 104 cases in `cases/block_state/`, recorded against vanilla and repeatable under every self-check variant. Range cases cover every state and block ID with no game data in the repo. The parser cases found vanilla accepting trailing commas and leading zeros.
 
 **Done when**
 
-- [ ] **G2.1** One command regenerates every table from a jar
-- [ ] **G2.2** Running it twice gives byte-identical output
+- [x] **G2.1** One command regenerates every table from a jar
+- [x] **G2.2** Running it twice gives byte-identical output
 
 ## Phase 3: Calx compiler core
 
@@ -197,7 +197,7 @@ Get a real 26.3 client connected and walking around before any real world exists
 - **P4.2** Handshake and status, so the server shows up in the multiplayer list.
 - **P4.3** Login, in this order:
   1. Offline mode.
-  2. Online mode: RSA key exchange, AES/CFB8 encryption, and Mojang session authentication over HTTPS with the SHA-1 server hash.
+  2. Online mode: RSA key exchange, AES/CFB8 encryption, and Mojang session authentication over HTTPS with the SHA-1 server hash. Minecraft 26.4 exchanges X25519 keys instead, which Calcite now does.
   3. Compression.
   4. Velocity's modern forwarding (HMAC-SHA256), so Calcite can run behind a proxy.
 - **P4.4** Configuration state: registry data, known packs, tags and feature flags.
@@ -224,7 +224,7 @@ Make the world real: storage that vanilla can read, Folia-style regions on a loc
 **How**
 
 - **P5.1** Palette containers for block states and biomes as Calx primitives, plus chunk sections and heightmaps.
-- **P5.2** Read and write the whole world folder, not just the region files, in 26.3's format only (D31):
+- **P5.2** Read and write the whole world folder, not just the region files, in the current version's format. Worlds saved by older versions are upgraded as vanilla upgrades them, which D31 left to vanilla and CAL-74 added since (D1172, D1182, D1487):
   - `region/`, `entities/` and `poi/`
   - `level.dat` and `playerdata/`
   - advancement and stats files
@@ -236,7 +236,7 @@ Make the world real: storage that vanilla can read, Folia-style regions on a loc
   - Every tick runs the global phase, the region phase and then message exchange (D19, D20).
   - Global state such as world time, weather, entity IDs, scoreboards and the player list lives in the central world actor.
   - Run every test with one thread and with many.
-  - Done in Phase 5 (D283): the layout, which splits and merges as players move, the world phase by region, and the check that a session recorded on many threads replays on one. Regions tick in parallel once they have something to tick, with Phase 6's entities and block ticks (CAL-101).
+  - Done in Phase 5 (D283): the layout, which splits and merges as players move, the world phase by region, and the check that a session recorded on many threads replays on one. In the server, one owner holds every chunk and player by default (D2279), and only entity work follows the layout: their turns, random streams and mob caps are each region's (CAL-1580). Giving regions their own spawning, random ticks and precipitation is behind `--live-region-actors` and isn't finished (CAL-101). [`global-systems.md`](global-systems.md) says what runs where.
 - **P5.5** Chunk tickets and load levels as vanilla has them: view distance, simulation distance, entity ticking range, forced chunks, and portal and ender pearl tickets. What's loaded and ticking decides how farms behave, so this gets its own parity suite.
 - **P5.6** Chunk loading and generation run as jobs off the region threads, and their completions go into the input log (D21).
 - **P5.7** Lighting: sky light and block light, checked by the light probe.
@@ -277,31 +277,31 @@ Command parsing is a pure probe, so it can run in parallel with any phase after 
 
 **Done when**
 
-- [ ] **G6.1** Each suite's parity is where you want it on the scoreboard
-- [ ] **G6.2** You can play an ordinary survival session on Calcite without noticing a difference
-- [ ] **G6.3** Nothing in [parity/](parity/README.md) is left: Calcite has every feature vanilla 26.3 has ([D1152](decisions.md))
-- [ ] **G6.4** A second gap audit, run once G6.3 holds by fresh agents on slices none of them had before and without the old rows, finds nothing left unfixed; another round runs where one finds a lot (CAL-520, [D1161](decisions.md))
-- [ ] **G6.5** Every area in [parity/](parity/README.md), and those the audit called done, has its vanilla behaviour run by some rig session, and what those sessions show is fixed (CAL-521, [D1161](decisions.md))
+- [x] **G6.1** Each suite's parity is where you want it on the scoreboard
+- [x] **G6.2** You can play an ordinary survival session on Calcite without noticing a difference
+- [x] **G6.3** Nothing in [parity/](parity/README.md) is left: Calcite has every feature vanilla 26.3 has ([D1152](decisions.md))
+- [x] **G6.4** A second gap audit, run once G6.3 holds by fresh agents on slices none of them had before and without the old rows, finds nothing left unfixed; another round runs where one finds a lot (CAL-520, [D1161](decisions.md))
+- [x] **G6.5** Every area in [parity/](parity/README.md), and those the audit called done, has its vanilla behaviour run by some rig session, and what those sessions show is fixed (CAL-521, [D1161](decisions.md))
 
 Performance work (CAL-101, CAL-152, CAL-169, CAL-479) waits for G6.3 to G6.5.
 
 ## Phase 7: Plugin host (native Calx first, then WASM)
 
-Plugins come in two kinds, both built against one stable `calcite_v1` host API using today's Calx (no imagined syntax). Native Calx plugins are the priority and run at full speed; WASM addons add sandboxing and plugins written in other languages with identical API capabilities. Beyond events and commands, plugins can wrap or replace whole game systems (worldgen, mob AI and pathfinding, combat, physics, dynamic worlds and chunk storage, authentication, and packets) and register extensible custom registries (blocks, items, components, entities, block entities, fluids, menus, recipes) plus modloader handshake/configuration tasks so full server-side mod ports like Create can run on Calcite. Parallel lockstep regions (`CAL-101`) and deterministic intra-region parallelism (`CAL-1561`, Level 1 read-only pre-passes and Level 2 checkerboard/islands) land first as the foundation. See [`docs/plugins/DESIGN.md`](plugins/DESIGN.md) for the full architecture (`D2274`).
+Plugins come in two kinds, both built against one stable `calcite_v1` host API using today's Calx (no imagined syntax). Native Calx plugins are the priority and run at full speed; WASM addons add sandboxing and plugins written in other languages with identical API capabilities. Beyond events and commands, plugins can wrap or replace whole game systems (worldgen, mob AI and pathfinding, combat, physics, dynamic worlds and chunk storage, authentication, and packets) and register extensible custom registries (blocks, items, components, entities, block entities, fluids, menus, recipes) plus modloader handshake/configuration tasks so full server-side mod ports like Create can run on Calcite. The host didn't wait for parallel lockstep regions (`CAL-101`) and parallel work inside a region (`CAL-1561`): plugins run the same with one owner or several, and that work goes on beside it. See [`docs/plugins/DESIGN.md`](plugins/DESIGN.md) for the full architecture (`D2274`).
 
 **How**
 
 - **P7.1** Define the single machine-readable `calcite_v1` ABI spec and code generator producing host dispatch, the native Calx SDK (`plugins/sdk/`), WASM imports, and reference docs (doc comments required on every item, D41, `CAL-1562`).
 - **P7.2** Native Calx plugins: compile each to a stable C-ABI shared library (`calx build --plugin` / `--cdylib`, `CLX-390`, `CLX-620`) against `calcite_v1` and load them in parallel at startup. Startup is timed per plugin, slow plugins are logged, and deferrable work runs after listening. Supports `.calcite` multi-platform zip bundles, loose dev binaries, and opt-in cached dev source-plugin compilation (`compile-source-plugins`, `CAL-1563`).
 - **P7.3** Tick budgets for native plugins: compiler-inserted cheap budget checks at loop back-edges and recursion entries in `--plugin` builds (`CLX-6`), stopping runaways without a sandbox (`10 ms` tick / `500 ms` worldgen defaults).
-- **P7.4** Native plugin limits and isolation: `--plugin` forbids `unsafe`/`extern` outside SDK glue unless marked trusted (D15, D23); each plugin instance allocates from its own isolated heap freed wholesale on panic or unload (`CLX-74`), stopping only that plugin while the region keeps ticking (D25), broadcasting loud terminal/log/OP-chat alerts on auto-disable (`5` faults in `60 s`), with crash-guard `/quarantine` attribution for trusted native crashes.
+- **P7.4** Native plugin limits and isolation: a plugin built from source can't use `unsafe`/`extern` outside SDK glue unless it's in `trusted-plugins` (D15, D23), while a prebuilt native library loads with a warning unless `require-trusted-plugins=true` (D2502); each plugin instance allocates from its own isolated heap freed wholesale on panic or unload (`CLX-74`), stopping only that plugin while the region keeps ticking (D25), broadcasting loud terminal/log/OP-chat alerts on auto-disable (`5` faults in `60 s`), with crash-guard `/quarantine` attribution for trusted native crashes.
 - **P7.5** Hot reload and hot-restart integration: barrier-synchronized live plugin reload keeping host-owned state, running `@migrate` hooks, and handling synced-registry diffs (configurable: warn and require `/restart` by default, or live client reconfigure), plus pre-warmed hot-restart handoff carrying plugin session state, active tasks, in-flight messages, and contract checks (`CAL-1570`).
 - **P7.6** Per-plugin profiling integrated into `src/server/profiler.calx`, `/tps`, `/mspt`, `/health`, `/profile`, lag spike autopsies, and the `calcitemc.com/profile` viewer, always on with zero hot-path allocations (`CAL-1570`).
 - **P7.7** Host API semver stability (D35, semantic version-resilient APIs separated from protocol-pinned raw packet APIs), plugin persistent/session NBT storage beside the world (D36) integrated with atomic saves and the rescue journal, and plugin data packs wired into the boot cache (`CAL-1564`).
 - **P7.8** Permissions: `@permission` nodes with defaults by op level, replaceable by a region-cached `PermissionProvider` plugin (`CAL-1564`).
 - **P7.9** Inter-plugin APIs and events: typed `@export_service` / `@export_fn` and plugin-defined `@event` routed across Native <-> Native, Native <-> WASM, and WASM <-> WASM (`CAL-1569`).
 - **P7.10** WASM second: ship Wasmtime (D17) as a sidecar shared library loaded lazily via `std.c.CLibrary` (Option B), expose the exact same `calcite_v1` imports with per-worker-thread `Store` pools for parallel regions and worldgen, enforce fuel/epoch budgets and `64 MiB` default linear memory caps, and enforce per-plugin capabilities. Calx builds for `wasm32` from the same source (`CLX-7`, `CAL-1571`).
-- **P7.11** Write the plugin developer guide in `docs/plugins/` alongside the host and update `plugins/api/HOST_API.md` and `plugins/samples/README.md` across all 5 languages (`CAL-1573`).
+- **P7.11** Write the plugin developer guide in `docs/plugins/` alongside the host and update `plugins/api/HOST_API.md` and `plugins/samples/README.md` across all 7 languages (`CAL-1573`).
 - **P7.12** Port the five sample addons (`homes`, `chatfilter`, `zombieheart`, `tpa`, `supplydrop`) plus three showcase plugins (custom worldgen, custom mob AI/combat, and modded-client custom registries/config tasks) as native plugins, and compile at least one sample and the worldgen showcase to WASM from the same source (`CAL-1572`).
 - **P7.13** Full Tier 1 bitmask-gated event surface (`CAL-1566`), append-only extensible custom registries + modloader handshake/config tasks (`CAL-1565`), and Tier 2 replaceable game system providers (`CAL-1567`, `CAL-1568`, `CAL-1569`), with priority winners and loud log/OP-chat warnings on exclusive conflicts. World storage providers are their own workstream, `P7.13f`, apart from worldgen and dynamic worlds (`P7.13c`).
   - **P7.13c** Worldgen providers and dynamic worlds (`CAL-1567`): generation, `/locate`, `/pregen`, and creating and unloading worlds. A dynamic world names its storage when it's created, and the storage itself follows `P7.13f`.
@@ -319,7 +319,7 @@ Plugins come in two kinds, both built against one stable `calcite_v1` host API u
 - [x] **G7.3** A runaway or panicking plugin of either kind is stopped without hurting the tick or leaking memory. `plugin_goals` checks panic, heap exhaustion, repeated host reads, and a pure loop within a 50 ms tick, with clean disable and heap release. `plugin_clock_replay` replays the exact native stop poll. Both passed in Linux debug and release with leak checks.
 - [x] **G7.4** Live plugin reload and pre-warmed hot restart keep plugin state cleanly. `plugin_reload` checks append-only registry reconfiguration on the same connection. `hot_restart --only plugins` checks native and WASM session data, tasks, and mail through pre-warmed takeover, probation, and rollback. `plugin_live_services` checks that both guests wait until handoff to run their load hooks and resume carried state and tasks.
 - [x] **G7.5** Every host API function, event, and provider has generated reference docs and a guide page that covers it. `plugin_abi` runs `gen_plugin_abi --check`, which fails on a missing or stale reference page or a missing translation in any language, and `check_plugin_guides` fails when a function, event or provider is not named on a guide page in every language. Both passed for 169 functions, 52 events and 14 providers in all 5 languages with 0 English fallbacks at `9311a82c`.
-- [x] **G7.6** Zero-plugin vanilla parity and multi-region lockstep determinism hold with the plugin host active, and `--replay` reproduces plugin async I/O deterministically. The Vanilla comparator matched 175 join packets, `play` compares raw packets and recorded output across a join and teleport with and without the empty host, `rig/lockstep` checks raw split-region replay and `plugin_defined_events` compares byte-identical packets with native and WASM plugins across distinct region owners at one and four workers ([#652](https://github.com/ellipog/calcite/pull/652)), and `plugin_live_services` proves both runtimes replay live HTTP, SQLite and file I/O through `calcite --replay` without repeating it and with identical packet and callback output ([#672](https://github.com/ellipog/calcite/pull/672)); the suites passed in Linux debug and release with leak checks at `89ff5d55`.
+- [x] **G7.6** Zero-plugin vanilla parity and multi-region lockstep determinism hold with the plugin host active, and `--replay` reproduces plugin async I/O deterministically. The Vanilla comparator matched 175 join packets, `play` compares raw packets and recorded output across a join and teleport with and without the empty host, `rig/lockstep.calx` checks raw split-region replay and `plugin_defined_events` compares byte-identical packets with native and WASM plugins across distinct region owners at one and four workers ([#652](https://github.com/ellipog/calcite/pull/652)), and `plugin_live_services` proves both runtimes replay live HTTP, SQLite and file I/O through `calcite --replay` without repeating it and with identical packet and callback output ([#672](https://github.com/ellipog/calcite/pull/672)); the suites passed in Linux debug and release with leak checks at `89ff5d55`.
 - [x] **G7.7** `/update`, `/upgrade`, `/profile`, `/quarantine`, rescue journal, and 5-language i18n checks pass with plugins loaded. With native and WASM plugins loaded together, `plugin_ops_gate` checks bare `/update`, `/update --plugins` installation, cold activation and rollback, `/upgrade` refusal, forced staging and rollback, and rescue journal replay for both runtimes ([#633](https://github.com/ellipog/calcite/pull/633)), plus `/profile`, `/mspt`, `/tps`, `/health`, `/quarantine`, RPC, RCON, Query and dashboard output, and localized output in all five languages; it and `plugin_live_services` passed in Linux debug and release with leak checks at `945f99d3`.
 - [ ] **G7.8** Mod Ports listings show each supported combination's server and player requirements, the original project link, credits for original authors and port maintainers, the license or permission basis, and unofficial or confirmed official status. For both a regular plugin and a port, from manual and BYO-CI submissions, only the exact approved plugin ID, literal version and SHA-256 is published, installed or auto-updated through the directory, and a pending or rejected update leaves the last approved release available ([`DESIGN.md`](plugins/DESIGN.md#admin-review-and-release-checks-g78), `CAL-1574`)
 - [ ] **G7.9** World storage providers' P0 and P1 (`CAL-1716`, `CAL-1717`) pass together on one build: Anvil parity with no provider, crash recovery through the rescue journal, the same results from native and WASM providers, no silent fallback when a pinned provider is missing, and a single-block save on the negotiated delta path that builds no whole-chunk NBT, journal included ([`STORAGE.md`](plugins/STORAGE.md#5-gate-g79), `CAL-1715`)
@@ -335,7 +335,7 @@ Measure Calcite against the servers it would replace, then run it for real.
 - **P8.3** Profile the slowest systems and fix them, rerunning the rig after every fix.
 - **P8.4** Soak test: run the bot swarm for a full day to catch memory leaks and slow drift in tick time.
 - **P8.5** Operations: read vanilla's server.properties, ops, whitelist and ban files so a server folder moves over unchanged, and add the console, RCON, logs, metrics and crash reports.
-- **P8.6** Move one of your own servers over, keeping backups. Because worlds round-trip, vanilla or Paper stays your fallback. Older worlds go through vanilla 26.3 first (D31).
+- **P8.6** Move one of your own servers over, keeping backups. Because worlds round-trip, a vanilla or Paper server of the same version stays your fallback. Calcite upgrades an older world as it opens it, as vanilla does, and `--forceUpgrade` upgrades every chunk at once.
 
 **Done when**
 
@@ -354,7 +354,7 @@ Make Calcite the best server to write plugins for. Determinism (D21) is the secr
   - a plugin manifest with dependencies on other plugins
 - **P9.2** A Calx language server (diagnostics, completion, go-to-definition, hover docs from the host API), which the VS Code extension from P3.10 switches to (D65).
 - **P9.3** A plugin test harness: headless Calcite, scripted bots (the rig's bot) and recorded input logs replayed against the plugin, with assertions on world state and packets.
-- **P9.4** The docs website, built from the Markdown both repos have been keeping since Phase 0 (D40). Pick the site generator then. It covers the Calx guide and reference, the plugin guide, and the generated host API reference. The five samples become tutorials. The Calx part came earlier: the Calx website is built now, in `calx/site/`, on its own track (D174, CLX-60), and is live at https://calxlang.com. P9.4 adds the plugin guide and the host API reference to it.
+- **P9.4** The docs website, built from the Markdown both repos have been keeping since Phase 0 (D40). It covers the Calx guide and reference, the plugin guide, and the generated host API reference. The five samples become tutorials. The Calx part is at https://calxlang.com, built in `calx/site/` (D174, CLX-60). Calcite's own site, in [`site/`](../site/README.md), has the server guide, the plugin guide and the host API reference at https://calcitemc.com/docs.
 - **P9.5** A profiler view for the per-plugin data from P7.6.
 - **P9.6** SDKs for WASM addons in other languages, Rust first, generated from the host API.
 - **P9.7** Custom content without client mods: helpers for data components, item models, dialogs and data-pack registries.
@@ -367,12 +367,12 @@ Make Calcite the best server to write plugins for. Determinism (D21) is the secr
 
 ## Moving to new Minecraft versions
 
-New drops arrive roughly quarterly, so treat each one as a routine update rather than a project, and support one version at a time. 26.4 is expected around the end of 2026, while the early phases are still running. Stay on 26.3 until Phase 5 is done, so goldens don't change underneath work in progress.
+New drops arrive roughly quarterly, so treat each one as a routine update rather than a project. `main` supports one version at a time, 26.4.1 now. It moved from 26.3 to 26.4 on 2026-12-09 (D2261). The version it leaves gets a branch named after it, such as `26.3`, whose own nightlies `nightly.yml` can still build.
 
-1. Put the new jar in `oracle/jars/` and regenerate the data tables.
+1. Pin the new jar in `oracle/versions.json`, fetch it with `oracle/fetch.calx` and regenerate the data tables.
 2. Record new goldens and diff them against the old ones. That diff shows exactly how vanilla's behavior changed. Since the jar is unobfuscated, a diff of the decompiled code between versions is readable too.
 3. Run Calcite against the new goldens. Every failure is a to-do item.
-4. Bump the protocol version once the suites are back where they were. Upgrade existing worlds by opening them in the new vanilla version (D31).
+4. Bump the protocol version once the suites are back where they were, and port the new version's data fixes, so existing worlds are upgraded as they're opened.
 
 ## Decisions
 
@@ -386,13 +386,13 @@ Notes on licensing and legal questions:
 - **Hosts and contributors (D2190).** Anyone may run or offer Calcite, hosting companies and panels included, with no separate license ([`hosting.md`](hosting.md)). Contributions are licensed under MIT like the rest of Calcite, with no CLA.
 - **The name.** "Calcite" can't be registered for software as it stands: Adobe holds CALCITE for its typeface, in the EU for computer software (EUTM 001012731, renewed to 2028) and in the US for font software (2449593), and Apache Calcite is the ASF's unregistered mark for a data framework. Using it for a Minecraft server is a different market from both, so Calcite keeps it, but a hosting business needs a name of its own to register.
 - **Code written by agents.** Copyright needs a human author: the US Copyright Office's 2025 report and *Thaler v. Perlmutter* say so, and Norway's and the EU's originality test, the author's own intellectual creation, points the same way. How much of Calcite is protected depends on how much of it is Elliot's creative choices rather than generated text, which no court has measured for code. That limits any license. The record of Elliot's direction, in the plan, the decision log and the task history, is the evidence, and the brand and running Calcite best are the protection that doesn't depend on it.
-- Bit-exact parity means reproducing Mojang's behaviour closely, and vanilla's code is easy to read now that it's unobfuscated. Mojang's code has no license that allows copying, so Calcite is written from it as a reference, in its own structure for regions and actors. Where the bits force it, the arithmetic still follows vanilla's, in the same order. That raises the same derivative-work question every third-party server lives with. Before publishing anything, read Mojang's EULA and usage guidelines; I'm not a lawyer.
-- Wasmtime's Apache 2.0 license is fine to embed in Calcite; its license and NOTICE go in THIRD_PARTY.txt when it lands. No other native library is vendored: zlib, lz4 and the crypto are written in Calx's runtime (D118).
+- Bit-exact parity means reproducing Mojang's behaviour closely, and vanilla's code is easy to read now that it's unobfuscated. Mojang's code has no license that allows copying, so Calcite is written from it as a reference, in its own structure for regions and actors. Where the bits force it, the arithmetic still follows vanilla's, in the same order. That raises the same derivative-work question every third-party server lives with. Mojang's EULA and usage guidelines apply to what's published; I'm not a lawyer.
+- **Third-party code.** Release archives ship Wasmtime's library, under the Apache License 2.0 with LLVM exceptions, beside the server. Calx's runtime writes its own lz4 and crypto (D118), and carries a few pieces of others' code: libdeflate, Żmij, bzip2's decoder table, SQLite and more. [`THIRD_PARTY.txt`](../THIRD_PARTY.txt) has every notice for what's in the binaries, and goes in each archive. Code copied or ported from elsewhere adds its notice there in the same change.
 - For Bedrock, Geyser's standalone proxy translates to the Java protocol, so it should work in front of Calcite unchanged. Bedrock-only accounts would need an auth plugin along the lines of Floodgate.
 
 ## Repo layout
 
-There are two repos side by side (D38). Everything derived from your vanilla jar stays gitignored; only case inputs and hashes are committed.
+There are two repos side by side (D38). Everything derived from the vanilla jar stays gitignored; only case inputs and hashes are committed.
 
 ```
 calx/
@@ -400,8 +400,9 @@ calx/
 ├─ runtime/              # C: sockets, threads, queues, compression, crypto (Windows + Linux)
 ├─ std/                  # Calx standard library, including Java-compatible collections
 ├─ tests/                # small Calx programs with expected output
-├─ tools/                # the VS Code extension (P3.10); later the language server
-├─ bench/                # Phase 3: the tick-loop benchmark in Calx and Rust, results per commit
+├─ tools/                # editor support (VS Code, Zed, Vim, Helix, Sublime), installers, table generators
+├─ bench/                # the tick-loop benchmark in Calx and Rust, and others; results per commit
+├─ site/                 # calxlang.com
 └─ docs/
    ├─ README.md          # docs index and page order
    ├─ CALX_SPEC.md       # designed but not yet built
@@ -411,31 +412,44 @@ calx/
 
 calcite/
 ├─ src/                  # Calcite, written in Calx
-│  └─ rig/               # the Calcite adapter, the protocol bot (session.calx) and the benchmark swarm (swarm.calx)
+│  ├─ rig/               # the Calcite adapter, the protocol bot (session.calx) and the benchmark swarm (swarm.calx)
+│  └─ test/              # Calcite's tests, run by run.calx
 ├─ plugins/
-│  ├─ api/               # the host API; bindings and reference docs are generated from it
-│  └─ samples/           # the five sample addons
+│  ├─ api/               # the host API: HOST_API.md and the calcite_v1 schema everything else is generated from
+│  ├─ sdk/               # the SDK plugins import, generated from the schema
+│  ├─ directory/         # the plugin directory's schemas and examples
+│  └─ samples/           # the five sample addons and three showcases
 ├─ oracle/
-│  ├─ jars/              # gitignored: server-26.3.jar, fetched by fetch.calx
+│  ├─ jars/              # gitignored: server-<version>.jar, fetched by fetch.calx
 │  ├─ work/              # gitignored: the data generator's working directory
-│  ├─ datagen/           # runs the data generator into generated/26.3/ and converts it
+│  ├─ datagen/           # runs the data generator into generated/<version>/ and converts it
 │  ├─ fetch.calx         # fetches and verifies the jar against versions.json (D62)
 │  ├─ versions.json      # committed: each version's pinned jar URL, size and SHA-1
 │  └─ vanilla-adapter/   # Java 25 harness and agent
 ├─ rig/
-│  ├─ runner/            # Python: dispatch, goldens, diff, scoreboard
+│  ├─ runner/            # Calx: dispatch, goldens, diff, scoreboard, sessions
 │  ├─ differences/       # registry of deliberate differences
+│  ├─ fixtures/          # the commands and inputs sessions play
+│  ├─ lockstep.calx      # compares two Calcite builds tick by tick
 │  └─ PROTOCOL.md        # adapter wire format and probe signatures
 ├─ cases/                # committed: inputs only
-├─ expected/26.3/        # committed: hash of vanilla's output per case
-├─ golden/26.3/          # gitignored: full vanilla outputs
-├─ generated/26.3/       # gitignored: data generator output
+├─ expected/<version>/   # committed: hash of vanilla's output per case
+├─ golden/<version>/     # gitignored: full vanilla outputs
+├─ generated/<version>/  # gitignored: data generator output
+├─ bench/                # the bot benchmark and others, with results per commit
+├─ site/                 # calcitemc.com: the website, the docs and the plugin store
+├─ tools/                # CI's planner and checks, the ABI generator, chart and media publishing
+├─ deploy/, docker/      # the store's deployment, container images and hosting panel eggs
+├─ prototypes/           # design prototypes
 └─ docs/
    ├─ PLAN.md            # this file
    ├─ decisions.md       # the decision log
    ├─ global-systems.md  # Phase 0: world-wide systems and where each runs
    ├─ sketches/          # Phase 0: the tick loop, a region and a packet handler in imagined Calx
-   └─ plugins/           # Phase 7: plugin developer guide
+   ├─ guide/             # the server guide
+   ├─ parity/            # the gap audit, scenario coverage and the generated checklist
+   ├─ i18n/              # translations
+   └─ plugins/           # the plugin guide, and the generated host API reference
 ```
 
 ## Toolchain
@@ -443,12 +457,10 @@ calcite/
 | Tool | Version | Needed for |
 | --- | --- | --- |
 | Java | 25 (26.x requires it) | Vanilla adapter, data generator |
-| LLVM / clang | 23 on both platforms | Calx output, the compiler itself |
-| MSVC toolset and Windows SDK | Any recent | Linking with clang on Windows |
-| CMake and Ninja | CMake 4, Ninja 1.13 | Building the compiler and runtime |
-| Python | 3.14 | Rig runner, datagen converter |
-| Rust | Stable | The Phase 3 reference benchmark only |
-| Linux | Ubuntu 26.04 (WSL is fine) | Second platform from the first commit |
+| Calx | The nightly CI uses, or newer | Everything: the server, its tests, the rig and the tools. It brings its own clang and lld |
+| Bun | 1.4.5, as CI pins | The website and its charts |
+| Clang 23, CMake 4 and Ninja 1.13 | | Building Calx itself, with Rust for its Phase 3 reference benchmark |
+| Linux and Windows | CI runs Ubuntu 22.04 and 24.04, and Windows Server | Both platforms from the first commit |
 
 ## Terms
 
@@ -459,7 +471,7 @@ The plan's working vocabulary, so it reads the same wherever you take it.
 | Calcite | The Minecraft Java server, written in Calx |
 | Calx | The language: compiled to C by a C++ compiler, then built with clang |
 | Canonical order | The fixed chunk order (D29) in which both Calcite and the rig's vanilla driver decorate features |
-| Central world actor | The one actor that owns global state such as world time, weather, entity IDs and scoreboards, and runs the global phase |
+| Central world actor | The one actor, also called the global actor, that owns global state such as world time, weather, entity IDs and scoreboards, and runs the global phase |
 | Deliberate difference | A place where Calcite intentionally differs from vanilla, such as a fixed exploit, listed in the rig |
 | Global phase | The part of each tick where the central world actor has exclusive access to the whole world (D20) |
 | Golden | Vanilla's recorded output for one case; hashes are committed, full outputs stay local |
@@ -471,8 +483,8 @@ The plan's working vocabulary, so it reads the same wherever you take it.
 | Native plugin | A Calx plugin compiled to a shared library and loaded at startup |
 | Oracle rig | The test harness that runs the same inputs through vanilla and Calcite and compares the outputs |
 | Probe | One named function both rig adapters implement, such as an RNG sequence or one generated chunk |
-| Region | A group of chunks ticked by its own actor, Folia-style; regions split and merge as players move |
+| Region | A group of chunks ticked by its own actor, Folia-style; regions split and merge as players move. By default the server runs one owner, `WHOLE`, that holds the world, with only entity work split by region. Splitting the rest is opt-in and unfinished |
 | RNG tape | A log of every random draw with its call site, used to find where two runs diverge |
 | Scoreboard | The rig's report of passing cases per suite, and the only measure of progress |
-| Trusted plugin | A native plugin you allow, in the server config, to call C through `extern` and use `unsafe` |
-| WASM addon | A plugin compiled to WebAssembly and run in the embedded Wasmtime runtime |
+| Trusted plugin | A plugin listed in `trusted-plugins`: its source may be built with `unsafe` and `extern`, and with `require-trusted-plugins=true` only a listed plugin's prebuilt library loads |
+| WASM addon | A plugin compiled to WebAssembly and run by Wasmtime, whose library ships beside the server |

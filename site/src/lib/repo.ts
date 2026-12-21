@@ -211,30 +211,30 @@ export interface Phase {
 	gates: { id: string; text: string; done: boolean }[];
 }
 
-/** The plan's ten phases, from docs/PLAN.md's table and sections, and which have passed their gates,
- *  from the README's status line. */
-export function phases(): { phases: Phase[]; passed: number } {
-	const plan = read('docs/PLAN.md');
-	const passed = Number(/Phases 0 to (\d+) have passed their gates/.exec(read('README.md'))?.[1] ?? -1);
+/** The plan's phases, from docs/PLAN.md's table and sections. A phase has passed once every gate in
+ *  its section is ticked, and `passed` is the last of them with every phase before it passed too. */
+export function phases(plan = read('docs/PLAN.md')): { phases: Phase[]; passed: number } {
 	const rows = [...plan.matchAll(/^\| (\d) \| ([^|]+) \| ([^|]+) \|$/gm)];
-	return {
-		passed,
-		phases: rows.map((r) => {
-			const n = +r[1];
-			const at = plan.search(new RegExp(`^## Phase ${n}:`, 'm'));
-			const next = plan.slice(at + 1).search(/^## /m);
-			const sec = at < 0 ? '' : plan.slice(at, next < 0 ? undefined : at + 1 + next);
-			const plain = (t: string) => t.replace(/\*\*/g, '').trim();
-			return {
-				n,
-				builds: r[2].trim(),
-				gate: r[3].trim(),
-				state: n <= passed ? 'done' : n === passed + 1 ? 'now' : 'next',
-				tasks: [...sec.matchAll(/^- \*\*(P\d+\.\d+)\*\* (.+)$/gm)].map((m) => ({ id: m[1], text: plain(m[2]) })),
-				gates: [...sec.matchAll(/^- \[( |x)\] \*\*(G\d+\.\d+)\*\* (.+)$/gm)].map((m) => ({ id: m[2], text: plain(m[3]), done: m[1] === 'x' || n <= passed })),
-			};
-		}),
-	};
+	if (!rows.length) throw new Error('docs/PLAN.md: no table of phases ("| 0 | what it builds | its gate |"); fix it, or phases() in site/src/lib/repo.ts');
+	const plain = (t: string) => t.replace(/\*\*/g, '').trim();
+	const list = rows.map((r) => {
+		const n = +r[1];
+		const at = plan.search(new RegExp(`^## Phase ${n}:`, 'm'));
+		const next = plan.slice(at + 1).search(/^## /m);
+		const sec = at < 0 ? '' : plan.slice(at, next < 0 ? undefined : at + 1 + next);
+		const gates = [...sec.matchAll(/^- \[( |x)\] \*\*(G\d+\.\d+)\*\* (.+)$/gm)].map((m) => ({ id: m[2], text: plain(m[3]), done: m[1] === 'x' }));
+		if (!gates.length) throw new Error(`docs/PLAN.md: no gates under "## Phase ${n}:", as "- [x] **G${n}.1** ..."; fix it, or phases() in site/src/lib/repo.ts`);
+		return {
+			n,
+			builds: r[2].trim(),
+			gate: r[3].trim(),
+			tasks: [...sec.matchAll(/^- \*\*(P\d+\.\d+)\*\* (.+)$/gm)].map((m) => ({ id: m[1], text: plain(m[2]) })),
+			gates,
+		};
+	});
+	const open = list.findIndex((p) => p.gates.some((g) => !g.done));
+	const passed = (open < 0 ? list.length : open) - 1;
+	return { passed, phases: list.map((p, i) => ({ ...p, state: i <= passed ? 'done' : i === passed + 1 ? 'now' : 'next' })) };
 }
 
 /** A section of a Markdown file: from its heading to the next heading as high or higher, without

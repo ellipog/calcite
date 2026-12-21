@@ -1,16 +1,20 @@
-# Parity with vanilla 26.3
+# Parity with vanilla
 
-What Calcite lacks against vanilla 26.3, area by area, checked against vanilla's source and Calcite's code on 2026-11-30 ([D1152](../decisions.md)). Phase 6 is done when nothing here is left (G6.3), a second audit finds nothing more (G6.4, CAL-520), and some rig session runs each area's behaviour (G6.5, CAL-521) ([D1161](../decisions.md)). A row goes once the change that does it lands.
+What Phase 6 checked Calcite against, and what the rig's sessions run. The audit of 2026-11-30 compared vanilla 26.3's source with Calcite's code, area by area ([D1152](../decisions.md)): entities; items, combat, loot, advancements and menus; commands and data packs; world generation and storage; blocks and block entities; and the server, protocol and world-wide systems. Every gap it listed has been closed, so its lists are gone. A second audit (G6.4) and a session for each area's behaviour (G6.5) followed ([D1161](../decisions.md)), and Phase 6 passed on 2026-12-11.
 
-| Area | File | Tasks |
-|---|---|---|
-| Entities | [entities.md](entities.md) | CAL-481 to CAL-492 |
-| Items, combat, loot, advancements, menus | [items.md](items.md) | CAL-493 to CAL-497 |
-| Commands and data packs | [commands.md](commands.md) | CAL-498, CAL-499, CAL-494 |
-| World generation and storage | [worldgen.md](worldgen.md) | CAL-499 to CAL-502, CAL-74 |
-| Blocks and block entities | [blocks.md](blocks.md) | CAL-503, CAL-504 |
-| Server, protocol and world-wide systems | [systems.md](systems.md) | CAL-505 to CAL-510, CAL-58 |
+| File | What it holds |
+|---|---|
+| [coverage.md](coverage.md) | Which vanilla behaviour some rig session runs, and what none did, by risk. Written by hand for 26.3, last updated on 2026-12-04 |
+| [checklist.md](checklist.md) | Every entry of vanilla's own registries, data and mob AI against the sessions. Generated, so don't edit it |
 
-Which of each area's behaviour a rig session runs, and what none does yet, by risk: [coverage.md](coverage.md) (G6.5). Every entry of vanilla's own registries, data and mob AI against the sessions: [checklist.md](checklist.md), written by `rig/runner/checklist.calx`.
+Differences Calcite keeps on purpose are in [`rig/differences/`](../../rig/differences/README.md).
 
-Known differences the rig shows, apart from these, are Phase 6 tasks: CAL-526, CAL-527, CAL-542, CAL-544, CAL-548, CAL-550, CAL-568, CAL-606, CAL-607, CAL-608, CAL-613, CAL-615.
+## Regenerating the checklist
+
+`rig/runner/checklist.calx` reads the data generator's output, vanilla's command tree and the decompiled server for the version it names. No script decompiles the server: run Vineflower 1.12.0 by hand on the server jar in `oracle/work/versions/<version>/`, with its output in `oracle/decompiled/<version>/`, which stays out of the repo. Then:
+
+```sh
+calx oracle/datagen/datagen.calx --version 26.4.1
+calx oracle/datagen/command_tree.calx --version 26.4.1
+calx run --release rig/runner/checklist.calx
+```

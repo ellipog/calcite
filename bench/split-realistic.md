@@ -23,7 +23,7 @@ cd site
 bun run chart -- "../$out/chart.json" --both --out "../$out/split-realistic.png"
 ```
 
-WHOLE uses the default tick path. The split modes enable live region actors. The default rotation is WHOLE and split pools 1, 2, 4 and 8. The first four modes pin the server to CPUs 0–3 and the bots to 4–7. Split 8 pins both processes to 0–7, so it is not an isolated comparison with the others.
+WHOLE uses the default tick path. The split modes run with `--live-region-actors`, which isn't finished and is off by default. The default rotation is WHOLE and split pools 1, 2, 4 and 8. The first four modes pin the server to CPUs 0–3 and the bots to 4–7. Split 8 pins both processes to 0–7, so it is not an isolated comparison with the others.
 
 Set `CALCITE_REALISTIC_SERVER_CPUS`, `CALCITE_REALISTIC_BOT_CPUS` and `CALCITE_REALISTIC_SHARED_CPUS` to override those CPU lists using `taskset -c` syntax. For a 32-CPU run, set the server and bot lists to `0-15` and `16-31`, respectively. Set the shared list to `0-31` for the shared comparison, and set `CALCITE_REALISTIC_SPLIT_16=1` to add split 16 to the rotation. Split 16 uses the separate server and bot lists.
 
@@ -33,9 +33,11 @@ CALCITE_REALISTIC_SERVER_CPUS=0-15 CALCITE_REALISTIC_BOT_CPUS=16-31 \
   calx run --release bench/split_realistic.calx -- run "$out/timing-32cpu" "$out/fixture" "$out/bench-server" "$out/swarm"
 ```
 
-Use `ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]` to compare two builds of the benchmark executable in one mode, `split-4` by default. Each of the five default blocks runs base, head, head and base legs. `timings.csv` lists each leg. `summary.txt` gives each build's median mean, p50 and p95, and the median of the per-block deltas (the head legs' average minus the base legs'). Each leg's world copy is deleted once the leg has run.
+`run` takes the number of rounds as a last argument, 5 by default and at least 5. Set `CALCITE_REALISTIC_BOTS` to a number of bots from 8 to 100.
 
-`prepare FIXTURE SERVER [RADIUS] flat` makes a flat world instead, with random tick speed 48. Set `CALCITE_REALISTIC_VIEW` to a view and simulation distance from 2 to 10. A smaller distance puts a larger share of each region's chunks on its border.
+Use `ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]` to compare two builds of the benchmark executable in one mode, `split-4` by default. Each of the five default blocks, or at least three, runs base, head, head and base legs. `timings.csv` lists each leg. `summary.txt` gives each build's median mean, p50 and p95, and the median of the per-block deltas (the head legs' average minus the base legs'). Each leg's world copy is deleted once the leg has run.
+
+`prepare FIXTURE SERVER [RADIUS] [flat]` pregenerates a radius of 256 blocks, or 512. With `flat` after the radius, it makes a flat world with random tick speed 48. Set `CALCITE_REALISTIC_VIEW` to a view and simulation distance from 2 to 10. A smaller distance puts a larger share of each region's chunks on its border.
 
 Set `CALCITE_REALISTIC_HUB` to a spacing from 1 to 64 blocks to put every bot at the first site instead, on a square grid that far apart, so they make one crowded region. The bots don't fall, so the fixture gives each bot a stone floor at y 127 under all of its roam, with air above it, and each bot is teleported there as soon as it joins. The pads follow `CALCITE_REALISTIC_BOTS` and `CALCITE_REALISTIC_HUB`, so prepare and run a hub fixture with the same values. With 100 bots, a spacing of 48 needs a fixture prepared with a 512-block radius, and its region weighs enough to be cut into cells (D2512).
 

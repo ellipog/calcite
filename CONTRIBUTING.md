@@ -8,14 +8,14 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 
 ## Pull requests
 
-- Use a short, imperative title. Squash-merged PR titles feed directly into the nightly changelog (`Optimize`, `Speed up`, `Cut` and `Reduce` group under Performance; `Add`, `Implement`, `Support` and `Upgrade` under Features; others under Fixes).
-- Start `## Summary` with a short plain-English explanation of what changed for players, server operators or developers, without symbol names or file paths. Put the code-level breakdown (files, functions, vanilla classes/methods, decision IDs, packet/RNG counts) under `## Details`.
+- Use a short, imperative title of 8 to 120 characters, starting with a capital letter. Squash-merged PR titles feed directly into the nightly changelog. Changes to the server or `plugins/sdk/` are grouped by the title: `Optimize`, `Speed up`, `Cut` and `Reduce` under Performance; `Add`, `Implement`, `Support`, `Upgrade`, `Introduce`, `Enable` and `Port` under Features; others under Fixes. Everything else, such as tests, tools and docs, goes in a section of its own.
+- Start `## Summary` with a short plain-English explanation of what changed for players, server operators or developers, without symbol names, file paths, decision IDs or code blocks. Put the code-level breakdown (files, functions, vanilla classes/methods, decision IDs, packet/RNG counts) under `## Details`.
 - Add or update tests for every behavior change, and run existing tests before opening a PR so nothing regresses.
 - For performance changes (tick time, throughput, memory or startup), include a `## Performance` section with before/after measurements and an embedded chart in Calcite's site style rendered with `cd site && bun run chart`. Host chart PNGs on the `media` branch under `charts/<area>/<slug>/` (using `calx tools/publish_media.calx`, or on your fork's `media` branch, or attach them directly to the PR on GitHub); never commit PR chart PNGs to `main`. Ready PRs with `## Performance` (or `## Benchmark(s)`) fail `PR standards` CI without an embedded image, and links to `ellipog/calcite`'s `media` branch must follow the organized layout below.
 - List the checks you ran (and anything you didn't run, such as the Java oracle rig) in the PR description.
 - Keep all seven supported languages (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`) in sync whenever you add or change Calcite commands, in-game messages, Calcite-styled console/server logs, `calcite.properties` keys, website strings, or translated docs (`docs/i18n/{zh-CN,ja,es,pt-BR,nb,sv}/`). Write natural, native-sounding phrasing for each language rather than literal English translations.
-- CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, embedded performance chart on performance PRs, `## Verification`, and `## Checklist`, and fails when the PR text or a changed file names or links the private task tracker (write task IDs such as `CAL-163` as plain text); `Format` runs `calx fmt --check` on changed Calx files; `i18n parity` runs `calx tools/check_i18n.calx` across server translations, `calcite.properties` descriptions, console `Look.Words` logs, and translated docs; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
-- `Rig` CI runs against the newest complete `v*` release of `ellipog/calx` on both PRs and `main` pushes. If a PR needs a Calx commit that is newer than the newest complete release, put that commit's full 40-character lowercase hex SHA (alone, with an optional trailing newline) in `.github/calx-min-commit`. CI then builds that commit from source (cached per OS and SHA) until `ellipog/calx` publishes a complete `v*` release containing it, at which point `.github/calx-min-commit` retires automatically with no cleanup PR required. Any malformed file, unknown SHA, or failed comparison stops `Plan` with an error.
+- CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, embedded performance chart on performance PRs, `## Verification`, and a `## Checklist` with every box ticked, and fails when the PR text or a changed file names or links the private task tracker (write task IDs such as `CAL-163` as plain text); `Format` runs `calx fmt --check` on changed Calx files, apart from `plugins/samples/` and `docs/sketches/`; `i18n parity` runs `calx tools/check_i18n.calx` across server translations, `calcite.properties` descriptions, console `Look.Words` logs, and translated docs; `Site` runs website tests, typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes. `Rig gate` runs on Linux only, unless a maintainer adds the `windows-ci` label, or `full-ci` for every test on both systems. CI also checks that the plugin guide names every plugin ABI function, event and provider in every language, and that tests in `src/test/` import `test.support.loopback` rather than copy its server harness.
+- `Rig` CI on `main` runs against the newest complete `v*` release of `ellipog/calx`, and on PRs against the newest one `main` has passed on. If a PR needs a Calx commit that is newer than the newest complete release, put that commit's full 40-character lowercase hex SHA (alone, with an optional trailing newline) in `.github/calx-min-commit`. CI then builds that commit from source (cached per OS and SHA) until `ellipog/calx` publishes a complete `v*` release containing it, at which point `.github/calx-min-commit` retires automatically with no cleanup PR required. Any malformed file, unknown SHA, or failed comparison stops `Plan` with an error.
 
 ### Group related changes
 
@@ -27,7 +27,7 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 
 ## Performance charts
 
-`site/scripts/chart.tsx` renders Calcite-styled cobalt-on-paper PNG charts across 12 panel types (`bar`, `compare`, `line`, `columns`, `breakdown`, `range`, `delta`, `waterfall`, `scatter`, `heatmap`, `histogram`, `table`), with multi-panel layouts (`layout` or arbitrary `rowsLayout`), KPI stat strips, reference lines, log axes, spread bands, annotations, CSV input, and batch mode:
+`site/scripts/chart.tsx` renders Calcite-styled cobalt-on-paper PNG charts across 12 panel types (`bar`, `compare`, `line`, `columns`, `breakdown`, `range`, `delta`, `waterfall`, `scatter`, `heatmap`, `histogram`, `table`), with multi-panel layouts (`layout` or arbitrary `rowsLayout`), KPI stat strips, reference lines, log axes, spread bands, annotations, CSV input, and batch mode. It needs [Bun](https://bun.sh) (CI uses 1.4.5), and `bun install` once in `site/`:
 
 ```sh
 cd site
@@ -65,11 +65,13 @@ Embed light and dark charts with `<picture>`:
 
 ## Running checks
 
-Formatting and i18n parity:
+Formatting, i18n parity, plugin guide coverage and the loopback harness check:
 
 ```sh
 calx fmt --check <files>
 calx tools/check_i18n.calx --base origin/main
+calx tools/check_plugin_guides.calx
+calx tools/check_loopback.calx <src/test files>
 ```
 
 Plugin ABI: after editing `plugins/api/v1/calcite_v1.toml`, regenerate the host module, SDK and reference docs, and commit what it writes (`--check` fails on drift):
@@ -85,11 +87,11 @@ Single test:
 calx src/test/<name>.calx
 ```
 
-Full unit suite (with leak checking):
+Full unit suite, in debug with leak checking (only debug builds have it) and in release:
 
 ```sh
 CALX_LEAKS=1 calx src/test/run.calx --suite --mode debug
-CALX_LEAKS=1 calx src/test/run.calx --suite --mode release
+calx src/test/run.calx --suite --mode release
 ```
 
 Oracle rig probes (for vanilla parity changes; requires Java 25 for vanilla recording and packet checks):
@@ -104,8 +106,8 @@ Multi-threaded lockstep check:
 calx rig/lockstep.calx
 ```
 
-Website (`site/`):
+Website (`site/`, after `bun install`):
 
 ```sh
-cd site && bun run typecheck && bun run lint && bun run build
+cd site && bun test && bun run typecheck && bun run lint && bun run build
 ```

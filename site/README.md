@@ -26,7 +26,8 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `bun run lint` | ESLint |
 | `bun run data` | Regenerates `src/lib/data.ts` only |
 | `bun run tiles` | Redraws the Bayer tiles in `src/styles/tiles.css` and the icons in `src/app/` |
-| `bun run banner` | Redraws the repo README's banner, `assets/logo/calcite-banner.png` |
+| `bun run banner` | Redraws the repo README's banner, `assets/logo/calcite-banner.png` and `calcite-banner-dark.png` |
+| `bun run readme` | Redraws the repo README's world generation chart in `assets/readme/`, and rewrites the table under it in `README.md` and its translations, from `bench/results` |
 | `bun run chart` | Renders Calcite-styled PNG charts (12 panel types, multi-panel/custom grids, CSV & CLI modes) for PRs and benchmarks |
 | `bun run post` | Renders a 1600 × 900 social post PNG and 30 fps MP4 from a JSON spec in `scripts/posts/` into `build/posts/` |
 
@@ -34,7 +35,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 
 | Page | Source |
 |---|---|
-| `/` | `src/app/(site)/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, which phases have passed from `docs/PLAN.md` and the top-level `README.md`, the count of differences from `rig/differences/`, the protocol bot's scenarios, each by name, from `known_scenario()` in `src/rig/session.calx`, the count of cases for each step of world generation from `cases/<probe>/*.json` and the homes sample |
+| `/` | `src/app/(site)/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, the count of differences from `rig/differences/`, the protocol bot's scenarios, each by name, from `known_scenario()` in `src/rig/session.calx`, the count of cases for each step of world generation from `cases/<probe>/*.json` and the homes sample |
 | `/benchmarks` | `src/lib/data.ts` |
 | `/docs` and `/docs/*` | `docs/guide/*.md`, `docs/pregen.md`, `docs/hosting.md` and `plugins/api/HOST_API.md`, in the order `docs/guide/README.md` lists them |
 | `/docs/plugins` | The plugins overview, in the docs frame: sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
@@ -134,7 +135,7 @@ An address with no page (`src/app/not-found.tsx`) shows a strip of a finished wo
 
 ### No roadmap
 
-The site has no roadmap. `/roadmap` redirects to the home page (`next.config.ts`), and links in the docs to `docs/PLAN.md` go to it on GitHub. The plan's phases are still read, from `docs/PLAN.md` and the top-level README's status line (`phases()` in `src/lib/repo.ts`), so a feature whose phase hasn't passed its gate is tagged "in progress" or "not built yet", and the plugins page says the host isn't built until Phase 7 has passed.
+The site has no roadmap. `/roadmap` redirects to the home page (`next.config.ts`), and links in the docs to `docs/PLAN.md` go to it on GitHub. The plan's phases are still read from `docs/PLAN.md` (`phases()` in `src/lib/repo.ts`): a phase has passed once every gate in its section is ticked. `/docs/plugins` calls the SDK a preview until Phase 7 has passed. A plan with no table of phases, or a phase with no gates, stops the build.
 
 ### Search and link previews
 
@@ -146,7 +147,9 @@ Each page also says what it is in structured data, a JSON-LD script from `src/li
 
 `src/app/manifest.ts` tells a browser or a phone's home screen the site's name, icons and paper.
 
-The repo README's banner, drawn by `scripts/banner.tsx`, is the home page's first screen, 1600 by 704: the kicker and the name on the left, the lead (`SITE.lead`) on the right, and under them the hero's own flight, its first frame over the world `BANNER_SEED` makes (`firstFrame()` in `src/lib/brand/hero.ts`), which shares the hero's look, so a change to the hero shows in the banner the next time it's drawn. The lead is set in Bricolage's regular weight, from `src/app/fonts/BricolageGrotesque-Regular.woff`, Google Fonts' Latin subset. The brand guide draws the same header live.
+The repo README's banner, drawn by `scripts/banner.tsx`, is 1600 by 600: the name, and under it the home page hero's own flight, its first frame over the world `BANNER_SEED` makes (`firstFrame()` in `src/lib/brand/hero.ts`), which shares the hero's look, so a change to the hero shows in the banner the next time it's drawn. It's drawn twice, ink on paper for GitHub's light theme and paper on ink for its dark one. The name is the only text in it, since the README's own text can be translated and read on a phone. The brand guide draws the same header live.
+
+The README's world generation chart, drawn by `scripts/readme.tsx`, comes in both themes and in two layouts, one for a phone. GitHub picks one of the four from the README's `<picture>`. Run `bun run readme` after a benchmark: `src/lib/readme.test.ts` fails while the chart, the table under it or the README's other measurements differ from `bench/results` and `bench/README.md`.
 
 Social status posts (`scripts/post.tsx`) share the same fonts, Bayer dither, chart reveal, progress bar and voxel flight. Pass a JSON spec from `scripts/posts/` (`bun run post -- scripts/posts/phase-6.json`, with `--png`, `--mp4`, or `--out <prefix>` optional) to write a 1600 × 900 PNG and a 30 fps H.264 MP4 into `build/posts/`.
 
@@ -159,7 +162,7 @@ src/app/               the root layout, icons, the site's card, robots.txt and t
 src/components/ui/     the components, each drawn in the brand's dither
 src/components/site/   pieces of the public pages: the header, the footer and its ground, the strip of steps, the charts, the page and docs navs
 src/lib/               the brand's math and tiles, the Markdown parser, what's read from the repo
-scripts/               data.ts, tiles.ts, banner.tsx, chart.tsx, post.tsx and posts/
+scripts/               data.ts, tiles.ts, banner.tsx, readme.tsx, chart.tsx, post.tsx and posts/
 ```
 
 The internal pages' files end in `.internal.tsx`, which `next.config.ts` only counts as a page extension under `next dev` or with `CALCITE_INTERNAL=1`. A production build doesn't see them at all.
