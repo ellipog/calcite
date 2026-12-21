@@ -423,3 +423,17 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
 | `order` | `i32` | A posição de destino na atividade, a partir de zero, ou -1 para remover. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## storage_current_handle
+
+Retorna o identificador ativo do armazenamento para esta chamada, o mesmo que `open` recebeu. Um provedor pode usá-lo em vez de guardar o identificador entre chamadas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.7 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+```
+
+Resultado: `u64`. O identificador ativo do armazenamento.
