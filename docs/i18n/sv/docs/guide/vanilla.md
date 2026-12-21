@@ -23,7 +23,7 @@ Hur riggen fungerar, och hur du kör den, står i [dess README](../../../../../r
 
 Världar kan flyttas fram och tillbaka: Calcite läser och skriver vanillas format, regionfilerna, `level.dat`, spelardata och resten, så en värld kan flyttas från vanilla till Calcite och tillbaka. Ha ändå en säkerhetskopia: Calcite är inte släppt än.
 
-Calcite uppgraderar en värld som sparats av 1.16 eller senare som vanilla uppgraderar den. En värld från en äldre version måste gå genom vanilla först.
+Calcite uppgraderar en värld från en äldre version som vanilla uppgraderar den, med vanillas datarättningar från 1.9 och framåt. Som vanilla läser den allt äldre som om det kom från 1.9. En värld som fortfarande är i McRegion-formatet, från före 1.2, öppnas inte.
 
 ## Datapaket {#data-packs}
 
@@ -31,7 +31,7 @@ En världs datapaket, i dess mapp `datapacks`, läses in som vanilla läser in d
 
 ## Avsiktliga skillnader {#deliberate-differences}
 
-Varje ställe där Calcite avsiktligt skiljer sig från vanilla finns listat, med de riggfall det täcker, så att en rättning aldrig döljer ett fel och ett fel aldrig går igenom som en rättning. Var och en är en bugg i vanilla som Calcite rättar (`bug`), en exploit som stängs (`exploit`), Calcite som säger vad det är (`identity`), eller vanilla som beror på sin JVM eller sitt system (`platform`).
+Varje ställe där Calcite avsiktligt skiljer sig från vanilla finns listat, med de riggfall det täcker, så att en rättning aldrig döljer ett fel och ett fel aldrig går igenom som en rättning. Var och en är en bugg i vanilla som Calcite rättar (`bug`), en exploit som stängs (`exploit`), något där Calcite gör mer än vanilla (`feature`), Calcite som säger vad det är (`identity`), en genväg som spelare inte kan märka men riggen kan (`performance`), eller vanilla som beror på sin JVM eller sitt system (`platform`).
 
 <!-- differences -->
 

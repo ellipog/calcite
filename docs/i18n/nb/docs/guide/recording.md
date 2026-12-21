@@ -17,7 +17,7 @@ record-inputs=true
 
 Hver oppstart skriver da en ny inndatalogg i `recordings/`, oppkalt etter dagen: `2026-10-28-1.inputs`, så `-2` og videre. Den inneholder det nettverket ga serveren og når, hver tick, klokken, de tilfeldige bytene serveren trakk, svarene fra Mojang, hver linje som ble skrevet i konsollen, og det serveren leste fra filene til verdenen, i den rekkefølgen serveren ba om dem. I tillegg lagrer den en hash av hver pakke serveren sendte og hver linje den logget.
 
-Når du har lastet inn plugins, viser loggen også hvilke kall som gikk over tidsgrensen, hvilke som ble hoppet over fordi pluginen hadde brukt opp tiden sin for denne ticken, og når hver feil oppsto. Ved avspilling følger serveren loggen i stedet for klokka. Dermed stopper den kall, hopper over dem og deaktiverer plugins på samme sted, selv om maskinen er raskere eller tregere. Tidsgrenser under innlasting av plugins blir foreløpig ikke loggført.
+Når du har lastet inn plugins, viser loggen også hva klokka avgjorde for kallene deres, både i ticken og mens pluginene lastes inn og ut: hvilke som gikk over tidsgrensen, hvilke som ble hoppet over fordi pluginen hadde brukt opp tiden sin for denne ticken, og når hver feil oppsto. Ved avspilling følger serveren loggen i stedet for klokka. Dermed stopper den kall, hopper over dem og deaktiverer plugins på samme sted, selv om maskinen er raskere eller tregere. Du kan ikke laste inn plugins på nytt mens serveren tar opp.
 
 En egen tråd skriver loggen etter hver runde i løkken, så ticken venter aldri på disken. Opptaket koster omtrent et mikrosekund for hver chunk på 7 KB som sendes, fordi den må hashes. Når opptak er slått av, koster det ingenting.
 

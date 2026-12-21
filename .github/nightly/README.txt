@@ -29,7 +29,8 @@ The first time, it writes server.properties and eula.txt and stops, as vanilla d
 in eula.txt to agree to Minecraft's EULA (https://aka.ms/MinecraftEULA), and start it again. Then
 it writes calcite.properties, and reads vanilla's data from Minecraft's client jar: from the game
 if a launcher has installed it, or else by downloading the part of the jar that holds it from
-Mojang. The whitelist is on, as vanilla's is by default. The guide: https://calcitemc.com/docs/start
+Mojang. white-list in server.properties says whether only the players on whitelist.json may join.
+The guide: https://calcitemc.com/docs/start
 
 Calcite is open source under the MIT License, in LICENSE, with NOTICE. WASMTIME_NOTICE
 

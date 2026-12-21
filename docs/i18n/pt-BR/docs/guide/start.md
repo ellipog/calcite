@@ -24,7 +24,7 @@ As builds x86-64 acima precisam de um processador com AVX2 (x86-64-v3: Intel Has
 
 No Linux, `grep -c avx2 /proc/cpuinfo` mostra `0` em um processador sem AVX2. O `update` e o `upgrade` de um servidor Legacy instalam só builds Legacy.
 
-Uma build nightly só passou nos testes do Calcite e mais nada, então faça backup do mundo antes de abrir com uma. Cada arquivo se descompacta em uma pasta, `calcite`, com o servidor, o `LICENSE`, o `NOTICE` e um readme curto. Inicie o servidor nessa pasta, ou copie-o para a pasta onde você quer os arquivos do servidor, e siga para [Iniciar](#start-it).
+Uma build nightly só passou nos testes do Calcite e mais nada, então faça backup do mundo antes de abrir com uma. Cada arquivo se descompacta em uma pasta, `calcite`, com o servidor, a biblioteca Wasmtime em que os plugins WASM rodam (`libwasmtime.so`, `wasmtime.dll` ou `libwasmtime.dylib`), o `LICENSE`, o `NOTICE`, o `THIRD_PARTY.txt` e um readme curto e, no Windows, o `start.cmd`. Mantenha a biblioteca Wasmtime ao lado do servidor. As builds da 26.3 não rodam plugins WASM e vêm sem ela. Inicie o servidor nessa pasta, ou copie-o para a pasta onde você quer os arquivos do servidor, e siga para [Iniciar](#start-it).
 
 A página de download também pode [configurar o servidor antes](/pt/download#setup). Escolha um preset, como survival com amigos ou um mundo superplano no criativo, mude o que quiser, liste os jogadores que podem entrar, e o arquivo já vem com `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` e um `server-icon.png`, descompactando em uma pasta com o nome do servidor. Tudo é montado no seu navegador.
 
@@ -90,7 +90,7 @@ cd server
 
 No Windows, execute o `.\start.cmd` do arquivo compactado em vez de `calcite.exe`. Mantenha os dois arquivos juntos para que o script possa restaurar o executável após uma atualização interrompida. Se o serviço ou painel exigir um executável, rode o script com `cmd.exe /c`. Em uma instalação existente, copie o script de um arquivo mais recente para Windows, pois o atualizador do servidor não o instala.
 
-Na primeira vez, ele escreve o `server.properties` com todas as configurações que o vanilla tem, no valor padrão, e o `eula.txt`, e para, como o vanilla. Para aceitar o [EULA do Minecraft](https://aka.ms/MinecraftEULA), coloque `eula=true` no `eula.txt` e inicie de novo. Então ele:
+Na primeira vez, ele escreve o `server.properties` com todas as configurações que o vanilla tem, no valor padrão do vanilla, exceto `white-list`, que vem desligada, e o `eula.txt`, e para, como o vanilla. Para aceitar o [EULA do Minecraft](https://aka.ms/MinecraftEULA), coloque `eula=true` no `eula.txt` e inicie de novo. Então ele:
 
 - escreve `calcite.properties` com as configurações do próprio Calcite ([Configuração](configuration.md));
 - lê os dados do vanilla do jar do cliente do Minecraft: do jogo, se o launcher da Mojang, o Prism Launcher ou o Modrinth App o tiver instalado, ou, senão, baixando da Mojang só os 5.6 MB do jar que guardam esses dados, conferidos com o hash fixo e mantidos em `cache/`;
@@ -100,12 +100,12 @@ Na primeira vez, ele escreve o `server.properties` com todas as configurações 
 Quando fica pronto, o terminal mostra o cartão do servidor, aqui em um início posterior:
 
 ```text
-   calcite   Minecraft 26.4.1 · ready in 4.8 ms
+   calcite   Minecraft 26.4.1 · pronto em 4.8 ms
 
-  ›  Address    localhost:25565
-  ›  Accounts   checked with Mojang
-  ›  World      Default, 10 chunks in view, 10 simulated
-  ›  Players    up to 20
+  ›  Endereço   localhost:25565
+  ›  Contas     verificadas com a Mojang
+  ›  Mundo      Default, 10 chunks de visão, 10 simulados
+  ›  Jogadores  até 20
 ```
 
 Um arquivo ou um pipe, que é como os painéis rodam um servidor, recebe no lugar as linhas exatas do vanilla ([O console](console.md)). O primeiro início cria o cache de boot, `cache/boot.bin`, o que leva cerca de 50 ms a mais, ou meio segundo com o download. Os inícios seguintes o leem e passam a escutar poucos milissegundos depois de começar.

@@ -18,7 +18,7 @@ Pregen minecraft:overworld done: 62500 chunks in 31 s, 1956 a second
 
 ## Elegir qué generar {#choosing-what-to-generate}
 
-Cada jugador, y la consola, tiene su propia selección. Empieza con el valor predeterminado de Chunky: un cuadrado de 500 bloques alrededor de 0, 0, región por región. Estos comandos la modifican, y el siguiente `pregen start` la utiliza:
+Cada jugador, y la consola, tiene su propia selección. Empieza con el valor predeterminado de Chunky: un cuadrado de 500 bloques alrededor de 0, 0, región por región. La de un jugador se olvida cuando se va. Estos comandos la modifican, y el siguiente `pregen start` la utiliza:
 
 | Comando | Qué hace |
 | --- | --- |
@@ -28,7 +28,7 @@ Cada jugador, y la consola, tiene su propia selección. Empieza con el valor pre
 | `pregen radius <radius> [<radius_z>]` | El radio, en bloques. Un rectángulo o una elipse pueden llevar otro radio en el eje `z`. |
 | `pregen shape <shape>` | `square`, `rectangle`, `circle`, `ellipse`, `diamond`, `triangle`, `pentagon`, `hexagon` o `star`. La primera punta de `triangle`, `pentagon`, `hexagon` o `star` apunta al norte. |
 | `pregen pattern <pattern>` | El orden en que se generan los chunks: `region`, los 32 × 32 chunks de un archivo de región de una vez, que escribe cada archivo de golpe y es el más rápido; `concentric`, anillos cuadrados desde el centro; `spiral`, una espiral hacia afuera; o `loop`, fila por fila. |
-| `pregen worldborder` | Un cuadrado del tamaño del borde del mundo, 29 999 984 bloques alrededor de 0, 0. |
+| `pregen worldborder` | Un cuadrado del tamaño del borde del mundo más amplio posible, 29 999 984 bloques alrededor de 0, 0, sin importar cómo esté ajustado el borde del propio mundo. |
 | `pregen selection` | Muestra cuál es la selección actual y cuántos chunks incluye. |
 
 Un chunk entra en el área cuando su centro queda dentro de la forma.
@@ -43,13 +43,13 @@ Un chunk entra en el área cuando su centro queda dentro de la forma.
 | `pregen cancel` | Cancela todas las tareas. |
 | `pregen progress` | Informa del avance de cada tarea. |
 | `pregen quiet <seconds>` | Con qué frecuencia se informa el avance en la consola: cada 5 segundos hasta que se cambie. |
-| `pregen silent` | Desactiva o vuelve a activar esas líneas de progreso. El inicio, fin, pausa y cancelación se siguen anunciando. |
+| `pregen silent` | Desactiva o vuelve a activar esas líneas de progreso y las del chat del jugador que inició una tarea. El inicio, fin, pausa y cancelación se siguen anunciando. |
 
 El jugador que inició una tarea recibe un aviso en el chat cada vez que se completa una décima parte y cuando termina. Los operadores reciben aviso cuando una tarea empieza, se pausa, se reanuda o se cancela, igual que vanilla les avisa de otros comandos.
 
 ## Cómo funciona {#how-it-works}
 
-Una tarea mantiene hasta 1024 chunks a la vez. Carga cada uno con su propio ticket y lo libera en cuanto el chunk queda completamente generado e iluminado. Después el chunk se guarda y se descarga, de modo que la memoria se mantiene estable sin importar lo grande que sea el área. Un chunk que ya estaba guardado completamente generado se lee en lugar de volver a generarse.
+Una tarea mantiene hasta 1024 chunks a la vez o, si no hay nadie conectado, 64 por cada hilo de generación, entre 192 y 1536. Carga cada uno con su propio ticket y lo libera en cuanto el chunk queda completamente generado e iluminado. Después el chunk se guarda y se descarga, de modo que la memoria se mantiene estable sin importar lo grande que sea el área. Un chunk que ya estaba guardado completamente generado se lee en lugar de volver a generarse.
 
 Las tareas sobreviven a reinicios y fallos. El progreso de cada una se guarda en `data/calcite/pregen.dat` del mundo: al iniciar, pausar, reanudar, cancelar o terminar, cada 30 segundos mientras corre y con cada guardado del mundo. Cuando el servidor arranca, cada tarea retoma donde estaba, pausada si estaba pausada. Los chunks que estaban en proceso al detenerse se vuelven a generar o se leen.
 

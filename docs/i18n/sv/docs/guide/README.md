@@ -7,7 +7,7 @@ description: Installation, inställningar, förgenerering, proxyer, konsolen och
 
 ## Det här fungerar i dag {#what-works-today}
 
-Calcite har klarat kraven för fas 0 till 5 i sin [plan](../../../../PLAN.md), och fas 6, simulering, håller på att avslutas. En Minecraft: Java Edition-klient kan:
+Calcite har klarat kraven för fas 0 till 6 i sin [plan](../../../../PLAN.md). Fas 7, pluginer, har två krav kvar: listningar av porterade moddar för serversidan i pluginkatalogen, och pluginer som själva lagrar världar. En Minecraft: Java Edition-klient kan:
 
 - hitta servern i serverlistan och ansluta, i onlineläge med Mojangs konton eller i offlineläge, direkt eller genom en Velocity-proxy
 - chatta, med signerad chatt som kontrolleras som vanilla kontrollerar den

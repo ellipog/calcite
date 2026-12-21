@@ -1,6 +1,6 @@
-// The site's own pages, as search and link previews see them: each one's title, what it's about
-// in under 160 characters, so a search result shows all of it, and its address. The page and its
-// card (opengraph-image.tsx beside it) both read them from here.
+// The site's own pages: each one's address, and its English title and description for the alt text of
+// its card (opengraph-image.tsx beside it). The page and the card's own text come from `pages` in the
+// server dictionaries (i18n/server-*.ts), so keep the English here in step with server-en.ts.
 
 import { PLUGIN_DOCS } from './site';
 
@@ -8,7 +8,7 @@ export const PAGES = {
 	benchmarks: {
 		path: '/benchmarks',
 		title: 'Benchmarks',
-		description: 'Worldgen, lighting, and client flight benchmarks against Pumpkin, Vanilla, Paper, and C2ME.',
+		description: 'World generation beside Pumpkin, vanilla, Paper and C2ME, light beside vanilla, and a real client joining and flying.',
 	},
 	plugins: {
 		path: PLUGIN_DOCS,
