@@ -1040,6 +1040,23 @@ impl SavedChunk {
     pub fn saved_light(self) -> LightData {
         return light_of(self.sky.copy(), self.block.copy())
     }
+
+    /// Its light as `saved_light` gives it, where it holds any: one the generator made holds
+    /// none, and one made from a save at `minecraft:initialize_light` holds what that save kept
+    /// (CAL-2643).
+    pub fn held_light(self) -> LightData? {
+        for l in self.sky {
+            if l != none {
+                return some(self.saved_light())
+            }
+        }
+        for l in self.block {
+            if l != none {
+                return some(self.saved_light())
+            }
+        }
+        return none
+    }
 }
 
 /// What the tick thread gets back.
@@ -6626,6 +6643,11 @@ struct GenState {
     // The chunks let go before they came to be made, which are handed back unmade when they come
     // (D243).
     dropped: Map<i64, bool> = Map<i64, bool>()
+    // The reads of the chunks let go while they were being finished, whose saves at
+    // `minecraft:initialize_light` kept the light their lit neighbors spread into them, which
+    // what's finished is saved with, as vanilla's `copyOf` saves the light its engine holds
+    // (CAL-2643).
+    dropped_reads: Map<i64, ChunkRead> = Map<i64, ChunkRead>()
     // The searches for the nearest structure waiting for the rings to be whole (D599).
     locates: List<LocateAsk> = List<LocateAsk>()
     // The chunks read for `STRUCTURE_STARTS` waiting for their starts (CAL-526).
@@ -8290,6 +8312,9 @@ impl GenOut {
     // a scheduler that started again, goes.
     fn finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, made: own SavedChunk) {
         let fkey = chunk_key(x, z)
+        // The read of one let go while it was being finished; one of an earlier scheduler's
+        // leaves what a later one's let go kept (CAL-2643).
+        let dropped_read: ChunkRead? = if epoch == s.epoch { s.dropped_reads.remove(fkey) } else { none }
         // What decorations changed of its starts as it was finished goes into what it made, as it
         // went to the server's copies and saves of it already (CAL-2554); what's waiting for one
         // of a later epoch's waits on.
@@ -8380,12 +8405,20 @@ impl GenOut {
         let key = chunk_key(x, z)
         var works = s.asked.remove(key) ?? List<GenWork>()
         let spawn_here = spawn_tries(s, x, z)
+        // Let go while it was being finished, and not asked for again, it has the light its read
+        // found saved, as it would handed back; one asked for again is handed back with its new
+        // read's (CAL-2643).
+        if works.is_empty() {
+            if let read = dropped_read {
+                if let ctx = s.context {
+                    saved = with_read_light(ChunkPos { x: x, z: z }, saved, read, ctx.value)
+                }
+            }
+        }
         if works.is_empty() and not spawn_here {
             if epoch == s.epoch {
                 // Let go while it was being finished (D243).
-                if let rest = saved.rest {
-                    s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), spawn_due: saved.spawn_due, upgrade: saved.upgrade.copy() }, none))
-                }
+                save_finished(mut s, x, z, saved)
                 s.finished.insert(key, saved)
             }
             return
@@ -8394,9 +8427,7 @@ impl GenOut {
             // One the spawn's search tried that nothing asked for is saved, as one let go is, so
             // it's on the disk, full, for a scheduler started again to find (CAL-114).
             if works.is_empty() and epoch == s.epoch {
-                if let rest = saved.rest {
-                    s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), spawn_due: saved.spawn_due, upgrade: saved.upgrade.copy() }, none))
-                }
+                save_finished(mut s, x, z, saved)
             }
             while not works.is_empty() {
                 let w = works.remove(0)
@@ -8496,6 +8527,9 @@ impl GenOut {
         let x = w.pos.x
         let z = w.pos.z
         let was_dropped = s.dropped.remove(key) != none
+        // Asked for again, a read kept as it was let go is old; let go again, its new read is kept
+        // (CAL-2643).
+        _ = s.dropped_reads.remove(key)
         // Read lit: it's as it was saved, and only its mobs are still to spawn, as a
         // replay has it whatever the generator kept of it (D584).
         let lit: Loaded? = match w.lit {
@@ -8509,7 +8543,12 @@ impl GenOut {
                 self.hand_back(mut s, w, back.copy())
             }
         } else if s.finished.contains(key) {
-            let saved = s.finished[key].copy()
+            // Finished and not yet written, it's handed back with the light its read found saved,
+            // as it is where it's finished for the ask (CAL-2643).
+            var saved = s.finished[key].copy()
+            if let ctx = s.context {
+                saved = with_read_light(w.pos, saved, w.read, ctx.value)
+            }
             self.hand_back(mut s, w, Loaded.Saved(saved))
         } else if was_dropped and not spawn_tries(s, x, z) {
             self.withdraw(mut s, w)
@@ -8585,21 +8624,40 @@ impl GenOut {
             s.dropped.insert(key, true)
             return
         }
+        var read: ChunkRead? = none
         while not works.is_empty() {
-            self.withdraw(mut s, works.remove(0))
+            let w = works.remove(0)
+            if let ChunkRead.Stored(_) = w.read {
+                read = some(w.read.copy())
+            }
+            self.withdraw(mut s, w)
         }
-        if was_queued {
-            return
+        let spawn = spawn_tries(s, pos.x, pos.z)
+        if not was_queued and not spawn {
+            if let g = s.sched.take() {
+                var sched = g
+                sched.unwant(pos.x, pos.z)
+                sched.unwant_decorated(pos.x, pos.z)
+                self.refs_dropped(s.record_terrain, mut sched)
+                s.sched = some(sched)
+            }
         }
-        if spawn_tries(s, pos.x, pos.z) {
-            return
+        // Its finishing out, from an ask before or for the spawn's search, which tries it even
+        // where its ask waits in the queue, it comes back with nothing asking for it and is saved,
+        // with the light its read found saved (CAL-2643).
+        var out = true
+        if not spawn {
+            if let sched = s.sched {
+                out = sched.finish_out(pos.x, pos.z)
+            }
         }
-        if let g = s.sched.take() {
-            var sched = g
-            sched.unwant(pos.x, pos.z)
-            sched.unwant_decorated(pos.x, pos.z)
-            self.refs_dropped(s.record_terrain, mut sched)
-            s.sched = some(sched)
+        if let r = read {
+            if out {
+                if s.dropped_reads.len() >= MOST_DROPPED {
+                    s.dropped_reads = Map<i64, ChunkRead>()
+                }
+                s.dropped_reads.insert(key, r)
+            }
         }
     }
 
@@ -8955,6 +9013,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
         }
     }
     s.init_saved = Map<i64, bool>()
+    s.dropped_reads = Map<i64, ChunkRead>()
     s.failed_full_saves = OpenHashSet<i64>()
     s.evict_active = false
     s.evict_stalls = 0
@@ -9602,6 +9661,15 @@ fn spawn_tries(s: GenState, x: i32, z: i32) -> bool {
         return find.asked and find.x + ox == x and find.z + oz == z
     }
     return false
+}
+
+// Saves `saved`, the chunk at `x`, `z` finished with nothing asking for it, full, with the light
+// it has from its read, its light not on, as the engine never lit it: vanilla's `copyOf` saves
+// what light its engine holds of a chunk, and the next read spreads it (CAL-2643).
+fn save_finished(s: mut GenState, x: i32, z: i32, saved: SavedChunk) {
+    if let rest = saved.rest {
+        s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), spawn_due: saved.spawn_due, upgrade: saved.upgrade.copy(), light_on: false }, saved.held_light()))
+    }
 }
 
 // Whether the chunk at `x`, `z` was finished by the scheduler and isn't kept: it was handed back
@@ -13233,4 +13301,57 @@ pub fn check_late_starts_patch(region_dir: String, context: ChunkContext, waker:
     s.parking.insert(saved_key, true)
     out.take_in(mut s, GenIn.Written([(saved_key, PATCH_GEN)], [(saved_key, PATCH_GEN, ParkFailure.Encode)], []))
     assert(s.full_unwritten.contains(saved_key) and s.parking.contains(saved_key) and not s.failed_full_saves.contains(saved_key), "a write as PATCH_GEN changed what the generator keeps of a chunk")
+}
+
+/// The generator's thread with no scheduler, as CAL-2643 drives it: the chunk at `pos` asked for
+/// full with `read`, its holder's save at `minecraft:initialize_light`, and let go before it's
+/// finished as `made`, with the spawn's search trying it where `spawn`, and its ask waiting in
+/// the queue behind another where `queued`; then, where `again`, asked for again with the same
+/// read before what it saves is written. What it asked the IO thread, and what it handed back.
+pub fn drop_while_finishing(context: own ChunkContext, pos: ChunkPos, read: own ChunkRead, made: own SavedChunk, spawn: bool, queued: bool, again: bool, waker: Waker) -> (List<Ask>, List<Done>) {
+    var io_rx = Receiver<Ask>()
+    var done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: none, to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0], context: some(Shared(context)) }
+    if spawn {
+        // Tried first of two, so the search goes on after it and keeps what it finished.
+        s.spawn_wanted = true
+        s.spawn = some(SpawnFind { x: pos.x, z: pos.z, offsets: [(0, 0), (1, 0)], at: 0, asked: true })
+    }
+    if queued {
+        s.want_queued.insert(chunk_key(pos.x + 64, pos.z))
+    }
+    out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: read.copy(), made: [] }))
+    assert(s.want_queued.contains(chunk_key(pos.x, pos.z)) == queued, "the ask wasn't queued as asked")
+    out.take_in(mut s, GenIn.Drop(pos, 0))
+    out.take_in(mut s, GenIn.Finished(0, pos.x, pos.z, made, 0, List<Entry>()))
+    if again {
+        out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: read, made: [] }))
+    }
+    var asks = List<Ask>()
+    while let a = io_rx.next() {
+        asks.push(a)
+    }
+    var dones = List<Done>()
+    while let d = done_rx.next() {
+        dones.push(d)
+    }
+    return (asks, dones)
+}
+
+/// The generator's thread with no scheduler, holding `kept` as the chunk at `pos` finished and
+/// not yet written, asked for it with `read`, as `take_make` hands it back (CAL-2643). What it
+/// handed back.
+pub fn ask_finished(context: own ChunkContext, pos: ChunkPos, read: own ChunkRead, kept: own SavedChunk, waker: Waker) -> List<Done> {
+    let io_rx = Receiver<Ask>()
+    var done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: none, to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0], context: some(Shared(context)) }
+    s.finished.insert(chunk_key(pos.x, pos.z), kept)
+    out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: read, made: [] }))
+    var dones = List<Done>()
+    while let d = done_rx.next() {
+        dones.push(d)
+    }
+    return dones
 }

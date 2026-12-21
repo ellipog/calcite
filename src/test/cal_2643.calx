@@ -1,0 +1,463 @@
+/// Regression test for CAL-2643: a border chunk saved at `minecraft:initialize_light` keeps the
+/// light its lit neighbors spread into it (CAL-901), as vanilla's `ProtoChunk` keeps it, and is
+/// saved again with that light when nothing holds it any more by the time it's finished or handed
+/// back, as vanilla's `SerializableChunkData.copyOf` saves a dropped chunk with the light its
+/// engine holds. Its light isn't on, so the level lights it, spreading from that light.
+///
+/// - Let go while it's being finished (D243), what's finished is saved with the light its read
+///   found, and handed back so to an ask that comes before that save's written.
+/// - The same where the spawn's search is trying it (CAL-114).
+/// - Finished and not yet written, it's handed back with the light its new read found.
+/// - Handed back fresh after its holder went, full or decorated, the level saves it with that
+///   light.
+/// - A read with no light saved gives none.
+module test.cal_2643
+
+import json.tree.{parse}
+import pack.data.{Data, Place}
+import protocol.play.{LightData, LightLayer}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag as RegTag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{Ask, ChunkContext, ChunkJobs, Done, Loaded, SavedChunk, Whole, ask_finished, drop_while_finishing, pending_read, with_read_light}
+import server.level.{Level}
+import server.play.{block_states}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
+import storage.region.{Compression, encode}
+import storage.regions.{ChunkRead}
+import world.chunk.{Chunk, Section}
+import world.pos.{ChunkPos}
+import worldgen.flat_gen.{FlatGen}
+import worldgen.generator.{GenSetup, Worker}
+
+const MIN_SECTION: i32 = -4
+const SECTIONS: i32 = 24
+// The light layers saved, from the section below the world: sections -2 and -1.
+const LOW: usize = 3
+const HIGH: usize = 4
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+/// A flat world on the vanilla block registry with one biome, as `cal_2532` has it.
+fn flat_setup() -> (ChunkContext, GenSetup) {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    var b_idx: usize = 0
+    var f_idx: usize = 0
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        if names[i] == "block" {
+            b_idx = i
+        }
+        if names[i] == "fluid" {
+            f_idx = i
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    biomes.tags.push(RegTag { name: Identifier { namespace: "minecraft", path: "mineshaft_blocking" }, values: [] })
+    let regs = Registries { synced: [biomes.copy()], builtin: builtin.copy(), world: [] }
+    let table = block_states(regs)!
+    let fmt = ChunkFormat.new(regs)!
+    let ctx = ChunkContext { format: fmt, table: table.copy(), min_section: MIN_SECTION, sections: SECTIONS, sky_light: true }
+
+    let noise_json = String(#"{"base_octave":-1}"#)
+    let noise_names: List<str> = [
+        "clay_bands_offset",
+        "surface",
+        "surface_secondary",
+        "badlands_pillar",
+        "badlands_pillar_roof",
+        "badlands_surface",
+        "iceberg_pillar",
+        "iceberg_pillar_roof",
+        "iceberg_surface",
+    ]
+    var files = List<(String, Place)>()
+    for n in noise_names {
+        files.push(("data/minecraft/worldgen/noise/{n}.json", Place.Bytes(noise_json.to_bytes())))
+    }
+    let biome_json = String(#"{"has_precipitation":false,"temperature":0.8,"downfall":0.4,"carvers":[],"features":[]}"#)
+    files.push((String("data/minecraft/worldgen/biome/plains.json"), Place.Bytes(biome_json.to_bytes())))
+    let empty_tag = String(#"{"values":[]}"#)
+    files.push((String("data/minecraft/tags/worldgen/feature/can_spawn_from_bone_meal.json"), Place.Bytes(empty_tag.to_bytes())))
+    let data = Shared(Data.new([], files))
+
+    let inline_json = parse(String(#"{"legacy_random_source":false,"disable_mob_generation":true,"sea_level":63,"default_fluid":"minecraft:water","noise":{"min_y":-64,"height":384},"noise_router":{"temperature":0.0,"vegetation":0.0,"continents":0.0,"erosion":0.0,"depth":0.0,"ridges":0.0,"final_density":0.0,"chunk_surface_level":0.0},"material_rule":{"type":"minecraft:sequence","sequence":[]}}"#))!
+    let source_json = parse(String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#))!
+    let setup = GenSetup {
+        settings: String("minecraft:overworld"),
+        inline_settings: some(inline_json),
+        blocks: builtin[b_idx].copy(),
+        fluids: builtin[f_idx].copy(),
+        biomes: biomes,
+        table: table,
+        uncarvable: [],
+        seed: 2643,
+        source: some(source_json),
+        data: some(data.copy()),
+        flat: some(FlatGen { layers: [1] }),
+        structures: false,
+    }
+    match Worker.new(data.value.copy(), setup.copy()) {
+        ok(_) => {},
+        err(e) => panic("Worker.new failed: {e}"),
+    }
+    return (ctx, setup)
+}
+
+fn fresh_dir(root: String, name: String) -> String {
+    let dir = join(root, name)
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    make_dir_all(dir.copy())!
+    return dir
+}
+
+/// A light layer no light engine would make from these blocks, so one saved is the one read.
+fn pattern(seed: u32) -> List<u8> {
+    var out = List<u8>()
+    for i in 0u32..2048u32 {
+        out.push(u8.wrap((i * 37u32 + seed) % 255u32 + 1u32))
+    }
+    return out
+}
+
+/// The light a border chunk is saved with: what its lit neighbors spread into sections -2 and -1.
+fn border_light() -> LightData {
+    let mask: List<u8> = [u8.wrap((1u32 << u32.wrap(LOW)) | (1u32 << u32.wrap(HIGH)))]
+    return LightData {
+        sky_mask: mask.copy(),
+        block_mask: mask.copy(),
+        empty_sky_mask: List<u8>(),
+        empty_block_mask: List<u8>(),
+        sky: [LightLayer { data: pattern(11) }, LightLayer { data: pattern(12) }],
+        block: [LightLayer { data: pattern(21) }, LightLayer { data: pattern(22) }],
+    }
+}
+
+/// `border_light`'s layers as a `SavedChunk` holds them, one a section from below the world up.
+fn border_layers(low: u32, high: u32) -> List<List<u8>?> {
+    var out = List<List<u8>?>()
+    for l in 0..usize.wrap(SECTIONS) + 2 {
+        out.push(if l == LOW { some(pattern(low)) } else if l == HIGH { some(pattern(high)) } else { none })
+    }
+    return out
+}
+
+/// A chunk as the generator finishes it: whole, fresh, plains, unlit and with no light.
+fn plain(ctx: ChunkContext) -> SavedChunk {
+    var secs = List<Section>()
+    for _ in 0..usize.wrap(ctx.sections) {
+        secs.push(Section.new(ctx.table, ctx.format.plains))
+    }
+    return SavedChunk { chunk: Shared(Chunk.of(ctx.min_section * 16, secs)), sources: none, sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(usize.wrap(ctx.sections)))) }
+}
+
+/// A read of the save the level makes of a border chunk at `minecraft:initialize_light` as it
+/// lets it go, with `light`, as the IO thread reads it.
+fn border_read(ctx: ChunkContext, pos: ChunkPos, light: LightData?) -> ChunkRead {
+    let made = plain(ctx)
+    let rest = made.rest.copy() else panic("the plain chunk has no rest")
+    let whole = Whole { chunk: made.chunk.copy(), rest: rest, light_on: false, init_only: true }
+    let nbt = whole.plugin_nbt(ctx, pos, light.copy()) else panic("the border chunk's save didn't encode")
+    return ChunkRead.Stored(pending_read(encode(nbt, Compression.Stored)))
+}
+
+/// The layers `light` says, one a section from below the world up.
+fn layers_of(mask: List<u8>, data: List<LightLayer>) -> List<List<u8>?> {
+    var out = List<List<u8>?>()
+    var next: usize = 0
+    for l in 0..usize.wrap(SECTIONS) + 2 {
+        let byte = l / 8
+        let set = byte < mask.len() and (u32(mask[byte]) >> u32.wrap(l % 8)) & 1u32 == 1u32
+        if set {
+            check(next < data.len(), "the mask has more layers than the light")
+            out.push(some(data[next].data.copy()))
+            next += 1
+        } else {
+            out.push(none)
+        }
+    }
+    check(next == data.len(), "the light has layers past its mask")
+    return out
+}
+
+fn check_layers(sky: List<List<u8>?>, block: List<List<u8>?>, label: String) {
+    check(sky.len() == usize.wrap(SECTIONS) + 2 and block.len() == usize.wrap(SECTIONS) + 2, "{label}: the saved light was lost")
+    for l in 0..usize.wrap(SECTIONS) + 2 {
+        if l == LOW or l == HIGH {
+            continue
+        }
+        check(sky[l] == none and block[l] == none, "{label}: light in section {i32.wrap(l) + MIN_SECTION - 1} that wasn't saved")
+    }
+    check(block[LOW] == some(pattern(21)), "{label}: block light saved in section -2 was lost")
+    check(block[HIGH] == some(pattern(22)), "{label}: block light saved in section -1 was lost")
+    check(sky[LOW] == some(pattern(11)), "{label}: sky light saved in section -2 was lost")
+    check(sky[HIGH] == some(pattern(12)), "{label}: sky light saved in section -1 was lost")
+}
+
+fn check_light_data(light: LightData?, label: String) {
+    let l = light else panic("{label}: saved with no light")
+    check_layers(layers_of(l.sky_mask, l.sky), layers_of(l.block_mask, l.block), label)
+}
+
+fn check_saved_light(sc: SavedChunk, label: String) {
+    check(not sc.lighted, "{label}: expected the chunk unlit")
+    check_layers(sc.sky, sc.block, label)
+}
+
+/// The one save asked of the chunk at `pos` among `asks`.
+fn the_save(asks: List<Ask>, pos: ChunkPos, label: String) -> (Whole, LightData?) {
+    var found: (Whole, LightData?)? = none
+    for a in asks {
+        if let Ask.Save(p, whole, light) = a {
+            if p == pos {
+                check(found == none, "{label}: the chunk was saved twice")
+                found = some((whole.copy(), light.copy()))
+            }
+        }
+    }
+    let f = found else panic("{label}: the chunk wasn't saved")
+    return f
+}
+
+/// What was handed back of the chunk at `pos` among `dones`, as a chunk saved, and whether it was
+/// withdrawn before.
+fn handed(dones: List<Done>, pos: ChunkPos, label: String) -> (SavedChunk?, bool) {
+    var withdrawn = false
+    var back: SavedChunk? = none
+    for d in dones {
+        match d {
+            Done.Withdrawn(p, _, _) => if p == pos {
+                withdrawn = true
+            },
+            Done.Chunk(p, _, _, _, loaded) => if p == pos {
+                check(back == none, "{label}: the chunk was handed back twice")
+                let Loaded.Saved(sc) = loaded else panic("{label}: expected Loaded.Saved")
+                back = some(sc.copy())
+            },
+            _ => {},
+        }
+    }
+    return (back, withdrawn)
+}
+
+/// Jobs over `dir` with no generator, which let it go as they close, as an anvil world's do at
+/// the stop, so a second opened on it after reads what the first saved.
+fn opened(dir: String, ctx: ChunkContext, net: Net) -> ChunkJobs {
+    var jobs = ChunkJobs.new(dir, ctx.copy(), none, net.waker()!, 1, false)
+    jobs.close_permanently_on_stop()
+    _ = jobs.gate()
+    return jobs
+}
+
+fn close(net: Net, jobs: mut ChunkJobs, label: String) {
+    jobs.close()
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "{label}: timed out waiting for the jobs to close")
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_, durable) => {
+                    check(durable, "{label}: the last flush failed")
+                    return
+                },
+                Done.NotSaved(_) => panic("{label}: a chunk wasn't saved"),
+                _ => {},
+            }
+        }
+        net.poll(50, mut events)
+    }
+}
+
+/// What a fresh read of the chunk at `pos` in `dir` finds, and what it comes to.
+fn read_back(dir: String, ctx: ChunkContext, pos: ChunkPos, label: String) -> (ChunkRead, Loaded) {
+    let net = Net.new()!
+    var jobs = opened(dir, ctx, net)
+    jobs.ask_chunk(pos)
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "{label}: timed out reading the chunk back")
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            if let Done.Chunk(p, _, read, _, loaded) = d {
+                if p == pos {
+                    close(net, mut jobs, label.copy())
+                    return (read, loaded)
+                }
+            }
+        }
+    }
+}
+
+/// The light a read found saved, as `with_read_light` gives it to a chunk being made.
+fn check_read_light(ctx: ChunkContext, pos: ChunkPos, read: ChunkRead, label: String) {
+    check(if let ChunkRead.Stored(_) = read { true } else { false }, "{label}: the chunk wasn't saved")
+    check_saved_light(with_read_light(pos, plain(ctx), read, ctx), label)
+}
+
+/// What a full save read back comes to: full, unlit, with its light, which the level spreads from.
+fn check_full_read(ctx: ChunkContext, pos: ChunkPos, read: ChunkRead, loaded: Loaded, label: String) {
+    check_read_light(ctx, pos, read, label.copy())
+    let Loaded.Saved(sc) = loaded else panic("{label}: expected the save read back full")
+    check(not sc.init_only, "{label}: expected the save read back full, not decorated")
+    check_saved_light(sc, label)
+}
+
+/// Saves `whole` with `light` in a fresh world, as the IO thread writes what's asked, and reads it
+/// back from the disk.
+fn round_trip(root: String, ctx: ChunkContext, pos: ChunkPos, whole: Whole, light: LightData?, label: String) {
+    let dir = fresh_dir(root, label.copy())
+    let net = Net.new()!
+    var jobs = opened(dir.copy(), ctx.copy(), net)
+    jobs.save_chunk(pos, whole.copy(), light.copy())
+    close(net, mut jobs, label.copy())
+    let (read, loaded) = read_back(dir, ctx.copy(), pos, label.copy())
+    check_full_read(ctx, pos, read, loaded, label)
+}
+
+/// Let go while it's being finished: what's finished is saved, full, its light not on, with the
+/// light its read found, and handed back so to the ask that comes before that save's written.
+/// Where the spawn's search tries it, its own ask may wait in the queue, and it's the search's
+/// finishing that comes back.
+fn test_dropped(root: String, ctx: ChunkContext, spawn: bool, queued: bool) {
+    let label = if queued { String("dropped_spawn_queued") } else if spawn { String("dropped_spawn") } else { String("dropped") }
+    let pos = ChunkPos { x: 3, z: 2 }
+    let net = Net.new()!
+    let (asks, dones) = drop_while_finishing(ctx.copy(), pos, border_read(ctx.copy(), pos, some(border_light())), plain(ctx.copy()), spawn, queued, true, net.waker()!)
+    let (whole, light) = the_save(asks, pos, label.copy())
+    check(not whole.light_on, "{label}: saved with its light on, though the engine never lit it")
+    check(not whole.init_only and whole.part_way == none, "{label}: expected the chunk saved full")
+    check_light_data(light.copy(), label.copy())
+    let (back, withdrawn) = handed(dones, pos, label.copy())
+    check(withdrawn, "{label}: the ask let go wasn't withdrawn")
+    let sc = back else panic("{label}: the chunk asked for again wasn't handed back")
+    check_saved_light(sc, "{label} asked again")
+    round_trip(root, ctx, pos, whole, light, "{label}_disk")
+    println("ok {label}")
+}
+
+/// A read with no light saved gives none: no light is made up for the save.
+fn test_unlit(ctx: ChunkContext) {
+    let pos = ChunkPos { x: -2, z: 5 }
+    let net = Net.new()!
+    let (absent_asks, _) = drop_while_finishing(ctx.copy(), pos, ChunkRead.Absent, plain(ctx.copy()), false, false, false, net.waker()!)
+    let (_, absent_light) = the_save(absent_asks, pos, String("unlit absent"))
+    check(absent_light == none, "unlit absent: saved with light no read had")
+    let (dark_asks, _) = drop_while_finishing(ctx.copy(), pos, border_read(ctx.copy(), pos, none), plain(ctx.copy()), false, false, false, net.waker()!)
+    let (_, dark_light) = the_save(dark_asks, pos, String("unlit dark"))
+    check(dark_light == none, "unlit dark: saved with light its read hadn't")
+    println("ok unlit")
+}
+
+/// Finished and not yet written, it's handed back with the light its new read found.
+fn test_finished_kept(ctx: ChunkContext) {
+    let label = String("finished_kept")
+    let pos = ChunkPos { x: 7, z: -1 }
+    let net = Net.new()!
+    let dones = ask_finished(ctx.copy(), pos, border_read(ctx.copy(), pos, some(border_light())), plain(ctx.copy()), net.waker()!)
+    let (back, _) = handed(dones, pos, label.copy())
+    let sc = back else panic("{label}: the chunk wasn't handed back")
+    check_saved_light(sc, label)
+    println("ok finished_kept")
+}
+
+/// Handed back fresh with its read's light after its holder went, full or decorated, the level
+/// saves it with that light, its light not on.
+fn test_let_go(root: String, ctx: ChunkContext, setup: GenSetup, decorated: bool) {
+    let label = if decorated { String("let_go_decorated") } else { String("let_go") }
+    let dir = fresh_dir(root, label.copy())
+    let net = Net.new()!
+    let jobs = opened(dir.copy(), ctx.copy(), net)
+    var level = Level.new(4, 4)
+    level.open(some(jobs), ctx.copy(), some(setup.copy()))
+    let target = ChunkPos { x: 0, z: 0 }
+    level.add_player(target, 1)
+    level.pump()
+    level.remove_player(target, 1)
+    level.pump()
+    for _ in 0..400 {
+        level.tick()
+    }
+    var sc = plain(ctx.copy())
+    sc.sky = border_layers(11, 12)
+    sc.block = border_layers(21, 22)
+    sc.init_only = decorated
+    check(level.read_chunk(target, [], Loaded.Saved(sc), []), "{label}: the chunk wasn't being read")
+    level.close_chunks(false)
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var closed = false
+    while not closed {
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "{label}: timed out waiting for the level's jobs to close")
+        var pending = level.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Drained => level.drained(),
+                Done.Closed(_, durable) => {
+                    check(durable, "{label}: the last flush failed")
+                    closed = true
+                },
+                Done.NotSaved(_) => panic("{label}: a chunk wasn't saved"),
+                _ => {},
+            }
+        }
+        if not closed {
+            net.poll(50, mut events)
+        }
+    }
+    let (read, loaded) = read_back(dir, ctx.copy(), target, label.copy())
+    if decorated {
+        // Saved part-way, it's made from its save, decorated, as its next read hands it on.
+        check_read_light(ctx, target, read, label.copy())
+        check(if let Loaded.Generate = loaded { true } else { false }, "{label}: expected the chunk saved decorated, not full")
+    } else {
+        check_full_read(ctx, target, read, loaded, label.copy())
+    }
+    println("ok {label}")
+}
+
+pub fn main() {
+    let root = join(temp_dir()!, "calcite-test-cal-2643")
+    if is_dir(root.copy()) {
+        remove_dir_all(root.copy())!
+    }
+    make_dir_all(root.copy())!
+    let (ctx, setup) = flat_setup()
+    test_dropped(root.copy(), ctx.copy(), false, false)
+    test_dropped(root.copy(), ctx.copy(), true, false)
+    test_dropped(root.copy(), ctx.copy(), true, true)
+    test_unlit(ctx.copy())
+    test_finished_kept(ctx.copy())
+    test_let_go(root.copy(), ctx.copy(), setup.copy(), false)
+    test_let_go(root.copy(), ctx.copy(), setup.copy(), true)
+    remove_dir_all(root)!
+    println("ok")
+}
