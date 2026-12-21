@@ -13738,6 +13738,15 @@ impl Network {
                     i += 1
                     continue
                 }
+                // A refill can release these chunks before their next visibility pass.
+                var structures = List<(i64, List<Tag>)>()
+                for k in ready {
+                    let tags = self.levels[d].take_pregen_entities(k)
+                    if not tags.is_empty() {
+                        structures.push((k, tags))
+                    }
+                }
+                self.queue_generated(d, structures, true)
                 run.task.step_ready(mut self.levels[d], now, false, max_held, max_started, ready)
             } else {
                 _ = self.levels[d].take_pregen_ready()
@@ -15350,6 +15359,10 @@ impl Network {
             _ = self.handle(e, now)
         }
         if now >= next or woken {
+            // Drain completed reads on the deadline too. An idle worker may never wake us again.
+            if not woken {
+                _ = self.handle(Event.Woken, now)
+            }
             next = now + self.tick_nanos()
             self.tick(now)
             self.sweep(now)
@@ -38833,7 +38846,8 @@ impl Network {
     fn inventory_changed(mut self, con: mut Connection, changed: Tag?) {
         // Only those whose one item may be the stack's, so most aren't copied (CAL-227).
         let d = con.player.dim
-        let shared = self.levels[d].world_loot() else return
+        // The first inventory sync can precede the level's first tick.
+        let shared = self.loot_of() else return
         let item = shared.value.item_key(changed.copy())
         let listening = con.player.advancements.listening_kept(String("minecraft:inventory_changed"), inventory_may_hold, item)
         if listening.is_empty() {
@@ -82533,6 +82547,29 @@ impl Network {
         }
     }
 
+    // Structure entities precede spawned mobs on promotion, whichever batch arrives first.
+    fn queue_generated(mut self, d: usize, batch: own List<(i64, List<Tag>)>, structures: bool) {
+        if batch.is_empty() {
+            return
+        }
+        var pending = batch
+        var es = self.take_entities(d)
+        while let (k, tags) = pending.pop() {
+            var combined = tags
+            if let previous = es.generated.remove(k) {
+                if structures {
+                    combined.extend(previous)
+                } else {
+                    var first = previous
+                    first.extend(combined)
+                    combined = first
+                }
+            }
+            es.generated.insert(k, combined)
+        }
+        self.put_entities(d, es)
+    }
+
     // The spawn step of each fresh chunk of the level `d` that's ready for it, in the order they
     // came to be (CAL-161), as `NoiseBasedChunkGenerator.spawnOriginalMobs` runs it before the
     // chunk's full: its mobs kept as tags for it, and the chunk loaded, so it can come to be.
@@ -82614,6 +82651,17 @@ impl Network {
                 }
                 self.levels[d].unimplemented("{name} among the mobs chunks spawn as they generate")
             }
+            // Bulk saves skip the load that clamps health after spawn randomizes max health.
+            if not maker.made.is_empty() {
+                let lf = maker.lf.take()!
+                for mob in mut maker.made {
+                    let health = mob.living.health()
+                    if health > mob.living.max_health(lf) {
+                        mob.living.set_health(lf, health)
+                    }
+                }
+                maker.lf = some(lf)
+            }
             let made = saved_generated_mobs(maker.made)
             self.levels[d].spawned(pos)
             if not made.is_empty() {
@@ -82625,13 +82673,7 @@ impl Network {
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
-        if not generated_batch.is_empty() {
-            var es = self.take_entities(d)
-            while let (k, made) = generated_batch.pop() {
-                es.generated.insert(k, made)
-            }
-            self.put_entities(d, es)
-        }
+        self.queue_generated(d, generated_batch, false)
     }
 
     // `DebugLevelSource.spawnOriginalMobs` (CAL-1541): for each chunk in `ready`, walks x in
@@ -82726,13 +82768,7 @@ impl Network {
         if mf != none {
             self.mob_facts = mf
         }
-        if not generated_batch.is_empty() {
-            var es = self.take_entities(d)
-            while let (k, made) = generated_batch.pop() {
-                es.generated.insert(k, made)
-            }
-            self.put_entities(d, es)
-        }
+        self.queue_generated(d, generated_batch, false)
     }
 
     // `addEntity` of what the level `d` read, `got`: an item last in the tick list and paired
@@ -83642,9 +83678,7 @@ impl Network {
 
     /// Stashes generated mob NBT tags for chunk `pos` in level `d`, for tests (CAL-593).
     pub fn stash_generated_entities(mut self, d: usize, pos: ChunkPos, tags: own List<Tag>) {
-        var es = self.take_entities(d)
-        es.generated.insert(pos.pack(), tags)
-        self.put_entities(d, es)
+        self.queue_generated(d, [(pos.pack(), tags)], false)
     }
 
     // The chunks of the level `d` that stopped being full in the distance manager's run just now,
