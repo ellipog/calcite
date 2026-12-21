@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_NB: StoreDict = {
 	meta: { title: 'Pluginbutikk', description: 'Plugins og porterte mods for Calcite-servere.' },
 	tabs: { plugins: 'Plugins', ports: 'Porterte mods', label: 'Deler av katalogen' },
-	creators: { empty: 'Ingen utviklere har publisert noe ennå', noProjects: 'Ingen publiserte plugins ennå', title: 'Utviklere', project: '1 prosjekt', projects: '{n} prosjekter', downloads: 'Nedlastinger', website: 'Nettside', discord: 'Discord', x: 'X', unnamed: 'Utvikler' },
+	creators: { empty: 'Ingen utviklere har publisert noe ennå', noProjects: 'Ingen publiserte plugins ennå', title: 'Utviklere', project: '1 prosjekt', projects: '{n} prosjekter', downloads: 'Nedlastinger', website: 'Nettside', discord: 'Discord', x: 'X', unnamed: 'Utvikler', verified: 'Verifisert', verify: 'Verifiser', unverify: 'Fjern verifisering' },
 	search: { label: 'Søk', plugins: 'Søk etter plugins', ports: 'Søk etter porterte mods', one: '{n} treff', many: '{n} treff' },
 	featured: {
 		plugins: 'Utvalgte plugins',
@@ -162,6 +162,12 @@ export const STORE_NB: StoreDict = {
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
 		mediaReview: 'Medier som venter på gjennomgang',
+		mcp: 'MCP',
+		adminKeys: 'Adminnøkler',
+		expires: 'Utløper',
+		verified: 'Verifiserte utviklere',
+		noVerified: 'Ingen verifiserte utviklere',
+		unverified: 'Verifisering fjernet',
 		noMedia: 'Ingen medier venter på gjennomgang',
 		title: 'Butikkadministrasjon',
 		nav: 'Butikkadministrasjon',

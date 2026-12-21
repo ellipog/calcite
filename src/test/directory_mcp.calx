@@ -101,6 +101,106 @@ fn quota() {
     remove_dir_all(dir)!
 }
 
+// Admin MCP keys and verified publishers: only an admin issues an admin key, it reaches only the
+// admin tools and creator keys don't, and a verified publisher's release and image are approved
+// and published without review.
+fn admin_tools(port: u16, admin_headers: List<Header>, alice_headers: List<Header>, bob_headers: List<Header>, bob_token: String, alice_token: String) {
+    let admin_keys = "/api/v1/admin/mcp-keys"
+    assert(send("POST", port, String(admin_keys), alice_headers.copy(), []).status == 403, "a publisher can't issue an admin key")
+    assert(send("POST", port, String(admin_keys), [h("Cookie", admin_headers[0].value.copy())], []).status == 403, "an admin key needs the form token")
+    let issued = send("POST", port, String(admin_keys), admin_headers.copy(), [])
+    assert(issued.status == 201, "admin key: HTTP {issued.status}")
+    let doc = json_of(issued)
+    let key_id = doc.pointer("/key/id")!.as_str()!
+    let admin = doc.pointer("/token")!.as_str()!
+    assert(admin.starts_with("admin_") and doc.pointer("/key/expires")!.as_i64()! > doc.pointer("/key/created")!.as_i64()!)
+    let listed = json_of(send("GET", port, String(admin_keys), admin_headers.copy(), []))
+    assert(listed.pointer("/keys/0/id")!.as_str()! == key_id and listed.pointer("/keys/0/token") == none)
+    for _ in 0..2 {
+        assert(send("POST", port, String(admin_keys), admin_headers.copy(), []).status == 201)
+    }
+    assert(send("POST", port, String(admin_keys), admin_headers.copy(), []).status == 409, "three admin keys at most")
+
+    let listing = #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+    let tools = "{json_of(request(port, admin.copy(), String(listing))).pointer("/result/tools")!}"
+    assert(tools.contains("approve_release") and tools.contains("verify_creator") and not tools.contains("upload_release"))
+    let creator_tools = "{json_of(request(port, bob_token.copy(), String(listing))).pointer("/result/tools")!}"
+    assert(not creator_tools.contains("approve_release") and not creator_tools.contains("verify_creator"))
+    assert(rejected(call(port, bob_token.copy(), "verify_creator", #"{"account":"200"}"#)), "a creator key has no admin tools")
+    assert(rejected(call(port, admin.copy(), "list_projects", #"{}"#)), "an admin key has no creator tools")
+    assert(rejected(call(port, admin.copy(), "verify_creator", #"{"account":"../x"}"#)))
+    assert(rejected(call(port, admin.copy(), "approve_release", #"{"sha256":"../../uploads"}"#)))
+    assert(rejected(call(port, admin.copy(), "list_pending", #"{"after":"x&limit=1"}"#)))
+    let forged = "admin_{"A".repeat(43)}"
+    assert(request(port, forged, String(listing)).status == 401, "an unknown admin key is refused")
+    assert(data(call(port, admin.copy(), "list_pending", #"{"limit":10}"#)).pointer("/pending")!.len() == 0)
+
+    // An upload from a publisher who isn't verified waits for review; an admin approves it over
+    // MCP, which publishes it.
+    let first = send("POST", port, String("/api/v1/uploads"), bob_headers.copy(), upload("other", "1.0.0", "first"))
+    assert(first.status == 202, "unverified upload: HTTP {first.status}")
+    let waiting = json_of(first).pointer("/upload/sha256")!.as_str()!
+    let pending = data(call(port, admin.copy(), "list_pending", #"{}"#))
+    assert(pending.pointer("/pending/0/sha256") == some(Json.Str(waiting.copy())), "pending over MCP: {pending}")
+    assert(send("GET", port, "/blobs/{waiting}.calcite", [], []).status == 404)
+    let approved = data(call(port, admin.copy(), "approve_release", #"{"sha256":"#{waiting}","feedback":"Looks good"}"#))
+    assert(approved.pointer("/changed") == some(Json.Bool(true)), "approve over MCP: {approved}")
+    assert(send("GET", port, "/blobs/{waiting}.calcite", [], []).status == 200, "approving over MCP publishes")
+    assert(rejected(call(port, admin.copy(), "approve_release", #"{"sha256":"#{waiting}"}"#)), "a second approval changes nothing")
+
+    // Verification: an admin's say only, over the API or MCP, and shown on the publisher's page.
+    let bob_path = "/api/v1/admin/verified/github/200"
+    assert(send("PUT", port, String(bob_path), alice_headers.copy(), []).status == 403, "a publisher can't verify")
+    let page = json_of(send("GET", port, String("/api/v1/publishers/github/200"), [], []))
+    assert(page.pointer("/verified") == some(Json.Bool(false)), "not verified yet: {page}")
+    let verified = json_of(send("PUT", port, String(bob_path), admin_headers.copy(), []))
+    assert(verified.pointer("/verified") == some(Json.Bool(true)) and verified.pointer("/changed") == some(Json.Bool(true)))
+    assert(data(call(port, admin.copy(), "verify_creator", #"{"account":"200"}"#)).pointer("/changed") == some(Json.Bool(false)))
+    let everyone = data(call(port, admin.copy(), "list_verified", #"{}"#))
+    assert(everyone.pointer("/verified/0/account/account_id") == some(Json.Str(String("200"))), "verified list: {everyone}")
+    assert(everyone.pointer("/verified/0/verified_by/account_id") == some(Json.Str(String(ADMIN))))
+    assert(json_of(send("GET", port, String("/api/v1/publishers/github/200"), [], [])).pointer("/verified") == some(Json.Bool(true)))
+
+    // A verified publisher's release is approved in their name and published at once.
+    let second = send("POST", port, String("/api/v1/uploads"), bob_headers.copy(), upload("other", "1.1.0", "second"))
+    assert(second.status == 200, "verified upload: HTTP {second.status}")
+    let next = json_of(second)
+    assert(next.pointer("/upload/state") == some(Json.Str(String("approved"))), "verified upload: {next}")
+    let digest = next.pointer("/upload/sha256")!.as_str()!
+    assert(send("GET", port, "/blobs/{digest}.calcite", [], []).status == 200, "a verified upload is published")
+    let releases = json_of(send("GET", port, String("/api/v1/listings/other"), [], []))
+    assert(releases.pointer("/releases")!.len() == 2, "both releases listed: {releases}")
+    let decided = data(call(port, admin.copy(), "list_decisions", #"{}"#))
+    var by_bob = false
+    let Json.Array(rows) = decided.get(String("decided")) ?? Json.Null else panic("no decisions: {decided}")
+    for d in rows {
+        if d.pointer("/sha256") == some(Json.Str(digest.copy())) {
+            by_bob = d.pointer("/decided_by/account_id") == some(Json.Str(String("200")))
+        }
+    }
+    assert(by_bob, "decided in the publisher's name: {decided}")
+
+    // A verified publisher's image is approved at once too.
+    let raw = base64(Image.new(640, 360, Kind.Rgb, Color.rgb(200, 20, 20)).encode_png())
+    let picture = data(call(port, bob_token.copy(), "upload_media", #"{"project":"other","kind":"gallery","alt":"Red","base64":"#{raw}"}"#))
+    assert(picture.pointer("/media/state") == some(Json.Str(String("approved"))), "verified image: {picture}")
+
+    // Ending a verification puts the next upload back in review.
+    assert(json_of(send("DELETE", port, String(bob_path), admin_headers.copy(), [])).pointer("/verified") == some(Json.Bool(false)))
+    assert(data(call(port, admin.copy(), "unverify_creator", #"{"account":"200"}"#)).pointer("/changed") == some(Json.Bool(false)))
+    let third = send("POST", port, String("/api/v1/uploads"), bob_headers, upload("other", "1.2.0", "third"))
+    assert(third.status == 202, "unverified again: HTTP {third.status}")
+    let held = json_of(third).pointer("/upload/sha256")!.as_str()!
+    assert(rejected(call(port, admin.copy(), "reject_release", #"{"sha256":"#{held}","feedback":7}"#)), "feedback is text")
+    assert(data(call(port, admin.copy(), "reject_release", #"{"sha256":"#{held}","feedback":"Not this one"}"#)).pointer("/changed") == some(Json.Bool(true)))
+    assert(rejected(call(port, alice_token, "list_pending", #"{}"#)))
+
+    // A revoked admin key is refused at once.
+    assert(send("DELETE", port, "{admin_keys}/{key_id}", admin_headers, []).status == 204)
+    assert(request(port, admin, String(listing)).status == 401, "a revoked admin key is refused")
+    println("ok admin MCP and verified publishers")
+}
+
 pub fn main() {
     for tag in ["v1.0.0", "release/2.1", "1.0.0+build.5", "a_b-c", "v1.x/rc.1", "a.b/c"] {
         assert(valid_tag(String(tag)), "{tag} is a tag")
@@ -126,7 +226,7 @@ pub fn main() {
     let alice_headers = write_headers(alice.copy(), alice_form)
     let bob_headers = write_headers(bob, bob_form)
     let (id, token) = key(port, alice_headers)
-    let (_, other) = key(port, bob_headers)
+    let (_, other) = key(port, bob_headers.copy())
     let (_, admin_token) = key(port, admin_headers)
     assert(send("POST", port, String(KEY_PATH), [h("Cookie", "{SESSION_COOKIE}={alice}")], []).status == 403)
     let keys = json_of(send("GET", port, String(KEY_PATH), alice_headers, []))
@@ -221,6 +321,8 @@ pub fn main() {
     let retried = data(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{bundle}"}"#))
     assert(retried.pointer("/state")!.as_str()! == "approved" and retried.pointer("/sha256")!.as_str()! == digest)
     assert(rejected(call(port, other, "upload_release", #"{"project":"sample","revision":1,"bundle":"#{bundle}"}"#)))
+    // The approval above published it already: a publish again changes nothing new.
+    assert(send("GET", port, "/blobs/{digest}.calcite", [], []).status == 200, "approval publishes")
     assert(send("POST", port, "/api/v1/admin/publish/{digest}", admin_headers, []).status == 200)
     let artifact = "/blobs/{digest}.calcite"
     for method in ["GET", "HEAD"] {
@@ -243,6 +345,7 @@ pub fn main() {
     let later = data(call(port, token, "list_events", #"{"project":"sample","after":#{cursor}}"#))
     assert(later.pointer("/0/cursor")!.as_i64()! > cursor)
     assert(data(call(port, other, "list_events", #"{}"#)).len() == 0)
+    admin_tools(port, admin_headers.copy(), alice_headers.copy(), bob_headers, other.copy(), token.copy())
     assert(send("DELETE", port, "{KEY_PATH}/{id}", alice_headers, []).status == 204)
     assert(request(port, token, initialize).status == 401)
     server.stop()

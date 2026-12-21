@@ -9,7 +9,7 @@ import type { Badge, Capability, Target } from '@/lib/store/directory';
 export interface StoreDict {
 	meta: { title: string; description: string };
 	tabs: { plugins: string; ports: string; label: string };
-	creators: { empty: string; noProjects: string; title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string };
+	creators: { empty: string; noProjects: string; title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string; verified: string; verify: string; unverify: string };
 	search: { label: string; plugins: string; ports: string; one: string; many: string };
 	featured: { plugins: string; ports: string; previous: string; next: string; viewPlugin: string; viewPort: string; preview: string };
 	event: { browse: string; browseOne: string };
@@ -139,6 +139,12 @@ export interface AdminDict {
 	recent: string;
 	noPending: string;
 	mediaReview: string;
+	mcp: string;
+	adminKeys: string;
+	expires: string;
+	verified: string;
+	noVerified: string;
+	unverified: string;
 	noMedia: string;
 	noReleases: string;
 	states: { pending: string; approved: string; rejected: string };
@@ -370,7 +376,7 @@ export interface StudioDict {
 export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.' },
 	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
-	creators: { empty: 'No published creators yet', noProjects: 'No published plugins yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator' },
+	creators: { empty: 'No published creators yet', noProjects: 'No published plugins yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator', verified: 'Verified', verify: 'Verify', unverify: 'Remove verification' },
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
 		plugins: 'Featured plugins',
@@ -529,6 +535,12 @@ export const STORE_EN: StoreDict = {
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
 		mediaReview: 'Media awaiting review',
+		mcp: 'MCP',
+		adminKeys: 'Admin keys',
+		expires: 'Expires',
+		verified: 'Verified creators',
+		noVerified: 'No verified creators',
+		unverified: 'Verification removed',
 		noMedia: 'No pending media',
 		title: 'Store admin',
 		nav: 'Store admin',

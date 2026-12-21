@@ -1,0 +1,130 @@
+/// Checks a map's claim of a structure start whose starts aren't made yet as what else asked for
+/// them goes (CAL-2636), on the overworld's own starts, read from the server jar at oracle/jars/
+/// as the rig's adapter loads it, so it's run from the repository's root: a chunk withdrawn whose
+/// terrain waited for the claim's starts leaves them to be made, and the claim is taken, the
+/// chunk's structures as they are with nothing withdrawn; and a claim whose block's look fails is
+/// let go with nothing of it left waiting, so the scheduler holds nothing, and a later claim of
+/// the chunk looks at it again and is taken. A claim whose starts wait for a stronghold ring
+/// search makes no look till the search is done, and is let go as well when one fails.
+module test.cal_2636
+
+import nbt.tag.{Tag}
+import storage.regions.{StartsScan}
+import test.support.refs_saved.{OverworldEnv, load_overworld}
+import worldgen.generator.{BLOCK_SHIFT, Worker}
+import worldgen.locate.{Saved as Look, scan_known}
+import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+// The structures saved of the chunk x, z, its starts made by running the jobs they wait for, each
+// look finding nothing saved.
+fn starts_made(s: mut Scheduler, w: mut Worker, x: i32, z: i32) -> Tag {
+    loop {
+        if let tag = s.starts_tag(x, z, false) {
+            return tag
+        }
+        while let (px, pz) = s.next_peek() {
+            s.peeked(px, pz, Saved.Nothing)
+        }
+        let job = s.next() else panic("the starts of {x}, {z} were never made")
+        s.take(w.run(job))
+    }
+}
+
+// The starts a map search reads in `structures`, as it reads a chunk's save, with their references.
+fn read(structures: Tag) -> List<(String, i32)> {
+    return match scan_known(StartsScan { structures: some(structures.copy()) }) {
+        Look.Starts(list) => list,
+        _ => panic("the saved starts didn't read"),
+    }
+}
+
+// What a map search reads of the start of `id` in `structures`, for a failure to say.
+fn said(structures: Tag, id: String) -> String {
+    for (sid, refs) in read(structures) {
+        if sid == id {
+            return "{refs} references"
+        }
+    }
+    return "no start of {id}"
+}
+
+// The first chunk about the origin with a start, and its start's structure.
+fn a_start(env: OverworldEnv, w: mut Worker) -> (i32, i32, String) {
+    var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+    for bz in -2..3 {
+        for bx in -2..3 {
+            s.want_starts(bx << BLOCK_SHIFT, bz << BLOCK_SHIFT)
+            _ = starts_made(mut s, mut w, bx << BLOCK_SHIFT, bz << BLOCK_SHIFT)
+            for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
+                for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
+                    let list = read(s.starts_tag(x, z, false)!)
+                    if not list.is_empty() {
+                        check(list[0].1 == 0, "a start no map claimed has a reference")
+                        return (x, z, list[0].0.copy())
+                    }
+                }
+            }
+        }
+    }
+    panic("no start about the origin")
+}
+
+pub fn main() {
+    let env = load_overworld()
+    var w = Worker.new(env.zip.copy(), env.setup.copy())!
+    let (x, z, id) = a_start(env, mut w)
+    // With nothing withdrawn, the claim is taken as the starts are made.
+    var plain = scheduler_for(env.zip.copy(), env.setup.copy())!
+    plain.claim(x, z, id.copy())
+    let want = starts_made(mut plain, mut w, x, z)
+    check(said(want, id) == "1 references", "the claim of {id} at {x}, {z} wasn't taken: {said(want, id)}")
+    // A chunk within 8 asked for and looked about, so its terrain waits for the claim's starts;
+    // the claim; then the chunk withdrawn, the claim's starts left to be made for it.
+    var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+    let (wx, wz) = (x + 5, z - 3)
+    s.want(wx, wz)
+    while let (px, pz) = s.next_peek() {
+        s.peeked(px, pz, Saved.Nothing)
+    }
+    s.claim(x, z, id.copy())
+    s.unwant(wx, wz)
+    check(s.holds_any(), "the withdrawal let go of everything, the claim with it")
+    let got = starts_made(mut s, mut w, x, z)
+    check(got.java_equals(want), "the claim of {id} at {x}, {z} was lost to the withdrawal of {wx}, {wz}: {said(got, id)}")
+    // A look in the claimed block fails: the claim is let go, with nothing of it left waiting.
+    var f = scheduler_for(env.zip.copy(), env.setup.copy())!
+    f.claim(x, z, id.copy())
+    let (fx, fz) = f.next_peek() else panic("the claim didn't look at its block")
+    check(fx >> BLOCK_SHIFT == x >> BLOCK_SHIFT and fz >> BLOCK_SHIFT == z >> BLOCK_SHIFT, "the claim's first look, at {fx}, {fz}, was outside its block")
+    check(f.unavailable_read(fx, fz, false).is_empty(), "a failed look under a claim handed back a block no read waits for")
+    check(f.next_peek() == none, "looks were left for starts nothing waits for")
+    check(f.jobs() == 0 and not f.holds_any(), "the failed look left the claim's jobs waiting, {f.counts()}")
+    // A later claim of the chunk looks at it again, and is taken.
+    f.claim(x, z, id.copy())
+    let again = starts_made(mut f, mut w, x, z)
+    check(again.java_equals(want), "a later claim of {id} at {x}, {z} wasn't taken: {said(again, id)}")
+    // A claim whose starts wait for a stronghold ring search makes no look till the search is
+    // done, and a look failing then lets it go as before.
+    var r = scheduler_for(env.zip.copy(), env.setup.copy())!
+    let (ox, oz) = w.ring_searches()[0].origin()
+    r.claim(ox, oz, String("minecraft:stronghold"))
+    var look = r.next_peek()
+    check(look == none, "the claim at {ox}, {oz} looked before the ring search its starts wait for was done")
+    while look == none {
+        let job = r.next() else panic("the ring search the claim's starts wait for never went out")
+        r.take(w.run(job))
+        look = r.next_peek()
+    }
+    let (rx, rz) = look else panic("the claim at {ox}, {oz} made no look")
+    check(rx >> BLOCK_SHIFT == ox >> BLOCK_SHIFT and rz >> BLOCK_SHIFT == oz >> BLOCK_SHIFT, "the claim's first look after the ring search, at {rx}, {rz}, was outside its block")
+    check(r.unavailable_read(rx, rz, false).is_empty(), "a failed look under a claim handed back a block no read waits for")
+    check(r.next_peek() == none and r.jobs() == 0 and not r.holds_any(), "a look failing after the ring search left the claim's jobs waiting, {r.counts()}")
+    println("claimed: the start of {id} at {x}, {z} kept its claim through a withdrawal and let it go on a failed look, as did a claim at the ring search from {ox}, {oz}")
+    println("ok")
+}
