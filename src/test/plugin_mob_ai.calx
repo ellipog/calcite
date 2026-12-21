@@ -1037,6 +1037,8 @@ const GOAL_X: f64 = 9.5
 const GOAL_Z: f64 = 2.5
 // How long the scene runs once its mobs are summoned.
 const SCENE_TICKS: i32 = 60
+// The zombies in a crowd, more than `AHEAD_LANES`, so the herd's calls deal round its lanes.
+const CROWD: usize = 12
 // The base of each entity's random seed.
 const ENTITY_SEED: i64 = 1568
 
@@ -1385,11 +1387,20 @@ fn queued() {
 
 // A host named `name` for the plugins in `plugins`, running WASM ones with `wasm`. A library
 // binds to one host in a process, so each host loads a copy of its own.
-pub fn mob_host(dir: String, plugins: String, name: String, tick_ms: i32, fault_limit: i32, inputs: bool, replays: bool, wasm: bool = false) -> PluginHost {
+// The plugins in `plugins` started, with `sandboxed`, the `calx` that builds them, a source
+// folder's plugins built from source in the sandbox, untrusted, so their `sense` calls can run
+// ahead on the workers (CAL-1801).
+pub fn mob_host(dir: String, plugins: String, name: String, tick_ms: i32, fault_limit: i32, inputs: bool, replays: bool, wasm: bool = false, sandboxed: String? = none, untrusted: bool = false) -> PluginHost {
     let folder = join(dir.copy(), "plugins-{name}")
     assert(not is_dir(folder.copy()), "two hosts named {name}")
     copy_dir_all(plugins, folder.copy())!
     var trusted: List<String> = ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper", "reader", "goals", "remover", "hunter", "paths", "tufts", "states", "fallback", "brain_orders"]
+    // An untrusted herd, built in the sandbox or prebuilt, claims mobs only where the operator
+    // grants it `providers`.
+    if sandboxed != none or untrusted {
+        _ = trusted.remove(0)
+        write_text(join(folder.copy(), "capabilities.toml"), "[plugins.herd]\ngrant = [\"providers\", \"world_write\", \"persistence\"]\n")!
+    }
     for id in LAYER_IDS {
         trusted.push(String(id))
     }
@@ -1405,6 +1416,11 @@ pub fn mob_host(dir: String, plugins: String, name: String, tick_ms: i32, fault_
     }
     settings.budgets.tick_ms = tick_ms
     if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    if let calx = sandboxed {
+        settings.compile_source = true
+        settings.calx = calx.copy()
+        settings.trusted_source = ["herd"]
+    }
     return PluginHost.start(settings, [])
 }
 
@@ -1444,8 +1460,9 @@ pub fn mob_server(v: Vanilla, link: own Link, folder: String) -> Network {
     return network
 }
 
-// The night scene: a pig, a skeleton and a zombie in forced chunks, ticking.
-pub fn play_scene(rig: mut Rig) {
+// The night scene: a pig, a skeleton and a zombie in forced chunks, ticking, with `zombies` less
+// one more zombies in rows to the north west.
+pub fn play_scene(rig: mut Rig, zombies: usize = 1) {
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
         rig.console(String(c))
     }
@@ -1455,6 +1472,10 @@ pub fn play_scene(rig: mut Rig) {
     rig.console(String(#"summon pig 4.5 -60 12.5 {Tags:["pig"]}"#))
     rig.console(String(#"summon skeleton 12.5 -60 12.5 {Tags:["skeleton"]}"#))
     rig.console(String(#"summon zombie 2.5 -60 2.5 {Tags:["zombie"]}"#))
+    for k in 1..zombies {
+        let (x, z) = (3 * ((k - 1) % 4), 3 * ((k - 1) / 4))
+        rig.console("summon zombie -{10 - x}.5 -60 -{10 - z}.5 \{Tags:[\"zombie\"]\}")
+    }
     for _ in 0..SCENE_TICKS {
         rig.tick()
     }
@@ -1472,6 +1493,8 @@ pub struct Scene {
     pub over: usize = 0
     pub notices: List<Notice> = []
     pub log: List<u8> = []
+    // The `sense` calls that took what they came to running ahead on the workers (CAL-1801).
+    pub ahead: u64 = 0
 }
 
 pub fn scene_of(server: mut Network) -> Scene {
@@ -1499,6 +1522,7 @@ pub fn scene_of(server: mut Network) -> Scene {
     if let d = mut server.driver.value {
         for p in d.host.plugins {
             scene.plugins.push_str("{p.manifest.id} {p.enabled} {p.guard.calls} {p.guard.faults}; ")
+            scene.ahead += p.ahead_taken
         }
         scene.notices = d.host.take_notices()
     }
@@ -1511,15 +1535,20 @@ pub fn scene_of(server: mut Network) -> Scene {
     return scene
 }
 
-// The scene played live with the plugins in `plugins`, if any, on `threads` workers.
-fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, fault_limit: i32 = 5, wasm: bool = false) -> Scene {
+// The scene played live with the plugins in `plugins`, if any, on `threads` workers, their `sense`
+// calls running ahead on the workers where they can unless `ahead` is false, with `sandboxed` the
+// `calx` that builds a source folder's plugins in the sandbox, with `untrusted` a prebuilt herd
+// not on the trusted list, `zombies` zombies, and with `live` the live region actors on.
+fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, fault_limit: i32 = 5, wasm: bool = false, ahead: bool = true, sandboxed: String? = none, untrusted: bool = false, zombies: usize = 1, live: bool = false) -> Scene {
     let original = unsafe { workers() }
     set_workers(threads)
     let net = Net.new()!
     var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    if live { server.enable_live_actors() }
     var loaded = List<Notice>()
     if let folder = plugins {
-        var host = mob_host(dir.copy(), folder, name, 5000, fault_limit, false, false, wasm)
+        var host = mob_host(dir.copy(), folder, name, 5000, fault_limit, false, false, wasm, sandboxed: sandboxed, untrusted: untrusted)
+        host.runs_ahead = ahead
         loaded = host.take_notices()
         for n in loaded {
             if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
@@ -1527,7 +1556,7 @@ fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usi
         server.install_plugins(host)
     }
     var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
-    play_scene(mut rig)
+    play_scene(mut rig, zombies)
     var scene = scene_of(mut rig.server)
     loaded.extend(scene.notices)
     scene.notices = loaded
@@ -1537,17 +1566,18 @@ fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usi
 }
 
 // The scene recorded with the plugins in `plugins`, `tick_ms` a tick, their host bound to vanilla's
-// registries with `registries`, each call into the herd taking `herd_ns` where that isn't 0.
-pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false) -> Scene {
+// registries with `registries`, each call into the herd taking `herd_ns` where that isn't 0, with
+// `zombies` zombies.
+pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false, sandboxed: String? = none, zombies: usize = 1) -> Scene {
     let net = Net.new()!
     var server = mob_server(v, Link.record(net), join(dir.copy(), "world-{name}"))
-    var host = mob_host(dir, plugins, name, tick_ms, 1000, true, false, wasm)
+    var host = mob_host(dir, plugins, name, tick_ms, 1000, true, false, wasm, sandboxed: sandboxed)
     if registries { host.bind_registries(v.registries.copy()) }
     time_herd(mut host, herd_ns)
     _ = host.take_notices()
     server.install_plugins(host)
     var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
-    play_scene(mut rig)
+    play_scene(mut rig, zombies)
     var scene = scene_of(mut rig.server)
     _ = rig.server.take_logs()
     scene.log = rig.server.take_log()
@@ -1558,9 +1588,9 @@ pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_
 // The recording `log` replayed with the plugins in `plugins`, `tick_ms` a tick, their host bound to
 // vanilla's registries with `registries`, each call into the herd taking `herd_ns` where that isn't
 // 0: it must send and log what the recording did.
-pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false) -> Scene {
+pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false, sandboxed: String? = none) -> Scene {
     var server = mob_server(v, Link.replay(log.copy())!, join(dir.copy(), "world-{name}"))
-    var host = mob_host(dir, plugins, name, tick_ms, 1000, true, true, wasm)
+    var host = mob_host(dir, plugins, name, tick_ms, 1000, true, true, wasm, sandboxed: sandboxed)
     if registries { host.bind_registries(v.registries.copy()) }
     time_herd(mut host, herd_ns)
     _ = host.take_notices()
@@ -1649,6 +1679,97 @@ fn randoms(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     assert(herd.tape == crowd.tape, "four workers changed the levels' draws")
     assert(plain.zombie != herd.zombie, "the claimed zombie went its own way")
     assert(herd.goal >= 0.0 and herd.goal < 1.5, "the claimed zombie ended {herd.goal} blocks from where it was sent")
+    // A trusted library's `sense` runs in its turn, and so does one the settings let load though
+    // it's prebuilt and not on the trusted list, which runs outside the sandbox too; on Wasmtime it
+    // runs ahead on the workers, the same calls on one worker as on four, and comes to what it
+    // does in its turn (CAL-1801).
+    if not wasm {
+        assert(herd.ahead == 0 and crowd.ahead == 0, "a trusted library's sense ran ahead: {herd.ahead} and {crowd.ahead}")
+        let loose = live_scene(v, dir, some(join(plugins, "herd")), "herd-untrusted", 4, untrusted: true)
+        assert(loose.ahead == 0, "a prebuilt library off the trusted list ran its sense ahead {loose.ahead} times")
+        untouched(plain, loose, "a prebuilt mob_ai plugin off the trusted list")
+        same_lines(herd.zombie, loose.zombie, "the zombie a prebuilt herd off the trusted list claimed")
+        assert(herd.tape == loose.tape and herd.plugins == loose.plugins, "a prebuilt herd off the trusted list went otherwise: {loose.plugins} against {herd.plugins}")
+        return
+    }
+    assert(herd.ahead > 0 and crowd.ahead == herd.ahead, "the herd's sense ran ahead {herd.ahead} times on one worker and {crowd.ahead} on four")
+    let turns = live_scene(v, dir, some(join(plugins, "herd")), "herd-turns", 4, wasm: wasm, ahead: false)
+    assert(turns.ahead == 0, "the herd's sense ran ahead {turns.ahead} times with that off")
+    untouched(plain, turns, "a mob_ai plugin sensing in its turn")
+    same_lines(herd.zombie, turns.zombie, "the claimed zombie sensing ahead and in its turn")
+    assert(herd.tape == turns.tape, "sensing ahead changed the levels' draws")
+    assert(herd.plugins == turns.plugins, "sensing ahead changed the plugins' calls: {herd.plugins} against {turns.plugins}")
+}
+
+// A crowd of zombies the herd claims, more than a plugin has lanes, so the calls of a tick deal
+// round them and some run two a tick, comes to the same on one worker, on four, and sensing in
+// their turns (CAL-1801): on Wasmtime each `sense` runs ahead, and a trusted library's in its turn.
+// With the live region actors on it comes to the same on one worker as on four, and in their turns.
+fn crowded(v: Vanilla, dir: String, plugins: String, wasm: bool) {
+    let herd = join(plugins, "herd")
+    let one = live_scene(v, dir.copy(), some(herd.copy()), "crowd-1", 1, wasm: wasm, zombies: CROWD)
+    let four = live_scene(v, dir.copy(), some(herd.copy()), "crowd-4", 4, wasm: wasm, zombies: CROWD)
+    let turns = live_scene(v, dir.copy(), some(herd.copy()), "crowd-turns", 4, wasm: wasm, ahead: false, zombies: CROWD)
+    let live = live_scene(v, dir.copy(), some(herd.copy()), "crowd-live-1", 1, wasm: wasm, zombies: CROWD, live: true)
+    let live_four = live_scene(v, dir.copy(), some(herd.copy()), "crowd-live-4", 4, wasm: wasm, zombies: CROWD, live: true)
+    let live_turns = live_scene(v, dir, some(herd), "crowd-live-turns", 4, wasm: wasm, ahead: false, zombies: CROWD, live: true)
+    assert(live_four.ahead == live.ahead and live_turns.ahead == 0 and live.ahead == one.ahead, "with the live region actors on, the herd's sense ran ahead {live.ahead} times on one worker, {live_four.ahead} on four and {live_turns.ahead} with that off, against {one.ahead}")
+    for (s, what) in [(live_four, "a crowd on four workers with the live region actors"), (live_turns, "a crowd sensing in their turns with the live region actors")] {
+        untouched(live, s, what)
+        same_lines(live.zombie, s.zombie, "the zombies of {what}")
+        assert(live.tape == s.tape, "{what} changed the levels' draws")
+        assert(live.plugins == s.plugins, "the herd's calls for {what}: {s.plugins} against {live.plugins}")
+    }
+    let faults = faults_of(one.notices, "herd")
+    assert(faults.is_empty(), "the herd faulted with a crowd: {faults}")
+    // A `sense` for each zombie each tick from the one after it was summoned.
+    let calls = u64(CROWD) * u64.wrap(SCENE_TICKS - 1)
+    if wasm {
+        assert(one.ahead >= calls and four.ahead == one.ahead and turns.ahead == 0, "the herd's sense ran ahead {one.ahead} times for {CROWD} zombies on one worker, {four.ahead} on four and {turns.ahead} with that off")
+    } else {
+        assert(one.ahead == 0 and four.ahead == 0, "a trusted library's sense ran ahead {one.ahead} and {four.ahead} times")
+    }
+    for (s, what) in [(four, "a crowd on four workers"), (turns, "a crowd sensing in their turns")] {
+        untouched(one, s, what)
+        same_lines(one.zombie, s.zombie, "the zombies of {what}")
+        assert(one.tape == s.tape, "{what} changed the levels' draws")
+        assert(one.plugins == s.plugins, "the herd's calls for {what}: {s.plugins} against {one.plugins}")
+    }
+}
+
+// The herd built from source in the sandbox, untrusted, which runs its `sense` ahead on the
+// workers, comes to what the trusted herd does on one worker and on four, and with that off, for
+// a crowd (CAL-1801). Each host builds from `root`'s SDK with `calx`.
+fn sandboxed_herd(v: Vanilla, dir: String, plugins: String, root: String, calx: String) {
+    let folder = join(dir.copy(), "sandboxed")
+    let herd = join(folder.copy(), "herd")
+    make_dir_all(herd.copy())!
+    copy_dir_all(join(root, "sdk"), join(folder.copy(), "sdk"))!
+    write_text(join(herd.copy(), "plugin.toml"), manifest(String("herd"), false))!
+    write_text(join(herd.copy(), "calx.toml"), "[package]\nname = \"herd\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(herd, "herd.calx"), source(HERD, [("@DRAWS@", "16")]))!
+    let trusted = live_scene(v, dir.copy(), some(join(plugins, "herd")), "sandbox-trusted", 1, zombies: CROWD)
+    let one = live_scene(v, dir.copy(), some(folder.copy()), "sandbox-1", 1, sandboxed: some(calx.copy()), zombies: CROWD)
+    let four = live_scene(v, dir.copy(), some(folder.copy()), "sandbox-4", 4, sandboxed: some(calx.copy()), zombies: CROWD)
+    let turns = live_scene(v, dir.copy(), some(folder.copy()), "sandbox-turns", 4, ahead: false, sandboxed: some(calx.copy()), zombies: CROWD)
+    let calls = u64(CROWD) * u64.wrap(SCENE_TICKS - 1)
+    assert(one.ahead >= calls and four.ahead == one.ahead and turns.ahead == 0, "the sandboxed herd's sense ran ahead {one.ahead} times for {CROWD} zombies on one worker, {four.ahead} on four and {turns.ahead} with that off")
+    // On the CPU clock, recorded with time to spare and replayed with 1 ms a tick: each turn takes
+    // the run ahead as the recording's did.
+    let recorded = recorded_scene(v, dir.copy(), folder.copy(), "sandbox-recorded", 5000, sandboxed: some(calx.copy()), zombies: CROWD)
+    let replayed = replayed_scene(v, dir, folder, "sandbox-replayed", 1, recorded.log.copy(), sandboxed: some(calx.copy()))
+    assert(recorded.ahead == one.ahead and replayed.ahead == recorded.ahead, "the sandboxed herd's sense ran ahead {recorded.ahead} times recorded and {replayed.ahead} replayed, against {one.ahead} live")
+    same_lines(recorded.zombie, replayed.zombie, "the zombie the sandboxed herd claimed, replayed in a hurry")
+    assert(recorded.tape == replayed.tape and recorded.plugins == replayed.plugins, "the sandboxed herd replayed otherwise: {replayed.plugins} against {recorded.plugins}")
+    same_lines(trusted.zombie, recorded.zombie, "the zombie the sandboxed herd claimed, recorded")
+    for (s, what) in [(one, "on one worker"), (four, "on four workers"), (turns, "sensing in its turn")] {
+        let faults = faults_of(s.notices, "herd")
+        assert(faults.is_empty(), "the sandboxed herd faulted {what}: {faults}")
+        same_lines(trusted.zombie, s.zombie, "the zombie the sandboxed herd claimed {what}")
+        same_lines(trusted.pig, s.pig, "the pig beside the sandboxed herd {what}")
+        assert(trusted.tape == s.tape, "the sandboxed herd {what} changed the levels' draws")
+        assert(trusted.plugins == s.plugins, "the sandboxed herd's calls {what}: {s.plugins} against {trusted.plugins}")
+    }
 }
 
 // A claim at a higher priority that faults each `sense` is disabled at the fault limit, with an
@@ -2736,6 +2857,13 @@ fn clocks(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     assert(hurried.over == 0 and hurried.plugins == easy.plugins, "replayed in a hurry: {hurried.plugins}, {hurried.over} over, against {easy.plugins}")
     same_lines(easy.zombie, hurried.zombie, "the zombie replayed in a hurry")
     assert(easy.tape == hurried.tape, "the levels' draws replayed otherwise in a hurry")
+    // On Wasmtime each `sense` ran ahead, recorded and replayed alike, its clock set (CAL-1801).
+    let ahead = [tight.ahead, loose.ahead, easy.ahead, hurried.ahead]
+    if wasm {
+        assert(tight.ahead > 0 and ahead.all(|n| n == tight.ahead), "the herd's sense ran ahead {ahead} times")
+    } else {
+        assert(ahead.all(|n| n == 0), "a trusted library's sense ran ahead {ahead} times")
+    }
 }
 
 fn query_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
@@ -3290,6 +3418,7 @@ fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     brain_orders(v, dir.copy(), plugins.copy(), wasm)
     conflicts(dir.copy(), plugins.copy(), wasm)
     randoms(v, dir.copy(), plugins.copy(), wasm)
+    crowded(v, dir.copy(), plugins.copy(), wasm)
     handover(v, dir.copy(), plugins.copy(), wasm)
     limits(v, dir.copy(), plugins.copy(), wasm)
     query_replay(v, dir.copy(), plugins.copy(), wasm)
@@ -3305,11 +3434,17 @@ fn exercise(root: String) {
     block_reads()
     let dir = join(root.copy(), "run")
     make_dir_all(dir.copy())!
-    let plugins = join(root, "plugins")
+    let plugins = join(root.copy(), "plugins")
     core(v, dir.copy(), plugins.copy(), false)
     let wasm = join(plugins.copy(), "core-wasm")
     if is_dir(wasm.copy()) {
         core(v, join(dir.copy(), "wasm"), wasm, true)
+    }
+    // Only where the fixtures were built here, with the SDK and the compiler beside them.
+    if is_dir(join(root.copy(), "sdk")) {
+        if let calx = variable("CALX") ?? which("calx") {
+            sandboxed_herd(v, dir.copy(), plugins.copy(), root.copy(), calx)
+        }
     }
     deaths(v, dir.copy(), plugins.copy())
     let one = distant_snapshots(v, dir.copy(), plugins.copy(), 1)
