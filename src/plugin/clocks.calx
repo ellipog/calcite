@@ -10,7 +10,11 @@
 ///   and permission checks, a permission provider's votes inside another plugin's call among them,
 ///   and `mob_ai` calls: their own record (CAL-1568) keeps no fuel, and one the clock stopped that
 ///   ran on in a replay could make calls the recording never made, each taking a later call's
-///   decision.
+///   decision. A `sense` call whose turn took what it came to running ahead on a worker
+///   (CAL-1801) is kept as a kind of its own, and a replay's turn takes a run ahead where the
+///   recording's did, and only there: a run ahead stops live by its time, and in a replay by its
+///   fuel alone, so the two could otherwise part, a call that failed in its plugin's own instance
+///   taking in the replay a run ahead that finished (CAL-2551).
 /// - **A gate** (`Decision.Gate`): whether a permission provider had time left in its tick to be
 ///   asked at all, `Guard.tick_below_percent`.
 ///
@@ -29,7 +33,7 @@
 module plugin.clocks
 
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
-import plugin.isolation.{CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_OVER, Clocked, Guard, valid_clock_stop}
+import plugin.isolation.{CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, Guard, valid_clock_stop}
 import protocol.wire.{DecodeError, Reader, Writer}
 
 const KIND_CALL: u8 = 0
@@ -38,6 +42,11 @@ const KIND_GATE: u8 = 1
 /// What a tape recorded since calls were charged their thread's CPU time begins with, and
 /// nothing after it (CAL-1967).
 pub const CPU_MARK: u8 = 2
+
+// A call on the tick budget whose turn took what it came to running ahead on a worker
+// (CAL-2551), a `Decision.Call` with `lane` set: what it took was a finished run, so its verdict
+// is never a stop.
+const KIND_CALL_LANE: u8 = 3
 
 const TAPE_LIVE: u8 = 0
 const TAPE_RECORDING: u8 = 1
@@ -70,6 +79,9 @@ pub struct ClockTape {
     broken: bool = false
     // Replaying: the decisions the recording had none of, or another kind in their place.
     missing: u64 = 0
+    // Replaying: the calls whose turns took a run ahead in the recording that the replay's
+    // couldn't, `unfollowed_at` (CAL-2551).
+    unfollowed_calls: u64 = 0
     // Recording: whether `take` is yet to begin the tape with `CPU_MARK`.
     unmarked: bool = false
 }
@@ -113,6 +125,12 @@ impl ClockTape {
     pub fn unmatched(self) -> (u64, usize) {
         let (_, missing, left) = self.summary()
         return (missing, left)
+    }
+
+    /// Replaying, the calls whose turns took a run ahead in the recording that the replay's
+    /// couldn't take (CAL-2551).
+    pub fn unfollowed(self) -> u64 {
+        return self.unfollowed_calls
     }
 
     pub fn damaged(self) -> bool {
@@ -215,6 +233,17 @@ pub fn end_at(at: u64, slot: usize, done: Decision) {
     unsafe { _ = tape.into_ptr() }
 }
 
+/// Replaying, counts the decision just forced from the tape at `at`, 0 for none, as one the
+/// replay couldn't follow, so the replay differs: a call whose turn took a run ahead in the
+/// recording, which the replay couldn't make again (CAL-2551).
+pub fn unfollowed_at(at: u64) {
+    if at == 0 { return }
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*ClockTape>().read().to_box() }
+    if tape.value.mode == TAPE_REPLAYING { tape.value.unfollowed_calls += 1 }
+    unsafe { _ = tape.into_ptr() }
+}
+
 /// Begins a call on the tick budget that `guard` decides, on the tape at `at`: replaying, it's
 /// to decide as the recording's did. The slot `call_end` takes, none without a tape.
 pub fn call_begin(at: u64, guard: mut Guard, live_force: Clocked? = none) -> usize? {
@@ -250,14 +279,17 @@ pub fn gate(at: u64, live: bool) -> bool {
 pub fn encode(decisions: List<Decision>) -> List<u8> {
     var w = Writer.new()
     for d in decisions {
-        w.u8(d.kind())
         match d {
             Decision.Call(c) => {
+                w.u8(if c.lane { KIND_CALL_LANE } else { KIND_CALL })
                 w.varlong(c.ms)
                 w.u8(c.fault)
                 w.varlong(c.fuel)
             },
-            Decision.Gate(b) => w.bool(b),
+            Decision.Gate(b) => {
+                w.u8(KIND_GATE)
+                w.bool(b)
+            },
         }
     }
     return w.into_bytes()
@@ -272,13 +304,16 @@ fn verdict(r: mut Reader) -> u8 ! DecodeError {
 fn read_decision(r: mut Reader) -> Decision? ! DecodeError {
     while r.left() > 0 {
         let kind = try r.u8()
-        if kind == KIND_CALL {
+        if kind == KIND_CALL or kind == KIND_CALL_LANE {
             let ms = try r.varlong()
             if ms < 0 or ms > MOST_TICK_BUDGET_MS { fail DecodeError { message: "a call given {ms} ms" } }
             let fault = try verdict(mut r)
             let fuel = try r.varlong()
             if not valid_clock_stop(fault, fuel) { fail DecodeError { message: "invalid call stop point {fuel}" } }
-            return some(Decision.Call(Clocked { ms: ms, fault: fault, fuel: fuel }))
+            let lane = kind == KIND_CALL_LANE
+            // A run ahead it took had time to run, and finished: no clock stopped it.
+            if lane and (ms == 0 or fuel != -1 or (fault != CLOCK_NONE and fault != CLOCK_OVER)) { fail DecodeError { message: "a call that took a run ahead given {ms} ms, verdict {fault} at {fuel}" } }
+            return some(Decision.Call(Clocked { ms: ms, fault: fault, fuel: fuel, lane: lane }))
         } else if kind == KIND_GATE {
             return some(Decision.Gate(try r.bool()))
         } else if kind != CPU_MARK {
@@ -300,6 +335,51 @@ fn replay_decodes_only_the_decision_it_needs() {
     assert(not tape.damaged())
     assert(not tape.begin(Decision.Gate(true)).1)
     assert(tape.damaged())
+}
+
+@test
+fn replay_forces_whether_a_call_took_a_run_ahead() {
+    let lane = Clocked { ms: 7, fault: CLOCK_OVER, lane: true }
+    let turn = Clocked { ms: 7, fault: CLOCK_FUEL, fuel: 40 }
+    var tape = ClockTape.new()
+    tape.replay(encode([Decision.Call(lane), Decision.Call(turn), Decision.Call(Clocked { ms: 3, lane: true })]))
+    for want in [lane, turn, Clocked { ms: 3, lane: true }] {
+        let (d, forced, _) = tape.begin(Decision.Call(Clocked()))
+        assert(forced)
+        let Decision.Call(c) = d else panic("a call's decision came back a gate")
+        assert(c.ms == want.ms and c.fault == want.fault and c.fuel == want.fuel and c.lane == want.lane)
+    }
+    assert(not tape.damaged() and tape.unmatched() == (0, 0))
+    // A gate where a call that took a run ahead was is another kind.
+    var gated = ClockTape.new()
+    gated.replay(encode([Decision.Call(lane)]))
+    assert(not gated.begin(Decision.Gate(true)).1 and gated.unmatched() == (1, 1))
+    gated.missing = 0
+    assert(gated.begin(Decision.Call(Clocked())).1 and not gated.damaged())
+    // One the replay's turn couldn't follow is counted apart, and only replaying.
+    unsafe {
+        let p = Box(ClockTape.new()).into_ptr()
+        let at = u64(p.addr())
+        var boxed = p.to_box()
+        unfollowed_at(at)
+        assert(boxed.value.unfollowed() == 0)
+        boxed.value.replay(encode([Decision.Call(lane)]))
+        assert(boxed.value.begin(Decision.Call(Clocked())).1)
+        unfollowed_at(at)
+        unfollowed_at(0)
+        assert(boxed.value.unfollowed() == 1 and boxed.value.unmatched() == (0, 0) and not boxed.value.damaged())
+    }
+}
+
+@test
+fn replay_refuses_a_run_ahead_a_clock_stopped() {
+    // Not run, stopped at a fuel point, a stop's verdict.
+    for bad in [Clocked { lane: true }, Clocked { ms: 4, fault: CLOCK_OVER, fuel: 9, lane: true }, Clocked { ms: 4, fault: CLOCK_FUEL, fuel: 9, lane: true }, Clocked { ms: 4, fault: CLOCK_CUTOFF, lane: true }, Clocked { ms: 4, fault: CLOCK_EPOCH, lane: true }, Clocked { ms: 4, fault: CLOCK_FUEL, lane: true }] {
+        var tape = ClockTape.new()
+        tape.replay(encode([Decision.Call(bad)]))
+        assert(not tape.begin(Decision.Call(Clocked())).1)
+        assert(tape.damaged())
+    }
 }
 
 @test
