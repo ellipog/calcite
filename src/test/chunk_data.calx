@@ -219,10 +219,92 @@ pub fn main() {
     check(thrown(f, "\{status: \"minecraft:full\", sections: [\{Y: 0b, block_states: \{palette: [\"air\", \"stone\"], data: [L; 1L]\}\}]\}"), "ChunkReadException: Failed to read PalettedContainer: Invalid length given for storage, got: 1 but expected: 256", "short data")
     check(thrown(f, "\{status: \"minecraft:full\", sections: [\{Y: 0b, biomes: \{palette: [\"plains\", \"desert\", \"plains\"], data: {first_longs(128, 3)}\}\}]\}"), "MissingPaletteEntryException: Missing Palette entry for index 3.", "a biome past the palette")
     check(thrown(f, "\{status: \"minecraft:full\", sections: [\{Y: 0b, biomes: \{palette: []\}\}]\}"), "IllegalStateException: Missing Palette entry for id 0.", "no biomes in the palette")
+    // Retrogen metadata decoded as vanilla's `RetroGen.CODEC` decodes it.
+    test_retrogen(f)
     // Direct binary NBT decoding (`parse_bytes` + `parse_proto_bytes` + `LoadCache`, CAL-72).
     test_parse_bytes(f)
     section_save(f, stone)
     println("ok")
+}
+
+// Retrogen metadata in a full chunk, and what's read from it and logged.
+fn retrogen_state(f: ChunkFormat, body: String) -> String {
+    var snbt = String("\{status: \"minecraft:full\", retrogen: ")
+    snbt.push_str(body)
+    snbt.push('}')
+    var lines = List<Entry>()
+    let data = read(f, snbt, mut lines)! else return "no chunk"
+    var log = String()
+    for line in lines {
+        if not log.is_empty() {
+            log.push_str(" | ")
+        }
+        log.push_str(line.message)
+    }
+    var detail = String("no retrogen")
+    match data.retrogen {
+        some(r) => {
+            var rerun = String()
+            for s in r.statuses_to_rerun {
+                if not rerun.is_empty() {
+                    rerun.push_str(",")
+                }
+                rerun.push_str(f.statuses.name(s))
+            }
+            var bedrock = String()
+            for b in r.missing_bedrock {
+                if not bedrock.is_empty() {
+                    bedrock.push_str(",")
+                }
+                bedrock.push_str("{b}")
+            }
+            detail = "{f.statuses.name(r.target_status)} [{rerun}] {r.has_below_zero_retrogen} [{bedrock}]"
+        },
+        none => {},
+    }
+    return "{log} => {detail}"
+}
+
+fn retrogen_check(got: String, want: String, what: String, failures: mut String) {
+    if got != want {
+        failures.push_str("\n{what}:\n  got  {got}\n  want {want}")
+    }
+}
+
+fn test_retrogen(f: ChunkFormat) {
+    var failures = String()
+    let false_flag = " => minecraft:full [minecraft:biomes] false []"
+
+    // Numeric tags as the optional boolean, as `Codec.BOOL` reads them.
+    for value in ["1", "1s", "1L", "0.5f", "-1b"] {
+        retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [\"minecraft:biomes\"], has_below_zero_retrogen: {value}\}"), " => minecraft:full [minecraft:biomes] true []", "numeric flag {value}", mut failures)
+    }
+    for value in ["0b", "0.0d"] {
+        retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [\"minecraft:biomes\"], has_below_zero_retrogen: {value}\}"), false_flag, "zero flag {value}", mut failures)
+    }
+
+    // A flag that isn't a number defaults to false, with the rest of the record kept.
+    retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [\"minecraft:biomes\"], has_below_zero_retrogen: \"x\"\}"), "Failed to read field (retrogen=\{has_below_zero_retrogen:\"x\",statuses_to_rerun:[\"minecraft:biomes\"],target_status:\"minecraft:full\"\}): Not a number => minecraft:full [minecraft:biomes] false []", "bad flag keeps record", mut failures)
+
+    // Bad status elements are skipped, valid ones stay in order, and all errors are logged
+    // newest first.
+    retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [\"minecraft:biomes\", \"minecraft:empty\", \"bad:name\", 5]\}"), "Failed to read field (retrogen=\{statuses_to_rerun:[\"minecraft:biomes\",\"minecraft:empty\",\"bad:name\",5],target_status:\"minecraft:full\"\}): Not a string; Unknown registry key in ResourceKey[minecraft:root / minecraft:chunk_status]: bad:name; target_status cannot be empty => minecraft:full [minecraft:biomes] false []", "partial status list", mut failures)
+    retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [\"minecraft:biomes\", \"minecraft:empty\"], has_below_zero_retrogen: \"x\"\}"), "Failed to read field (retrogen=\{has_below_zero_retrogen:\"x\",statuses_to_rerun:[\"minecraft:biomes\",\"minecraft:empty\"],target_status:\"minecraft:full\"\}): Not a number; target_status cannot be empty => minecraft:full [minecraft:biomes] false []", "partial status list and flag", mut failures)
+
+    // Status arrays are streams of elements, not non-lists.
+    retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [I;1]\}"), "Failed to read field (retrogen=\{statuses_to_rerun:[I;1],target_status:\"minecraft:full\"\}): Not a string => minecraft:full [] false []", "status array [I;1]", mut failures)
+    retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [B;1b]\}"), "Failed to read field (retrogen=\{statuses_to_rerun:[B;1B],target_status:\"minecraft:full\"\}): Not a string => minecraft:full [] false []", "status array [B;1b]", mut failures)
+    retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [L;1L]\}"), "Failed to read field (retrogen=\{statuses_to_rerun:[L;1L],target_status:\"minecraft:full\"\}): Not a string => minecraft:full [] false []", "status array [L;1L]", mut failures)
+    retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: [I;]\}"), " => minecraft:full [] false []", "empty status array", mut failures)
+
+    // Missing required fields and non-list status arrays still drop the record.
+    retrogen_check(retrogen_state(f, "\{statuses_to_rerun: [\"minecraft:biomes\"]\}"), "Failed to read field (retrogen=\{statuses_to_rerun:[\"minecraft:biomes\"]\}): No key target_status in MapLike[\{statuses_to_rerun:[\"minecraft:biomes\"]\}] => no retrogen", "missing target status", mut failures)
+    retrogen_check(retrogen_state(f, "\{target_status: \"minecraft:full\", statuses_to_rerun: \"minecraft:biomes\", has_below_zero_retrogen: \"y\"\}"), "Failed to read field (retrogen=\{has_below_zero_retrogen:\"y\",statuses_to_rerun:\"minecraft:biomes\",target_status:\"minecraft:full\"\}): Not a number; Not a list: \"minecraft:biomes\" => no retrogen", "non-list status field", mut failures)
+    retrogen_check(retrogen_state(f, "\{target_status: 5, statuses_to_rerun: [\"minecraft:empty\", \"bad:name\"]\}"), "Failed to read field (retrogen=\{statuses_to_rerun:[\"minecraft:empty\",\"bad:name\"],target_status:5\}): Unknown registry key in ResourceKey[minecraft:root / minecraft:chunk_status]: bad:name; target_status cannot be empty; Not a string => no retrogen", "invalid target status still logs statuses", mut failures)
+
+    if not failures.is_empty() {
+        panic(failures)
+    }
 }
 
 fn section_save(f: ChunkFormat, stone: u32) {
