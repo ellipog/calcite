@@ -31,6 +31,7 @@ module world.entities
 import world.hopper_reach.{HopperWorld, ReachedBox, ReachedItem, Shearable, Wearer}
 import math.mth.{RAD_TO_DEG, floor, round_double, table_atan2, table_cos, table_sin, wrap_degrees}
 import nbt.tag.{MAX_DEPTH, Tag}
+import resources.identifier.{Identifier}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
@@ -1313,10 +1314,30 @@ const QUERY_REACH: f64 = 128.0
 // its goals scale its speed by up to 2.5 and ground friction by up to 1.33 (CAL-2305).
 const SPEED_REACH: f64 = 4.0
 
-// How far a mob or arrow with enchanted gear may push what it hits, or itself, this tick: an
-// enchantment's knockback, explosion or impulse at level 255 moves what it hits under 160 blocks,
-// as punch's does, with vanilla's effects (CAL-2305).
+// How far a mob or arrow with enchanted gear may move itself this tick past its motion and speed,
+// with vanilla's effects (CAL-2305, CAL-2591): lunge's impulse pushes a mob at most 0.458 a level,
+// under 117 blocks at level 255, once a blow, and loyalty brings a trident back at most 0.05 a
+// level faster a tick, under 13. Soul speed's quickening counts as its movement speed at its most
+// instead, as its other modifiers may scale it past any bound; what its gear pushes what it hits,
+// `MOB_PUSH` and `ARROW_PUSH`, adds up across its owner's rows; and wind burst's blast, which goes
+// off for each thing it hits, isn't bounded (`Enchants`).
 const ENCHANT_REACH: f64 = 200.0
+
+// How far a mob whose gear carries knockback or punch may push each thing it hits this tick,
+// past what `SEAL_GAP` covers (CAL-2591): its blow at most 3 * (0.4 + (5 + 255) / 2) = 391.2,
+// the hurt's push then its attack knockback, at most 5, and knockback's level, at most 255,
+// halved; its spear's stab at most 3 * (0.8 + (5 + 255) / 2) = 392.4, the hurt's and the
+// stab's pushes before that; each tripled by a knockback resistance as low as -2, vanilla's
+// least, or each push of a sulfur cube holding a block at most 128 instead. A blow and a stab
+// each push a thing at most once a tick, together under 785.
+const MOB_PUSH: f64 = 800.0
+
+// How far an arrow or trident whose weapon or item carries knockback or punch may push the thing
+// it hits this tick, past what `SEAL_GAP` covers (CAL-2591): the hurt's push at most 3 * 0.4, or
+// 128 for a sulfur cube holding a block, then 0.6 for each level of knockback and punch, at most
+// 255 each, tripled by a knockback resistance as low as -2, 918; under 1047 in all. It hits a
+// thing at most once.
+const ARROW_PUSH: f64 = 1100.0
 
 // How far a blast of `power` reaches what it hurts, `Explosion.reach`, and the block past its
 // box the entity query takes, plus the 2 its section walk widens it by (CAL-2305).
@@ -1336,18 +1357,81 @@ fn owned_pearl(e: Entity) -> bool {
     return p.pearl and p.owner != none
 }
 
-// Whether the stack carries enchantments of its own, read without copying it (CAL-2305).
-fn stack_enchanted(stack: Tag) -> bool {
-    let Tag.Compound(m) = stack else return false
+// What a stack's own enchantments may do this tick, read without copying it (CAL-2305,
+// CAL-2591): `enchanted`, whether it carries any of its own; `pushes`, whether knockback's or
+// punch's knockback may push what its holder or the arrow it was shot from hits; `soul`, whether
+// soul speed may quicken its wearer as it steps on soul sand; `wild`, whether wind burst's blast
+// may go off, once for each thing hit, or a level is one its codec doesn't read, under 1 or past
+// 255, or two of its names are one enchantment's, whose levels add up, as a stack that skipped
+// its codec may have, which nothing bounds.
+struct Enchants {
+    enchanted: bool = false
+    pushes: bool = false
+    soul: bool = false
+    wild: bool = false
+}
+
+impl Enchants {
+    fn merge(mut self, o: Enchants) {
+        self.enchanted = self.enchanted or o.enchanted
+        self.pushes = self.pushes or o.pushes
+        self.soul = self.soul or o.soul
+        self.wild = self.wild or o.wild
+    }
+}
+
+// `Enchants` of the stack `stack`, each name read as `named_enchantments` reads it,
+// `Identifier.parse`, so `knockback` and `:knockback` are `minecraft:knockback`, and one it can't
+// read does nothing. Only vanilla's knockback and punch push what they hit and only wind burst
+// blasts, as an enchantment of a pack's with any such effect reads as reaching far and seals
+// nothing (`Enchanting.far_effects`).
+fn enchants_of(stack: Tag) -> Enchants {
+    var out = Enchants()
+    let Tag.Compound(m) = stack else return out
     if not m.contains("components") {
-        return false
+        return out
     }
-    let Tag.Compound(c) = m["components"] else return false
+    let Tag.Compound(c) = m["components"] else return out
     if not c.contains("minecraft:enchantments") {
-        return false
+        return out
     }
-    let Tag.Compound(levels) = c["minecraft:enchantments"] else return true
-    return not levels.is_empty()
+    let Tag.Compound(levels) = c["minecraft:enchantments"] else {
+        out.enchanted = true
+        return out
+    }
+    var seen = List<String>()
+    for (name, level) in levels {
+        out.enchanted = true
+        let id = match Identifier.parse(name.copy()) {
+            ok(i) => i.to_string(),
+            err(_) => continue,
+        }
+        let lv = level.number_int() ?? 0
+        if lv < 1 or lv > 255 {
+            out.wild = true
+        }
+        for s in seen {
+            if s == id {
+                out.wild = true
+            }
+        }
+        if id == "minecraft:knockback" or id == "minecraft:punch" {
+            out.pushes = true
+        }
+        if id == "minecraft:soul_speed" {
+            out.soul = true
+        }
+        if id == "minecraft:wind_burst" {
+            out.wild = true
+        }
+        seen.push(id)
+    }
+    return out
+}
+
+// Whether `v` is a number, neither NaN nor infinite.
+fn finite(v: f64) -> bool {
+    return v - v == 0.0
 }
 
 // How far around where it is at the cut a carrier of Speed past vanilla's may give it this tick
@@ -1492,13 +1576,13 @@ const REMAINDER_DEPTH: i32 = 16
 // `quick`, whether it or what it leaves gives Speed past vanilla's; `teleport`, how far their
 // random teleports may take its holder; and of what it leaves, which isn't worn yet: `moves`,
 // whether its attribute modifiers may change its holder's movement speed, flying speed or follow
-// range, and `enchanted`, whether it carries enchantments; `deep`, whether what it leaves nests
-// past `REMAINDER_DEPTH`.
+// range, and `enchants`, what its enchantments may do (CAL-2591); `deep`, whether what it leaves
+// nests past `REMAINDER_DEPTH`.
 struct HeldReach {
     quick: bool = false
     teleport: f64 = 0.0
     moves: bool = false
-    enchanted: bool = false
+    enchants: Enchants = Enchants()
     deep: bool = false
 }
 
@@ -1534,9 +1618,7 @@ fn add_held(stack: Tag, lf: LivingFacts, depth: i32, h: mut HeldReach) {
         if moves_attributes(stack, lf) {
             h.moves = true
         }
-        if stack_enchanted(stack) {
-            h.enchanted = true
-        }
+        h.enchants.merge(enchants_of(stack))
     }
     if not c.contains("minecraft:use_remainder") {
         return
@@ -1553,12 +1635,14 @@ fn add_held(stack: Tag, lf: LivingFacts, depth: i32, h: mut HeldReach) {
 // go off and push what's near it; `wild`, whether it may reach where nothing bounds, as through
 // an end gateway, so no owner seals this tick; `dose`, whether it may give Speed past vanilla's
 // to what's within `DOSE_REACH` of its move, a splash potion, a tipped arrow or a cloud
-// (CAL-2548).
+// (CAL-2548); `push`, how far its gear may push each thing it hits past `SEAL_GAP`, which adds up
+// across its owner's rows, as one thing may be hit by each of them (CAL-2591).
 struct Reach {
     far: f64 = 0.0
     blast: bool = false
     wild: bool = false
     dose: bool = false
+    push: f64 = 0.0
 }
 
 // `Reach` of the row `e` with the body `b`: its own blast; a mob's movement and flying speed and
@@ -1589,7 +1673,21 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
             var enchanted = false
             for slot in 0..m.living.equipment.len() {
                 if let worn = m.living.equipment[slot] {
-                    if not enchanted and stack_enchanted(worn) {
+                    // Its gear's pushes, read in any slot (CAL-2591).
+                    let en = enchants_of(worn)
+                    if en.wild {
+                        r.wild = true
+                        return r
+                    }
+                    if en.pushes {
+                        r.push = MOB_PUSH
+                    }
+                    // Soul speed's modifier, which comes on as it steps on soul sand after the
+                    // cut, adds at most 2.71 to what its other modifiers then scale (CAL-2591).
+                    if en.soul {
+                        walk = attribute_max(lf.movement_speed)
+                    }
+                    if not enchanted and en.enchanted {
                         enchanted = true
                         r.far += ENCHANT_REACH
                     }
@@ -1602,9 +1700,12 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
                     }
                     if slot < 2 {
                         let h = held_reach(worn, lf)
-                        if h.deep {
+                        if h.deep or h.enchants.wild {
                             r.wild = true
                             return r
+                        }
+                        if h.enchants.pushes {
+                            r.push = MOB_PUSH
                         }
                         if h.quick {
                             walk = attribute_max(lf.movement_speed)
@@ -1616,7 +1717,7 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
                             fly = attribute_max(lf.flying_speed)
                             follow = attribute_max(lf.follow_range)
                         }
-                        if h.enchanted and not enchanted {
+                        if h.enchants.enchanted and not enchanted {
                             enchanted = true
                             r.far += ENCHANT_REACH
                         }
@@ -1677,12 +1778,20 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
             r.blast = true
         },
         Entity.Arrow(a) => {
+            // Its weapon's knockback pushes what it hits, `firedFromWeapon`, and a trident's item's
+            // enchantments go off as it hits too (CAL-2591).
+            var en = enchants_of(a.item)
             if let w = a.weapon {
-                if stack_enchanted(w) {
-                    r.far += ENCHANT_REACH
-                }
+                en.merge(enchants_of(w))
             }
-            if stack_enchanted(a.item) {
+            if en.wild {
+                r.wild = true
+                return r
+            }
+            if en.pushes {
+                r.push = ARROW_PUSH
+            }
+            if en.enchanted {
                 r.far += ENCHANT_REACH
             }
             r.dose = potion_past_vanilla(a.item)
@@ -1703,9 +1812,12 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
     return r
 }
 
-// The x and z a set of rows spans, each widened by how far it may move (CAL-2305).
+// The x and z a set of rows spans, each widened by how far it may move (CAL-2305); `wild` where
+// one of them was NaN or infinite, as motion or a reach read from a save may be, which spans
+// nothing it could be told apart from (CAL-2591).
 struct Span {
     has: bool = false
+    wild: bool = false
     min_x: f64 = 0.0
     max_x: f64 = 0.0
     min_z: f64 = 0.0
@@ -1714,6 +1826,10 @@ struct Span {
 
 impl Span {
     fn add(mut self, x: f64, z: f64, r: f64) {
+        if not finite(x) or not finite(z) or not finite(r) {
+            self.wild = true
+            return
+        }
         if not self.has {
             self.has = true
             self.min_x = x - r
@@ -1736,8 +1852,27 @@ impl Span {
         }
     }
 
-    // Whether the two are at least `gap` apart across x or z, or either spans nothing.
+    // Widened by `r` each way, where it spans anything (CAL-2591).
+    fn widen(mut self, r: f64) {
+        if not finite(r) {
+            self.wild = true
+            return
+        }
+        if not self.has {
+            return
+        }
+        self.min_x -= r
+        self.max_x += r
+        self.min_z -= r
+        self.max_z += r
+    }
+
+    // Whether the two are at least `gap` apart across x or z, or either spans nothing; never
+    // where either is wild.
     fn apart(self, o: Span, gap: f64) -> bool {
+        if self.wild or o.wild {
+            return false
+        }
         if not self.has or not o.has {
             return true
         }
@@ -2142,8 +2277,7 @@ pub struct Entities {
     /// Test-only: `plan_skips` widens no row by its own reach, its follow range, blast, speed or
     /// enchantments, so a turn reaching past the gap reaches the stop (CAL-2305).
     pub debug_skip_reach: bool = false
-    /// With the rescue journal, the chunks an entity came into or went out of since it last took
-    /// them, so the chunks an entity moves between are journaled together (CAL-1040).
+    /// Track entity moves and hopper transfers for the next rescue batch (CAL-1040).
     pub journaling: bool = false
     journal_moved: Set<i64> = Set<i64>()
     /// The chunks whose sections are accessible, `Visibility.isAccessible`, by `ChunkPos.pack`, as
@@ -2838,8 +2972,9 @@ impl Entities {
     /// lent mobs no other owner's turn can read this tick, so their turns keep no cut copy
     /// (CAL-2305). An owner is sealed where its rows are at least `SEAL_GAP` blocks across x or z
     /// from every other owner's acting rows that tick and the players homed there, each row
-    /// widened by its motion and what its turn may reach past the gap, `row_reach`, and the gap by
-    /// how far the cut's explosives may push; and where no row of another owner and no player
+    /// widened by its motion and what its turn may reach past the gap, `row_reach`, those of each
+    /// owner by how far all its rows' gear may push one thing (CAL-2591), and the gap by how far
+    /// the cut's explosives may push; and where no row of another owner and no player
     /// names one of its rows by ID or UUID, nor a player homed there by a row of another owner.
     /// None is sealed where `quiet` is false, as a plugin may act on any row mid-tick, nor where a
     /// row or player may go where nothing bounds this tick. A read that finds a skipped row anyway
@@ -2863,9 +2998,12 @@ impl Entities {
         let lf = facts else return
         var rows = List<Span>()
         var acting = List<Span>()
+        // How far each owner's rows may push one thing they hit, all together (CAL-2591).
+        var pushes = List<f64>()
         for _ in 0..self.width {
             rows.push(Span())
             acting.push(Span())
+            pushes.push(0.0)
         }
         var blasts = 0.0
         // Each acting carrier of Speed past vanilla's or a far random teleport, its owner, where it
@@ -2915,6 +3053,7 @@ impl Entities {
                 if r.dose {
                     doses.push((k, b.x, b.z, moves + DOSE_REACH))
                 }
+                pushes[k] += r.push
                 let span = moves + r.far
                 if span > widest {
                     widest = span
@@ -2936,6 +3075,16 @@ impl Entities {
             let k = if let ap = self.area_players.get(p.id) { ap.home } else { 0usize }
             if k < self.width {
                 acting[k].add(p.x, p.z, 0.0)
+            }
+        }
+        // A thing an owner's row hits is that owner's, as a hit on another owner's waits for the
+        // barrier, and is within its span; each of the owner's rows whose gear pushes may hit it
+        // once this tick, and a push leaves its motion across at most that much more than it was,
+        // a knockback's halving it first, so it and all it reaches stay within the owner's spans
+        // widened by them all (CAL-2591).
+        for k in 0..self.width {
+            if pushes[k] > 0.0 {
+                acting[k].widen(pushes[k])
             }
         }
         let gap = SEAL_GAP + blasts
@@ -5690,6 +5839,12 @@ impl Entities {
         return (i32.wrap(key >> 42), key, at)
     }
 
+    fn journal_hopper_change(mut self, id: i32) {
+        if let key = self.section_of.get(id) {
+            self.journal_moved.insert(section_chunk(key).pack())
+        }
+    }
+
     /// What hoppers did to the entities here, `w`, put back (CAL-277): each item entity's stack
     /// that changed set again, `setItem`, sent again though it's the same; and each container's
     /// slots. The item entities all taken in, for the level to take out, `discard`.
@@ -5711,6 +5866,10 @@ impl Entities {
             var it = self.lend(i.id) else continue
             match i.stack.copy() {
                 some(stack) => {
+                    // A partial pickup changes the stack without moving or removing the entity.
+                    if self.journaling and it.stack != stack {
+                        self.journal_hopper_change(i.id)
+                    }
                     it.stack = stack
                     it.stack_changed = true
                     it.dampens_checked = false
@@ -5727,6 +5886,8 @@ impl Entities {
             if not c.changed {
                 continue
             }
+            // A failed pull can put the same stack back and still set changed.
+            var journal = false
             var updated = false
             if let idx = self.at.get(c.id) {
                 var in_place = false
@@ -5743,6 +5904,7 @@ impl Entities {
                         if let cx_ev = mut slot.value {
                             match mut cx_ev {
                                 Entity.Cart(cart) => {
+                                    journal = self.journaling and (c.unpacked or cart.items != c.slots)
                                     cart.items = c.slots.copy()
                                     if c.unpacked {
                                         cart.loot_table = none
@@ -5761,15 +5923,14 @@ impl Entities {
                         self.place_dirty = true
                         self.hopper_gen += 1
                         self.move_section(c.id, key)
-                        changed_carts.push(c.id)
                     }
                 }
             }
             if updated {
-                continue
-            }
-            if let lent = self.lend_cart(c.id) {
+                changed_carts.push(c.id)
+            } else if let lent = self.lend_cart(c.id) {
                 var cart = lent
+                journal = self.journaling and (c.unpacked or cart.items != c.slots)
                 cart.items = c.slots.copy()
                 if c.unpacked {
                     cart.loot_table = none
@@ -5780,12 +5941,16 @@ impl Entities {
                 changed_carts.push(c.id)
             } else if let lent = self.lend_boat(c.id) {
                 var boat = lent
+                journal = self.journaling and (c.unpacked or boat.items != c.slots)
                 boat.items = c.slots.copy()
                 if c.unpacked {
                     boat.loot_table = none
                     boat.loot_seed = 0
                 }
                 self.give_back_boat(boat)
+            }
+            if journal {
+                self.journal_hopper_change(c.id)
             }
         }
         return (gone, changed_carts)
@@ -9557,7 +9722,7 @@ impl Entities {
         }
     }
 
-    /// The chunks an entity came into or went out of since this was last asked (CAL-1040).
+    /// Entity chunks due to movement or hopper transfers since the last batch (CAL-1040).
     pub fn take_journal_moved(mut self) -> List<i64> {
         var out = List<i64>()
         for k in self.journal_moved {
@@ -36220,4 +36385,85 @@ pub fn run_iso_mob_lane<B: CollisionBlocks + MobLight + NavLevel + Rain + Wardin
         lane.frozen_gen = u64.MAX
     }
     lane.cache = some(wake_ctx.cache)
+}
+
+// A bow whose enchantments component holds `levels` (CAL-2591).
+fn bow_with(levels: List<(str, Tag)>) -> Tag {
+    var named = JavaHashMap<String, Tag>()
+    for (name, level) in levels {
+        named.insert(String(name), level.copy())
+    }
+    var components = JavaHashMap<String, Tag>()
+    components.insert(String("minecraft:enchantments"), Tag.Compound(named))
+    var stack = JavaHashMap<String, Tag>()
+    stack.insert(String("id"), Tag.Str("minecraft:bow"))
+    stack.insert(String("components"), Tag.Compound(components))
+    return Tag.Compound(stack)
+}
+
+// Each stack's enchantments read as pushing, quickening on soul sand, wild or neither, each name
+// as `Identifier.parse` reads it, two names of one enchantment wild, and none on an empty
+// component (CAL-2591).
+@test
+fn enchants_read_pushes_wild_levels_and_wind_burst() {
+    let cases: List<(List<(str, Tag)>, bool, bool, bool)> = [
+        ([("minecraft:knockback", Tag.Int(255))], true, false, false),
+        ([("punch", Tag.Int(1))], true, false, false),
+        ([(":knockback", Tag.Int(255))], true, false, false),
+        ([("minecraft:power", Tag.Int(255))], false, false, false),
+        ([("minecraft:soul_speed", Tag.Int(255))], false, true, false),
+        ([("minecraft:wind_burst", Tag.Int(1))], false, false, true),
+        ([(":wind_burst", Tag.Int(1))], false, false, true),
+        ([("minecraft:knockback", Tag.Int(256))], true, false, true),
+        ([("minecraft:sharpness", Tag.Int(0))], false, false, true),
+        ([("minecraft:lunge", Tag.Int(-3))], false, false, true),
+        ([("minecraft:power", Tag.Str("high"))], false, false, true),
+        ([("minecraft:punch", Tag.Int(255)), ("punch", Tag.Int(255))], true, false, true),
+        ([("minecraft:lunge", Tag.Int(255)), (":lunge", Tag.Int(255))], false, false, true),
+        ([("Knockback!", Tag.Int(255)), ("minecraft:power", Tag.Int(5))], false, false, false),
+    ]
+    for (levels, pushes, soul, wild) in cases {
+        let en = enchants_of(bow_with(levels.copy()))
+        assert(en.enchanted, "{levels.len()} enchantments read as none")
+        assert(en.pushes == pushes, "pushes read as {en.pushes} for {levels.len()} starting {levels[0].0}")
+        assert(en.soul == soul, "soul read as {en.soul} for {levels.len()} starting {levels[0].0}")
+        assert(en.wild == wild, "wild read as {en.wild} for {levels.len()} starting {levels[0].0}")
+    }
+    let plain = bow_with([])
+    let none_on = enchants_of(plain.copy())
+    assert(not none_on.enchanted and not none_on.pushes and not none_on.soul and not none_on.wild, "an empty enchantments component read as enchanted")
+    var en = enchants_of(bow_with([("minecraft:power", Tag.Int(5))]))
+    en.merge(enchants_of(plain))
+    assert(en.enchanted and not en.pushes and not en.soul and not en.wild, "merging an unenchanted stack changed what power reads as")
+    en.merge(enchants_of(bow_with([("knockback", Tag.Int(2))])))
+    assert(en.pushes and not en.wild, "merging knockback didn't push")
+}
+
+// A span with a NaN or infinite row in it is apart from nothing, wherever the row came in, and a
+// widened span is as far apart as its widening leaves it (CAL-2591).
+@test
+fn spans_with_nan_rows_are_never_apart() {
+    var west = Span()
+    west.add(0.0, 0.0, 1.0)
+    var east = Span()
+    east.add(600.0, 0.0, 1.0)
+    assert(east.apart(west, 512.0) and west.apart(east, 512.0))
+    var late = east
+    late.add(610.0, 0.0, f64.NAN)
+    assert(late.wild and not late.apart(west, 512.0) and not west.apart(late, 512.0))
+    var first = Span()
+    first.add(f64.INFINITY, 0.0, 1.0)
+    first.add(600.0, 0.0, 1.0)
+    assert(not first.apart(west, 512.0))
+    var empty_wild = Span()
+    empty_wild.add(0.0, f64.NAN, 0.0)
+    assert(not empty_wild.has and not empty_wild.apart(west, 512.0))
+    var pushed = west
+    pushed.widen(100.0)
+    assert(not east.apart(pushed, 512.0) and east.apart(pushed, 497.0))
+    var nothing = Span()
+    nothing.widen(100.0)
+    assert(not nothing.has and nothing.apart(east, 512.0))
+    pushed.widen(f64.NAN)
+    assert(not east.apart(pushed, 0.0))
 }
