@@ -5395,7 +5395,7 @@ impl PluginHost {
         // and spends that client's part of the budget for clients, a raw hook's too (CAL-2019). A
         // raw hook's call for what the server sends is taped as a tick's is, a skip included, so a
         // replay sends what the recording did (CAL-2072).
-        let for_client = budget == Budget.Client or budget == Budget.Packet
+        let for_client = budget == Budget.Client or budget == Budget.Packet or budget == Budget.InboundFrame
         if for_client { self.plugins[i].guard.client = self.client }
         let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         let saved_cutoff = if tick_limited { 0u64 } else { self.plugins[i].guard.swap_tick_cutoff(0) }
@@ -5462,7 +5462,7 @@ impl PluginHost {
         call_end(self.bindings.clocks, taped, self.plugins[i].guard)
         // A raw hook's call that leaves its client past its part defers what else that client
         // sent until the next tick. Whether it did is taped, so a replay defers the same packets.
-        if budget == Budget.Packet and not self.waiting_clients.contains(self.client) {
+        if (budget == Budget.Packet or budget == Budget.InboundFrame) and not self.waiting_clients.contains(self.client) {
             if gate(self.bindings.clocks, self.plugins[i].guard.client_over(self.client)) { self.waiting_clients.push(self.client) }
         }
         self.end_service_call(token, mut out)
@@ -5856,17 +5856,19 @@ impl PluginHost {
     /// the live call's, however far its code is trusted. So it's false only where no entity
     /// order or block write waits; no plugin edits a mob's goals, brain or paths; no custom
     /// block, block entity or entity type has callbacks, as the server calls them back whether
-    /// their plugin is enabled or not; no plugin runs in another's runtime; no enabled plugin
-    /// claims mob AI, combat, physics, pathfinding, block rules, trades, spawning or fluid rules;
-    /// and no plugin hears a built-in event `seal_safe_event` doesn't list, enabled or guarding
-    /// mining as `rebuild_hooks` keeps it. A plugin's own events fire in the call that fires
-    /// them. A plugin can't be enabled or claim anything until the tick's barrier. When
-    /// `teleport_guarded` is true, `EVENT_PLAYER_TELEPORT` does not block the seal.
+    /// their plugin is enabled or not; no custom item's defaults may widen a mob's reach past
+    /// what the cut reads, `items_reach_far` (CAL-2588), as its stacks keep them whether their
+    /// plugin is enabled or not; no plugin runs in another's runtime; no enabled plugin claims
+    /// mob AI, combat, physics, pathfinding, block rules, trades, spawning or fluid rules; and no
+    /// plugin hears a built-in event `seal_safe_event` doesn't list, enabled or guarding mining
+    /// as `rebuild_hooks` keeps it. A plugin's own events fire in the call that fires them. A
+    /// plugin can't be enabled or claim anything until the tick's barrier. When `teleport_guarded`
+    /// is true, `EVENT_PLAYER_TELEPORT` does not block the seal.
     pub fn blocks_entity_seal(self, teleport_guarded: bool = false) -> bool {
         if not self.entity_orders.is_empty() or not self.block_writes.is_empty() { return true }
         // A disabled plugin's edits are dropped from these as it's disabled.
         if not self.bindings.goal_edits.value.is_empty() or not self.bindings.brain_edits.value.is_empty() or not self.bindings.path_edits.value.is_empty() { return true }
-        if self.bindings.custom.value.calls_back() { return true }
+        if self.bindings.custom.value.calls_back() or self.bindings.custom.value.items_reach_far() { return true }
         for p in self.plugins {
             // A runtime's plugins call the host through it.
             if let Backend.Foreign(_, _) = p.backend { return true }
@@ -9045,7 +9047,17 @@ impl NetPlugins for Driver {
         // (clientbound and close notices) run on `Budget.Frame` so outbound bursts never skip and
         // never stall the client's inbound packets in `waiting_clients`.
         let server_frame = kind == CALL_KIND_FRAME and ((target >> 8) & 0xFF) != u64(DIRECTION_SERVERBOUND)
-        let budget = if server_frame { Budget.Frame } else if outbound { Budget.Outbound } else if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
+        let budget = if server_frame {
+            Budget.Frame
+        } else if outbound {
+            Budget.Outbound
+        } else if self.host.client == 0 {
+            Budget.Tick
+        } else if kind == CALL_KIND_FRAME {
+            Budget.InboundFrame
+        } else {
+            Budget.Packet
+        }
         let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
         if let fault = out.fault {

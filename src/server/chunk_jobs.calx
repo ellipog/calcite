@@ -1955,6 +1955,7 @@ pub enum Ask {
     /// Synchronous `STRUCTURE_STARTS` read for `StructureManager.fillStartsForStructure`.
     ProtoNow(ChunkPos, Sender<Proto>)
     Diag(Sender<IoDiag>)
+    ChunkWait(List<i64>)
     /// A chunk never to be written while the server runs: one that panicked as it was read, whose
     /// bytes are kept, or one whose generation panicked, which is made again at the next start
     /// (CAL-1046).
@@ -2405,6 +2406,9 @@ pub struct IoState {
     // queued behind pending saves (CAL-1750).
     inbox: Deque<Ask> = Deque<Ask>()
     pub inbox_reads: usize = 0
+    saved_done: Deque<Ask> = Deque<Ask>()
+    urgent_reads: OpenHashSet<i64> = OpenHashSet<i64>()
+    queued_holds: usize = 0
     depth_tx: Sender<IoDepth>? = none
     bulk: bool = false
     has_gen: bool = false
@@ -2416,6 +2420,26 @@ fn is_read_ask(ask: Ask) -> bool {
     return match ask {
         Ask.Region(_) | Ask.Chunk(_, _) | Ask.Presence(_) | Ask.Peek(_) | Ask.Whole(_) | Ask.Starts(_, _) | Ask.Bits(_, _) | Ask.Proto(_, _) | Ask.ProtoNow(_, _) => true,
         _ => false,
+    }
+}
+
+fn is_barrier_ask(ask: Ask) -> bool {
+    return match ask {
+        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) => true,
+        _ => false,
+    }
+}
+
+fn mutating_ask_key(ask: Ask) -> i64? {
+    return match ask {
+        Ask.Save(pos, _, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.Write(pos, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.PatchStarts(pos, _, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.Park(pos, _, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.ParkStarts(pos, _, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.ParkBiomes(pos, _, _, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.Hold(pos) => some(chunk_key(pos.x, pos.z)),
+        _ => none,
     }
 }
 
@@ -2460,7 +2484,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.write_save_point()
                 return true
             }
-            got = next_save_done(mut s.deferred) ?? next_save_done(mut s.inbox)
+            got = s.saved_done.pop_first() ?? next_save_done(mut s.deferred) ?? next_save_done(mut s.inbox)
             while got == none and wait_for_ask {
                 let t = s.now_ns()
                 if t >= until { break }
@@ -2483,6 +2507,11 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.write_ready()
             return true
         }
+    }
+    // Completed save encodes drain first so `encoding` and save pressure clear promptly behind queued saves,
+    // unless an `Ask.Hold` is queued ahead in `inbox`/`deferred` (preserving CAL-1046 hold-before-write order).
+    if got == none and not s.sealed and s.queued_holds == 0 {
+        got = s.saved_done.pop_first()
     }
     // What waited while the files were sealed goes first, in the order it was asked.
     if got == none and not s.sealed {
@@ -2540,6 +2569,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     }
     match ask {
         Ask.Diag(to) => s.reply_diag(to),
+        Ask.ChunkWait(keys) => s.replace_urgent_reads(keys),
         Ask.SavePoint => {
             if s.deterministic_saves and not s.close_asked {
                 s.save_point = some(s.now_ns() + SAVE_POINT_WAIT_NS)
@@ -2605,7 +2635,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Save(pos, whole, light) => {
             if not s.closed {
-                let deflate_level: u32? = if s.bulk and not s.deterministic_saves { some(3u32) } else { none }
+                let deflate_level: u32? = if (s.bulk or s.save_pressured) and not s.deterministic_saves { some(3u32) } else { none }
                 let key = chunk_key(pos.x, pos.z)
                 _ = s.recent_proto.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
@@ -2890,6 +2920,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
             if s.deferred.is_empty() {
                 s.deferred = Deque<Ask>()
+            }
+            if s.saved_done.is_empty() {
+                s.saved_done = Deque<Ask>()
             }
             if s.encoding.is_empty() {
                 s.encoding = Map<i64, u32>()
@@ -3265,12 +3298,24 @@ impl IoState {
         }
     }
 
+    fn replace_urgent_reads(mut self, keys: List<i64>) {
+        self.urgent_reads.clear()
+        for k in keys {
+            self.urgent_reads.insert(k)
+        }
+    }
+
     fn queue_ask(mut self, ask: own Ask) {
         match ask {
             Ask.Diag(to) => self.reply_diag(to),
+            Ask.ChunkWait(keys) => self.replace_urgent_reads(keys),
+            Ask.Saved(pos, n, gen, bytes) => self.saved_done.push_last(Ask.Saved(pos, n, gen, bytes)),
             other => {
                 if is_read_ask(other) {
                     self.inbox_reads += 1
+                }
+                if let Ask.Hold(_) = other {
+                    self.queued_holds += 1
                 }
                 self.inbox.push_last(other)
             },
@@ -3280,7 +3325,7 @@ impl IoState {
     fn reply_diag(self, to: own Sender<IoDiag>) {
         var reply = to
         reply.send(IoDiag {
-            queued: self.inbox.len() + self.deferred.len(),
+            queued: self.inbox.len() + self.deferred.len() + self.saved_done.len(),
             reads: self.inbox_reads + self.deferred_reads,
             writes: self.writes.len(),
             ready: self.writes.ready_len(),
@@ -3291,9 +3336,52 @@ impl IoState {
     }
 
     fn pop_inbox(mut self) -> Ask? {
+        if not self.urgent_reads.is_empty() and self.inbox_reads > 0 and self.inbox.len() > 1 {
+            var mutated_keys = List<i64>()
+            var found_idx: usize? = none
+            for i in 0..self.inbox.len() {
+                if is_barrier_ask(self.inbox[i]) {
+                    break
+                }
+                if let mk = mutating_ask_key(self.inbox[i]) {
+                    if self.urgent_reads.contains(mk) and not mutated_keys.contains(mk) {
+                        mutated_keys.push(mk)
+                    }
+                }
+                if let Ask.Chunk(pos, _) = self.inbox[i] {
+                    let k = chunk_key(pos.x, pos.z)
+                    if self.urgent_reads.contains(k) and not mutated_keys.contains(k) {
+                        found_idx = some(i)
+                        break
+                    }
+                }
+            }
+            if let idx = found_idx {
+                if idx > 0 {
+                    var skipped = List<Ask>()
+                    for _ in 0..idx {
+                        skipped.push(self.inbox.pop_first()!)
+                    }
+                    let got = self.inbox.pop_first()!
+                    while let prev = skipped.pop() {
+                        self.inbox.push_first(prev)
+                    }
+                    if is_read_ask(got) {
+                        self.inbox_reads -= 1
+                    }
+                    if let Ask.Hold(_) = got {
+                        self.queued_holds -= 1
+                    }
+                    return some(got)
+                }
+            }
+        }
         let got = self.inbox.pop_first() else return none
         if is_read_ask(got) {
             self.inbox_reads -= 1
+        }
+        if let Ask.Hold(_) = got {
+            self.queued_holds -= 1
         }
         return some(got)
     }
@@ -3302,6 +3390,9 @@ impl IoState {
         let got = self.deferred.pop_first() else return none
         if is_read_ask(got) {
             self.deferred_reads -= 1
+        }
+        if let Ask.Hold(_) = got {
+            self.queued_holds -= 1
         }
         return some(got)
     }
@@ -4164,6 +4255,7 @@ impl IoState {
     fn while_sealed(mut self, ask: own Ask) {
         match ask {
             Ask.Diag(to) => self.reply_diag(to),
+            Ask.ChunkWait(keys) => self.replace_urgent_reads(keys),
             Ask.Unseal => self.sealed = false,
             Ask.FenceWorkers(_, _, _, _) | Ask.WorkerFenced(_) | Ask.ProbeRegistry(_, _) => {},
             Ask.ReadDone => {
@@ -4221,6 +4313,9 @@ impl IoState {
             other => {
                 if is_read_ask(other) {
                     self.deferred_reads += 1
+                }
+                if let Ask.Hold(_) = other {
+                    self.queued_holds += 1
                 }
                 self.deferred.push_last(other)
             },
@@ -7712,6 +7807,7 @@ impl GenOut {
         let most_far = if bulk { MOST_FAR_BULK } else { MOST_FAR }
         let active_cap = sched_active_cap(bulk, s.workers, s.save_pressured)
         let proto_cap = if bulk { (s.workers * 96).max(320usize).min(1536usize) } else { (s.workers * 12).max(96usize).min(256usize) }
+        let evict_proto_cap = if s.save_pressured { proto_cap * 2 } else { proto_cap }
         if s.evict_backoff > 0 {
             s.evict_backoff -= 1
         }
@@ -7720,7 +7816,7 @@ impl GenOut {
             if (sched.proto_count() > most_far and sched.kept_outside(s.hot, CELL_SHIFT) > most_far) or (not bulk and (sched.biomes_count() > most_far * 4 or sched.starts_count() > most_far * 4)) {
                 s.evict_active = true
             }
-        } else if not bulk and not s.evict_active and s.evict_backoff == 0 and sched.proto_count() >= proto_cap {
+        } else if not bulk and not s.evict_active and s.evict_backoff == 0 and sched.proto_count() >= evict_proto_cap {
             s.evict_active = true
         }
         let renew_overflow = s.renew_on_overflow != none and not s.want_queued.is_empty()
@@ -8867,7 +8963,9 @@ fn promote_chunk_waits(s: mut GenState, sched: mut Scheduler) -> bool {
     for target in s.urgent_wants {
         while s.sched_active.len() < cap and s.want_queued.contains(target) and s.asked.contains(target) {
             var k = target
-            while let earlier = earlier_queued_want(s, k) { k = earlier }
+            if s.record_looks {
+                while let earlier = earlier_queued_want(s, k) { k = earlier }
+            }
             let x = i32.wrap(k)
             let z = i32.wrap(k >> 32)
             let seq = s.asked[k][0].ask_seq
@@ -10218,6 +10316,9 @@ impl ChunkJobs {
     }
 
     pub fn prioritize_chunk_wait(mut self, keys: own List<i64>) {
+        if self.started > 0 or self.to_gen != none {
+            self.to_asks.send(Ask.ChunkWait(keys.copy()))
+        }
         let held = self.to_gen.take() else return
         var g = held
         g.send(GenIn.ChunkWait(keys))
@@ -10389,7 +10490,7 @@ impl ChunkJobs {
         self.drain_io_depth()
         self.saves_sent += 1
         let in_flight_saves = self.encoding_out
-        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { 1usize }
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else if self.save_pressured_flag { 2usize } else { 1usize }
         let saver_cap = if self.bulk {
             (self.most / 2).max(1usize).min(4usize)
         } else {
@@ -11245,6 +11346,139 @@ pub fn check_chunk_wait_headroom(waker: Waker) {
     assert(promote_chunk_waits(mut s, mut sched))
     assert(s.sched_active.len() == cap and s.sched_active.contains(next))
     assert(s.want_queue.len() == 1 and s.want_queued.contains(chunk_key(last - 1, 0)))
+}
+
+pub fn check_promote_chunk_waits_ignores_earlier_chain_live(waker: Waker) {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, [])
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() } }
+    s.record_looks = false
+    for x in 0..i32.wrap(MAX_SCHED_ACTIVE) {
+        s.sched_active.insert(chunk_key(x, 0))
+    }
+    let first = i32.wrap(MAX_SCHED_ACTIVE)
+    let count = i32.wrap(CHUNK_WAIT_HEADROOM) + 10
+    for x in first..first + count {
+        let pos = ChunkPos { x: x, z: 0 }
+        out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: ChunkRead.Absent, made: [] }))
+    }
+    let target_x = first + count - 1
+    let target = chunk_key(target_x, 0)
+    out.take_in(mut s, GenIn.ChunkWait([target]))
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.contains(target), "live promote_chunk_waits must promote urgent target directly")
+    assert(s.sched_active.len() == MAX_SCHED_ACTIVE + 1, "live promote_chunk_waits must not burn headroom on earlier neighbors")
+    assert(s.want_queued.contains(chunk_key(first, 0)), "earlier non-urgent neighbor must stay queued")
+    s.sched = some(sched)
+}
+
+pub fn check_io_saved_and_urgent_chunk_priority(dir: String, waker: Waker) {
+    let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), true)
+    let (s0, a0, to0, _work, _saves, _done, _gen) = open_io_state(store, waker)
+    var s = s0
+    var asks = a0
+    var to_asks = to0
+    let same_pos = ChunkPos { x: 1, z: 0 }
+    let other_pos = ChunkPos { x: 2, z: 0 }
+    let urgent_pos = ChunkPos { x: 3, z: 0 }
+    let empty_starts = Shared(Tag.Compound(JavaHashMap<String, Tag>()))
+
+    to_asks.send(Ask.ChunkWait([chunk_key(same_pos.x, same_pos.z), chunk_key(urgent_pos.x, urgent_pos.z)]))
+    to_asks.send(Ask.ParkStarts(same_pos, 1, empty_starts.copy()))
+    to_asks.send(Ask.ParkStarts(other_pos, 1, empty_starts))
+    to_asks.send(Ask.Chunk(same_pos, 1))
+    to_asks.send(Ask.Chunk(urgent_pos, 2))
+    to_asks.send(Ask.Saved(other_pos, 99, 1, none))
+    s.drain_asks(mut asks)
+
+    assert(s.saved_done.len() == 1, "Ask.Saved must go to saved_done")
+    assert(s.inbox.len() == 4, "ChunkWait and Saved must not sit in inbox")
+    assert(s.urgent_reads.contains(chunk_key(urgent_pos.x, urgent_pos.z)), "ChunkWait must populate urgent_reads")
+
+    // saved_done drains before deferred/inbox even behind queued writes/reads.
+    var diag_rx = Receiver<IoDiag>()
+    s.reply_diag(diag_rx.sender())
+    let d = diag_rx.next()!
+    assert(d.queued == 5, "reply_diag queued must include saved_done")
+    assert(step_io(mut s, mut asks, false))
+    assert(s.saved_done.is_empty(), "step_io must drain saved_done before inbox")
+
+    // Unrelated urgent Ask.Chunk jumps ahead of earlier ParkStarts/writes and blocked same-key Chunk.
+    let first = s.pop_inbox()!
+    let jumped_urgent = match first {
+        Ask.Chunk(pos, seq) => pos.x == urgent_pos.x and pos.z == urgent_pos.z and seq == 2,
+        _ => false,
+    }
+    assert(jumped_urgent, "unrelated urgent Ask.Chunk must jump ahead of unrelated saves and blocked same-key read")
+
+    // Same-key mutating ask must still run before same-key urgent Ask.Chunk.
+    let second = s.pop_inbox()!
+    let same_key_write_first = match second {
+        Ask.ParkStarts(pos, _, _) => pos.x == same_pos.x and pos.z == same_pos.z,
+        _ => false,
+    }
+    assert(same_key_write_first, "same-key ParkStarts must stay ahead of same-key urgent Ask.Chunk")
+
+    // Once same-key mutating ask is popped, same-key urgent Ask.Chunk can jump ahead of unrelated other_pos.
+    let third = s.pop_inbox()!
+    let same_key_read_next = match third {
+        Ask.Chunk(pos, seq) => pos.x == same_pos.x and pos.z == same_pos.z and seq == 1,
+        _ => false,
+    }
+    assert(same_key_read_next, "same-key urgent Ask.Chunk must advance once its earlier mutating ask is popped")
+
+    let fourth = s.pop_inbox()!
+    let other_last = match fourth {
+        Ask.ParkStarts(pos, _, _) => pos.x == other_pos.x and pos.z == other_pos.z,
+        _ => false,
+    }
+    assert(other_last, "unrelated ParkStarts must remain after popped urgent reads")
+
+    // ParkBiomes blocks same-key urgent Ask.Chunk, barriers block urgent reads behind them, and
+    // queued Ask.Hold keeps saved_done from draining ahead of Hold (CAL-1046).
+    let biomes_pos = ChunkPos { x: 4, z: 0 }
+    let after_barrier = ChunkPos { x: 5, z: 0 }
+    to_asks.send(Ask.ChunkWait([chunk_key(biomes_pos.x, biomes_pos.z), chunk_key(after_barrier.x, after_barrier.z)]))
+    to_asks.send(Ask.ParkBiomes(biomes_pos, 1, Shared(List<i32>()), Shared(Tag.Compound(JavaHashMap<String, Tag>()))))
+    to_asks.send(Ask.Chunk(biomes_pos, 3))
+    to_asks.send(Ask.Durable(10))
+    to_asks.send(Ask.Chunk(after_barrier, 4))
+    s.drain_asks(mut asks)
+    let pb_first = match s.pop_inbox()! {
+        Ask.ParkBiomes(pos, _, _, _) => pos.x == biomes_pos.x and pos.z == biomes_pos.z,
+        _ => false,
+    }
+    assert(pb_first, "same-key ParkBiomes must stay ahead of same-key urgent Ask.Chunk")
+    let pb_read = match s.pop_inbox()! {
+        Ask.Chunk(pos, seq) => pos.x == biomes_pos.x and pos.z == biomes_pos.z and seq == 3,
+        _ => false,
+    }
+    assert(pb_read, "same-key urgent Ask.Chunk must follow its ParkBiomes")
+    let dur_first = match s.pop_inbox()! {
+        Ask.Durable(t) => t == 10,
+        _ => false,
+    }
+    assert(dur_first, "barrier Ask.Durable must stay ahead of urgent Ask.Chunk behind it")
+    let after_dur = match s.pop_inbox()! {
+        Ask.Chunk(pos, seq) => pos.x == after_barrier.x and pos.z == after_barrier.z and seq == 4,
+        _ => false,
+    }
+    assert(after_dur, "urgent Ask.Chunk behind barrier must follow it")
+
+    let held_pos = ChunkPos { x: 6, z: 0 }
+    to_asks.send(Ask.Hold(held_pos))
+    to_asks.send(Ask.Saved(held_pos, 100, 1, none))
+    s.drain_asks(mut asks)
+    assert(s.queued_holds == 1 and s.saved_done.len() == 1)
+    assert(step_io(mut s, mut asks, false))
+    assert(s.queued_holds == 0 and s.kept.contains(chunk_key(held_pos.x, held_pos.z)), "Ask.Hold must execute before saved_done drains")
+    assert(s.saved_done.len() == 1, "saved_done must wait while Ask.Hold is queued")
+    assert(step_io(mut s, mut asks, false))
+    assert(s.saved_done.is_empty(), "saved_done must drain once Ask.Hold has run")
 }
 
 pub fn check_renewed_ask_order(waker: Waker) {
