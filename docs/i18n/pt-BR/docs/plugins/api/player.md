@@ -821,3 +821,115 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | A string `entry` retornada por `player_ban_read`. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_skin
+
+Lê a propriedade de texturas visível de um jogador conectado no último instantâneo. Não inclui alterações pendentes. Use `kit.player_head` para obter uma cabeça com essa aparência ou uma cabeça comum se a propriedade estiver ausente.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 234 | 1.6 | global, region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador conectado. |
+
+Resultado: `bytes`. Composto NBT sem nome com a string value e a string opcional signature, ou um composto vazio para a aparência padrão.
+
+## player_set_skin
+
+Enfileira uma camada de textura temporária para este plugin. Novas camadas têm prioridade. Atualizações mantêm a posição. Outros clientes podem rejeitar a textura ou a assinatura. Não altera a conta nem força o renascimento local. O cliente do jogador recebe a alteração ao renascer ou mudar de dimensão normalmente fora do modo espectador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador conectado. |
+| `skin` | `bytes` | Composto NBT sem nome com value em Base64 e signature opcional em Base64. Use uma propriedade de texturas normal com URLs de texturas do Minecraft. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_reset_skin
+
+Remove apenas a camada de textura deste plugin. As camadas também expiram ao desconectar, descarregar ou recarregar com êxito.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador conectado. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_experience
+
+Lê a experiência confirmada do jogador no início desta chamada. Exclui alterações pendentes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 241 | 1.6 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+
+Resultado: [`layout:ExperienceStatus`](types.md#experiencestatus). O nível, o progresso e o total salvo.
+
+## player_advancement_done
+
+Verifica se o jogador concluiu um progresso. Retorna `bad_argument` se o ID for inválido e `not_found` se o progresso não existir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 242 | 1.6 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `id` | `str` | O ID do progresso. O espaço de nomes padrão é `minecraft`. |
+
+Resultado: `bool`. Verdadeiro se concluído e falso se existir mas estiver incompleto.
+
+## player_teleport_cost
+
+Enfileira um teletransporte e cobra os níveis apenas se ele ocorrer. Com custo zero, usa `player_teleport`. Com custo positivo, mudar o mundo de destino, um chunk de destino não carregado ou não ter níveis suficientes na hora da viagem cancela o teletransporte sem cobrança. As coordenadas podem mudar dentro do mundo solicitado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 243 | 1.6 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `to` | [`layout:Location`](types.md#location) | O destino. |
+| `levels` | `i32` | Níveis a cobrar. Um custo negativo retorna `bad_argument`. |
+
+Retorna 0 se a operação for bem-sucedida.

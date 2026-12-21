@@ -1,0 +1,954 @@
+/// Recipes declared by plugins while they load. Keep the decoded recipe with the
+/// plugin's other staged registrations. Menu clicks never call back into a matcher.
+module plugin.crafting
+
+import json.strict.{parse_strict}
+import json.tree.{Json, Member, as_i32, get, parse as parse_members}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
+import plugin.manifest.{reserved_namespace}
+import registry.codec.{Codecs, Refs}
+import registry.codecs.{field}
+import registry.components.{component_patch, fast_default_max_stack}
+import registry.recipes.{recipe}
+import registry.registries.{Registries, builtin_registries}
+import resources.identifier.{Identifier}
+
+/// A load's first recipe builds one reader. It is discarded when the load returns.
+/// Only the built-ins and this plugin's own vanilla-backed items are in scope.
+pub struct RecipeReader {
+    codecs: Codecs
+    at: usize
+    patch: usize
+    items: Registries
+    custom_limits: Map<String, i32> = Map<String, i32>()
+    pub next_item: usize = 0
+}
+
+impl RecipeReader {
+    pub fn new() -> RecipeReader {
+        var codecs = Codecs.new()
+        let patch = component_patch(mut codecs)
+        let at = recipe(mut codecs)
+        codecs.frozen = true
+        return RecipeReader { codecs: codecs, at: at, patch: patch, items: Registries { builtin: builtin_registries(), synced: [] } }
+    }
+
+    /// The recipe codec resolves by name and writes canonical names into the
+    /// recipe. The live registry resolves those names to runtime IDs later.
+    pub fn bind(mut self, name: String, limit: i32) {
+        let ok(id) = Identifier.parse(name) else return
+        let at = self.items.find_builtin("item") else return
+        self.items.builtin[at].add(id, none)
+        self.custom_limits.insert(name.copy(), limit)
+    }
+
+    // Ordinary ingredients still use the standard recipe codec. An object is
+    // intentionally invalid as a vanilla ingredient, so an unsupported host
+    // cannot silently craft the same recipe while ignoring its constraints.
+    fn ingredient(self, value: Json, key: String, required: mut JavaHashMap<String, Tag>) -> Json? {
+        let Json.Object(members) = value else return some(value.copy())
+        if members.len() != 2 or required.contains(key) { return none }
+        let Json.Str(item) = get(members, "item") ?? Json.Null else return none
+        if item.starts_with("#") { return none }
+        let parts = get(members, "components") else return none
+        var refs = Refs.new()
+        var got = self.codecs.read(self.patch, parts, self.items, mut refs)
+        if got.error != none or got.thrown != none { return none }
+        let expected = got.value.take() else return none
+        let Tag.Compound(map) = expected else return none
+        if map.is_empty() or not permitted(map) { return none }
+        required.insert(key.copy(), expected.copy())
+        return some(Json.Str(item.copy()))
+    }
+
+    fn normalize(self, members: List<Member>, shaped: bool, required: mut JavaHashMap<String, Tag>) -> Json? {
+        var fields = List<Member>()
+        for member in members {
+            if member.key == "calcite:ingredients" { return none }
+            if shaped and member.key == "key" {
+                let Json.Object(symbols) = member.value else return none
+                if symbols.len() > 9 { return none }
+                var key = List<Member>()
+                for symbol in symbols {
+                    let plain = self.ingredient(symbol.value, symbol.key, mut required) else return none
+                    key.push(Member { key: symbol.key.copy(), value: plain })
+                }
+                fields.push(Member { key: member.key.copy(), value: Json.Object(key) })
+            } else if not shaped and member.key == "ingredients" {
+                let Json.Array(list) = member.value else return none
+                if list.len() > 9 { return none }
+                var inputs = List<Json>()
+                for i in 0..list.len() {
+                    let plain = self.ingredient(list[i], "{i}", mut required) else return none
+                    inputs.push(plain)
+                }
+                fields.push(Member { key: member.key.copy(), value: Json.Array(inputs) })
+            } else {
+                fields.push(member.copy())
+            }
+        }
+        return some(Json.Object(fields))
+    }
+
+    fn read(self, definition: String) -> List<u8>? {
+        let ok(json) = parse_strict(definition.to_bytes()) else return none
+        let Json.Object(members) = json else return none
+        let Json.Str(kind) = get(members, String("type")) ?? Json.Null else return none
+        let grid = kind == "minecraft:crafting_shaped" or kind == "minecraft:crafting_shapeless"
+        let brew = kind == "minecraft:brewing"
+        let cooking = kind == "minecraft:smelting" or kind == "minecraft:blasting" or kind == "minecraft:smoking" or kind == "minecraft:campfire_cooking"
+        let stone = kind == "minecraft:stonecutting"
+        let smith = kind == "minecraft:smithing_transform"
+        let trim = kind == "minecraft:smithing_trim"
+        let transmute = kind == "minecraft:crafting_transmute"
+        if not grid and not brew and not cooking and not stone and not smith and not trim and not transmute { return none }
+        if trim and not trim_fields(definition) { return none }
+        if get(members, "calcite:player_only") != none { return none }
+        var player_only = false
+        if let flag = get(members, "player_only") {
+            if not grid and not transmute { return none }
+            let Json.Bool(enabled) = flag else return none
+            player_only = enabled
+        }
+        var required = JavaHashMap<String, Tag>()
+        let plain = if grid { self.normalize(members, kind == "minecraft:crafting_shaped", mut required) } else { some(json.copy()) } else return none
+        var refs = Refs.new()
+        var got = self.codecs.read(self.at, plain, self.items, mut refs)
+        if got.error != none or got.thrown != none { return none }
+        let value = got.value.take() else return none
+        // A trim keeps one base item. Its material comes from the actual
+        // addition stack, so the declaration has no result to validate.
+        if not trim {
+            let result = field(value, if brew { String("output") } else { String("result") })
+            let Tag.Compound(stack) = result else return none
+            let Tag.Str(id) = stack.find("id") else return none
+            let limit = self.custom_limits.get(id) ?? fast_default_max_stack(self.items, id.copy()) else return none
+            if let Tag.Int(count) = stack.find("count") {
+                if count > limit or ((brew or smith or transmute) and count != 1) { return none }
+            }
+            // Keep payloads independent of world registries, server-only item markers
+            // and mutable container contents. The standard codec checks each value.
+            if not checked_parts(definition, kind, required, stack) { return none }
+        }
+        var out = List<u8>()
+        if required.is_empty() and not player_only {
+            if let err(_) = value.write_any(mut out) { return none }
+        } else {
+            let Tag.Compound(root) = value else return none
+            var tagged = root.copy()
+            if not required.is_empty() {
+                tagged.insert(String("calcite:ingredients"), Tag.Compound(required))
+            }
+            // Reload compares the stored bytes. Keep an explicit false identical
+            // to an omitted flag and leave recipe book eligibility unchanged.
+            if player_only { tagged.insert(String("calcite:player_only"), Tag.Byte(1)) }
+            if let err(_) = Tag.Compound(tagged).write_any(mut out) { return none }
+        }
+        if out.len() > 8192 { return none }
+        return some(out)
+    }
+}
+
+// A station matches a set of items, never a crafting-grid predicate.
+// Keep it in sync with the property sets a vanilla client can represent.
+fn station_id(value: Json) -> bool {
+    let Json.Str(name) = value else return false
+    let ok(id) = Identifier.parse(name) else return false
+    return id.namespace == "minecraft" and not id.path.is_empty()
+}
+
+fn station_set(value: Json) -> bool {
+    if let Json.Array(entries) = value {
+        if entries.is_empty() { return false }
+        for entry in entries {
+            if not station_id(entry) { return false }
+        }
+        return true
+    }
+    return station_id(value)
+}
+
+// The codec accepts a single number or inclusive bounds. Reject unknown
+// keys and narrowing at registration, before a typo can widen a match.
+fn brew_range(value: Json, low: i32, high: i32) -> bool {
+    if let n = as_i32(value) { return n >= low and n <= high }
+    let Json.Object(fields) = value else return false
+    if fields.is_empty() or not distinct_keys(fields) { return false }
+    var min = low
+    var max = high
+    for member in fields {
+        let bound = as_i32(member.value) else return false
+        if member.key == "min" {
+            min = bound
+        } else if member.key == "max" {
+            max = bound
+        } else { return false }
+    }
+    return min >= low and max <= high and min <= max
+}
+
+// Each collection entry tests one effect. Alternate IDs in that entry
+// are resolved by the normal potion predicate codec.
+fn brew_effect_test(value: Json) -> bool {
+    let Json.Object(choices) = value else return false
+    if choices.is_empty() or choices.len() > 32 { return false }
+    var seen = Set<String>()
+    for choice in choices {
+        let ok(id) = Identifier.parse(choice.key) else return false
+        if id.namespace != "minecraft" or seen.contains(id.path) { return false }
+        seen.insert(id.path.copy())
+        let Json.Object(fields) = choice.value else return false
+        if not distinct_keys(fields) { return false }
+        for member in fields {
+            if member.key == "duration" {
+                if not brew_range(member.value, -1, 2147483647) { return false }
+            } else if member.key == "amplifier" {
+                if not brew_range(member.value, 0, 255) { return false }
+            } else if member.key == "ambient" or member.key == "visible" {
+                let Json.Bool(_) = member.value else return false
+            } else { return false }
+        }
+    }
+    return true
+}
+
+fn brew_effects(value: Json) -> bool {
+    let Json.Object(fields) = value else return false
+    if fields.is_empty() or not distinct_keys(fields) { return false }
+    for member in fields {
+        if member.key == "size" {
+            if not brew_range(member.value, 0, 2147483647) { return false }
+            continue
+        }
+        let Json.Array(entries) = member.value else return false
+        if entries.is_empty() or entries.len() > 32 { return false }
+        for entry in entries {
+            if member.key == "contains" {
+                if not brew_effect_test(entry) { return false }
+            } else if member.key == "count" {
+                let Json.Object(pair) = entry else return false
+                if pair.len() != 2 or not brew_effect_test(get(pair, "test") ?? Json.Null) { return false }
+                if not brew_range(get(pair, "count") ?? Json.Null, 0, 2147483647) { return false }
+            } else { return false }
+        }
+    }
+    return true
+}
+
+fn brew_input_matches(value: Json) -> bool {
+    let Json.Object(spec) = value else return false
+    if not distinct_keys(spec) or not station_set(get(spec, "item") ?? Json.Null) { return false }
+    if spec.len() == 1 { return true }
+    let Json.Object(contents) = get(spec, "potion_contents") ?? Json.Null else return false
+    if spec.len() != 2 or contents.is_empty() or not distinct_keys(contents) { return false }
+    for member in contents {
+        if member.key == "potions" {
+            if not station_set(member.value) { return false }
+        } else if member.key == "effects" {
+            if not brew_effects(member.value) { return false }
+        } else { return false }
+    }
+    return true
+}
+
+// A stack must have only one role. In particular the matcher tests the
+// input before the materials, and copies that input's patch to the result.
+// Check canonical IDs so aliases cannot disguise a repeated choice.
+fn transmute_item(value: Json, used: mut Set<String>) -> bool {
+    let Json.Str(name) = value else return false
+    let ok(id) = Identifier.parse(name) else return false
+    if id.namespace != "minecraft" or id.path.is_empty() or used.contains(id.path) { return false }
+    used.insert(id.path.copy())
+    return true
+}
+
+// Require a fixed number of material slots for transmutation. The book
+// places the maximum number of materials, even for a ranged recipe. Keep a
+// single, explicit output so the input patch is neither multiplied nor
+// overwritten. The recipe codec already requires input, material and result.
+fn transmute_fields(root: List<Member>) -> bool {
+    var used = Set<String>()
+    for member in root {
+        if member.key == "type" or member.key == "player_only" { continue }
+        if member.key == "category" or member.key == "group" {
+            let Json.Str(_) = member.value else return false
+        } else if member.key == "input" or member.key == "material" {
+            if let Json.Array(choices) = member.value {
+                if choices.is_empty() { return false }
+                for choice in choices {
+                    if not transmute_item(choice, mut used) { return false }
+                }
+            } else if not transmute_item(member.value, mut used) { return false }
+        } else if member.key == "result" {
+            if let Json.Object(result) = member.value {
+                let item = get(result, "id") else return false
+                if get(result, "components") != none or not transmute_item(item, mut used) { return false }
+            } else if not transmute_item(member.value, mut used) { return false }
+        } else if member.key == "material_count" {
+            let count = as_i32(member.value) else return false
+            if count < 1 or count > 8 { return false }
+        } else if member.key == "add_material_count_to_result" {
+            let Json.Bool(adds) = member.value else return false
+            if adds { return false }
+        } else if member.key == "show_notification" {
+            let Json.Bool(_) = member.value else return false
+        } else { return false }
+    }
+    return true
+}
+
+// Only a named pattern can refer to the active pack registry. Recipe
+// loading checks its network ID once that registry is available.
+fn trim_fields(definition: String) -> bool {
+    let Json.Object(root) = parse_members(definition) ?? Json.Null else return false
+    if not distinct_keys(root) { return false }
+    let Json.Str(pattern) = get(root, "pattern") ?? Json.Null else return false
+    let ok(id) = Identifier.parse(pattern) else return false
+    if id.path.is_empty() or id.to_string().len() > 256 { return false }
+    for slot in ["template", "base", "addition"] {
+        if not station_set(get(root, String(slot)) ?? Json.Null) { return false }
+    }
+    if let notify = get(root, "show_notification") {
+        let Json.Bool(_) = notify else return false
+        return root.len() == 6
+    }
+    return root.len() == 5
+}
+
+fn station_fields(root: List<Member>, kind: String) -> bool {
+    if kind == "minecraft:brewing" {
+        return root.len() == 4 and brew_input_matches(get(root, "input") ?? Json.Null) and brew_input_matches(get(root, "reagent") ?? Json.Null)
+    }
+    if kind == "minecraft:stonecutting" {
+        for member in root {
+            if member.key != "type" and member.key != "ingredient" and member.key != "result" and member.key != "show_notification" { return false }
+        }
+        return station_set(get(root, "ingredient") ?? Json.Null)
+    }
+    if kind == "minecraft:smithing_transform" {
+        for member in root {
+            if member.key == "type" or member.key == "result" or member.key == "show_notification" { continue }
+            if member.key != "template" and member.key != "base" and member.key != "addition" { return false }
+            if not station_set(member.value) { return false }
+        }
+        return get(root, "base") != none
+    }
+    for member in root {
+        if member.key != "type" and member.key != "ingredient" and member.key != "result" and member.key != "cookingtime" and member.key != "experience" and member.key != "category" and member.key != "group" and member.key != "show_notification" { return false }
+    }
+    if not station_set(get(root, "ingredient") ?? Json.Null) { return false }
+    // The furnace publishes its clocks as signed shorts. Check the numbers
+    // before narrowing so a large value cannot turn into a short recipe.
+    let time = as_i32(get(root, "cookingtime") ?? Json.Null) else return false
+    if time < 1 or time > 32767 { return false }
+    if let raw = get(root, "experience") {
+        let Json.Number(text) = raw else return false
+        let xp = f64.parse(text) else return false
+        if not xp.is_finite() or xp < 0.0 or xp > 32767.0 or (xp > 0.0 and f32.nearest(xp) == 0.0f32) { return false }
+        if kind == "minecraft:campfire_cooking" and xp != 0.0 { return false }
+    }
+    return true
+}
+
+fn permitted(parts: JavaHashMap<String, Tag>) -> bool {
+    for (key, _) in parts {
+        if key == "minecraft:potion_contents" or key == "minecraft:potion_duration_scale" { continue }
+        if key != "minecraft:custom_name" and key != "minecraft:item_name" and key != "minecraft:lore" and key != "minecraft:item_model" and key != "minecraft:custom_model_data" { return false }
+    }
+    return true
+}
+
+// The ordinary recipe and patch codecs resolve all item, potion and effect
+// IDs. Check the original members as well: Gson keeps the last duplicate,
+// and the codec ignores unknown fields, strips hidden effects and narrows
+// numbers. Check root keys and shaped symbols before trusting the surviving
+// constraints: a plain ingredient can otherwise shadow a constrained one.
+fn checked_parts(definition: String, kind: String, required: JavaHashMap<String, Tag>, stack: JavaHashMap<String, Tag>) -> bool {
+    var potion_result = false
+    if let Tag.Compound(output) = stack.find("components") {
+        if not permitted(output) { return false }
+        potion_result = output.contains("minecraft:potion_contents") or output.contains("minecraft:potion_duration_scale")
+    }
+    let Json.Object(root) = parse_members(definition) ?? Json.Null else return false
+    if not distinct_keys(root) { return false }
+    let brew = kind == "minecraft:brewing"
+    if kind != "minecraft:crafting_shaped" and kind != "minecraft:crafting_shapeless" {
+        if kind == "minecraft:crafting_transmute" {
+            if not transmute_fields(root) { return false }
+        } else if not station_fields(root, kind) { return false }
+    }
+    if kind == "minecraft:crafting_shaped" {
+        let Json.Object(symbols) = get(root, "key") ?? Json.Null else return false
+        if not distinct_keys(symbols) { return false }
+        for symbol in symbols {
+            if not checked_ingredient(symbol.value, symbol.key, required) { return false }
+        }
+    } else if not required.is_empty() {
+        let Json.Array(inputs) = get(root, "ingredients") ?? Json.Null else return false
+        for i in 0..inputs.len() {
+            if not checked_ingredient(inputs[i], "{i}", required) { return false }
+        }
+    }
+    let output = get(root, if brew { String("output") } else { String("result") }) else return false
+    let Json.Object(result) = output else return not potion_result
+    if not distinct_keys(result) { return false }
+    for member in result {
+        if member.key == "count" {
+            let count = as_i32(member.value) else return false
+            if count < 1 or count > 99 { return false }
+        } else if member.key != "id" and member.key != "components" { return false }
+    }
+    if let Tag.Compound(parts) = stack.find("components") { return checked_components(result, parts) }
+    return get(result, "components") == none
+}
+
+fn checked_ingredient(value: Json, key: String, required: JavaHashMap<String, Tag>) -> bool {
+    let Json.Object(members) = value else return not required.contains(key)
+    let Tag.Compound(parts) = required.find(key) else return false
+    return distinct_keys(members) and checked_components(members, parts)
+}
+
+// Compare the uncollapsed patch size to catch both duplicate names and
+// aliases such as "potion_contents" and "minecraft:potion_contents".
+fn checked_components(members: List<Member>, parts: JavaHashMap<String, Tag>) -> bool {
+    let Json.Object(inputs) = get(members, "components") ?? Json.Null else return false
+    if inputs.len() != parts.len() { return false }
+    for member in inputs {
+        let ok(id) = Identifier.parse(member.key) else return false
+        let key = id.to_string()
+        let saved = parts.find(key) else return false
+        if key == "minecraft:potion_contents" {
+            if not potion_fields(member.value) { return false }
+        } else if key == "minecraft:potion_duration_scale" {
+            let Json.Number(text) = member.value else return false
+            let Tag.Float(scale) = saved else return false
+            if not scale.is_finite() or scale < 0.0f32 or scale > 64.0f32 { return false }
+            // Accept the float's round-trip decimal, including 0.1 and 0.0, but not a
+            // longer decimal silently rounded to it or a nonzero underflow.
+            if text.len() > 15 { return false }
+            let given = f64.parse(text) else return false
+            let written = f64.parse("{scale}") else return false
+            if given != written or (scale == 0.0f32 and not zero_literal(text)) { return false }
+        }
+    }
+    return true
+}
+
+fn zero_literal(text: String) -> bool {
+    if text.is_empty() or text.starts_with("-") { return false }
+    var digits = false
+    for i in 0..text.len() {
+        let b = text.byte_at(i)
+        if b == 101 or b == 69 { break }
+        if b == 46 { continue }
+        if b != 48 { return false }
+        digits = true
+    }
+    return digits
+}
+
+fn distinct_keys(members: List<Member>) -> bool {
+    var seen = Set<String>()
+    for member in members {
+        if seen.contains(member.key) { return false }
+        seen.insert(member.key.copy())
+    }
+    return true
+}
+
+fn potion_fields(value: Json) -> bool {
+    if let Json.Str(_) = value { return true }
+    let Json.Object(fields) = value else return false
+    if not distinct_keys(fields) { return false }
+    for member in fields {
+        if member.key == "potion" {
+            let Json.Str(_) = member.value else return false
+        } else if member.key == "custom_name" {
+            let Json.Str(name) = member.value else return false
+            if name.len() > 256 { return false }
+        } else if member.key == "custom_color" {
+            let rgb = as_i32(member.value) else return false
+            if rgb < 0 or rgb > 0xffffff { return false }
+        } else if member.key == "custom_effects" {
+            let Json.Array(effects) = member.value else return false
+            if effects.len() > 32 { return false }
+            for effect in effects {
+                if not potion_effect(effect) { return false }
+            }
+        } else { return false }
+    }
+    return true
+}
+
+fn potion_effect(value: Json) -> bool {
+    let Json.Object(fields) = value else return false
+    if not distinct_keys(fields) { return false }
+    var timed = false
+    for member in fields {
+        if member.key == "id" {
+            let Json.Str(_) = member.value else return false
+        } else if member.key == "duration" {
+            let ticks = as_i32(member.value) else return false
+            if ticks < 1 or ticks > 1000000 { return false }
+            timed = true
+        } else if member.key == "amplifier" {
+            let level = as_i32(member.value) else return false
+            if level < 0 or level > 255 { return false }
+        } else if member.key == "ambient" or member.key == "show_particles" or member.key == "show_icon" {
+            let Json.Bool(_) = member.value else return false
+        } else { return false }
+    }
+    return timed
+}
+
+/// Indexed by name as well as in declaration order. Reload can only re-declare
+/// the identical entries, so a live menu never switches out its recipe.
+pub struct DeclaredRecipes {
+    pub entries: List<(Identifier, List<u8>)> = List<(Identifier, List<u8>)>()
+    by_name: Map<String, (u32, usize)> = Map<String, (u32, usize)>()
+    counts: Map<u32, usize> = Map<u32, usize>()
+    seen: Set<String> = Set<String>()
+}
+
+impl DeclaredRecipes {
+    pub fn owns(self, plugin: u32) -> bool {
+        return self.counts.contains(plugin)
+    }
+
+    pub fn complete(self, plugin: u32) -> bool {
+        return self.seen.len() == (self.counts.get(plugin) ?? 0)
+    }
+
+    pub fn finish(mut self) {
+        self.seen.clear()
+    }
+
+    pub fn add(mut self, reader: RecipeReader, plugin: u32, namespace: String, name: String, definition: String, checking: bool) -> i32 {
+        if name.is_empty() or name.len() > 256 or definition.len() > 8192 { return STATUS_BAD_ARGUMENT }
+        let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
+        let ok(id) = Identifier.parse(full) else return STATUS_BAD_ARGUMENT
+        if id.namespace != namespace or reserved_namespace(id.namespace.copy()) or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let key = id.to_string()
+        if checking {
+            let (owner, i) = self.by_name.get(key) else return STATUS_WRONG_PHASE
+            if owner != plugin or self.seen.contains(key) { return STATUS_CONFLICT }
+            let data = reader.read(definition) else return STATUS_BAD_ARGUMENT
+            if data != self.entries[i].1 { return STATUS_WRONG_PHASE }
+            self.seen.insert(key)
+            return STATUS_OK
+        }
+        if self.by_name.contains(key) { return STATUS_CONFLICT }
+        let total = self.counts.get(plugin) ?? 0
+        if total >= 256 or self.entries.len() >= 1024 { return STATUS_BUDGET_EXCEEDED }
+        let data = reader.read(definition) else return STATUS_BAD_ARGUMENT
+        self.by_name.insert(key, (plugin, self.entries.len()))
+        self.counts.insert(plugin, total + 1)
+        self.entries.push((id, data))
+        return STATUS_OK
+    }
+}
+
+fn brew_result(components: String) -> String {
+    let start = String(#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:milk_bucket"],"result":{"id":"minecraft:potion","components":{"#)
+    let end = String(#"}}}"#)
+    return "{start}{components}{end}"
+}
+
+fn brew_input(components: String) -> String {
+    let start = String(#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"minecraft:potion","components":{"#)
+    let end = String(#"}}],"result":"minecraft:diamond"}"#)
+    return "{start}{components}{end}"
+}
+
+@test
+fn potion_recipes_keep_their_effects_and_reload_by_value() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    let simple = brew_result(#""potion_contents":"healing""#)
+    let full = brew_result(#""minecraft:potion_contents":{"potion":"minecraft:healing"}"#)
+    let custom = brew_result(#""potion_contents":{"potion":"swiftness","custom_color":16777215,"custom_name":"brew","custom_effects":[{"id":"speed","duration":1000000,"amplifier":255,"show_particles":false,"show_icon":true,"ambient":true}]},"potion_duration_scale":0.1"#)
+    let shaped = String(#"{"type":"minecraft:crafting_shaped","pattern":["X"],"key":{"X":"minecraft:arrow"},"result":{"id":"minecraft:tipped_arrow","count":2,"components":{"potion_contents":{"custom_effects":[{"id":"speed","duration":20}]},"minecraft:potion_duration_scale":64}}}"#)
+    assert(book.add(reader, 1, "brews", "simple", simple, false) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "custom", custom, false) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "shaped", shaped, false) == STATUS_OK)
+    let a = brew_result(#""potion_contents":{"custom_effects":[{"id":"speed","duration":20}]}"#)
+    let b = brew_result(#""potion_contents":{"custom_effects":[{"id":"speed","duration":21}]}"#)
+    assert(book.add(reader, 1, "brews", "timed", a, false) == STATUS_OK)
+    book.finish()
+    assert(book.add(reader, 1, "brews", "simple", full, true) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "timed", b, true) == STATUS_WRONG_PHASE)
+    assert(book.add(reader, 1, "brews", "timed", a, true) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "custom", custom, true) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "shaped", shaped, true) == STATUS_OK)
+    assert(book.complete(1))
+}
+
+@test
+fn rejected_potion_recipes_leave_the_name_free() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    let bad: List<String> = [
+        String(#""potion_contents":"brews:unknown""#),
+        String(#""potion_contents":{"potion":null}"#),
+        String(#""potion_contents":{"custom_color":16777216}"#),
+        String(#""potion_contents":{"custom_color":-1}"#),
+        String(#""potion_contents":{"custom_color":1.5}"#),
+        String(#""potion_contents":{"custom_name":false}"#),
+        String(#""potion_contents":{"effects":[]}"#),
+        String(#""potion_contents":"healing","minecraft:potion_contents":"water""#),
+        String(#""potion_contents":{"potion":"healing","potion":"water"}"#),
+        String(#""potion_contents":"water","custom_data":{}"#),
+        String(#""potion_duration_scale":"1""#),
+        String(#""potion_duration_scale":-0.5"#),
+        String(#""potion_duration_scale":65"#),
+        String(#""potion_duration_scale":1e999"#),
+        String(#""potion_duration_scale":1e-999"#),
+        String(#""potion_duration_scale":-0.0"#),
+        String(#""potion_duration_scale":1.0000000001"#),
+    ]
+    for parts in bad {
+        assert(book.add(reader, 1, "brews", "mix", brew_result(parts), false) == STATUS_BAD_ARGUMENT, "{parts}")
+        assert(book.add(reader, 1, "brews", "mix", brew_input(parts), false) == STATUS_BAD_ARGUMENT, "{parts}")
+    }
+    let effects: List<String> = [
+        String(#"{"id":"brews:unknown","duration":1}"#),
+        String(#"{"id":"speed"}"#),
+        String(#"{"id":"speed","duration":0}"#),
+        String(#"{"id":"speed","duration":1000001}"#),
+        String(#"{"id":"speed","duration":1.1}"#),
+        String(#"{"id":"speed","duration":4294967297}"#),
+        String(#"{"id":"speed","duration":1,"duration":2}"#),
+        String(#"{"id":"speed","duration":1,"amplifier":-1}"#),
+        String(#"{"id":"speed","duration":1,"amplifier":256}"#),
+        String(#"{"id":"speed","duration":1,"show_particles":1}"#),
+        String(#"{"id":"speed","duration":1,"hidden_effect":{"duration":3}}"#),
+    ]
+    let prefix = String(#""potion_contents":{"custom_effects":["#)
+    let suffix = String(#"]}"#)
+    for effect in effects {
+        assert(book.add(reader, 1, "brews", "mix", brew_result("{prefix}{effect}{suffix}"), false) == STATUS_BAD_ARGUMENT, "{effect}")
+        assert(book.add(reader, 1, "brews", "mix", brew_input("{prefix}{effect}{suffix}"), false) == STATUS_BAD_ARGUMENT, "{effect}")
+    }
+    var many = String()
+    for i in 0..33 {
+        if i > 0 { many.push_str(",") }
+        many.push_str(#"{"id":"speed","duration":1}"#)
+    }
+    assert(book.add(reader, 1, "brews", "mix", brew_result("{prefix}{many}{suffix}"), false) == STATUS_BAD_ARGUMENT)
+    assert(book.add(reader, 1, "brews", "mix", brew_input("{prefix}{many}{suffix}"), false) == STATUS_BAD_ARGUMENT)
+    var name = String()
+    for _ in 0..257 { name.push_str("a") }
+    let named = String(#""potion_contents":{"custom_name":""#)
+    let close = String(#""}"#)
+    assert(book.add(reader, 1, "brews", "mix", brew_result("{named}{name}{close}"), false) == STATUS_BAD_ARGUMENT)
+    assert(book.add(reader, 1, "brews", "mix", brew_input("{named}{name}{close}"), false) == STATUS_BAD_ARGUMENT)
+    let counted = String(#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:arrow"],"result":{"id":"minecraft:potion","count":1.5,"components":{"potion_contents":"water"}}}"#)
+    assert(book.add(reader, 1, "brews", "mix", counted, false) == STATUS_BAD_ARGUMENT)
+    assert(book.entries.is_empty() and not book.owns(1))
+    assert(book.add(reader, 1, "brews", "mix", brew_result(#""potion_contents":"water","potion_duration_scale":0"#), false) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "zero_float", brew_result(#""potion_contents":"water","potion_duration_scale":0.0"#), false) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "zero_input", brew_input(#""potion_contents":"water","potion_duration_scale":0.00"#), false) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "zero_exp", brew_result(#""potion_contents":"water","potion_duration_scale":0e0"#), false) == STATUS_OK)
+}
+
+@test
+fn potion_ingredients_are_canonical_and_reload_only_with_the_same_checks() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    let bad: List<String> = [
+        String(#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"potion","item":"potion","components":{"potion_contents":"water"}}],"result":"diamond"}"#),
+        String(#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"potion","components":{"potion_contents":"healing"},"components":{"potion_contents":"water"}}],"result":"diamond"}"#),
+        String(#"{"type":"minecraft:crafting_shaped","pattern":["A"],"key":{"A":"stick","A":{"item":"potion","components":{"potion_contents":"water"}}},"result":"diamond"}"#),
+        String(#"{"type":"minecraft:crafting_shaped","pattern":["A"],"key":{"A":{"item":"potion","components":{"potion_contents":{"custom_effects":[{"id":"speed","duration":15,"amplifier":256}]}}}},"result":"diamond"}"#),
+        String(#"{"type":"minecraft:crafting_shaped","pattern":["A"],"key":{"A":{"item":"potion","components":{"potion_contents":"water"}},"A":"potion"},"result":"diamond"}"#),
+        String(#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"potion","components":{"potion_contents":"water"}}],"ingredients":["potion"],"result":"diamond"}"#),
+        brew_input(#""potion_duration_scale":0.5,"potion_duration_scale":1.0"#),
+        brew_input(#""potion_duration_scale":1,"minecraft:potion_duration_scale":1"#),
+        brew_input(#""potion_contents":"water","!minecraft:potion_duration_scale":{}"#),
+    ]
+    for definition in bad {
+        assert(book.add(reader, 1, "brews", "dose", definition, false) == STATUS_BAD_ARGUMENT, "{definition}")
+    }
+    assert(book.entries.is_empty() and not book.owns(1))
+    let plain = brew_input(#""potion_contents":"water""#)
+    let full = brew_input(#""minecraft:potion_contents":{"potion":"minecraft:water"}"#)
+    let scaled = brew_input(#""potion_contents":"water","potion_duration_scale":1"#)
+    let timed = brew_input(#""potion_contents":{"potion":"water","custom_effects":[{"id":"speed","duration":20}]}"#)
+    assert(book.add(reader, 1, "brews", "dose", plain, false) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "scaled", scaled, false) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "timed", timed, false) == STATUS_OK)
+    book.finish()
+    for changed in [brew_input(#""potion_contents":"healing""#), scaled.copy(), timed.copy()] {
+        assert(book.add(reader, 1, "brews", "dose", changed, true) == STATUS_WRONG_PHASE)
+    }
+    assert(book.add(reader, 1, "brews", "dose", full, true) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "scaled", scaled, true) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "timed", timed, true) == STATUS_OK)
+    assert(book.complete(1))
+}
+
+@test
+fn player_only_grid_recipes_keep_policy_on_reload() {
+    let reader = RecipeReader.new()
+    let cases: List<String> = [
+        String(#""type":"minecraft:crafting_shaped","pattern":["A"],"key":{"A":"stick"},"result":"diamond""#),
+        String(#""type":"minecraft:crafting_shapeless","ingredients":[{"item":"potion","components":{"potion_contents":"water"}}],"result":"diamond""#),
+        String(#""type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book""#),
+    ]
+    for i in 0..cases.len() {
+        let fields = cases[i].copy()
+        let plain = "\{{fields}\}"
+        let allowed = "\{\"player_only\":false,{fields}\}"
+        let restricted = "\{{fields},\"player_only\":true\}"
+        var book = DeclaredRecipes()
+        assert(book.add(reader, 1, "gems", "ordinary", plain.copy(), false) == STATUS_OK)
+        assert(book.add(reader, 1, "gems", "manual", restricted.copy(), false) == STATUS_OK)
+        var pos: usize = 0
+        var quota = Accounter.unlimited()
+        let unmarked = read_any(book.entries[0].1, mut pos, mut quota)!
+        assert(field(unmarked, "calcite:player_only") == Tag.End and field(unmarked, "player_only") == Tag.End)
+        pos = 0
+        let saved = read_any(book.entries[1].1, mut pos, mut quota)!
+        assert(pos == book.entries[1].1.len())
+        assert(field(saved, "calcite:player_only") == Tag.Byte(1) and field(saved, "player_only") == Tag.End)
+        // A marker alone must not create a component-sensitive recipe.
+        let required = field(saved, "calcite:ingredients")
+        if i == 1 {
+            let parts = field(required, "0")
+            assert(field(field(parts, "minecraft:potion_contents"), "potion") == Tag.Str(String("minecraft:water")))
+        } else {
+            assert(required == Tag.End)
+        }
+        book.finish()
+        assert(book.add(reader, 1, "gems", "ordinary", restricted.copy(), true) == STATUS_WRONG_PHASE)
+        assert(book.add(reader, 1, "gems", "manual", plain, true) == STATUS_WRONG_PHASE)
+        assert(book.add(reader, 1, "gems", "ordinary", allowed, true) == STATUS_OK)
+        assert(book.add(reader, 1, "gems", "manual", restricted, true) == STATUS_OK)
+        assert(book.complete(1))
+    }
+}
+
+@test
+fn invalid_player_only_flags_leave_the_name_free() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    let grid = String(#""type":"minecraft:crafting_shapeless","ingredients":["paper"],"result":"book""#)
+    for bad in ["null", "1", "0", "\"true\"", "[]", "\{\}", "true,\"player_only\":false"] {
+        let invalid = "\{{grid},\"player_only\":{bad}\}"
+        assert(book.add(reader, 1, "gems", "pages", invalid.copy(), false) == STATUS_BAD_ARGUMENT, "{invalid}")
+    }
+    let injected = "\{{grid},\"player_only\":false,\"calcite:player_only\":true\}"
+    assert(book.add(reader, 1, "gems", "pages", injected, false) == STATUS_BAD_ARGUMENT)
+    var stations: List<String> = [
+        String(#""type":"minecraft:brewing","input":{"item":"potion"},"reagent":{"item":"feather"},"output":{"id":"glass_bottle"}"#),
+        String(#""type":"minecraft:stonecutting","ingredient":"flint","result":{"id":"prismarine_shard","count":2}"#),
+        String(#""type":"minecraft:smithing_transform","template":"flint","base":"iron_sword","addition":"amethyst_shard","result":{"id":"diamond_sword"}"#),
+        String(#""type":"minecraft:smithing_trim","template":"flint","base":"iron_chestplate","addition":"diamond","pattern":"coast""#),
+    ]
+    for kind in ["smelting", "blasting", "smoking", "campfire_cooking"] {
+        stations.push("\"type\":\"minecraft:{kind}\",\"ingredient\":\"lapis_lazuli\",\"result\":\{\"id\":\"diamond\"\},\"cookingtime\":4")
+    }
+    for fields in stations {
+        assert(reader.read("\{{fields}\}") != none, "invalid control: {fields}")
+        for flag in ["false", "true"] {
+            let invalid = "\{{fields},\"player_only\":{flag}\}"
+            assert(book.add(reader, 1, "gems", "pages", invalid.copy(), false) == STATUS_BAD_ARGUMENT, "{invalid}")
+        }
+    }
+    assert(book.entries.is_empty() and not book.owns(1))
+    assert(book.add(reader, 1, "gems", "pages", "\{{grid}\}", false) == STATUS_OK)
+}
+
+@test
+fn station_recipes_validate_before_staging() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    let good = String(#"{"type":"minecraft:smelting","ingredient":"minecraft:lapis_lazuli","result":{"id":"minecraft:diamond"},"cookingtime":4,"experience":1.0}"#)
+    let infusion = String(#"{"type":"minecraft:brewing","input":{"item":"minecraft:potion","potion_contents":{"potions":"minecraft:water"}},"reagent":{"item":"minecraft:lapis_lazuli"},"output":{"id":"minecraft:potion","components":{"minecraft:potion_contents":"minecraft:healing"}}}"#)
+    for invalid in [
+        String(#"{"type":"minecraft:smelting","ingredient":"minecraft:lapis_lazuli","result":"minecraft:diamond","cookingtime":0}"#),
+        String(#"{"type":"minecraft:smoking","ingredient":"minecraft:lapis_lazuli","result":"minecraft:diamond","cookingtime":2.5}"#),
+        String(#"{"type":"minecraft:blasting","ingredient":"minecraft:lapis_lazuli","result":"minecraft:diamond","cookingtime":4294967298}"#),
+        String(#"{"type":"minecraft:smelting","ingredient":"minecraft:lapis_lazuli","result":"minecraft:diamond","cookingtime":2,"experience":-1}"#),
+        String(#"{"type":"minecraft:smelting","ingredient":"minecraft:lapis_lazuli","result":"minecraft:diamond","cookingtime":2,"experience":1e99}"#),
+        String(#"{"type":"minecraft:campfire_cooking","ingredient":"minecraft:lapis_lazuli","result":"minecraft:diamond","cookingtime":2,"experience":1}"#),
+        String(#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:coal","components":{"custom_name":"A"}},"result":"minecraft:diamond","cookingtime":2}"#),
+        String(#"{"type":"minecraft:smelting","ingredient":"minecraft:coal","ingredient":"minecraft:flint","result":"minecraft:diamond","cookingtime":2}"#),
+        String(#"{"type":"minecraft:brewing","input":{"item":"minecraft:potion","potion_contents":{"potion":"minecraft:water"}},"reagent":{"item":"minecraft:redstone"},"output":{"id":"minecraft:glass_bottle"}}"#),
+        String(#"{"type":"minecraft:brewing","input":{"item":"minecraft:potion"},"reagent":{"item":"minecraft:flint"},"output":{"id":"minecraft:glass_bottle","count":2}}"#),
+    ] {
+        assert(book.add(reader, 1, "brew", "hot", invalid.copy(), false) == STATUS_BAD_ARGUMENT, "accepted: {invalid}")
+    }
+    assert(book.add(reader, 1, "brew", "hot", good, false) == STATUS_OK)
+    assert(book.add(reader, 1, "brew", "mix", infusion, false) == STATUS_OK)
+    assert(book.entries.len() == 2)
+}
+
+@test
+fn named_smithing_trims_reload_by_pattern() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    let inputs = String(#""type":"minecraft:smithing_trim","template":"flint","base":"iron_chestplate","addition":["diamond","stick"]"#)
+    let coast = "\{{inputs},\"pattern\":\"coast\"\}"
+    let full = "\{{inputs},\"pattern\":\"minecraft:coast\"\}"
+    let from_pack = "\{{inputs},\"pattern\":\"gems:ridge\",\"show_notification\":false\}"
+    assert(book.add(reader, 1, "gems", "band", coast, false) == STATUS_OK)
+    assert(book.add(reader, 1, "gems", "ridge", from_pack.copy(), false) == STATUS_OK)
+    var pos: usize = 0
+    var quota = Accounter.unlimited()
+    let saved = read_any(book.entries[0].1, mut pos, mut quota)!
+    assert(field(saved, "pattern") == Tag.Str(String("minecraft:coast")))
+    assert(field(saved, "result") == Tag.End)
+    book.finish()
+    let changed = "\{{inputs},\"pattern\":\"spire\"\}"
+    assert(book.add(reader, 1, "gems", "band", changed, true) == STATUS_WRONG_PHASE)
+    assert(book.add(reader, 1, "gems", "band", full, true) == STATUS_OK)
+    assert(book.add(reader, 1, "gems", "ridge", from_pack, true) == STATUS_OK)
+    assert(book.complete(1))
+}
+
+@test
+fn rejected_smithing_trims_leave_the_name_free() {
+    var reader = RecipeReader.new()
+    reader.bind("gems:ruby", 16)
+    var book = DeclaredRecipes()
+    let inputs = String(#""type":"minecraft:smithing_trim","template":"flint","base":"iron_chestplate""#)
+    var long_id = String("gems:")
+    for _ in 0..252 { long_id.push_str("a") }
+    for bad in [
+        String(#""addition":"diamond""#),
+        String(#""addition":"diamond","pattern":null"#),
+        String(#""addition":"diamond","pattern":{"asset_id":"minecraft:coast","description":"Coast"}"#),
+        String(#""addition":"diamond","pattern":"minecraft:""#),
+        String(#""addition":"diamond","pattern":"Gems:Coast""#),
+        "\"addition\":\"diamond\",\"pattern\":\"{long_id}\"",
+        String(#""addition":"diamond","pattern":"coast","pattern":"spire""#),
+        String(#""addition":"diamond","pattern":"coast","result":"diamond""#),
+        String(#""addition":"diamond","pattern":"coast","show_notification":1"#),
+        String(#""pattern":"coast""#),
+        String(#""addition":"gems:ruby","pattern":"coast""#),
+        String(#""addition":[],"pattern":"coast""#),
+        String(#""addition":"minecraft:air","pattern":"coast""#),
+    ] {
+        let invalid = "\{{inputs},{bad}\}"
+        assert(book.add(reader, 1, "gems", "band", invalid.copy(), false) == STATUS_BAD_ARGUMENT, "{invalid}")
+    }
+    assert(book.entries.is_empty() and not book.owns(1))
+    let valid = "\{{inputs},\"addition\":\"diamond\",\"pattern\":\"coast\"\}"
+    assert(book.add(reader, 1, "gems", "band", valid, false) == STATUS_OK)
+}
+
+@test
+fn transmute_declarations_reload_by_value() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    let initial = String(#"{"type":"minecraft:crafting_transmute","input":"minecraft:iron_sword","material":"minecraft:diamond","result":"minecraft:diamond_sword"}"#)
+    let same = String(#"{"type":"minecraft:crafting_transmute","input":"iron_sword","material":"diamond","material_count":1,"add_material_count_to_result":false,"result":{"id":"diamond_sword","count":1}}"#)
+    let choices = String(#"{"type":"minecraft:crafting_transmute","input":["iron_sword","golden_sword"],"material":["diamond","emerald"],"material_count":8,"category":"equipment","show_notification":false,"result":"diamond_sword"}"#)
+    assert(book.add(reader, 1, "gems", "upgrade", initial, false) == STATUS_OK)
+    assert(book.add(reader, 1, "gems", "surround", choices, false) == STATUS_OK)
+    book.finish()
+    assert(book.add(reader, 1, "gems", "upgrade", choices, true) == STATUS_WRONG_PHASE)
+    assert(book.add(reader, 1, "gems", "upgrade", same, true) == STATUS_OK)
+    assert(book.add(reader, 1, "gems", "surround", choices, true) == STATUS_OK)
+    assert(book.complete(1))
+}
+
+@test
+fn rejected_transmutations_leave_the_name_free() {
+    var reader = RecipeReader.new()
+    reader.bind("gems:ruby", 16)
+    var book = DeclaredRecipes()
+    for invalid in [
+        String(#"{"type":"minecraft:crafting_transmute","input":"minecraft:air","material":"flint","result":"book"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"gems:ruby","material":"flint","result":"book"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"gems:ruby","result":"book"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"gems:ruby"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"gems:missing","result":"book"}"#),
+        String("\{\"type\":\"minecraft:crafting_transmute\",\"input\":\"#minecraft:planks\",\"material\":\"flint\",\"result\":\"book\"\}"),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":[],"result":"book"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":{"item":"paper","components":{"custom_name":"Receipt"}},"material":"flint","result":"book"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":["clay_ball","minecraft:paper"],"result":"book"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":["paper","minecraft:paper"],"material":"flint","result":"book"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"minecraft:paper"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"minecraft:flint"}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book","material_count":0}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book","material_count":9}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book","material_count":1.5}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book","material_count":4294967297}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book","material_count":{"min":1,"max":2}}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book","add_material_count_to_result":true}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book","add_material_count_to_result":0}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":{"count":1}}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":{"id":"book","count":2}}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":{"id":"book","count":1.5}}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":{"id":"book","components":{"custom_name":"Changed"}}}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book","materials":2}"#),
+        String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"diamond","material":"flint","result":"book"}"#),
+    ] {
+        assert(book.add(reader, 1, "gems", "pages", invalid, false) == STATUS_BAD_ARGUMENT, "{invalid}")
+    }
+    assert(book.entries.is_empty() and not book.owns(1))
+    let valid = String(#"{"type":"minecraft:crafting_transmute","input":"paper","material":"flint","result":"book"}"#)
+    assert(book.add(reader, 1, "gems", "pages", valid, false) == STATUS_OK)
+}
+
+fn brewing_filter(filter: String) -> String {
+    let start = String(#"{"type":"minecraft:brewing","input":{"item":"minecraft:potion","potion_contents":{"#)
+    let end = String(#"}},"reagent":{"item":"minecraft:feather"},"output":{"id":"minecraft:glass_bottle"}}"#)
+    return "{start}{filter}{end}"
+}
+
+@test
+fn brewing_effects_match_by_value_and_do_not_widen_on_reload() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    let custom = brewing_filter(#""effects":{"contains":[{"minecraft:speed":{"duration":{"min":3000}}}]}"#)
+    let same = brewing_filter(#""effects":{"contains":[{"speed":{"duration":{"min":3000}}}]}"#)
+    let both = brewing_filter(#""potions":["swiftness","long_swiftness"],"effects":{"contains":[{"speed":{"amplifier":0,"duration":{"min":20,"max":4500},"ambient":false,"visible":true}}],"count":[{"test":{"speed":{}},"count":1}],"size":{"max":2}}"#)
+    let pure = brewing_filter(#""effects":{"size":0}"#)
+    assert(book.add(reader, 1, "brews", "custom", custom, false) == STATUS_OK, "missing effect filter")
+    assert(book.add(reader, 1, "brews", "both", both.copy(), false) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "pure", pure.copy(), false) == STATUS_OK)
+    book.finish()
+    assert(book.add(reader, 1, "brews", "custom", brewing_filter(#""effects":{"contains":[{"speed":{}}]}"#), true) == STATUS_WRONG_PHASE)
+    assert(book.add(reader, 1, "brews", "custom", same, true) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "both", both, true) == STATUS_OK)
+    assert(book.add(reader, 1, "brews", "pure", pure, true) == STATUS_OK)
+    assert(book.complete(1))
+}
+
+@test
+fn malformed_brewing_filters_never_become_item_only_rules() {
+    let reader = RecipeReader.new()
+    var book = DeclaredRecipes()
+    for invalid in [
+        String(#""effects":{}"#),
+        String(#""effects":{"contains":[]}"#),
+        String(#""effects":{"contains":[{}]}"#),
+        String(#""effects":{"contains":[{"minecraft:unknown":{}}]}"#),
+        String(#""effects":{"contains":[{"speed":{},"minecraft:speed":{"duration":3000}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"duraton":20}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"duration":1,"duration":2}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"duration":{"min":3,"min":4}}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"duration":{"min":5,"max":4}}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"duration":4294967297}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"duration":-2}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"amplifier":256}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"amplifier":1.5}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"visible":1}}]}"#),
+        String(#""effects":{"contains":[{"speed":{"visible":"true"}}]}"#),
+        String(#""effects":{"count":[]}"#),
+        String(#""effects":{"count":[{"test":{"speed":{}},"count":{"min":-1}}]}"#),
+        String(#""effects":{"count":[{"test":{"speed":{}},"count":{},"extra":true}]}"#),
+        String(#""effects":{"size":{"mn":0}}"#),
+        String(#""effects":{"size":0,"size":1}"#),
+        String(#""potions":"water","effects":null"#),
+        String(#""potions":"water","effects":{"size":0},"potions":"awkward""#),
+    ] {
+        assert(book.add(reader, 1, "brews", "mix", brewing_filter(invalid.copy()), false) == STATUS_BAD_ARGUMENT, "accepted: {invalid}")
+    }
+    assert(book.entries.is_empty())
+    assert(book.add(reader, 1, "brews", "mix", brewing_filter(#""potions":"water""#), false) == STATUS_OK)
+}

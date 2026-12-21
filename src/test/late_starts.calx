@@ -1,0 +1,203 @@
+/// A start's pieces a decoration changes reach each copy of the start's chunk taken out of the
+/// scheduler, finished or part-way (CAL-2554). With the pregen seed, the mineshaft started at
+/// 62500, 62504 has a corridor, `Children[4]`, in chunks 62501, 62502 and 62501, 62503, whose
+/// spider spawner the decoration of 62501, 62502 places. That chunk is 2 from the start's, outside
+/// the nine its finishing waits for, so finishing the start's chunk first saves the corridor
+/// without `hps`, and only the late piece the scheduler hands on after brings the save to what
+/// finishing the corridor's chunk first saves. Decorated first, the piece goes out too, for what
+/// holds the start's chunk part-way, and changes nothing in its save. The one-thread generator
+/// keeps the piece in what it finished, and hands it on too. The IO thread puts late pieces in a
+/// chunk's held write and in its save on the disk, full or part-way.
+module test.late_starts
+
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import rig.nbt.{load_language}
+import server.chunk_jobs.{ChunkContext, check_late_starts_patch}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import storage.chunk.{ChunkFormat}
+import worldgen.generator.{GenSetup, Worker}
+import worldgen.pieces.{LateStarts, with_late_pieces}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Generator, Saved, Scheduler, scheduler_for}
+
+const SEED: i64 = 114862964781274189
+const SX: i32 = 62500
+const SZ: i32 = 62504
+const CX: i32 = 62501
+const CZ: i32 = 62502
+const MINESHAFT: str = "minecraft:mineshaft"
+const CORRIDOR: usize = 4
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("late_starts: {msg}")
+    }
+}
+
+fn setup_of(registries: Registries) -> GenSetup {
+    let b = registries.find_builtin(String("block")) ?? panic("no block registry")
+    let f = registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let table = block_states(registries)!
+    let uncarvable = registries.builtin[b].tag_values(String("uncarvable"))
+    return GenSetup { settings: String("minecraft:overworld"), blocks: registries.builtin[b].copy(), fluids: registries.builtin[f].copy(), biomes: registries.synced[bi].copy(), table: table, uncarvable: uncarvable, seed: SEED }
+}
+
+// Finishes the chunk x, z in a world with nothing saved, keeping each chunk's `structures` as its
+// save has it, and the late pieces handed on as it went.
+fn finish_in(s: mut Scheduler, w: mut Worker, x: i32, z: i32, saved: mut Map<i64, Tag>, late: mut List<LateStarts>) {
+    s.want(x, z)
+    while not s.is_finished(x, z) {
+        if let spot = s.next_peek() {
+            let (px, pz) = spot
+            s.peeked_with(px, pz, Saved.Nothing, none)
+            continue
+        }
+        let job = s.next() else panic("scheduler stalled on {x}, {z}")
+        s.take(w.run(job))
+        while let l = s.take_late_starts() {
+            late.push(l)
+        }
+    }
+    while let (fx, fz, _, rest) = s.take_finished() {
+        saved.insert(chunk_key(fx, fz), rest.structures)
+    }
+    while let l = s.take_late_starts() {
+        late.push(l)
+    }
+}
+
+fn corridor(structures: Tag) -> Tag {
+    let Tag.Compound(root) = structures else panic("structures isn't a compound")
+    let Tag.Compound(starts) = root["starts"] else panic("no starts")
+    let Tag.Compound(start) = starts[MINESHAFT] else panic("no mineshaft start")
+    let Tag.List(children) = start["Children"] else panic("no children")
+    return children[CORRIDOR].copy()
+}
+
+fn has_spawner(piece: Tag) -> bool {
+    let Tag.Compound(m) = piece else return false
+    if not m.contains("hps") {
+        return false
+    }
+    return m["hps"].number_bool() == some(true)
+}
+
+// The corridor as the last late piece of the start's chunk handed on has it, if any did.
+fn late_corridor(late: List<LateStarts>) -> Tag? {
+    var found: Tag? = none
+    for l in late {
+        if l.x != SX or l.z != SZ {
+            continue
+        }
+        for p in l.pieces {
+            check(p.id == MINESHAFT, "a late piece of {p.id}")
+            if p.piece == CORRIDOR {
+                found = some(p.tag.copy())
+            }
+        }
+    }
+    return found
+}
+
+fn applied(saved: mut Map<i64, Tag>, late: List<LateStarts>) {
+    for l in late {
+        let k = chunk_key(l.x, l.z)
+        if let held = saved.remove(k) {
+            saved.insert(k, with_late_pieces(held, l.pieces))
+        }
+    }
+}
+
+fn test_scheduler(zip: Data, setup: GenSetup) {
+    var worker = Worker.new(zip.copy(), setup.copy())!
+    let s_key = chunk_key(SX, SZ)
+
+    // The corridor's chunk first: the start's chunk is finished with the spawner placed.
+    var first = scheduler_for(zip.copy(), setup.copy())!
+    var first_saved = Map<i64, Tag>()
+    var first_late = List<LateStarts>()
+    finish_in(mut first, mut worker, CX, CZ, mut first_saved, mut first_late)
+    finish_in(mut first, mut worker, SX, SZ, mut first_saved, mut first_late)
+    check(has_spawner(corridor(first_saved[s_key])), String("the corridor's chunk decorated first didn't place its spawner"))
+    // The piece still goes to what holds the start's chunk part-way, and is in its save already.
+    let held = late_corridor(first_late) ?? panic("late_starts: no late corridor for the start's chunk held part-way")
+    check(has_spawner(held), String("the late corridor of the start's chunk held part-way has no spawner"))
+    let before = first_saved[s_key].copy()
+    applied(mut first_saved, first_late)
+    check(first_saved[s_key].java_equals(before), String("late pieces changed the save of the start's chunk finished after every change to it"))
+
+    // The start's chunk first: its save has no spawner, and the late piece brings it.
+    var late = scheduler_for(zip, setup)!
+    var late_saved = Map<i64, Tag>()
+    var pieces = List<LateStarts>()
+    finish_in(mut late, mut worker, SX, SZ, mut late_saved, mut pieces)
+    check(not has_spawner(corridor(late_saved[s_key])), String("the start's chunk finished first already has the corridor's spawner"))
+    check(late_corridor(pieces) == none, String("a late corridor before the corridor's chunk was decorated"))
+    let made_before = pieces.len()
+    finish_in(mut late, mut worker, CX, CZ, mut late_saved, mut pieces)
+    for i in made_before..pieces.len() {
+        if pieces[i].x == SX and pieces[i].z == SZ {
+            check(not pieces[i].finishing, String("the start's chunk's finishing out after it was taken"))
+        }
+    }
+    let placed = late_corridor(pieces) ?? panic("late_starts: no late piece for the corridor")
+    check(has_spawner(placed), String("the late corridor has no spawner"))
+    check(not has_spawner(corridor(late_saved[s_key])), String("the save took the piece before it was handed on"))
+    applied(mut late_saved, pieces)
+    check(late_saved[s_key].java_equals(first_saved[s_key]), String("the start's chunk's save with its late pieces isn't what finishing the corridor's chunk first saves"))
+}
+
+fn test_generator(zip: own Data, setup: GenSetup, expected: Tag) {
+    var g = Generator.new(zip, setup)!
+    let (_, rest) = g.full(SX, SZ)!
+    check(not has_spawner(corridor(rest.structures)), String("the generator's start's chunk finished first already has the spawner"))
+    var early = List<LateStarts>()
+    while let l = g.take_late_starts() {
+        early.push(l)
+    }
+    check(late_corridor(early) == none, String("the generator handed on a late corridor before the corridor's chunk was decorated"))
+    _ = g.full(CX, CZ)!
+    var after = List<LateStarts>()
+    while let l = g.take_late_starts() {
+        after.push(l)
+    }
+    let placed = late_corridor(after) ?? panic("late_starts: the generator handed on no late corridor for the start's chunk")
+    check(has_spawner(placed), String("the generator's late corridor has no spawner"))
+    let (_, kept) = g.full(SX, SZ)!
+    check(kept.structures.java_equals(expected), String("what the generator keeps of the start's chunk hasn't its late pieces"))
+}
+
+pub fn main() {
+    var logs = List<Entry>()
+    let jar = String("oracle/jars/server-26.4.1.jar")
+    let resources = vanilla_only(vanilla_jar(jar.copy())!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang), mut logs) ?? panic("registries didn't load")
+    let zip = Data.of_zip(vanilla_jar(jar)!)
+    let setup = setup_of(registries)
+    let root = temp_dir()!
+    let region_dir = join(root.copy(), "region")
+    make_dir_all(region_dir.copy())!
+    let net = Net.new()!
+    let ctx = ChunkContext { format: ChunkFormat.new(registries)!, table: setup.table.copy(), min_section: -4, sections: 24, sky_light: true }
+    check_late_starts_patch(region_dir, ctx, net.waker()!)
+    remove_dir_all(root)!
+    test_scheduler(zip.copy(), setup.copy())
+    var worker = Worker.new(zip.copy(), setup.copy())!
+    var s = scheduler_for(zip.copy(), setup.copy())!
+    var saved = Map<i64, Tag>()
+    var late = List<LateStarts>()
+    finish_in(mut s, mut worker, CX, CZ, mut saved, mut late)
+    finish_in(mut s, mut worker, SX, SZ, mut saved, mut late)
+    test_generator(zip, setup, saved[chunk_key(SX, SZ)])
+    println("ok")
+}

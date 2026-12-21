@@ -96,7 +96,7 @@ plugin.wasm
 
 ## 能力
 
-WASM 插件在 `plugin.toml` 中申请能力，并按与原生插件相同的规则获得：申请即授予的能力，加上 `plugins/capabilities.toml` 授予的能力（见 [功能与能力](../../plugins/api/HOST_API.md#features-and-capabilities)）。`trusted-plugins` 中的 ID 会获得它申请的所有能力，`session_op`、`action_audit`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 除外，在 WASM 上与原生相同。
+WASM 插件在 `plugin.toml` 中申请能力，并按与原生插件相同的规则获得：申请即授予的能力，加上 `plugins/capabilities.toml` 授予的能力（见 [功能与能力](../../plugins/api/HOST_API.md#features-and-capabilities)）。`trusted-plugins` 中的 ID 会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 除外，在 WASM 上与原生相同。
 
 ## Wasmtime
 

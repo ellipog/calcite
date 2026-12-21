@@ -1,0 +1,86 @@
+/// The affinity and priority helpers every chunk worker, saver, IO and light thread calls as it
+/// starts (CAL-2542, CAL-2578). They must leave libc open: closing a library has the runtime write
+/// out each live panic trace with frames in it, which is nearly every trace, under the lock a
+/// native plugin call takes as it leaves its heap. After a plugin's panic that held plugin calls
+/// up for seconds, past a storage callback's 2 s backstop on a slow CPU.
+module test.cal_2578
+
+import server.chunk_jobs.{pin_coordinator_pcore, restore_full_affinity, set_bg_worker_priority}
+import std.env.{os}
+import std.panic.{Panic, isolate_owned}
+import std.thread.{Task}
+
+extern "C" {
+    // How many traces the runtime has written out, as Calx's own lazy-trace tests count them.
+    fn cx_trace_symbolize_count() -> u64
+}
+
+fn written_out() -> u64 {
+    return unsafe { cx_trace_symbolize_count() }
+}
+
+fn dive(n: own i64) -> i64 {
+    if n <= 0 {
+        panic("cal_2578 trace")
+    }
+    return dive(n - 1) + 1
+}
+
+// A caught panic, holding a trace the runtime hasn't written out yet.
+fn caught() -> Panic {
+    return match isolate_owned(40, dive) {
+        ok(_) => panic("dive returned"),
+        err(p) => p,
+    }
+}
+
+// Each helper on a thread of its own, as a worker that starts calls them, so the test thread keeps
+// its priority and CPUs.
+struct Starts {}
+
+impl Task for Starts {
+    fn run(own self) {
+        restore_full_affinity()
+        set_bg_worker_priority(5)
+        pin_coordinator_pcore()
+        restore_full_affinity()
+        set_bg_worker_priority(5)
+    }
+}
+
+fn test_worker_starts_leave_live_traces() {
+    // The helpers open libc only on Linux.
+    if os() != "linux" {
+        println("ok test_worker_starts_leave_live_traces")
+        return
+    }
+    var live = List<Panic>()
+    for _ in 0..4 {
+        live.push(caught())
+    }
+    let before = written_out()
+    // Several workers starting at once, the first of them opening libc, then some one at a time.
+    var started = List<Thread>()
+    for _ in 0..4 {
+        started.push(unsafe { Thread.spawn(Starts {}) })
+    }
+    while let t = started.pop() {
+        t.join()
+    }
+    for _ in 0..2 {
+        unsafe { Thread.spawn(Starts {}) }.join()
+    }
+    let after = written_out()
+    assert(after == before, "worker starts wrote out {after - before} live panic traces, so they closed a library")
+    // The traces were live all along: reading them is what writes them out.
+    for p in live {
+        assert(p.trace.contains("cal_2578.dive"), "trace names dive: {p.trace}")
+    }
+    assert(written_out() > after, "reading the held traces wrote none out, so the check above saw no live trace")
+    println("ok test_worker_starts_leave_live_traces")
+}
+
+pub fn main() {
+    test_worker_starts_leave_live_traces()
+    println("ok")
+}

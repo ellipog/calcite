@@ -67,12 +67,19 @@ impl RegionTicks {
         self.owners = owners.copy()
     }
 
+    // Takes out the keys the level's table lost at the last tick nothing drained, before a change.
+    fn settle(mut self) {
+        self.order.settle(none, self.locals, self.chunks, self.slots)
+    }
+
     pub fn add_container(mut self, owners: Owners, chunk: i64, ticks: own ChunkTicks) {
+        self.settle()
         let id = owners.of(self.dim, i32.wrap(chunk), i32.wrap(chunk >> 32))
         self.chunks.insert(chunk, id)
         let i = self.slots[id]
+        let first = ticks.peek()
         self.locals[i].ticks.add_container(chunk, ticks)
-        self.order.track(chunk, self.locals[i].ticks)
+        self.order.added(chunk, first)
     }
 
     pub fn add(mut self, chunk: i64, ticks: own ChunkTicks) {
@@ -127,13 +134,19 @@ impl RegionTicks {
     }
 
     pub fn clear_area(mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
+        self.settle()
         for x in (min.0 >> 4)..=(max.0 >> 4) {
             for z in (min.2 >> 4)..=(max.2 >> 4) {
                 let k = ChunkPos { x: x, z: z }.pack()
                 if let id = self.chunks.get(k) {
                     let i = self.slots[id]
-                    self.locals[i].ticks.clear_area_in_chunk(k, min, max)
-                    self.order.track(k, self.locals[i].ticks)
+                    let (changed, top) = self.locals[i].ticks.clear_owned(k, min, max)
+                    if changed {
+                        match top {
+                            some(t) => self.order.noted(k, t),
+                            none => self.order.forget(k),
+                        }
+                    }
                 }
             }
         }
@@ -146,8 +159,10 @@ impl RegionTicks {
     }
 
     pub fn remove_container(mut self, chunk: i64) -> ChunkTicks? {
-        let id = self.chunks.remove(chunk) else return none
+        self.settle()
+        // `removeContainer` takes the key out whether or not the chunk had ticks, as `LevelTicks` does.
         self.order.forget(chunk)
+        let id = self.chunks.remove(chunk) else return none
         return self.locals[self.slots[id]].ticks.remove_container(chunk)
     }
 
@@ -157,19 +172,30 @@ impl RegionTicks {
     }
 
     pub fn unpack(mut self, chunk: i64, time: i64) {
+        self.settle()
         let id = self.chunks.get(chunk) else return
         let i = self.slots[id]
-        self.locals[i].ticks.unpack(chunk, time)
-        self.order.track(chunk, self.locals[i].ticks)
+        for t in self.locals[i].ticks.unpack_owned(chunk, time) {
+            self.order.noted(chunk, t)
+        }
     }
 
     pub fn schedule(mut self, tick: ScheduledTick) -> bool {
+        self.settle()
         let k = ChunkPos { x: tick.x >> 4, z: tick.z >> 4 }.pack()
         let id = self.chunks.get(k) else return false
         let i = self.slots[id]
-        let loaded = self.locals[i].ticks.schedule(tick)
-        self.order.track(k, self.locals[i].ticks)
-        return loaded
+        let first = self.locals[i].ticks.schedule_first(k, tick) else return false
+        if first {
+            self.order.noted(k, tick)
+        }
+        return true
+    }
+
+    /// The level's table, in its order, for tests.
+    pub fn next_ticks(mut self) -> List<(i64, i64)> {
+        self.settle()
+        return self.order.next_ticks()
     }
 
     /// The owner accompanies each tick in level order, so dispatch can preserve the
@@ -180,6 +206,8 @@ impl RegionTicks {
     }
 
     pub fn due(mut self, time: i64, recheck: bool) -> List<i64> {
+        self.order.settle(some(time), self.locals, self.chunks, self.slots)
+        self.order.asked(time)
         var only: usize? = none
         for i in 0..self.locals.len() {
             if not self.locals[i].needs_prepare(time, recheck) {
@@ -207,11 +235,11 @@ impl RegionTicks {
     }
 
     pub fn collect_due(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(u32, ScheduledTick)> {
-        return self.order.collect(mut self.locals, self.chunks, time, max, ticking)
+        return self.order.collect(mut self.locals, self.chunks, self.slots, time, max, ticking)
     }
 
     pub fn collect_due_with_owner(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(i64, ScheduledTick)> {
-        return self.order.collect_with_owner(mut self.locals, time, max, ticking)
+        return self.order.collect_with_owner(mut self.locals, self.chunks, self.slots, time, max, ticking)
     }
 }
 
@@ -396,6 +424,18 @@ impl TickQueues {
             return region.collect_due_with_owner(time, max, ticking)
         } else if let whole = mut self.whole {
             return whole.collect_fast_with_owner(time, max, ticking)
+        } else {
+            panic("missing tick queues")
+        }
+    }
+
+    /// The level's table, in its order: each chunk and the time last told for it, for tests.
+    pub fn next_ticks(mut self) -> List<(i64, i64)> {
+        if let region = mut self.region {
+            return region.next_ticks()
+        } else if let whole = mut self.whole {
+            whole.settle()
+            return whole.next_ticks()
         } else {
             panic("missing tick queues")
         }
