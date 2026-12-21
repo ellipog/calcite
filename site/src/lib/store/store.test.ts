@@ -584,7 +584,7 @@ test('plugins, mod ports and creators have the same browse tabs without counts',
 	const render = (content: React.ReactNode) => renderToStaticMarkup(createElement(StoreProvider, store, content));
 	for (const tab of ['plugins', 'ports', 'creators'] as const) {
 		const nav = render(createElement(StoreTabs, { current: tab }));
-		const active = tab === 'plugins' ? '/store' : `/store/${tab}`;
+		const active = tab === 'plugins' ? '/plugins' : `/plugins/${tab}`;
 		assert.match(nav, /^<nav class="tabs"/);
 		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="page")(?=[^>]*href="${active}")[^>]*>`));
 		assert.equal(nav.match(/aria-current/g)?.length, 1);
@@ -614,14 +614,19 @@ test('a store page marks the list it is, or the one it belongs to', () => {
 		const { current, inside } = listAt(path);
 		return [current, inside];
 	};
-	assert.deepEqual(at('/store'), ['plugins', false]);
-	assert.deepEqual(at('/store/plugins/teacup'), ['plugins', true]);
-	assert.deepEqual(at('/store/ports'), ['ports', false]);
-	assert.deepEqual(at('/store/ports/teacup'), ['ports', true]);
-	assert.deepEqual(at('/store/creators'), ['creators', false]);
-	assert.deepEqual(at('/store/creators/github/4242'), ['creators', true]);
-	assert.deepEqual(at('/store/studio'), [undefined, false]);
-	assert.deepEqual(at('/store/admin/webhooks'), [undefined, false]);
+	assert.deepEqual(at('/plugins'), ['plugins', false]);
+	assert.deepEqual(at('/plugins/teacup'), ['plugins', true]);
+	assert.deepEqual(at('/plugins/ports'), ['ports', false]);
+	assert.deepEqual(at('/plugins/ports/teacup'), ['ports', true]);
+	assert.deepEqual(at('/plugins/creators'), ['creators', false]);
+	assert.deepEqual(at('/plugins/creators/github/4242'), ['creators', true]);
+	assert.deepEqual(at('/plugins/studio'), [undefined, false]);
+	assert.deepEqual(at('/plugins/studio/new'), [undefined, false]);
+	assert.deepEqual(at('/plugins/admin'), [undefined, false]);
+	assert.deepEqual(at('/plugins/admin/webhooks'), [undefined, false]);
+	// a plugin whose ID only starts like a store page's name is still a plugin
+	assert.deepEqual(at('/plugins/studio-lights'), ['plugins', true]);
+	assert.deepEqual(at('/plugins/portstone'), ['plugins', true]);
 });
 
 test('the Store account menu and Studio link to Admin only for an admin session', () => {
@@ -629,10 +634,10 @@ test('the Store account menu and Studio link to Admin only for an admin session'
 	for (const admin of [false, true]) {
 		const current = { account: { provider: 'github' as const, account_id: '4242' }, admin, form_token: '', expires: 0 };
 		const account = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StoreAccountActions, { current })));
-		const studio = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StudioNav, { current: '/store/studio', admin })));
-		assert.ok(account.includes('href="/store/studio"'));
+		const studio = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StudioNav, { current: '/plugins/studio', admin })));
+		assert.ok(account.includes('href="/plugins/studio"'));
 		assert.equal(account.includes('<details'), admin);
-		for (const html of [account, studio]) assert.equal(html.includes('href="/store/admin"'), admin);
+		for (const html of [account, studio]) assert.equal(html.includes('href="/plugins/admin"'), admin);
 	}
 });
 

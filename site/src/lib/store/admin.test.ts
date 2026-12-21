@@ -16,7 +16,7 @@ import type { Shelf, StoreEvent } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
 test('sign-in carries the localized Studio path', () => {
-	assert.equal(signInTo('/ja/store/studio/performance'), '/api/v1/sign-in?return_to=%2Fja%2Fstore%2Fstudio%2Fperformance');
+	assert.equal(signInTo('/ja/plugins/studio/performance'), '/api/v1/sign-in?return_to=%2Fja%2Fplugins%2Fstudio%2Fperformance');
 });
 
 test('directory requests use the selected page language for error messages', async () => {

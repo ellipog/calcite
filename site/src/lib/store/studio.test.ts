@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { createElement } from 'react';
@@ -15,6 +15,7 @@ import { STORE_NB } from '@/lib/i18n/store-nb';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_SV } from '@/lib/i18n/store-sv';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
+import { read, ROOT } from '@/lib/repo';
 import { change, csv, daily, dailyActivity, dailyRate, dates, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
 import { ApiError } from './admin';
 import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
@@ -50,6 +51,7 @@ import {
 	profileProblems,
 	projectsOf,
 	removeDraft,
+	RESERVED_IDS,
 	runCropSave,
 	saveDraft,
 	saveCrop,
@@ -67,7 +69,7 @@ import {
 	trailerProblem,
 } from './studio';
 import { clock, nextRate, RATES, seekStep } from './player';
-import { studioPath } from './config';
+import { STORE_BASE, studioPath } from './config';
 import { CATEGORIES } from './listing';
 
 const realFetch = globalThis.fetch;
@@ -356,6 +358,21 @@ test('projects with the same name are told apart by their IDs', () => {
 	assert.equal(labelOf('gone', projects), 'gone');
 });
 
+test('no plugin ID can be the name of a store page', () => {
+	const pages = readdirSync(join(ROOT, 'site/src/app/[locale]', STORE_BASE), { withFileTypes: true }).flatMap((e) => {
+		if (e.isDirectory()) return e.name.startsWith('[') ? [] : [e.name];
+		// a file Next serves at its own name, such as opengraph-image.tsx
+		const name = e.name.replace(/\.tsx?$/, '');
+		return name === e.name || ['page', 'layout', 'loading', 'error', 'not-found', 'template', 'default'].includes(name) ? [] : [name];
+	});
+	assert.deepEqual(pages.sort(), ['admin', 'creators', 'opengraph-image', 'ports', 'studio']);
+	for (const name of pages) assert.ok(RESERVED_IDS.has(name), name);
+	// the directory refuses the same IDs
+	const rule = /fn reserved_directory_id[^}]*\}/.exec(read('src/plugin/directory_listing.calx'))?.[0] ?? '';
+	const refused = [...rule.matchAll(/id == "([^"]+)"/g)].map((m) => m[1]);
+	assert.deepEqual([...refused, 'minecraft', 'calcite'].sort(), [...RESERVED_IDS].sort());
+});
+
 test('a draft is checked as the directory checks its table', () => {
 	const cats = ['utility'];
 	assert.deepEqual(draftProblems(draft(), cats), []);
@@ -364,6 +381,9 @@ test('a draft is checked as the directory checks its table', () => {
 		['id', 'name', 'category', 'summary', 'calcite'],
 	);
 	assert.deepEqual(draftProblems(draft({ id: '1teacup' }), cats), [{ field: 'id', kind: 'format' }]);
+	for (const id of ['minecraft', 'calcite', 'admin', 'creators', 'opengraph-image', 'plugins', 'ports', 'studio']) {
+		assert.deepEqual(draftProblems(draft({ id }), cats), [{ field: 'id', kind: 'format' }], id);
+	}
 	assert.deepEqual(draftProblems(draft(), cats, ['teacup']), [{ field: 'id', kind: 'taken' }]);
 	assert.deepEqual(draftProblems(draft({ summary: 'x'.repeat(257) }), cats), [{ field: 'summary', kind: 'long', max: 256 }]);
 	assert.deepEqual(draftProblems(draft({ summary: '字'.repeat(256) }), cats), [], 'characters, not bytes');
@@ -458,8 +478,8 @@ test('CSV cells are quoted and never formulas', () => {
 });
 
 test('a project page keeps its ID in the query', () => {
-	assert.equal(studioPath('tea cup'), '/store/studio/project?id=tea%20cup');
-	assert.equal(studioPath('teacup', 'media'), '/store/studio/project?id=teacup&tab=media');
+	assert.equal(studioPath('tea cup'), '/plugins/studio/project?id=tea%20cup');
+	assert.equal(studioPath('teacup', 'media'), '/plugins/studio/project?id=teacup&tab=media');
 });
 
 test('every dictionary has the creator pages in full', () => {

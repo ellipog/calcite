@@ -17,7 +17,7 @@ import { JsonLd, trail } from '@/lib/ld';
 import { inline, plain } from '@/lib/markdown';
 import { meta } from '@/lib/meta';
 import { localizedPath, phases, pluginGuides, readLocalized, samples, section } from '@/lib/repo';
-import { PLUGIN_DOCS, SITE } from '@/lib/site';
+import { PLUGIN_DOCS, PLUGIN_STORE, SITE } from '@/lib/site';
 import { STUDIO } from '@/lib/store/config';
 
 const API = 'plugins/api/HOST_API.md', SAMPLES = 'plugins/samples/README.md';
@@ -102,6 +102,10 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 				<h1 className="font-display text-[clamp(40px,6vw,68px)] leading-[0.92] font-extrabold tracking-title text-balance">{pl.title}</h1>
 				<p className="mt-5 mb-8 max-w-[60ch] text-lg leading-normal md:text-xl">{pl.lead}</p>
 				<div className="mb-10 flex flex-wrap gap-x-6 gap-y-3">
+					{/* /plugins used to redirect here for good, and a browser that kept that still lands on this page. */}
+					<Link href={localePath(locale, PLUGIN_STORE)} className="link">
+						{getStoreDict(locale).meta.title} →
+					</Link>
 					{first && (
 						<Link href={localePath(locale, `/docs/${first.slug}`)} className="link">
 							{first.title} →

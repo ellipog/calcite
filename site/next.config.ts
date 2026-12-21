@@ -1,7 +1,13 @@
 import type { NextConfig } from 'next';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 import { LOCALES, localePath } from './src/lib/i18n/config';
-import { PLUGIN_DOCS } from './src/lib/site';
+
+const storeRedirects = (fromBase: string, toBase: string) => [
+	{ source: fromBase, destination: toBase, permanent: true },
+	{ source: `${fromBase}/plugins`, destination: toBase, permanent: true },
+	{ source: `${fromBase}/plugins/:path+`, destination: `${toBase}/:path+`, permanent: true },
+	{ source: `${fromBase}/:path+`, destination: `${toBase}/:path+`, permanent: true },
+];
 
 // The brand guide and the component sheet are internal: their files end in .internal.tsx, and
 // that's only a page extension under `next dev`, or in a build made with CALCITE_INTERNAL=1. A
@@ -47,8 +53,14 @@ export default function config(phase: string): NextConfig {
 		async redirects() {
 			return [
 				{ source: '/roadmap', destination: '/', permanent: true },
-				{ source: '/en/plugins', destination: PLUGIN_DOCS, permanent: true },
-				...LOCALES.map((locale) => ({ source: localePath(locale, '/plugins'), destination: localePath(locale, PLUGIN_DOCS), permanent: true })),
+				...storeRedirects('/en/store', '/plugins'),
+				...LOCALES.flatMap((locale) => storeRedirects(localePath(locale, '/store'), localePath(locale, '/plugins'))),
+				{ source: '/en/plugins/plugins', destination: '/plugins', permanent: true },
+				{ source: '/en/plugins/plugins/:path+', destination: '/plugins/:path+', permanent: true },
+				...LOCALES.flatMap((locale) => [
+					{ source: localePath(locale, '/plugins/plugins'), destination: localePath(locale, '/plugins'), permanent: true },
+					{ source: localePath(locale, '/plugins/plugins/:path+'), destination: localePath(locale, '/plugins/:path+'), permanent: true },
+				]),
 				{ source: '/discord', destination: 'https://discord.gg/NcmFHKeacQ', permanent: false },
 			];
 		},

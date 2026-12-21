@@ -27,13 +27,13 @@ export const SITE = {
 export const NAV = [
 	{ href: '/docs', label: 'Docs' },
 	{ href: '/benchmarks', label: 'Benchmarks' },
-	{ href: '/store', label: 'Plugins' },
+	{ href: '/plugins', label: 'Plugins' },
 	{ href: '/profile', label: 'Profiler' },
 	{ href: '/download', label: 'Download' },
 ] as const;
 
 export const PLUGIN_DOCS = '/docs/plugins';
-export const PLUGIN_STORE = '/store';
+export const PLUGIN_STORE = '/plugins';
 
 /** Minecraft's usage guidelines ask for this on anything made for the game that isn't Mojang's. */
 export const NOT_MOJANG = 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.';

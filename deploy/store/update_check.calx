@@ -86,12 +86,12 @@ fn env_file(branch: str) -> String {
     return "STORE_MODE=shared\nSTORE_SITE_HOST=calcite.example.invalid\nSTORE_DOWNLOAD_HOST=plugins.example.invalid\nSTORE_MEDIA_HOST=media.example.net\nSTORE_TLS=public\nSTORE_BUILD=public\nSTORE_PRIVATE=0\nSTORE_BACKUP_RECIPIENT=age1test\nSTORE_BACKUP_TARGET=backup:calcite-store/test\nSTORE_MIN_DISK_MIB=1\nSTORE_DEPLOY_BRANCH={branch}\n"
 }
 
-fn op(l: Lab, name: str, status: str, tags: String, docker_root: String) -> Run {
+fn op(l: Lab, name: str, status: str, tags: String, docker_root: String, gate: str = "200") -> Run {
     let log = "{l.root}/calls.log"
     put(log.copy(), String())
     var c = Command.new(String("unshare")).args([String("-r"), "{l.root}/calcite-store", "{l.root}/src", state(l.copy()), String(name)])
     c = c.env(String("PATH"), "{l.root}/fakebin:/usr/bin:/bin").env(String("FAKE_LOG"), log.copy()).env(String("FAKE_STATUS"), String(status))
-    c = c.env(String("FAKE_TAGS"), tags).env(String("FAKE_DOCKER_ROOT"), docker_root)
+    c = c.env(String("FAKE_TAGS"), tags).env(String("FAKE_DOCKER_ROOT"), docker_root).env(String("FAKE_GATE"), String(gate))
     let out = match c.output() { ok(o) => o, err(e) => panic("run {name}: {e}") }
     return Run { code: out.status.code ?? -1, text: "{out.text()}{out.error_text()}".trim().copy(), log: text_of(log) }
 }
@@ -284,6 +284,22 @@ pub fn main() {
     r = update(l.copy(), "200", String())
     let backed = r.code == 0 and head(l.copy()) == directory and text_of("{s}/active-revision") == "{directory}-public" and r.log.contains("stop directory") and r.log.contains("age -r age1test")
     check(mut t, backed, "a directory change backs up first; a stamp from the future doesn't block", r)
+
+    pause()
+    put("{s}/.env", "{env_file("main").replace("STORE_PRIVATE=0", "STORE_PRIVATE=1")}STORE_LEGACY_SITE_HOST=old.example.invalid\n")
+    put("{s}/directory/config/secrets/staging-auth", String("staging $2a$04$abc\n"))
+    r = op(l.copy(), "deploy", "200", String(), String("/"), gate: "308")
+    let refused = r.code == 1 and r.text.contains("/plugins answers HTTP 308 without the staging password") and not r.log.contains(" up -d")
+    check(mut t, refused and text_of(caddy.copy()).contains("(plugins|store)"), "a private deploy renders the gate, then stops before the new pages start without it", r)
+
+    pause()
+    r = op(l.copy(), "deploy", "200", String(), String("/"), gate: "401")
+    check(mut t, r.code == 0 and r.log.contains(" up -d"), "a private deploy goes ahead once the gate asks for the password", r)
+
+    r = op(l.copy(), "health", "200", String(), String("/"), gate: "401")
+    let private_health = r.code == 0 and r.text.contains("Store healthy")
+    r = op(l.copy(), "health", "200", String(), String("/"), gate: "200")
+    check(mut t, private_health and r.code == 1 and r.text.contains("without the staging password"), "health fails when a private Store is served without the password", r)
 
     if t.failures != 0 {
         println("{t.failures} failed, {t.passes} passed; kept {root}")
