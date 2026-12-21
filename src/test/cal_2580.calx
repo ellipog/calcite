@@ -1,0 +1,798 @@
+/// Checks `RandomTicks.block_idle`, `RandomTicks.checks_idle`, and `lava_idle` (CAL-2580):
+/// for every block kind `checks_idle` accepts, whenever `block_idle` returns true for a seed,
+/// running `Level.random_tick` from the same seed leaves blocks in the surrounding box, drops,
+/// heard events (level events, sounds, particles, block events), scheduled ticks, push-ups, and
+/// a nearby sculk sensor unchanged.
+module test.cal_2580
+
+import nbt.tag.{Tag as NbtTag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
+import server.level.{Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL, UPDATE_KNOWN_SHAPE, UPDATE_SKIP_ON_PLACE}
+import world.pos.{ChunkPos}
+import world.random_ticks.{RandomTicks, TickPlace, lava_idle}
+import world.vibrations.{Carried}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+const QUIET: i32 = UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE
+
+const TEST_X: i32 = 8
+const TEST_Y: i32 = -40
+const TEST_Z: i32 = 8
+const SENSOR_X: i32 = 14
+const SENSOR_Y: i32 = -40
+const SENSOR_Z: i32 = 8
+
+const MODE_BOTH: i32 = 0
+const MODE_ALWAYS_IDLE: i32 = 1
+const MODE_NEVER_IDLE: i32 = 2
+
+const CASE_LAVA_IDLE: i32 = 1
+const CASE_LAVA_ACTIVE: i32 = 2
+const CASE_SNOW_DARK: i32 = 3
+const CASE_SNOW_LIT: i32 = 4
+const CASE_ICE_DARK: i32 = 5
+const CASE_ICE_LIT: i32 = 6
+const CASE_CANE_AIR: i32 = 7
+const CASE_CANE_BLOCKED: i32 = 8
+const CASE_CANE_THREE: i32 = 9
+const CASE_CACTUS_RIPE_THREE: i32 = 10
+const CASE_CACTUS_YOUNG: i32 = 11
+const CASE_WHEAT_ZERO: i32 = 12
+const CASE_WHEAT_SEVEN: i32 = 13
+const CASE_BEETROOTS_ZERO: i32 = 14
+const CASE_PUMPKIN_STEM_ZERO: i32 = 15
+const CASE_PITCHER_ZERO: i32 = 16
+const CASE_OAK_SAPLING: i32 = 17
+const CASE_PROPAGULE_STANDING: i32 = 18
+const CASE_PROPAGULE_HANGING_FOUR: i32 = 19
+const CASE_PROPAGULE_HANGING_ZERO: i32 = 20
+const CASE_FARMLAND_WET: i32 = 21
+const CASE_FARMLAND_DRY: i32 = 22
+const CASE_BUDDING_AMETHYST: i32 = 23
+const CASE_BROWN_MUSHROOM: i32 = 24
+const CASE_KELP: i32 = 25
+const CASE_WEEPING_VINES: i32 = 26
+const CASE_VINE_SPREAD_ON: i32 = 27
+const CASE_VINE_SPREAD_OFF: i32 = 28
+const CASE_BAMBOO: i32 = 29
+const CASE_BAMBOO_SAPLING: i32 = 30
+const CASE_BERRY_BUSH: i32 = 31
+const CASE_NETHER_WART: i32 = 32
+const CASE_COCOA: i32 = 33
+const CASE_COPPER_BLOCK: i32 = 34
+const CASE_COPPER_DOOR_LOWER: i32 = 35
+const CASE_COPPER_DOOR_UPPER: i32 = 36
+const CASE_DRIPSTONE_TOP: i32 = 37
+const CASE_DRIPSTONE_NON_TOP: i32 = 38
+const CASE_SULFUR_SPIKE_TOP: i32 = 39
+const CASE_SULFUR_SPIKE_NON_TOP: i32 = 40
+const CASE_CACTUS_YOUNG_THREE: i32 = 41
+const CASE_CACTUS_RIPE_ALONE: i32 = 42
+const CASE_BEETROOTS_RIPE: i32 = 43
+const CASE_NETHER_WART_RIPE: i32 = 44
+const CASE_COCOA_RIPE: i32 = 45
+const CASE_BERRY_BUSH_RIPE: i32 = 46
+const CASE_KELP_RIPE: i32 = 47
+const CASE_BAMBOO_GROWN: i32 = 48
+
+fn check_bool(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn motion_table() -> BlockStates {
+    var motion = List<i32>()
+    let entries = builtin_entries(5)
+    for name in ["stone", "grass_block", "dirt", "bedrock", "ice", "cauldron", "water_cauldron", "powder_snow_cauldron"] {
+        var found = false
+        for i in 0..entries.len() {
+            if full(entries[i].copy()).path == String(name) {
+                motion.push(i32.wrap(i))
+                found = true
+            }
+        }
+        if not found {
+            panic("no block {name}")
+        }
+    }
+    return BlockStates.new(motion.copy(), motion, 1)
+}
+
+fn make_context(table: BlockStates) -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn block_ids(plain: Facts, names: List<str>) -> List<i32> {
+    var out = List<i32>()
+    for name in names {
+        out.push(i32.wrap(plain.block(named(plain, name))))
+    }
+    return out
+}
+
+fn make_facts() -> Facts {
+    let plain = match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+    var blocks = registry(5, "block")
+    blocks.tags.push(Tag { name: full("washed_away_by_fluids"), values: block_ids(plain, ["air", "cave_air", "void_air", "water", "lava", "poppy"]) })
+    blocks.tags.push(Tag { name: full("snow"), values: block_ids(plain, ["snow", "snow_block", "powder_snow"]) })
+    blocks.tags.push(Tag { name: full("enables_bubble_column_drag_down"), values: block_ids(plain, ["magma_block"]) })
+    blocks.tags.push(Tag { name: full("enables_bubble_column_push_up"), values: block_ids(plain, ["soul_sand"]) })
+    blocks.tags.push(Tag { name: full("nether_portal_frame"), values: block_ids(plain, ["obsidian"]) })
+    blocks.tags.push(Tag { name: full("supports_crops"), values: block_ids(plain, ["farmland"]) })
+    blocks.tags.push(Tag { name: full("supports_vegetation"), values: block_ids(plain, ["grass_block", "dirt"]) })
+    blocks.tags.push(Tag { name: full("prevents_nearby_leaf_decay"), values: block_ids(plain, ["oak_log"]) })
+    blocks.tags.push(Tag { name: full("fire"), values: block_ids(plain, ["fire", "soul_fire"]) })
+    blocks.tags.push(Tag { name: full("infiniburn_overworld"), values: block_ids(plain, ["netherrack"]) })
+    blocks.tags.push(Tag { name: full("speleothems"), values: block_ids(plain, ["pointed_dripstone", "sulfur_spike"]) })
+    blocks.tags.push(Tag { name: full("grows_crops"), values: block_ids(plain, ["farmland"]) })
+    blocks.tags.push(Tag { name: full("maintains_farmland"), values: block_ids(plain, ["wheat", "carrots", "potatoes", "beetroots", "melon_stem", "pumpkin_stem", "attached_melon_stem", "attached_pumpkin_stem", "torchflower_crop", "pitcher_crop"]) })
+    blocks.tags.push(Tag { name: full("supports_pumpkin_stem_fruit"), values: block_ids(plain, ["grass_block", "dirt", "farmland", "podzol", "coarse_dirt"]) })
+    blocks.tags.push(Tag { name: full("supports_melon_stem_fruit"), values: block_ids(plain, ["grass_block", "dirt", "farmland", "podzol", "coarse_dirt"]) })
+    blocks.tags.push(Tag { name: full("overrides_mushroom_light_requirement"), values: block_ids(plain, ["mycelium", "podzol"]) })
+    blocks.tags.push(Tag { name: full("sand"), values: block_ids(plain, ["sand", "red_sand"]) })
+    var fluids = registry(2, "fluid")
+    fluids.tags.push(Tag { name: full("water"), values: [1] })
+    fluids.tags.push(Tag { name: full("lava"), values: [2] })
+    fluids.tags.push(Tag { name: full("bubble_column_can_occupy"), values: [1] })
+    fluids.tags.push(Tag { name: full("swimmable"), values: [1] })
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn with_prop(f: Facts, state: u32, prop: str, value: str) -> u32 {
+    return match f.with_name(state, String(prop), String(value)) {
+        ok(s) => s,
+        err(_) => panic("state {state} has no {prop}={value}"),
+    }
+}
+
+fn with_int(f: Facts, state: u32, prop: str, value: i32) -> u32 {
+    return match f.with_int(state, String(prop), value) {
+        ok(s) => s,
+        err(_) => panic("state {state} has no {prop}={value}"),
+    }
+}
+
+fn with_bool(f: Facts, state: u32, prop: str, value: bool) -> u32 {
+    return match f.with_bool(state, String(prop), value) {
+        ok(s) => s,
+        err(_) => panic("state {state} has no {prop}={value}"),
+    }
+}
+
+fn event_tagged(level: mut Level) {
+    let vibrating: List<str> = ["block_attach", "block_change", "block_close", "block_destroy", "block_detach", "block_open", "block_place", "block_activate", "block_deactivate", "bounce", "container_close", "container_open", "drink", "eat", "elytra_glide", "entity_damage", "entity_die", "entity_dismount", "entity_interact", "entity_mount", "entity_place", "entity_action", "equip", "explode", "fluid_pickup", "fluid_place", "hit_ground", "instrument_play", "item_interact_finish", "lightning_strike", "note_block_play", "prime_fuse", "projectile_land", "projectile_shoot", "shear", "splash", "step", "swim", "teleport", "unequip", "resonate_1", "resonate_2", "resonate_3", "resonate_4", "resonate_5", "resonate_6", "resonate_7", "resonate_8", "resonate_9", "resonate_10", "resonate_11", "resonate_12", "resonate_13", "resonate_14", "resonate_15", "flap"]
+    let sneaking: List<str> = ["hit_ground", "projectile_shoot", "step", "swim", "item_interact_start", "item_interact_finish"]
+    let shrieker: List<str> = ["sculk_sensor_tendrils_clicking"]
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        if names[i] == "game_event" {
+            for (tag, values) in [("vibrations", vibrating.copy()), ("shrieker_can_listen", shrieker.copy()), ("ignore_vibrations_sneaking", sneaking.copy())] {
+                var ids = List<i32>()
+                for v in values {
+                    ids.push(r.id(full(String(v))) ?? panic("no game event {v}"))
+                }
+                r.tags.push(Tag { name: full(String(tag)), values: ids })
+            }
+        }
+        builtin.push(r)
+    }
+    level.shared_items = some(Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin }))))
+}
+
+fn flat_chunk(table: BlockStates) -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, table)
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn build_saved_precip_chunk(f: Facts, table: BlockStates) -> SavedChunk {
+    var base = flat_chunk(table).chunk.copy()
+    _ = base.set_block(table, 2, -61, 2, f.ids.water_state)
+    _ = base.set_block(table, 12, -60, 12, named(f, "cauldron"))
+    return SavedChunk { chunk: base.into_shared(), sources: none, sky: [], block: [], lighted: true, whole: true }
+}
+
+fn make_precip_level(f: Facts, table: BlockStates, seed: i64) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk(table))
+    level.open(none, make_context(table), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    let saved_pos = ChunkPos { x: 0, z: 1 }
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            let p = ChunkPos { x: x, z: z }
+            if p == saved_pos {
+                check_bool(level.read_chunk(p, [], Loaded.Saved(build_saved_precip_chunk(f, table)), []), "saved chunk wasn't asked for")
+            } else {
+                check_bool(level.read_chunk(p, [], Loaded.Generate, []), "spawn chunk wasn't asked for")
+            }
+        }
+    }
+    check_bool(level.full_around(spawn, SPAWN_RADIUS), "spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    event_tagged(mut level)
+    check_bool(level.set_block(2, -61, 2, f.ids.water_state, QUIET), "live water")
+    for x in 6..9 {
+        for z in 6..9 {
+            check_bool(level.set_block(x, -61, z, f.ids.water_state, QUIET), "live pool")
+        }
+    }
+    check_bool(level.set_block(12, -60, 12, named(f, "cauldron"), QUIET), "live cauldron 1")
+    check_bool(level.set_block(14, -60, 12, named(f, "water_cauldron"), QUIET), "live water cauldron")
+    check_bool(level.set_block(12, -60, 15, named(f, "sculk_sensor"), UPDATE_ALL), "live sensor")
+    var rng = level.lend_random()
+    rng.set_seed(seed)
+    level.give_back_random(rng)
+    return level
+}
+
+fn vibration(level: Level, x: i32, y: i32, z: i32) -> String {
+    let NbtTag.Compound(tags) = level.block_entity_tag(x, y, z) ?? NbtTag.End else return String("-")
+    if not tags.contains("listener") {
+        return String("-")
+    }
+    let carried = Carried.from_tag(tags["listener"].copy())
+    var taken = carried.selector.chosen
+    if carried.current != none {
+        taken = carried.current
+    }
+    let v = taken else return String("-")
+    return if v.source == none { "{v.event} by nothing" } else { "{v.event} by something" }
+}
+
+fn reset_sensor(f: Facts, level: mut Level) {
+    if level.spawn_state(SENSOR_X, SENSOR_Y, SENSOR_Z) != AIR_STATE {
+        _ = level.set_block(SENSOR_X, SENSOR_Y, SENSOR_Z, AIR_STATE, QUIET)
+    }
+    check_bool(level.set_block(SENSOR_X, SENSOR_Y, SENSOR_Z, named(f, "sculk_sensor"), UPDATE_ALL), "place sensor")
+    _ = level.take_heard()
+    _ = level.take_block_ticks()
+    _ = level.take_fluid_ticks()
+    _ = level.take_pushes()
+    let v = vibration(level, SENSOR_X, SENSOR_Y, SENSOR_Z)
+    if v != "-" {
+        panic("sensor not clean after reset: {v}")
+    }
+}
+
+fn set_level_seed(level: mut Level, seed: i64) {
+    var rng = level.lend_random()
+    rng.set_seed(seed)
+    level.give_back_random(rng)
+}
+
+fn drain_outputs(level: mut Level) {
+    _ = level.take_heard()
+    _ = level.take_dropped()
+    _ = level.take_block_ticks()
+    _ = level.take_fluid_ticks()
+    _ = level.take_pushes()
+}
+
+fn clear_region(level: mut Level, radius: i32) {
+    for dx in -radius..=radius {
+        for dy in -radius..=radius {
+            for dz in -radius..=radius {
+                let bx = TEST_X + dx
+                let by = TEST_Y + dy
+                let bz = TEST_Z + dz
+                if level.spawn_state(bx, by, bz) != AIR_STATE {
+                    _ = level.set_block(bx, by, bz, AIR_STATE, QUIET)
+                }
+            }
+        }
+    }
+}
+
+fn snapshot_box(level: Level, radius: i32) -> List<u32> {
+    var out = List<u32>()
+    for dx in -radius..=radius {
+        for dy in -radius..=radius {
+            for dz in -radius..=radius {
+                out.push(level.spawn_state(TEST_X + dx, TEST_Y + dy, TEST_Z + dz))
+            }
+        }
+    }
+    return out
+}
+
+fn restore_box(level: mut Level, radius: i32, base: List<u32>, current: List<u32>) -> bool {
+    var changed = false
+    var i: usize = 0
+    for dx in -radius..=radius {
+        for dy in -radius..=radius {
+            for dz in -radius..=radius {
+                if current[i] != base[i] {
+                    _ = level.set_block(TEST_X + dx, TEST_Y + dy, TEST_Z + dz, base[i], QUIET)
+                    changed = true
+                }
+                i += 1
+            }
+        }
+    }
+    return changed
+}
+
+fn assert_box_same(f: Facts, label: str, seed: i64, radius: i32, base: List<u32>, after: List<u32>) {
+    var i: usize = 0
+    for dx in -radius..=radius {
+        for dy in -radius..=radius {
+            for dz in -radius..=radius {
+                if after[i] != base[i] {
+                    let bname = f.codec.blocks.name(f.block(base[i]))
+                    let aname = f.codec.blocks.name(f.block(after[i]))
+                    panic("{label} seed {seed}: idle tick changed ({TEST_X + dx},{TEST_Y + dy},{TEST_Z + dz}) from {bname}({base[i]}) to {aname}({after[i]})")
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+fn setup_case(f: Facts, level: mut Level, case_id: i32) -> u32 {
+    level.place = TickPlace {}
+    level.spread_vines = true
+    let x = TEST_X
+    let y = TEST_Y
+    let z = TEST_Z
+
+    if case_id == CASE_LAVA_IDLE {
+        let lava = named(f, "lava")
+        check_bool(level.set_block(x, y, z, lava, QUIET), "set lava")
+        check_bool(level.set_block(x + 1, y, z, named(f, "oak_planks"), QUIET), "set planks")
+        return lava
+    } else if case_id == CASE_LAVA_ACTIVE {
+        let lava = named(f, "lava")
+        check_bool(level.set_block(x, y, z, lava, QUIET), "set lava")
+        check_bool(level.set_block(x + 1, y, z, named(f, "oak_planks"), QUIET), "set planks")
+        level.place.unspectating = [(f64(x), f64(y), f64(z))]
+        return lava
+    } else if case_id == CASE_SNOW_DARK {
+        let snow = named(f, "snow")
+        check_bool(level.set_block(x, y, z, snow, QUIET), "set snow")
+        return snow
+    } else if case_id == CASE_SNOW_LIT {
+        let snow = named(f, "snow")
+        check_bool(level.set_block(x, y, z, snow, QUIET), "set snow")
+        check_bool(level.set_block(x + 1, y, z, named(f, "glowstone"), UPDATE_ALL), "set glowstone")
+        return snow
+    } else if case_id == CASE_ICE_DARK {
+        let ice = named(f, "ice")
+        check_bool(level.set_block(x, y, z, ice, QUIET), "set ice")
+        return ice
+    } else if case_id == CASE_ICE_LIT {
+        let ice = named(f, "ice")
+        check_bool(level.set_block(x, y, z, ice, QUIET), "set ice")
+        check_bool(level.set_block(x + 1, y, z, named(f, "glowstone"), UPDATE_ALL), "set glowstone")
+        return ice
+    } else if case_id == CASE_CANE_AIR {
+        let cane = named(f, "sugar_cane")
+        check_bool(level.set_block(x, y, z, cane, QUIET), "set cane")
+        return cane
+    } else if case_id == CASE_CANE_BLOCKED {
+        let cane = named(f, "sugar_cane")
+        check_bool(level.set_block(x, y, z, cane, QUIET), "set cane")
+        check_bool(level.set_block(x, y + 1, z, named(f, "stone"), QUIET), "set stone above cane")
+        return cane
+    } else if case_id == CASE_CANE_THREE {
+        let cane = named(f, "sugar_cane")
+        check_bool(level.set_block(x, y - 2, z, cane, QUIET), "set cane bottom")
+        check_bool(level.set_block(x, y - 1, z, cane, QUIET), "set cane mid")
+        check_bool(level.set_block(x, y, z, cane, QUIET), "set cane top")
+        return cane
+    } else if case_id == CASE_CACTUS_RIPE_THREE {
+        let cactus = named(f, "cactus")
+        let ripe = with_int(f, cactus, "age", 15)
+        check_bool(level.set_block(x, y - 2, z, cactus, QUIET), "set cactus bottom")
+        check_bool(level.set_block(x, y - 1, z, cactus, QUIET), "set cactus mid")
+        check_bool(level.set_block(x, y, z, ripe, QUIET), "set cactus top")
+        return ripe
+    } else if case_id == CASE_CACTUS_RIPE_ALONE {
+        let ripe = with_int(f, named(f, "cactus"), "age", 15)
+        check_bool(level.set_block(x, y, z, ripe, QUIET), "set ripe cactus")
+        return ripe
+    } else if case_id == CASE_BEETROOTS_RIPE {
+        let beet = with_int(f, named(f, "beetroots"), "age", 3)
+        check_bool(level.set_block(x, y - 1, z, with_int(f, named(f, "farmland"), "moisture", 7), QUIET), "set farmland")
+        check_bool(level.set_block(x, y, z, beet, QUIET), "set ripe beetroots")
+        return beet
+    } else if case_id == CASE_NETHER_WART_RIPE {
+        let wart = with_int(f, named(f, "nether_wart"), "age", 3)
+        check_bool(level.set_block(x, y, z, wart, QUIET), "set ripe nether wart")
+        return wart
+    } else if case_id == CASE_COCOA_RIPE {
+        let cocoa = with_int(f, named(f, "cocoa"), "age", 2)
+        check_bool(level.set_block(x, y, z, cocoa, QUIET), "set ripe cocoa")
+        return cocoa
+    } else if case_id == CASE_BERRY_BUSH_RIPE {
+        let bush = with_int(f, named(f, "sweet_berry_bush"), "age", 3)
+        check_bool(level.set_block(x, y, z, bush, QUIET), "set ripe berry bush")
+        return bush
+    } else if case_id == CASE_KELP_RIPE {
+        let kelp = with_int(f, named(f, "kelp"), "age", 25)
+        check_bool(level.set_block(x, y + 1, z, f.ids.water_state, QUIET), "set water above kelp")
+        check_bool(level.set_block(x, y, z, kelp, QUIET), "set ripe kelp")
+        return kelp
+    } else if case_id == CASE_BAMBOO_GROWN {
+        let bamboo = with_int(f, named(f, "bamboo"), "stage", 1)
+        check_bool(level.set_block(x, y, z, bamboo, QUIET), "set grown bamboo")
+        return bamboo
+    } else if case_id == CASE_CACTUS_YOUNG_THREE {
+        let cactus = with_int(f, named(f, "cactus"), "age", 0)
+        check_bool(level.set_block(x, y - 2, z, cactus, QUIET), "set cactus bottom")
+        check_bool(level.set_block(x, y - 1, z, cactus, QUIET), "set cactus mid")
+        check_bool(level.set_block(x, y, z, cactus, QUIET), "set cactus top")
+        return cactus
+    } else if case_id == CASE_CACTUS_YOUNG {
+        let cactus = with_int(f, named(f, "cactus"), "age", 0)
+        check_bool(level.set_block(x, y, z, cactus, QUIET), "set cactus")
+        return cactus
+    } else if case_id == CASE_WHEAT_ZERO {
+        let wheat = with_int(f, named(f, "wheat"), "age", 0)
+        let wet = with_int(f, named(f, "farmland"), "moisture", 7)
+        check_bool(level.set_block(x, y - 1, z, wet, QUIET), "set farmland")
+        check_bool(level.set_block(x, y, z, wheat, QUIET), "set wheat")
+        return wheat
+    } else if case_id == CASE_WHEAT_SEVEN {
+        let wheat = with_int(f, named(f, "wheat"), "age", 7)
+        let wet = with_int(f, named(f, "farmland"), "moisture", 7)
+        check_bool(level.set_block(x, y - 1, z, wet, QUIET), "set farmland")
+        check_bool(level.set_block(x, y, z, wheat, QUIET), "set wheat")
+        return wheat
+    } else if case_id == CASE_BEETROOTS_ZERO {
+        let beet = with_int(f, named(f, "beetroots"), "age", 0)
+        let wet = with_int(f, named(f, "farmland"), "moisture", 7)
+        check_bool(level.set_block(x, y - 1, z, wet, QUIET), "set farmland")
+        check_bool(level.set_block(x, y, z, beet, QUIET), "set beetroots")
+        return beet
+    } else if case_id == CASE_PUMPKIN_STEM_ZERO {
+        let stem = with_int(f, named(f, "pumpkin_stem"), "age", 0)
+        let wet = with_int(f, named(f, "farmland"), "moisture", 7)
+        check_bool(level.set_block(x, y - 1, z, wet, QUIET), "set farmland")
+        check_bool(level.set_block(x, y, z, stem, QUIET), "set stem")
+        return stem
+    } else if case_id == CASE_PITCHER_ZERO {
+        let pitcher = with_prop(f, with_int(f, named(f, "pitcher_crop"), "age", 0), "half", "lower")
+        let wet = with_int(f, named(f, "farmland"), "moisture", 7)
+        check_bool(level.set_block(x, y - 1, z, wet, QUIET), "set farmland")
+        check_bool(level.set_block(x, y, z, pitcher, QUIET), "set pitcher")
+        return pitcher
+    } else if case_id == CASE_OAK_SAPLING {
+        let sapling = with_int(f, named(f, "oak_sapling"), "stage", 0)
+        check_bool(level.set_block(x, y - 1, z, named(f, "dirt"), QUIET), "set dirt")
+        check_bool(level.set_block(x, y, z, sapling, QUIET), "set oak sapling")
+        return sapling
+    } else if case_id == CASE_PROPAGULE_STANDING {
+        let prop = with_int(f, with_bool(f, named(f, "mangrove_propagule"), "hanging", false), "stage", 0)
+        check_bool(level.set_block(x, y - 1, z, named(f, "dirt"), QUIET), "set dirt")
+        check_bool(level.set_block(x, y, z, prop, QUIET), "set standing propagule")
+        return prop
+    } else if case_id == CASE_PROPAGULE_HANGING_FOUR {
+        let prop = with_int(f, with_bool(f, named(f, "mangrove_propagule"), "hanging", true), "age", 4)
+        check_bool(level.set_block(x, y, z, prop, QUIET), "set hanging propagule age 4")
+        return prop
+    } else if case_id == CASE_PROPAGULE_HANGING_ZERO {
+        let prop = with_int(f, with_bool(f, named(f, "mangrove_propagule"), "hanging", true), "age", 0)
+        check_bool(level.set_block(x, y, z, prop, QUIET), "set hanging propagule age 0")
+        return prop
+    } else if case_id == CASE_FARMLAND_WET {
+        let wet = with_int(f, named(f, "farmland"), "moisture", 7)
+        check_bool(level.set_block(x, y, z, wet, QUIET), "set farmland")
+        check_bool(level.set_block(x + 1, y, z, f.ids.water_state, QUIET), "set water beside farmland")
+        return wet
+    } else if case_id == CASE_FARMLAND_DRY {
+        let wet = with_int(f, named(f, "farmland"), "moisture", 7)
+        check_bool(level.set_block(x, y, z, wet, QUIET), "set farmland")
+        return wet
+    } else if case_id == CASE_BUDDING_AMETHYST {
+        let budding = named(f, "budding_amethyst")
+        check_bool(level.set_block(x, y, z, budding, QUIET), "set budding amethyst")
+        return budding
+    } else if case_id == CASE_BROWN_MUSHROOM {
+        let mush = named(f, "brown_mushroom")
+        check_bool(level.set_block(x, y - 1, z, named(f, "mycelium"), QUIET), "set mycelium")
+        check_bool(level.set_block(x, y, z, mush, QUIET), "set mushroom")
+        return mush
+    } else if case_id == CASE_KELP {
+        let kelp = with_int(f, named(f, "kelp"), "age", 0)
+        check_bool(level.set_block(x, y + 1, z, f.ids.water_state, QUIET), "set water above kelp")
+        check_bool(level.set_block(x, y, z, kelp, QUIET), "set kelp")
+        return kelp
+    } else if case_id == CASE_WEEPING_VINES {
+        let vines = with_int(f, named(f, "weeping_vines"), "age", 0)
+        check_bool(level.set_block(x, y, z, vines, QUIET), "set weeping vines")
+        return vines
+    } else if case_id == CASE_VINE_SPREAD_ON {
+        let vine = with_bool(f, named(f, "vine"), "north", true)
+        check_bool(level.set_block(x, y, z - 1, named(f, "stone"), QUIET), "set vine wall")
+        check_bool(level.set_block(x, y, z, vine, QUIET), "set vine")
+        level.spread_vines = true
+        return vine
+    } else if case_id == CASE_VINE_SPREAD_OFF {
+        let vine = with_bool(f, named(f, "vine"), "north", true)
+        check_bool(level.set_block(x, y, z - 1, named(f, "stone"), QUIET), "set vine wall")
+        check_bool(level.set_block(x, y, z, vine, QUIET), "set vine")
+        level.spread_vines = false
+        return vine
+    } else if case_id == CASE_BAMBOO {
+        let bamboo = with_int(f, named(f, "bamboo"), "stage", 0)
+        check_bool(level.set_block(x, y, z, bamboo, QUIET), "set bamboo")
+        return bamboo
+    } else if case_id == CASE_BAMBOO_SAPLING {
+        let sap = named(f, "bamboo_sapling")
+        check_bool(level.set_block(x, y, z, sap, QUIET), "set bamboo sapling")
+        return sap
+    } else if case_id == CASE_BERRY_BUSH {
+        let bush = with_int(f, named(f, "sweet_berry_bush"), "age", 0)
+        check_bool(level.set_block(x, y, z, bush, QUIET), "set berry bush")
+        return bush
+    } else if case_id == CASE_NETHER_WART {
+        let wart = with_int(f, named(f, "nether_wart"), "age", 0)
+        check_bool(level.set_block(x, y, z, wart, QUIET), "set nether wart")
+        return wart
+    } else if case_id == CASE_COCOA {
+        let cocoa = with_int(f, named(f, "cocoa"), "age", 0)
+        check_bool(level.set_block(x, y, z, cocoa, QUIET), "set cocoa")
+        return cocoa
+    } else if case_id == CASE_COPPER_BLOCK {
+        let copper = named(f, "copper_block")
+        check_bool(level.set_block(x, y, z, copper, QUIET), "set copper block")
+        return copper
+    } else if case_id == CASE_COPPER_DOOR_LOWER {
+        let door = with_prop(f, named(f, "copper_door"), "half", "lower")
+        check_bool(level.set_block(x, y, z, door, QUIET), "set copper door lower")
+        return door
+    } else if case_id == CASE_COPPER_DOOR_UPPER {
+        let door = with_prop(f, named(f, "copper_door"), "half", "upper")
+        check_bool(level.set_block(x, y, z, door, QUIET), "set copper door upper")
+        return door
+    } else if case_id == CASE_DRIPSTONE_TOP {
+        let tip = with_prop(f, with_prop(f, named(f, "pointed_dripstone"), "vertical_direction", "down"), "thickness", "tip")
+        check_bool(level.set_block(x, y + 2, z, f.ids.water_state, QUIET), "set water above dripstone")
+        check_bool(level.set_block(x, y + 1, z, named(f, "dripstone_block"), QUIET), "set dripstone block")
+        check_bool(level.set_block(x, y, z, tip, QUIET), "set dripstone tip")
+        check_bool(level.set_block(x, y - 2, z, named(f, "cauldron"), QUIET), "set cauldron below dripstone")
+        return tip
+    } else if case_id == CASE_DRIPSTONE_NON_TOP {
+        let upper = with_prop(f, with_prop(f, named(f, "pointed_dripstone"), "vertical_direction", "down"), "thickness", "frustum")
+        let tip = with_prop(f, with_prop(f, named(f, "pointed_dripstone"), "vertical_direction", "down"), "thickness", "tip")
+        check_bool(level.set_block(x, y + 1, z, upper, QUIET), "set upper dripstone")
+        check_bool(level.set_block(x, y, z, tip, QUIET), "set lower dripstone")
+        return tip
+    } else if case_id == CASE_SULFUR_SPIKE_TOP {
+        let tip = with_prop(f, with_prop(f, named(f, "sulfur_spike"), "vertical_direction", "down"), "thickness", "tip")
+        check_bool(level.set_block(x, y + 1, z, named(f, "sulfur"), QUIET), "set sulfur block")
+        check_bool(level.set_block(x, y, z, tip, QUIET), "set sulfur spike tip")
+        return tip
+    } else if case_id == CASE_SULFUR_SPIKE_NON_TOP {
+        let upper = with_prop(f, with_prop(f, named(f, "sulfur_spike"), "vertical_direction", "down"), "thickness", "frustum")
+        let tip = with_prop(f, with_prop(f, named(f, "sulfur_spike"), "vertical_direction", "down"), "thickness", "tip")
+        check_bool(level.set_block(x, y + 1, z, upper, QUIET), "set upper sulfur spike")
+        check_bool(level.set_block(x, y, z, tip, QUIET), "set lower sulfur spike")
+        return tip
+    }
+    panic("unknown case {case_id}")
+}
+
+fn settle_light(level: mut Level, need_lit: bool, need_dark: bool, label: str) {
+    if not need_lit and not need_dark {
+        return
+    }
+    _ = level.light_of(ChunkPos { x: 0, z: 0 })
+    level.pump()
+    let bl = level.light_at(false, TEST_X, TEST_Y, TEST_Z)
+    if need_lit and bl <= 11 {
+        panic("{label}: expected block light > 11, got {bl}")
+    }
+    if need_dark and bl > 10 {
+        panic("{label}: expected block light <= 10, got {bl}")
+    }
+}
+
+fn run_case(n: i32, f: Facts, ticks: RandomTicks, level: mut Level, env: Env, case_id: i32, label: str, mode: i32, seeds: i32, radius: i32, need_lit: bool, need_dark: bool, check_lava: bool) {
+    clear_region(mut level, 5)
+    reset_sensor(f, mut level)
+    let state = setup_case(f, mut level, case_id)
+    settle_light(mut level, need_lit, need_dark, label)
+    if not ticks.checks_idle(f.block(state)) {
+        panic("{label}: checks_idle must be true")
+    }
+    let base = snapshot_box(level, radius)
+    drain_outputs(mut level)
+
+    var idle_count = 0
+    var busy_count = 0
+    for i in 0..seeds {
+        let s = i64(i) * 7919 + 1
+        drain_outputs(mut level)
+        if vibration(level, SENSOR_X, SENSOR_Y, SENSOR_Z) != "-" {
+            reset_sensor(f, mut level)
+        }
+        set_level_seed(mut level, s)
+        let saved_peeking = level.peeking
+        level.peeking = true
+        let idle = ticks.block_idle(env, mut level, state, TEST_X, TEST_Y, TEST_Z)
+        if check_lava {
+            let li = lava_idle(level, TEST_X, TEST_Y, TEST_Z)
+            if li != idle {
+                panic("{label} seed {s}: lava_idle={li} != block_idle={idle}")
+            }
+        }
+        level.peeking = saved_peeking
+        set_level_seed(mut level, s)
+
+        level.random_tick(ticks, TEST_X, TEST_Y, TEST_Z)
+
+        let after = snapshot_box(level, radius)
+        let heard = level.take_heard()
+        let has_drops = level.has_drops()
+        let dropped = level.take_dropped()
+        let block_ticks = level.take_block_ticks()
+        let fluid_ticks = level.take_fluid_ticks()
+        let pushes = level.take_pushes()
+        let vib = vibration(level, SENSOR_X, SENSOR_Y, SENSOR_Z)
+
+        if idle {
+            assert_box_same(f, label, s, radius, base, after)
+            if not heard.is_empty() {
+                panic("{label} seed {s}: idle tick emitted {heard.len()} heard events")
+            }
+            if has_drops or not dropped.is_empty() {
+                panic("{label} seed {s}: idle tick emitted drops (has_drops={has_drops}, len={dropped.len()})")
+            }
+            if not block_ticks.is_empty() {
+                panic("{label} seed {s}: idle tick scheduled {block_ticks.len()} block ticks")
+            }
+            if not fluid_ticks.is_empty() {
+                panic("{label} seed {s}: idle tick scheduled {fluid_ticks.len()} fluid ticks")
+            }
+            if not pushes.is_empty() {
+                panic("{label} seed {s}: idle tick emitted {pushes.len()} push-ups")
+            }
+            if vib != "-" {
+                panic("{label} seed {s}: idle tick triggered game event {vib}")
+            }
+            idle_count += 1
+        } else {
+            busy_count += 1
+            if restore_box(mut level, radius, base, after) {
+                settle_light(mut level, need_lit, need_dark, label)
+            }
+        }
+    }
+
+    if mode == MODE_BOTH {
+        if idle_count == 0 or busy_count == 0 {
+            panic("{label}: expected both outcomes, got idle={idle_count} not_idle={busy_count}")
+        }
+    } else if mode == MODE_ALWAYS_IDLE {
+        if busy_count != 0 or idle_count != seeds {
+            panic("{label}: expected always idle, got idle={idle_count} not_idle={busy_count}")
+        }
+    } else if mode == MODE_NEVER_IDLE {
+        if idle_count != 0 or busy_count != seeds {
+            panic("{label}: expected never idle, got idle={idle_count} not_idle={busy_count}")
+        }
+    }
+    println("ok {n} {label} (idle={idle_count}, not_idle={busy_count})")
+}
+
+pub fn main() {
+    let f = make_facts()
+    let table = motion_table()
+    var level = make_precip_level(f, table, 1)
+    let ticks = RandomTicks.new(f)!
+    let shared_env = level.shared_env()!
+    let env = shared_env.value.copy()
+
+    run_case(1, f, ticks, mut level, env, CASE_LAVA_IDLE, "lava default place (always idle)", MODE_ALWAYS_IDLE, 300, 3, false, false, true)
+    run_case(2, f, ticks, mut level, env, CASE_LAVA_ACTIVE, "lava near unspectating player (never idle)", MODE_NEVER_IDLE, 300, 3, false, false, true)
+    run_case(3, f, ticks, mut level, env, CASE_SNOW_DARK, "snow layer unlit", MODE_ALWAYS_IDLE, 300, 3, false, true, false)
+    run_case(4, f, ticks, mut level, env, CASE_SNOW_LIT, "snow layer lit", MODE_NEVER_IDLE, 300, 3, true, false, false)
+    run_case(5, f, ticks, mut level, env, CASE_ICE_DARK, "ice unlit", MODE_ALWAYS_IDLE, 300, 3, false, true, false)
+    run_case(6, f, ticks, mut level, env, CASE_ICE_LIT, "ice lit", MODE_NEVER_IDLE, 300, 3, true, false, false)
+    run_case(7, f, ticks, mut level, env, CASE_CANE_AIR, "sugar cane air above", MODE_NEVER_IDLE, 300, 3, false, false, false)
+    run_case(8, f, ticks, mut level, env, CASE_CANE_BLOCKED, "sugar cane block above", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(9, f, ticks, mut level, env, CASE_CANE_THREE, "sugar cane stack of 3", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(10, f, ticks, mut level, env, CASE_CACTUS_RIPE_THREE, "cactus age 15 stack of 3", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(11, f, ticks, mut level, env, CASE_CACTUS_YOUNG, "cactus age 0 alone with air above", MODE_NEVER_IDLE, 300, 3, false, false, false)
+    run_case(12, f, ticks, mut level, env, CASE_WHEAT_ZERO, "wheat age 0 in sky light", MODE_BOTH, 300, 3, false, false, false)
+    run_case(13, f, ticks, mut level, env, CASE_WHEAT_SEVEN, "wheat age 7", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(14, f, ticks, mut level, env, CASE_BEETROOTS_ZERO, "beetroots age 0", MODE_BOTH, 300, 3, false, false, false)
+    run_case(15, f, ticks, mut level, env, CASE_PUMPKIN_STEM_ZERO, "pumpkin stem age 0", MODE_BOTH, 300, 3, false, false, false)
+    run_case(16, f, ticks, mut level, env, CASE_PITCHER_ZERO, "pitcher crop age 0 lower", MODE_BOTH, 300, 3, false, false, false)
+    run_case(17, f, ticks, mut level, env, CASE_OAK_SAPLING, "oak sapling stage 0", MODE_BOTH, 300, 3, false, false, false)
+    run_case(18, f, ticks, mut level, env, CASE_PROPAGULE_STANDING, "mangrove propagule standing", MODE_BOTH, 300, 3, false, false, false)
+    run_case(19, f, ticks, mut level, env, CASE_PROPAGULE_HANGING_FOUR, "mangrove propagule hanging age 4", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(20, f, ticks, mut level, env, CASE_PROPAGULE_HANGING_ZERO, "mangrove propagule hanging age 0", MODE_NEVER_IDLE, 300, 3, false, false, false)
+    run_case(21, f, ticks, mut level, env, CASE_FARMLAND_WET, "farmland moisture 7 beside water", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(22, f, ticks, mut level, env, CASE_FARMLAND_DRY, "farmland moisture 7 no water", MODE_NEVER_IDLE, 300, 3, false, false, false)
+    run_case(23, f, ticks, mut level, env, CASE_BUDDING_AMETHYST, "budding amethyst", MODE_BOTH, 300, 3, false, false, false)
+    run_case(24, f, ticks, mut level, env, CASE_BROWN_MUSHROOM, "brown mushroom", MODE_BOTH, 300, 5, false, false, false)
+    run_case(25, f, ticks, mut level, env, CASE_KELP, "kelp in water", MODE_BOTH, 300, 3, false, false, false)
+    run_case(26, f, ticks, mut level, env, CASE_WEEPING_VINES, "weeping vines", MODE_BOTH, 300, 3, false, false, false)
+    run_case(27, f, ticks, mut level, env, CASE_VINE_SPREAD_ON, "vine spread_vines true", MODE_BOTH, 300, 3, false, false, false)
+    run_case(28, f, ticks, mut level, env, CASE_VINE_SPREAD_OFF, "vine spread_vines false", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(29, f, ticks, mut level, env, CASE_BAMBOO, "bamboo stage 0", MODE_BOTH, 300, 3, false, false, false)
+    run_case(30, f, ticks, mut level, env, CASE_BAMBOO_SAPLING, "bamboo sapling", MODE_BOTH, 300, 3, false, false, false)
+    run_case(31, f, ticks, mut level, env, CASE_BERRY_BUSH, "sweet berry bush age 0", MODE_BOTH, 300, 3, false, false, false)
+    run_case(32, f, ticks, mut level, env, CASE_NETHER_WART, "nether wart age 0", MODE_BOTH, 300, 3, false, false, false)
+    run_case(33, f, ticks, mut level, env, CASE_COCOA, "cocoa age 0", MODE_BOTH, 300, 3, false, false, false)
+    run_case(34, f, ticks, mut level, env, CASE_COPPER_BLOCK, "copper block", MODE_BOTH, 300, 3, false, false, false)
+    run_case(35, f, ticks, mut level, env, CASE_COPPER_DOOR_LOWER, "copper door lower", MODE_BOTH, 300, 3, false, false, false)
+    run_case(36, f, ticks, mut level, env, CASE_COPPER_DOOR_UPPER, "copper door upper", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(37, f, ticks, mut level, env, CASE_DRIPSTONE_TOP, "pointed dripstone stalactite top", MODE_BOTH, 300, 3, false, false, false)
+    run_case(38, f, ticks, mut level, env, CASE_DRIPSTONE_NON_TOP, "pointed dripstone non-top", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(39, f, ticks, mut level, env, CASE_SULFUR_SPIKE_TOP, "sulfur spike stalactite top", MODE_BOTH, 600, 3, false, false, false)
+    run_case(40, f, ticks, mut level, env, CASE_SULFUR_SPIKE_NON_TOP, "sulfur spike non-top", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(41, f, ticks, mut level, env, CASE_CACTUS_YOUNG_THREE, "cactus age 0 stack of 3", MODE_NEVER_IDLE, 300, 3, false, false, false)
+    run_case(42, f, ticks, mut level, env, CASE_CACTUS_RIPE_ALONE, "cactus age 15 alone with air above", MODE_NEVER_IDLE, 300, 3, false, false, false)
+    run_case(43, f, ticks, mut level, env, CASE_BEETROOTS_RIPE, "beetroots age 3", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(44, f, ticks, mut level, env, CASE_NETHER_WART_RIPE, "nether wart age 3", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(45, f, ticks, mut level, env, CASE_COCOA_RIPE, "cocoa age 2", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(46, f, ticks, mut level, env, CASE_BERRY_BUSH_RIPE, "sweet berry bush age 3", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(47, f, ticks, mut level, env, CASE_KELP_RIPE, "kelp age 25 in water", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    run_case(48, f, ticks, mut level, env, CASE_BAMBOO_GROWN, "bamboo stage 1", MODE_ALWAYS_IDLE, 300, 3, false, false, false)
+    println("ok")
+}

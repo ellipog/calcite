@@ -120,6 +120,12 @@ enum Ask {
     // and the files, for the crash keeper, which waits for it (CAL-1044). It isn't counted among
     // the saves handed over.
     Barrier(Sender<bool>)
+    // Marks the start of a forced flush so per-flush live write failures are tracked separately
+    // from sticky journal durability failures. Not counted among the saves handed over.
+    BeginFlush
+    // Flushes what came before and replies with `(journal_ok, live_ok)` for the current flush.
+    // Not counted among the saves handed over.
+    FlushStatus(Sender<(bool, bool)>)
     // After flushing what came before, forwards `FlushUpTo(limit, to)` to each chunk gate if the
     // journal synced without failure (or replies `false` if failed), for frozen-tick autosave
     // probes where `world.game_time` cannot advance to `at + 1` (CAL-1761, CAL-1945). Not counted
@@ -179,6 +185,7 @@ struct Saver {
     // is then kept through full saves and stops, as it may hold what the file doesn't.
     failed: bool = false
     live_write_failed: bool = false
+    flush_live_failed: bool = false
     // The number of the last full save it was handed the base of, which a journal opened again
     // marks its records as taken after (CAL-1976).
     bases: u64 = 0
@@ -394,6 +401,27 @@ impl Saver {
                     first_entity_seq = 0
                     var reply = to
                     reply.send(flushed_ok and not self.failed and not self.live_write_failed)
+                },
+                Ask.BeginFlush => {
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool, usize?)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    self.flush_live_failed = false
+                },
+                Ask.FlushStatus(to) => {
+                    let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool, usize?)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    var reply = to
+                    reply.send((flushed_ok and not self.failed, not self.flush_live_failed))
                 },
                 Ask.FlushGates(limit, senders) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
@@ -739,7 +767,10 @@ impl Saver {
         }
         var live_ok = true
         for i in 0..journaled.len() {
-            if not write_ok[i] { self.live_write_failed = true }
+            if not write_ok[i] {
+                self.live_write_failed = true
+                self.flush_live_failed = true
+            }
             if journaled[i] and not write_ok[i] {
                 self.failed = true
                 live_ok = false
@@ -1016,6 +1047,11 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
         },
         Ask.Barrier(to) => {
             group.push_last(Ask.Barrier(to))
+            held = false
+            return true
+        },
+        Ask.FlushStatus(to) => {
+            group.push_last(Ask.FlushStatus(to))
             held = false
             return true
         },
@@ -1755,6 +1791,19 @@ impl Saving {
     /// Injects a single post-write sync failure on the next journal append (for tests).
     pub fn fail_next_journal_sync(mut self) {
         self.to.send(Ask.FailNextJournalSync)
+    }
+
+    /// Resets the per-flush live write failure tracker before a forced flush begins.
+    pub fn begin_flush(mut self) {
+        self.to.send(Ask.BeginFlush)
+    }
+
+    /// Waits for queued saver writes to finish and returns `(journal_ok, live_ok)` for the
+    /// current flush.
+    pub fn flush_status(mut self) -> (bool, bool) {
+        var reply = Receiver<(bool, bool)>()
+        self.to.send(Ask.FlushStatus(reply.sender()))
+        return reply.wait() ?? (false, false)
     }
 }
 
