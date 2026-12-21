@@ -29,7 +29,7 @@ module plugin.loader
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK_CHECK}
+import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
@@ -3124,6 +3124,106 @@ enum PluginChange {
     Budget
 }
 
+// One turn per live player handle, even if several plugins or tickets queued
+// work for that player. The ring survives tick boundaries and never iterates
+// the map, so the next player is deterministic even with more than 32 miners.
+struct MiningQueue {
+    turns: Deque<u64> = Deque<u64>()
+    lanes: Map<u64, Deque<(usize, u64, MineRequest)>> = Map<u64, Deque<(usize, u64, MineRequest)>>()
+    queued: usize = 0
+}
+
+impl MiningQueue {
+    fn capacity(self, player: u64) -> usize {
+        let used = if let lane = self.lanes.find(player) { lane.len() } else { 0usize }
+        return (4096usize - self.queued).min(2048usize - used)
+    }
+
+    fn push(mut self, owner: usize, epoch: u64, request: MineRequest) {
+        let player = request.player
+        if not self.lanes.contains(player) {
+            self.lanes.insert(player, Deque<(usize, u64, MineRequest)>())
+            self.turns.push_last(player)
+        }
+        self.lanes[player].push_last((owner, epoch, request))
+        self.queued += 1
+    }
+
+    fn pop(mut self) -> (usize, u64, MineRequest) {
+        let player = self.turns.pop_first()!
+        let entry = self.lanes[player].pop_first()!
+        self.queued -= 1
+        if self.lanes[player].is_empty() {
+            _ = self.lanes.remove(player)
+        } else {
+            self.turns.push_last(player)
+        }
+        return entry
+    }
+
+    fn discard(mut self, owner: usize, epoch: u64) {
+        let players = self.turns.len()
+        for _ in 0..players {
+            let player = self.turns.pop_first()!
+            var lane = self.lanes.remove(player)!
+            let pending = lane.len()
+            for _ in 0..pending {
+                let entry = lane.pop_first()!
+                if entry.0 == owner and entry.1 == epoch { self.queued -= 1 } else { lane.push_last(entry) }
+            }
+            if not lane.is_empty() {
+                self.lanes.insert(player, lane)
+                self.turns.push_last(player)
+            }
+        }
+    }
+}
+
+@test
+fn mining_turns_cross_ticks_and_keep_the_next_player_on_reload() {
+    var host = PluginHost.empty()
+    var request = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
+    for player in 1u64..41u64 {
+        request.player = player
+        host.batch_mines.push(0, 1, request)
+        host.batch_mines.push(0, 2, request)
+    }
+    host.new_tick()
+    assert(host.ready_mines.len() == 32)
+    for i in 0..32usize { assert(host.ready_mines[i].2.player == u64(i) + 1) }
+    host.ready_mines.clear()
+    host.discard_mining(0, 1)
+    assert(host.batch_mines.queued == 40)
+    host.new_tick()
+    for i in 0..32usize {
+        assert(host.ready_mines[i].1 == 2 and host.ready_mines[i].2.player == (u64(i) + 32) % 40 + 1)
+    }
+    host.discard_mining(0, 2)
+    assert(host.ready_mines.is_empty() and host.batch_mines.queued == 0)
+    assert(host.batch_mines.turns.is_empty() and host.batch_mines.lanes.is_empty())
+}
+
+@test
+fn mining_capacity_counts_all_tickets_for_the_same_player() {
+    var queue = MiningQueue {}
+    for player in 1u64..3u64 {
+        assert(queue.capacity(player) == 2048)
+        for i in 0..2048usize {
+            queue.push(i % 2, 1, MineRequest {
+                player: player, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: i64.wrap(i % 1024),
+                batch: i64.wrap(i / 1024) + 1, count: 1024,
+            })
+        }
+        assert(queue.capacity(player) == 0)
+    }
+    assert(queue.capacity(3) == 0)
+    assert(queue.pop().2.player == 1)
+    assert(queue.capacity(1) == 1 and queue.capacity(2) == 0 and queue.capacity(3) == 1)
+    queue.discard(0, 1)
+    assert(queue.queued == 2048 and queue.capacity(3) == 2048)
+    assert(queue.pop().2.player == 2 and queue.pop().2.player == 1)
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -3209,7 +3309,7 @@ pub struct PluginHost {
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<(TerrainRequest, u64)> = []
     mines: List<(usize, u64, MineRequest)> = []
-    batch_mines: Deque<(usize, u64, MineRequest)> = Deque<(usize, u64, MineRequest)>()
+    batch_mines: MiningQueue = MiningQueue {}
     batch_serial: i64 = 0
     batch_expiry: Deque<(u64, usize, u64, i64)> = Deque<(u64, usize, u64, i64)>()
     pub ready_mines: List<(usize, u64, MineRequest)> = []
@@ -5059,7 +5159,7 @@ impl PluginHost {
                 if self.subscribed_to(i, EVENT_PLAYER_BREAK_RESULT) { self.bindings.mining = some((id.copy(), 256usize - self.mines.len())) }
                 // Reserve distinct tickets even when a call fails or the plugin is reloaded.
                 if self.batch_serial <= 0x7fffffffffffffff - 4096 {
-                    self.bindings.batch_mining = some((id.copy(), 4096usize - self.batch_mines.len(), self.batch_serial + 1))
+                    self.bindings.batch_mining = some((id.copy(), self.batch_mines.capacity(self.bindings.region_player), self.batch_serial + 1))
                     self.batch_serial += 4096
                 }
             }
@@ -5119,7 +5219,7 @@ impl PluginHost {
             }
             for request in out.effects.batch_mines {
                 if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
-                self.batch_mines.push_last((i, self.plugins[i].reload_epoch, request))
+                self.batch_mines.push(i, self.plugins[i].reload_epoch, request)
             }
             if let answer = out.effects.auth_completion {
                 self.remove_auth_token(answer.token)
@@ -5761,11 +5861,7 @@ impl PluginHost {
     fn discard_mining(mut self, owner: usize, epoch: u64) {
         self.mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
         self.ready_mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
-        let queued = self.batch_mines.len()
-        for _ in 0..queued {
-            let entry = self.batch_mines.pop_first()!
-            if entry.0 != owner or entry.1 != epoch { self.batch_mines.push_last(entry) }
-        }
+        self.batch_mines.discard(owner, epoch)
         let expiring = self.batch_expiry.len()
         for _ in 0..expiring {
             let entry = self.batch_expiry.pop_first()!
@@ -5802,7 +5898,8 @@ impl PluginHost {
             // Limit work independently of queue space. A break may set off more callbacks.
             let count = self.mines.len().min(16)
             for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
-            for _ in 0..self.batch_mines.len().min(32 - count) { self.ready_mines.push(self.batch_mines.pop_first()!) }
+            let extra = self.batch_mines.queued.min(32 - count)
+            for _ in 0..extra { self.ready_mines.push(self.batch_mines.pop()) }
         }
         self.permission_tick += 1
         while let (tick, owner, epoch, ticket) = self.batch_expiry.first() {

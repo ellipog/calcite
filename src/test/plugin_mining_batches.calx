@@ -1,4 +1,4 @@
-// Two players submit a batch in the same packet phase. Match the completed
+// Two players submit batches in the same packet phase. Match the completed
 // prefixes to committed harvests, both clients' block updates and tool wear.
 module test.plugin_mining_batches
 
@@ -43,13 +43,17 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
     if pos == [1, -60, -1] { try ctx.event_cancel(true) }
 }
 
-fn plan(x: i32, z: i32, state: u32) -> List<BreakTarget> {
+fn plan(x: i32, z: i32, state: u32, part: i32 = 0) -> List<BreakTarget> {
     var targets = List<BreakTarget>()
-    if z == 1 {
+    if z > 0 {
         for dx in (-2)..2 {
+            // On the second pass Steve splits his block of ore into two
+            // tickets, while Alex has only three more blocks to mine.
+            if z == 2 and x == 0 and (dx < 0) != (part == 0) { continue }
             for y in (-60)..(-56) {
-                for dz in 1..3 {
-                    if dx == 0 and y == -60 and dz == 1 { continue }
+                if z == 2 and x == 8 and (dx < 0 or y != -60) { continue }
+                for dz in z..(z + 2) {
+                    if dx == 0 and y == -60 and dz == z { continue }
                     targets.push(BreakTarget { pos: BlockPos { x: x + dx, y: y, z: dz }, expected: state })
                 }
             }
@@ -87,7 +91,7 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         try ctx.log(LOG_LEVEL_INFO, "extra {pos[0]} {pos[1]} {pos[2]}")
         return
     }
-    let targets = plan(pos[0], pos[2], u32.wrap(original))
+    var targets = plan(pos[0], pos[2], u32.wrap(original))
     if pos == [0, -60, 1] {
         // Every malformed submission must leave the original harvest usable.
         let err(short) = ctx.break_blocks_as_player(actor, world, origin, [0u8], 0) else fail AbiError { code: -1 }
@@ -107,14 +111,19 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         }
     }
     let reserve = if pos[0] == 8 and pos[2] == -1 { 2 } else { 0 }
-    let ticket = try queue_breaks(ctx, actor, world, origin, targets, reserve)
-    let err(early) = poll_breaks(ctx, ticket) else fail AbiError { code: -1 }
-    if early.code != STATUS_NOT_FOUND { fail early }
-    var capture = e.fields.copy()
-    capture.insert(String("ticket"), Tag.Long(ticket))
-    let data = to_bytes(Tag.Compound(capture))
-    _ = try schedule(ctx, TaskOn.Global, 1, 0, Prefix.callback(), data)
-    _ = try schedule(ctx, TaskOn.Player(actor), 2, 0, Finished.callback(), data)
+    let parts = if pos == [0, -60, 2] { 2 } else { 1 }
+    for part in 0..parts {
+        if part != 0 { targets = plan(pos[0], pos[2], u32.wrap(original), part) }
+        let ticket = try queue_breaks(ctx, actor, world, origin, targets, reserve)
+        let err(early) = poll_breaks(ctx, ticket) else fail AbiError { code: -1 }
+        if early.code != STATUS_NOT_FOUND { fail early }
+        var capture = e.fields.copy()
+        capture.insert(String("ticket"), Tag.Long(ticket))
+        capture.insert(String("part"), Tag.Int(part))
+        let data = to_bytes(Tag.Compound(capture))
+        _ = try schedule(ctx, TaskOn.Global, 1, 0, Prefix.callback(), data)
+        _ = try schedule(ctx, TaskOn.Player(actor), 2, 0, Finished.callback(), data)
+    }
     try ctx.log(LOG_LEVEL_INFO, "queued {pos[0]}")
 }
 
@@ -123,7 +132,8 @@ fn verify<C: TickCtx>(ctx: C, captures: List<u8>, done: bool) -> String ! AbiErr
     let Tag.Long(ticket) = e.fields["ticket"] else fail AbiError { code: -1 }
     let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
     let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
-    let targets = plan(pos[0], pos[2], 0)
+    let Tag.Int(part) = e.fields["part"] else fail AbiError { code: -1 }
+    let targets = plan(pos[0], pos[2], 0, part)
     let batch = try poll_breaks(ctx, ticket)
     let n = batch.results.len()
     let err(negative) = poll_breaks(ctx, ticket, -1) else fail AbiError { code: -1 }
@@ -140,7 +150,7 @@ fn verify<C: TickCtx>(ctx: C, captures: List<u8>, done: bool) -> String ! AbiErr
     var previous = origin
     for i in 0..n {
         let row = batch.results[i].copy()
-        let reason = if pos[2] == 1 { "mined" } else if pos[0] == 0 {
+        let reason = if pos[2] > 0 { "mined" } else if pos[0] == 0 {
             ["denied", "blocked", "blocked", "stale", "blocked", "mined", "mined"][i]
         } else { ["mined", "tool_reserve"][i] }
         if row.pos != targets[i].pos or row.reason != reason { fail AbiError { code: -1 } }
@@ -149,6 +159,7 @@ fn verify<C: TickCtx>(ctx: C, captures: List<u8>, done: bool) -> String ! AbiErr
             previous = row.op
         } else if row.op != 0 { fail AbiError { code: -1 } }
     }
+    if pos[2] == 2 { return "{pos[0]} {part} {n}" }
     return "{pos[0]} {n}"
 }
 
@@ -243,33 +254,55 @@ fn check_wear(rig: mut Rig, name: str, damage: i32) {
     assert(result.contains("Test passed"), "{name}: expected {damage} wear, got {result}")
 }
 
-fn pair(rig: mut Rig, p: usize, q: usize) {
-    rig.console("fill -2 -60 1 1 -57 2 diamond_ore")
-    rig.console("fill 6 -60 1 9 -57 2 diamond_ore")
+fn pair(rig: mut Rig, p: usize, q: usize, z: i32) {
+    let split = z == 2
+    rig.console("fill -2 -60 {z} 1 -57 {z + 1} diamond_ore")
+    if split { rig.console("fill 8 -60 2 9 -60 3 diamond_ore") }
+    else { rig.console("fill 6 -60 1 9 -57 2 diamond_ore") }
     rig.console("item replace entity @a weapon.mainhand with diamond_pickaxe")
-    roots(mut rig, p, q, 1, 10)
+    roots(mut rig, p, q, z, 9 + z)
 
     rig.tick()
     let first = notices(mut rig)
-    let left = first.contains("prefix 0 31") and first.contains("prefix 8 1")
-    let right = first.contains("prefix 8 31") and first.contains("prefix 0 1")
-    assert(first.len() == 34 and (left or right), "32 extra harvests and two prefixes: {first}")
+    if split {
+        assert(first.len() == 35 and first.contains("prefix 0 0 16") and first.contains("prefix 0 1 13") and
+            first.contains("prefix 8 0 3"), "29 and 3 harvests across three tickets: {first}")
+        // Both players alternate until Alex runs out. A second ticket must
+        // not give Steve a second turn in a round, even if he submitted first.
+        let steve = ["extra -2 -60 2", "extra -2 -60 3", "extra -2 -59 2"]
+        let alex = ["extra 8 -60 3", "extra 9 -60 2", "extra 9 -60 3"]
+        let lead = if first[0] == steve[0] { 0usize } else { 1usize }
+        for i in 0..steve.len() {
+            assert(first[2 * i + lead] == steve[i] and first[2 * i + 1 - lead] == alex[i], "turn order: {first}")
+        }
+    } else {
+        assert(first.len() == 34 and first.contains("prefix 0 16") and first.contains("prefix 8 16"), "16 harvests each: {first}")
+    }
+    check_wear(mut rig, "Steve", if split { 30 } else { 17 })
+    check_wear(mut rig, "Alex", if split { 4 } else { 17 })
     rig.tick()
     let second = notices(mut rig)
-    assert(second.len() == 32 and second.contains("finished 0 31") and second.contains("finished 8 31"), "last 30 and two tickets: {second}")
+    if split {
+        assert(second.len() == 5 and second.contains("finished 0 0 16") and second.contains("finished 0 1 15") and
+            second.contains("finished 8 0 3"), "last two and three receipts: {second}")
+    } else {
+        assert(second.len() == 32 and second.contains("finished 0 31") and second.contains("finished 8 31"), "15 more each: {second}")
+    }
     rig.tick()
     assert(notices(mut rig).is_empty(), "completed batches ran again")
 
     for at in [p, q] {
         let air = air_updates(rig, at)
-        assert(air.len() == 64, "client {at}: {air}")
+        let expected = if split { 36usize } else { 64usize }
+        assert(air.len() == expected, "client {at}: {air}")
         for base in [0, 8] {
             for dx in (-2)..2 {
                 for y in (-60)..(-56) {
-                    for z in 1..3 {
-                        let place = "{base + dx} {y} {z}"
+                    if split and base == 8 and (dx < 0 or y != -60) { continue }
+                    for dz in z..(z + 2) {
+                        let place = "{base + dx} {y} {dz}"
                         assert(air.contains(place), "client {at} missed {place}")
-                        if dx == 0 and y == -60 and z == 1 { continue }
+                        if dx == 0 and y == -60 and dz == z { continue }
                         let row = "extra {place}"
                         assert(first.contains(row) or second.contains(row), "missing harvest at {place}")
                     }
@@ -278,7 +311,7 @@ fn pair(rig: mut Rig, p: usize, q: usize) {
         }
     }
     check_wear(mut rig, "Steve", 32)
-    check_wear(mut rig, "Alex", 32)
+    check_wear(mut rig, "Alex", if split { 4 } else { 32 })
 }
 
 fn branches(rig: mut Rig, p: usize, q: usize) {
@@ -287,7 +320,7 @@ fn branches(rig: mut Rig, p: usize, q: usize) {
     rig.console("item replace entity Steve weapon.mainhand with diamond_pickaxe")
     // Four uses remain. The direct break and one extra leave two in reserve.
     rig.console("item replace entity Alex weapon.mainhand with diamond_pickaxe[minecraft:damage=1557]")
-    roots(mut rig, p, q, -1, 11)
+    roots(mut rig, p, q, -1, 12)
     rig.console("setblock -1 -60 -1 gold_ore")
     rig.tick()
     let lines = notices(mut rig)
@@ -326,7 +359,8 @@ fn exercise(dir: String, runtime: String) {
     for name in ["Steve", "Alex"] {
         rig.console("attribute {name} minecraft:block_break_speed base set 1024")
     }
-    pair(mut rig, p, q)
+    pair(mut rig, p, q, 1)
+    pair(mut rig, p, q, 2)
     branches(mut rig, p, q)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
