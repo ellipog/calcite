@@ -32,6 +32,8 @@ import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CA
 import plugin.abi_v1.{EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
+import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
@@ -3415,6 +3417,23 @@ fn paid_travel(change: PlayerChange) -> bool {
     }
 }
 
+// Whether the server sends the built-in event `event` only where no level's split entity tick
+// runs (CAL-2549): as it takes a client's packets, as a connection pings, logs in, configures,
+// joins or goes, as the tick starts or ends, or in the global scope, where no entity function
+// answers. Any other event may come in a player's or an entity's turn, as may one added later.
+fn seal_safe_event(event: u32) -> bool {
+    return match event {
+        EVENT_STATUS_PING | EVENT_PRE_AUTH | EVENT_CONFIGURATION_START | EVENT_PLAYER_LOGIN | EVENT_RESOURCE_PACK_STATUS => true,
+        EVENT_PLAYER_JOIN | EVENT_PLAYER_QUIT | EVENT_HOT_RESTART_ADOPT => true,
+        EVENT_PLAYER_CHAT | EVENT_COMMAND_PREPROCESS | EVENT_TAB_COMPLETE => true,
+        EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SLOT_CHANGE => true,
+        EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM => true,
+        EVENT_TICK_START | EVENT_TICK_END => true,
+        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
+        _ => false,
+    }
+}
+
 impl PluginHost {
     // Startup can return before or after Network takes ownership. Explicit shutdown
     // drains load_order, so the fallback never unloads a plugin twice.
@@ -5616,6 +5635,41 @@ impl PluginHost {
     /// Whether an enabled plugin subscribes to the built-in event `event`.
     pub fn listens(self, event: u32) -> bool {
         return self.hooks.has(event)
+    }
+
+    /// Whether a plugin may read or move an entity row while a level's split entity tick runs,
+    /// so none of its owners may be sealed (CAL-2305, CAL-2549). Each call in a region's scope
+    /// reads every row, and what it orders is done in that tick. A plugin reaches rows only
+    /// through the host in a call the server makes it, as the host refuses a context that isn't
+    /// the live call's, however far its code is trusted. So it's false only where no entity
+    /// order or block write waits; no plugin edits a mob's goals, brain or paths; no custom
+    /// block, block entity or entity type has callbacks, as the server calls them back whether
+    /// their plugin is enabled or not; no plugin runs in another's runtime; no enabled plugin
+    /// claims mob AI, combat, physics, pathfinding, block rules, trades, spawning or fluid rules;
+    /// and no plugin hears a built-in event `seal_safe_event` doesn't list, enabled or guarding
+    /// mining as `rebuild_hooks` keeps it. A plugin's own events fire in the call that fires
+    /// them. A plugin can't be enabled or claim anything until the tick's barrier.
+    pub fn blocks_entity_seal(self) -> bool {
+        if not self.entity_orders.is_empty() or not self.block_writes.is_empty() { return true }
+        // A disabled plugin's edits are dropped from these as it's disabled.
+        if not self.bindings.goal_edits.value.is_empty() or not self.bindings.brain_edits.value.is_empty() or not self.bindings.path_edits.value.is_empty() { return true }
+        if self.bindings.custom.value.calls_back() { return true }
+        for p in self.plugins {
+            // A runtime's plugins call the host through it.
+            if let Backend.Foreign(_, _) = p.backend { return true }
+            if not p.enabled { continue }
+            if p.mob_ai or p.combat or p.block_rules or p.trades or not p.physics.is_empty() or not p.pathfinding.is_empty() or p.spawning != none or p.fluid_rules != none {
+                return true
+            }
+        }
+        for e in 0..self.events.len() {
+            let event = u32.wrap(e)
+            if seal_safe_event(event) { continue }
+            for (plugin, mask) in self.events[e] {
+                if self.plugins[plugin].enabled or (mining_check(event) and mining_guard(mask)) { return true }
+            }
+        }
+        return false
     }
 
     pub fn start_chunk_events<T: IoTape>(mut self, tape: mut T) {

@@ -46,7 +46,7 @@ import std.net.{Event, Net}
 import std.random.{Random}
 import std.time.{Instant}
 import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, PackedRest}
-import storage.entities.{EntityChunk, Placed}
+import storage.entities.{EntityChunk, Placed, write_entities}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord, PoiSection}
 import storage.region.{Compression}
@@ -669,7 +669,8 @@ fn test_flush_unloaded_generated_roundtrip(v: Vanilla) {
     settle_server(net, mut server, 50000000)
     // Calling with empty `es.generated` takes the fast path safely.
     server.flush_unloaded_generated(0)
-    server.stash_generated_entities(0, unloaded_pos, [cow, sheep])
+    server.stash_generated_entities(0, unloaded_pos, [cow])
+    server.stash_generated_entities(0, unloaded_pos, [sheep])
     server.stash_generated_entities(0, loaded_pos, [pig])
     check(server.generated_entities_count(0) == 2, String("two chunks stashed in es.generated"))
     server.flush_unloaded_generated(0)
@@ -694,6 +695,154 @@ fn test_flush_unloaded_generated_roundtrip(v: Vanilla) {
         remove_dir_all(dir)!
     }
     println("ok flush_unloaded_generated_roundtrip")
+}
+
+fn write_entity_chunk_via_io(entities_dir: String, pos: ChunkPos, tags: own List<Tag>) {
+    make_dir_all(entities_dir.copy())!
+    let net = Net.new()!
+    let waker = net.waker()!
+    var jobs = EntityJobs.new(entities_dir, Compression.Deflate, waker, false)
+    jobs.begin_write_group()
+    jobs.write_at(pos, write_entities(pos, some(tags)), 0u64)
+    jobs.end_write_group()
+    jobs.close()
+    var waits = 0
+    while jobs.closing() > 0 and waits < 2000 {
+        var events = List<Event>()
+        net.poll(2i64, mut events)
+        _ = jobs.take_done()
+        waits += 1
+    }
+    check(jobs.closing() == 0, "timed out writing entity chunk ({pos.x}, {pos.z}) via EntityIoThread")
+}
+
+fn test_pregen_structure_entities_promotion_and_unload(v: Vanilla) {
+    let dir = String("build/test_cal_593_pregen_structures")
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+
+    // 1. Direct unload (`flush_unloaded_generated`) writes `[structures..., generated_mobs...]`
+    //    in ProtoChunk order regardless of which batch arrived first.
+    let unload_dir = "{dir}/unload"
+    let (net_u, s_u) = make_flat_server(v, unload_dir.copy(), true)
+    var server_u = s_u
+    let pos_mobs_first = ChunkPos { x: 21, z: -15 }
+    let pos_structs_first = ChunkPos { x: 22, z: -15 }
+    let struct_a = parse(#"{id:"minecraft:villager",Pos:[340.5d,64.0d,-236.5d],UUID:[I;21,22,23,24],Health:20.0f}"#)!
+    let mob_a = parse(#"{id:"minecraft:cow",Pos:[342.5d,64.0d,-234.5d],UUID:[I;25,26,27,28],Health:10.0f}"#)!
+    let struct_b = parse(#"{id:"minecraft:villager",Pos:[356.5d,64.0d,-236.5d],UUID:[I;31,32,33,34],Health:20.0f}"#)!
+    let mob_b = parse(#"{id:"minecraft:cow",Pos:[358.5d,64.0d,-234.5d],UUID:[I;35,36,37,38],Health:10.0f}"#)!
+
+    // Mobs arrive first, then structure entities arrive second.
+    server_u.stash_generated_entities(0, pos_mobs_first, [mob_a])
+    server_u.stash_pregen_structure_entities(0, pos_mobs_first, [struct_a])
+    // Structure entities arrive first, then mobs arrive second.
+    server_u.stash_pregen_structure_entities(0, pos_structs_first, [struct_b])
+    server_u.stash_generated_entities(0, pos_structs_first, [mob_b])
+    check(server_u.pregen_structure_entities_count(0) == 2, String("expected 2 stashed pregen structure chunks"))
+    check(server_u.generated_entities_count(0) == 2, String("expected 2 stashed generated mob chunks"))
+    server_u.flush_unloaded_generated(0)
+    check(server_u.pregen_structure_entities_count(0) == 0, String("unloaded pregen structure chunks must flush"))
+    check(server_u.generated_entities_count(0) == 0, String("unloaded generated mob chunks must flush"))
+    stop_server(net_u, mut server_u, 100000000)
+
+    let unload_entities_dir = "{unload_dir}/dim0/entities"
+    for (label, pos) in [("mobs-first", pos_mobs_first), ("structures-first", pos_structs_first)] {
+        let chunk = read_entity_chunk_via_io(unload_entities_dir.copy(), pos)
+        check(chunk.entities.len() == 2, "{label}: expected 2 entities in ({pos.x}, {pos.z}), got {chunk.entities.len()}")
+        check(chunk.entities[0].tag["id"] == Tag.Str(String("minecraft:villager")), "{label}: structure entity must precede generated mob")
+        check(chunk.entities[1].tag["id"] == Tag.Str(String("minecraft:cow")), "{label}: generated mob must follow structure entity")
+    }
+
+    // 2. Promotion via `entity_visibility` (`FullChange.Came`) adds rescued structure entities
+    //    through `add_world_entities_tags` (populating `es.added_own` to deduplicate against disk)
+    //    AND adds generated mobs through `add_generated`.
+    let promo_dir = "{dir}/promote"
+    let promo_entities_dir = "{promo_dir}/dim0/entities"
+    let promo_pos = ChunkPos { x: 5, z: 0 }
+    let disk_dup = parse(#"{id:"minecraft:pig",Pos:[84.5d,-60.0d,4.5d],UUID:[I;101,102,103,104],Health:10.0f}"#)!
+    let disk_other = parse(#"{id:"minecraft:chicken",Pos:[85.5d,-60.0d,5.5d],UUID:[I;301,302,303,304],Health:4.0f}"#)!
+    write_entity_chunk_via_io(promo_entities_dir, promo_pos, [disk_dup, disk_other])
+
+    let (net_p, s_p) = make_flat_server(v, promo_dir, true)
+    var server_p = s_p
+    var now_p: u64 = 50000000
+    for _ in 0..40 {
+        server_p.tick(now_p)
+        settle_server(net_p, mut server_p, now_p)
+        now_p += 50000000
+        if server_p.ready() {
+            break
+        }
+    }
+    check(server_p.ready(), String("promotion server did not become ready"))
+    let promo_struct = parse(#"{id:"minecraft:villager",Pos:[84.5d,-60.0d,4.5d],UUID:[I;101,102,103,104],Health:20.0f}"#)!
+    let promo_mob = parse(#"{id:"minecraft:cow",Pos:[86.5d,-60.0d,6.5d],UUID:[I;201,202,203,204],Health:10.0f}"#)!
+    server_p.stash_pregen_structure_entities(0, promo_pos, [promo_struct])
+    server_p.stash_generated_entities(0, promo_pos, [promo_mob])
+    _ = server_p.take_logs()
+
+    server_p.rcon(String("forceload add 80 0"))
+    let fl_reply = server_p.rcon_reply()
+    check(fl_reply.contains("5, 0"), "forceload add 80 0 failed: {fl_reply}")
+    // Simulated ticks can outrun the lighting worker before the chunk becomes full.
+    let promotion_start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(promotion_start) < 5.0 {
+        server_p.tick(now_p)
+        settle_server(net_p, mut server_p, now_p)
+        now_p += 50000000
+        if server_p.pregen_structure_entities_count(0) == 0 and server_p.generated_entities_count(0) == 0 {
+            break
+        }
+    }
+    check(server_p.pregen_structure_entities_count(0) == 0, "promoted chunk must drain pregen_structures (got {server_p.pregen_structure_entities_count(0)}, gen={server_p.generated_entities_count(0)}, fl={fl_reply})")
+    check(server_p.generated_entities_count(0) == 0, String("promoted chunk must drain generated"))
+    // Give EntityIoThread one more tick/settle cycle to deliver the disk entity chunk read.
+    for _ in 0..4 {
+        server_p.tick(now_p)
+        settle_server(net_p, mut server_p, now_p)
+        now_p += 50000000
+    }
+
+    server_p.rcon(String("execute if entity @e[type=minecraft:villager]"))
+    let villager_reply = server_p.rcon_reply()
+    check(villager_reply == "Test passed. Count: 1", "promoted structure entity missing: {villager_reply}")
+    server_p.rcon(String("execute if entity @e[type=minecraft:cow]"))
+    let cow_reply = server_p.rcon_reply()
+    check(cow_reply == "Test passed. Count: 1", "promoted generated mob missing: {cow_reply}")
+    server_p.rcon(String("execute if entity @e[type=minecraft:chicken]"))
+    let chicken_reply = server_p.rcon_reply()
+    check(chicken_reply == "Test passed. Count: 1", "disk entity chunk was not read: {chicken_reply}")
+    server_p.rcon(String("execute if entity @e[type=minecraft:pig]"))
+    let pig_reply = server_p.rcon_reply()
+    check(pig_reply == "Test failed", "added_own failed to deduplicate disk entity with structure UUID: {pig_reply}")
+
+    // 3. `stop()` must also flush unpromoted `pregen_structures` and `generated` for a chunk
+    //    that is still loaded (`has_column == true`) before `entity_visibility` runs on it.
+    let loaded_unpromoted = ChunkPos { x: 10, z: 0 }
+    server_p.rcon(String("forceload add 160 0"))
+    let fl2_reply = server_p.rcon_reply()
+    check(fl2_reply.contains("10, 0"), "forceload add 160 0 failed: {fl2_reply}")
+    settle_server(net_p, mut server_p, now_p)
+    let stop_struct = parse(#"{id:"minecraft:villager",Pos:[164.5d,-60.0d,4.5d],UUID:[I;401,402,403,404],Health:20.0f}"#)!
+    let stop_mob = parse(#"{id:"minecraft:cow",Pos:[166.5d,-60.0d,6.5d],UUID:[I;501,502,503,504],Health:10.0f}"#)!
+    server_p.stash_pregen_structure_entities(0, loaded_unpromoted, [stop_struct])
+    server_p.stash_generated_entities(0, loaded_unpromoted, [stop_mob])
+    server_p.flush_unloaded_generated(0)
+    check(server_p.pregen_structure_entities_count(0) == 1, "loaded unpromoted chunk must stay in pregen_structures during normal flush (got {server_p.pregen_structure_entities_count(0)})")
+    check(server_p.generated_entities_count(0) == 1, "loaded unpromoted chunk must stay in generated during normal flush (got {server_p.generated_entities_count(0)})")
+    stop_server(net_p, mut server_p, 500000000)
+
+    let stop_chunk = read_entity_chunk_via_io(promo_entities_dir, loaded_unpromoted)
+    check(stop_chunk.entities.len() == 2, "stop() must flush loaded unpromoted chunk entities, got {stop_chunk.entities.len()}")
+    check(stop_chunk.entities[0].tag["id"] == Tag.Str(String("minecraft:villager")), String("stop()-flushed loaded chunk must place structure entity first"))
+    check(stop_chunk.entities[1].tag["id"] == Tag.Str(String("minecraft:cow")), String("stop()-flushed loaded chunk must place generated mob second"))
+
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+    println("ok pregen_structure_entities_promotion_and_unload")
 }
 
 fn save_generated_for_takeover(v: Vanilla, folder: String, mode: str) -> (List<u8>?, List<String>) {
@@ -778,6 +927,7 @@ pub fn main() {
     test_light_idle_release()
     let v = load_vanilla_data()
     test_flush_unloaded_generated_roundtrip(v)
+    test_pregen_structure_entities_promotion_and_unload(v)
     test_generated_takeover(v)
     test_scheduler_renewal_eviction(v)
     println("ok")

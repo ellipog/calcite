@@ -5646,6 +5646,10 @@ struct LevelEntities {
     // The mobs each chunk spawned as it generated, saved as `ProtoChunk.addEntity` saves them,
     // till it comes to be full and they're loaded again (CAL-161).
     generated: OpenHashMap<i64, List<Tag>> = OpenHashMap<i64, List<Tag>>()
+    // Structure entities rescued before a bulk pregen refill can unload their chunk, kept separate
+    // from `generated` so promotion still runs `add_world_entities_tags` (populating `added_own`),
+    // while direct unload writes `[structures..., generated...]` in ProtoChunk order.
+    pregen_structures: OpenHashMap<i64, List<Tag>> = OpenHashMap<i64, List<Tag>>()
     jobs: EntityJobs? = none
     // Unloaded entity chunk snapshots held until durably confirmed in a rescue-journal batch
     // `(pos, tag, earliest_submitted_seq)`, and chunks reloaded before commit whose live state
@@ -14242,6 +14246,15 @@ impl Network {
                     i += 1
                     continue
                 }
+                // A refill can release these chunks before their next visibility pass.
+                var structures = List<(i64, List<Tag>)>()
+                for k in ready {
+                    let tags = self.levels[d].take_pregen_entities(k)
+                    if not tags.is_empty() {
+                        structures.push((k, tags))
+                    }
+                }
+                self.queue_pregen_structures(d, structures)
                 run.task.step_ready(mut self.levels[d], now, false, max_held, max_started, ready)
             } else {
                 _ = self.levels[d].take_pregen_ready()
@@ -15854,6 +15867,10 @@ impl Network {
             _ = self.handle(e, now)
         }
         if now >= next or woken {
+            // Drain completed reads on the deadline too. An idle worker may never wake us again.
+            if not woken {
+                self.drain_worker_results(now, false)
+            }
             next = now + self.tick_nanos()
             self.tick(now)
             self.sweep(now)
@@ -16039,82 +16056,88 @@ impl Network {
             Event.Datagram(_) => return (false, false),
             Event.Woken => {
                 self.sent()
-                self.pois_read()
-                let batch = not self.link.replaying() and not self.link.recording()
-                if batch {
-                    let dim_count = self.levels.len()
-                    var pump_dims = List<bool>()
-                    var dispatch_dims = List<bool>()
-                    var light_dims = List<bool>()
-                    pump_dims.reserve(dim_count)
-                    dispatch_dims.reserve(dim_count)
-                    light_dims.reserve(dim_count)
-                    for _ in 0..dim_count {
-                        pump_dims.push(false)
-                        dispatch_dims.push(false)
-                        light_dims.push(false)
-                    }
-                    var had_reads = false
-                    for dim in 0..dim_count {
-                        let (read_d, need_pump_d) = self.dimension_read_opt(dim, true)
-                        if read_d {
-                            had_reads = true
-                            dispatch_dims[dim] = true
-                            if need_pump_d {
-                                pump_dims[dim] = true
-                            }
-                        }
-                    }
-                    for level in mut self.levels { level.retry_terrain() }
-                    self.entities_read()
-                    var light_any = false
-                    for dim in 0..dim_count {
-                        if self.light_done_in_opt(dim, true) {
-                            light_any = true
-                            light_dims[dim] = true
-                            pump_dims[dim] = true
-                            dispatch_dims[dim] = true
-                        }
-                    }
-                    self.saves_done()
-                    for dim in 0..dim_count {
-                        if light_dims[dim] {
-                            self.sequences_to(dim)
-                            self.level_lines()
-                            self.generation_spawns(dim)
-                            self.record_starts()
-                        }
-                    }
-                    if not self.halted and self.players_online() == 0 and not self.pregens.is_empty() and (had_reads or light_any or self.pregen_has_ready()) {
-                        self.pregen_step_opt(now, true, mut pump_dims, mut dispatch_dims)
-                    }
-                    for dim in 0..dim_count {
-                        if pump_dims[dim] {
-                            self.levels[dim].pump()
-                            self.flush_unloaded_generated(dim)
-                        }
-                        if light_dims[dim] {
-                            self.levels[dim].wake_light()
-                        }
-                        if dispatch_dims[dim] {
-                            self.levels[dim].dispatch()
-                        }
-                    }
-                } else {
-                    let had_reads = self.chunks_read_any()
-                    self.entities_read()
-                    let light_any = self.light_done_any()
-                    self.saves_done()
-                    if had_reads or light_any or self.pregen_has_ready() {
-                        self.pregen_refill(now)
-                    }
-                }
+                self.drain_worker_results(now, true)
                 if flush_now {
                     self.flush()
                     return (false, false)
                 }
                 return (false, true)
             },
+        }
+    }
+
+    fn drain_worker_results(mut self, now: u64, refill_pregen: bool) {
+        self.pois_read()
+        let batch = not self.link.replaying() and not self.link.recording()
+        if batch {
+            let dim_count = self.levels.len()
+            var pump_dims = List<bool>()
+            var dispatch_dims = List<bool>()
+            var light_dims = List<bool>()
+            pump_dims.reserve(dim_count)
+            dispatch_dims.reserve(dim_count)
+            light_dims.reserve(dim_count)
+            for _ in 0..dim_count {
+                pump_dims.push(false)
+                dispatch_dims.push(false)
+                light_dims.push(false)
+            }
+            var had_reads = false
+            for dim in 0..dim_count {
+                let (read_d, need_pump_d) = self.dimension_read_opt(dim, true)
+                if read_d {
+                    had_reads = true
+                    dispatch_dims[dim] = true
+                    if need_pump_d {
+                        pump_dims[dim] = true
+                    }
+                }
+            }
+            for level in mut self.levels { level.retry_terrain() }
+            self.entities_read()
+            var light_any = false
+            for dim in 0..dim_count {
+                if self.light_done_in_opt(dim, true) {
+                    light_any = true
+                    light_dims[dim] = true
+                    pump_dims[dim] = true
+                    dispatch_dims[dim] = true
+                }
+            }
+            self.saves_done()
+            for dim in 0..dim_count {
+                if light_dims[dim] {
+                    self.sequences_to(dim)
+                    self.level_lines()
+                    self.generation_spawns(dim)
+                    if refill_pregen {
+                        self.record_starts()
+                    }
+                }
+            }
+            if refill_pregen and not self.halted and self.players_online() == 0 and not self.pregens.is_empty() and (had_reads or light_any or self.pregen_has_ready()) {
+                self.pregen_step_opt(now, true, mut pump_dims, mut dispatch_dims)
+            }
+            for dim in 0..dim_count {
+                if pump_dims[dim] {
+                    self.levels[dim].pump()
+                    self.flush_unloaded_generated(dim)
+                }
+                if light_dims[dim] {
+                    self.levels[dim].wake_light()
+                }
+                if dispatch_dims[dim] {
+                    self.levels[dim].dispatch()
+                }
+            }
+        } else {
+            let had_reads = self.chunks_read_any()
+            self.entities_read()
+            let light_any = self.light_done_any()
+            self.saves_done()
+            if refill_pregen and (had_reads or light_any or self.pregen_has_ready()) {
+                self.pregen_refill(now)
+            }
         }
     }
 
@@ -17079,6 +17102,21 @@ impl Network {
             some(d) => not d.host.plugins.is_empty(),
             none => false,
         }
+    }
+
+    // Whether a plugin may read or move a row while the level `d`'s split entity tick runs, so it
+    // seals no owner (CAL-2549): where the host says one may, `blocks_entity_seal`, or something
+    // a plugin set waits in the level's queue, or the goals, brains or paths of mobs are still
+    // edited as a plugin disabled this tick left them, or a plugin's command may run as an
+    // advancement's reward function does in a player's tick.
+    fn plugins_block_seal(self, d: usize) -> bool {
+        let driver = self.driver.value else return false
+        if driver.host.blocks_entity_seal() or self.levels[d].queue.waiting() { return true }
+        if not self.goal_table.is_empty() or not self.brain_table.edits.is_empty() or not self.path_table.is_empty() { return true }
+        // A command registered since the tick's sync has no merged tree yet, but would run.
+        if self.plugin_commands == none and driver.host.command_versions().0 == 0 { return false }
+        let advancements = self.world.advancements else return false
+        return advancements.value.all.any(|a| a.rewards.function != none)
     }
 
     /// The tick that ran took `took` nanoseconds, kept where it ran on past its autosave, as
@@ -39951,7 +39989,8 @@ impl Network {
     fn inventory_changed(mut self, con: mut Connection, changed: Tag?) {
         // Only those whose one item may be the stack's, so most aren't copied (CAL-227).
         let d = con.player.dim
-        let shared = self.levels[d].world_loot() else return
+        // The first inventory sync can precede the level's first tick.
+        let shared = self.loot_of() else return
         let item = shared.value.item_key(changed.copy())
         let listening = con.player.advancements.listening_kept(String("minecraft:inventory_changed"), inventory_may_hold, item)
         if listening.is_empty() {
@@ -50982,10 +51021,10 @@ impl Network {
             // The owners whose lent mobs keep no cut copy this tick, found before anything writes a
             // row (CAL-2305).
             if split {
-                // A plugin may move or read any row mid-tick, and an enchantment of a data pack's
-                // may reach past what the seal bounds, so neither seals any.
+                // A plugin that may move or read any row mid-tick, and an enchantment of a data
+                // pack's that may reach past what the seal bounds, seal none (CAL-2549).
                 let far = if let loot = self.levels[d].world_loot() { loot.value.enchanting.far_effects } else { true }
-                let quiet = not far and not self.has_plugins()
+                let quiet = not far and not self.plugins_block_seal(d)
                 let seen = if not quiet { List<Follower>() } else if let regions = es.regions { regions.value.players.copy() } else { List<Follower>() }
                 es.list.plan_skips(self.levels[d], seen, self.living_facts, quiet)
             }
@@ -83998,6 +84037,42 @@ impl Network {
         }
     }
 
+    fn queue_generated(mut self, d: usize, batch: own List<(i64, List<Tag>)>) {
+        if batch.is_empty() {
+            return
+        }
+        var pending = batch
+        var es = self.take_entities(d)
+        while let (k, tags) = pending.pop() {
+            if let previous = es.generated.remove(k) {
+                var combined = previous
+                combined.extend(tags)
+                es.generated.insert(k, combined)
+            } else {
+                es.generated.insert(k, tags)
+            }
+        }
+        self.put_entities(d, es)
+    }
+
+    fn queue_pregen_structures(mut self, d: usize, batch: own List<(i64, List<Tag>)>) {
+        if batch.is_empty() {
+            return
+        }
+        var pending = batch
+        var es = self.take_entities(d)
+        while let (k, tags) = pending.pop() {
+            if let previous = es.pregen_structures.remove(k) {
+                var combined = previous
+                combined.extend(tags)
+                es.pregen_structures.insert(k, combined)
+            } else {
+                es.pregen_structures.insert(k, tags)
+            }
+        }
+        self.put_entities(d, es)
+    }
+
     // The spawn step of each fresh chunk of the level `d` that's ready for it, in the order they
     // came to be (CAL-161), as `NoiseBasedChunkGenerator.spawnOriginalMobs` runs it before the
     // chunk's full: its mobs kept as tags for it, and the chunk loaded, so it can come to be.
@@ -84079,6 +84154,17 @@ impl Network {
                 }
                 self.levels[d].unimplemented("{name} among the mobs chunks spawn as they generate")
             }
+            // Bulk saves skip the load that clamps health after spawn randomizes max health.
+            if not maker.made.is_empty() {
+                let lf = maker.lf.take()!
+                for mob in mut maker.made {
+                    let health = mob.living.health()
+                    if health > mob.living.max_health(lf) {
+                        mob.living.set_health(lf, health)
+                    }
+                }
+                maker.lf = some(lf)
+            }
             let made = saved_generated_mobs(maker.made)
             self.levels[d].spawned(pos)
             if not made.is_empty() {
@@ -84090,13 +84176,7 @@ impl Network {
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
-        if not generated_batch.is_empty() {
-            var es = self.take_entities(d)
-            while let (k, made) = generated_batch.pop() {
-                es.generated.insert(k, made)
-            }
-            self.put_entities(d, es)
-        }
+        self.queue_generated(d, generated_batch)
     }
 
     // `DebugLevelSource.spawnOriginalMobs` (CAL-1541): for each chunk in `ready`, walks x in
@@ -84191,13 +84271,7 @@ impl Network {
         if mf != none {
             self.mob_facts = mf
         }
-        if not generated_batch.is_empty() {
-            var es = self.take_entities(d)
-            while let (k, made) = generated_batch.pop() {
-                es.generated.insert(k, made)
-            }
-            self.put_entities(d, es)
-        }
+        self.queue_generated(d, generated_batch)
     }
 
     // `addEntity` of what the level `d` read, `got`: an item last in the tick list and paired
@@ -84933,7 +85007,13 @@ impl Network {
                             }
                         }
                     }
-                    let world_tags = self.levels[d].take_world_entities(pos)
+                    var world_tags = es.pregen_structures.remove(k) ?? List<Tag>()
+                    let rest_tags = self.levels[d].take_world_entities(pos)
+                    if world_tags.is_empty() {
+                        world_tags = rest_tags
+                    } else if not rest_tags.is_empty() {
+                        world_tags.extend(rest_tags)
+                    }
                     let has_gen = es.generated.contains(k)
                     if has_existing or not world_tags.is_empty() or has_gen {
                         self.put_entities(d, es)
@@ -85042,18 +85122,22 @@ impl Network {
         }
     }
 
-    // Flushes `es.generated` entries whose chunks unloaded before `entity_visibility` processed
-    // `FullChange.Came` (e.g. fast pregen refill unloading a newly spawned chunk immediately, or
-    // server shutdown), saving their generated mobs to `entities/` and freeing the NBT tags
-    // (CAL-593). Called from pregen and the stop and restart save paths so normal gameplay keeps
+    // Flushes `es.pregen_structures` and `es.generated` entries whose chunks unloaded before
+    // `entity_visibility` processed `FullChange.Came` (e.g. fast pregen refill unloading a newly
+    // spawned chunk immediately), saving `[structures..., generated...]` in ProtoChunk order to
+    // `entities/` and freeing the NBT tags (CAL-593). Called from pregen so normal gameplay keeps
     // Vanilla's exact `postLoadProtoChunk` promotion behavior.
     pub fn flush_unloaded_generated(mut self, d: usize) {
+        self.flush_generated_entities(d, false)
+    }
+
+    fn flush_generated_entities(mut self, d: usize, include_loaded: bool) {
         if d >= self.entities.len() or d >= self.levels.len() or self.link.replaying() {
             return
         }
         if let cx_eb_71947 = self.entities[d] {
             let es_ref = cx_eb_71947.value else panic("empty es")
-            if es_ref.generated.is_empty() or es_ref.jobs == none {
+            if (es_ref.generated.is_empty() and es_ref.pregen_structures.is_empty()) or es_ref.jobs == none {
                 return
             }
         } else {
@@ -85061,8 +85145,15 @@ impl Network {
         }
         var es = self.take_entities(d)
         var gone = List<i64>()
+        var seen = OpenHashSet<i64>()
+        for (k, _) in es.pregen_structures {
+            if (include_loaded or not self.levels[d].has_column(k)) and not es.visible.contains(k) and not es.loads.contains(k) {
+                seen.insert(k)
+                gone.push(k)
+            }
+        }
         for (k, _) in es.generated {
-            if not self.levels[d].has_column(k) and not es.visible.contains(k) and not es.loads.contains(k) {
+            if not seen.contains(k) and (include_loaded or not self.levels[d].has_column(k)) and not es.visible.contains(k) and not es.loads.contains(k) {
                 gone.push(k)
             }
         }
@@ -85071,7 +85162,14 @@ impl Network {
                 var j = held
                 j.begin_write_group()
                 for k in gone {
-                    let tags = es.generated.remove(k) else continue
+                    var tags = es.pregen_structures.remove(k) ?? List<Tag>()
+                    if let mobs = es.generated.remove(k) {
+                        if tags.is_empty() {
+                            tags = mobs
+                        } else {
+                            tags.extend(mobs)
+                        }
+                    }
                     if not tags.is_empty() {
                         let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
                         es.empty.remove(k)
@@ -85087,7 +85185,7 @@ impl Network {
 
     fn prepare_world_save(mut self, close_tickets: bool) {
         for d in self.all_levels() {
-            self.flush_unloaded_generated(d)
+            self.flush_generated_entities(d, true)
             if close_tickets {
                 self.levels[d].deactivate_tickets_on_closing()
             }
@@ -85105,11 +85203,25 @@ impl Network {
         }
     }
 
+    /// Number of chunks currently holding rescued pregen structure entities in level `d`.
+    pub fn pregen_structure_entities_count(self, d: usize) -> usize {
+        if d >= self.entities.len() {
+            return 0
+        }
+        return match self.entities[d] {
+            some(cx_eb_71995) => { let es = cx_eb_71995.value else panic("empty es"); es.pregen_structures.len() },
+            none => 0,
+        }
+    }
+
     /// Stashes generated mob NBT tags for chunk `pos` in level `d`, for tests (CAL-593).
     pub fn stash_generated_entities(mut self, d: usize, pos: ChunkPos, tags: own List<Tag>) {
-        var es = self.take_entities(d)
-        es.generated.insert(pos.pack(), tags)
-        self.put_entities(d, es)
+        self.queue_generated(d, [(pos.pack(), tags)])
+    }
+
+    /// Stashes rescued pregen structure entity NBT tags for chunk `pos` in level `d`, for tests.
+    pub fn stash_pregen_structure_entities(mut self, d: usize, pos: ChunkPos, tags: own List<Tag>) {
+        self.queue_pregen_structures(d, [(pos.pack(), tags)])
     }
 
     // The chunks of the level `d` that stopped being full in the distance manager's run just now,
