@@ -26,10 +26,11 @@ import std.palette.{BitStorage}
 import storage.chunk.{ChunkData, Upgrade}
 import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR}
-import world.chunk.{Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, TerrainEdits, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
+import world.chunk.{Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, RegionEdit, TerrainEdits, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
 import world.pos.{BlockPos}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.biome_manager.{Zoom}
+import worldgen.density.{StageRegion}
 import world.block_entity_updates.{block_entity_class, block_entity_ids, kind_of, load_static}
 import worldgen.block_entities.{components_loaded, fresh_of, loaded, loaded_reporting}
 import worldgen.facts.{Facts}
@@ -1289,12 +1290,34 @@ impl RegionChunk {
         }
         if let edits = rc.filled.terrain_edits.take() {
             rc.apply_provider_edits(facts, edits.value)
+            // A stage before the features only asks for ticks, in its own chunk.
+            for op in edits.value.ops {
+                match op {
+                    RegionEdit.BlockTick(kind, x, y, z, priority) => {
+                        if not rc.block_ticks.any(|t| t.kind == kind and t.x == x and t.y == y and t.z == z) {
+                            rc.block_ticks.push(Tick { kind: kind, x: x, y: y, z: z, priority: priority })
+                        }
+                    },
+                    RegionEdit.FluidTick(kind, x, y, z) => {
+                        if not rc.fluid_ticks.any(|t| t.kind == kind and t.x == x and t.y == y and t.z == z) {
+                            rc.fluid_ticks.push(Tick { kind: kind, x: x, y: y, z: z, priority: 0 })
+                        }
+                    },
+                    _ => {},
+                }
+            }
         }
         rc.refresh_max_ocean_floor()
         return rc
     }
 
     fn apply_provider_edits(mut self, facts: Facts, edits: TerrainEdits) {
+        self.apply_provider_heights(edits)
+        self.entities.extend(edits.entities.copy())
+        for tag in edits.block_entities { self.apply_provider_block_entity(facts, tag) }
+    }
+
+    fn apply_provider_heights(mut self, edits: TerrainEdits) {
         for (kind, columns) in edits.heights {
             if kind == WORLD_SURFACE_WG {
                 self.filled.world_surface = columns.copy()
@@ -1307,19 +1330,19 @@ impl RegionChunk {
             }
         }
         self.refresh_all_primed()
-        self.entities.extend(edits.entities.copy())
-        for tag in edits.block_entities {
-            let Tag.Compound(fields) = tag else continue
-            let be = saved_block_entity(fields) else continue
-            if be.y < self.filled.min_y or be.y >= self.filled.min_y + self.filled.height { continue }
-            let state = self.state_at(facts, be.x, be.y, be.z)
-            if facts.block_entity_kind(facts.block(state)) != some(be.kind.copy()) { continue }
-            if let i = self.find_be(be.x, be.y, be.z) {
-                self.block_entities[i] = be
-            } else {
-                self.pending_log.push((be.x, be.y, be.z, true))
-                self.push_be(be)
-            }
+    }
+
+    fn apply_provider_block_entity(mut self, facts: Facts, tag: Tag) {
+        let Tag.Compound(fields) = tag else return
+        let be = saved_block_entity(fields) else return
+        if be.y < self.filled.min_y or be.y >= self.filled.min_y + self.filled.height { return }
+        let state = self.state_at(facts, be.x, be.y, be.z)
+        if facts.block_entity_kind(facts.block(state)) != some(be.kind.copy()) { return }
+        if let i = self.find_be(be.x, be.y, be.z) {
+            self.block_entities[i] = be
+        } else {
+            self.pending_log.push((be.x, be.y, be.z, true))
+            self.push_be(be)
         }
     }
 
@@ -1335,6 +1358,56 @@ impl RegionChunk {
             }
         }
         self.max_ocean_floor = m
+    }
+}
+
+/// The nine chunks of `region` as a worldgen provider that decorates its middle one reads them
+/// (CAL-2663).
+pub struct RegionReads {
+    facts: Shared<Facts>
+    cx: i32
+    cz: i32
+    min_y: i32
+    height: i32
+    chunks: Shared<List<RegionChunk>>
+    biomes: List<Shared<List<i32>>>
+}
+
+impl RegionReads {
+    pub fn of(facts: Facts, r: Region) -> RegionReads {
+        return RegionReads { facts: Shared(facts.copy()), cx: r.cx, cz: r.cz, min_y: r.min_y, height: r.height, chunks: Shared(r.chunks.copy()), biomes: r.zoom.chunks.copy() }
+    }
+
+    fn chunk(self, cx: i32, cz: i32) -> usize? {
+        let dx = i64(cx) - i64(self.cx) + 1
+        let dz = i64(cz) - i64(self.cz) + 1
+        if dx < 0 or dx > 2 or dz < 0 or dz > 2 { return none }
+        return some(usize.wrap(dz * 3 + dx))
+    }
+
+    fn at(self, x: i32, y: i32, z: i32) -> usize? {
+        if y < self.min_y or y >= self.min_y + self.height { return none }
+        return self.chunk(x >> 4, z >> 4)
+    }
+}
+
+impl StageRegion for RegionReads {
+    fn state(self, x: i32, y: i32, z: i32) -> u32? {
+        let c = self.at(x, y, z) else return none
+        return some(self.chunks.value[c].state_at(self.facts.value, x, y, z))
+    }
+
+    fn biome(self, x: i32, y: i32, z: i32) -> u32? {
+        let c = self.at(x, y, z) else return none
+        let q = usize.wrap(((y - self.min_y) >> 4) * 64 + ((x >> 2) & 3) * 16 + ((y >> 2) & 3) * 4 + ((z >> 2) & 3))
+        if let edited = self.chunks.value[c].filled.provider_biomes { return some(u32.wrap(edited.value[q])) }
+        if c >= self.biomes.len() or q >= self.biomes[c].value.len() { return none }
+        return some(u32.wrap(self.biomes[c].value[q]))
+    }
+
+    fn entities(self, cx: i32, cz: i32) -> List<Tag>? {
+        let c = self.chunk(cx, cz) else return none
+        return some(self.chunks.value[c].entities.copy())
     }
 }
 
@@ -1533,6 +1606,18 @@ pub interface StructureMobs {
 }
 
 impl Region {
+    /// Sets the block, or schedules the tick, a worldgen provider asked for in the nine chunks;
+    /// whether `op` was one of those (CAL-2663).
+    pub fn apply_provider_op(mut self, facts: Facts, op: RegionEdit) -> bool {
+        match op {
+            RegionEdit.Block(x, y, z, state, flags) => { _ = self.set_block(facts, x, y, z, state, flags) },
+            RegionEdit.BlockTick(kind, x, y, z, priority) => self.schedule_block(kind, x, y, z, 0, priority),
+            RegionEdit.FluidTick(kind, x, y, z) => self.schedule_fluid(kind, x, y, z),
+            _ => return false,
+        }
+        return true
+    }
+
     pub fn apply_provider_features(mut self, facts: Facts, chunk: Chunk) {
         let x = self.cx * 16
         let z = self.cz * 16
@@ -1579,9 +1664,41 @@ impl Region {
             }
         }
         if let edits = chunk.terrain_edits {
-            self.chunks[4].apply_provider_edits(facts, edits.value)
+            self.chunks[4].apply_provider_heights(edits.value)
             self.chunks[4].refresh_max_ocean_floor()
         }
+    }
+
+    /// Adds the entities and block entities a worldgen provider made as it decorated the middle
+    /// chunk, each to the one of the nine it's in, once everything else it asked for is done; a
+    /// full chunk takes none, as an imposter's `addEntity` drops them (CAL-2663).
+    pub fn apply_provider_data(mut self, facts: Facts, edits: TerrainEdits) {
+        for tag in edits.entities {
+            let Tag.Compound(fields) = tag else continue
+            let c = if let Tag.List(at) = fields.find("Pos") {
+                if at.len() != 3 { continue }
+                let Tag.Double(x) = at[0] else continue
+                let Tag.Double(z) = at[2] else continue
+                self.chunk_at(i32.saturate(x.floor()), i32.saturate(z.floor()))
+            } else { some(4usize) }
+            let into = c else continue
+            if self.chunks[into].imposter { continue }
+            self.touch(into)
+            self.chunks[into].entities.push(tag.copy())
+        }
+        for tag in edits.block_entities {
+            let Tag.Compound(fields) = tag else continue
+            let Tag.Int(x) = fields.find("x") else continue
+            let Tag.Int(z) = fields.find("z") else continue
+            let into = self.chunk_at(x, z) else continue
+            if self.chunks[into].imposter { continue }
+            self.touch(into)
+            self.chunks[into].apply_provider_block_entity(facts, tag)
+        }
+    }
+
+    fn touch(mut self, c: usize) {
+        if c < 16usize { self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c)) }
     }
 
     /// The region around the chunk at `cx`, `cz`, from the nine chunks' terrain, with the chunks

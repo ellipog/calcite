@@ -39,13 +39,14 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import registry.songs.{Songs}
+import resources.identifier.{Identifier}
 import server.counters.{IdBlock, Seeds}
 import server.log.{Entry, invalid_provider_starts}
 import std.math.{PI, sin, cos}
 import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
 import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, SavedTick}
 import world.biome_palette.{BiomeContainer}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, TerrainEdits, WORLD_SURFACE, WORLD_SURFACE_WG, hash_u16_section, hash_u32_section}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, RegionEdit, Section, TerrainEdits, WORLD_SURFACE, WORLD_SURFACE_WG, hash_u16_section, hash_u32_section}
 import world.difficulty.{LocalDifficulty, Moon}
 import world.modes.{Difficulty}
 import world.living.{LivingFacts}
@@ -61,7 +62,7 @@ import worldgen.blending.{BlendTables, Blender, Border}
 import worldgen.biome_source.{BiomeSource, climate_of, holder_set, read_parameter, read_source}
 import worldgen.carver.{Carvers, Corners, generate_carving_mask_program, recycle_carving_mask, retrogen_terrain_program}
 import worldgen.climate.{Parameter, quantize}
-import worldgen.density.{DensitySource, Functions, data_json}
+import worldgen.density.{DensitySource, Functions, StageAccess, data_json}
 import worldgen.facts.{BlockSet, Facts}
 import worldgen.flat_gen.{FlatGen, flat_terrain, spawn_height}
 import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_TERRAIN}
@@ -73,15 +74,16 @@ import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, nearest_biome, neares
 import worldgen.material.{CarvingData, Materials, Rules, build_surface_fused_program, collect_material_roots, materials, precompile_materials, precompile_rules, read_rules}
 import worldgen.pieces.{JigsawPiece, Piece, PieceData, PieceLoads, Start, TemplatePiece, make_box, random_horizontal, reloaded_start, start_of_tag, template_id}
 import worldgen.providers.{Anchor, GenContext, HeightProvider}
-import worldgen.placing.{Placer, decorate_structured, place_in_area}
+import worldgen.placing.{Placer, decorate_parts, decorate_structured, place_in_area}
 import worldgen.pool_pieces.{ElementCache, jigsaw_chunks, place_jigsaw}
 import worldgen.predicates.{Readers}
 import worldgen.references.{Refs, StartMap, chunk_key, registry_order}
-import worldgen.region.{Placing, PoiChange, Region, RegionChunk, RegionScratch, packed_heights}
+import worldgen.region.{Placing, PoiChange, Region, RegionChunk, RegionReads, RegionScratch, packed_heights}
 import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D, sample}
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
 import worldgen.debug_gen.{place_debug}
+import worldgen.stage_queries.{QueryWorld, WorldQueries}
 import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, prepare_block_spread, ring_search, start_tag_at}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
@@ -422,6 +424,8 @@ pub struct StartOutput {
     pub rejected: String? = none
     /// Whether the generator that owns the starts couldn't make them now (CAL-2663).
     pub unavailable: bool = false
+    /// The structures it asked for a start of in the chunk, and whether in any biome.
+    pub asked: List<(String, bool)> = []
 }
 
 pub interface TerrainProvider {
@@ -982,7 +986,89 @@ impl Job {
 
 impl Worker {
     fn density_source(self) -> DensitySource {
-        return DensitySource { functions: self.w.functions.copy(), data: self.zip.copy() }
+        return self.stage_source(StageAccess {})
+    }
+
+    // What a provider's stage samples and reads, the generator's own answers added to `given`.
+    fn stage_source(self, given: own StageAccess) -> DensitySource {
+        var access = given
+        if let world = self.query_world { access.queries = some(WorldQueries { world: world.copy(), flat: self.w.flat.copy(), sea: self.w.sea_level() }) }
+        return DensitySource { functions: self.w.functions.copy(), data: self.zip.copy(), access: some(Shared(access)) }
+    }
+
+    // Does one of the things a provider asked for as it decorated `r`'s middle chunk: what went
+    // wrong, if anything did (CAL-2663).
+    fn place_edit(mut self, edit: RegionEdit, starts: mut StartMap, refs: List<Refs>, r: mut Region) -> String? {
+        if r.apply_provider_op(self.g.env.facts, edit) { return none }
+        match edit {
+            RegionEdit.Vanilla(parts) => {
+                if self.debug { return none }
+                match decorate_parts(self.g, self.w, self.placer, mut starts, refs, mut r, self.seed, parts) {
+                    ok => {},
+                    err(t) => return some("vanilla's decoration failed: {t.exception}: {t.message}"),
+                }
+            },
+            RegionEdit.Feature(id, x, y, z, seed) => {
+                let placed = self.g.catalog.value.placed_of(id) != none or has_data(self.zip.value, "placed_feature", id)
+                let i = match self.catalog_feature(placed, Json.Str(id.copy())) {
+                    ok(found) => found,
+                    err(why) => return some(why),
+                }
+                var random = AnyRandom.of(self.legacy, seed)
+                if placed {
+                    if let err(t) = place_placed(self.g, mut r, mut random, i, x, y, z, false) { return some("the placed feature {id} at {x}, {y}, {z}: {t.exception}: {t.message}") }
+                } else if let err(t) = place_feature(self.g, mut r, mut random, i, x, y, z) {
+                    return some("the feature {id} at {x}, {y}, {z}: {t.exception}: {t.message}")
+                }
+            },
+            RegionEdit.Template(t) => {
+                let i = self.known_template(t.id) else return some("there's no structure template {t.id}")
+                var settings = template_settings(TemplatePlacement { id: t.id.copy(), mirror: t.mirror, rotation: t.rotation, integrity: t.integrity, seed: t.seed, millis: 0, strict: false, ignore_entities: not t.entities })
+                settings.bounds = some(Bounds { min_x: (r.cx - 1) * 16, min_y: r.min_y, min_z: (r.cz - 1) * 16, max_x: r.cx * 16 + 31, max_y: r.min_y + r.height - 1, max_z: r.cz * 16 + 31 })
+                let template = self.w.templates.list[i].copy()
+                var random = LegacyRandom.new(t.seed)
+                if let err(e) = place_in_world(self.g.env, mut r, template.value, t.x, t.y, t.z, t.x, t.y, t.z, settings, mut random, 2) {
+                    return some("the structure template {t.id} at {t.x}, {t.y}, {t.z}: {e.exception}: {e.message}")
+                }
+            },
+            _ => {},
+        }
+        return none
+    }
+
+    // The start of each structure of `asked` a provider asked for in the chunk, made as vanilla
+    // makes it but wherever it's asked for, in any biome where that's so too (CAL-2663). One that
+    // vanilla's generator can't fit there is left out.
+    fn asked_starts(mut self, asked: List<(String, bool)>, x: i32, z: i32, starts: mut List<Start>, problems: mut List<Entry>) {
+        for (id, anywhere) in asked {
+            if starts.any(|s| s.id == id) { continue }
+            let i = self.structure_index(id) else {
+                problems.push(Entry.warn("A worldgen plugin asked for the structure {id} in chunk [{x}, {z}], which this dimension doesn't have"))
+                continue
+            }
+            self.w.any_biome = anywhere
+            match generate(mut self.w, mut self.placer.pools, self.zip.value, self.placer.structures.value, i, x, z) {
+                ok(some(start)) => starts.push(start),
+                ok(none) => {},
+                err(t) => problems.push(Entry.warn("Couldn't make the structure {id} in chunk [{x}, {z}]: {t.exception}: {t.message}")),
+            }
+            self.w.any_biome = false
+        }
+    }
+
+    // The placed feature, or the feature, `value` names or is, by its place in the catalog, read
+    // into it if it's not there yet.
+    fn catalog_feature(mut self, placed: bool, value: Json) -> usize ! String {
+        if let Json.Str(id) = value {
+            if let known = if placed { self.g.catalog.value.placed_of(id) } else { self.g.catalog.value.feature_of(id) } { return known }
+        }
+        var cat = self.g.catalog.value.copy()
+        let i = if placed { try cat.read_placed(self.zip.value, self.g.env.facts, self.rd.value, value) } else { try cat.read_feature(self.zip.value, self.g.env.facts, self.rd.value, value) }
+        // What loading the templates a feature places logged (CAL-777, CAL-803).
+        self.w.logged.extend(cat.templates.logged.copy())
+        cat.templates.logged.clear()
+        self.g.catalog = Shared(cat)
+        return i
     }
 
     fn stage_registries(self) -> TerrainRegistries? {
@@ -1267,6 +1353,12 @@ fn stage_chunk(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, qu
     return Chunk.of(f.min_y, sections)
 }
 
+// Whether the packs have the `kind` of worldgen data `id` names.
+fn has_data(zip: Data, kind: str, id: String) -> bool {
+    let ok(name) = Identifier.parse(id) else return false
+    return zip.find("data/{name.namespace}/worldgen/{kind}/{name.path}.json") != none
+}
+
 fn apply_stage_chunk(f: mut Filled, table: BlockStates, chunk: Chunk, quarts: List<i32>, upscaled: mut List<BiomeContainer>) {
     var edited = List<i32>()
     for i in 0..chunk.section_count() {
@@ -1282,12 +1374,7 @@ fn apply_stage_chunk(f: mut Filled, table: BlockStates, chunk: Chunk, quarts: Li
     if not edited.is_empty() and edited != quarts { f.provider_biomes = some(Shared(edited)) }
     if let edits = chunk.terrain_edits {
         var merged = if let existing = f.terrain_edits { existing.value.copy() } else { TerrainEdits() }
-        for (kind, heights) in edits.value.heights {
-            if let old = merged.heights.position(|entry| entry.0 == kind) { _ = merged.heights.remove(old) }
-            merged.heights.push((kind, heights.copy()))
-        }
-        merged.entities.extend(edits.value.entities.copy())
-        merged.block_entities.extend(edits.value.block_entities.copy())
+        merged.merge(edits.value)
         f.terrain_edits = some(Shared(merged))
     }
     reprime_wg_heightmaps(mut f, table)
@@ -1342,6 +1429,8 @@ pub struct Worker {
     empty_structures: Tag
     // Reusable `init_c_fast9` scratch lists pooled across `Worker.decorate` calls.
     region_scratch: RegionScratch = RegionScratch {}
+    // What a worldgen provider's stages ask the generator, where there's a provider (CAL-2663).
+    query_world: Shared<QueryWorld>? = none
 }
 
 impl Worker {
@@ -1486,6 +1575,7 @@ impl Worker {
         mobs.seeding = some(Seeding.new(setup.entity_base ?? setup.seed))
         mobs.keeps_uuids = setup.entity_base != none
         var worker = Worker { zip: shared_zip.copy(), rd: Shared(rd), g: g, w: w, placer: placer, state: state, terrain: terrain, kernel: Shared(beard_kernel()), seed: setup.seed, targets: targets, mob_generation: spawns_mobs, legacy: legacy, mobs: mobs, flat_layers: flat_layers, flat_adjusted: flat_adjusted, debug: setup.debug, setup: held ?? Shared(setup.copy()), compile_logged: compile_logged, empty_structures: make_empty_structures_tag() }
+        if setup.terrain_hook != none { worker.query_world = some(Shared(QueryWorld.of(worker.w))) }
         // `createState` takes the generator's origin, which only a `dimension_origin` placement
         // reads, so it's only looked for where one may place (CAL-501).
         if worker.state.needs_origin(worker.placer.structures.value) {
@@ -1982,8 +2072,14 @@ impl Worker {
                     }
                     let known = self.placer.structures.value.structure_ids.copy()
                     let starts = match decode_starts(result.bytes, ChunkPos { x: x, z: z }, known, mut self) {
-                        ok(starts) => {
-                            hook.value.record_starts(x, z, result)
+                        ok(given) => {
+                            var starts = given
+                            var recorded = result.copy()
+                            if not result.asked.is_empty() {
+                                self.asked_starts(result.asked, x, z, mut starts, mut problems)
+                                if let ok(bytes) = encode_starts(starts) { recorded.bytes = bytes }
+                            }
+                            hook.value.record_starts(x, z, recorded)
                             starts
                         },
                         err(reason) => {
@@ -2306,9 +2402,9 @@ impl Worker {
                 if selected.value.claims_chunk_stage(WORLDGEN_STAGE_FEATURES) { some(selected.copy()) } else { none }
             } else { none }
         } else { none }
-        let before = if hook != none { some((r.copy(), starts.copy())) } else { none }
         // Vanilla places nothing where a generator owns the features (CAL-2663).
         let owned = if let selected = hook { selected.value.owns_stage(WORLDGEN_STAGE_FEATURES) } else { false }
+        var before = if hook != none and not owned { some((r.copy(), starts.copy())) } else { none }
         if owned {
         } else if problems.is_empty() and self.debug {
             match place_debug(self.g.env.facts, mut r, x * 16, z * 16) {
@@ -2322,23 +2418,50 @@ impl Worker {
             }
         }
         if let selected = hook {
-            let (original, original_starts) = before!
             let facts = self.g.env.facts.copy()
-            let source = stage_chunk(facts.table, original.chunks[4].filled, original.chunks[4].upscaled_biomes, original.zoom.chunks[4].value)
             var result = stage_chunk(facts.table, r.chunks[4].filled, r.chunks[4].upscaled_biomes, r.zoom.chunks[4].value)
+            var source = result.copy()
             var vanilla = true
-            let placed = selected.value.replace_chunk_stage(WORLDGEN_STAGE_FEATURES, x, z, facts.table, source, mut result, mut vanilla, self.stage_registries(), some(self.density_source()))
+            let reads = RegionReads.of(facts, r)
+            var access = StageAccess {}
+            if let (original, _) = before {
+                source = stage_chunk(facts.table, original.chunks[4].filled, original.chunks[4].upscaled_biomes, original.zoom.chunks[4].value)
+                access.region = some(RegionReads.of(facts, original))
+                access.decorated = some(reads)
+            } else {
+                access.region = some(reads)
+            }
+            let placed = selected.value.replace_chunk_stage(WORLDGEN_STAGE_FEATURES, x, z, facts.table, source, mut result, mut vanilla, self.stage_registries(), some(self.stage_source(access)))
             if let TerrainResult.Unavailable = placed {
-                let (untouched, _, _) = original.copy().finish_decorate(mut self.region_scratch)
-                return Made.Undecorated(DecorateJob { x: x, z: z, chunks: untouched, biomes: List<Shared<List<i32>>>(), refs: refs, starts: original_starts.copy() })
+                if let (original, original_starts) = before.take() {
+                    r = original
+                    starts = original_starts
+                }
+                let (untouched, _, _) = r.finish_decorate(mut self.region_scratch)
+                return Made.Undecorated(DecorateJob { x: x, z: z, chunks: untouched, biomes: List<Shared<List<i32>>>(), refs: refs, starts: starts })
             }
             if let TerrainResult.Replaced(_) = placed {
                 if not vanilla {
-                    r = original.copy()
-                    starts = original_starts.copy()
+                    if let (original, original_starts) = before.take() {
+                        r = original
+                        starts = original_starts
+                    }
                     problems.clear()
                 }
                 r.apply_provider_features(facts, result)
+                if let edits = result.terrain_edits {
+                    // What features read through addresses is read where the chunks are now, not
+                    // where they were before a copy or a new heightmap took their place.
+                    if not edits.value.ops.is_empty() { r.init_c_fast9() }
+                    for edit in edits.value.ops {
+                        if let why = self.place_edit(edit, mut starts, refs, mut r) {
+                            problems.push(Entry.warn("Couldn't do all a worldgen plugin asked for in chunk [{x}, {z}]: {why}"))
+                        }
+                    }
+                    r.apply_provider_data(facts, edits.value)
+                    problems.extend(self.w.logged.copy())
+                    self.w.logged.clear()
+                }
             }
         }
         // What vanilla logged as it placed, before what went wrong.
@@ -2424,22 +2547,14 @@ impl Worker {
         var thrown: Thrown? = none
         match what {
             Placement.Feature(feature) => {
-                var cat = self.g.catalog.value.copy()
-                match cat.read_feature(self.zip.value, self.g.env.facts, self.rd.value, feature) {
-                    ok(i) => {
-                        self.g.catalog = Shared(cat)
-                        fi = i
-                    },
+                match self.catalog_feature(false, feature) {
+                    ok(i) => fi = i,
                     err(why) => return PlaceBack { placed: false, done: List<Placing>(), random: random, unread: some(why) },
                 }
             },
             Placement.PlacedFeature(feature) => {
-                var cat = self.g.catalog.value.copy()
-                match cat.read_placed(self.zip.value, self.g.env.facts, self.rd.value, feature) {
-                    ok(i) => {
-                        self.g.catalog = Shared(cat)
-                        fi = i
-                    },
+                match self.catalog_feature(true, feature) {
+                    ok(i) => fi = i,
                     err(why) => return PlaceBack { placed: false, done: List<Placing>(), random: random, unread: some(why) },
                 }
             },

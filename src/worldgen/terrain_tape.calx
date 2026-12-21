@@ -13,7 +13,7 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.palette.{Packed, PalettedContainer}
 import world.biome_palette.{BiomeContainer}
-import world.chunk.{BlockStates, Chunk, HEIGHTMAP_KINDS, Section, TerrainEdits}
+import world.chunk.{BlockStates, Chunk, HEIGHTMAP_KINDS, MAX_REGION_EDITS, RegionEdit, Section, TemplateEdit, TerrainEdits}
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainProvider, TerrainRegistries, TerrainResult}
 
@@ -33,7 +33,16 @@ const SURFACE_AND_CARVERS: u8 = 7
 const NOISE_TERRAIN: u8 = 8
 const FEATURES: u8 = 9
 const INITIAL_MOBS: u8 = 10
+// Edits with what the provider asked for besides the chunk's sections after them.
+const REPLACED_OPS: u8 = 11
 const SKIPPED_VANILLA: u8 = 128
+const OP_NONE: u8 = 0
+const OP_BLOCK: u8 = 1
+const OP_BLOCK_TICK: u8 = 2
+const OP_FLUID_TICK: u8 = 3
+const OP_FEATURE: u8 = 4
+const OP_TEMPLATE: u8 = 5
+const OP_VANILLA: u8 = 6
 const MAX_START_BYTES: usize = 2097152
 // What a record is read within. No section has more states than cells, nor more longs than
 // cells, and a section's biomes as `write_exact` writes them take less than 20,000 bytes.
@@ -75,7 +84,8 @@ pub fn encode_terrain(id: String?, before: List<(List<u8>, List<u32>)>, chunk: C
         w.u8(VANILLA)
         return w.into_bytes()
     }
-    w.u8(if chunk.terrain_edits != none { REPLACED_EDITS } else { REPLACED_QUARTS })
+    let asks = if let edits = chunk.terrain_edits { not edits.value.ops.is_empty() } else { false }
+    w.u8(if asks { REPLACED_OPS } else if chunk.terrain_edits != none { REPLACED_EDITS } else { REPLACED_QUARTS })
     w.raw_string(name)
     w.count(chunk.section_count())
     for i in 0..chunk.section_count() {
@@ -113,8 +123,101 @@ pub fn encode_terrain(id: String?, before: List<(List<u8>, List<u32>)>, chunk: C
         }
         write_tags(mut w, edits.value.entities)
         write_tags(mut w, edits.value.block_entities)
+        if asks { write_ops(mut w, edits.value.ops) }
     }
     return w.into_bytes()
+}
+
+fn write_place(w: mut Writer, x: i32, y: i32, z: i32) {
+    w.varint(x)
+    w.varint(y)
+    w.varint(z)
+}
+
+fn write_ops(w: mut Writer, ops: List<RegionEdit>) {
+    w.count(ops.len())
+    for op in ops {
+        match op {
+            RegionEdit.Block(x, y, z, state, flags) => {
+                w.u8(OP_BLOCK)
+                write_place(mut w, x, y, z)
+                w.varint(i32.wrap(state))
+                w.varint(flags)
+            },
+            RegionEdit.BlockTick(kind, x, y, z, priority) => {
+                w.u8(OP_BLOCK_TICK)
+                write_place(mut w, x, y, z)
+                w.varint(i32.wrap(kind))
+                w.varint(priority)
+            },
+            RegionEdit.FluidTick(kind, x, y, z) => {
+                w.u8(OP_FLUID_TICK)
+                write_place(mut w, x, y, z)
+                w.varint(i32.wrap(kind))
+            },
+            RegionEdit.Feature(id, x, y, z, seed) => {
+                w.u8(OP_FEATURE)
+                w.raw_string(id)
+                write_place(mut w, x, y, z)
+                w.i64(seed)
+            },
+            RegionEdit.Template(t) => {
+                w.u8(OP_TEMPLATE)
+                w.raw_string(t.id)
+                write_place(mut w, t.x, t.y, t.z)
+                w.varint(t.rotation)
+                w.varint(t.mirror)
+                w.varint(i32.wrap(t.integrity.to_bits()))
+                w.i64(t.seed)
+                w.bool(t.entities)
+            },
+            RegionEdit.Vanilla(parts) => {
+                w.u8(OP_VANILLA)
+                w.varint(i32.wrap(parts))
+            },
+            // A structure asked for is among the starts recorded.
+            RegionEdit.Start(_, _) => w.u8(OP_NONE),
+        }
+    }
+}
+
+fn read_ops(r: mut Reader, table: BlockStates) -> List<RegionEdit> ! DecodeError {
+    let count = try r.count(MAX_REGION_EDITS)
+    var out = List<RegionEdit>()
+    for _ in 0usize..count {
+        let kind = try r.u8()
+        if kind == OP_NONE { continue }
+        let id = if kind == OP_FEATURE or kind == OP_TEMPLATE { try r.raw_string(MAX_ID) } else { String() }
+        if kind == OP_VANILLA {
+            out.push(RegionEdit.Vanilla(u32.wrap(try r.varint())))
+            continue
+        }
+        let x = try r.varint()
+        let y = try r.varint()
+        let z = try r.varint()
+        out.push(match kind {
+            OP_BLOCK => {
+                let state = u32.wrap(try r.varint())
+                if state >= table.len() { fail damaged("block state {state} is past the {table.len()} states") }
+                RegionEdit.Block(x, y, z, state, try r.varint())
+            },
+            OP_BLOCK_TICK => {
+                let ticked = u32.wrap(try r.varint())
+                RegionEdit.BlockTick(ticked, x, y, z, try r.varint())
+            },
+            OP_FLUID_TICK => RegionEdit.FluidTick(u32.wrap(try r.varint()), x, y, z),
+            OP_FEATURE => RegionEdit.Feature(id, x, y, z, try r.i64()),
+            OP_TEMPLATE => {
+                let rotation = try r.varint()
+                let mirror = try r.varint()
+                let integrity = f32.from_bits(u32.wrap(try r.varint()))
+                let seed = try r.i64()
+                RegionEdit.Template(TemplateEdit { id: id, x: x, y: y, z: z, rotation: rotation, mirror: mirror, integrity: integrity, seed: seed, entities: try r.bool() })
+            },
+            _ => fail damaged("a region edit's kind is {kind}"),
+        })
+    }
+    return out
 }
 
 pub fn encode_recorded_chunk_stage(stage: u32, id: String, before: List<(List<u8>, List<u32>)>, chunk: Chunk, vanilla: bool) -> List<u8> {
@@ -198,7 +301,7 @@ impl TerrainRecord {
                 chunk.hold_heights(kind, columns)
                 heights.push((kind, columns))
             }
-            chunk.terrain_edits = some(Shared(TerrainEdits { heights: heights, entities: given.entities, block_entities: given.block_entities }))
+            chunk.terrain_edits = some(Shared(TerrainEdits { heights: heights, entities: given.entities, block_entities: given.block_entities, ops: given.ops }))
         }
     }
 }
@@ -230,7 +333,7 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
     if kind == VANILLA {
         return TerrainRecord { id: none, states: List<PalettedContainer>(), biomes: List<BiomeContainer?>() }
     }
-    if kind != REPLACED and kind != REPLACED_QUARTS and kind != REPLACED_EDITS {
+    if kind != REPLACED and kind != REPLACED_QUARTS and kind != REPLACED_EDITS and kind != REPLACED_OPS {
         fail damaged("the record's kind is {kind}")
     }
     let id = try r.raw_string(MAX_ID)
@@ -295,7 +398,7 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
         }
     }
     var edits: TerrainEdits? = none
-    if kind == REPLACED_EDITS {
+    if kind == REPLACED_EDITS or kind == REPLACED_OPS {
         let maps = try r.count(usize.wrap(HEIGHTMAP_KINDS))
         var heights = List<(i32, List<i32>)>()
         var seen = Set<i32>()
@@ -313,7 +416,8 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
         }
         let entities = try read_tags(mut r)
         let block_entities = try read_tags(mut r)
-        edits = some(TerrainEdits { heights: heights, entities: entities, block_entities: block_entities })
+        let ops = if kind == REPLACED_OPS { try read_ops(mut r, table) } else { List<RegionEdit>() }
+        edits = some(TerrainEdits { heights: heights, entities: entities, block_entities: block_entities, ops: ops })
     }
     return TerrainRecord { id: some(id), states: states, biomes: biomes, noise: noise, edits: edits }
 }
