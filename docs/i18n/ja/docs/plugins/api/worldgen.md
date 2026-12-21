@@ -95,7 +95,7 @@ int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, co
 
 ## worldgen_add_entity
 
-生成中のチャンクにエンティティを追加します。
+生成中のチャンクにエンティティを追加します。`structure_starts` と `biomes` では使えません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 
 ## worldgen_add_block_entity
 
-生成中のチャンクにブロックエンティティを追加します。
+生成中のチャンクにブロックエンティティを追加します。`structure_starts`、`biomes`、`initial_mobs` では使えません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

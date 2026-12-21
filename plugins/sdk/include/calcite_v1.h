@@ -1832,9 +1832,13 @@ CALCITE_V1_IMPORT("worldgen_section_read") int32_t calcite_v1_worldgen_section_r
 CALCITE_V1_IMPORT("worldgen_section_write") int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const uint8_t* section_ptr, size_t section_len);
 /* Replaces one of the chunk's heightmaps, for generators that know their heights. (ID 106) */
 CALCITE_V1_IMPORT("worldgen_heightmap_write") int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, const uint8_t* heights_ptr, size_t heights_len);
-/* Adds an entity to the chunk being generated. (ID 107) */
+/* Adds an entity to the chunk being generated. Not available in `structure_starts` and `biomes`.
+ * (ID 107)
+ */
 CALCITE_V1_IMPORT("worldgen_add_entity") int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len);
-/* Adds a block entity to the chunk being generated. (ID 108) */
+/* Adds a block entity to the chunk being generated. Not available in `structure_starts`, `biomes`
+ * and `initial_mobs`. (ID 108)
+ */
 CALCITE_V1_IMPORT("worldgen_add_block_entity") int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
 /* Samples a vanilla or data-pack density function at a block using the generating dimension's
  * seeded sampler. It does not advance the stage's random stream. (ID 109)

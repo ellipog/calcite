@@ -95,7 +95,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_add_entity
 
-Legger til en entitet i chunken som genereres.
+Legger til en entitet i chunken som genereres. Ikke tilgjengelig i `structure_starts` og `biomes`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_add_block_entity
 
-Legger til en blokkentitet i chunken som genereres.
+Legger til en blokkentitet i chunken som genereres. Ikke tilgjengelig i `structure_starts`, `biomes` og `initial_mobs`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

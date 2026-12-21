@@ -95,7 +95,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## worldgen_add_entity
 
-Añade una entidad al chunk en generación.
+Añade una entidad al chunk en generación. No está disponible en `structure_starts` ni en `biomes`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## worldgen_add_block_entity
 
-Añade una entidad de bloque al chunk en generación.
+Añade una entidad de bloque al chunk en generación. No está disponible en `structure_starts`, `biomes` ni `initial_mobs`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

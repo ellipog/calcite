@@ -95,7 +95,7 @@ int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, co
 
 ## worldgen_add_entity
 
-向生成中的区块添加实体。
+向生成中的区块添加实体。在 `structure_starts` 和 `biomes` 中不可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 
 ## worldgen_add_block_entity
 
-向生成中的区块添加方块实体。
+向生成中的区块添加方块实体。在 `structure_starts`、`biomes` 和 `initial_mobs` 中不可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

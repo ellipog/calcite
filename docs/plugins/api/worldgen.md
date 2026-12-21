@@ -95,7 +95,7 @@ Returns 0 on success.
 
 ## worldgen_add_entity
 
-Adds an entity to the chunk being generated.
+Adds an entity to the chunk being generated. Not available in `structure_starts` and `biomes`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ Returns 0 on success.
 
 ## worldgen_add_block_entity
 
-Adds a block entity to the chunk being generated.
+Adds a block entity to the chunk being generated. Not available in `structure_starts`, `biomes` and `initial_mobs`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
