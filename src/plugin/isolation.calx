@@ -804,6 +804,7 @@ pub fn connection_heap_count() -> usize {
 @handle
 struct ConnectionHeap {
     instance: Instance<u64>?
+    fuel: i64
     reserved: bool
 }
 
@@ -859,7 +860,7 @@ impl Guard {
             unsafe { calcite_connection_heap_release(1) }
             return PrepareConnection.HeapUnavailable
         }
-        self.connections.insert(handle, ConnectionHeap { instance: some(instance), reserved: true })
+        self.connections.insert(handle, ConnectionHeap { instance: some(instance), fuel: fuel, reserved: true })
         return PrepareConnection.Ready
     }
 }
@@ -1791,7 +1792,8 @@ impl Guard {
         let closing_frame = if let call = frame { ((call.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) } else { false }
         let use_connection_heap = if let call = frame { not closing_frame or self.connections.contains(call.connection) } else { false }
         let fuel = if limited { cap } else { ms * FUEL_PER_MS }
-        let frame_ms = if self.budgets.tick_ms < 1 { 1i64 } else { i64(self.budgets.tick_ms) }
+        let frame_limit = self.budgets.frame_limit_ms()
+        let frame_ms = if frame_limit < 1 { 1i64 } else { i64(frame_limit) }
         let frame_fuel = frame_ms * FUEL_PER_MS
         let guest_cpu_start = if trace { unsafe { cx_clock_thread_cpu_ns() } } else { 0u64 }
         let guest_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
@@ -2359,6 +2361,45 @@ fn connection_frame_trap_clears_root_preserves_stop_and_releases_only_faulted_co
     let f2 = preserved.fault else panic("expected preserved panic fault")
     assert(f2.kind == FaultKind.Panicked and f2.message == "original frame panic")
     assert(g.connections.is_empty() and g.heap_used() == 0)
+    assert(connection_heap_count() == before)
+}
+
+@test
+fn connection_heap_uses_frame_limit_fuel() {
+    let before = connection_heap_count()
+    var cell: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cell.as_mut_ptr().addr()) }
+
+    // Stock 10 ms tick server gives persistent translator connection heaps the 20 ms default frame budget.
+    var stock = Guard.new(String("translator_default"), Budgets {}, 5, 60)!
+    let stock_out = stock.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(1, at, 0, 1, 0)))
+    assert(stock_out.fault == none and stock_out.status == some(0))
+    assert(stock.connections[1].fuel == 20 * FUEL_PER_MS)
+    let inbound_out = stock.run(String("net"), Budget.InboundFrame, true, || 0i32, frame: some(make_test_frame_call(2, at, 0, 1, 0)))
+    assert(inbound_out.fault == none and inbound_out.status == some(0))
+    assert(stock.connections[2].fuel == 20 * FUEL_PER_MS)
+    stock.disable()
+
+    // Explicit frame-budget-ms overrides both the stock 20 ms default and a non-default tick budget.
+    var overridden = Guard.new(String("translator_override"), Budgets { tick_ms: 10, frame_ms: some(35) }, 5, 60)!
+    let over_out = overridden.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(3, at, 0, 1, 0)))
+    assert(over_out.fault == none and over_out.status == some(0))
+    assert(overridden.connections[3].fuel == 35 * FUEL_PER_MS)
+    overridden.disable()
+
+    var custom_pair = Guard.new(String("translator_pair"), Budgets { tick_ms: 7, frame_ms: some(12) }, 5, 60)!
+    let pair_out = custom_pair.run(String("net"), Budget.InboundFrame, true, || 0i32, frame: some(make_test_frame_call(4, at, 0, 1, 0)))
+    assert(pair_out.fault == none and pair_out.status == some(0))
+    assert(custom_pair.connections[4].fuel == 12 * FUEL_PER_MS)
+    custom_pair.disable()
+
+    // A customized server tick budget without frame-budget-ms still applies to connection heaps.
+    var inherited = Guard.new(String("translator_legacy"), Budgets { tick_ms: 6 }, 5, 60)!
+    let inh_out = inherited.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(5, at, 0, 1, 0)))
+    assert(inh_out.fault == none and inh_out.status == some(0))
+    assert(inherited.connections[5].fuel == 6 * FUEL_PER_MS)
+    inherited.disable()
+
     assert(connection_heap_count() == before)
 }
 
