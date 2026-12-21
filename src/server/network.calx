@@ -10050,6 +10050,10 @@ struct HotRestart {
     restarting: bool = false
     update_asked: UpdateAsk? = none
     upgrade_asked: UpgradeAsk? = none
+    // Who asked for each, `plugin_player`'s handle for a player in chat, or 0 (`restart_asker`).
+    restart_by: u64 = 0
+    update_by: u64 = 0
+    upgrade_by: u64 = 0
     staged: List<Connection> = List<Connection>()
     // The staged players' advancements being made, `load_progress`, and how many are to come.
     progress: Receiver<(Uuid, PlayerAdvancements, List<Entry>)>? = none
@@ -10271,10 +10275,17 @@ impl Network {
     /// Asks for a restart, as `restart` and SIGUSR2 do (CAL-909). The server's loop takes it
     /// between ticks, `take_restart`. One asked for while another waits or is already prewarming
     /// is the same restart (CAL-1553).
-    pub fn ask_restart(mut self, ask: own RestartAsk) {
+    pub fn ask_restart(mut self, ask: own RestartAsk, by: u64 = 0) {
         if self.hot.asked == none and not self.hot.restarting {
             self.hot.asked = some(ask)
+            self.hot.restart_by = by
         }
+    }
+
+    /// The player who asked for the restart waiting or running, `plugin_player`'s handle for
+    /// them, or 0 where the console, RCON, a signal or an update asked.
+    pub fn restart_asker(self) -> u64 {
+        return self.hot.restart_by
     }
 
     /// Whether a restart is already queued or currently prewarming/running (CAL-1553).
@@ -10324,9 +10335,10 @@ impl Network {
     }
 
     /// Queues an `update` command for the server loop's background updater (CAL-1544).
-    pub fn ask_update(mut self, ask: own UpdateAsk) {
+    pub fn ask_update(mut self, ask: own UpdateAsk, by: u64 = 0) {
         if self.hot.update_asked == none {
             self.hot.update_asked = some(ask)
+            self.hot.update_by = by
         }
     }
 
@@ -10335,7 +10347,20 @@ impl Network {
         return self.hot.update_asked.take()
     }
 
-    pub fn tell_plugin_directory(mut self, client: u64, message: String) {
+    /// The player who asked for the `update` `take_update` gives, `plugin_player`'s handle for
+    /// them, or 0 for the console and RCON, whose answer is the log's.
+    pub fn update_asker(self) -> u64 {
+        return self.hot.update_by
+    }
+
+    /// Tells the owner `client` is, `plugin_player`'s handle, what came of a command they ran that
+    /// the server's loop or the updater answers later than the command: an `update`, `upgrade` or
+    /// `restart` from chat, whose answer would otherwise be in the console alone. One who's gone,
+    /// or isn't an owner now, is told nothing.
+    pub fn tell_asker(mut self, client: u64, message: String) {
+        if client == 0 {
+            return
+        }
         for slot in 0..self.connections.len() {
             let matches = if let cx_cb = self.connections[slot] {
                 if let con = cx_cb.value {
@@ -10349,16 +10374,34 @@ impl Network {
         }
     }
 
+    // Who `tell_asker` tells what came of a command `source` ran: the player whose chat it came
+    // from, or 0, as the console and RCON have the log, and a silent run is told nothing.
+    fn asker_of(self, source: Source) -> u64 {
+        if source.silent {
+            return 0
+        }
+        let Output.Player(slot) = source.output else return 0
+        let cx = self.connections[slot] else return 0
+        let con = cx.value else return 0
+        return plugin_player(con)
+    }
+
     /// Queues an `upgrade` command for the server loop's background updater (CAL-1545).
-    pub fn ask_upgrade(mut self, ask: own UpgradeAsk) {
+    pub fn ask_upgrade(mut self, ask: own UpgradeAsk, by: u64 = 0) {
         if self.hot.upgrade_asked == none {
             self.hot.upgrade_asked = some(ask)
+            self.hot.upgrade_by = by
         }
     }
 
     /// Takes a queued `upgrade` command, if any.
     pub fn take_upgrade(mut self) -> UpgradeAsk? {
         return self.hot.upgrade_asked.take()
+    }
+
+    /// The player who asked for the `upgrade` `take_upgrade` gives, as `update_asker` is.
+    pub fn upgrade_asker(self) -> u64 {
+        return self.hot.upgrade_by
     }
 
     /// Cleanly disconnects all players with `reason`, saves the world, and halts the server so
@@ -116724,7 +116767,8 @@ impl Network {
                         _ => false,
                     }
                     self.success_i18n(source, AdminNotice.RestartStarting(transfer), true)
-                    self.ask_restart(ask)
+                    let by = self.asker_of(source)
+                    self.ask_restart(ask, by)
                     result = 1
                 }
             },
@@ -116751,7 +116795,7 @@ impl Network {
                     done = some(Failure.alone(Component.literal(cmd_update_rcon_denied(self.source_locale(source)))))
                 } else {
                     let loc = self.source_locale(source)
-                    let client = if let Output.Player(slot) = source.output { plugin_player(self.connections[slot]!.value!) } else { 0 }
+                    let client = self.asker_of(source)
                     let asked = match ask {
                         UpdateAsk.PluginSearch(query, _) => UpdateAsk.PluginSearch(query.copy(), client),
                         UpdateAsk.PluginInstall(release, _) => UpdateAsk.PluginInstall(release.copy(), client),
@@ -116764,7 +116808,7 @@ impl Network {
                         UpdateAsk.PluginSearch(_, _) => self.success(source, Component.literal(cmd_plugin_directory_checking(loc)), false),
                         UpdateAsk.PluginInstall(_, _) => self.success(source, Component.literal(cmd_plugin_directory_checking(loc)), false),
                     }
-                    self.ask_update(asked)
+                    self.ask_update(asked, client)
                     result = 1
                 }
             },
@@ -116787,7 +116831,8 @@ impl Network {
                         UpgradeAsk.Check => self.success(source, Component.literal(cmd_upgrade_checking(loc)), false),
                         UpgradeAsk.Apply(_, _, _, _) => self.success_i18n(source, AdminNotice.UpgradeApply, true),
                     }
-                    self.ask_upgrade(ask)
+                    let by = self.asker_of(source)
+                    self.ask_upgrade(ask, by)
                     result = 1
                 }
             },
@@ -164636,6 +164681,59 @@ fn plugin_session_game_rule_feedback() {
     var reader = Reader.new(sender.carried.captured[0].copy())
     assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
     assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("commands.gamerule.set"))
+}
+
+// What the updater and a restart say of an `update`, `upgrade` or `restart` an owner typed in chat
+// goes to that owner's chat, and the console's own asks are answered in the log alone.
+@test
+fn chat_update_answers_the_owner_who_asked() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.player.level = OWNERS
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.put_conn(slot, c)
+    let player = server.player_source(slot)!
+
+    server.run_command(player, String("update check"), [])
+    assert(server.update_asker() == h, "a player's update check didn't keep who asked")
+    let UpdateAsk.Check = server.take_update()! else panic("expected an update check")
+    server.run_command(player, String("upgrade check"), [])
+    assert(server.upgrade_asker() == h, "a player's upgrade check didn't keep who asked")
+    _ = server.take_upgrade()
+    server.run_command(player, String("restart"), [])
+    assert(server.restart_asker() == h, "a player's restart didn't keep who asked")
+    _ = server.take_restart()
+    server.set_restarting(false)
+
+    let console = server.console_source()
+    server.run_command(console, String("update check"), [])
+    assert(server.update_asker() == 0, "the console's update check was taken for a player's")
+    _ = server.take_update()
+    server.run_command(console, String("upgrade check"), [])
+    assert(server.upgrade_asker() == 0, "the console's upgrade check was taken for a player's")
+    _ = server.take_upgrade()
+
+    let before = server.connections[slot]!.value!.carried.captured.len()
+    server.tell_asker(0, String("for the log alone"))
+    server.tell_asker(h + 1, String("for someone else"))
+    assert(server.connections[slot]!.value!.carried.captured.len() == before, "a line that wasn't theirs reached the player")
+    server.tell_asker(h, String("You're on the newest build"))
+    let captured = server.connections[slot]!.value!.carried.captured.copy()
+    assert(captured.len() == before + 1, "the player who asked wasn't told")
+    var reader = Reader.new(captured[before].copy())
+    assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
+    assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("You're on the newest build"))
+
+    // One who's no longer an owner isn't told.
+    var demoted = server.take_conn(slot)!
+    demoted.player.level = 0
+    server.put_conn(slot, demoted)
+    server.tell_asker(h, String("not for a player"))
+    assert(server.connections[slot]!.value!.carried.captured.len() == before + 1, "a player who isn't an owner was told")
 }
 
 @test
