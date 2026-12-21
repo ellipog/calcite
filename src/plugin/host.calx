@@ -446,6 +446,29 @@ pub struct MobCall {
     pub trade_fallback: Shared<(List<u8>, ItemCodecs)>? = none
     pub path_fallback: Shared<List<u8>>? = none
     pub wires: bool = true
+    /// What this `sense` call came to when it ran ahead on a worker, which its turn takes in place
+    /// of running it again where its clock allows (CAL-1801).
+    pub ahead: Shared<AheadRun>? = none
+}
+
+/// What a `sense` call running ahead on a worker reads in place of the services, which it never
+/// reaches (CAL-1801): the tick and the wall clock as the services have them. A call that asks the
+/// services for anything else reaches past its frozen view, and runs again in its turn.
+pub struct AheadCall {
+    pub tick: i64
+    pub now_ms: i64
+}
+
+/// A `sense` call that ran ahead on a worker to its end (CAL-1801): its status, its output, its
+/// last error, the lines it logged as its host keeps them, and the CPU time it took there.
+pub struct AheadRun {
+    pub status: i32
+    pub out: List<u8>
+    pub error: List<u8>
+    pub logs: List<u8>
+    pub log_bytes: usize
+    pub log_lines: usize
+    pub ns: u64
 }
 
 /// A layer of a mob type's chain of `mob_ai` claims (CAL-1800): the plugin's load-order slot, its
@@ -1593,6 +1616,9 @@ pub struct Bindings {
     pub service_ctx: u64 = 0
     /// The `mob_ai` call this is, if it's one.
     pub mob: MobCall? = none
+    /// Where it's a `sense` call running ahead on a worker, what it reads in place of the services
+    /// (CAL-1801).
+    pub ahead: AheadCall? = none
     pub region_entities: Shared<List<RegionEntity>>? = none
     /// The blocks a `mob_ai` call reads, while it runs (CAL-1832).
     pub blocks: dyn MobBlocks? = none
@@ -1817,11 +1843,16 @@ pub struct CoreState {
     // The block states a load's calls read, with how many custom blocks were numbered when it
     // was made, until the load ends (CAL-2140).
     load_states: (usize, StateCodec)? = none
+    // Whether a call running ahead on a worker asked for what only its turn has (CAL-1801).
+    reached: bool = false
 }
 
 pub struct NativeDeadline {
     pub interrupt: u64 = 0
     pub replay_entry: i64 = -1
+    /// With no watchdog, the clock reading past which the call's next host call stops it, 0 for
+    /// none, as a call running ahead on a worker has (CAL-1801).
+    pub until_ns: u64 = 0
     entry: i64 = 0
     stopped: i64 = -1
 }
@@ -1829,6 +1860,7 @@ pub struct NativeDeadline {
 extern "C" fn calcite_deadline_interrupted(interrupt: u64) -> i32
 extern "C" fn calcite_storage_thread() -> u64
 extern "C" fn cx_fuel_out()
+extern "C" fn cx_clock_ns() -> u64
 
 pub fn arm_native_deadline(state: u64, deadline: NativeDeadline) {
     if state == 0 { return }
@@ -1854,13 +1886,14 @@ fn check_native_deadline(at: u64) -> bool {
     }
     let interrupt = s.value.native_deadline.interrupt
     let replay = s.value.native_deadline.replay_entry
-    if interrupt == 0 and replay < 0 {
+    let until = s.value.native_deadline.until_ns
+    if interrupt == 0 and replay < 0 and until == 0 {
         unsafe { _ = s.into_ptr() }
         return false
     }
     s.value.native_deadline.entry += 1
     let entry = s.value.native_deadline.entry
-    let expired = if replay >= 0 { replay == entry } else { unsafe { calcite_deadline_interrupted(interrupt) } != 0 }
+    let expired = if replay >= 0 { replay == entry } else if interrupt != 0 { unsafe { calcite_deadline_interrupted(interrupt) } != 0 } else { unsafe { cx_clock_ns() } >= until }
     if expired { s.value.native_deadline.stopped = entry }
     unsafe { _ = s.into_ptr() }
     return expired
@@ -1877,6 +1910,24 @@ fn native_deadline_keeps_refusing_after_trip() {
     assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == STATUS_BUDGET_EXCEEDED)
     assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == STATUS_BUDGET_EXCEEDED, "host call accepted after the watchdog tripped")
     assert(disarm_native_deadline(state) == 2)
+    assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == 1)
+}
+
+// A call running ahead on a worker, which has no watchdog, is stopped at its first host call
+// once the clock passes its time, and keeps being refused after (CAL-1801).
+@test
+fn native_deadline_stops_at_its_time() {
+    var native = HostBox.new(String("deadline-test"), 0, 1u64 | (1u64 << FEATURE_PLUGIN_EVENTS))
+    let state = native.state_addr()
+    let host = native.addr()
+    let ctx = native.begin(SCOPE_GLOBAL, false, []).raw
+    arm_native_deadline(state, NativeDeadline { until_ns: unsafe { cx_clock_ns() } + 3600000000000 })
+    assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == 1, "a host call refused before its time")
+    assert(disarm_native_deadline(state) == -1)
+    arm_native_deadline(state, NativeDeadline { until_ns: 1 })
+    assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == STATUS_BUDGET_EXCEEDED, "a host call accepted past its time")
+    assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == STATUS_BUDGET_EXCEEDED, "a host call accepted after its time stopped one")
+    assert(disarm_native_deadline(state) == 1)
     assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == 1)
 }
 
@@ -1908,6 +1959,7 @@ impl CoreState {
         self.storage_failure = none
         self.log_bytes = 0
         self.log_lines = 0
+        self.reached = false
         // A `mob_ai` call draws from its own stream, apart from every vanilla one (CAL-1568).
         var seed: u64? = none
         if let b = self.bindings {
@@ -1959,6 +2011,9 @@ impl CoreState {
     }
 
     fn changes(mut self) -> Box<Effects> {
+        // A call running ahead changes nothing: whatever it would has to wait for its turn.
+        let ahead = if let b = self.bindings { b.ahead != none } else { false }
+        if ahead { self.reached = true }
         unsafe {
             if self.effects == 0 {
                 let p = Box(Effects()).into_ptr()
@@ -2928,13 +2983,38 @@ impl CoreHost {
         return status
     }
 
-    // The services and the call's token there, while the loader has them for this call.
+    // The services and the call's token there, while the loader has them for this call. A call
+    // running ahead on a worker has none, and asking for them marks it to run again in its turn
+    // (CAL-1801).
     fn services(self) -> (u64, CtxToken)? {
-        let s = unsafe { state_at(self.state) }
+        var s = unsafe { state_at(self.state) }
         var got: (u64, CtxToken)? = none
+        var reached = false
         if let b = s.value.bindings {
-            if b.services != 0 { got = some((b.services, CtxToken { raw: b.service_ctx })) }
+            if b.ahead != none {
+                reached = true
+            } else if b.services != 0 {
+                got = some((b.services, CtxToken { raw: b.service_ctx }))
+            }
         }
+        if reached { s.value.reached = true }
+        unsafe { _ = s.into_ptr() }
+        return got
+    }
+
+    // The clock a call running ahead on a worker reads, none for any other (CAL-1801). One that
+    // reads the tick, `stalls`, on a test's host whose `server_tick` stalls, reaches past it, as
+    // its stall is its turn's.
+    fn ahead_clock(self, stalls: bool) -> AheadCall? {
+        var s = unsafe { state_at(self.state) }
+        var got: AheadCall? = none
+        var reached = false
+        if let b = s.value.bindings {
+            if let a = b.ahead {
+                if stalls and b.stall_ns != 0 { reached = true } else { got = some(a) }
+            }
+        }
+        if reached { s.value.reached = true }
         unsafe { _ = s.into_ptr() }
         return got
     }
@@ -6701,10 +6781,15 @@ impl HostV1 for CoreHost {
     // Data, config, permission nodes, commands, text, randoms, the clock, tasks and messages are
     // the services' (D50), for the call's token there.
     fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        if let a = self.ahead_clock(true) {
+            out = a.tick
+            return STATUS_OK
+        }
         let s = unsafe { state_at(self.state) }
-        let stall = if let b = s.value.bindings { b.stall_ns } else { 0u64 }
+        let (stall, ahead) = if let b = s.value.bindings { (b.stall_ns, b.ahead != none) } else { (0u64, false) }
         unsafe { _ = s.into_ptr() }
-        if stall != 0 { unsafe { sleep(stall) } }
+        // One running ahead reached past its stall, which is its turn's.
+        if stall != 0 and not ahead { unsafe { sleep(stall) } }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.server_tick(token, mut out)
@@ -6713,6 +6798,10 @@ impl HostV1 for CoreHost {
     }
 
     fn server_now_millis(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        if let a = self.ahead_clock(false) {
+            out = a.now_ms
+            return STATUS_OK
+        }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.server_now_millis(token, mut out)
@@ -7713,6 +7802,29 @@ impl HostBox {
     /// The lines logged since this was last asked.
     pub fn take_logs(mut self) -> List<LogLine> {
         return self.state.value.take_logs()
+    }
+
+    /// What its last call came to, a `sense` call run ahead on a worker that returned `status`
+    /// and took `ns` of CPU time there: none where it asked for what only its turn has
+    /// (CAL-1801). Takes the lines it logged either way.
+    pub fn ahead_run(mut self, status: i32, ns: u64) -> AheadRun? {
+        let logs = self.state.value.logs.copy()
+        self.state.value.logs.clear()
+        if self.state.value.reached { return none }
+        return some(AheadRun {
+            status: status, out: self.state.value.out.copy(), error: self.state.value.error.copy(), logs: logs,
+            log_bytes: self.state.value.log_bytes, log_lines: self.state.value.log_lines, ns: ns,
+        })
+    }
+
+    /// Takes `run` as the call it's in now, as if it had run here: its output, its last error and
+    /// the lines it logged (CAL-1801).
+    pub fn put_ahead(mut self, run: AheadRun) {
+        self.state.value.out = run.out.copy()
+        self.state.value.error = run.error.copy()
+        self.state.value.logs.extend(run.logs)
+        self.state.value.log_bytes = run.log_bytes
+        self.state.value.log_lines = run.log_lines
     }
 
     /// Runs ABI function `id` with the plugin's host and memory, as a trampoline does, for tests

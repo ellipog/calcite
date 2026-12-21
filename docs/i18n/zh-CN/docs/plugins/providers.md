@@ -124,7 +124,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 每个游戏刻，提供者会为它声明的每个生物收到两次调用：
 
-- `sense`，op 0，在任何实体移动之前调用，传入该生物的 `EntitySnapshot`。它只读取：它看到的生物是本游戏刻的 `sense` 调用开始时的状态，任何会改变内容的函数都返回 `wrong_phase`。它返回的数据（最多 4 KiB）会交给 `act`。
+- `sense`，op 0，在任何实体移动之前调用，传入该生物的 `EntitySnapshot`。它只读取：它看到的生物是本游戏刻的 `sense` 调用开始时的状态，任何会改变内容的函数都返回 `wrong_phase`。它返回的数据（最多 4 KiB）会交给 `act`。在 Wasmtime 上，或在沙箱中从源码构建时，`sense` 可能在工作线程上运行，所用的是按加载时的注册新建的独立实例或堆，而不是插件正在使用的内存，因此 `act` 需要从它得到的一切都必须放在它的返回值中，它的随机数也必须来自 `random_u64`，而不是语言自带的随机数。
 - `act`，op 1，在该生物自己的回合开始时调用，传入它此刻的快照，后接 `sense` 返回的数据。下面的命令只在调用成功时生效，并且每种命令只有最后一次生效，所以在一次 `act` 中先调用 `mob_stop` 再调用 `mob_navigate`，算作 `mob_navigate`。
 
 `sense` 失败、被跳过、返回超过 4 KiB，或在那之后死亡的生物，在该游戏刻不会收到 `act`。在两种调用中，`entity_snapshot` 和 `entities_in_box` 都能读取生物，`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。`plugins/overrides.toml` 中的 `[mob_ai]` 可把一种类型指定给某个插件，如 `"minecraft:zombie" = "homing"`。声明只在游戏刻之间变化：当前使用的插件被禁用时，它的生物在下一个游戏刻之前仍归它声明，但没有命令；之后由下一个声明接管该类型，否则这些生物回到它们原本的 goal。
