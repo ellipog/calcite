@@ -301,6 +301,7 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 | Value | Number | Means |
 | --- | --- | --- |
 | `own_login` | 1 | The plugin owns the login wire exchange instead of Calcite's 26.4.1 X25519 flow. Calcite forwards all inbound login frames to `frame` calls and waits for `connection_login_complete` or `connection_disconnect`. |
+| `connection_heap` | 2 | Native Calx SDK only. Dispatch frame calls in a private heap per claimed connection, capped at 256 active connection heaps across the server. Use calcite.abi.connection_frame for persistent state. The plugin heap limit applies to each connection. Close, failure or unload frees it. Other runtimes return unsupported. |
 | `legacy_login` | 8 | Have Calcite authenticate translated release clients from 1.8 through 26.3 using their protocol's key exchange. Incompatible with `own_login`. |
 
 ### BlockCallback

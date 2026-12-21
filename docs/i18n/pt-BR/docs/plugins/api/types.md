@@ -301,6 +301,7 @@ Opções passadas para `connection_translate` ao reivindicar uma conexão para t
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `own_login` | 1 | O plugin assume a troca de login na rede no lugar do fluxo X25519 26.4.1 do Calcite. O Calcite encaminha todos os quadros de login recebidos para chamadas `frame` e aguarda `connection_login_complete` ou `connection_disconnect`. |
+| `connection_heap` | 2 | Apenas para o SDK nativo do Calx. `calcite.abi.connection_frame` mantém o estado em um heap privado por conexão (limitado a 256 heaps de conexão ativos no servidor) com o limite de heap do plugin. O heap é liberado ao fechar, em caso de falha ou ao descarregar o plugin. Outros ambientes retornam unsupported. |
 | `legacy_login` | 8 | O Calcite autentica os clientes traduzidos das versões estáveis de 1.8 a 26.3 com a troca de chaves de cada protocolo. Incompatível com `own_login`. |
 
 ### BlockCallback

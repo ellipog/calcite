@@ -230,5 +230,6 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 - 在登录阶段的 `CALL_KIND_FRAME` 调用（不含 `closed`）中，协议转换插件可以发起 `async_http` 和 `async_sql` 操作。传入 `TRANSLATE_FLAG_OWN_LOGIN` 会把整个登录交互交给插件：Calcite 将登录帧转发给 `CALL_KIND_FRAME`，并由插件控制 `connection_set_encryption`、`connection_set_compression`（按与 `frame_emit` 的准确调用顺序生效）以及 `connection_login_complete`。
 - 对于 1.8 至 26.3 的正式版，协议转换插件可以在登录握手时指定 `TRANSLATE_FLAG_LEGACY_LOGIN`。协议号必须与客户端最初发送的握手一致。在线模式下，Calcite 负责密钥交换、加密和会话验证。请原样传递双向的 `key` 数据包。对于 1.19 至 1.19.2，Calcite 会在转换 `hello` 前读取凭据，并验证质询签名和证书。插件仍需处理压缩切换和登录成功响应的格式转换。此选项不能与 `own_login` 同时使用。
 - `connection_state_read` 与 `connection_state_write` 可跨调用为每个连接保存最多 256 KiB 的插件私有状态（断开连接时释放）；`connection_info` 返回连接与服务器协议元数据（含连接的实时句柄）；`connection_disconnect` 发送与当前状态匹配的断开数据包（包括握手阶段的自定义拒绝）；`config_read` 可在 net 作用域使用；`status_ping` 可修改其 `protocol` 字段。
+- 传入 `TRANSLATE_FLAG_CONNECTION_HEAP`（仅限原生 Calx SDK 插件；其他运行时和未导出 `calcite_sdk_frame_root` 的 C 插件会收到 `unsupported`）会在每个已接管连接的独立持久堆中运行 `CALL_KIND_FRAME` 调用，堆大小受插件的 `heap-mb` 预算限制。通过 `calcite.abi.connection_frame` 和 `ConnectionFrames` 处理器分发帧：SDK 会在首帧创建处理器并在后续帧中复用，在连接关闭、调用失败或插件卸载或禁用时释放该连接的堆。从未运行过帧的连接在关闭时不会分配连接堆。整个服务器最多同时活跃 256 个持久连接堆；超出上限的连接会按失败即关闭处理并记录警告日志，不会计为插件故障，也不会禁用插件。
 
 参考文档（英文）：[net](../../../../../docs/plugins/api/net.md)。
