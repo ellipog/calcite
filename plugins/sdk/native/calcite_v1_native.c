@@ -9,6 +9,15 @@
 
 static const CalciteHostV1* calcite_global_table;
 static _Thread_local const CalciteHostV1* calcite_worker_table;
+/* The host supplies one opaque box per frame, 1 for a new connection.
+ * Zero outside dispatch. Only the SDK takes the box, once, while it runs. */
+static _Thread_local uint64_t frame_root;
+CALCITE_V1_EXPORT uint64_t calcite_sdk_frame_root(uint64_t value) {
+    uint64_t old = frame_root;
+    frame_root = value;
+    return old;
+}
+
 
 /* Optional SDK hook, not a host ABI slot. Never rebind the global instance. */
 CALCITE_V1_EXPORT uint32_t calcite_sdk_worker_table(const CalciteHostV1* host) {

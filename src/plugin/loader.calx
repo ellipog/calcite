@@ -26,7 +26,7 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
@@ -73,7 +73,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameCall, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
@@ -5554,6 +5554,9 @@ impl PluginHost {
             if f.disabled { self.disable_plugin(i) }
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
         }
+        if let reason = out.reject_reason {
+            self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), LOG_LEVEL_WARN, reason.copy()))
+        }
         self.resolve_after_disables(claims)
         return out
     }
@@ -7869,7 +7872,10 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 },
                 Entry.Call => {
                     let at = lib.call_entry()
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, service_clock: bindings.service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
+                    let frame = if scope == SCOPE_NET and kind == CALL_KIND_FRAME and bindings.net.connection_heap and lib.frame_root != 0 {
+                        some(FrameCall { connection: bindings.net.connection, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call })
+                    } else { none }
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: bindings.service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
                 },
             }
             lib.end(load and out.fault == none and out.code() >= 0)
@@ -9026,7 +9032,12 @@ impl NetPlugins for Driver {
             info.handle = connection
             info.state = self.state
         }
-        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace, observe: self.observe }
+        if usize(plugin) >= self.host.plugins.len() { return NetActions { failed: true } }
+        let capable = if let Backend.Native(lib) = self.host.plugins[usize(plugin)].backend { lib.frame_root != 0 } else { false }
+        let persistent = if let info = self.host.bindings.net_info {
+            info.translator == some(plugin) and (info.translate_flags & TRANSLATE_FLAG_CONNECTION_HEAP) != 0
+        } else { false }
+        self.host.bindings.net = NetCall { connection_heap: if kind == CALL_KIND_FRAME { persistent } else { capable }, connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace, observe: self.observe }
         // A net call is for the connection the network set as the host's client, and always
         // starts: a skipped one would refuse the client or lose what it sent (CAL-2019). One for a
         // packet the server sends is on the plugin's budget for those, which a skip leaves the
@@ -9047,6 +9058,9 @@ impl NetPlugins for Driver {
         }
         let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
+        if kind == CALL_KIND_FRAME and persistent and (((target >> 8) & 0xFF) == u64(FRAME_DIRECTION_CLOSED) or out.fault != none or out.status == none or out.code() < 0) {
+            self.host.plugins[usize(plugin)].guard.release_connection(connection)
+        }
         if let fault = out.fault {
             if fault.disabled { self.disabled_during_dispatch = true }
         }

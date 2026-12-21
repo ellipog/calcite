@@ -229,5 +229,6 @@ Mod がレジストリエントリを追加するクライアントは、サー�
 - オンラインモードの X25519 セッション鍵導出は、クライアントの元のハンドシェイクプロトコル（または `connection_translate` / `connection_protocol_set` で設定された値）を使うため、ハンドシェイク書き換え後も 26.4 (778) クライアントがオンラインモードで参加できます。
 - ログイン中の `CALL_KIND_FRAME` 呼び出し（`closed` を除く）では、変換プラグインが `async_http` と `async_sql` を開始できます。`TRANSLATE_FLAG_OWN_LOGIN` を渡すとログインのワイヤ処理全体をプラグインに委ね、Calcite はログインフレームを `CALL_KIND_FRAME` に渡して `connection_set_encryption`、`connection_set_compression`（`frame_emit` と呼び出し順通りに適用）、`connection_login_complete` をプラグインから制御できるようにします。
 - `connection_state_read` と `connection_state_write` は接続ごとに最大 256 KiB のプラグイン専用状態を保持し（切断時に解放）、`connection_info` は接続とサーバーのプロトコルメタデータ（接続のライブハンドルを含む）を返し、`connection_disconnect` は状態に応じた切断パケット（ハンドシェイク時の独自拒否を含む）を送り、`config_read` は net スコープで動作し、`status_ping` は `protocol` フィールドを書き換えられます。
+- `TRANSLATE_FLAG_CONNECTION_HEAP` を渡すと（ネイティブ Calx SDK プラグイン専用。その他のランタイムや `calcite_sdk_frame_root` を持たない C プラグインには `unsupported` を返します）、引き受けた各接続の `CALL_KIND_FRAME` 呼び出しをプラグインの `heap-mb` 上限に従う接続ごとの永続ヒープで実行します。フレームは `ConnectionFrames` ハンドラーとともに `calcite.abi.connection_frame` で処理します。SDK は最初のフレームでハンドラーを作成して後続フレームで再利用し、切断、障害、プラグインのアンロードまたは無効化時にその接続のヒープを解放します。フレームを一度も処理していない接続の切断では接続ヒープを割り当てません。サーバー全体で同時に保持できる永続接続ヒープは最大 256 個で、上限を超えた接続はプラグインに障害を加えたり無効化したりせず、警告ログを出してフェイルクローズで切断します。
 
 リファレンス（英語）：[ネットワーク](../../../../../docs/plugins/api/net.md)。
