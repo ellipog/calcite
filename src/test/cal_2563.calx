@@ -8,13 +8,19 @@ module test.cal_2563
 // a pregenerated world restarted on 16 workers saved some chunks again that 1 worker didn't, and
 // a village start saved again has its jigsaw pieces' boxes as vanilla's loader gives them, not as
 // its generator made them. Here a 5 by 5 of flat chunks is lit and its middle 3 by 3 saved lit,
-// then read again by a new light: come and made full in one step, and with another chunk's run
-// between, none is marked unsaved or noted changed after it came, and each keeps the light it
-// was saved with. One saved with the sky's layer above its ground all 0 keeps it, as vanilla
-// fills only an empty one; one saved without that layer has it filled with 15, and is marked.
+// then read again by a new light: come and made full in one step, with a far chunk's run between,
+// and with a far chunk lit between, none is marked unsaved or noted changed after it came, and
+// each keeps the light it was saved with. One saved with the sky's layer above its ground all 0
+// keeps it, as vanilla fills only an empty one.
+//
+// CAL-2585: one saved without that layer has it filled with 15, and is marked unsaved as it's
+// lit, in each of those orders. The fill is noted at the next run, and was marked only where that
+// run was the one that lit it. One that goes before it's lit and comes again saved with the layer
+// isn't marked. With light split over threads, as more chunk workers split it, the same chunks
+// are marked and saved with the same light.
 
 import protocol.play.{LightData}
-import server.light_service.{LightAsk, LightBody, LightService}
+import server.light_service.{LightAsk, LightBody, LightRouter, LightService, LightSetup}
 import world.chunk.{BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.pos.{ChunkPos}
@@ -27,6 +33,8 @@ const LAYERS: i32 = SECTIONS + 2
 const ABOVE_GROUND: usize = 2
 // A layer's bytes.
 const LAYER_BYTES: usize = 2048
+// The middle of the far 3 by 3, well away from the 5 by 5 read again.
+const FAR: i32 = 20
 
 fn check(good: bool, what: String) {
     if not good {
@@ -34,8 +42,12 @@ fn check(good: bool, what: String) {
     }
 }
 
+fn table() -> BlockStates {
+    return BlockStates.new([1], [1], 1)
+}
+
 fn flat_chunk() -> FlatChunk {
-    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, table())
     let chunk = world.take_chunk() else panic("the flat world has no chunk")
     return chunk
 }
@@ -112,6 +124,16 @@ fn same_layers(got: List<List<u8>?>, want: List<List<u8>?>, what: String) {
     }
 }
 
+// Each chunk's light in `got` is the light it has in `want`, sky and blocks.
+fn same_saves(got: Map<i64, Saved>, want: Map<i64, Saved>, what: String) {
+    check(got.len() == want.len(), "{what}: {got.len()} chunks saved, want {want.len()}")
+    for (k, w) in want {
+        let g = got.find(k) else panic("{what}: {named(k)} wasn't saved")
+        same_layers(g.sky, w.sky, "{what}: {named(k)}'s sky")
+        same_layers(g.block, w.block, "{what}: {named(k)}'s blocks")
+    }
+}
+
 // What light's steps marked unsaved, lit and noted changed, which drops a chunk's cached packet.
 struct Marks {
     unsaved: List<i64> = List<i64>()
@@ -182,68 +204,110 @@ fn made() -> Map<i64, Saved> {
     return saves(mut service)
 }
 
-// A restarted server reads the same chunks again: the middle 3 by 3 saved lit, with the light
-// `saved` has but `edited`'s sky above its ground `layer`, the ring around unlit, and the middle
-// made full. With `apart`, a far chunk comes after them and its run is made before the middle's
-// full, and only what's noted changed from then on is kept.
-fn read_again(saved: Map<i64, Saved>, apart: bool, edited: i64?, layer: List<u8>?) -> (Marks, Map<i64, Saved>) {
+// The chunk at `k` of the 5 by 5 coming again as a restarted server reads it: saved lit with the
+// light `saved` has, but `edited`'s sky above its ground `layer`, if it's of the middle 3 by 3,
+// and unlit if it's of the ring around.
+fn came_again(saved: Map<i64, Saved>, k: i64, edited: i64?, layer: List<u8>?) -> LightAsk {
+    let s = saved.find(k) else return LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false }
+    var sky = s.sky.copy()
+    if edited == some(k) {
+        check(sky[ABOVE_GROUND] != none, "the sky above the ground wasn't saved")
+        sky[ABOVE_GROUND] = layer.copy()
+    }
+    return LightAsk.Came { k: k, body: LightBody.Flat, sky: sky, block: s.block.copy(), lighted: true }
+}
+
+// What comes between the chunks read again coming and the middle being made full: nothing, as
+// in one step; a far chunk, whose run notes what turning their light on touched; or a far 3 by 3
+// whose middle is made full, and lit first.
+enum Between {
+    Nothing
+    Came
+    Lit
+}
+
+fn betweens() -> List<Between> {
+    return [Between.Nothing, Between.Came, Between.Lit]
+}
+
+fn way_of(between: Between) -> String {
+    return match between {
+        Between.Nothing => String("in one step"),
+        Between.Came => String("with a far chunk's run between"),
+        Between.Lit => String("with a far chunk lit between"),
+    }
+}
+
+// A restarted server reads the same chunks again, as `came_again` has them, and the middle is
+// made full, with `between` between. Of what comes between, only what's noted changed after it
+// is kept, and the far chunk lit and marked unsaved isn't.
+fn read_again(saved: Map<i64, Saved>, between: Between, edited: i64?, layer: List<u8>?) -> (Marks, Map<i64, Saved>) {
     var service = LightService.new(MIN_SECTION, SECTIONS, true, flat_chunk())
     var asks = Deque<LightAsk>()
     var marks = Marks {}
     for x in -2..3 {
         for z in -2..3 {
-            let k = key(x, z)
-            if let s = saved.find(k) {
-                var sky = s.sky.copy()
-                if edited == some(k) {
-                    check(sky[ABOVE_GROUND] != none, "the sky above the ground wasn't saved")
-                    sky[ABOVE_GROUND] = layer.copy()
-                }
-                asks.push_last(LightAsk.Came { k: k, body: LightBody.Flat, sky: sky, block: s.block.copy(), lighted: true })
-            } else {
-                asks.push_last(LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false })
-            }
+            asks.push_last(came_again(saved, key(x, z), edited, layer))
         }
     }
-    if apart {
-        settle(mut service, mut asks, mut marks)
-        marks.changed.clear()
-        asks.push_last(LightAsk.Came { k: key(20, 20), body: LightBody.Flat, sky: [], block: [], lighted: false })
-        settle(mut service, mut asks, mut marks)
-        check(marks.lit.is_empty(), "a chunk was lit before any was full")
+    match between {
+        Between.Nothing => {},
+        Between.Came => {
+            settle(mut service, mut asks, mut marks)
+            marks.changed.clear()
+            asks.push_last(LightAsk.Came { k: key(FAR, FAR), body: LightBody.Flat, sky: [], block: [], lighted: false })
+            settle(mut service, mut asks, mut marks)
+            check(marks.lit.is_empty(), "a chunk was lit before any was full")
+            for u in marks.unsaved {
+                panic("{named(u)} was marked unsaved before any chunk was lit")
+            }
+        },
+        Between.Lit => {
+            settle(mut service, mut asks, mut marks)
+            marks.changed.clear()
+            for x in FAR - 1..FAR + 2 {
+                for z in FAR - 1..FAR + 2 {
+                    asks.push_last(LightAsk.Came { k: key(x, z), body: LightBody.Flat, sky: [], block: [], lighted: false })
+                }
+            }
+            asks.push_last(LightAsk.Full { k: key(FAR, FAR), full: true })
+            settle(mut service, mut asks, mut marks)
+            check(marks.lit == [key(FAR, FAR)], "{marks.lit.len()} chunks lit as the far one was made full, want it alone")
+            for u in marks.unsaved {
+                check(u == key(FAR, FAR), "{named(u)} was marked unsaved before it was lit")
+            }
+            marks.lit.clear()
+            marks.unsaved.clear()
+        },
     }
     for k in middle() {
         asks.push_last(LightAsk.Full { k: k, full: true })
     }
     settle(mut service, mut asks, mut marks)
-    middle_lit(marks, "reading them again")
+    middle_lit(marks, "reading them again {way_of(between)}")
     return (marks, saves(mut service))
 }
 
-fn way_of(apart: bool) -> String {
-    return if apart { String("apart") } else { String("in one step") }
-}
-
-// Read again as they were saved, in one step and apart, none is marked unsaved, none is noted
-// changed after it came, and each has the light it was saved with.
+// Read again as they were saved, in each order, none is marked unsaved, none is noted changed
+// after it came, and each has the light it was saved with.
 fn unchanged_not_unsaved() {
     let saved = made()
-    for apart in [false, true] {
-        let way = way_of(apart)
-        let (marks, again) = read_again(saved, apart, none, none)
+    for between in betweens() {
+        let way = way_of(between)
+        let one_step = match between {
+            Between.Nothing => true,
+            _ => false,
+        }
+        let (marks, again) = read_again(saved, between, none, none)
         for k in marks.unsaved {
             panic("{named(k)}, read again lit {way}, was marked unsaved though its light didn't change")
         }
-        if apart {
+        if not one_step {
             for k in middle() {
-                check(not marks.changed.contains(k), "{named(k)}, read again lit apart, was noted changed after it came")
+                check(not marks.changed.contains(k), "{named(k)}, read again lit {way}, was noted changed after it came")
             }
         }
-        for (k, s) in saved {
-            let a = again.find(k) else panic("{named(k)} wasn't saved again")
-            same_layers(a.sky, s.sky, "{named(k)}'s sky read again {way}")
-            same_layers(a.block, s.block, "{named(k)}'s blocks read again {way}")
-        }
+        same_saves(again, saved, "read again {way}")
     }
     println("ok unchanged_not_unsaved")
 }
@@ -257,9 +321,9 @@ fn zeros_kept() {
     for _ in 0..LAYER_BYTES {
         zeros.push(0u8)
     }
-    for apart in [false, true] {
-        let way = way_of(apart)
-        let (marks, again) = read_again(saved, apart, some(k), some(zeros.copy()))
+    for between in betweens() {
+        let way = way_of(between)
+        let (marks, again) = read_again(saved, between, some(k), some(zeros.copy()))
         for u in marks.unsaved {
             panic("{named(u)}, read again {way} with 0, 0's sky above its ground all 0, was marked unsaved")
         }
@@ -271,28 +335,153 @@ fn zeros_kept() {
 }
 
 // One saved lit without the sky's layer above its ground has it filled with 15 as its light's
-// turned on, and is marked unsaved for it, alone. In one step only: with another chunk's run
-// between, the fill is noted at that run, before the chunk is lit, so it isn't marked (CAL-2585).
+// turned on, and is marked unsaved for it, alone, in each order (CAL-2585). Every chunk's light
+// is then what it was first saved with.
 fn filled_unsaved() {
     let saved = made()
     let k = key(0, 0)
-    let (marks, again) = read_again(saved, false, some(k), none)
-    check(marks.unsaved.contains(k), "the chunk whose sky was filled wasn't marked unsaved")
-    for u in marks.unsaved {
-        check(u == k, "{named(u)} was marked unsaved, though only 0, 0's light changed")
+    for between in betweens() {
+        let way = way_of(between)
+        let (marks, again) = read_again(saved, between, some(k), none)
+        check(marks.unsaved.contains(k), "0, 0, read again {way} with its sky above its ground filled, wasn't marked unsaved")
+        for u in marks.unsaved {
+            check(u == k, "{named(u)} was marked unsaved read again {way}, though only 0, 0's light changed")
+        }
+        let a = again.find(k) else panic("0, 0 wasn't saved again")
+        let layer = a.sky[ABOVE_GROUND].copy() else panic("0, 0 has no sky above its ground {way}")
+        for i in 0..layer.len() {
+            check(layer[i] == 0xFFu8, "0, 0's sky above its ground isn't 15 at byte {i} {way}")
+        }
+        same_saves(again, saved, "read again {way}, 0, 0's sky filled")
     }
-    let a = again.find(k) else panic("0, 0 wasn't saved again")
-    let layer = a.sky[ABOVE_GROUND].copy() else panic("0, 0 has no sky above its ground")
-    for i in 0..layer.len() {
-        check(layer[i] == 0xFFu8, "0, 0's sky above its ground isn't 15 at byte {i}")
-    }
-    same_layers(a.sky, saved[k].sky, "0, 0's sky, filled")
     println("ok filled_unsaved")
+}
+
+// One saved lit without the sky's layer above its ground, whose light's turned on, goes before
+// it's lit and comes again saved with the layer. What turning its light on filled went with it,
+// so it isn't marked unsaved as it's lit (CAL-2585).
+fn went_forgets() {
+    let saved = made()
+    let k = key(0, 0)
+    var service = LightService.new(MIN_SECTION, SECTIONS, true, flat_chunk())
+    var asks = Deque<LightAsk>()
+    var marks = Marks {}
+    for x in -2..3 {
+        for z in -2..3 {
+            asks.push_last(came_again(saved, key(x, z), some(k), none))
+        }
+    }
+    settle(mut service, mut asks, mut marks)
+    asks.push_last(LightAsk.Went { k: k, save: false })
+    settle(mut service, mut asks, mut marks)
+    asks.push_last(came_again(saved, k, none, none))
+    for m in middle() {
+        asks.push_last(LightAsk.Full { k: m, full: true })
+    }
+    settle(mut service, mut asks, mut marks)
+    middle_lit(marks, "with 0, 0 gone and come again")
+    for u in marks.unsaved {
+        panic("{named(u)} was marked unsaved, though 0, 0 came again with the light it was saved with")
+    }
+    same_saves(saves(mut service), saved, "with 0, 0 gone and come again")
+    println("ok went_forgets")
+}
+
+// Hands the asks light's split over and takes each step's work back, until it's all done.
+fn drain(router: mut LightRouter, marks: mut Marks, given: mut List<(usize, LightData)>) {
+    loop {
+        router.flush()
+        if router.is_idle() {
+            return
+        }
+        let sd = router.wait() else panic("light's threads stopped")
+        for k in sd.done.unsaved {
+            marks.unsaved.push(k)
+        }
+        for k in sd.done.lit {
+            marks.lit.push(k)
+        }
+        for s in sd.done.saves {
+            let data = s.light else panic("a chunk was saved without its light, split")
+            check(s.on, "a chunk was saved with its light off, split")
+            given.push((sd.shard, data.copy()))
+        }
+    }
+}
+
+// `read_again` in one step, with light split over `shards` threads by 16 by 16 tiles, as a server
+// with more chunk workers splits it: the middle 3 by 3 is lit on threads of its own, and each
+// chunk on another's border is copied to it (CAL-2530).
+fn read_split(saved: Map<i64, Saved>, shards: usize, edited: i64?) -> (Marks, Map<i64, Saved>) {
+    let setup = LightSetup { min_section: MIN_SECTION, sections: SECTIONS, sky: true, flat: flat_chunk(), table: table() }
+    var router = LightRouter.new(setup, shards, none)
+    for x in -2..3 {
+        for z in -2..3 {
+            router.send(came_again(saved, key(x, z), edited, none))
+        }
+    }
+    for k in middle() {
+        router.send(LightAsk.Full { k: k, full: true })
+    }
+    var marks = Marks {}
+    var none_saved = List<(usize, LightData)>()
+    drain(mut router, mut marks, mut none_saved)
+    check(none_saved.is_empty(), "a chunk was saved before any was asked for, split")
+    middle_lit(marks, "reading them again split {shards} ways")
+    var asked = List<Deque<i64>>()
+    for _ in 0..shards {
+        asked.push(Deque<i64>())
+    }
+    for k in middle() {
+        router.send(LightAsk.Save(k))
+        asked[router.owner_of(k)].push_last(k)
+    }
+    var given = List<(usize, LightData)>()
+    var unused = Marks {}
+    drain(mut router, mut unused, mut given)
+    var out = Map<i64, Saved>()
+    for (shard, data) in given {
+        let k = asked[shard].pop_first() else panic("thread {shard} gave more saves than it was asked for")
+        out.insert(k, saved_of(data))
+    }
+    for x in -2..3 {
+        for z in -2..3 {
+            router.send(LightAsk.Went { k: key(x, z), save: false })
+        }
+    }
+    drain(mut router, mut unused, mut given)
+    return (marks, out)
+}
+
+// Split over 2, 3 and 4 threads, the middle 3 by 3 spans them, and is read again as saved and
+// with 0, 0's sky above its ground to fill: the chunks marked unsaved are those one thread marks,
+// and each is saved with the light one thread saves it with.
+fn split_same() {
+    let saved = made()
+    let k = key(0, 0)
+    let edits: List<i64?> = [none, some(k)]
+    for edited in edits {
+        let what = if edited == some(k) { String("with 0, 0's sky to fill") } else { String("as saved") }
+        let (one, one_saved) = read_again(saved, Between.Nothing, edited, none)
+        for shards in 2usize..5usize {
+            let (marks, split) = read_split(saved, shards, edited)
+            for u in marks.unsaved {
+                check(one.unsaved.contains(u), "{named(u)}, read again {what} split {shards} ways, was marked unsaved, and not on one thread")
+            }
+            for u in one.unsaved {
+                check(marks.unsaved.contains(u), "{named(u)}, read again {what} split {shards} ways, wasn't marked unsaved, as on one thread")
+            }
+            same_saves(split, one_saved, "read again {what} split {shards} ways")
+        }
+    }
+    println("ok split_same")
 }
 
 pub fn main() {
     unchanged_not_unsaved()
     zeros_kept()
     filled_unsaved()
+    went_forgets()
+    split_same()
     println("ok")
 }
