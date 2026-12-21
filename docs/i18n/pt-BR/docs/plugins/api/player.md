@@ -933,3 +933,23 @@ int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uin
 | `levels` | `i32` | Níveis a cobrar. Um custo negativo retorna `bad_argument`. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_equipment_effects
+
+Substitui os bônus passivos deste plugin no retrato atual de player_equipment_changed. Os efeitos normais do mesmo tipo têm prioridade. Entre os equipamentos, vence o maior amplificador. Os bônus não são salvos e expiram ao trocar o equipamento, morrer, desconectar, perder a permissão ou recarregar o plugin. Mudanças obsoletas na fila são descartadas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 245 | 1.7 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador deste evento de equipamento. |
+| `revision` | `i64` | A revisão positiva do evento atual. |
+| `rows` | `bytes` | Composto NBT com até oito IDs de efeitos do minecraft e amplificadores Int de 0 a 255. Um composto vazio remove os bônus. Efeitos aceitos (speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace). |
+
+Retorna 0 se a operação for bem-sucedida.

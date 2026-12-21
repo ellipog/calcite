@@ -1065,3 +1065,20 @@ En effekt ble fjernet fra en tilkoblet spiller. Varslene leveres i rekkefølge v
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten som ble fjernet. |
 | `active_again` | `bool` | nei | Om samme type effekt er aktiv igjen når varselet leveres. |
+
+## player_equipment_changed
+
+Spillerens endelige utstyr ved synkronisering av programtillegg. Første observasjon, gjenoppståelse og ny innlasting gir et nytt øyeblikksbilde. Senere endringer samles, også antall og komponenter. Tomme plasser utelates.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 71 | 1.7 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som bærer eller holder gjenstandene. |
+| `revision` | `i64` | nei | Positivt observasjonsnummer for denne tilkoblingen. En ny revisjon erstatter hele forrige øyeblikksbilde. |
+| `initial` | `bool` | nei | Sann ved nytt øyeblikksbilde, også uten utstyr. |
+| `before` | `nbt` | nei | Forrige utstyr per plass eller en tom sammensatt tagg ved nytt øyeblikksbilde. |
+| `after` | `nbt` | nei | Gjeldende stabler etter plass (mainhand, offhand, feet, legs, chest, head, body, saddle). |
+| `unavailable` | `bool` | nei | Sann når utstyret ikke får plass i hendelsen. Begge taggene er tomme. Forkast tidligere bonuser og vent på et nytt øyeblikksbilde. Valgfritt. |

@@ -1065,3 +1065,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
 | `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 被移除的状态效果。 |
 | `active_again` | `bool` | 否 | 发送通知时，同类效果是否已再次生效。 |
+
+## player_equipment_changed
+
+插件同步时玩家最终的装备状态。首次观察、重生和插件重载时发送全新快照。之后合并数量和组件等变化，省略空槽位。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 71 | 1.7 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 穿戴或手持这些物品的玩家。 |
+| `revision` | `i64` | 否 | 本次连接中的正数观察序号。新版本会完整替换上一份快照。 |
+| `initial` | `bool` | 否 | 全新快照为 true，即使所有槽位都为空。 |
+| `before` | `nbt` | 否 | 按槽位记录的上一套装备。全新快照中为空复合标签。 |
+| `after` | `nbt` | 否 | 使用以下槽位名记录当前物品堆（mainhand, offhand, feet, legs, chest, head, body, saddle）。 |
+| `unavailable` | `bool` | 否 | 当前装备超出事件容量时为 true，两个复合标签都为空。请丢弃之前的加成并等待全新快照。 可选。 |

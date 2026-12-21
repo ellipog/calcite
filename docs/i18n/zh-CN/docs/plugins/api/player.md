@@ -933,3 +933,23 @@ int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uin
 | `levels` | `i32` | 要扣除的等级数。负值会返回 `bad_argument`。 |
 
 成功时返回 0。
+
+## player_equipment_effects
+
+替换本插件针对当前 player_equipment_changed 快照提供的被动加成。同类普通效果优先。多件装备提供同类效果时取最高放大等级。加成不会保存，在更换装备、死亡、断开连接、失去授权或重载插件时失效。排队中的过期更改会被丢弃。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 245 | 1.7 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本次装备事件的玩家。 |
+| `revision` | `i64` | 当前事件的正数版本号。 |
+| `rows` | `bytes` | NBT 复合标签，最多将八个 minecraft 效果 ID 映射到 0 至 255 的 Int 放大等级。传入空复合标签可清除加成。支持的效果（speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace）。 |
+
+成功时返回 0。

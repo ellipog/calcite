@@ -933,3 +933,23 @@ int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uin
 | `levels` | `i32` | 消費するレベル数。負の値は `bad_argument` を返します。 |
 
 成功時は 0 を返します。
+
+## player_equipment_effects
+
+現在の player_equipment_changed に対するこのプラグインの常時ボーナスを置き換えます。同じ種類の通常の効果が優先され、装備同士では最も大きい増幅値が使われます。ボーナスは保存されず、装備変更、死亡、切断、権限喪失、プラグインの再読み込みで失効します。古くなった保留中の変更は破棄されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 245 | 1.7 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | この装備イベントのプレイヤー。 |
+| `revision` | `i64` | 現在のイベントの正のリビジョン番号。 |
+| `rows` | `bytes` | 最大 8 個の minecraft 効果 ID を 0～255 の Int 増幅値に対応付ける NBT 複合タグ。空の複合タグで解除します。対応する効果（speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace）。 |
+
+成功時は 0 を返します。

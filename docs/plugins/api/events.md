@@ -1065,3 +1065,20 @@ An effect left a connected player's active list. Delivered in removal order at t
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | no | The removed mob effect. |
 | `active_again` | `bool` | no | Whether the same effect type is active again when the notification runs. |
+
+## player_equipment_changed
+
+A player's final equipment at the plugin barrier. The first observation, respawn and plugin reload start with a fresh snapshot. Later notifications coalesce changes, including item counts and components. Empty slots are omitted.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 71 | 1.7 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player wearing or holding the items. |
+| `revision` | `i64` | no | Positive observation number for this connection. A newer revision replaces the entire previous snapshot. |
+| `initial` | `bool` | no | True on a fresh snapshot, even when every slot is empty. |
+| `before` | `nbt` | no | Previous equipment by slot, or an empty compound on a fresh snapshot. |
+| `after` | `nbt` | no | Current stacks keyed by mainhand, offhand, feet, legs, chest, head, body and saddle. |
+| `unavailable` | `bool` | no | True if the current equipment cannot fit an event. Both compounds are empty. Discard prior bonuses and wait for a fresh snapshot. Optional. |

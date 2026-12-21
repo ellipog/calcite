@@ -1065,3 +1065,20 @@ Um efeito saiu da lista ativa de um jogador conectado. A notificação chega em 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito removido. |
 | `active_again` | `bool` | não | Indica se o mesmo tipo de efeito voltou a ficar ativo quando a notificação foi enviada. |
+
+## player_equipment_changed
+
+Equipamento final do jogador na sincronização dos plugins. A primeira observação, o renascimento e o recarregamento do plugin geram um novo retrato. Depois, as mudanças são agrupadas, inclusive as de quantidade e componentes. Slots vazios são omitidos.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 71 | 1.7 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que veste ou segura os itens. |
+| `revision` | `i64` | não | Número positivo de observação nesta conexão. Cada nova revisão substitui a anterior por completo. |
+| `initial` | `bool` | não | Verdadeiro em um novo retrato, mesmo com todos os slots vazios. |
+| `before` | `nbt` | não | Equipamento anterior por slot ou um composto vazio em um novo retrato. |
+| `after` | `nbt` | não | Pilhas atuais por slot (mainhand, offhand, feet, legs, chest, head, body, saddle). |
+| `unavailable` | `bool` | não | Verdadeiro quando o equipamento não cabe no evento. Ambos os compostos ficam vazios. Descarte os bônus anteriores e aguarde um novo retrato. Opcional. |

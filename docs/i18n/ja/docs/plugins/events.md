@@ -317,6 +317,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`, `potion`, `source_uuid`, `flags`*, `current_duration`, `current_amplifier`, `current_flags`, `cloud_uuid` |
 | `"player_effect_removed"` | いいえ | `player`, `effect`, `active_again` |
+| `"player_equipment_changed"` | いいえ | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"projectile_hit"` | はい | `projectile`, `entity`, `pos` |
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | はい | `entity`, `target`* |
@@ -325,6 +326,12 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 `"effect_apply"` は消費アイテム、スプラッシュポーション、効果の雲（残留ポーションを含む）、プレイヤーやモブに命中した効果付きの矢について、対象ごとに効果 1 つにつき 1 回発火します。`cause` は `drink`、`consume`、`splash`、`cloud`、`arrow` のいずれかです。`minecraft:swiftness`、`minecraft:long_swiftness`、`minecraft:strong_swiftness` は `potion` で区別できます。カスタム効果だけの場合は元のポーションがないこともあります。`cloud` の場合、`cloud_uuid` は雲を示し、所有者が分かる場合は `source_uuid` が所有者を示します。同じ雲によるボーナスを 1 回に限るなら、雲、対象、効果を組にして記録してください。複数の雲が同じ所有者を持つことがあります。
 
 `"player_effect_removed"` 最後の効果が切れたときや、コマンドやアイテムで効果が消えたときに、次の同期時に削除順で届く読み取り専用の通知です。隠れていた効果への切り替え、死亡時の無通知のリセット、切断では発生しません。タイマーを止める前に `active_again` を確認してください。
+
+`"player_equipment_changed"` では、`initial` の場合も `after` からボーナスを計算し直します。省略されたスロットは空です。`unavailable` が true ならキャッシュしたボーナスを破棄し、新しいスナップショットを待ちます。`world_write` 権限で、同じコールバック内から `ctx.player_equipment_effects(player, revision, rows)` を呼びます。`head` に条件を満たすヘルメットがある場合は `{"minecraft:night_vision":0}` を NBT 複合タグにエンコードします。対応する効果を最大 8 個まとめて送り、解除するには空の複合タグを送ります。同じ種類の通常の効果が優先されます。
+
+`calcite.item_stats` では各ステータスに最大 64 個の補正元を集計できます。各スロットとセットボーナスに個別のキーを付けます。バニラの属性は増えず、結果の適用はプラグインが行います。他のアクションには `calcite.item_triggers.first_trigger` でイベントごとに最初に一致するルールのインデックスを取得できます。アクションの実行や複数イベントの統合は行いません。
+
+装備セットは異なるスロットを指定して `calcite.equipment.set_count` で数えます。`Bonuses.offer` で集約し、`apply` を一度呼びます。コールバックが省略されると初期状態が再送される場合があります。初期状態では報酬を付与せず、状態だけを再構築してください。ここではプレイヤーと装備の情報を使い、他のモブの検索は別途予約します。共有チャージにはプレイヤーのリージョンで各自に `calcite.item_cooldowns.Cooldowns` を用意します。回復中のグループは最大64個です。ログアウトや時計のリセット時に破棄してください。
 
 `flags` — `entity_add_effect` と同じビットです。環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。即時効果の場合は読み取り専用です。
 
@@ -410,6 +417,6 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
 
 `"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。`inventory` ハンドルはそのハンドラー内だけで有効です。`inventory_size` と `inventory_get` で読み取れます。ブロックのコンテナ、エンダーチェスト、インベントリ付きの乗り物では、プレイヤーがスペクテイターでなければ観測専用でないハンドラーは `inventory_set` も使えます。後続のハンドラーは保留中の変更を参照できますが、変更はメニューが開いた場合にだけ適用されます。キャンセルするとプレイヤーのインベントリが再同期され、生成済みのアイテムはそのまま残ります。

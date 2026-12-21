@@ -1065,3 +1065,20 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | 削除されたステータス効果。 |
 | `active_again` | `bool` | いいえ | 通知時に同じ種類の効果が再び有効になっているかどうか。 |
+
+## player_equipment_changed
+
+プラグイン同期時点の最終装備です。初回、リスポーン時、プラグインの再読み込み時には新しいスナップショットを送ります。それ以降は個数やコンポーネントを含む変更をまとめ、空きスロットは省きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 71 | 1.7 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | アイテムを装備または手に持っているプレイヤー。 |
+| `revision` | `i64` | いいえ | この接続での正の観測番号。新しいリビジョンは直前のスナップショット全体を置き換えます。 |
+| `initial` | `bool` | いいえ | 新規スナップショットでは全スロットが空でも true です。 |
+| `before` | `nbt` | いいえ | スロット別の直前の装備。新規スナップショットでは空の複合タグです。 |
+| `after` | `nbt` | いいえ | 現在のスタックを次のスロット名で格納します（mainhand, offhand, feet, legs, chest, head, body, saddle）。 |
+| `unavailable` | `bool` | いいえ | 現在の装備がイベントに収まらない場合に true になり、両方の複合タグが空になります。以前のボーナスを破棄し、新規スナップショットを待ってください。 省略できます。 |

@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 7u
 #define CALCITE_V1_ABI_VERSION 0x10007u
-#define CALCITE_V1_FN_COUNT 245u
+#define CALCITE_V1_FN_COUNT 246u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -481,6 +481,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_USE_ITEM 68u
 #define CALCITE_V1_EVENT_PLAYER_CRAFTED 69u
 #define CALCITE_V1_EVENT_PLAYER_EFFECT_REMOVED 70u
+#define CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED 71u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1404,6 +1405,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_advancement_done)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
     int32_t (*player_teleport_cost)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+    int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2456,6 +2458,12 @@ CALCITE_V1_IMPORT("player_teleport_cost") int32_t calcite_v1_player_teleport_cos
  * the original. Changes last until replaced, plugin reload or disconnect. (ID 244)
  */
 CALCITE_V1_IMPORT("player_item_lore") int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+/* Replace this plugin's passive bonuses for the current player_equipment_changed snapshot.
+ * Ordinary effects of the same type take priority. The highest gear amplifier wins. Bonuses expire
+ * on gear change, death, disconnect, grant loss or plugin reload and are never saved. Stale queued
+ * changes are discarded. (ID 245)
+ */
+CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

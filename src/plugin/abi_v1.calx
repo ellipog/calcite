@@ -21,9 +21,9 @@ pub const ABI_VERSION: u32 = 0x10007
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 245
+pub const FN_COUNT: u32 = 246
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 71
+pub const EVENT_COUNT: u32 = 72
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 15
 
@@ -1005,6 +1005,10 @@ pub const EVENT_PLAYER_CRAFTED: u32 = 69
 /// removal order at the next plugin barrier. Promoting a hidden effect is an update. Silent resets
 /// on death or disconnect do not fire this event.
 pub const EVENT_PLAYER_EFFECT_REMOVED: u32 = 70
+/// The `player_equipment_changed` event. A player's final equipment at the plugin barrier. The
+/// first observation, respawn and plugin reload start with a fresh snapshot. Later notifications
+/// coalesce changes, including item counts and components. Empty slots are omitted.
+pub const EVENT_PLAYER_EQUIPMENT_CHANGED: u32 = 71
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -1750,6 +1754,8 @@ pub const FN_PLAYER_ADVANCEMENT_DONE: u32 = 242
 pub const FN_PLAYER_TELEPORT_COST: u32 = 243
 /// The `player_item_lore` function's ID.
 pub const FN_PLAYER_ITEM_LORE: u32 = 244
+/// The `player_equipment_effects` function's ID.
+pub const FN_PLAYER_EQUIPMENT_EFFECTS: u32 = 245
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -5036,6 +5042,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         242 => some(FnInfo { id: 242, name: "player_advancement_done", group: "player", scopes: 1, load_only: false, feature: 0, capability: -1, since_minor: 6, protocol: false, arity: 4, wire: "u64 u64 cptr len out_u32" }),
         243 => some(FnInfo { id: 243, name: "player_teleport_cost", group: "player", scopes: 1, load_only: false, feature: 0, capability: 2, since_minor: 6, protocol: false, arity: 4, wire: "u64 u64 cptr len i32" }),
         244 => some(FnInfo { id: 244, name: "player_item_lore", group: "inventory", scopes: 1, load_only: false, feature: 0, capability: -1, since_minor: 7, protocol: false, arity: 3, wire: "u64 u64 cptr len" }),
+        245 => some(FnInfo { id: 245, name: "player_equipment_effects", group: "player", scopes: 1, load_only: false, feature: 0, capability: 2, since_minor: 7, protocol: false, arity: 4, wire: "u64 u64 i64 cptr len" }),
         _ => none,
     }
 }
@@ -5288,6 +5295,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "player_advancement_done" => some(242),
         "player_teleport_cost" => some(243),
         "player_item_lore" => some(244),
+        "player_equipment_effects" => some(245),
         _ => none,
     }
 }
@@ -5382,6 +5390,7 @@ pub fn event_info(id: u32) -> EventInfo? {
         68 => some(EventInfo { id: 68, name: "player_use_item", scopes: 1, cancellable: true, feature: 0, since_minor: 6 }),
         69 => some(EventInfo { id: 69, name: "player_crafted", scopes: 1, cancellable: false, feature: 0, since_minor: 6 }),
         70 => some(EventInfo { id: 70, name: "player_effect_removed", scopes: 1, cancellable: false, feature: 0, since_minor: 6 }),
+        71 => some(EventInfo { id: 71, name: "player_equipment_changed", scopes: 1, cancellable: false, feature: 0, since_minor: 7 }),
         _ => none,
     }
 }
@@ -5882,6 +5891,15 @@ pub fn event_field(id: u32, name: String) -> EventFieldInfo? {
             "player" => some(EventFieldInfo { ty: "handle:player", mutable: false, optional: false }),
             "effect" => some(EventFieldInfo { ty: "handle:registry_entry", mutable: false, optional: false }),
             "active_again" => some(EventFieldInfo { ty: "bool", mutable: false, optional: false }),
+            _ => none,
+        },
+        71 => match name {
+            "player" => some(EventFieldInfo { ty: "handle:player", mutable: false, optional: false }),
+            "revision" => some(EventFieldInfo { ty: "i64", mutable: false, optional: false }),
+            "initial" => some(EventFieldInfo { ty: "bool", mutable: false, optional: false }),
+            "before" => some(EventFieldInfo { ty: "nbt", mutable: false, optional: false }),
+            "after" => some(EventFieldInfo { ty: "nbt", mutable: false, optional: false }),
+            "unavailable" => some(EventFieldInfo { ty: "bool", mutable: false, optional: true }),
             _ => none,
         },
         _ => none,
@@ -7644,6 +7662,14 @@ pub interface HostV1 {
     fn player_item_lore(mut self, ctx: CtxToken, player: AbiHandle, rows: List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Replace this plugin's passive bonuses for the current player_equipment_changed snapshot.
+    /// Ordinary effects of the same type take priority. The highest gear amplifier wins. Bonuses
+    /// expire on gear change, death, disconnect, grant loss or plugin reload and are never saved.
+    /// Stale queued changes are discarded.
+    fn player_equipment_effects(mut self, ctx: CtxToken, player: AbiHandle, revision: i64, rows: List<u8>) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -7963,6 +7989,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         242 => call_player_advancement_done(mut host, mut mem, ctx, args),
         243 => call_player_teleport_cost(mut host, mem, ctx, args),
         244 => call_player_item_lore(mut host, mem, ctx, args),
+        245 => call_player_equipment_effects(mut host, mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -11177,4 +11204,14 @@ fn call_player_item_lore(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, a
     }
     let rows = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
     return host.player_item_lore(ctx, player, rows)
+}
+
+fn call_player_equipment_effects(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let player = AbiHandle { raw: args[0] }
+    if not player.is(HANDLE_PLAYER) {
+        return STATUS_BAD_HANDLE
+    }
+    let revision = i64.wrap(args[1])
+    let rows = mem.read(args[2], args[3]) else return STATUS_BAD_ARGUMENT
+    return host.player_equipment_effects(ctx, player, revision, rows)
 }
