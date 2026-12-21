@@ -1,0 +1,446 @@
+// Noise, hashing, splines and grids for world generators (CAL-2491). It's written by hand, uses
+// no ABI function and no trigonometry, and gives the same bits in a native and a WASM build, so
+// what's made from it depends only on the seed and the position.
+//
+// - `mix`, `hash2`, `hash3`, `derive` and `unit`: seeds and random values for a place, with no
+//   stream to keep in order.
+// - `Perlin`, `Simplex` and `cell2`: one layer of noise each.
+// - `Fractal`: octaves of Perlin noise, plain, ridged or billowed. `warp2` bends coordinates.
+// - `Spline`, `lerp`, `smooth` and `remap`: shaping what noise gives.
+// - `Grid`: values on a square lattice, read in between, and its bytes for `worldgen_cache_put`.
+module noise
+
+import std.bytes.{f64_le, put_f64_le, put_u32_le, u32_le}
+
+/// A new seed out of `seed` and `value`, each bit of which depends on every bit of both.
+pub fn mix(seed: u64, value: u64) -> u64 {
+    var h = (seed ^ value).wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(seed.rotate_left(29)).wrapping_add(0xD1B54A32D192ED03)
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D049BB133111EB)
+    return h ^ (h >> 31)
+}
+
+/// A random value of the column `x`, `z`.
+pub fn hash2(seed: u64, x: i32, z: i32) -> u64 {
+    return mix(seed, (u64(u32.wrap(x)) << 32) | u64(u32.wrap(z)))
+}
+
+/// A random value of the place `x`, `y`, `z`.
+pub fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
+    return mix(hash2(seed, x, z), u64(u32.wrap(y)))
+}
+
+/// The seed of the part of a generator that's named `name`, so each part's noise is its own.
+pub fn derive(seed: u64, name: String) -> u64 {
+    var h = 0xCBF29CE484222325u64
+    for b in name.to_bytes() { h = (h ^ u64(b)).wrapping_mul(0x100000001B3) }
+    return mix(seed, h)
+}
+
+/// A hash as a number from 0 up to, but not, 1.
+pub fn unit(hash: u64) -> f64 {
+    return f64.nearest(hash >> 11) * (1.0 / 9007199254740992.0)
+}
+
+/// The value the share `t` of the way from `a` to `b`.
+pub fn lerp(t: f64, a: f64, b: f64) -> f64 { return a + t * (b - a) }
+
+/// `t` eased in and out between 0 and 1, `t` past either end being that end.
+pub fn smooth(t: f64) -> f64 {
+    let c = t.max(0.0).min(1.0)
+    return c * c * (3.0 - 2.0 * c)
+}
+
+/// `v` moved from the range `from_low` to `from_high` to `to_low` to `to_high`, kept inside it.
+pub fn remap(v: f64, from_low: f64, from_high: f64, to_low: f64, to_high: f64) -> f64 {
+    if from_high == from_low { return to_low }
+    return lerp(((v - from_low) / (from_high - from_low)).max(0.0).min(1.0), to_low, to_high)
+}
+
+fn fade(t: f64) -> f64 { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+// The cell `v` is in and how far into it. A coordinate too far out for an i32 wraps around.
+fn split(v: f64) -> (i32, f64) {
+    let whole = v.floor()
+    return (i32.wrap(i64.saturate(whole)), v - whole)
+}
+
+// A shuffled 0 to 255, twice over, so an index plus a value needs no wrapping.
+fn shuffled(seed: u64) -> List<u8> {
+    var p = List<u8>()
+    for i in 0u32..256 { p.push(u8.wrap(i)) }
+    var h = seed
+    var i = 255usize
+    while i > 0 {
+        h = mix(h, u64(i))
+        let j = usize.wrap(h % u64(i + 1))
+        let held = p[i]
+        p[i] = p[j]
+        p[j] = held
+        i -= 1
+    }
+    let once = p.copy()
+    p.extend(once)
+    return p
+}
+
+const GRAD3: [f64; 48] = [
+    1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, -1.0, 0.0, -1.0, -1.0, 0.0,
+    1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, -1.0, 0.0, -1.0,
+    0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, -1.0, 0.0, -1.0, -1.0,
+    1.0, 1.0, 0.0, 0.0, -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, -1.0, -1.0,
+]
+
+fn grad3(hash: u8, x: f64, y: f64, z: f64) -> f64 {
+    let g = usize(hash & 15) * 3
+    return GRAD3[g] * x + GRAD3[g + 1] * y + GRAD3[g + 2] * z
+}
+
+/// Improved Perlin noise, from about -1 to 1 and 0 at every whole coordinate before its offset.
+pub struct Perlin {
+    table: List<u8>
+    x: f64
+    y: f64
+    z: f64
+}
+
+impl Perlin {
+    pub fn new(seed: u64) -> Perlin {
+        return Perlin { table: shuffled(seed), x: unit(mix(seed, 1)) * 256.0, y: unit(mix(seed, 2)) * 256.0, z: unit(mix(seed, 3)) * 256.0 }
+    }
+
+    pub fn at2(self, x: f64, z: f64) -> f64 { return self.at3(x, 0.0, z) }
+
+    pub fn at3(self, x: f64, y: f64, z: f64) -> f64 {
+        let (cx, fx) = split(x + self.x)
+        let (cy, fy) = split(y + self.y)
+        let (cz, fz) = split(z + self.z)
+        let ix = usize.wrap(cx & 255)
+        let iy = usize.wrap(cy & 255)
+        let iz = usize.wrap(cz & 255)
+        let (u, v, w) = (fade(fx), fade(fy), fade(fz))
+        let a = usize(self.table[ix]) + iy
+        let b = usize(self.table[ix + 1]) + iy
+        let aa = usize(self.table[a]) + iz
+        let ab = usize(self.table[a + 1]) + iz
+        let ba = usize(self.table[b]) + iz
+        let bb = usize(self.table[b + 1]) + iz
+        let near = lerp(v,
+            lerp(u, grad3(self.table[aa], fx, fy, fz), grad3(self.table[ba], fx - 1.0, fy, fz)),
+            lerp(u, grad3(self.table[ab], fx, fy - 1.0, fz), grad3(self.table[bb], fx - 1.0, fy - 1.0, fz)))
+        let far = lerp(v,
+            lerp(u, grad3(self.table[aa + 1], fx, fy, fz - 1.0), grad3(self.table[ba + 1], fx - 1.0, fy, fz - 1.0)),
+            lerp(u, grad3(self.table[ab + 1], fx, fy - 1.0, fz - 1.0), grad3(self.table[bb + 1], fx - 1.0, fy - 1.0, fz - 1.0)))
+        return lerp(w, near, far)
+    }
+}
+
+/// Simplex noise, from about -1 to 1, with less of a grid to it than Perlin's.
+pub struct Simplex {
+    table: List<u8>
+}
+
+const F2: f64 = 0.3660254037844386
+const G2: f64 = 0.21132486540518713
+
+impl Simplex {
+    pub fn new(seed: u64) -> Simplex { return Simplex { table: shuffled(seed) } }
+
+    fn corner2(self, ix: i32, iz: i32, x: f64, z: f64) -> f64 {
+        let t = 0.5 - x * x - z * z
+        if t <= 0.0 { return 0.0 }
+        let hash = self.table[usize.wrap(ix & 255) + usize(self.table[usize.wrap(iz & 255)])]
+        return t * t * t * t * grad3(hash % 12, x, z, 0.0)
+    }
+
+    pub fn at2(self, x: f64, z: f64) -> f64 {
+        let s = (x + z) * F2
+        let i = (x + s).floor()
+        let j = (z + s).floor()
+        let t = (i + j) * G2
+        let x0 = x - (i - t)
+        let z0 = z - (j - t)
+        let (di, dj) = if x0 > z0 { (1, 0) } else { (0, 1) }
+        let ci = i32.wrap(i64.saturate(i))
+        let cj = i32.wrap(i64.saturate(j))
+        let one = self.corner2(ci, cj, x0, z0)
+        let two = self.corner2(ci.wrapping_add(di), cj.wrapping_add(dj), x0 - f64(di) + G2, z0 - f64(dj) + G2)
+        let three = self.corner2(ci.wrapping_add(1), cj.wrapping_add(1), x0 - 1.0 + 2.0 * G2, z0 - 1.0 + 2.0 * G2)
+        return 70.0 * (one + two + three)
+    }
+
+    fn corner3(self, ix: i32, iy: i32, iz: i32, x: f64, y: f64, z: f64) -> f64 {
+        let t = 0.6 - x * x - y * y - z * z
+        if t <= 0.0 { return 0.0 }
+        let hash = self.table[usize.wrap(ix & 255) + usize(self.table[usize.wrap(iy & 255) + usize(self.table[usize.wrap(iz & 255)])])]
+        return t * t * t * t * grad3(hash % 12, x, y, z)
+    }
+
+    pub fn at3(self, x: f64, y: f64, z: f64) -> f64 {
+        let s = (x + y + z) / 3.0
+        let i = (x + s).floor()
+        let j = (y + s).floor()
+        let k = (z + s).floor()
+        let t = (i + j + k) / 6.0
+        let x0 = x - (i - t)
+        let y0 = y - (j - t)
+        let z0 = z - (k - t)
+        // The two corners between the first and the last, by which of the coordinates are larger.
+        let (a, b) = if x0 >= y0 {
+            if y0 >= z0 { ((1, 0, 0), (1, 1, 0)) } else if x0 >= z0 { ((1, 0, 0), (1, 0, 1)) } else { ((0, 0, 1), (1, 0, 1)) }
+        } else if y0 < z0 { ((0, 0, 1), (0, 1, 1)) } else if x0 < z0 { ((0, 1, 0), (0, 1, 1)) } else { ((0, 1, 0), (1, 1, 0)) }
+        let ci = i32.wrap(i64.saturate(i))
+        let cj = i32.wrap(i64.saturate(j))
+        let ck = i32.wrap(i64.saturate(k))
+        let g = 1.0 / 6.0
+        let one = self.corner3(ci, cj, ck, x0, y0, z0)
+        let two = self.corner3(ci.wrapping_add(a.0), cj.wrapping_add(a.1), ck.wrapping_add(a.2), x0 - f64(a.0) + g, y0 - f64(a.1) + g, z0 - f64(a.2) + g)
+        let three = self.corner3(ci.wrapping_add(b.0), cj.wrapping_add(b.1), ck.wrapping_add(b.2), x0 - f64(b.0) + 2.0 * g, y0 - f64(b.1) + 2.0 * g, z0 - f64(b.2) + 2.0 * g)
+        let four = self.corner3(ci.wrapping_add(1), cj.wrapping_add(1), ck.wrapping_add(1), x0 - 0.5, y0 - 0.5, z0 - 0.5)
+        return 32.0 * (one + two + three + four)
+    }
+}
+
+/// What `cell2` finds: how far the nearest point and the one after are, and the nearest's place
+/// and hash, which is the same all over its cell.
+pub struct Cell {
+    pub nearest: f64
+    pub second: f64
+    pub x: f64
+    pub z: f64
+    pub hash: u64
+}
+
+/// Cellular noise: the points scattered one to a unit square nearest to `x`, `z`. `jitter` from
+/// 0 to 1 is how far they stray from their squares' middles. `second - nearest` is 0 on the
+/// border between two cells.
+pub fn cell2(seed: u64, x: f64, z: f64, jitter: f64 = 1.0) -> Cell {
+    let (cx, fx) = split(x)
+    let (cz, fz) = split(z)
+    var out = Cell { nearest: 1.0e9, second: 1.0e9, x: 0.0, z: 0.0, hash: 0 }
+    for dz in -2..=2 {
+        for dx in -2..=2 {
+            let h = hash2(seed, cx.wrapping_add(dx), cz.wrapping_add(dz))
+            // From `x`, `z`, so a cell far out is as exact as one near 0.
+            let px = f64(dx) - fx + 0.5 + (unit(h) - 0.5) * jitter
+            let pz = f64(dz) - fz + 0.5 + (unit(mix(h, 1)) - 0.5) * jitter
+            let d = px * px + pz * pz
+            if d < out.nearest {
+                out = Cell { nearest: d, second: out.nearest, x: x + px, z: z + pz, hash: h }
+            } else if d < out.second {
+                out.second = d
+            }
+        }
+    }
+    out.nearest = out.nearest.sqrt()
+    out.second = out.second.sqrt()
+    return out
+}
+
+/// Octaves of Perlin noise, each `lacunarity` times finer and `gain` times weaker than the one
+/// before, scaled so the sum stays from about -1 to 1. `scale` is how many blocks the first
+/// octave's features are across.
+pub struct Fractal {
+    octaves: List<Perlin>
+    frequency: f64
+    lacunarity: f64
+    gain: f64
+    total: f64
+}
+
+impl Fractal {
+    pub fn new(seed: u64, octaves: i32, scale: f64, lacunarity: f64 = 2.0, gain: f64 = 0.5) -> Fractal {
+        var layers = List<Perlin>()
+        var total = 0.0
+        var weight = 1.0
+        for i in 0..octaves.max(1) {
+            layers.push(Perlin.new(mix(seed, u64.wrap(i))))
+            total += weight
+            weight *= gain
+        }
+        return Fractal { octaves: layers, frequency: 1.0 / scale, lacunarity: lacunarity, gain: gain, total: total }
+    }
+
+    pub fn at2(self, x: f64, z: f64) -> f64 { return self.at3(x, 0.0, z) }
+
+    pub fn at3(self, x: f64, y: f64, z: f64) -> f64 {
+        var sum = 0.0
+        var weight = 1.0
+        var f = self.frequency
+        for layer in self.octaves {
+            sum += layer.at3(x * f, y * f, z * f) * weight
+            weight *= self.gain
+            f *= self.lacunarity
+        }
+        return sum / self.total
+    }
+
+    /// Sharp crests where the noise crosses 0, from 0 to 1. Finer octaves show on the crests and
+    /// not in the valleys between.
+    pub fn ridged2(self, x: f64, z: f64) -> f64 {
+        var sum = 0.0
+        var weight = 1.0
+        var carried = 1.0
+        var f = self.frequency
+        for layer in self.octaves {
+            let edge = 1.0 - layer.at2(x * f, z * f).abs()
+            let crest = edge * edge * carried
+            sum += crest * weight
+            carried = (crest * 2.0).max(0.0).min(1.0)
+            weight *= self.gain
+            f *= self.lacunarity
+        }
+        return (sum / self.total).max(0.0).min(1.0)
+    }
+
+    /// Rounded hills with sharp valleys between, from 0 to 1.
+    pub fn billow2(self, x: f64, z: f64) -> f64 {
+        var sum = 0.0
+        var weight = 1.0
+        var f = self.frequency
+        for layer in self.octaves {
+            sum += layer.at2(x * f, z * f).abs() * weight
+            weight *= self.gain
+            f *= self.lacunarity
+        }
+        return (sum / self.total).max(0.0).min(1.0)
+    }
+}
+
+/// `x`, `z` moved by up to about `strength` blocks each, by `bend`'s noise.
+pub fn warp2(bend: Fractal, x: f64, z: f64, strength: f64) -> (f64, f64) {
+    return (x + bend.at2(x, z) * strength, z + bend.at2(x + 5171.3, z - 9323.7) * strength)
+}
+
+/// A smooth curve through points, straight past its ends.
+pub struct Spline {
+    // Each point's place, value and slope, in order of place.
+    points: List<(f64, f64, f64)>
+}
+
+impl Spline {
+    /// The curve through `points`, each a place and its value, in any order. It never overshoots
+    /// between two points.
+    pub fn through(points: List<(f64, f64)>) -> Spline {
+        var sorted = points.copy()
+        for i in 1..sorted.len() {
+            var j = i
+            while j > 0 and sorted[j].0 < sorted[j - 1].0 {
+                let held = sorted[j]
+                sorted[j] = sorted[j - 1]
+                sorted[j - 1] = held
+                j -= 1
+            }
+        }
+        var slopes = List<f64>()
+        for i in 1..sorted.len() {
+            let width = sorted[i].0 - sorted[i - 1].0
+            slopes.push(if width > 0.0 { (sorted[i].1 - sorted[i - 1].1) / width } else { 0.0 })
+        }
+        var out = List<(f64, f64, f64)>()
+        for i in 0..sorted.len() {
+            let before = if i > 0 { slopes[i - 1] } else if slopes.is_empty() { 0.0 } else { slopes[0] }
+            let after = if i < slopes.len() { slopes[i] } else { before }
+            // Flat at a peak or a dip, else between both sides' slopes and near the gentler.
+            let slope = if before * after <= 0.0 { 0.0 } else { 2.0 * before * after / (before + after) }
+            out.push((sorted[i].0, sorted[i].1, slope))
+        }
+        return Spline { points: out }
+    }
+
+    /// The curve through `points`, each a place, its value and its slope there, in order of place.
+    pub fn with_slopes(points: List<(f64, f64, f64)>) -> Spline { return Spline { points: points.copy() } }
+
+    pub fn at(self, x: f64) -> f64 {
+        let n = self.points.len()
+        if n == 0 { return 0.0 }
+        let first = self.points[0]
+        if x <= first.0 { return first.1 + first.2 * (x - first.0) }
+        let last = self.points[n - 1]
+        if x >= last.0 { return last.1 + last.2 * (x - last.0) }
+        var low = 0usize
+        var high = n - 1
+        while high - low > 1 {
+            let mid = (low + high) / 2
+            if self.points[mid].0 <= x { low = mid } else { high = mid }
+        }
+        let a = self.points[low]
+        let b = self.points[high]
+        let width = b.0 - a.0
+        let t = (x - a.0) / width
+        let p = a.2 * width - (b.1 - a.1)
+        let q = (b.1 - a.1) - b.2 * width
+        return lerp(t, a.1, b.1) + t * (1.0 - t) * lerp(t, p, q)
+    }
+}
+
+/// Values on a square lattice of `side` by `side` points, such as a region's heights worked out
+/// once at a low resolution.
+pub struct Grid {
+    pub side: i32
+    pub values: List<f64>
+}
+
+impl Grid {
+    pub fn new(side: i32) -> Grid {
+        var values = List<f64>()
+        for _ in 0..usize.wrap(side.max(1)) * usize.wrap(side.max(1)) { values.push(0.0) }
+        return Grid { side: side.max(1), values: values }
+    }
+
+    // A point past an edge is the edge's.
+    fn slot(self, x: i32, z: i32) -> usize {
+        return usize.wrap(z.max(0).min(self.side - 1)) * usize.wrap(self.side) + usize.wrap(x.max(0).min(self.side - 1))
+    }
+
+    pub fn get(self, x: i32, z: i32) -> f64 { return self.values[self.slot(x, z)] }
+
+    pub fn set(mut self, x: i32, z: i32, value: f64) {
+        let at = self.slot(x, z)
+        self.values[at] = value
+    }
+
+    /// The value at `x`, `z` in lattice steps, straight between the four points around it.
+    pub fn at(self, x: f64, z: f64) -> f64 {
+        let (cx, fx) = split(x)
+        let (cz, fz) = split(z)
+        return lerp(fz, lerp(fx, self.get(cx, cz), self.get(cx + 1, cz)), lerp(fx, self.get(cx, cz + 1), self.get(cx + 1, cz + 1)))
+    }
+
+    /// As `at`, but curved through the sixteen points around it, with no crease along the lattice.
+    pub fn smooth_at(self, x: f64, z: f64) -> f64 {
+        let (cx, fx) = split(x)
+        let (cz, fz) = split(z)
+        var rows: [f64; 4] = [0.0; 4]
+        for i in 0..4usize {
+            let row = cz + i32.wrap(i) - 1
+            rows[i] = cubic(fx, self.get(cx - 1, row), self.get(cx, row), self.get(cx + 1, row), self.get(cx + 2, row))
+        }
+        return cubic(fz, rows[0], rows[1], rows[2], rows[3])
+    }
+
+    /// Its bytes, for `worldgen_cache_put`.
+    pub fn encode(self) -> List<u8> {
+        var out = List<u8>()
+        out.reserve(4 + self.values.len() * 8)
+        put_u32_le(mut out, u32.wrap(self.side))
+        for v in self.values { put_f64_le(mut out, v) }
+        return out
+    }
+
+    /// The grid `encode` wrote as `bytes`, or none where they aren't one.
+    pub fn decode(bytes: List<u8>) -> Grid? {
+        if bytes.len() < 12 { return none }
+        let side = u32_le(bytes, 0)
+        if side == 0 or side > 32768 or u64(bytes.len()) != 4 + u64(side) * u64(side) * 8 { return none }
+        var values = List<f64>()
+        values.reserve(usize(side) * usize(side))
+        for i in 0..usize(side) * usize(side) { values.push(f64_le(bytes, 4 + i * 8)) }
+        return some(Grid { side: i32.wrap(side), values: values })
+    }
+}
+
+// The Catmull-Rom curve from `b` to `c`.
+fn cubic(t: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    return b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
