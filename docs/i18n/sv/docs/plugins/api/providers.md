@@ -24,8 +24,8 @@ Chunkgenerering för en dimension, hel eller per steg, på chunkarbetartrådar. 
 | `locate_structure` | 2 | Hittar närmaste struktur för `/locate`. | Åtgärdens id, sedan ett NBT-compound: `structure` och `from` som en blockposition. | En `BlockPos`, eller ingenting om det inte finns någon inom räckvidd. |
 | `init` | 3 | Välj det med `provider_claim_ops`. Körs vid första användningen av anspråket i en genereringsarbetares kopia. För anspråk som valt det lägger stegets indata till cachebytes efter åtgärdens id. | Åtgärdens id, sedan rå seed som en `i64`, minsta Y och höjd som `i32`, allt little-endian, sedan världens id i UTF-8. | Upp till 64 KiB oföränderliga cachebytes via `invocation_output`. |
 | `shutdown` | 4 | Välj det tillsammans med `init`. Körs när en framgångsrikt initierad genereringsarbetares kopia pensioneras, om inte leverantören har inaktiverats. | Åtgärdens id följt av cachebytes. | Ingenting. |
-| `locate_biome` | 5 | TODO | TODO | TODO |
-| `base_height` | 6 | TODO | TODO | TODO |
+| `locate_biome` | 5 | Hittar det närmaste av biomen för `/locate biome`. | Åtgärdens id, sedan ett NBT-objekt: `biomes` som en lista med id:n och `from` som en int-array med X, Y och Z. | En `BlockPos`, eller inget om det inte finns någon inom räckhåll. |
+| `base_height` | 6 | Ger höjden på generatorns terräng i vilken kolumn som helst, som vanilla anpassar sina strukturer till. Körs på arbetstrådar för chunkar och får bara bero på seeden, inställningarna och positionen. | Åtgärdens id, sedan världens handtag som `u64`, blockets X och Z som `i32` och `Heightmap` som `u32`, allt i little-endian, och sist cachens byte för ett anspråk med `init`. | Y ovanför det högsta blocket som räknas, som `i32` i little-endian. |
 
 ## chunk_storage
 

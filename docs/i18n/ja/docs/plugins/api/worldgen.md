@@ -108,7 +108,7 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | エンティティの種類。 |
-| `at` | [`layout:Vec3`](types.md#vec3) | チャンク内の位置。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | チャンク内の位置。`features` では周囲の 8 チャンクも指定できます。 |
 | `nbt` | `bytes` | エンティティに追加する NBT。空でもかまいません。 |
 
 成功時は 0 を返します。
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | チャンク内の位置。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | チャンク内の位置。`features` では周囲の 8 チャンクも指定できます。 |
 | `nbt` | `bytes` | ブロックエンティティの NBT。 |
 
 成功時は 0 を返します。
@@ -187,7 +187,7 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 
 ## worldgen_claim
 
-ディメンション内で選んだチャンク生成ステージをラップまたは置き換えます。スポーン地点と構造物検索は置き換えのみ可能です。どちらかをラップ用マスクに含めると `bad_argument` を返します。全ディメンションのジェネレーター全体を対象にするには、同じマスクを使い、対象を空にするか `*` を指定します。従来のワールド生成のクレームは地形のみを対象とします。
+ディメンション内で選んだチャンク生成ステージをラップまたは置き換えます。スポーン地点、構造物とバイオームの検索、基礎の高さは置き換えのみ可能です。いずれかをラップ用マスクに含めると `bad_argument` を返します。全ディメンションのジェネレーター全体を対象にするには、同じマスクを使い、対象を空にするか `*` を指定します。従来のワールド生成のクレームは地形のみを対象とします。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -202,7 +202,7 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `target` | `str` | ディメンションの識別子。空または `*` は全ディメンションを表します。 |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | ラップまたは置き換え。 |
 | `priority` | `i32` | 値が大きいほどラップは先に実行され、置き換えでは優先されます。 |
-| `stages` | `u32` | `WorldgenStage` ごとに 1 ビットを割り当て、ビット 7 はスポーン地点、ビット 8 は構造物検索です。ビット 4 は独立したステージではありません。ゼロや未定義のビットは無効です。同じプラグインが同じ対象について取得済みのステージや操作を再び要求すると競合します。 |
+| `stages` | `u32` | `WorldgenStage` ごとに 1 ビットを割り当て、ビット 7 はスポーン地点、ビット 8 は構造物検索、ビット 9 はバイオーム検索、ビット 10 は基礎の高さです。ビット 4 は独立したステージではありません。ゼロや未定義のビットは無効です。同じプラグインが同じ対象について取得済みのステージや操作を再び要求すると競合します。 |
 
 結果: [`handle:provider`](README.md#handles). クレームのハンドル。
 
@@ -244,7 +244,7 @@ int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, s
 
 ## worldgen_config
 
-TODO
+現在のクレームのジェネレーターが使う設定。すでにジェネレーターがあるワールドでは、ワールドに保存されている設定です。`worldgen_generator` によらないクレームでは `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -254,11 +254,11 @@ TODO
 int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `bytes`. TODO
+結果: `bytes`. 設定。
 
 ## worldgen_block_get
 
-TODO
+生成中のチャンクのブロック。この呼び出しで変更したセクションとブロックも反映されます。`features` では周囲の 8 チャンクも、呼び出し開始時の状態で読めます。周囲の地形と洞窟は必ずできていますが、地物はまだのことがあります。`provider_call_vanilla` の後はバニラの結果を読みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -270,13 +270,13 @@ int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | ブロック。 |
 
-結果: `u32`. TODO
+結果: `u32`. ブロック状態の ID。
 
 ## worldgen_block_set
 
-TODO
+装飾中のチャンクか周囲の 8 チャンクにブロックを置きます。`features` でのみ使えます。ブロックは呼び出しのセクションの後に、置いた順で反映されます。セクション全体を書き込むと、それより前にそこへ置いたブロックは破棄されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -288,15 +288,15 @@ int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
-| `state` | `u32` | TODO |
-| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | ブロック。 |
+| `state` | `u32` | ブロック状態の ID。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 変更の方法。通常は `clients`。 |
 
 成功時は 0 を返します。
 
 ## worldgen_section_read_at
 
-TODO
+`worldgen_block_get` がブロックを読むのと同じように読む、セクション全体。`features` では周囲の 8 チャンクも読めます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -308,15 +308,15 @@ int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `chunk_x` | `i32` | TODO |
-| `section_y` | `i32` | TODO |
-| `chunk_z` | `i32` | TODO |
+| `chunk_x` | `i32` | チャンクの X。 |
+| `section_y` | `i32` | セクションの Y インデックス。 |
+| `chunk_z` | `i32` | チャンクの Z。 |
 
-結果: [`layout:ChunkSection`](types.md#chunksection). TODO
+結果: [`layout:ChunkSection`](types.md#chunksection). セクション。
 
 ## worldgen_schedule_tick
 
-TODO
+ブロックまたは液体の tick を予約します。チャンクがワールドに読み込まれると実行されます。`terrain`、`surface_and_carvers`、`carvers`、`features` で使えます。周囲の 8 チャンクに届くのは `features` だけです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -328,15 +328,15 @@ int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
-| `target` | [`handle:registry_entry`](README.md#handles) | TODO |
-| `priority` | `i32` | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | ブロック。 |
+| `target` | [`handle:registry_entry`](README.md#handles) | tick を受けるブロックまたは液体。実行時に別のものがそこにあれば、tick は破棄されます。 |
+| `priority` | `i32` | tick に対するバニラの優先度。-3（最初）から 3（最後）。液体では 0。 |
 
 成功時は 0 を返します。
 
 ## worldgen_place_feature
 
-TODO
+配置済み地物を配置します。その ID の配置済み地物がなければ地物を配置します。`features` でのみ使えます。配置は呼び出しの後、置いたブロックと同じ順序の中で行われるため、呼び出し内の以降の読み取りには現れません。データパックにどちらもない場合は `not_found` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -348,15 +348,15 @@ int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, s
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `id` | `str` | TODO |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
-| `seed` | `i64` | TODO |
+| `id` | `str` | 地物の ID。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 起点。チャンク内か周囲の 8 チャンク内。 |
+| `seed` | `i64` | 乱数のシード。 |
 
 成功時は 0 を返します。
 
 ## worldgen_place_template
 
-TODO
+構造物テンプレートを配置します。`features` でのみ使え、呼び出しの後、置いたブロックと同じ順序の中で行われます。チャンクと周囲の 8 チャンクの外にあるブロックは省かれるため、それより大きいテンプレートは、届くチャンクそれぞれから配置してください。存在しないテンプレートはログに警告を残します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -368,19 +368,19 @@ int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `id` | `str` | TODO |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
-| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | TODO |
-| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | TODO |
-| `integrity` | `f32` | TODO |
-| `seed` | `i64` | TODO |
-| `entities` | `bool` | TODO |
+| `id` | `str` | テンプレートの ID。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | テンプレートの角。チャンクから最大 512 ブロック。 |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | 反転。最初に適用されます。 |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | 反転の後の回転。 |
+| `integrity` | `f32` | 残すブロックの割合。0 から 1。 |
+| `seed` | `i64` | 乱数のシード。 |
+| `entities` | `bool` | テンプレートのエンティティを追加するかどうか。 |
 
 成功時は 0 を返します。
 
 ## worldgen_place_vanilla
 
-TODO
+呼び出しの結果に対して、バニラ自身の処理の一部を実行します。`structures` と `features` は `features` で使え、置いたブロックと同じ順序の中で実行されます。`carvers` は `surface_and_carvers` で使え、プラグインが `carvers` ステージをクレームしている場所では何もしません。それ以外の組み合わせは `wrong_phase` を返します。この呼び出しですでに指定した部分や、`provider_call_vanilla` で実行済みの部分は `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -392,13 +392,13 @@ int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `parts` | [`enum:VanillaPart`](types.md#vanillapart) | TODO |
+| `parts` | [`enum:VanillaPart`](types.md#vanillapart) | 実行するもの。 |
 
 成功時は 0 を返します。
 
 ## worldgen_start_structure
 
-TODO
+チャンクで構造物を開始するよう求めます。`structure_starts` でのみ使えます。パーツはバニラが配置し、プラグインが `base_height` をクレームしている場所ではその高さを使います。すでにそこで開始している構造物や、収まらない構造物は省かれます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -410,14 +410,14 @@ int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, ui
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `structure` | [`handle:registry_entry`](README.md#handles) | TODO |
-| `any_biome` | `bool` | TODO |
+| `structure` | [`handle:registry_entry`](README.md#handles) | 構造物。 |
+| `any_biome` | `bool` | 構造物のバイオームの確認を省くかどうか。 |
 
 成功時は 0 を返します。
 
 ## worldgen_biome_at
 
-TODO
+ディメンションのバニラのジェネレーターが、ワールド内の任意のブロックに割り当てるバイオーム。カスタムバイオームは含みません。データパックによるディメンション自身の設定を使います。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -429,13 +429,13 @@ int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | ブロック。 |
 
-結果: `u32`. TODO
+結果: `u32`. `ChunkSection` と同じ、バイオームの実行時 ID。
 
 ## worldgen_climate
 
-TODO
+ディメンションのバニラのジェネレーターが、ワールド内の任意のブロックに割り当てる気候。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -447,13 +447,13 @@ int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | ブロック。 |
 
-結果: [`layout:ClimatePoint`](types.md#climatepoint). TODO
+結果: [`layout:ClimatePoint`](types.md#climatepoint). 気候。
 
 ## worldgen_height_at
 
-TODO
+ワールド内の任意の列における、バニラの基礎地形の高さ。地表ルール、洞窟、地物が加わる前のものです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -465,15 +465,15 @@ int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `x` | `i32` | TODO |
-| `z` | `i32` | TODO |
-| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | TODO |
+| `x` | `i32` | ブロックの X。 |
+| `z` | `i32` | ブロックの Z。 |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | ハイトマップ。 |
 
-結果: `i32`. TODO
+結果: `i32`. 対象となる最も高いブロックの 1 つ上の Y。
 
 ## worldgen_column_read
 
-TODO
+ワールド内の任意の列における、バニラの基礎地形のブロック。地表ルール、洞窟、地物が加わる前のものです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -485,14 +485,14 @@ int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `x` | `i32` | TODO |
-| `z` | `i32` | TODO |
+| `x` | `i32` | ブロックの X。 |
+| `z` | `i32` | ブロックの Z。 |
 
-結果: `bytes`. TODO
+結果: `bytes`. ブロックごとに 1 つのブロック状態 ID。リトルエンディアンの `u32` で、ワールドの最も低い Y から上へ並びます。
 
 ## worldgen_sea_level
 
-TODO
+ディメンションのバニラのジェネレーターの海面の高さ。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -502,11 +502,11 @@ TODO
 int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 ```
 
-結果: `i32`. TODO
+結果: `i32`. Y。
 
 ## worldgen_data_write
 
-TODO
+生成中のチャンクにプラグインのデータを保存します。以降のステージは `worldgen_data_read` で読みます。チャンクがワールドに入ると、`chunk_load` イベントの前にチャンクの保存データになり、`data_read` で同じキーから読めます。`structure_starts` と `biomes` では使えません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -518,14 +518,14 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `key` | `str` | TODO |
-| `value` | `bytes` | TODO |
+| `key` | `str` | `data_write` と同じキー。もう一度書き込むとデータが置き換わります。 |
+| `value` | `bytes` | 名前のない NBT オブジェクト。最大 65536 バイト。 |
 
 成功時は 0 を返します。
 
 ## worldgen_data_read
 
-TODO
+前のステージまたはこの呼び出しがチャンクに保存したデータを読みます。`features` では周囲の 8 チャンクも読めます。データがない場合は `not_found` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -537,15 +537,15 @@ int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chu
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `chunk_x` | `i32` | TODO |
-| `chunk_z` | `i32` | TODO |
-| `key` | `str` | TODO |
+| `chunk_x` | `i32` | チャンクの X。 |
+| `chunk_z` | `i32` | チャンクの Z。 |
+| `key` | `str` | キー。 |
 
-結果: `bytes`. TODO
+結果: `bytes`. NBT オブジェクト。
 
 ## worldgen_cache_get
 
-TODO
+いずれかの生成ワーカーが、このクレームとこのワールドのために `worldgen_cache_put` で保存したバイト列。一度も保存されていないキーや、空きを作るために削除されたキーには `not_found` を返すため、いつでも値を計算し直せるようにしてください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -557,13 +557,13 @@ int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `key` | `bytes` | TODO |
+| `key` | `bytes` | キー。1 から 64 バイト。 |
 
-結果: `bytes`. TODO
+結果: `bytes`. バイト列。
 
 ## worldgen_cache_put
 
-TODO
+このクレームとこのワールドを生成するすべてのワーカーとバイト列を共有します。空きを作るために削除されるか、サーバーが停止するまで残ります。バイト列はキー、シード、設定だけから決まるようにしてください。そうでないと、チャンクが生成のたびに変わります。キーがすでにある場合は最初のバイト列が残ります。共有できない場所では `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -575,7 +575,7 @@ int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `key` | `bytes` | TODO |
-| `value` | `bytes` | TODO |
+| `key` | `bytes` | キー。1 から 64 バイト。 |
+| `value` | `bytes` | 最大 16777216 バイト。 |
 
 成功時は 0 を返します。

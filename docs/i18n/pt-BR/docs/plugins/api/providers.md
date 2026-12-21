@@ -24,8 +24,8 @@ Gera chunks de uma dimensão nas threads de chunks, por inteiro ou por etapa. Su
 | `locate_structure` | 2 | Busca a estrutura mais próxima para `/locate`. | ID da operação, seguido de um composto NBT com `structure` e `from` como posição de bloco. | Um `BlockPos`, ou nada se não houver nenhuma no alcance. |
 | `init` | 3 | Ative com `provider_claim_ops`. Executa no primeiro uso da reivindicação por uma cópia do worker. A entrada da etapa inclui os bytes do cache após o ID da operação. | ID da operação, semente bruta (`i64`), Y mínimo e altura (`i32`), todos em little-endian, seguidos do ID do mundo em UTF-8. | Até 64 KiB de cache imutável por `invocation_output`. |
 | `shutdown` | 4 | Ative junto com `init`. Executa ao descartar uma cópia inicializada com sucesso, salvo se o provedor estiver desativado. | ID da operação seguido dos bytes do cache. | Nada. |
-| `locate_biome` | 5 | TODO | TODO | TODO |
-| `base_height` | 6 | TODO | TODO | TODO |
+| `locate_biome` | 5 | Encontra o mais próximo dos biomas para `/locate biome`. | O ID da operação, depois um objeto NBT: `biomes` como uma lista de IDs e `from` como um array de inteiros com X, Y e Z. | Uma `BlockPos`, ou nada se não houver nenhum ao alcance. |
+| `base_height` | 6 | Dá a altura do terreno do gerador em qualquer coluna, à qual o jogo base ajusta as estruturas. É executada nas threads de trabalho de chunks e só pode depender da semente, das configurações e da posição. | O ID da operação, depois o identificador do mundo como `u64`, o X e o Z do bloco como `i32` e o `Heightmap` como `u32`, tudo em little-endian, e por fim os bytes do cache para uma reivindicação com `init`. | O Y acima do bloco mais alto que conta, como `i32` em little-endian. |
 
 ## chunk_storage
 

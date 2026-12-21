@@ -24,8 +24,8 @@ Genera chunks de una dimensión en los hilos de chunks, de forma completa o por 
 | `locate_structure` | 2 | Busca la estructura más cercana para `/locate`. | ID de operación, seguido de un compuesto NBT con `structure` y `from` como posición de bloque. | Un `BlockPos`, o nada si no hay ninguna en el alcance. |
 | `init` | 3 | Opta con `provider_claim_ops`. Se ejecuta la primera vez que la copia del trabajador usa la reclamación. La entrada de etapa añade los bytes de caché tras el ID de operación. | ID de operación, semilla bruta (`i64`), Y mínima y altura (`i32`), todos en orden little-endian, seguidos del ID del mundo en UTF-8. | Hasta 64 KiB de caché inmutable mediante `invocation_output`. |
 | `shutdown` | 4 | Opta junto con `init`. Se ejecuta al retirar una copia inicializada correctamente, salvo si se deshabilitó el proveedor. | ID de operación seguido de los bytes de caché. | Nada. |
-| `locate_biome` | 5 | TODO | TODO | TODO |
-| `base_height` | 6 | TODO | TODO | TODO |
+| `locate_biome` | 5 | Busca el más cercano de los biomas para `/locate biome`. | El ID de la operación, después un objeto NBT: `biomes` como lista de ID y `from` como matriz de enteros con X, Y y Z. | Una `BlockPos`, o nada si no hay ninguno al alcance. |
+| `base_height` | 6 | Da la altura del terreno del generador en cualquier columna, a la que vanilla ajusta sus estructuras. Se ejecuta en los hilos de trabajo de chunks y solo puede depender de la semilla, los ajustes y la posición. | El ID de la operación, después el identificador del mundo como `u64`, la X y la Z del bloque como `i32` y el `Heightmap` como `u32`, todo en little-endian, y al final los bytes de la caché para una declaración con `init`. | La Y por encima del bloque más alto que cuenta, como `i32` en little-endian. |
 
 ## chunk_storage
 

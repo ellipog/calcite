@@ -24,8 +24,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `locate_structure` | 2 | `/locate` 用に最も近い構造物を探します。 | 操作 ID の後に `structure` とブロック座標の `from` を含む NBT コンパウンド。 | `BlockPos`。範囲内になければ何も返しません。 |
 | `init` | 3 | `provider_claim_ops` で有効にします。生成ワーカーのコピーがクレームを初めて使うときに実行します。ステージ入力では操作 ID の後ろにキャッシュが付きます。 | 操作 ID、生のシード（`i64`）、最小 Y と高さ（`i32`）をリトルエンディアンで並べ、その後に UTF-8 のワールド ID が続きます。 | `invocation_output` で最大 64 KiB の不変キャッシュを返します。 |
 | `shutdown` | 4 | `init` と一緒に有効にします。初期化に成功したワーカーコピーの破棄時に実行します。無効なプロバイダーは呼びません。 | 操作 ID にキャッシュのバイト列が続きます。 | なし。 |
-| `locate_biome` | 5 | TODO | TODO | TODO |
-| `base_height` | 6 | TODO | TODO | TODO |
+| `locate_biome` | 5 | `/locate biome` のために、指定されたバイオームのうち最も近いものを探します。 | 操作 ID に続けて NBT オブジェクト。`biomes` は ID のリスト、`from` は X、Y、Z の int 配列です。 | `BlockPos`。届く範囲にない場合は空。 |
+| `base_height` | 6 | 任意の列におけるジェネレーターの地形の高さを返します。バニラはこれに構造物を合わせます。チャンクのワーカーで実行され、シード、設定、位置だけから決まる必要があります。 | 操作 ID、ワールドのハンドル（`u64`）、ブロックの X と Z（`i32`）、`Heightmap`（`u32`）の順で、すべてリトルエンディアン。`init` のあるクレームでは最後にキャッシュのバイト列が続きます。 | 対象となる最も高いブロックの 1 つ上の Y。リトルエンディアンの `i32`。 |
 
 ## chunk_storage
 

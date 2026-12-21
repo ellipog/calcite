@@ -471,20 +471,20 @@ Las etapas de generación de chunks que un proveedor de generación del mundo pu
 | `structure_starts` | 0 | Coloca los puntos de inicio de estructuras. |
 | `biomes` | 1 | Rellena los búferes de biomas. |
 | `terrain` | 2 | Rellena los búferes de estados de bloque con el terreno base. |
-| `surface_and_carvers` | 3 | Aplica las reglas de superficie combinadas y excava cuevas y cañones. El valor 4 no representa una etapa independiente. |
+| `surface_and_carvers` | 3 | Aplica las reglas de superficie y excava cuevas y cañones. Cuando `carvers` está declarada, no excava nada. Los valores 4 y del 7 al 10 no son etapas. |
 | `features` | 5 | Coloca elementos del terreno y piezas de estructuras. |
 | `initial_mobs` | 6 | Genera las primeras criaturas del chunk. Un envoltorio puede conservar o suprimir la aparición de criaturas de vanilla y añadir entidades, pero no puede inspeccionar ni modificar las criaturas de vanilla. |
-| `carvers` | 11 | TODO |
+| `carvers` | 11 | Excava cuevas y cañones. Solo se ejecuta aparte de `surface_and_carvers` cuando la etapa está declarada. |
 
 ### VanillaPart
 
-TODO Un conjunto de bits.
+Lo que una etapa de generación puede pedir a vanilla que coloque junto a su propio trabajo. Un conjunto de bits.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `structures` | 1 | TODO |
-| `features` | 2 | TODO |
-| `carvers` | 4 | TODO |
+| `structures` | 1 | Las piezas de las estructuras que llegan al chunk. |
+| `features` | 2 | Los elementos del terreno de los biomas del chunk. |
+| `carvers` | 4 | Cuevas y cañones, solo en `surface_and_carvers`. |
 
 ### PathType
 
@@ -676,16 +676,16 @@ Una sección de chunk de 16×16×16 transferida en bloque: los ID de estado de b
 
 ### ClimatePoint
 
-TODO 48 bytes, con alineación de 8.
+Los valores con los que vanilla elige los biomas. 48 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
-| `temperature` | `f64` | 0 | TODO |
-| `humidity` | `f64` | 8 | TODO |
-| `continentalness` | `f64` | 16 | TODO |
-| `erosion` | `f64` | 24 | TODO |
-| `depth` | `f64` | 32 | TODO |
-| `weirdness` | `f64` | 40 | TODO |
+| `temperature` | `f64` | 0 | Temperatura. |
+| `humidity` | `f64` | 8 | Humedad. |
+| `continentalness` | `f64` | 16 | Continentalidad, más baja en el mar y más alta tierra adentro. |
+| `erosion` | `f64` | 24 | Erosión, más alta donde el terreno es más llano. |
+| `depth` | `f64` | 32 | Profundidad bajo la superficie. |
+| `weirdness` | `f64` | 40 | Rareza, que elige variantes de los biomas. |
 
 ### StageInfo
 

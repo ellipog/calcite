@@ -24,8 +24,8 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 | `locate_structure` | 2 | 为 `/locate` 查找最近的结构。 | 操作 ID，后跟包含 `structure` 和方块坐标 `from` 的 NBT 复合标签。 | 一个 `BlockPos`；范围内找不到时无返回。 |
 | `init` | 3 | 使用 `provider_claim_ops` 显式启用。生成工作线程的副本首次使用该声明时运行。阶段调用的输入会在操作 ID 后附加缓存字节。 | 依次为小端序的操作 ID、原始种子（`i64`）、最低 Y 和高度（`i32`），随后是 UTF-8 世界 ID。 | 通过 `invocation_output` 返回最多 64 KiB 的不可变缓存。 |
 | `shutdown` | 4 | 与 `init` 一起启用。成功初始化的工作线程副本退出时运行，提供程序已禁用时除外。 | 操作 ID 后接缓存字节。 | 无。 |
-| `locate_biome` | 5 | TODO | TODO | TODO |
-| `base_height` | 6 | TODO | TODO | TODO |
+| `locate_biome` | 5 | 为 `/locate biome` 查找所给生物群系中最近的一个。 | 操作 ID，然后是一个 NBT 对象：`biomes` 为 ID 列表，`from` 为包含 X、Y 和 Z 的整型数组。 | 一个 `BlockPos`；如果范围内没有，则为空。 |
+| `base_height` | 6 | 给出生成器的地形在任意一列的高度，原版据此布置结构。在区块工作线程上运行，只能取决于种子、设置和位置。 | 操作 ID，然后是世界句柄（`u64`）、方块的 X 和 Z（`i32`）以及 `Heightmap`（`u32`），均为小端序；对于带有 `init` 的声明，最后是缓存字节。 | 计入的最高方块上方一格的 Y，为小端序 `i32`。 |
 
 ## chunk_storage
 

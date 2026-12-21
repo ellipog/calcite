@@ -471,20 +471,20 @@ Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte 
 | `structure_starts` | 0 | Plasserer startpunkter for strukturer. |
 | `biomes` | 1 | Fyller biombufferne. |
 | `terrain` | 2 | Fyller bufferne for blokktilstander med grunnterrenget. |
-| `surface_and_carvers` | 3 | Bruker de sammenslåtte overflatereglene og graver ut huler og raviner. Verdien 4 er ikke et eget trinn. |
+| `surface_and_carvers` | 3 | Bruker overflatereglene og graver ut huler og raviner. Når `carvers` er reservert, graver det ikke ut noe. Verdiene 4 og 7 til 10 er ikke trinn. |
 | `features` | 5 | Plasserer features og strukturdeler. |
 | `initial_mobs` | 6 | Spawner de første mobene i chunken. Et lag kan beholde eller stanse vanillas spawning og legge til entiteter, men kan verken lese eller endre mobene fra vanilla. |
-| `carvers` | 11 | TODO |
+| `carvers` | 11 | Graver ut huler og raviner. Kjører bare atskilt fra `surface_and_carvers` når trinnet er reservert. |
 
 ### VanillaPart
 
-TODO Et sett med bitflagg.
+Det et trinn i verdensgenereringen kan få Vanilla til å plassere rundt sitt eget arbeid. Et sett med bitflagg.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
-| `structures` | 1 | TODO |
-| `features` | 2 | TODO |
-| `carvers` | 4 | TODO |
+| `structures` | 1 | Delene av strukturene som når inn i chunken. |
+| `features` | 2 | Features fra biomene i chunken. |
+| `carvers` | 4 | Huler og raviner, bare i `surface_and_carvers`. |
 
 ### PathType
 
@@ -676,16 +676,16 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 
 ### ClimatePoint
 
-TODO 48 byte, justert til 8 byte.
+Verdiene Vanilla velger biom ut fra. 48 byte, justert til 8 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
-| `temperature` | `f64` | 0 | TODO |
-| `humidity` | `f64` | 8 | TODO |
-| `continentalness` | `f64` | 16 | TODO |
-| `erosion` | `f64` | 24 | TODO |
-| `depth` | `f64` | 32 | TODO |
-| `weirdness` | `f64` | 40 | TODO |
+| `temperature` | `f64` | 0 | Temperatur. |
+| `humidity` | `f64` | 8 | Luftfuktighet. |
+| `continentalness` | `f64` | 16 | Kontinentalitet, lavere til havs og høyere i innlandet. |
+| `erosion` | `f64` | 24 | Erosjon, høyere der landet er flatere. |
+| `depth` | `f64` | 32 | Dybde under overflaten. |
+| `weirdness` | `f64` | 40 | Weirdness, som velger varianter av biomer. |
 
 ### StageInfo
 

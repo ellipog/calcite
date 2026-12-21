@@ -471,20 +471,20 @@ description: calcite_v1 的枚举及批量记录布局。
 | `structure_starts` | 0 | 放置结构起点。 |
 | `biomes` | 1 | 填充生物群系缓冲区。 |
 | `terrain` | 2 | 用基础地形填充方块状态缓冲区。 |
-| `surface_and_carvers` | 3 | 应用合并后的地表规则并雕刻洞穴和峡谷。值 4 不再代表单独的阶段。 |
+| `surface_and_carvers` | 3 | 应用地表规则并雕刻洞穴和峡谷。当 `carvers` 被声明时，不进行雕刻。值 4 以及 7 到 10 不是阶段。 |
 | `features` | 5 | 放置地物和结构部件。 |
 | `initial_mobs` | 6 | 生成区块中的首批生物。包装器可以保留或禁止原版生成，也可以添加实体，但不能查看或改写原版生成的生物。 |
-| `carvers` | 11 | TODO |
+| `carvers` | 11 | 雕刻洞穴和峡谷。只有在该阶段被声明时，才会与 `surface_and_carvers` 分开运行。 |
 
 ### VanillaPart
 
-TODO 位集合。
+世界生成阶段可以让原版在其自身工作之外放置的内容。 位集合。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `structures` | 1 | TODO |
-| `features` | 2 | TODO |
-| `carvers` | 4 | TODO |
+| `structures` | 1 | 延伸到该区块的结构部件。 |
+| `features` | 2 | 区块内生物群系的地物。 |
+| `carvers` | 4 | 洞穴和峡谷，仅可用于 `surface_and_carvers`。 |
 
 ### PathType
 
@@ -676,16 +676,16 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 
 ### ClimatePoint
 
-TODO 48 字节，按 8 字节对齐。
+原版选择生物群系所依据的数值。 48 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `temperature` | `f64` | 0 | TODO |
-| `humidity` | `f64` | 8 | TODO |
-| `continentalness` | `f64` | 16 | TODO |
-| `erosion` | `f64` | 24 | TODO |
-| `depth` | `f64` | 32 | TODO |
-| `weirdness` | `f64` | 40 | TODO |
+| `temperature` | `f64` | 0 | 温度。 |
+| `humidity` | `f64` | 8 | 湿度。 |
+| `continentalness` | `f64` | 16 | 大陆性，海洋较低，内陆较高。 |
+| `erosion` | `f64` | 24 | 侵蚀度，地势越平坦越高。 |
+| `depth` | `f64` | 32 | 地表以下的深度。 |
+| `weirdness` | `f64` | 40 | 奇异度，用于选择生物群系的变种。 |
 
 ### StageInfo
 

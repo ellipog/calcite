@@ -471,20 +471,20 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `structure_starts` | 0 | 構造物の開始点を配置する。 |
 | `biomes` | 1 | バイオームのバッファーを埋める。 |
 | `terrain` | 2 | 基礎地形でブロック状態のバッファーを埋める。 |
-| `surface_and_carvers` | 3 | 統合された地表ルールを適用し、洞窟や峡谷を掘ります。値 4 は独立したステージではありません。 |
+| `surface_and_carvers` | 3 | 地表ルールを適用し、洞窟や峡谷を掘ります。`carvers` がクレームされている場合は何も掘りません。値 4 と 7 から 10 はステージではありません。 |
 | `features` | 5 | 地物や構造物のパーツを配置する。 |
 | `initial_mobs` | 6 | チャンクの最初のモブをスポーンさせます。ラッパーはバニラのスポーンを維持または抑制し、エンティティを追加できますが、バニラが生成したモブを調べたり書き換えたりはできません。 |
-| `carvers` | 11 | TODO |
+| `carvers` | 11 | 洞窟や峡谷を掘ります。このステージがクレームされているときだけ、`surface_and_carvers` とは別に実行されます。 |
 
 ### VanillaPart
 
-TODO ビット集合です。
+ワールド生成のステージが、自身の処理とあわせてバニラに配置させられるもの。 ビット集合です。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `structures` | 1 | TODO |
-| `features` | 2 | TODO |
-| `carvers` | 4 | TODO |
+| `structures` | 1 | チャンクに届く構造物のパーツ。 |
+| `features` | 2 | チャンクのバイオームの地物。 |
+| `carvers` | 4 | 洞窟と峡谷。`surface_and_carvers` でのみ使えます。 |
 
 ### PathType
 
@@ -676,16 +676,16 @@ Java の `UUID` と同じく、UUID を 2 つの半分で表したもの。 16 �
 
 ### ClimatePoint
 
-TODO 48 バイト、8 バイト境界に整列。
+バニラがバイオームを選ぶときに使う値。 48 バイト、8 バイト境界に整列。
 
 | フィールド | 型 | オフセット | 意味 |
 | --- | --- | --- | --- |
-| `temperature` | `f64` | 0 | TODO |
-| `humidity` | `f64` | 8 | TODO |
-| `continentalness` | `f64` | 16 | TODO |
-| `erosion` | `f64` | 24 | TODO |
-| `depth` | `f64` | 32 | TODO |
-| `weirdness` | `f64` | 40 | TODO |
+| `temperature` | `f64` | 0 | 気温。 |
+| `humidity` | `f64` | 8 | 湿度。 |
+| `continentalness` | `f64` | 16 | 大陸性。海で低く、内陸で高くなります。 |
+| `erosion` | `f64` | 24 | 侵食。土地が平らなほど高くなります。 |
+| `depth` | `f64` | 32 | 地表からの深さ。 |
+| `weirdness` | `f64` | 40 | 奇妙さ。バイオームの変種を選びます。 |
 
 ### StageInfo
 
