@@ -237,6 +237,7 @@ import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.c.{CLibrary}
+import std.memory.{Global}
 import std.io.{is_terminal}
 import std.crypto.{RsaKey, RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_f32_le, put_u32_le, put_u64_le, u64_le}
@@ -244,7 +245,7 @@ import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{Command, current_exe, memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
 import std.pool.{Pool, workers}
-import std.env.{args as program_args, variable}
+import std.env.{args as program_args, os, variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
@@ -464,18 +465,39 @@ fn trim_all_mem(flush_pool: bool) {
     trim_system_malloc()
 }
 
+// libc, which `trim_system_malloc` opens on the first trim and keeps for the process, rather
+// than opening it again on every trim (CAL-2587). It's never closed: closing a library has the
+// runtime write out every live panic trace with frames in it, nearly every trace for libc, under
+// the lock a native plugin call takes as it leaves its heap after a panic or with a reset, which
+// held plugin calls up for seconds while the chunk workers' helpers closed theirs (CAL-2578).
+// Dropping one leaves it loaded. None where Linux has no libc.so.6 to open, so later trims don't
+// look for it again.
+struct TrimLibc {
+    lib: CLibrary?
+}
+
+// glibc's `malloc_trim(0)`, handing the system's allocator's free pages back. Only the tick
+// thread calls it, outside a `parallel for` or a plugin call, where a `Global` would panic.
 fn trim_system_malloc() {
+    if os() != "linux" {
+        return
+    }
     unsafe {
-        match CLibrary.open(String("libc.so.6")) {
-            ok(lib) => {
-                let sym = lib.symbol(String("malloc_trim"))
-                if not sym.is_null() {
-                    let f = sym.to_fn<extern "C" fn(usize) -> i32>()
-                    _ = f(0)
-                }
-            },
-            err(_) => {},
+        let libc = match Global<TrimLibc>.take() {
+            some(held) => held,
+            none => TrimLibc { lib: match CLibrary.open(String("libc.so.6")) {
+                ok(lib) => some(lib),
+                err(_) => none,
+            } },
         }
+        if let lib = libc.lib {
+            let sym = lib.symbol(String("malloc_trim"))
+            if not sym.is_null() {
+                let f = sym.to_fn<extern "C" fn(usize) -> i32>()
+                _ = f(0)
+            }
+        }
+        Global<TrimLibc>.put(libc)
     }
 }
 
