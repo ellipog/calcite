@@ -60,9 +60,10 @@ import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
 import world.tnt.{PrimedTnt}
 import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
-import world.entity_data.{FALL_FLYING_FLAG, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, TICKS_FROZEN, Value}
+import world.entity_data.{FALL_FLYING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, TICKS_FROZEN, Value}
+import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
-import world.effects.{ActiveEffect, HERO_OF_THE_VILLAGE}
+import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE}
 import world.explosion.{Explosion}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, can_merge}
 import world.knot.{LeashKnot}
@@ -139,6 +140,14 @@ pub interface EntityTicking {
     fn noise_biome_of(self, x: i32, y: i32, z: i32) -> i32 {
         _ = x + y + z
         return -1
+    }
+
+    /// Whether an end gateway's block entity may be within `r` blocks across x and z of x, z, as
+    /// the split tick's seal asks of what may go through one (CAL-2305); a level that can't tell
+    /// says it may.
+    fn gateway_near(self, x: f64, z: f64, r: f64) -> bool {
+        _ = x + z + r
+        return true
     }
 
     /// Pre-caches chunk `(chunk_x, chunk_z)` for fast block/collision reads during entity ticks.
@@ -632,6 +641,18 @@ struct EntityStore {
     mail: List<(EntityMail, usize?)> = List<(EntityMail, usize?)>()
     worker: bool = false
     yielded: Box<MobEffect>? = none
+    // The lent mobs that kept no cut copy this tick, as no other owner can read them (CAL-2305),
+    // and one more than each one's place there by row, 0 for the rest.
+    skipped: List<SkippedRow> = List<SkippedRow>()
+    skip_at: List<usize> = List<usize>()
+}
+
+// What a full scan reads of a lent mob with no cut copy: its identity at the cut (CAL-2305).
+struct SkippedRow {
+    off: usize
+    uuid: (i64, i64)
+    removed: bool
+    alive: bool
 }
 
 // Full deep-copy oracle captured at `begin_tick` when `CALCITE_CHECK_ENTITIES` is on,
@@ -652,6 +673,10 @@ pub fn parse_check_entities(raw: String?) -> bool {
 
 fn check_entities_env() -> bool {
     return parse_check_entities(variable("CALCITE_CHECK_ENTITIES"))
+}
+
+fn freeze_all_env() -> bool {
+    return parse_check_entities(variable("CALCITE_FREEZE_ALL"))
 }
 
 struct FrozenEntityRows {
@@ -1252,6 +1277,342 @@ pub fn worker_mob(a: Mob) -> bool {
     return a.living.sleeping == none and a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING
 }
 
+// Whether a lent mob of its kind may keep no cut copy (CAL-2305): not one a level-wide list by
+// kind holds, which other owners' turns walk by ID (wardens, cats, chickens, creakings, copper
+// and iron golems, llamas, the rabbits and turtles cats hunt, endermites, and what collides as a
+// block), nor a raider, which its raid reads, nor a boss, whose fight the level reads.
+fn skips_kind(m: Mob) -> bool {
+    let s = m.species
+    if s == WARDEN or s == CAT or s == CHICKEN or s == CREAKING or s == COPPER_GOLEM or s == IRON_GOLEM or llama_kind(s) {
+        return false
+    }
+    if s == RABBIT or s == TURTLE or s == ENDERMITE or s == SHULKER or s == HAPPY_GHAST or s == ENDER_DRAGON or s == WITHER_BOSS {
+        return false
+    }
+    return m.raid == none and not raider_kind(s)
+}
+
+// How far apart across x or z an owner's rows and what may act for another owner must be at the
+// cut for nothing the other's turns do to reach them (CAL-2305), beyond what each acting row
+// adds of its own (`row_reach`): a mob knocked back by an unenchanted blow, a ravager's roar or a
+// warden's sonic boom moves under 5 blocks, a potion of at most Speed II quickens one under 10,
+// an enderman teleports 32 and a shulker 8, and a turn queries at most `QUERY_REACH` around it,
+// with the rest to spare.
+const SEAL_GAP: f64 = 512.0
+
+// The farthest one blast this tick may push what it hits, for each thing at the cut that may go
+// off (CAL-2305).
+const BLAST_PUSH: f64 = 2.0
+
+// How far around it a turn's queries reach that `SEAL_GAP` covers; a mob's follow range past
+// this widens its own span by the rest (CAL-2305).
+const QUERY_REACH: f64 = 128.0
+
+// How far a mob may move in its turn for each block a tick of its movement or flying speed, as
+// its goals scale its speed by up to 2.5 and ground friction by up to 1.33 (CAL-2305).
+const SPEED_REACH: f64 = 4.0
+
+// How far a mob or arrow with enchanted gear may push what it hits, or itself, this tick: an
+// enchantment's knockback, explosion or impulse at level 255 moves what it hits under 160 blocks,
+// as punch's does, with vanilla's effects (CAL-2305).
+const ENCHANT_REACH: f64 = 200.0
+
+// How far a blast of `power` reaches what it hurts, `Explosion.reach`, and the block past its
+// box the entity query takes, plus the 2 its section walk widens it by (CAL-2305).
+fn blast_reach(power: f64) -> f64 {
+    let p = if power > 0.0 { power } else { 0.0 }
+    return 2.0 * p + 3.0
+}
+
+// How near an end gateway a player at the cut seals nothing, as their move this tick may take
+// them through it (CAL-2305).
+const PLAYER_PORTAL_REACH: f64 = 4.0
+
+// Whether `e` is an ender pearl with an owner, whom its landing takes where it lands this tick,
+// as near any owner's rows (CAL-2305).
+fn owned_pearl(e: Entity) -> bool {
+    let Entity.Thrown(p) = e else return false
+    return p.pearl and p.owner != none
+}
+
+// Whether the stack carries enchantments of its own, read without copying it (CAL-2305).
+fn stack_enchanted(stack: Tag) -> bool {
+    let Tag.Compound(m) = stack else return false
+    if not m.contains("components") {
+        return false
+    }
+    let Tag.Compound(c) = m["components"] else return false
+    if not c.contains("minecraft:enchantments") {
+        return false
+    }
+    let Tag.Compound(levels) = c["minecraft:enchantments"] else return true
+    return not levels.is_empty()
+}
+
+// What an acting row at the cut may reach beyond where it is and how it moves (CAL-2305): `far`,
+// how much wider its span is for what its turn may reach past `SEAL_GAP`; `blast`, whether it may
+// go off and push what's near it; `wild`, whether it may reach where nothing bounds, as through
+// an end gateway, so no owner seals this tick.
+struct Reach {
+    far: f64 = 0.0
+    blast: bool = false
+    wild: bool = false
+}
+
+// `Reach` of the row `e` with the body `b`: its own blast, a mob's movement and flying speed, its
+// follow range past `QUERY_REACH` and its enchanted gear, a fireball's acceleration, an arrow's
+// enchanted weapon; wild where it's in a portal that takes it within the level, or a moving
+// projectile near an end gateway, or a command block minecart (CAL-2305).
+fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, blocks: B) -> Reach {
+    var r = Reach()
+    if let p = b.portal_process {
+        if p.gateway or p.end {
+            r.wild = true
+            return r
+        }
+    }
+    var projectile = false
+    match e {
+        Entity.Mob(__mb) => {
+            let m = __mb.value else panic("empty mob")
+            let walk = m.living.cached_movement_speed_val(lf)
+            let fly = m.living.attributes.value(lf.flying_speed)
+            r.far += SPEED_REACH * (if walk > fly { walk } else { fly })
+            let follow = m.living.cached_follow_range_val(lf)
+            if follow > QUERY_REACH {
+                r.far += follow - QUERY_REACH
+            }
+            for slot in m.living.equipment {
+                if let s = slot {
+                    if stack_enchanted(s) {
+                        r.far += ENCHANT_REACH
+                        break
+                    }
+                }
+            }
+            // A creeper's as charged, as lightning may charge it this tick.
+            if m.species == CREEPER {
+                r.far += blast_reach(f64(m.explosion_radius) * 2.0)
+                r.blast = true
+            } else if m.species == WITHER_BOSS {
+                r.far += blast_reach(7.0)
+                r.blast = true
+            } else if m.species == SULFUR_CUBE {
+                if let x = m.sulfur.explosion {
+                    r.far += blast_reach(f64(x.power))
+                    r.blast = true
+                }
+            }
+        },
+        Entity.Tnt(t) => {
+            r.far += blast_reach(f64(t.power))
+            r.blast = true
+        },
+        Entity.Cart(c) => {
+            if c.is_command() {
+                r.wild = true
+                return r
+            }
+            if c.is_tnt() {
+                r.far += blast_reach(f64(c.power_base) + f64(c.speed_factor) * 7.5)
+                r.blast = true
+            }
+        },
+        Entity.Fireball(f) => {
+            r.far += f.acceleration.abs() + blast_reach(if f.power > 2 { f64(f.power) } else { 2.0 })
+            r.blast = true
+            projectile = true
+        },
+        Entity.Crystal(_) => {
+            r.far += blast_reach(6.0)
+            r.blast = true
+        },
+        Entity.Arrow(a) => {
+            if let w = a.weapon {
+                if stack_enchanted(w) {
+                    r.far += ENCHANT_REACH
+                }
+            }
+            if stack_enchanted(a.item) {
+                r.far += ENCHANT_REACH
+            }
+            projectile = true
+        },
+        Entity.Thrown(_) => {
+            projectile = true
+        },
+        _ => {},
+    }
+    if projectile and moves > 0.0 and blocks.gateway_near(b.x, b.z, moves + 2.0) {
+        r.wild = true
+    }
+    return r
+}
+
+// The x and z a set of rows spans, each widened by how far it may move (CAL-2305).
+struct Span {
+    has: bool = false
+    min_x: f64 = 0.0
+    max_x: f64 = 0.0
+    min_z: f64 = 0.0
+    max_z: f64 = 0.0
+}
+
+impl Span {
+    fn add(mut self, x: f64, z: f64, r: f64) {
+        if not self.has {
+            self.has = true
+            self.min_x = x - r
+            self.max_x = x + r
+            self.min_z = z - r
+            self.max_z = z + r
+            return
+        }
+        if x - r < self.min_x {
+            self.min_x = x - r
+        }
+        if x + r > self.max_x {
+            self.max_x = x + r
+        }
+        if z - r < self.min_z {
+            self.min_z = z - r
+        }
+        if z + r > self.max_z {
+            self.max_z = z + r
+        }
+    }
+
+    // Whether the two are at least `gap` apart across x or z, or either spans nothing.
+    fn apart(self, o: Span, gap: f64) -> bool {
+        if not self.has or not o.has {
+            return true
+        }
+        return o.min_x - self.max_x >= gap or self.min_x - o.max_x >= gap or o.min_z - self.max_z >= gap or self.min_z - o.max_z >= gap
+    }
+}
+
+// The other entities `e` names by ID or UUID, as the census before the split tick's turns reads
+// them (CAL-2305).
+fn entity_refs_into(e: Entity, r: mut EntityRefs) {
+    match e {
+        Entity.Mob(__mb) => {
+            let m = __mb.value else panic("empty mob")
+            m.refs_into(mut r)
+        },
+        Entity.Stand(__sb) => {
+            let s = __sb.value else panic("empty stand")
+            s.living.refs_into(mut r)
+        },
+        Entity.Item(x) => {
+            x.body.refs_into(mut r)
+            r.uuid(x.thrower)
+            r.uuid(x.target)
+        },
+        Entity.Orb(x) => {
+            x.body.refs_into(mut r)
+            if let f = x.followed {
+                f.refs_into(mut r)
+            }
+        },
+        Entity.Arrow(x) => {
+            x.body.refs_into(mut r)
+            r.uuid(x.owner)
+            if let p = x.pierced {
+                r.ids_of(p)
+            }
+        },
+        Entity.Thrown(x) => {
+            x.body.refs_into(mut r)
+            r.some_id(x.attached)
+            if let s = x.stuck_gone {
+                r.uuid(s.uuid)
+            }
+            r.some_id(x.hooked)
+            r.id(x.data.number(HOOKED_ENTITY) - 1)
+            r.uuid(x.owner)
+        },
+        Entity.Cloud(x) => {
+            x.body.refs_into(mut r)
+            for (id, _) in x.victims {
+                r.id(id)
+            }
+            r.uuid(x.owner)
+        },
+        Entity.Fireball(x) => {
+            x.body.refs_into(mut r)
+            r.uuid(x.owner)
+            r.uuid(x.target)
+        },
+        Entity.Tnt(x) => {
+            x.body.refs_into(mut r)
+            r.uuid(x.owner)
+        },
+        Entity.Boat(x) => {
+            x.body.refs_into(mut r)
+            if let l = x.tether {
+                if let h = l.holder {
+                    r.id(h.id)
+                    r.uuid(some(h.uuid))
+                }
+                r.some_tag(l.saved)
+            }
+            if let h = x.holding {
+                r.id(h.held.id)
+                r.uuid(some(h.held.uuid))
+            }
+            r.some_id(x.notifies_holder)
+        },
+        Entity.Cart(x) => {
+            x.body.refs_into(mut r)
+            for n in x.near {
+                r.id(n.id)
+            }
+            r.some_id(x.picked)
+            for j in x.ejected {
+                r.id(j.0)
+            }
+            r.uuid(x.ignited_by)
+            r.id(x.ignited_cause)
+        },
+        Entity.Knot(x) => {
+            x.body.refs_into(mut r)
+            r.uuid(x.last_damager)
+        },
+        Entity.Fangs(x) => {
+            x.body.refs_into(mut r)
+            r.uuid(x.owner)
+        },
+        Entity.Bolt(x) => {
+            x.body.refs_into(mut r)
+            r.some_id(x.cause)
+            r.ids_of(x.struck)
+        },
+        Entity.Hanging(x) => {
+            x.body.refs_into(mut r)
+            r.uuid(x.last_damager)
+        },
+        Entity.Prop(x) => {
+            x.body.refs_into(mut r)
+            if let a = x.attack {
+                r.uuid(some(a.player))
+            }
+            if let a = x.interaction {
+                r.uuid(some(a.player))
+            }
+        },
+        Entity.Crystal(x) => x.body.refs_into(mut r),
+        Entity.Eye(x) => x.body.refs_into(mut r),
+        Entity.Falling(x) => x.body.refs_into(mut r),
+        Entity.Omen(x) => x.body.refs_into(mut r),
+        Entity.Custom(x) => {
+            x.body.refs_into(mut r)
+            for (_, t) in x.kept {
+                r.tag(t)
+            }
+        },
+    }
+}
+
 pub fn sight_of(m: Mob) -> MobSight {
     return MobSight {
         id: m.living.body.id, species: m.species, kind: m.living.kind, uuid: m.living.body.uuid,
@@ -1507,6 +1868,26 @@ pub struct Entities {
     pub debug_skip_section_barrier_once: bool = false
     pub debug_force_live_remote: bool = false
     pub debug_eager_cut: bool = false
+    // The owners whose lent mobs no other owner can read this tick, so their turns keep no cut
+    // copy, as `plan_skips` finds them at the cut, and whether any did (CAL-2305).
+    sealed: List<bool> = List<bool>()
+    skipping: bool = false
+    /// `CALCITE_FREEZE_ALL`: every lent mob keeps its cut copy, as before CAL-2305.
+    pub freeze_all: bool = false
+    freeze_all_init: bool = false
+    /// How many lent mobs kept no cut copy since the level began, and how many owners the last
+    /// split tick sealed, for tests (CAL-2305).
+    pub skips: u64 = 0
+    pub last_sealed: usize = 0
+    /// The owners below 64 the last split tick sealed, bit `k` for owner `k`, for tests
+    /// (CAL-2305).
+    pub last_sealed_mask: u64 = 0
+    /// Test-only: `plan_skips` seals by distance alone and skips the census, so a read of a mob
+    /// with no cut copy reaches the stop in `frozen_store_for` (CAL-2305).
+    pub debug_skip_census: bool = false
+    /// Test-only: `plan_skips` widens no row by its own reach, its follow range, blast, speed or
+    /// enchantments, so a turn reaching past the gap reaches the stop (CAL-2305).
+    pub debug_skip_reach: bool = false
     /// With the rescue journal, the chunks an entity came into or went out of since it last took
     /// them, so the chunks an entity moves between are journaled together (CAL-1040).
     pub journaling: bool = false
@@ -2024,6 +2405,11 @@ impl Entities {
     }
 
     fn frozen_store_for(self, k: usize, off: usize, site: str) -> usize {
+        // A lent mob that kept no cut copy has nothing at the cut to give, and its live row isn't
+        // what the cut held, so a read of it stops the server rather than give either (CAL-2305).
+        if self.skipping and self.skip_marked(k, off) {
+            panic("CAL-2305 ({site}): owner {k} row {off} kept no cut copy, as no other owner could read it, but one did")
+        }
         if self.debug_force_live_remote {
             self.check_frozen_row_at(k, k, off, site)
             return k
@@ -2046,7 +2432,7 @@ impl Entities {
         if off >= self.stores[k].cut_len {
             return
         }
-        if self.stores[self.width + k].rows[off] != none {
+        if self.stores[self.width + k].rows[off] != none or (self.skipping and self.skip_marked(k, off)) {
             return
         }
         if let skip_id = self.debug_skip_row_barrier_id {
@@ -2103,6 +2489,308 @@ impl Entities {
             self.ensure_frozen_slot(k, off)
         }
         return self.stores[k].rows[off].take()
+    }
+
+    // The live row `id` names, with its handle, taken out for a lend: none where it isn't here,
+    // or where it's another owner's while an owner's turn runs, as only a row's owner changes it
+    // in a split tick, and no other turn may freeze it or take it for a moment (CAL-2544).
+    fn take_own_row(mut self, id: i32) -> (usize, Box<Entity?>)? {
+        let i = self.at.get(id) else return none
+        if self.nonlocal(i) {
+            return none
+        }
+        let taken = self.take_live_row(i) else return none
+        return some((i, taken))
+    }
+
+    // Whether owner `k`'s row `off` is a lent mob that kept no cut copy this tick (CAL-2305).
+    fn skip_marked(self, k: usize, off: usize) -> bool {
+        return off < self.stores[k].skip_at.len() and self.stores[k].skip_at[off] != 0usize
+    }
+
+    // What a read of the row `i` at the cut finds of it where it's a lent mob that kept no cut
+    // copy: its identity as the cut held it, which full scans by UUID go by (CAL-2305).
+    fn skipped_read(self, i: usize) -> SkippedRow? {
+        if not self.skipping {
+            return none
+        }
+        let k = self.home[i]
+        let off = self.offset[i]
+        if not self.skip_marked(k, off) {
+            return none
+        }
+        if self.commanding or not ((self.at.reader != none and self.running != some(k)) or self.shot_cause == some(i)) {
+            return none
+        }
+        return some(self.stores[k].skipped[self.stores[k].skip_at[off] - 1usize])
+    }
+
+    // `source` for a scan that only matches what a lent mob with no cut copy can't be: none for
+    // such a row, which the scan passes over (CAL-2305).
+    fn scan_source(self, i: usize) -> usize? {
+        if self.skipped_read(i) != none {
+            return none
+        }
+        return some(self.source(i))
+    }
+
+    // `take_live_row` for a lent mob's turn, keeping no cut copy where its owner is sealed this
+    // tick and the row has none yet: no other owner's turn reads it (CAL-2305).
+    fn lend_live_row(mut self, i: usize) -> Box<Entity?>? {
+        let k = self.home[i]
+        let off = self.offset[i]
+        if not self.skippable(k, off) {
+            return self.take_live_row(i)
+        }
+        self.invalidate_hot(i)
+        let row = self.stores[k].rows[off].take() else return none
+        var seen = SkippedRow { off: off, uuid: (0i64, 0i64), removed: false, alive: false }
+        if let Entity.Mob(__mb) = row.value {
+            let m = __mb.value else panic("empty mob")
+            seen.uuid = m.living.body.uuid
+            seen.removed = m.living.body.removed
+            seen.alive = m.living.alive()
+        }
+        while self.stores[k].skip_at.len() < self.stores[k].cut_len {
+            self.stores[k].skip_at.push(0usize)
+        }
+        self.stores[k].skipped.push(seen)
+        self.stores[k].skip_at[off] = self.stores[k].skipped.len()
+        self.skipping = true
+        self.skips += 1u64
+        return some(row)
+    }
+
+    // Whether owner `k`'s row `off`, about to be lent, may keep no cut copy: its owner is sealed,
+    // the cut held it and nothing copied it yet, and it's a mob of a kind no level-wide list or
+    // global turn reads by ID (CAL-2305).
+    fn skippable(self, k: usize, off: usize) -> bool {
+        if not self.cut_active or self.freeze_all or self.debug_eager_cut {
+            return false
+        }
+        if k == 0 or k >= self.sealed.len() or not self.sealed[k] {
+            return false
+        }
+        if off >= self.stores[k].cut_len or self.stores[self.width + k].rows[off] != none {
+            return false
+        }
+        let row = self.stores[k].rows[off] else return false
+        let Entity.Mob(__mb) = row.value else return false
+        let m = __mb.value else panic("empty mob")
+        return skips_kind(m)
+    }
+
+    /// Seals, as the split tick's cut begins and before anything writes a row, each owner whose
+    /// lent mobs no other owner's turn can read this tick, so their turns keep no cut copy
+    /// (CAL-2305). An owner is sealed where its rows are at least `SEAL_GAP` blocks across x or z
+    /// from every other owner's acting rows that tick and the players homed there, each row
+    /// widened by its motion and what its turn may reach past the gap, `row_reach`, and the gap by
+    /// how far the cut's explosives may push; and where no row of another owner and no player
+    /// names one of its rows by ID or UUID, nor a player homed there by a row of another owner.
+    /// None is sealed where `quiet` is false, as a plugin may act on any row mid-tick, nor where a
+    /// row or player may go where nothing bounds this tick. A read that finds a skipped row anyway
+    /// stops the server in `frozen_store_for` rather than give what the cut didn't hold.
+    pub fn plan_skips<B: EntityTicking>(mut self, blocks: B, players: List<Follower>, facts: LivingFacts?, quiet: bool) {
+        if not self.freeze_all_init {
+            self.freeze_all_init = true
+            if not self.freeze_all {
+                self.freeze_all = freeze_all_env()
+            }
+        }
+        while self.sealed.len() < self.width {
+            self.sealed.push(false)
+        }
+        for k in 0..self.sealed.len() {
+            self.sealed[k] = false
+        }
+        if not quiet or not self.cut_active or self.freeze_all or self.debug_eager_cut or self.width < 2 {
+            return
+        }
+        let lf = facts else return
+        var rows = List<Span>()
+        var acting = List<Span>()
+        for _ in 0..self.width {
+            rows.push(Span())
+            acting.push(Span())
+        }
+        var blasts = 0.0
+        for i in 0..self.home.len() {
+            let k = self.home[i]
+            let off = self.offset[i]
+            if k >= self.width or off >= self.stores[k].rows.len() {
+                continue
+            }
+            let row = self.stores[k].rows[off] else continue
+            let e = row.value else continue
+            let b = body_of(e)
+            let moves = (b.vx * b.vx + b.vz * b.vz).sqrt()
+            rows[k].add(b.x, b.z, moves)
+            let at = ChunkPos.containing(b.x, b.z)
+            if k != 0 or blocks.ticks_entities(at.x, at.z) {
+                if self.debug_skip_reach {
+                    acting[k].add(b.x, b.z, moves)
+                    continue
+                }
+                let r = row_reach(e, b, moves, lf, blocks)
+                if r.wild or owned_pearl(e) {
+                    return
+                }
+                if r.blast {
+                    blasts += BLAST_PUSH
+                }
+                acting[k].add(b.x, b.z, moves + r.far)
+            }
+        }
+        for p in players {
+            // What goes through an end gateway may come out anywhere.
+            if not self.debug_skip_reach and blocks.gateway_near(p.x, p.z, PLAYER_PORTAL_REACH) {
+                return
+            }
+            let k = if let ap = self.area_players.get(p.id) { ap.home } else { 0usize }
+            if k < self.width {
+                acting[k].add(p.x, p.z, 0.0)
+            }
+        }
+        let gap = SEAL_GAP + blasts
+        var left: usize = 0
+        for k in 1..self.width {
+            if not rows[k].has {
+                continue
+            }
+            var apart = true
+            for j in 0..self.width {
+                if j != k and not rows[k].apart(acting[j], gap) {
+                    apart = false
+                    break
+                }
+            }
+            if apart {
+                self.sealed[k] = true
+                left += 1
+            }
+        }
+        if self.debug_skip_census or left == 0 {
+            return
+        }
+        var player_uuids = Map<(i64, i64), i32>()
+        for (id, ap) in self.area_players {
+            player_uuids.insert(ap.uuid, id)
+        }
+        var refs = EntityRefs()
+        for i in 0..self.home.len() {
+            if left == 0 {
+                return
+            }
+            let k = self.home[i]
+            if k >= self.width {
+                continue
+            }
+            refs.clear()
+            if not self.live_refs_into(k, self.offset[i], mut refs) {
+                continue
+            }
+            left = self.unseal_named(some(k), refs, player_uuids, left)
+        }
+        for p in players {
+            if left == 0 {
+                return
+            }
+            refs.clear()
+            p.refs_into(mut refs)
+            if let ap = self.area_players.get(p.id) {
+                refs.some_id(ap.vehicle)
+            }
+            left = self.unseal_named(none, refs, player_uuids, left)
+        }
+    }
+
+    /// Whether owner `k`'s lent mobs keep no cut copy this tick (CAL-2305).
+    pub fn sealed_owner(self, k: usize) -> bool {
+        return k < self.sealed.len() and self.sealed[k]
+    }
+
+    /// How many lent mobs kept no cut copy this tick (CAL-2305).
+    pub fn skipped_count(self) -> usize {
+        var n: usize = 0
+        for k in 0..self.width {
+            n += self.stores[k].skipped.len()
+        }
+        return n
+    }
+
+    // Adds what owner `k`'s live row `off` names to `refs`, or gives false with no row there
+    // (CAL-2305).
+    fn live_refs_into(self, k: usize, off: usize, refs: mut EntityRefs) -> bool {
+        if off >= self.stores[k].rows.len() {
+            return false
+        }
+        let row = self.stores[k].rows[off] else return false
+        let e = row.value else return false
+        entity_refs_into(e, mut refs)
+        return true
+    }
+
+    // Unseals each owner other than `from` whose rows `refs` names, and every one but `from`
+    // where it may name any, giving how many stay sealed (CAL-2305). A player named by a row,
+    // whose UUID `player_uuids` gives their ID by, unseals the owner they're homed in: what hurts
+    // them or what they hurt mid-tick is near them there, and the row may read it of them as a
+    // wolf reads what hurt its owner.
+    fn unseal_named(mut self, from: usize?, refs: EntityRefs, player_uuids: Map<(i64, i64), i32>, left: usize) -> usize {
+        var n = left
+        if refs.any {
+            for k in 0..self.sealed.len() {
+                if self.sealed[k] and from != some(k) {
+                    self.sealed[k] = false
+                    n -= 1
+                }
+            }
+            return n
+        }
+        for id in refs.ids {
+            if self.players_in.contains(id) {
+                n = self.unseal_home_of(from, id, n)
+                continue
+            }
+            let i = self.at.get(id) else continue
+            n = self.unseal_at(from, i, n)
+        }
+        for u in refs.uuids {
+            if let pid = player_uuids.get(u) {
+                n = self.unseal_home_of(from, pid, n)
+                continue
+            }
+            let id = self.by_uuid.get(u) else continue
+            if self.players_in.contains(id) {
+                n = self.unseal_home_of(from, id, n)
+                continue
+            }
+            let i = self.at.get(id) else continue
+            n = self.unseal_at(from, i, n)
+        }
+        return n
+    }
+
+    // Unseals the owner the player `id` is homed in where a row of another owner, `from`, names
+    // them; a player naming one is no row reading them (CAL-2305).
+    fn unseal_home_of(mut self, from: usize?, id: i32, left: usize) -> usize {
+        if from == none {
+            return left
+        }
+        let k = if let ap = self.area_players.get(id) { ap.home } else { return left }
+        if k < self.sealed.len() and self.sealed[k] and from != some(k) {
+            self.sealed[k] = false
+            return left - 1
+        }
+        return left
+    }
+
+    fn unseal_at(mut self, from: usize?, i: usize, left: usize) -> usize {
+        let k = self.home[i]
+        if k < self.sealed.len() and self.sealed[k] and from != some(k) {
+            self.sealed[k] = false
+            return left - 1
+        }
+        return left
     }
 
     fn save_cut_section(mut self, key: i64) {
@@ -2171,6 +2859,10 @@ impl Entities {
                 panic("CALCITE_CHECK_ENTITIES ({phase}): store {k} cut_len {cut_len} != oracle len {oracle.value.stores[k].len()}")
             }
             for off in 0..self.stores[k].rows.len() {
+                // A lent mob that kept no cut copy has none to check (CAL-2305).
+                if self.skip_marked(k, off) {
+                    continue
+                }
                 let store = self.frozen_store_for(k, off, phase)
                 if off < cut_len and store == self.width + k {
                     if let bx = self.stores[store].rows[off] {
@@ -2218,7 +2910,9 @@ impl Entities {
             if off >= self.stores[owner].cut_len {
                 panic("CALCITE_CHECK_ENTITIES ({phase}): departed handle {idx} has off {off} >= cut_len")
             }
-            _ = self.frozen_store_for(owner, off, phase)
+            if not self.skip_marked(owner, off) {
+                _ = self.frozen_store_for(owner, off, phase)
+            }
         }
     }
 
@@ -2409,6 +3103,16 @@ impl Entities {
         let uuid = self.remote_impact(id) else return false
         let by = self.uuid_of(source) else return true
         self.mail_area(id, uuid, AreaEffect.Callback(source, by, Box(what.copy())))
+        return true
+    }
+
+    // Where `id` is another owner's row while an owner's turn runs, `what`, which lends it,
+    // mailed to the barrier to show as the row's own, and true: only a row's owner changes it
+    // in a split tick, and what left it, a mob or boat a leash came off or a dragon whose
+    // breath ended, may be gone by then, through death or a portal (CAL-2544).
+    pub fn defer_own(mut self, id: i32, what: Shown) -> bool {
+        let uuid = self.remote_impact(id) else return false
+        self.mail_area(id, uuid, AreaEffect.Callback(id, uuid, Box(what.copy())))
         return true
     }
 
@@ -2631,7 +3335,7 @@ impl Entities {
         let id = self.scheduled(self.cursor)!
         self.cursor += 1
         let i = self.at[id]
-        var row = self.take_live_row(i)!
+        var row = self.lend_live_row(i)!
         if let Entity.Mob(__mb13) = mut row.value {
             let a = mut __mb13.value else panic("empty mob")
             if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players) != none {
@@ -4915,11 +5619,7 @@ impl Entities {
 
     /// The minecart `id` taken out to be worked on, where it's a minecart here (CAL-315).
     pub fn lend_cart(mut self, id: i32) -> Minecart? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Cart(c) => {
@@ -5254,6 +5954,13 @@ impl Entities {
                 if not self.at.contains(id) {
                     continue
                 }
+                if let s = self.skipped_read(self.at[id]) {
+                    if s.removed or self.hidden(id) {
+                        continue
+                    }
+                    order.push((when, id))
+                    continue
+                }
                 let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
                 if removed_of(e.value!) or self.hidden(id) {
                     continue
@@ -5396,6 +6103,12 @@ impl Entities {
             if self.players_in.contains(id) {
                 continue
             }
+            if let s = self.skipped_read(self.at[id]) {
+                if s.uuid == uuid {
+                    return some(id)
+                }
+                continue
+            }
             let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
             if body_of(e.value!).uuid == uuid {
                 return some(id)
@@ -5417,7 +6130,8 @@ impl Entities {
 
     pub fn tnt_velocity(self, id: i32) -> (f64, f64, f64)? {
         for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let src = self.scan_source(row) else continue
+            let e = self.stores[src].rows[self.offset[row]] else continue
             if let Entity.Tnt(t) = e.value! {
                 if not t.body.removed and t.body.id == id {
                     return some((t.body.vx, t.body.vy, t.body.vz))
@@ -6090,6 +6804,16 @@ impl Entities {
         return self.section_live.get(key) ?? 0usize
     }
 
+    /// How many entities, players among them, are in the chunk `k`, by `ChunkPos.pack` (CAL-2454).
+    pub fn count_in_chunk(self, k: i64) -> usize {
+        let keys = self.chunk_sections.find(k) else return 0
+        var n = 0usize
+        for key in keys {
+            n += self.section_live.get(key) ?? 0usize
+        }
+        return n
+    }
+
     /// The chicken `id` as `free_chickens` has it, where it's here, accessible, a chicken and free
     /// (D709, CAL-1763).
     pub fn free_chicken(self, id: i32) -> FreeChicken? {
@@ -6672,11 +7396,7 @@ impl Entities {
 
     /// Takes the lightning bolt `id` out to be worked on, as `lend` takes an item (CAL-326).
     pub fn lend_bolt(mut self, id: i32) -> LightningBolt? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Bolt(p) => return some(p),
@@ -6718,11 +7438,7 @@ impl Entities {
 
     /// Takes the ominous item spawner `id` out to be worked on, as `lend` takes an item (CAL-459).
     pub fn lend_omen(mut self, id: i32) -> OminousItemSpawner? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Omen(p) => return some(p),
@@ -6766,11 +7482,7 @@ impl Entities {
     /// Takes the marker, interaction or display `id` out to be worked on, as `lend` takes an item
     /// (CAL-484).
     pub fn lend_prop(mut self, id: i32) -> Prop? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Prop(p) => return some(p),
@@ -6800,11 +7512,7 @@ impl Entities {
 
     /// Takes the custom entity `id` out to be worked on, as `lend` takes an item (CAL-1592).
     pub fn lend_custom(mut self, id: i32) -> CustomEntity? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Custom(c) => return some(c),
@@ -6929,11 +7637,7 @@ impl Entities {
 
     /// Takes the fangs `id` out to be worked on, as `lend` takes an item (CAL-200).
     pub fn lend_fangs(mut self, id: i32) -> EvokerFangs? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Fangs(p) => return some(p),
@@ -7020,11 +7724,7 @@ impl Entities {
 
     /// Takes the hanging entity `id` out to be worked on, as `lend` takes an item (CAL-354).
     pub fn lend_hanging(mut self, id: i32) -> Hanging? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let e_bx = self.take_live_row(i) else return none
+        let (i, e_bx) = self.take_own_row(id) else return none
         let e = unbox_entity(e_bx)
         match e {
             Entity.Hanging(h) => return some(h),
@@ -7059,7 +7759,8 @@ impl Entities {
     pub fn hanging_in(self, b: Aabb, except: i32) -> List<(i32, i32)> {
         var out = List<(i32, i32)>()
         for row in 0..self.home.len() {
-            let eb = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let src = self.scan_source(row) else continue
+            let eb = self.stores[src].rows[self.offset[row]] else continue
             if let Entity.Hanging(h) = eb.value {
                 if not h.is_cushion() and h.body.id != except and not h.body.removed and h.body.bounding_box().intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                     out.push((h.kind, h.dir))
@@ -7073,7 +7774,8 @@ impl Entities {
     /// `getEntitiesOfClass(Cushion, box)` (CAL-469).
     pub fn cushions_in(self, b: Aabb) -> bool {
         for row in 0..self.home.len() {
-            let eb = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let src = self.scan_source(row) else continue
+            let eb = self.stores[src].rows[self.offset[row]] else continue
             if let Entity.Hanging(h) = eb.value {
                 if h.is_cushion() and not h.body.removed and h.body.bounding_box().intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                     return true
@@ -7091,7 +7793,8 @@ impl Entities {
         let (x0, y0, z0) = (f64(tx), f64(ty), f64(tz))
         var found: i32? = none
         for row in 0..self.home.len() {
-            let eb = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let src = self.scan_source(row) else continue
+            let eb = self.stores[src].rows[self.offset[row]] else continue
             if let Entity.Hanging(h) = eb.value {
                 if h.is_frame() and not h.body.removed and h.dir == dir and h.body.bounding_box().intersects(x0, y0, z0, x0 + 1.0, y0 + 1.0, z0 + 1.0) {
                     if found != none {
@@ -7118,11 +7821,7 @@ impl Entities {
 
     /// Takes the leash knot `id` out to be worked on, as `lend` takes an item (CAL-179).
     pub fn lend_knot(mut self, id: i32) -> LeashKnot? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Knot(k) => return some(k),
@@ -7147,7 +7846,8 @@ impl Entities {
     /// the first in the order they came (CAL-179).
     pub fn knot_at(self, at: (i32, i32, i32)) -> i32? {
         for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let src = self.scan_source(row) else continue
+            let e = self.stores[src].rows[self.offset[row]] else continue
             if let Entity.Knot(k) = e.value {
                 if k.at == at and not k.body.removed {
                     return some(k.body.id)
@@ -7669,7 +8369,9 @@ impl Entities {
             }
         }
         self.invalidate_hot(i)
-        if existed_at_cut and self.stores[self.width + k].rows[off] == none {
+        // A lent mob that kept no cut copy keeps none as it goes; the departed lookups above still
+        // find it, and stop at it as any read of it at the cut does (CAL-2305).
+        if existed_at_cut and self.stores[self.width + k].rows[off] == none and not (self.skipping and self.skip_marked(k, off)) {
             if let removed_bx = self.stores[k].rows[off].take() {
                 var moved = removed_bx
                 if let e = mut moved.value {
@@ -7949,11 +8651,7 @@ impl Entities {
     /// Takes the item `id` out to be worked on, leaving its place, for `give_back` to put it back
     /// in; `none` if it isn't here, is out already, or isn't an item.
     pub fn lend(mut self, id: i32) -> ItemEntity? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Item(e) => return some(e),
@@ -7982,11 +8680,7 @@ impl Entities {
 
     /// Takes the orb `id` out to be worked on, as `lend` takes an item.
     pub fn lend_orb(mut self, id: i32) -> ExperienceOrb? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Orb(o) => return some(o),
@@ -8014,11 +8708,7 @@ impl Entities {
 
     /// Takes the armor stand `id` out to be worked on, as `lend` takes an item.
     pub fn lend_stand(mut self, id: i32) -> ArmorStand? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Stand(__sb104) => {
@@ -8167,11 +8857,7 @@ impl Entities {
 
     /// Takes the arrow `id` out to be worked on, as `lend` takes an item (CAL-159).
     pub fn lend_arrow(mut self, id: i32) -> Arrow? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Arrow(a) => return some(a),
@@ -8199,11 +8885,7 @@ impl Entities {
 
     /// Takes the thrown potion `id` out to be worked on, as `lend` takes an item (D527).
     pub fn lend_thrown(mut self, id: i32) -> ThrownItem? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Thrown(p) => return some(p),
@@ -8374,11 +9056,7 @@ impl Entities {
 
     /// Takes the area effect cloud `id` out to be worked on, as `lend` takes an item (D529).
     pub fn lend_cloud(mut self, id: i32) -> EffectCloud? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Cloud(c) => return some(c),
@@ -8406,11 +9084,7 @@ impl Entities {
 
     /// Takes the end crystal `id` out to be worked on, as `lend` takes an item (D589).
     pub fn lend_crystal(mut self, id: i32) -> EndCrystal? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Crystal(c) => return some(c),
@@ -8438,11 +9112,7 @@ impl Entities {
 
     /// Takes the eye of ender `id` out to be worked on, as `lend` takes an item (D598).
     pub fn lend_eye(mut self, id: i32) -> EyeOfEnder? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Eye(e) => return some(e),
@@ -8470,11 +9140,7 @@ impl Entities {
 
     /// Takes the dragon fireball `id` out to be worked on, as `lend` takes an item (D618).
     pub fn lend_fireball(mut self, id: i32) -> Fireball? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Fireball(b) => return some(b),
@@ -8502,11 +9168,7 @@ impl Entities {
 
     /// Takes the boat `id` out to be worked on, as `lend` takes an item (CAL-315).
     pub fn lend_boat(mut self, id: i32) -> Boat? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Boat(b) => return some(b),
@@ -8538,11 +9200,7 @@ impl Entities {
 
     /// Takes the falling block `id` out to be worked on, as `lend` takes an item (CAL-243).
     pub fn lend_falling(mut self, id: i32) -> FallingBlock? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Falling(p) => return some(p),
@@ -8581,11 +9239,7 @@ impl Entities {
 
     /// Takes the primed TNT `id` out to be worked on, as `lend` takes an item (CAL-182).
     pub fn lend_tnt(mut self, id: i32) -> PrimedTnt? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Tnt(p) => return some(p),
@@ -8922,7 +9576,8 @@ impl Entities {
     pub fn riders_of_player(self, pid: i32) -> List<i32> {
         var out = List<i32>()
         for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let src = self.scan_source(row) else continue
+            let e = self.stores[src].rows[self.offset[row]] else continue
             let b = body_of(e.value!)
             if not b.removed and b.vehicle == some(pid) {
                 out.push(b.id)
@@ -11994,6 +12649,19 @@ impl Entities {
         return none
     }
 
+    /// The active layer of one effect, before a new dose reaches this mob.
+    pub fn mob_effect_details(self, id: i32, kind: i32) -> Details? {
+        if not self.at.contains(id) { return none }
+        let at = self.at[id]
+        let row = self.stores[self.source(at)].rows[self.offset[at]] else return none
+        let Entity.Mob(body) = row.value else return none
+        let mob = body.value else return none
+        for effect in mob.living.effects {
+            if effect.id == kind { return some(effect.now) }
+        }
+        return none
+    }
+
     /// The effects on the mob `vehicle`, which a player boarding it is sent and getting off it is
     /// told are gone, `sendActiveEffects` (CAL-179).
     pub fn effects_on(self, vehicle: i32) -> List<ActiveEffect> {
@@ -14174,7 +14842,8 @@ impl Entities {
     /// `EndCrystal` (CAL-167).
     pub fn crystal_with_uuid(self, uuid: (i64, i64)) -> i32? {
         for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let src = self.scan_source(row) else continue
+            let e = self.stores[src].rows[self.offset[row]] else continue
             let Entity.Crystal(c) = e.value else continue
             if c.body.uuid == uuid and not c.body.removed {
                 return some(c.body.id)
@@ -21925,7 +22594,8 @@ impl Entities {
         var out = List<(i64, i64)>()
         self.dependency_rows += self.home.len()
         for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let src = self.scan_source(row) else continue
+            let e = self.stores[src].rows[self.offset[row]] else continue
             let Entity.Fireball(b) = e.value else continue
             if b.kind != SHULKER_BULLET {
                 continue
@@ -23551,6 +24221,12 @@ impl Entities {
     /// isn't here or is removed.
     pub fn living_alive(self, who: (i64, i64)) -> bool? {
         for row in 0..self.home.len() {
+            if let s = self.skipped_read(row) {
+                if s.uuid == who and not s.removed {
+                    return some(s.alive)
+                }
+                continue
+            }
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(__mb328) => {
@@ -23589,6 +24265,11 @@ impl Entities {
             }
         }
         for row in 0..self.home.len() {
+            if let s = self.skipped_read(row) {
+                if s.uuid != u or s.removed {
+                    continue
+                }
+            }
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(__mb330) => {
@@ -24108,6 +24789,11 @@ impl Entities {
             }
         }
         for row in 0..self.home.len() {
+            if let s = self.skipped_read(row) {
+                if s.uuid != u or s.removed {
+                    continue
+                }
+            }
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(__mb342) => {
@@ -27255,6 +27941,11 @@ impl Entities {
         if not hurt_found {
             if let who = hurt_uuid {
                 for row in 0..self.home.len() {
+                    if let s = self.skipped_read(row) {
+                        if s.uuid != who {
+                            continue
+                        }
+                    }
                     let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
                     let Entity.Mob(__mb383) = e.value else continue
                     let o = __mb383.value else panic("empty mob")
@@ -31068,6 +31759,18 @@ impl Entities {
             self.cut_sections_saved.clear()
             self.left_section.clear()
             self.cut_active = false
+            self.skipping = false
+            self.last_sealed = 0usize
+            self.last_sealed_mask = 0u64
+            for sk in 0..self.sealed.len() {
+                if self.sealed[sk] {
+                    self.last_sealed += 1
+                    if sk < 64 {
+                        self.last_sealed_mask |= 1u64 << u64(sk)
+                    }
+                }
+                self.sealed[sk] = false
+            }
             for hi in 0..self.hot.len() {
                 self.hot[hi].valid = false
             }
@@ -31077,6 +31780,11 @@ impl Entities {
                     self.stores[self.width + k].rows[off] = none
                 }
                 self.stores[k].dirty.clear()
+                for si in 0..self.stores[k].skipped.len() {
+                    let at = self.stores[k].skipped[si].off
+                    self.stores[k].skip_at[at] = 0usize
+                }
+                self.stores[k].skipped.clear()
                 self.stores[k].cut_len = 0
                 self.stores[k].turns.clear()
                 self.stores[k].cursor = 0

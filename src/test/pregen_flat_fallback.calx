@@ -1,0 +1,121 @@
+// Pregen in a world whose generator can't be made, so every chunk it makes is flat (CAL-2536):
+// a chunk asked for decorated and no further, at 34 beside one held, then held itself before
+// it's made flat, is still told full to light, so it's lit and let go. With 16 workers the bulk
+// window holds 1,024 chunks, and every chunk of an area four times that still comes to be done;
+// so with 4 and 1, which light on one thread, and in a superflat world.
+module test.pregen_flat_fallback
+
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import server.link.{Link}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
+
+const SEED: i64 = 2536
+// 64 × 64 chunks, four times the window 16 workers hold.
+const RADIUS: i32 = 512
+const TIMEOUT: f64 = 240.0
+// How long a pregen may go without a tenth of a percent more done.
+const STALL: f64 = 30.0
+
+// A multi-noise entry for `biome` at the middle of every parameter.
+fn entry(biome: str) -> Tag {
+    var parameters = JavaHashMap<String, Tag>()
+    for key in ["temperature", "humidity", "continentalness", "erosion", "depth", "weirdness", "offset"] {
+        parameters.insert(String(key), Tag.Float(0.0f32))
+    }
+    var e = JavaHashMap<String, Tag>()
+    e.insert("parameters", Tag.Compound(parameters))
+    e.insert("biome", Tag.Str(String(biome)))
+    return Tag.Compound(e)
+}
+
+// An Overworld whose biome source has two biomes at the same point, which
+// `Climate.ParameterList.validate` turns down, so its generator can't be made.
+fn broken_overworld() -> Tag {
+    var source = JavaHashMap<String, Tag>()
+    source.insert("type", Tag.Str("minecraft:multi_noise"))
+    source.insert("biomes", Tag.List([entry("minecraft:plains"), entry("minecraft:desert")].to_list()))
+    var generator = JavaHashMap<String, Tag>()
+    generator.insert("type", Tag.Str("minecraft:noise"))
+    generator.insert("settings", Tag.Str("minecraft:overworld"))
+    generator.insert("biome_source", Tag.Compound(source))
+    var stem = JavaHashMap<String, Tag>()
+    stem.insert("type", Tag.Str("minecraft:overworld"))
+    stem.insert("generator", Tag.Compound(generator))
+    return Tag.Compound(stem)
+}
+
+// Pregenerates the area in a world of `level_type`, its Overworld's generator broken where
+// `broken` is, with `workers` chunk workers, failing if it stalls. Whether the server said its
+// chunks are flat as it couldn't generate the world.
+fn pregenerate(data: Vanilla, level_type: str, broken: bool, workers: i32) -> bool {
+    var v = data.copy()
+    var props = ServerProperties.defaults()
+    props.view_distance = 2
+    props.simulation_distance = 2
+    var settings = WorldGenSettings.new_world(SEED, true, String(level_type))
+    if broken {
+        settings.dimensions.insert("minecraft:overworld", broken_overworld())
+    }
+    let packs = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!))
+    var world = World.load(props, SEED, v.registries.copy(), v.chat_types.copy(), settings.dimensions, some(packs.copy()), v.lang.copy())!
+    world.set_data(packs)
+    world.settings.chunk_workers = workers
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    v.world = world
+    let folder = temp_dir()!
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), folder.copy(), true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    let began = unsafe { Instant.now() }
+    var flat = false
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 120.0, "level not ready")
+        rig.tick()
+        for e in rig.server.take_logs() {
+            flat = flat or e.message.contains("so its chunks are flat")
+        }
+    }
+    rig.console(String("tick freeze"))
+    rig.console(String("pregen center 0 0"))
+    rig.console("pregen radius {RADIUS}")
+    rig.console(String("pregen start"))
+    assert(rig.server.pregen_shown() != none, "pregen did not start: {rig.server.rcon_reply()}")
+    // Tenths of a percent done, and when that last moved.
+    var last_share: u64 = 0
+    var since = unsafe { Instant.now() }
+    while let (share, _) = rig.server.pregen_shown() {
+        if share != last_share {
+            last_share = share
+            since = unsafe { Instant.now() }
+        }
+        assert(unsafe { Instant.now() }.secs_since(since) < STALL, "{level_type} pregen stalled at {share} of 1000 (workers: {workers})")
+        assert(unsafe { Instant.now() }.secs_since(began) < TIMEOUT, "{level_type} pregen did not finish: {share} of 1000 (workers: {workers})")
+        rig.tick(some((began, TIMEOUT)))
+        for e in rig.server.take_logs() {
+            flat = flat or e.message.contains("so its chunks are flat")
+        }
+    }
+    stopped(mut rig)
+    remove_dir_all(folder)!
+    return flat
+}
+
+pub fn main() {
+    let data = load_vanilla_data()
+    for workers in [16, 4, 1] {
+        assert(pregenerate(data, "minecraft:normal", true, workers), "the generator was made, so the chunks weren't flat (workers: {workers})")
+        println("4096 flat chunks pregenerated where the world can't generate (workers: {workers})")
+    }
+    assert(not pregenerate(data, "minecraft:flat", false, 16), "a superflat world couldn't generate")
+    println("4096 superflat chunks pregenerated (workers: 16)")
+    println("ok")
+}

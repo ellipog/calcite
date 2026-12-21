@@ -123,4 +123,8 @@ Na ABI 1.1, `player_send_title` envia os tempos em ticks, o subtítulo e o títu
 
 Com `virtual`, `player_open_book` abre um livro escrito fornecido como item NBT sem mudar o inventário. O cliente não informa quando a página muda ou o livro fecha. Use um [diálogo](virtual-objects.md) se precisar confirmar uma ação.
 
+## Skins temporárias
+
+Use `player_skin` para ler a textura visível no último instantâneo e `player_set_skin` para mudar a aparência temporariamente. O jogador talvez precise renascer ou mudar de dimensão para ver a alteração. `player_reset_skin` remove apenas a camada do seu plugin.
+
 Referência (em inglês): [player](../../../../../docs/plugins/api/player.md).

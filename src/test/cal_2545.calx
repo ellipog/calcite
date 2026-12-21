@@ -1,0 +1,185 @@
+module test.cal_2545
+
+// CAL-2545: a goal callback or projectile hit whose other party another owner holds reads that
+// party at the cut and changes it only at the barrier. A pufferfish's sting, a cube's hit on an
+// iron golem, an evoker's wololo and an iron golem's gift, each by a mob that crossed into the
+// West owner's area while the East owner still holds it, change nothing in the West before the
+// barrier, draw on the cube only there, and end as a single-owner run ends, with the fish and the
+// cube as they were at the cut, though the evoker and the giver left the level since. A bottle o'
+// enchanting and a small fireball whose owner a command names mid-tick redirect the fireballs
+// they hit the same way: the cut's look where that owner is another's, else its live look. Each
+// split run gives the same with 1 and 4 workers, and with or without the cut copies CAL-2305
+// skips.
+
+import random.legacy.{LegacyRandom}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.cal_1580.{before_delivery, split_players, tagged}
+import test.cal_1580_effects.{cart}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.living.{Shown}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn made(v: Vanilla, rsa: RsaKey, folder: String, split: bool, mode: str) -> Rig {
+    var rig = if split { split_players(v, rsa, folder).0 } else { one_player(v, rsa, folder, "West", true).0 }
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    return rig
+}
+
+fn has(rig: mut Rig, tag: str, path: str, what: str) -> bool {
+    return answer(mut rig, "data get entity @e[tag={tag},limit=1] {path}").contains(what)
+}
+
+// Which of the four callbacks has shown: the sting, the cube's hit, the wololo and the gift.
+fn shown(rig: mut Rig, pig: i32, golem: i32) -> List<bool> {
+    let stung = rig.server.living_turn(0, pig)!.1 < 10.0f32
+    let poisoned = has(mut rig, "stung", "active_effects", "minecraft:poison")
+    let hit = rig.server.living_turn(0, golem)!.1 < 100.0f32
+    let red = has(mut rig, "sheep", "Color", ": 14b")
+    let poppy = has(mut rig, "copper", "equipment", "minecraft:poppy")
+    return [stung and poisoned, hit, red, poppy]
+}
+
+fn callbacks(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str) -> String {
+    set_workers(threads)
+    var rig = made(v, rsa, "cal2545-callbacks-{threads}-{split}-{mode}", split, mode)
+    // Each striker starts where the East player is, then crosses beside its West target, so its
+    // turn still runs on the East owner.
+    let far = if split { 1030 } else { 30 }
+    rig.console("summon pufferfish {far}.5 -60 0.5 \{NoAI:1b,PuffState:0,Tags:[\"fish\"]\}")
+    rig.console(#"summon pig 0.5 -60 4.5 {NoAI:1b,Tags:["stung"]}"#)
+    rig.console("summon iron_golem {far}.5 -60 6.5 \{NoAI:1b,Tags:[\"golem\"]\}")
+    rig.console(#"summon magma_cube 3.5 -60 6.5 {NoAI:1b,Size:1,Tags:["cube"]}"#)
+    rig.console("summon evoker {far}.5 -60 10.5 \{NoAI:1b,Tags:[\"evoker\"]\}")
+    rig.console(#"summon sheep 0.5 -60 12.5 {NoAI:1b,Color:11b,Tags:["sheep"]}"#)
+    rig.console("summon iron_golem {far}.5 -60 16.5 \{NoAI:1b,Tags:[\"giver\"]\}")
+    rig.console(#"summon copper_golem 3.5 -60 16.5 {NoAI:1b,Tags:["copper"]}"#)
+    rig.console("summon pufferfish {far}.5 -60 20.5 \{NoAI:1b,PuffState:0,Tags:[\"fish2\"]\}")
+    rig.console(#"summon pig 0.5 -60 22.5 {NoAI:1b,Tags:["spared"]}"#)
+    rig.tick()
+    for (tag, z) in [("fish", 3), ("golem", 6), ("evoker", 10), ("giver", 16), ("fish2", 20)] {
+        rig.console("tp @e[tag={tag}] 0.5 -60 {z}.5")
+    }
+    // The second fish and its pig share a team without friendly fire, so that sting does nothing.
+    rig.console("team add foes")
+    rig.console("team modify foes friendlyFire false")
+    rig.console("team join foes @e[tag=fish2]")
+    rig.console("team join foes @e[tag=spared]")
+    let fish = tagged(rig, "fish").id
+    let pig = tagged(rig, "stung").id
+    let golem = tagged(rig, "golem").id
+    let cube = tagged(rig, "cube").id
+    let evoker = tagged(rig, "evoker").id
+    let sheep = tagged(rig, "sheep").id
+    let giver = tagged(rig, "giver").id
+    let copper = tagged(rig, "copper").id
+    let fish2 = tagged(rig, "fish2").id
+    let spared = tagged(rig, "spared").id
+    for (by, of) in [(fish, pig), (golem, cube), (evoker, sheep), (giver, copper), (fish2, spared)] {
+        check((rig.server.entity_region(0, by) != rig.server.entity_region(0, of)) == split, "split={split}: wrong owners for {by} and {of}")
+    }
+    rig.server.stage_mob_callback(0, fish, Shown.Sting((pig, 2)))
+    rig.server.stage_mob_callback(0, golem, Shown.CubeHit(cube))
+    rig.server.stage_mob_callback(0, evoker, Shown.Wololo(sheep))
+    rig.server.stage_mob_callback(0, giver, Shown.IronGolemGift(copper))
+    rig.server.stage_mob_callback(0, fish2, Shown.Sting((spared, 2)))
+    before_delivery(mut rig)
+    let early = shown(mut rig, pig, golem)
+    check(early == [not split, not split, not split, not split], "{threads} {mode} split={split} callbacks shown before the barrier: {early}")
+    // The cube's damage and the fish's place read live now would change the hits, and the evoker
+    // and the giver leave the level, though what they did still lands. Mob teams are read once at
+    // the start of a tick, so a team change here could not reach the sting either way.
+    rig.console("attribute @e[tag=cube,limit=1] minecraft:attack_damage base set 0")
+    rig.console("tp @e[tag=fish] 0.5 -60 8.5")
+    for tag in ["evoker", "giver"] {
+        rig.console("execute in minecraft:the_nether run tp @e[tag={tag}] 0.5 100 0.5")
+    }
+    var expected = LegacyRandom.from_raw(rig.server.living_turn(0, cube)!.0)
+    if split {
+        // The cube's attack sound draws its pitch on the live cube at delivery.
+        _ = expected.next_float()
+        _ = expected.next_float()
+    }
+    rig.server.barrier()
+    check(rig.server.living_turn(0, cube)!.0 == expected.raw_seed(), "{threads} {mode} split={split} cube draws")
+    let late = shown(mut rig, pig, golem)
+    check(late == [true, true, true, true], "{threads} {mode} split={split} callbacks shown after the barrier: {late}")
+    let pig_health = rig.server.living_turn(0, pig)!.1
+    check(pig_health == 7.0f32, "{threads} {mode} split={split} sting: {pig_health}")
+    let spared_health = rig.server.living_turn(0, spared)!.1
+    check(spared_health == 10.0f32 and not has(mut rig, "spared", "active_effects", "minecraft:poison"), "{threads} {mode} split={split} sting through a team: {spared_health}")
+    // The tick the mobs were summoned sealed both owners, so a skipping run kept no cut copy of
+    // some; the crossing tick the callbacks ran sealed neither.
+    let (skips, sealed) = rig.server.mob_skips(0)
+    check((skips > 0u64) == (split and mode == "skip") and sealed == 0usize, "{threads} {mode} split={split}: {skips} skips, {sealed} sealed")
+    // The pig is knocked away from where the fish was when it stung.
+    let knocked = answer(mut rig, "data get entity @e[tag=stung,limit=1] Motion")
+    let result = "pig {pig_health} {knocked}, golem {rig.server.living_turn(0, golem)!.1}"
+    stopped(mut rig)
+    return result
+}
+
+fn bottled(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str) {
+    set_workers(threads)
+    var rig = made(v, rsa, "cal2545-bottled-{threads}-{split}-{mode}", split, mode)
+    let far = if split { 1030 } else { 30 }
+    // On the tick both throws hit, after the cut, the first cart names the pig their owner and
+    // the second turns it.
+    cart(mut rig, 8, "execute as @e[tag=shot] run data merge entity @s \{Owner:[I;91,2,3,1]\}")
+    cart(mut rig, 10, "execute as @e[tag=turn] run rotate @s 90 0")
+    rig.console("summon pig {far + 4} -60 5 \{NoAI:1b,Rotation:[0f,0f],UUID:[I;91,2,3,1],Tags:[\"turn\"]\}")
+    let lanes = [("small_fireball", 5, 6), ("experience_bottle", 10, 6), ("small_fireball", 15, far), ("experience_bottle", 20, far)]
+    for (kind, z, x) in lanes {
+        rig.console("summon fireball {x} -57 {z} \{Tags:[\"ball{z}\"]\}")
+        rig.console("summon {kind} 4 -56.5 {z} \{NoGravity:1b,Tags:[\"shot\"]\}")
+    }
+    rig.tick_n(3)
+    for (_, z, x) in lanes {
+        if x != 6 {
+            rig.console("tp @e[tag=ball{z}] 6 -57 {z}")
+        }
+    }
+    rig.console("execute as @e[tag=shot] run data merge entity @s \{Motion:[3d,0d,0d]\}")
+    let pig = tagged(rig, "turn").id
+    let shot = tagged(rig, "shot").id
+    check((rig.server.entity_region(0, pig) != rig.server.entity_region(0, shot)) == split, "split={split}: wrong pig owner")
+    before_delivery(mut rig)
+    let yaw = answer(mut rig, "data get entity @e[tag=turn,limit=1] Rotation[0]")
+    check(yaw.ends_with(": 90.0f"), "cart did not turn the pig: {yaw}")
+    rig.server.barrier()
+    var looks = List<String>()
+    for (kind, z, _) in lanes {
+        let motion = answer(mut rig, "data get entity @e[tag=ball{z},limit=1] Motion")
+        let owner = answer(mut rig, "data get entity @e[tag=ball{z},limit=1] Owner")
+        check(owner.ends_with("[I; 91, 2, 3, 1]"), "{threads} {mode} split={split} {kind} at {z} did not redirect: {motion} {owner}")
+        let look = motion[(motion.find(": ") ?? panic("{kind} {z}: {motion}")) + 2..]
+        looks.push(look)
+    }
+    stopped(mut rig)
+    for i in 1..looks.len() {
+        check(looks[i] == looks[0], "{threads} {mode} split={split} throws took different owner looks: {looks}")
+    }
+    check((looks[0] == "[0.0d, 0.0d, 1.0d]") == split, "{threads} {mode} split={split} owner look: {looks}")
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let whole = callbacks(v, rsa, 1usize, false, "skip")
+    bottled(v, rsa, 1usize, false, "skip")
+    for threads in [1usize, 4usize] {
+        for mode in ["skip", "freeze_all"] {
+            let split = callbacks(v, rsa, threads, true, mode)
+            check(split == whole, "{threads} {mode} split callbacks {split} vs single owner {whole}")
+            bottled(v, rsa, threads, true, mode)
+        }
+    }
+    set_workers(original)
+    println("ok")
+}

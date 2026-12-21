@@ -1,0 +1,380 @@
+/// A complete inventory grant or none at all, through real player commands.
+/// Confirm the receipt and the live bag, including a retry in the same call.
+module test.plugin_grants
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundContainerSetSlot, ClientboundSystemChat, ServerboundSetCarriedItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, click_slot, leave_heard, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
+
+const PARCEL: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_CONFLICT, STATUS_DENIED}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "parcel", api: "1.6")
+pub struct Parcel {
+    offer: Offer
+    previous: Previous
+    click: Click
+}
+
+fn stacks(which: String) -> List<u8> {
+    let text = match which {
+        "pair" => "[\{id:'minecraft:apple',count:1\},\{id:'minecraft:diamond',count:1\}]",
+        "two" => "[\{id:'minecraft:apple',count:2\}]",
+        "marked" => "[\{id:'minecraft:apple',count:1,components:\{'minecraft:custom_data':\{parcel:1\}\}\}]",
+        "unknown" => "[\{id:'minecraft:apple'\},\{id:'minecraft:not_a_real_item'\}]",
+        "over" => "[\{id:'minecraft:diamond_sword',count:2\}]",
+        "broken" => "[\{id:'minecraft:diamond_sword',components:\{'minecraft:damage':1561\}\}]",
+        "empty" => "[]",
+        "zero" => "[\{id:'minecraft:stone',count:0\}]",
+        "patch" => "[\{id:'minecraft:stone',components:\{'minecraft:max_stack_size':0\}\}]",
+        _ => "[\{id:'minecraft:apple',count:1\}]",
+    }
+    var bytes = to_bytes(parse_snbt(text)!)
+    if which == "trailer" { bytes.push(0u8) }
+    return bytes
+}
+
+@command("parcel")
+pub fn offer(ctx: RegionCtx, src: Source, which: String, number: i64) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    let last = ctx.player_grant_sequence(p)!
+    if which == "status" { return Text.plain("committed {last}.") }
+    if which == "handle" { return Text.plain("handle {p.raw}.") }
+    let target = if which == "other" { ctx.player_by_name("Alex")! } else { p }
+    if which == "edit" {
+        let bag = ctx.player_inventory(p)!
+        let slot = ctx.inventory_get(bag, 0)!
+        ctx.inventory_set(bag, 0, slot)!
+    }
+    let data = stacks(which.copy())
+    if let err(e) = ctx.player_grant_items(target, number, data.copy()) {
+        return Text.plain("status {e.code}.")
+    }
+    if ctx.player_grant_sequence(p)! != last { fail Text.plain("premature receipt") }
+    if which == "decline" { fail Text.plain("declined") }
+    if which == "twice" {
+        let err(again) = ctx.player_grant_items(p, number, data) else fail Text.plain("duplicated")
+        if again.code != STATUS_CONFLICT { fail Text.plain("duplicate status {again.code}") }
+    }
+    if which == "overlap" {
+        let bag = ctx.player_inventory(p)!
+        let err(second) = ctx.inventory_set(bag, 0, []) else fail Text.plain("edit accepted")
+        if second.code != STATUS_CONFLICT { fail Text.plain("edit status {second.code}") }
+        fail Text.plain("edit refused")
+    }
+    if which == "move" {
+        var destination = ctx.player_location(p)!
+        destination.x += 1.0
+        ctx.player_teleport(p, destination)!
+    }
+    return Text.plain("staged after {last}.")
+}
+
+@command("previous")
+pub fn previous(ctx: RegionCtx, value: String) -> Text {
+    let old = Player { raw: u64.parse(value) ?? 0 }
+    let err(e) = ctx.player_grant_items(old, 1, stacks("one")) else return Text.plain("stale accepted")
+    return Text.plain("stale status {e.code}.")
+}
+
+@on("inventory_click")
+pub fn click(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else fail AbiError { code: -1 }
+    let err(denied) = ctx.player_grant_items(p, 1, stacks("one")) else fail AbiError { code: -2 }
+    if denied.code != STATUS_DENIED { fail denied }
+    try ctx.log(LOG_LEVEL_INFO, "click without command")
+}
+"#
+
+const INSPECTOR: str = #"
+import calcite.{RegionCtx, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "reader", api: "1.6")
+pub struct Reader {
+    inspect: Inspect
+}
+
+@command("inspect")
+pub fn inspect(ctx: RegionCtx, src: Source) -> Text {
+    let p = src.player() else return Text.plain("players only")
+    let err(a) = ctx.player_grant_sequence(p) else return Text.plain("unexpected receipt")
+    let data = to_bytes(parse_snbt("[\{id:'minecraft:apple',count:1\}]")!)
+    let err(b) = ctx.player_grant_items(p, 1, data) else return Text.plain("unexpected grant")
+    if a.code != STATUS_MISSING_CAPABILITY or b.code != STATUS_MISSING_CAPABILITY {
+        return Text.plain("bad capability check {a.code} {b.code}")
+    }
+    return Text.plain("both protected")
+}
+"#
+
+fn started(dir: String, runtime: String) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("parcel"), String("reader")] }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 2 and host.plugins[0].runtime == runtime and host.plugins[1].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    var reply: String? = none
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    let text = ClientboundSystemChat.read(mut r)!.content.to_json()
+                    // Receiving a diamond can announce an advancement in the same tick.
+                    if not text.contains("chat.type.advancement.") { reply = some(text) }
+                }
+            }
+        }
+        if reply != none { break }
+        rig.wait_step()
+    }
+    let got = reply else panic("no reply to {line}, closed {rig.clients[at].closed}")
+    rig.tick()
+    return got
+}
+
+fn expect(rig: mut Rig, at: usize, command: String, wanted: String) {
+    let got = said(mut rig, at, command.copy())
+    assert(got.contains(wanted), "{command} expected {wanted}, got {got}")
+}
+
+fn receipt(rig: mut Rig, at: usize, expected: i32) {
+    expect(mut rig, at, "parcel:parcel status 0", "committed {expected}.")
+}
+
+fn slot(rig: mut Rig, index: i32, id: str, count: i32) {
+    let got = answer(mut rig, "data get entity Steve Inventory[\{Slot:{index}b\}]")
+    assert(got.contains("minecraft:{id}") and (count == 1 or got.contains("count: {count}")), "slot {index}: {got}")
+}
+
+fn unchanged(rig: mut Rig, bag: String, gear: String) {
+    let now = answer(mut rig, "data get entity Steve Inventory")
+    let equipment = answer(mut rig, "data get entity Steve equipment")
+    assert(bag == now and gear == equipment, "a failed grant changed items: {now}, {equipment}")
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "a failed grant spilled items")
+}
+
+fn cursor(rig: mut Rig, at: usize) {
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(0, state, 41i16, 0i8, 0))
+    rig.tick_n(2)
+    var seen = 0
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => { if text == "click without command" { seen += 1 } },
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+    }
+    assert(seen == 1, "inventory_click must not authorize a command grant: {seen}")
+}
+
+fn sent_slot(rig: Rig, at: usize, since: usize, index: i16, count: i32) {
+    let packets = rig.clients[at].play_bytes.copy()!
+    var found = 0
+    for i in since..packets.len() {
+        let (id, body) = packets[i]
+        if id != ClientboundContainerSetSlot.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let menu = r.varint()!
+        _ = r.varint()!
+        let n = r.i16()!
+        if menu == 0 and n == index {
+            assert(r.varint()! == count, "client count on slot {index}")
+            found += 1
+        }
+    }
+    assert(found == 1, "slot {index} sent {found} times")
+}
+
+fn fill_bag(rig: mut Rig, at: usize) {
+    rig.console("clear Steve")
+    rig.console("gamemode survival Steve")
+    for i in 0..36 {
+        let place = if i < 9 { "hotbar.{i}" } else { "inventory.{i - 9}" }
+        let item = if i == 0 or i == 2 { "apple 63" } else if i == 5 { "stick 4" } else { "stone 64" }
+        rig.console("item replace entity Steve {place} with minecraft:{item}")
+    }
+    rig.console("item replace entity Steve weapon.offhand with minecraft:apple 60")
+    rig.console("item replace entity Steve armor.head with minecraft:leather_helmet")
+    rig.send(at, packet(ServerboundSetCarriedItem { slot: 2i16 }, State.Play))
+    rig.tick_n(3)
+    slot(mut rig, 35, "stone", 64)
+    slot(mut rig, 2, "apple", 63)
+    let gear = answer(mut rig, "data get entity Steve equipment")
+    assert(gear.contains("minecraft:leather_helmet") and gear.contains("count: 60"), "equipment: {gear}")
+}
+
+fn refused(rig: mut Rig, at: usize, bag: String, gear: String) {
+    expect(mut rig, at, "reader:inspect", "both protected")
+    receipt(mut rig, at, 0)
+    for bad in ["unknown", "over", "broken", "patch", "empty", "zero"] {
+        expect(mut rig, at, "parcel:parcel {bad} 1", "status -1.")
+    }
+    expect(mut rig, at, "parcel:parcel trailer 1", "status -14.")
+    expect(mut rig, at, "parcel:parcel one 0", "status -1.")
+    expect(mut rig, at, "parcel:parcel one 2", "status -12.")
+    expect(mut rig, at, "parcel:parcel other 1", "status -10.")
+    expect(mut rig, at, "parcel:parcel pair 1", "status -10.")
+    expect(mut rig, at, "parcel:parcel marked 1", "status -10.")
+    expect(mut rig, at, "parcel:parcel edit 1", "status -12.")
+    expect(mut rig, at, "parcel:parcel overlap 1", "edit refused")
+    expect(mut rig, at, "parcel:parcel decline 1", "declined")
+    let moved = said(mut rig, at, "parcel:parcel move 1")
+    assert(not moved.contains("staged"), "a grant committed after a teleport: {moved}")
+    rig.accept_pending(at)
+    rig.tick()
+    assert(rig.clients[at].at == (1.5, -60.0, 0.5), "teleport did not run: {rig.clients[at].at}")
+    receipt(mut rig, at, 0)
+    unchanged(mut rig, bag, gear)
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime)
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Alex 2.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.accept_pending(alex)
+    fill_bag(mut rig, steve)
+    let bag = answer(mut rig, "data get entity Steve Inventory")
+    let gear = answer(mut rig, "data get entity Steve equipment")
+    refused(mut rig, steve, bag.copy(), gear.copy())
+    receipt(mut rig, alex, 0)
+
+    // The held stack wins over an earlier partial stack. The cursor stays put.
+    cursor(mut rig, steve)
+    rig.clients[steve].play_bytes = some([])
+    expect(mut rig, steve, "parcel:parcel twice 1", "staged after 0.")
+    sent_slot(rig, steve, 0, 38i16, 64)
+    cursor(mut rig, steve)
+    slot(mut rig, 5, "stick", 4)
+    slot(mut rig, 0, "apple", 63)
+    slot(mut rig, 2, "apple", 64)
+    receipt(mut rig, steve, 1)
+    let after = answer(mut rig, "data get entity Steve Inventory")
+    expect(mut rig, steve, "parcel:parcel one 1", "status -12.")
+    // One apple would fit. Only the offhand could take the other.
+    expect(mut rig, steve, "parcel:parcel two 2", "status -10.")
+    rig.console("gamemode creative Steve")
+    rig.tick()
+    expect(mut rig, steve, "parcel:parcel two 2", "status -10.")
+    rig.console("gamemode survival Steve")
+    rig.tick()
+    unchanged(mut rig, after, gear.copy())
+    receipt(mut rig, steve, 1)
+
+    rig.console("item replace entity Steve inventory.26 with minecraft:air")
+    rig.tick()
+    let begin = rig.clients[steve].play_bytes.copy()!.len()
+    expect(mut rig, steve, "parcel:parcel pair 2", "staged after 1.")
+    sent_slot(rig, steve, begin, 36i16, 64)
+    sent_slot(rig, steve, begin, 35i16, 1)
+    receipt(mut rig, steve, 2)
+    slot(mut rig, 0, "apple", 64)
+    slot(mut rig, 35, "diamond", 1)
+    rig.console("item replace entity Steve hotbar.1 with minecraft:air")
+    rig.console("item replace entity Steve hotbar.2 with minecraft:apple 62")
+    rig.tick()
+    expect(mut rig, steve, "parcel:parcel marked 3", "staged after 2.")
+    receipt(mut rig, steve, 3)
+    slot(mut rig, 2, "apple", 62)
+    let marked = answer(mut rig, "data get entity Steve Inventory[\{Slot:1b\}]")
+    assert(marked.contains("minecraft:apple") and marked.contains("parcel: 1"), "marked item: {marked}")
+    assert(answer(mut rig, "data get entity Steve equipment") == gear)
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"))
+    expect(mut rig, alex, "parcel:parcel one 1", "staged after 0.")
+    receipt(mut rig, alex, 1)
+    receipt(mut rig, steve, 3)
+
+    // Rejoining starts a fresh sequence. The old session handle is never valid.
+    let line = said(mut rig, steve, "parcel:parcel handle 0")
+    let pos = line.find("handle ") else panic("missing session handle")
+    var end = pos + 7
+    while end < line.len() and line.byte_at(end) >= 48u8 and line.byte_at(end) <= 57u8 { end += 1 }
+    let old = line[pos + 7..end].copy()
+    _ = leave_heard(mut rig, alex, steve)
+    let back = rig.join("Steve")
+    expect(mut rig, back, "parcel:previous {old}", "stale status -3.")
+    receipt(mut rig, back, 0)
+    receipt(mut rig, alex, 1)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_GRANT_DIR") {
+        let runtime = variable("CALCITE_GRANT_RUNTIME")!
+        let workers = case_workers()
+        set_workers(workers)
+        exercise(dir, runtime.copy())
+        println("{runtime} atomic inventory grants, {workers} workers")
+        return
+    }
+    let prebuilt = variable("CALCITE_GRANT_FIXTURES")
+    let publish = "CALCITE_BUILD_GRANT_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["parcel", "reader"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "parcel", String(PARCEL), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.6"), "building parcel needs calx")
+            assert(build_plugin(dir.copy(), "reader", String(INSPECTOR), "\"commands\"", runtime == "wasm", "1.6"), "building reader needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for workers in [1, 4] {
+                let child = Command.new(current_exe()).arg("plugin_grants").env("CALCITE_GRANT_DIR", dir.copy()).env("CALCITE_GRANT_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+                assert(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

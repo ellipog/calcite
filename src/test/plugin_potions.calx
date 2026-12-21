@@ -1,0 +1,900 @@
+// Player drinks, player-thrown potions and tipped arrows, with and without a listener.
+// Compare what the clients receive with server state and replay both worker counts.
+module test.plugin_potions
+
+import auth.profile.{GameProfile}
+import java.uuid.{Uuid}
+import plugin.abi_v1.{EVENT_EFFECT_APPLY, EVENT_ITEM_CONSUMED, EVENT_PLAYER_EFFECT_REMOVED}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ClientboundRemoveMobEffect, ClientboundUpdateMobEffect, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundClientTickEnd}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped, use_item}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.effects.{BAD_OMEN, FIRE_RESISTANCE, HASTE, INSTANT_HEALTH, JUMP_BOOST, RESISTANCE, SLOWNESS, SPEED, WATER_BREATHING}
+
+const VIALS: str = #"
+import calcite.{AbiError, Entity, GAME_MODE_ADVENTURE, GAME_MODE_SURVIVAL, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED, TELEPORT_CAUSE_CHORUS_FRUIT}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "vials", api: "1.6")
+pub struct Vials {
+    sip: Sip
+    dose: Dose
+    ended: Ended
+    teleported: Teleported
+}
+
+fn emerald_stack() -> List<u8> {
+    var stack = LinkedMap<String, Tag>()
+    stack.insert(String("id"), Tag.String(String("minecraft:emerald")))
+    stack.insert(String("count"), Tag.Int(1))
+    return to_bytes(Tag.Compound(stack))
+}
+
+@on("player_teleport")
+pub fn teleported(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Int(cause) = e.fields["cause"] else return
+    if u32.wrap(cause) != TELEPORT_CAUSE_CHORUS_FRUIT { return }
+    let player = e.player("player") else fail AbiError { code: -14 }
+    let name = try ctx.player_name(player)
+    if name != "Steve" { return }
+    // A chorus-fruit teleport runs synchronously inside consume_held.
+    // Its non-effect_apply slot_event must not steal or flush earlier effect_apply writes.
+    assert((try ctx.player_game_mode(player)) == GAME_MODE_SURVIVAL)
+    let inv = try ctx.player_inventory(player)
+    assert((try ctx.inventory_get(inv, 5)).is_empty())
+    try Event.cancel(ctx, true)
+    try ctx.log(LOG_LEVEL_INFO, "teleported Steve")
+}
+
+@on("item_consumed")
+pub fn sip(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -1 }
+    if let Tag.Int(count) = stack.find("count") {
+        if count == 2 {
+            try Event.cancel(ctx, true)
+            try ctx.log(LOG_LEVEL_INFO, "refused drink")
+        }
+    }
+}
+
+fn reject(ctx: RegionCtx, field: str, value: Tag, code: i32) ! AbiError {
+    let err(problem) = ctx.event_set_field(String(field), to_bytes(value)) else fail AbiError { code: -1 }
+    assert(problem.code == code)
+}
+
+fn absent(e: Event) {
+    assert(not e.fields.contains("current_duration"))
+    assert(not e.fields.contains("current_amplifier"))
+    assert(not e.fields.contains("current_flags"))
+}
+
+fn visible(e: Event, ticks: i32, level: i32, bits: i32) {
+    assert(e.fields["current_duration"] == Tag.Int(ticks))
+    assert(e.fields["current_amplifier"] == Tag.Int(level))
+    assert(e.fields["current_flags"] == Tag.Int(bits))
+}
+
+@on("player_effect_removed")
+pub fn ended(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("effect") else fail AbiError { code: -10 }
+    let id = try ctx.id_name(RegistryEntry { raw: raw })
+    // Only the removal scene uses these effects. The other scenes clear
+    // their own unrelated doses between cases.
+    if id != "minecraft:haste" and id != "minecraft:jump_boost" and id != "minecraft:water_breathing" { return }
+    let player = e.player("player") else fail AbiError { code: -11 }
+    let name = try ctx.player_name(player)
+    let err(refused) = Event.cancel(ctx, true) else panic("cancelled a removal")
+    assert(refused.code == STATUS_DENIED)
+    try reject(ctx, "effect", Tag.Long(i64.wrap(raw)), STATUS_DENIED)
+    let present = e.get<bool>("active_again") else fail AbiError { code: -12 }
+    let note = if present { " restored" } else { "" }
+    try ctx.log(LOG_LEVEL_INFO, "removed {name} {id}{note}")
+}
+
+@on("effect_apply")
+pub fn dose(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    let effect = e.get<u64>("effect") else fail AbiError { code: -1 }
+    let id = try ctx.id_name(RegistryEntry { raw: effect })
+    let who = try ctx.entity_snapshot(Entity { raw: raw })
+    assert(who.entity == raw and who.health > 0.0f32)
+    let target = if let player = e.player("player") {
+        let live = try ctx.player_entity(player)
+        assert(live.raw == raw)
+        try ctx.player_name(player)
+    } else {
+        try ctx.id_name(RegistryEntry { raw: who.kind })
+    }
+    let Tag.String(cause) = e.fields["cause"] else fail AbiError { code: -1 }
+    if cause != "cloud" { assert(not e.fields.contains("cloud_uuid")) }
+    let Tag.Int(ticks) = e.fields["duration"] else fail AbiError { code: -1 }
+    let Tag.Int(level) = e.fields["amplifier"] else fail AbiError { code: -1 }
+    if cause == "arrow" {
+        assert(e.fields["potion"] == Tag.String(String("minecraft:swiftness")))
+        if target == "Alex" {
+            let Tag.String(shooter) = e.fields["source_uuid"] else fail AbiError { code: -1 }
+            assert(id == "minecraft:speed" and ticks == 450 and level == 0)
+            try ctx.event_set_field("flags", to_bytes(Tag.Int(4)))
+            try ctx.event_set_field("duration", to_bytes(Tag.Int(177)))
+            try ctx.event_set_field("amplifier", to_bytes(Tag.Int(3)))
+            try ctx.log(LOG_LEVEL_INFO, "{shooter} arrow Alex")
+        } else {
+            assert(target == "minecraft:pig" and not e.fields.contains("source_uuid"))
+            if id == "minecraft:water_breathing" {
+                // Both doses are offered before either one lands.
+                visible(e, -1, 1, 5)
+                assert(ticks == 100 and (level == 2 or level == 3))
+                if level == 3 { try Event.cancel(ctx, true) }
+                try ctx.log(LOG_LEVEL_INFO, "arrow pig {id} {level}")
+                return
+            }
+            absent(e)
+            if id == "minecraft:speed" {
+                assert(ticks == 450)
+                try Event.cancel(ctx, true)
+            } else {
+                assert(id == "minecraft:fire_resistance" and ticks == 100)
+            }
+            try ctx.log(LOG_LEVEL_INFO, "arrow pig {id}")
+        }
+        return
+    }
+    let Tag.String(source) = e.fields["source_uuid"] else fail AbiError { code: -1 }
+    let recipe = if let Tag.String(name) = e.fields.find("potion") { name.copy() } else { String("custom") }
+    let instant = e.get<bool>("instant") else fail AbiError { code: -1 }
+    let immediate_type = id == "minecraft:instant_health" or id == "minecraft:instant_damage"
+    assert(instant == (cause != "consume" and cause != "arrow" and immediate_type))
+    if cause == "consume" {
+        assert(target == "Steve")
+        if id == "minecraft:bad_omen" {
+            assert(not instant and ticks == 120000 and e.fields["flags"] == Tag.Int(4))
+            if level == 4 {
+                try Event.cancel(ctx, true)
+            } else {
+                assert(level == 2)
+                try ctx.event_set_field("duration", to_bytes(Tag.Int(321)))
+                try ctx.event_set_field("amplifier", to_bytes(Tag.Int(1)))
+                try ctx.event_set_field("flags", to_bytes(Tag.Int(3)))
+            }
+        } else if id == "minecraft:instant_health" {
+            assert(not instant and ticks == 2 and level == 0)
+            try ctx.event_set_field("duration", to_bytes(Tag.Int(3)))
+            try ctx.event_set_field("flags", to_bytes(Tag.Int(1)))
+            try ctx.event_set_field("amplifier", to_bytes(Tag.Int(1)))
+        } else if id == "minecraft:speed" {
+            assert(not instant and ticks == 160 and level == 0 and e.fields["flags"] == Tag.Int(6))
+            try ctx.event_set_field("duration", to_bytes(Tag.Int(127)))
+            try ctx.event_set_field("flags", to_bytes(Tag.Int(1)))
+        } else if id == "minecraft:slowness" {
+            assert(ticks == 120 and level == 0)
+            try Event.cancel(ctx, true)
+        } else if id == "minecraft:unluck" {
+            let steve = e.player("player") else fail AbiError { code: -16 }
+            // Must still see pre-consume state even after player_teleport ran mid-consume.
+            assert((try ctx.player_game_mode(steve)) == GAME_MODE_SURVIVAL)
+            let inv = try ctx.player_inventory(steve)
+            assert((try ctx.inventory_get(inv, 5)).is_empty())
+            try ctx.log(LOG_LEVEL_INFO, "consume unluck clean")
+            return
+        } else {
+            assert(id == "minecraft:fire_resistance" and ticks == 240 and level == 1)
+            try ctx.event_set_field("flags", to_bytes(Tag.Int(2)))
+            try ctx.event_set_field("duration", to_bytes(Tag.Int(215)))
+            try ctx.event_set_field("amplifier", to_bytes(Tag.Int(3)))
+        }
+        try ctx.log(LOG_LEVEL_INFO, "{source} consume {recipe} {id} {ticks} {level}")
+        return
+    }
+    if cause == "drink" {
+        assert(target == "Steve")
+        if recipe == "minecraft:swiftness" and ticks == 90 {
+            // Drinking commits the edited base dose before the custom dose.
+            assert(id == "minecraft:speed" and level == 0 and e.fields["flags"] == Tag.Int(6))
+            visible(e, 135, 2, 1)
+            try reject(ctx, "current_duration", Tag.Int(60), STATUS_DENIED)
+            try reject(ctx, "current_amplifier", Tag.Int(0), STATUS_DENIED)
+            try reject(ctx, "current_flags", Tag.Int(6), STATUS_DENIED)
+            try Event.cancel(ctx, true)
+        } else if recipe == "minecraft:swiftness" {
+            absent(e)
+            assert(e.fields["flags"] == Tag.Int(6))
+            try reject(ctx, "flags", Tag.Int(-1), STATUS_BAD_ARGUMENT)
+            try reject(ctx, "flags", Tag.Int(8), STATUS_BAD_ARGUMENT)
+            try reject(ctx, "flags", Tag.Byte(1), STATUS_BAD_ARGUMENT)
+            try ctx.event_set_field("flags", to_bytes(Tag.Int(1)))
+            try reject(ctx, "duration", Tag.Int(0), STATUS_BAD_ARGUMENT)
+            try reject(ctx, "duration", Tag.Int(-2), STATUS_BAD_ARGUMENT)
+            try reject(ctx, "amplifier", Tag.Int(-1), STATUS_BAD_ARGUMENT)
+            try reject(ctx, "amplifier", Tag.Int(256), STATUS_BAD_ARGUMENT)
+            try reject(ctx, "cause", Tag.String("cloud"), STATUS_DENIED)
+            try ctx.event_set_field("duration", to_bytes(Tag.Int(135)))
+            try ctx.event_set_field("amplifier", to_bytes(Tag.Int(2)))
+        } else if recipe == "minecraft:strong_swiftness" {
+            try ctx.event_set_field("duration", to_bytes(Tag.Int(-1)))
+        } else if recipe == "minecraft:long_swiftness" or id == "minecraft:slowness" or id == "minecraft:instant_damage" {
+            try Event.cancel(ctx, true)
+        } else if id == "minecraft:luck" {
+            let steve = e.player("player") else fail AbiError { code: -17 }
+            try ctx.player_set_game_mode(steve, GAME_MODE_ADVENTURE)
+            let inv = try ctx.player_inventory(steve)
+            try ctx.inventory_set(inv, 0, emerald_stack())
+            try ctx.inventory_set(inv, 5, emerald_stack())
+            try ctx.log(LOG_LEVEL_INFO, "drink luck queued")
+            return
+        } else if instant {
+            try reject(ctx, "flags", Tag.Int(0), STATUS_DENIED)
+            try reject(ctx, "duration", Tag.Int(100), STATUS_DENIED)
+            try ctx.event_set_field("amplifier", to_bytes(Tag.Int(1)))
+        }
+        try ctx.log(LOG_LEVEL_INFO, "{source} {cause} {recipe} {id} {ticks} {level}")
+        return
+    }
+    if cause == "splash" and (id == "minecraft:instant_damage" or id == "minecraft:luck") {
+        if id == "minecraft:instant_damage" and target == "Steve" {
+            let alex = try ctx.player_by_name("Alex")
+            try ctx.player_set_game_mode(alex, GAME_MODE_ADVENTURE)
+            let inv = try ctx.player_inventory(alex)
+            try ctx.inventory_set(inv, 5, emerald_stack())
+            try ctx.log(LOG_LEVEL_INFO, "lethal splash Steve")
+            return
+        }
+        if target == "Alex" {
+            let alex = e.player("player") else fail AbiError { code: -15 }
+            assert((try ctx.player_game_mode(alex)) == GAME_MODE_SURVIVAL)
+            let inv = try ctx.player_inventory(alex)
+            assert((try ctx.inventory_get(inv, 5)).is_empty())
+            if id == "minecraft:instant_damage" {
+                try Event.cancel(ctx, true)
+            }
+            try ctx.log(LOG_LEVEL_INFO, "splash Alex {id}")
+            return
+        }
+        try ctx.log(LOG_LEVEL_INFO, "splash {target} {id}")
+        return
+    }
+    assert(id == "minecraft:speed" and (target == "Steve" or target == "Alex" or target == "minecraft:pig"))
+    if cause == "splash" {
+        assert(recipe == "minecraft:swiftness" and ticks > 20 and ticks <= 3600 and level == 0)
+    } else {
+        assert(cause == "cloud" and recipe == "minecraft:strong_swiftness" and ticks == 450 and level == 1)
+    }
+    if target == "Alex" or (target == "minecraft:pig" and cause == "splash") {
+        try Event.cancel(ctx, true)
+    } else {
+        try ctx.event_set_field("flags", to_bytes(Tag.Int(0)))
+        try ctx.event_set_field("duration", to_bytes(Tag.Int(if target == "Steve" { 117 } else { -1 })))
+        try ctx.event_set_field("amplifier", to_bytes(Tag.Int(2)))
+    }
+    if cause == "cloud" {
+        let Tag.String(cloud) = e.fields["cloud_uuid"] else fail AbiError { code: -13 }
+        assert(cloud != source)
+        try reject(ctx, "cloud_uuid", Tag.String(source.copy()), STATUS_DENIED)
+        try ctx.log(LOG_LEVEL_INFO, "{source} cloud {target} {cloud}")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "{source} {cause} {target}")
+    }
+}
+"#
+
+fn notices(host: mut PluginHost) -> List<String> {
+    var lines = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("potion listener {f.handler}: {f.message}") }
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+    }
+    return lines
+}
+
+fn watch(rig: mut Rig, active: bool, trace: mut List<String>, expected: List<String>, recipients: bool = false) {
+    let driver = mut rig.server.driver.value else panic("missing potion plugin driver")
+    let got = notices(mut driver.host)
+    trace.extend(got.copy())
+    if not active {
+        assert(got.is_empty(), "unexpected potion event {got}")
+    } else if recipients {
+        assert(got.len() == expected.len(), "doses {got}, expected {expected}")
+        for line in expected { assert(got.contains(line), "missing {line} in {got}") }
+    } else {
+        assert(got == expected, "potion events {got}, expected {expected}")
+    }
+}
+
+fn check(rig: mut Rig, conditions: String) {
+    let result = answer(mut rig, "execute {conditions}")
+    assert(result.contains("Test passed"), "{conditions} gave {result}")
+}
+
+// Each recipient should get at most one add. Repeated or corrected packets
+// would be observable by a client even if the saved effect looked correct.
+fn received(rig: Rig, slot: usize, effect: i32, expected: (i32, i32)?, flags: i32 = 6) {
+    let packets = rig.clients[slot].play_bytes.copy()!
+    var got = List<(i32, i32)>()
+    for (pid, bytes) in packets {
+        if pid != ClientboundUpdateMobEffect.id(State.Play) { continue }
+        var reader = Reader.new(bytes.copy())
+        let update = ClientboundUpdateMobEffect.read(mut reader)!
+        if update.entity_id == rig.clients[slot].id and update.effect == effect {
+            assert((i32(update.flags) & 7) == flags, "effect {effect} flags {update.flags}, expected {flags}")
+            got.push((update.duration, update.amplifier))
+        }
+    }
+    if let (ticks, level) = expected {
+        assert(got.len() == 1 and got[0].1 == level, "effect {effect} on {slot}: {got}")
+        if ticks == 0 {
+            assert(got[0].0 > 20 and got[0].0 <= 3600, "invalid splash duration {got}")
+        } else {
+            assert(got[0].0 == ticks, "expected {ticks} ticks on {slot}, got {got}")
+        }
+    } else {
+        assert(got.is_empty(), "refused effect {effect} on {slot}: {got}")
+    }
+}
+
+fn send_use(rig: mut Rig, slot: usize, seq: i32, pitch: f32) {
+    rig.send(slot, use_item(seq, 0.0f32, pitch))
+    rig.send(slot, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(3)
+    assert(rig.clients[slot].acks.contains(seq), "missing potion ack {seq}")
+}
+
+fn drinks(rig: mut Rig, steve: usize, active: bool, trace: mut List<String>, source: String) {
+    var seq = 0
+    for recipe in ["refused", "swiftness", "long_swiftness", "strong_swiftness", "turtle_master", "custom", "healing", "harming"] {
+        rig.console("effect clear Steve")
+        rig.console("clear Steve")
+        if recipe == "healing" {
+            rig.console("damage Steve 12 minecraft:generic")
+            check(mut rig, "if entity @a[name=Steve,nbt=\{Health:8.0f\}]")
+        }
+        let contents = if recipe == "refused" {
+            String("minecraft:max_stack_size=16,minecraft:potion_contents=\{potion:\"minecraft:swiftness\"\}] 2")
+        } else if recipe == "custom" {
+            String("minecraft:potion_duration_scale=0.5f,minecraft:potion_contents=\{custom_effects:[\{id:\"minecraft:fire_resistance\",duration:200\}]\}]")
+        } else {
+            "minecraft:potion_contents=\{potion:\"minecraft:{recipe}\"\}]"
+        }
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:potion[{contents}")
+        rig.tick_n(2)
+        rig.clients[steve].play_bytes = some([])
+        seq += 1
+        send_use(mut rig, steve, seq, 0.0f32)
+        watch(mut rig, active, mut trace, [])
+        rig.tick_n(34)
+        if recipe == "refused" {
+            watch(mut rig, active, mut trace, ["refused drink"])
+            let count = answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:potion")
+            let left = if active { 2 } else { 1 }
+            assert(count == "Test passed. Count: {left}", "whole-drink veto: {count}")
+            received(rig, steve, SPEED, if active { none } else { some((3600, 0)) })
+            if active { check(mut rig, "unless items entity Steve inventory.* minecraft:glass_bottle unless items entity Steve hotbar.* minecraft:glass_bottle unless entity @e[type=item]") }
+            continue
+        }
+        check(mut rig, "if items entity Steve weapon.mainhand minecraft:glass_bottle unless entity @e[type=item]")
+        let prefix = "{source} drink minecraft:{recipe} minecraft:"
+        if recipe == "swiftness" {
+            watch(mut rig, active, mut trace, ["{prefix}speed 3600 0"])
+            received(rig, steve, SPEED, some(if active { (135, 2) } else { (3600, 0) }), if active { 1 } else { 6 })
+            if active { check(mut rig, "if entity @a[name=Steve,nbt=\{active_effects:[\{id:\"minecraft:speed\",ambient:1b,show_particles:0b,show_icon:0b\}]\}]") }
+        } else if recipe == "long_swiftness" {
+            watch(mut rig, active, mut trace, ["{prefix}speed 9600 0"])
+            received(rig, steve, SPEED, if active { none } else { some((9600, 0)) })
+            if active { check(mut rig, "unless data entity Steve active_effects[0]") }
+        } else if recipe == "strong_swiftness" {
+            watch(mut rig, active, mut trace, ["{prefix}speed 1800 1"])
+            received(rig, steve, SPEED, some((if active { -1 } else { 1800 }, 1)))
+        } else if recipe == "turtle_master" {
+            watch(mut rig, active, mut trace, ["{prefix}slowness 400 3", "{prefix}resistance 400 2"])
+            received(rig, steve, SLOWNESS, if active { none } else { some((400, 3)) })
+            received(rig, steve, RESISTANCE, some((400, 2)))
+        } else if recipe == "custom" {
+            watch(mut rig, active, mut trace, ["{source} drink custom minecraft:fire_resistance 100 0"])
+            received(rig, steve, FIRE_RESISTANCE, some((100, 0)))
+        } else if recipe == "healing" {
+            watch(mut rig, active, mut trace, ["{prefix}instant_health 1 0"])
+            let hp = if active { 16 } else { 12 }
+            check(mut rig, "if entity @a[name=Steve,nbt=\{Health:{hp}.0f\}]")
+        } else {
+            watch(mut rig, active, mut trace, ["{prefix}instant_damage 1 0"])
+            let hp = if active { 16 } else { 6 }
+            check(mut rig, "if entity @a[name=Steve,nbt=\{Health:{hp}.0f\}]")
+        }
+    }
+}
+
+fn live_cloud(rig: Rig) -> String {
+    var ids = List<String>()
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == "minecraft:area_effect_cloud" { ids.push(Uuid.new(p.uuid.0, p.uuid.1).to_string()) }
+    }
+    assert(ids.len() == 1, "expected one cloud: {ids}")
+    return ids[0].copy()
+}
+
+fn cloud_lines(source: String, cloud: String) -> List<String> {
+    return ["{source} cloud Steve {cloud}", "{source} cloud Alex {cloud}", "{source} cloud minecraft:pig {cloud}"]
+}
+
+// A second cloud has the same owner and potion. Give it a fixed radius
+// so both players and the pig are still in range on the next pulse.
+fn repeated_cloud(rig: mut Rig, active: bool, trace: mut List<String>, source: String) {
+    let first = live_cloud(rig)
+    rig.console("kill @e[type=minecraft:area_effect_cloud]")
+    rig.tick()
+    let id = GameProfile.offline(String("Steve")).id.ints()
+    let owner = "[I;{id[0]},{id[1]},{id[2]},{id[3]}]"
+    rig.console("summon minecraft:area_effect_cloud 0.5 -60 0.5 \{Radius:3f,WaitTime:5,ReapplicationDelay:20,Duration:40,Owner:{owner},potion_contents:\{potion:\"minecraft:strong_swiftness\"\},potion_duration_scale:0.25f\}")
+    rig.tick_n(8)
+    let second = live_cloud(rig)
+    assert(second != first, "two clouds shared {first}")
+    let expected = cloud_lines(source, second)
+    watch(mut rig, active, mut trace, expected, true)
+    rig.tick_n(20)
+    assert(live_cloud(rig) == second)
+    watch(mut rig, active, mut trace, expected, true)
+}
+
+fn thrown(rig: mut Rig, steve: usize, alex: usize, active: bool, trace: mut List<String>, source: String) {
+    rig.console("tp Alex 1.8 -60 0.5")
+    rig.accept_pending(alex)
+    rig.console("summon minecraft:pig -0.8 -60 0.5 \{NoAI:1b,Silent:1b,Tags:[\"recipient\"]\}")
+    rig.tick_n(3)
+    check(mut rig, "if entity @e[tag=recipient]")
+    var seq = 8
+    for cause in ["short", "splash", "cloud"] {
+        rig.console("effect clear @a")
+        rig.console("effect clear @e[tag=recipient]")
+        let stack = if cause == "short" {
+            String("splash_potion[minecraft:potion_contents=\{custom_effects:[\{id:\"minecraft:speed\",duration:20\}]\}]")
+        } else if cause == "splash" {
+            String("splash_potion[minecraft:potion_contents=\{potion:\"minecraft:swiftness\"\}]")
+        } else {
+            String("lingering_potion[minecraft:potion_duration_scale=0.25f,minecraft:potion_contents=\{potion:\"minecraft:strong_swiftness\"\}]")
+        }
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:{stack}")
+        rig.tick_n(3)
+        rig.clients[steve].play_bytes = some([])
+        rig.clients[alex].play_bytes = some([])
+        seq += 1
+        send_use(mut rig, steve, seq, 90.0f32)
+        // Initial cloud dose is after a ten-tick wait. Stop before
+        // the twenty-tick reapplication delay elapses.
+        rig.tick_n(20)
+        check(mut rig, "unless items entity Steve weapon.mainhand * unless entity @e[type=item]")
+        if cause == "short" {
+            watch(mut rig, active, mut trace, [])
+            received(rig, steve, SPEED, none)
+            received(rig, alex, SPEED, none)
+            check(mut rig, "unless data entity @e[tag=recipient,limit=1] active_effects[0]")
+            continue
+        }
+        if cause == "cloud" {
+            let expected = cloud_lines(source, live_cloud(rig))
+            watch(mut rig, active, mut trace, expected, true)
+        } else {
+            watch(mut rig, active, mut trace, ["{source} splash Steve", "{source} splash Alex", "{source} splash minecraft:pig"], true)
+        }
+        let original = if cause == "cloud" { (450, 1) } else { (0, 0) }
+        received(rig, steve, SPEED, some(if active { (117, 2) } else { original }), if active { 0 } else { 6 })
+        received(rig, alex, SPEED, if active { none } else { some(original) })
+        if active {
+            check(mut rig, "unless data entity Alex active_effects[0]")
+            if cause == "splash" {
+                check(mut rig, "unless data entity @e[tag=recipient,limit=1] active_effects[0]")
+            } else {
+                check(mut rig, "if entity @e[tag=recipient,nbt=\{active_effects:[\{id:\"minecraft:speed\",amplifier:2b,duration:-1,show_particles:0b,show_icon:0b\}]\}]")
+            }
+        } else {
+            check(mut rig, "if entity @e[tag=recipient,nbt=\{active_effects:[\{id:\"minecraft:speed\"\}]\}]")
+        }
+        if cause == "cloud" { repeated_cloud(mut rig, active, mut trace, source) }
+    }
+}
+
+// Use the same one-tick trajectory as the vanilla damage and advancement
+// fixture. A tipped arrow has a default one-eighth duration scale.
+fn arrows(rig: mut Rig, alex: usize, active: bool, trace: mut List<String>, source: String) {
+    rig.console("kill @e[type=minecraft:area_effect_cloud]")
+    rig.console("effect clear @a")
+    rig.console("tp Alex 0.5 -60 4.5 180 0")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    check(mut rig, "unless entity @e[type=minecraft:area_effect_cloud] if entity @a[name=Alex,nbt=\{Health:20.0f\}]")
+    rig.clients[alex].play_bytes = some([])
+    rig.console("summon minecraft:arrow 0.5 -59 3.6 \{Motion:[0.0d,0.0d,1.5d],damage:1.0d,item:\{id:\"minecraft:tipped_arrow\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:swiftness\"\}\}\},Tags:[\"tipped\"]\}")
+    rig.console("data modify entity @e[tag=tipped,limit=1] Owner set from entity Steve UUID")
+    rig.tick()
+    watch(mut rig, active, mut trace, ["{source} arrow Alex"])
+    received(rig, alex, SPEED, some(if active { (177, 3) } else { (450, 0) }), if active { 4 } else { 6 })
+    check(mut rig, "if entity @a[name=Alex] unless entity @a[name=Alex,nbt=\{Health:20.0f\}] unless entity @e[tag=tipped]")
+
+    // The arrow has no owner. Vetoing speed does not prevent damage
+    // or fire resistance on the same target.
+    // Unlimited water breathing is visible before the hit. The first
+    // stronger dose hides it, and the last dose can be vetoed independently.
+    rig.console("summon minecraft:pig 4.5 -60 4.5 \{NoAI:1b,Silent:1b,Tags:[\"arrow_pig\"],active_effects:[\{id:\"minecraft:water_breathing\",duration:-1,amplifier:1b,ambient:1b,show_particles:0b,show_icon:1b\}]\}")
+    check(mut rig, "if entity @e[tag=arrow_pig,nbt=\{active_effects:[\{id:\"minecraft:water_breathing\",duration:-1,amplifier:1b,ambient:1b,show_particles:0b,show_icon:1b\}]\}]")
+    let extra = String(#"[{id:"minecraft:fire_resistance",duration:800},{id:"minecraft:water_breathing",duration:800,amplifier:2b},{id:"minecraft:water_breathing",duration:800,amplifier:3b}]"#)
+    rig.console("summon minecraft:arrow 4.5 -59.5 3.6 \{Motion:[0.0d,0.0d,1.5d],damage:1.0d,item:\{id:\"minecraft:tipped_arrow\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:swiftness\",custom_effects:{extra}\}\}\}\}")
+    rig.tick()
+    watch(mut rig, active, mut trace, ["arrow pig minecraft:speed", "arrow pig minecraft:fire_resistance", "arrow pig minecraft:water_breathing 2", "arrow pig minecraft:water_breathing 3"])
+    let strength = if active { 2 } else { 3 }
+    check(mut rig, "if entity @e[tag=arrow_pig,nbt=\{active_effects:[\{id:\"minecraft:water_breathing\",amplifier:{strength}b\}]\}]")
+    check(mut rig, "if entity @e[tag=arrow_pig,nbt=\{active_effects:[\{id:\"minecraft:fire_resistance\"\}]\}] unless entity @e[tag=arrow_pig,nbt=\{Health:10.0f\}]")
+    let condition = if active { "unless" } else { "if" }
+    check(mut rig, "{condition} entity @e[tag=arrow_pig,nbt=\{active_effects:[\{id:\"minecraft:speed\"\}]\}]")
+
+    // A spectral arrow uses the same post-hit machinery without a potion.
+    rig.console("summon minecraft:pig 7.5 -60 4.5 \{NoAI:1b,Silent:1b,Tags:[\"glowing_pig\"]\}")
+    rig.console("summon minecraft:spectral_arrow 7.5 -59.5 3.6 \{Motion:[0.0d,0.0d,1.5d],damage:1.0d\}")
+    rig.tick()
+    check(mut rig, "if entity @e[tag=glowing_pig,nbt=\{active_effects:[\{id:\"minecraft:glowing\"\}]\}]")
+    watch(mut rig, active, mut trace, [])
+}
+
+// The item's own listener supplies these effects, not a potion or an
+// apply_effects group. The usual use time, food and remainders still apply.
+fn stew_and_omen(rig: mut Rig, steve: usize, active: bool, trace: mut List<String>, source: String) {
+    let prefix = "{source} consume custom minecraft:"
+    var seq = 13
+    for kind in ["stew", "instant", "omen", "veto"] {
+        rig.console("effect clear Steve")
+        rig.console("clear Steve")
+        if kind == "instant" {
+            // Establish the same health in both runs after the earlier drinks.
+            rig.console("effect give Steve minecraft:instant_health 1 4")
+            rig.tick_n(2)
+            rig.console("damage Steve 16 minecraft:generic")
+            check(mut rig, "if entity @a[name=Steve,nbt=\{Health:4.0f\}]")
+        }
+        let level = if kind == "veto" { 4 } else { 2 }
+        let item = if kind == "stew" {
+            String(#"suspicious_stew[minecraft:suspicious_stew_effects=[{id:"minecraft:slowness",duration:120},{id:"minecraft:speed"}]]"#)
+        } else if kind == "instant" {
+            String(#"suspicious_stew[minecraft:suspicious_stew_effects=[{id:"minecraft:instant_health",duration:2}]]"#)
+        } else {
+            "ominous_bottle[minecraft:ominous_bottle_amplifier={level}]"
+        }
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:{item}")
+        rig.tick_n(2)
+        rig.clients[steve].play_bytes = some([])
+        seq += 1
+        send_use(mut rig, steve, seq, 0.0f32)
+        watch(mut rig, active, mut trace, [])
+        rig.tick_n(34)
+        if kind == "omen" or kind == "veto" {
+            watch(mut rig, active, mut trace, ["{prefix}bad_omen 120000 {level}"])
+            // The ominous bottle is disposed of. Only an ordinary potion
+            // returns a glass bottle.
+            check(mut rig, "unless items entity Steve weapon.mainhand * unless items entity Steve inventory.* minecraft:glass_bottle unless items entity Steve hotbar.* minecraft:glass_bottle unless entity @e[type=item]")
+            if active and kind == "veto" {
+                received(rig, steve, BAD_OMEN, none)
+                check(mut rig, "unless data entity Steve active_effects[0]")
+            } else {
+                received(rig, steve, BAD_OMEN, some(if active { (321, 1) } else { (120000, level) }), if active { 3 } else { 4 })
+            }
+            continue
+        }
+        check(mut rig, "if items entity Steve weapon.mainhand minecraft:bowl unless entity @e[type=item]")
+        if kind == "stew" {
+            watch(mut rig, active, mut trace, ["{prefix}slowness 120 0", "{prefix}speed 160 0"])
+            received(rig, steve, SLOWNESS, if active { none } else { some((120, 0)) })
+            received(rig, steve, SPEED, some((if active { 127 } else { 160 }, 0)), if active { 1 } else { 6 })
+            if active { check(mut rig, "unless entity @a[name=Steve,nbt=\{active_effects:[\{id:\"minecraft:slowness\"\}]\}]") }
+        } else {
+            // Stew applies this through the normal effect list, so duration and flags are mutable.
+            watch(mut rig, active, mut trace, ["{prefix}instant_health 2 0"])
+            received(rig, steve, INSTANT_HEALTH, some(if active { (3, 1) } else { (2, 0) }), if active { 1 } else { 6 })
+            let hp = if active { 20 } else { 12 }
+            check(mut rig, "if entity @a[name=Steve,nbt=\{Health:{hp}.0f\}] unless data entity Steve active_effects[0]")
+        }
+    }
+}
+
+// The consumable's probability belongs to the whole group. A veto of its
+// first member must not discard its second, or replace the drink itself.
+fn consumables(rig: mut Rig, steve: usize, active: bool, trace: mut List<String>, source: String) {
+    let never = String("\{type:\"minecraft:apply_effects\",probability:0.0f,effects:[\{id:\"minecraft:resistance\",duration:80\}]\}")
+    let always = String("\{type:\"minecraft:apply_effects\",probability:1.0f,effects:[\{id:\"minecraft:slowness\",duration:120\},\{id:\"minecraft:fire_resistance\",duration:240,amplifier:1b\}]\}")
+    let component = "minecraft:consumable=\{consume_seconds:0.0f,animation:\"drink\",on_consume_effects:[{never},{always}]\}"
+    var seq = 11
+    for mixed in [false, true] {
+        rig.console("effect clear Steve")
+        rig.console("clear Steve")
+        let item = if mixed {
+            "minecraft:potion[{component},minecraft:potion_contents=\{potion:\"minecraft:swiftness\",custom_effects:[\{id:\"minecraft:speed\",duration:90\}]\}]"
+        } else {
+            "minecraft:stick[{component}]"
+        }
+        rig.console("item replace entity Steve weapon.mainhand with {item}")
+        rig.tick_n(2)
+        rig.clients[steve].play_bytes = some([])
+        seq += 1
+        send_use(mut rig, steve, seq, 0.0f32)
+        let recipe = if mixed { "minecraft:swiftness" } else { "custom" }
+        var expected = List<String>()
+        if mixed {
+            expected.push("{source} drink minecraft:swiftness minecraft:speed 3600 0")
+            expected.push("{source} drink minecraft:swiftness minecraft:speed 90 0")
+            received(rig, steve, SPEED, some(if active { (135, 2) } else { (3600, 0) }), if active { 1 } else { 6 })
+            check(mut rig, "if items entity Steve weapon.mainhand minecraft:glass_bottle unless entity @e[type=minecraft:item]")
+            if active {
+                check(mut rig, "if entity @a[name=Steve,nbt=\{active_effects:[\{id:\"minecraft:speed\",amplifier:2b,ambient:1b,show_particles:0b,show_icon:0b\}]\}]")
+            }
+        } else {
+            received(rig, steve, SPEED, none)
+            check(mut rig, "unless items entity Steve weapon.mainhand * unless entity @e[type=minecraft:item]")
+        }
+        expected.push("{source} consume {recipe} minecraft:slowness 120 0")
+        expected.push("{source} consume {recipe} minecraft:fire_resistance 240 1")
+        watch(mut rig, active, mut trace, expected)
+        received(rig, steve, RESISTANCE, none)
+        received(rig, steve, SLOWNESS, if active { none } else { some((120, 0)) })
+        received(rig, steve, FIRE_RESISTANCE, some(if active { (215, 3) } else { (240, 1) }), if active { 2 } else { 6 })
+    }
+
+    stew_and_omen(mut rig, steve, active, mut trace, source)
+
+    // A totem uses the same effect loop, but its trigger is death protection.
+    rig.console("effect clear Steve")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve weapon.offhand with minecraft:totem_of_undying")
+    rig.console("damage Steve 100 minecraft:generic")
+    rig.tick()
+    check(mut rig, "unless items entity Steve weapon.offhand minecraft:totem_of_undying if entity @a[name=Steve,nbt=\{active_effects:[\{id:\"minecraft:regeneration\"\},\{id:\"minecraft:fire_resistance\"\}]\}]")
+    watch(mut rig, active, mut trace, [])
+}
+
+fn removal_packets(rig: Rig, slot: usize, expected: List<i32>) {
+    let packets = rig.clients[slot].play_bytes.copy()!
+    var got = List<i32>()
+    for (pid, bytes) in packets {
+        if pid != ClientboundRemoveMobEffect.id(State.Play) { continue }
+        var reader = Reader.new(bytes.copy())
+        let update = ClientboundRemoveMobEffect.read(mut reader)!
+        if update.entity_id == rig.clients[slot].id { got.push(update.effect) }
+    }
+    assert(got == expected, "effect removals on {slot}: {got}, expected {expected}")
+}
+
+fn removals(rig: mut Rig, steve: usize, alex: usize, active: bool, trace: mut List<String>) {
+    rig.console("effect clear @a")
+    rig.console("clear Steve")
+    rig.tick_n(3)
+    watch(mut rig, active, mut trace, [])
+
+    // A stronger effect expires first. Promotion updates the client and
+    // keeps the effect present. Only expiry of the last layer removes it.
+    rig.console("effect give Steve minecraft:haste 4 1 true")
+    rig.console("effect give Steve minecraft:haste 1 2 true")
+    rig.tick_n(3)
+    check(mut rig, "if entity @a[name=Steve,nbt=\{active_effects:[\{id:\"minecraft:haste\",amplifier:2b,hidden_effect:\{amplifier:1b\}\}]\}]")
+    rig.clients[steve].play_bytes = some([])
+    rig.tick_n(22)
+    check(mut rig, "if entity @a[name=Steve,nbt=\{active_effects:[\{id:\"minecraft:haste\",amplifier:1b\}]\}]")
+    removal_packets(rig, steve, [])
+    watch(mut rig, active, mut trace, [])
+    rig.tick_n(60)
+    check(mut rig, "unless data entity Steve active_effects[0]")
+    removal_packets(rig, steve, [HASTE])
+    watch(mut rig, active, mut trace, ["removed Steve minecraft:haste"])
+
+    // The same type on a second player survives a targeted clear.
+    rig.console("effect give Steve minecraft:jump_boost 60")
+    rig.console("effect give Alex minecraft:jump_boost 60")
+    rig.console("effect give Steve minecraft:water_breathing 60")
+    rig.tick_n(3)
+    rig.clients[steve].play_bytes = some([])
+    rig.clients[alex].play_bytes = some([])
+    rig.console("effect clear Alex minecraft:jump_boost")
+    rig.tick_n(3)
+    check(mut rig, "unless data entity Alex active_effects[0] if entity @a[name=Steve,nbt=\{active_effects:[\{id:\"minecraft:jump_boost\"\},\{id:\"minecraft:water_breathing\"\}]\}]")
+    removal_packets(rig, alex, [JUMP_BOOST])
+    removal_packets(rig, steve, [])
+    watch(mut rig, active, mut trace, ["removed Alex minecraft:jump_boost"])
+    rig.console("effect clear Alex minecraft:jump_boost")
+    rig.tick_n(3)
+    removal_packets(rig, alex, [JUMP_BOOST])
+    watch(mut rig, active, mut trace, [])
+
+    // Reapplying the same type in the same command phase still reports the
+    // earlier removal. A timer can tell it should keep the replacement.
+    rig.console("effect give Alex minecraft:haste 60")
+    rig.tick_n(2)
+    rig.console("effect clear Alex minecraft:haste")
+    rig.console("effect give Alex minecraft:haste 60")
+    rig.tick_n(3)
+    check(mut rig, "if entity @a[name=Alex,nbt=\{active_effects:[\{id:\"minecraft:haste\"\}]\}]")
+    watch(mut rig, active, mut trace, ["removed Alex minecraft:haste restored"])
+
+    // A milk bucket clears both effects when use completes, never on START.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:milk_bucket")
+    rig.tick_n(2)
+    send_use(mut rig, steve, 18, 0.0f32)
+    removal_packets(rig, steve, [])
+    watch(mut rig, active, mut trace, [])
+    rig.tick_n(36)
+    check(mut rig, "unless data entity Steve active_effects[0] if items entity Steve weapon.mainhand minecraft:bucket")
+    removal_packets(rig, steve, [JUMP_BOOST, WATER_BREATHING])
+    watch(mut rig, active, mut trace, ["removed Steve minecraft:jump_boost", "removed Steve minecraft:water_breathing"])
+    rig.tick_n(3)
+    removal_packets(rig, steve, [JUMP_BOOST, WATER_BREATHING])
+    watch(mut rig, active, mut trace, [])
+}
+
+fn isolated_effects(rig: mut Rig, steve: usize, alex: usize, active: bool, trace: mut List<String>) {
+    rig.clients[alex].listening = true
+    rig.console("kill @e[tag=recipient]")
+    rig.console("effect clear @a")
+    rig.console("clear @a")
+    rig.console("gamemode survival @a")
+    rig.tick_n(2)
+    watch(mut rig, active, mut trace, ["removed Alex minecraft:haste"])
+
+    // 1. Mid-consume non-effect_apply event (chorus fruit player_teleport) must not
+    // steal deferred player/inventory writes from potion_contents before consume finishes.
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    let drink = String("potion[minecraft:potion_contents=\{custom_effects:[\{id:\"minecraft:luck\",duration:100\}]\},minecraft:consumable=\{consume_seconds:0.0f,animation:\"drink\",on_consume_effects:[\{type:\"minecraft:teleport_randomly\",diameter:4.0f\},\{type:\"minecraft:apply_effects\",probability:1.0f,effects:[\{id:\"minecraft:unluck\",duration:100\}]\}]\}]")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:{drink}")
+    rig.tick_n(2)
+    send_use(mut rig, steve, 19, 0.0f32)
+    rig.tick_n(2)
+    watch(mut rig, active, mut trace, [
+        "drink luck queued",
+        "teleported Steve",
+        "consume unluck clean",
+    ])
+    if active {
+        check(mut rig, "if entity @a[name=Steve,gamemode=adventure]")
+        check(mut rig, "if items entity Steve weapon.mainhand minecraft:emerald")
+        check(mut rig, "if items entity Steve hotbar.5 minecraft:emerald")
+    } else {
+        check(mut rig, "if entity @a[name=Steve,gamemode=survival]")
+        check(mut rig, "if items entity Steve weapon.mainhand minecraft:glass_bottle")
+        check(mut rig, "unless items entity Steve hotbar.5 minecraft:emerald")
+    }
+
+    // 2. Lethal instant_damage in a multi-recipient splash keeps deferred writes
+    // isolated across all remaining effects and recipients, then flushes once done.
+    rig.console("effect clear @a")
+    rig.console("clear @a")
+    rig.console("gamemode survival @a")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.console("tp Alex 1.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.console("effect give Steve minecraft:instant_health 1 4")
+    rig.tick_n(2)
+    rig.console("damage Steve 18 minecraft:generic")
+    rig.tick_n(2)
+    check(mut rig, "if entity @a[name=Steve,nbt=\{Health:2.0f\}]")
+    let stack = String("splash_potion[minecraft:potion_contents=\{custom_effects:[\{id:\"minecraft:instant_damage\",amplifier:1b,duration:1\},\{id:\"minecraft:luck\",duration:200\}]\}]")
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:{stack}")
+    rig.tick_n(2)
+    send_use(mut rig, alex, 20, 90.0f32)
+    rig.tick_n(12)
+    watch(mut rig, active, mut trace, [
+        "lethal splash Steve",
+        "splash Steve minecraft:luck",
+        "splash Alex minecraft:instant_damage",
+        "splash Alex minecraft:luck",
+    ])
+    if active {
+        check(mut rig, "if entity @a[name=Alex,gamemode=adventure]")
+        check(mut rig, "if items entity Alex hotbar.5 minecraft:emerald")
+        check(mut rig, "if entity @a[name=Alex,nbt=\{active_effects:[\{id:\"minecraft:luck\"\}]\}]")
+    } else {
+        check(mut rig, "if entity @a[name=Alex,gamemode=survival]")
+        check(mut rig, "unless items entity Alex hotbar.5 minecraft:emerald")
+    }
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+}
+
+fn scene(rig: mut Rig, active: bool) -> List<String> {
+    let start = rig.game_time() + 40
+    let steve = rig.join("Steve", some(start))
+    let alex = rig.join("Alex", some(start + 40))
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("difficulty normal")
+    rig.console("gamemode survival @a")
+    rig.console("tp Alex 12.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick_n(4)
+    rig.clients[steve].listening = true
+    let source = GameProfile.offline(String("Steve")).id.to_string()
+    var trace = List<String>()
+    drinks(mut rig, steve, active, mut trace, source)
+    thrown(mut rig, steve, alex, active, mut trace, source)
+    arrows(mut rig, alex, active, mut trace, source)
+    consumables(mut rig, steve, active, mut trace, source)
+    removals(mut rig, steve, alex, active, mut trace)
+    isolated_effects(mut rig, steve, alex, active, mut trace)
+    return trace
+}
+
+fn exercise(dir: String, active: bool, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["vials"], wasm: some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 500
+    if not active { settings.quarantined = ["vials"] }
+    let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    assert(host.listens(EVENT_EFFECT_APPLY) == active and host.listens(EVENT_ITEM_CONSUMED) == active)
+    assert(host.listens(EVENT_PLAYER_EFFECT_REMOVED) == active)
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
+    var server = open_server_on(vanilla, link, "{dir}/world-{active}-{replay}-{workers}", true, not replay)
+    server.install_plugins(host)
+    server.reseed_levels(0, 1685)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        let driver = mut server.driver.value else panic("missing replay driver")
+        let got = notices(mut driver.host)
+        assert(got.len() == 50 and got.join("\n") == read_text("{dir}/events")!!, "potion replay changed {got}")
+        driver.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let trace = scene(mut rig, active)
+    assert(trace.len() == (if active { 50usize } else { 0usize }), "potion events {trace}")
+    stopped(mut rig)
+    if active {
+        write_text("{dir}/events", trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write("{dir}/inputs", rig.server.take_log())!
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_POTIONS_CONTROL") {
+        exercise(dir, false, false)
+        return
+    }
+    if let dir = variable("CALCITE_POTIONS_RECORD") {
+        exercise(dir, true, false)
+        return
+    }
+    if let dir = variable("CALCITE_POTIONS_REPLAY") {
+        exercise(dir, true, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_POTIONS_FIXTURES")
+    let publish = "CALCITE_BUILD_POTIONS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["vials"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "vials", String(VIALS), "\"events\", \"player_admin\", \"world_write\"", runtime == "wasm", "1.6"))
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_potions", "CALCITE_POTIONS_CONTROL", dir.copy(), true)
+            run_child("plugin_potions", "CALCITE_POTIONS_RECORD", dir.copy(), true)
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_potions", "CALCITE_POTIONS_REPLAY", dir.copy(), workers, true)
+            }
+            remove_dir_all(dir)!
+            println("{runtime} potion doses and control, 1 and 4 worker replay passed")
+        }
+    }
+    println("ok")
+}

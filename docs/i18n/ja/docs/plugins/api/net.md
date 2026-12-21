@@ -496,3 +496,17 @@ int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, ui
 | `mapping` | `bytes` | リトルエンディアン `u32` ペア: サーバーID（`block` はブロック状態ID）、続けてクライアント側フォールバックID。 |
 
 成功時は 0 を返します。
+
+## custom_payload_channel
+
+現在のカスタムペイロードのチャンネルを特定します。数値のターゲットとペイロードのバイト列は変わりません。このプラグインが所有するチャンネルのネットワーク `message` コールバック以外では、構成タスクの実行中も含めて `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 240 | 1.6 | net | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. 名前空間を含む完全なチャンネル ID。

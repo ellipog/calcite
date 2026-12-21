@@ -1,0 +1,110 @@
+module test.cal_2560
+
+// CAL-2560: a split level's natural spawning keeps its mob terrain from tick to tick where what
+// it holds didn't change. A trial spawner leading with the values it already holds, to the bit and
+// in their order, marks nothing, and a chunk whose holder's level alone moves has only whether
+// it's full and whether its biomes are read found again. With the level's check on, each terrain,
+// made or kept, is compared with the level's, its block entities to the bit and in their order,
+// which panics where any of it is stale. Idle trial spawners mark nothing; spawners that wake for
+// a player, spawn, lose their mobs and cool down mark their chunks; a player moving a chunk over
+// and back, and a chunk forceloaded and let go, move holders' levels. The same is run on 1 worker
+// and on 4, which must go the same way.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// A trial spawner at x, y, z that spawns pigs, two in all, one at a time.
+fn spawner(x: i32, y: i32, z: i32) -> String {
+    return "setblock {x} {y} {z} minecraft:trial_spawner\{normal_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:pig\"\}\},weight:1\}],total_mobs:2.0f,simultaneous_mobs:1.0f,ticks_between_spawn:20\}\}"
+}
+
+// How far the overworld's mob terrain revision moves over `n` ticks.
+fn marks_over(rig: mut Rig, n: i32) -> u64 {
+    let from = rig.server.mob_terrain_revision(0)
+    rig.tick_n(n)
+    return rig.server.mob_terrain_revision(0) - from
+}
+
+// Runs the changes with the level split, and gives what came of them, to compare between worker
+// counts.
+fn split_spawning(rig: mut Rig, east: usize) -> String {
+    rig.console(String("time set noon"))
+    // Creative players wake no trial spawner.
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    rig.server.check_mob_terrain(true)
+    rig.console(String("summon pig 1 -60 1 \{Tags:[\"west\"]\}"))
+    rig.console(String("summon pig 1025 -60 1 \{Tags:[\"east\"]\}"))
+    rig.console(spawner(6, -60, 6))
+    rig.console(spawner(1030, -60, 6))
+    let placed = marks_over(mut rig, 5)
+    check(placed > 0, "placing the spawners marked nothing")
+
+    // Idle: each tick each spawner leads with what it holds, which marks nothing.
+    let idle = marks_over(mut rig, 20)
+    check(idle <= 4, "idle trial spawners marked the terrain {idle} times in 20 ticks")
+
+    // Woken: the spawners spawn their pigs, lose them and cool down, which marks their chunks.
+    rig.console(String("gamemode survival West"))
+    rig.console(String("gamemode survival East"))
+    var woken = marks_over(mut rig, 60)
+    for _ in 0..2 {
+        rig.console(String("kill @e[type=pig,tag=!west,tag=!east]"))
+        woken += marks_over(mut rig, 50)
+    }
+    check(woken >= 8, "woken trial spawners marked the terrain {woken} times in 160 ticks")
+
+    // Holders' levels: a player moving a chunk over and back, and a chunk forceloaded and let go.
+    for _ in 0..2 {
+        rig.console(String("tp East 1040 -60 0"))
+        rig.accept_pending(east)
+        rig.tick_n(5)
+        rig.console(String("tp East 1024 -60 0"))
+        rig.accept_pending(east)
+        rig.tick_n(5)
+    }
+    rig.console(String("forceload add 1100 0"))
+    rig.tick_n(10)
+    rig.console(String("forceload remove 1100 0"))
+    rig.tick_n(10)
+    check(rig.server.live_actor_count() > 1, "the level ran as {rig.server.live_actor_count()} actors")
+
+    var lines = List<String>()
+    for q in ["data get block 6 -60 6", "data get block 1030 -60 6", "execute if block 6 -60 6 minecraft:trial_spawner[trial_spawner_state=cooldown]", "execute if block 1030 -60 6 minecraft:trial_spawner[trial_spawner_state=cooldown]", "data get entity @e[tag=west,limit=1] Pos", "data get entity @e[tag=east,limit=1] Pos"] {
+        lines.push(answer(mut rig, String(q)).trim().copy())
+    }
+    return lines.join("\n")
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    var outs = List<String>()
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        // Spawning on and the level split, so natural spawning keeps its terrain from tick to
+        // tick.
+        let (made, _) = one_player(v, rsa, "cal2560-{threads}", "West", false, some(100))
+        var rig = made
+        let east = rig.join("East", some(200))
+        rig.server.enable_live_actors()
+        outs.push(split_spawning(mut rig, east))
+    }
+    set_workers(original)
+    if outs[0] != outs[1] {
+        panic("1 worker and 4 went other ways:\n{outs[0]}\n----\n{outs[1]}")
+    }
+    println(outs[0])
+    println("ok")
+}

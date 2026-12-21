@@ -80,6 +80,12 @@ pub fn tick_cutoff_ns(period: u64, remaining: u64) -> u64 {
     return unsafe { cx_clock_ns() } + remaining.saturating_sub(reserve)
 }
 
+/// Whether the clock a `sense` call's stop time running ahead is read on, `Guard.ahead_until_ns`,
+/// has reached `ns`: never for 0, which stops it by its fuel alone (CAL-1801).
+pub fn clock_past(ns: u64) -> bool {
+    return ns != 0 and unsafe { cx_clock_ns() } >= ns
+}
+
 /// The wall time past which a call on a budget of `limit_ns` is over, however little of the
 /// thread's CPU it took: `BACKSTOP_BUDGETS` budgets, and no less than `BACKSTOP_MIN_NS`. It holds
 /// up a plugin that waits without working, on a sleep, a lock or I/O, which the CPU clock doesn't
@@ -663,6 +669,9 @@ pub struct Guard {
     // group's wall time (CAL-1967).
     tick_spent_ns: u64 = 0
     tick_cutoff_ns: u64 = 0
+    // The clock reading at which a library's call running ahead on a worker stops at its next host
+    // call, 0 for its fuel alone (CAL-1801).
+    ahead_stop_ns: u64 = 0
     // What its calls on `Budget.Outbound` were charged in this tick, and their own wall time, which
     // the backstop holds to (CAL-2072).
     outbound_spent_ns: u64 = 0
@@ -728,6 +737,9 @@ pub struct Clocked {
     /// (1 for first import entry, 2 for its exit, then 3 and 4 for the next import, etc.).
     /// -1 when no stop position was recorded.
     pub fuel: i64 = -1
+    /// Whether its turn took what it came to running ahead on a worker in place of running it,
+    /// which a replay's turn does where the recording's did, and only there (CAL-2551).
+    pub lane: bool = false
 }
 
 /// Heap.new panics on slot exhaustion or reservation failure. Isolate only the allocation
@@ -1195,6 +1207,43 @@ impl Guard {
         self.worker = true
     }
 
+    /// Makes it the guard of `sense` calls running ahead on a worker (CAL-1801), whose faults
+    /// count for nothing and report nowhere: a call that faults there runs again in its turn,
+    /// which settles it.
+    pub fn ahead(mut self) {
+        self.query = true
+        self.defer_report = true
+    }
+
+    /// Whether its next call may take what a worker ran ahead for it (CAL-1801): none of a test's
+    /// stops is set, whose call has to run to be stopped.
+    pub fn takes_ahead(self) -> bool {
+        return self.native_poll_stop_for_test == 0 and self.native_entry_stop_for_test < 0
+    }
+
+    /// Has a library's next calls, running ahead on a worker, stop at their next host call once
+    /// the clock reads `ns`, 0 for their fuel alone (CAL-1801).
+    pub fn stop_ahead_at(mut self, ns: u64) {
+        self.ahead_stop_ns = ns
+    }
+
+    /// The clock reading at which a call on `budget` that runs ahead of its turn on a worker is
+    /// to stop at its next host call (CAL-1801), as its clock would stop it in its turn: once the
+    /// time it has left there, or its backstop's, has gone by, or the tick's cutoff has come. 0
+    /// on a set clock, where its fuel alone stops it, as in its turn; none where it has no time
+    /// left, and its turn wouldn't run it.
+    pub fn ahead_until_ns(self, budget: Budget) -> u64? {
+        if self.disabled { return none }
+        if self.call_clock.is_set() { return some(0) }
+        let room = self.left_ns(budget).min(self.backstop_left_ns(budget))
+        if room == 0 { return none }
+        let now = unsafe { cx_clock_ns() }
+        let cutoff = self.call_cutoff_ns(budget)
+        if cutoff != 0 and cutoff <= now { return none }
+        let until = now.saturating_add(room)
+        return some(if cutoff != 0 and cutoff < until { cutoff } else { until })
+    }
+
     /// The guard for plugin `id`, with `budgets`, disabled after `limit` faults within `seconds`.
     pub fn new(id: own String, budgets: Budgets, limit: i32, seconds: i32, native: bool = true) -> Guard? {
         var heap: Heap? = none
@@ -1459,6 +1508,12 @@ impl Guard {
         if self.last_clock.fault == CLOCK_EPOCH or self.last_clock.fault == CLOCK_CUTOFF { self.last_clock.fuel = position }
     }
 
+    /// Notes that the last call, as it settled, took what it came to running ahead on a worker
+    /// (CAL-2551).
+    pub fn mark_lane(mut self) {
+        self.last_clock.lane = true
+    }
+
     /// What the clock decided of the last call, or forced, as `take_clock` gives it, left for it.
     pub fn clock(self) -> Clocked {
         return self.last_clock
@@ -1590,7 +1645,11 @@ impl Guard {
                     entry = recorded.fuel
                 }
             }
-            if entry > 0 { arm_native_deadline(state, NativeDeadline { replay_entry: entry }) }
+            if entry > 0 {
+                arm_native_deadline(state, NativeDeadline { replay_entry: entry })
+            } else if self.ahead_stop_ns != 0 {
+                arm_native_deadline(state, NativeDeadline { until_ns: self.ahead_stop_ns })
+            }
         }
         var position: [u64; 2] = [self.native_poll_stop_for_test, 0]
         if let recorded = self.forced {

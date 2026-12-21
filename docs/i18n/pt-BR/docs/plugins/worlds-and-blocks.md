@@ -87,6 +87,58 @@ Os handlers de `tick_end` formam um passo separado após o processamento dos mun
 
 Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas dela: `block_get` logo depois de `block_set` dá o estado antigo. O host não consegue mostrar uma escrita antes de defini-la, porque o que o `setBlock` deixa pode ser diferente do estado pedido. Areia definida no ar cai, uma tocha sem nada embaixo se solta, e o `onPlace` de um bloco pode mudá-lo. Definir os blocos só depois que a chamada dá certo também faz uma chamada que falha no meio deixar o mundo como estava.
 
+## Restaurar mudanças {#restoring-changes}
+
+A API 1.5 adiciona `world_restore(world, plan)`, que desfaz um grupo de mudanças relacionadas, como um baú quebrado, os itens que ele derrubou e o que os jogadores pegaram deles. Ela só muda essas coisas se os blocos, os itens e os slots ainda tiverem o que o plano espera. Caso contrário, informa um conflito e não muda nada.
+
+A chamada exige `world_write` e `action_audit`, que o operador concede em `plugins/capabilities.toml`, e um handler de `"world_restore_result"`, o único lugar onde o resultado chega. Faça a chamada a partir de uma chamada de região, como um comando ou uma tarefa. Os handlers dos [eventos de registro de ações](events.md#blocks-items-and-inventories) não podem fazê-la, então guarde os registros deles com `data_write` e monte o plano a partir deles depois.
+
+O plano é um composto NBT:
+
+| Chave | Contém |
+| --- | --- |
+| `key` | Um Long opcional, devolvido no resultado. |
+| `flags` | Flags `BlockUpdate` opcionais para os blocos, um Int. Precisam incluir `BLOCK_UPDATE_SUPPRESS_DROPS` e `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`, então um contêiner que o plano substitui não derruba nada. O padrão adiciona `BLOCK_UPDATE_NEIGHBORS \| BLOCK_UPDATE_CLIENTS`. |
+| `blocks` | Os blocos a definir. Cada um tem `pos` (três inteiros), `expect` (o estado que precisa estar lá, como o `after` de um registro de quebra o escreve), `state` (o estado a definir, como o `before` dele o escreve), um `expect_entity` opcional (a entidade de bloco que precisa estar lá; sem ele, nenhuma) e um `entity` opcional (os dados da nova entidade de bloco, no lugar dos que ela tinha, então um contêiner fica só com os `Items` que ele dá; um `minecraft:vault` mantém o `server_data` dele se este não trouxer um). Sem `entity`, a entidade de bloco fica como definir o bloco a deixa. |
+| `items` | Itens derrubados a recolher. Cada um tem `uuid` (a string UUID da entidade de item, como `spills` e os registros de coleta a dão), `expect` (a pilha que ele precisa ter, quantidade incluída) e um `take` opcional (quantos, de 1 até a quantidade da pilha; o padrão é todos). |
+| `slots` | Slots de jogador a definir. Cada um tem `player` (uma string UUID), `slot` (um slot de menu de 9 a 45, numerado como os registros de coleta numeram), um `expect` opcional (a pilha que precisa estar lá; omita para um slot vazio) e um `set` opcional (a pilha a colocar; omita para esvaziá-lo). |
+
+Um plano nomeia no máximo 4.096 entradas, e nenhuma duas vezes. O host confere o plano quando a chamada é feita:
+
+* `bad_argument` para um plano vazio ou malformado, um estado que não pode ser interpretado, uma pilha que não é uma pilha, um `take` fora do intervalo, um slot cujo `set` é o seu `expect` ou `flags` sem `BLOCK_UPDATE_SUPPRESS_DROPS` e `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`. Também para um `entity` cujos `Items` não são cada um uma pilha com um `Slot` próprio e quantidade de 1 ou mais, ou que se encheria sozinho: um com `LootTable` ou `ejecting_loot_table`, ou com um componente `container` ou `container_loot`, com ou sem `minecraft:`.
+* `conflict` para um plano que deixaria mais de algum item do que encontra. Para cada tipo de item (o ID e os componentes dele), o que as tags `entity` do plano têm acima do `expect_entity` delas, mais o que as pilhas `set` têm acima do `expect` delas, não pode passar do que os `items` recolhem. Um `entity` tem as pilhas dos seus `Items`, `Book`, `RecordItem` e `item`, e as do `server_data.items_to_eject` de um `minecraft:vault`; um bloco sem ele não conta, nem o `server_data` de um `expect_entity` quando o `entity` não traz um, porque o `minecraft:vault` o mantém. Os blocos em si não contam, nem aquilo de que são feitos, como os `sherds` de um vaso decorado, nem itens dentro de outros itens, como o conteúdo de uma caixa de shulker. Então recolha também o item que o próprio contêiner quebrado derruba, além do conteúdo dele. A verificação impede que desfazer copie itens; ela não limita o que `world_write` pode criar de outras formas.
+* `out_of_region` para um bloco fora da região que chama, e `wrong_phase` e `stale_handle` onde `block_set` os daria. Os itens podem estar em qualquer lugar do mundo, e os slots podem ser de qualquer jogador online. Um plugin sem assinatura de `"world_restore_result"`, ou uma chamada que não pode fazê-la, também recebe `wrong_phase`.
+* `budget_exceeded` para um plano com mais de 4.096 entradas ou 1 MiB, ou quando 256 restaurações já estão esperando.
+
+O plano roda quando o próximo tick começa, no máximo 16 por tick na ordem em que foram feitos, e no máximo 256 esperam somando todos os plugins, contando os que rodam neste tick e os resultados ainda não entregues. Então o servidor compara cada entrada com o mundo:
+
+* Um bloco entra em conflito se o chunk dele não está totalmente carregado (`unloaded`), se o estado ou a entidade de bloco dele não são o que o plano espera (`changed`), ou se ele tem um `entity` e o `state` dele não tem uma entidade de bloco que o receba (`no_block_entity`).
+* Um item entra em conflito se não há nenhum item derrubado com o UUID dele naquele mundo (`missing`), ou se a pilha dele não é `expect` (`changed`). Um item que se juntou a outro, entrou em um funil ou sumiu está faltando.
+* Um slot entra em conflito se o jogador dele não está online (`offline`), ou se o slot não tem `expect` (`changed`).
+
+Se algo entra em conflito, o servidor não muda nada. Caso contrário, ele recolhe os itens, define os slots e depois define os blocos em ordem, cada um com o `entity` dele. Só quando todos estão definidos, e se os `flags` têm `BLOCK_UPDATE_NEIGHBORS`, os vizinhos deles são avisados, na mesma ordem, para que a saída de um bloco não quebre outro que o plano define, como a base de um pistão depois da cabeça. As atualizações de forma ainda acontecem quando cada bloco é definido, então um plano que remove um bloco e o que está apoiado nele deve listar primeiro o que está apoiado. Nos dois casos, cada handler de `"world_restore_result"` do plugin recebe um `record` uma vez, um tick depois o handler para o qual o orçamento do plugin não tinha mais tempo, com:
+
+| Chave | Contém |
+| --- | --- |
+| `schema` | Int 1. |
+| `key` | O `key` do plano, se ele tinha um. |
+| `tick`, `time` | O tick do servidor e o horário Unix em milissegundos. |
+| `world` | O ID da dimensão. Omitido se o mundo foi descarregado. |
+| `outcome` | `"applied"` ou `"conflict"`. |
+| `conflicts` | Um composto por conflito: `kind` (`"block"`, `"item"`, `"slot"` ou `"world"`), `index` (a posição dele na lista do plano), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"` ou `"no_block_entity"`) e, para `changed`, `found`: o estado como texto, ou a entidade de bloco, a pilha ou o slot encontrados, um composto vazio se não havia nada. Vazio quando aplicado. |
+| `op` | Quando aplicado, o número de ação local da sessão, do mesmo contador que o `op` dos registros. |
+| `failed` | Quando aplicado, um composto por entrada que não teve efeito, com `kind`, `index` e `reason` `"failed"`: um item cuja quantidade não pôde ser definida, ou um bloco que não era o `state` dele depois que todos foram definidos, como uma TNT acesa ao ser colocada, ou cujo `entity` não carregou ou perdeu uma pilha que dava, como uma num slot que o contêiner não tem. Ausente quando todas as entradas tiveram efeito. |
+| `trimmed` | Byte 1 quando o registro passaria do limite de 1 MiB dos eventos, então o `found` de cada conflito fica de fora. |
+
+```calx
+@on("world_restore_result")
+pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.Compound(record) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.String(outcome) = record["outcome"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "restore {outcome}")
+}
+```
+
 ## Chunks {#chunks}
 
 | Chamada | Faz | Falha com |
@@ -99,5 +151,9 @@ Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas
 `player_play_sound` e `player_particles` enviam só ao jogador escolhido, sem verificar a distância no servidor. As duas funções de partículas só aceitam tipos sem opções.
 
 As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador retornado por `chunk_at` pode ser guardado entre chamadas. O de um evento de chunk só é válido durante o callback. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.
+
+## Espelhar e girar uma seleção
+
+Use `blocks_transform` para espelhar um volume de estados de bloco e depois girá-lo. Confira o buffer resultante antes de gravá-lo no mundo. Trate os dados das entidades de bloco separadamente.
 
 Referência (em inglês): [world](../../../../../docs/plugins/api/world.md), [block](../../../../../docs/plugins/api/block.md).

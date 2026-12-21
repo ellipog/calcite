@@ -123,4 +123,8 @@ ABI 1.1 中，`player_send_title` 依次发送显示时长（以刻为单位）�
 
 具备 `virtual` 能力时，`player_open_book` 可打开以 NBT 物品形式提供的成书，不改变玩家物品栏。客户端不会发送翻页或关闭通知。若需要玩家确认操作，请使用[对话框](virtual-objects.md)。
 
+## 临时皮肤
+
+用 `player_skin` 读取上次快照中可见的皮肤纹理，用 `player_set_skin` 临时更换外观。玩家本人可能要等到重生或切换维度后才能看到变化。`player_reset_skin` 只会移除当前插件设置的纹理层。
+
 参考文档（英文）：[player](../../../../../docs/plugins/api/player.md)。

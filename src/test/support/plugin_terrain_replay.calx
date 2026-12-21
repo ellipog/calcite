@@ -6,10 +6,11 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar}
-import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, WORLDGEN_STAGE_TERRAIN, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, STATUS_CONFLICT, STATUS_IO_ERROR, StageInfo, WORLDGEN_STAGE_TERRAIN, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
 import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.registries.{entry_handle}
 import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.wire.{Writer}
@@ -815,6 +816,76 @@ fn worker_cache_store_pressure(world: World, dir: String, builds: Builds, wasm: 
     worker_cache.end(false)
     occupied.clear()
     host.shutdown()
+}
+
+// Takes every std.plugin heap slot still free into `held`.
+fn hold_every_slot(held: mut List<Heap>) {
+    while memory().1 < 1024 { held.push(Heap.new(1048576)) }
+}
+
+// With every std.plugin heap slot held, failed terrain is tried again at once only where no live
+// stage of its chain takes a slot (CAL-2565). The WASM pass-through provider's module doesn't
+// register, so its stores take none, and its chain doesn't wait. The WASM worker-cache provider's
+// does, so its chain waits till a slot is free. The native worker-cache provider's scratch heap
+// takes one, so a chain with it beside the WASM pass-through provider waits too, till a fault
+// disables it and leaves the pass-through provider alone.
+fn terrain_capacity(world: World, dir: String, builds: Builds, wasm: String) {
+    // Only Linux reserves the heap slots without committing a MiB per heap.
+    if os() != "linux" { return }
+    var held = List<Heap>()
+
+    var plain = wasm_host(world, "{dir}/capacity-plain", builds, wasm.copy(), "ridge_pass_through", false, true)
+    let open = plain.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+    hold_every_slot(mut held)
+    assert(open.value.capacity(), "a chain whose WASM stage doesn't register waits for a heap slot")
+    held.clear()
+    plain.shutdown()
+
+    var registers = wasm_host(world, "{dir}/capacity-registers", builds, wasm.copy(), "ridge_worker_cache", false, true)
+    let waits = registers.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+    hold_every_slot(mut held)
+    assert(not waits.value.capacity(), "a chain whose WASM stage registers has capacity with every heap slot held")
+    _ = held.pop()
+    assert(waits.value.capacity(), "a chain whose WASM stage registers has no capacity with a heap slot free")
+    held.clear()
+    registers.shutdown()
+
+    // The native worker-cache provider as "ridge", replacing the terrain stage, and the WASM
+    // pass-through provider as "valley", wrapping it.
+    let mixed = "{dir}/capacity-mixed"
+    plugins(mixed.copy(), [("ridge", String(WORKER_CACHE))])
+    copy("{wasm}/ridge_pass_through.wasm", "{mixed}/plugins/valley.wasm")!
+    write_text("{mixed}/plugins/valley.toml", "id = \"valley\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    var both = PluginHost.before_packs(Settings {
+        dir: "{mixed}/plugins", cache: builds.cache_at("{mixed}/cache"), reports: "{mixed}/reports", universe: mixed.copy(),
+        compile_source: true, trusted_source: ["ridge"], calx: builds.calx.copy(), live_terrain: true, fault_limit: 1,
+        wasm: some(WasmConfig { allow_download: true }),
+    })
+    both.bind_registries(world.regs)
+    let overworld = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    var tape = LiveInputs {}
+    both.publish_services(Snapshot { worlds: [(overworld, String("minecraft:overworld"))] }, mut tape)
+    if both.load_order.len() != 2 { panic("the native and WASM providers didn't both load: {both.take_notices()}") }
+    let native = both.find(String("ridge"))!
+    let chain = both.terrain_hook(0, 1, world.type_id, world.setup.seed, -64, 384)!
+    hold_every_slot(mut held)
+    assert(not chain.value.capacity(), "a chain with a native stage has capacity with every heap slot held")
+    held.clear()
+    // Its stage fails a call without the worker cache's input, which disables it at once.
+    let info = StageInfo {
+        world: overworld, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(world.type_id)).raw,
+        min_y: -64, height: 384, stage: WORLDGEN_STAGE_TERRAIN,
+    }
+    let claim = both.worldgen_provider(info)!
+    assert(usize(claim.index()) == native, "the native provider doesn't replace the terrain stage")
+    var chunk = Chunk.new(world.ctx.table, -64, 24, 0)
+    _ = both.worldgen_stage(some(claim), info, world.ctx.table, mut chunk)
+    assert(not both.plugins[native].enabled, "a failed call didn't disable the native provider")
+    assert(chain.value.claims_chunk_stage(WORLDGEN_STAGE_TERRAIN), "the WASM pass-through provider isn't live in the chain")
+    hold_every_slot(mut held)
+    assert(chain.value.capacity(), "a chain whose native stage is disabled waits for a heap slot for its WASM stage that doesn't register")
+    held.clear()
+    both.shutdown()
 }
 
 fn worker_cache_chunks(world: World, dir: String, builds: Builds, wasm: String?) -> Map<i64, Chunk> {
@@ -3063,6 +3134,7 @@ pub fn run_replay_stages_wasm() {
         let native_cache = worker_cache_chunks(make_world_only(), dir, builds, none)
         if let wasm = wasm_builds(dir, builds, stages) {
             worker_cache_store_pressure(make_world_only(), dir, builds, wasm)
+            terrain_capacity(make_world_only(), dir, builds, wasm)
             let wasm_cache = worker_cache_chunks(make_world_only(), dir, builds, some(wasm.copy()))
             for (pos, chunk) in native_cache { same(chunk, wasm_cache[pos], "native and WASM worker cache") }
             live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))

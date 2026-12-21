@@ -181,3 +181,60 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 | `view` | `i64` | Visningsnummeret som `inventory_track_virtual` returnerte. |
 
 Returnerer 0 når kallet lykkes.
+
+## inventory_set_virtual_title
+
+Angi en ny tittel ved redigering av en sporet virtuell kiste. Tittelen og plassene oppdateres samtidig uten å lukke visningen. Hvis en skriving mislykkes, forkastes hele endringen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Redigeringen som `inventory_edit_virtual` returnerte i dette kallet. |
+| `title` | `bytes` | Tittelen som en NBT-tekstkomponent. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_grant_sequence
+
+Les det siste bekreftede tildelingsnummeret for dette programtillegget og spilleren som sendte en regionkommando. Bekreft tildelingen i en senere kommando. En godtatt forespørsel er ikke en bekreftelse. Numrene gjelder bare i den aktive økten og serverprosessen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som sendte kommandoen. |
+
+Resultat: `i64`. Null før første tildeling, deretter siste bekreftede nummer.
+
+## player_grant_items
+
+Klargjør én samlet tildeling til avsenderens 36 plasser i hurtiglinjen og inventaret. For lite plass gir denied også i kreativ modus. Gjentatt eller hoppet over nummer eller en motstridende endring av en plass gir conflict. Ingenting slippes og utstyr endres ikke. Alt legges til etter en vellykket kommando og de øvrige endringene bare hvis økt, posisjon, valgt plass og innhold er uendret. Et feilsvar avbryter tildelingen. Sjekk player_grant_sequence senere.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som sendte kommandoen. |
+| `sequence` | `i64` | Neste nummer fra og med én. Bruk samme nummer ved nytt forsøk i samme økt. |
+| `items` | `bytes` | En navnløs NBT-liste med 1 til 36 gyldige stabler, opptil 262144 byte. Hver stabel må være innenfor sin grense. |
+
+Returnerer 0 når kallet lykkes.
