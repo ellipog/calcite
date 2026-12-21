@@ -1,0 +1,592 @@
+/// Checks the downloads of resource packs over real TCP on 127.0.0.1: through the game's port as
+/// server.network runs it, through the gate, and from `plugin-resource-pack-bind`'s listener. What
+/// a browser and an old client ask, what a hostile one sends, each limit, a pack taken back while
+/// it's downloaded, everything else that connects to the port left as it was, and a recording with
+/// a download in it replayed.
+module test.pack_downloads
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import plugin.loader.{PluginHost, Settings}
+import plugin.packs.{Pack, read_base}
+import plugin.resource_assets.{merge}
+import protocol.codec.{Codec}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.state.{State}
+import protocol.status.{ServerboundStatusRequest}
+import protocol.wire.{Packet, Wire, Writer, write_packet}
+import registry.registries.{Registries}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.pack_serving.{MAX_HEAD, MAX_HELD}
+import server.play.{World}
+import server.plugin_resource_pack.{Listener, settings as listener_settings}
+import server.proxy.{Proxy, offer_of}
+import server.status.{ServerStatus}
+import std.bytes.{find, hex}
+import std.fs.{make_dir_all, remove_dir_all, remove_file, temp_dir, write}
+import std.hash.{sha1}
+import std.http.{get as http_get}
+import std.net.{Conn, Event, Net}
+import std.path
+import std.thread.{Task}
+import std.time.{Instant}
+import std.uuid.{Uuid}
+
+const SECOND: u64 = 1000000000
+
+// A server with packs of its own, in a folder of its own, and the clients that connect to it from
+// another `Net`, all on this thread. Its clock is the test's.
+struct Rig {
+    dir: String
+    net: Net
+    other: Net
+    server: Network
+    port: u16
+    now: u64 = SECOND
+    clients: List<Client> = List<Client>()
+    // Clients that take nothing of what they're sent till `wake`. It's their `Net` that isn't polled,
+    // since one that is takes in all that comes.
+    still: Net
+    awake: bool = false
+}
+
+struct Client {
+    conn: Conn
+    got: List<u8> = List<u8>()
+    closed: bool = false
+    // Whether it's on the `Net` that's polled only once it's `awake`.
+    still: bool = false
+}
+
+fn network(link: own Link, dir: String) -> Network {
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    let login = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    let replays = link.replaying()
+    var s = Network.new(link, status, login, Language.empty(), Services.offline(), configuration, World.defaults())
+    s.install_plugins(PluginHost.before_packs(Settings { dir: path.join(dir.copy(), "plugins"), universe: dir.copy(), replays: replays }))
+    return s
+}
+
+fn a_folder() -> String {
+    let dir = path.join(temp_dir()!, "calcite-downloads-{Uuid.random().simple()}")
+    make_dir_all(path.join(dir.copy(), "plugins"))!
+    return dir
+}
+
+// `size` bytes that don't repeat, from `seed`.
+fn noise(size: usize, seed: u32) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(size)
+    var x = seed
+    for _ in 0..size {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+        out.push(u8.wrap(x >> 24))
+    }
+    return out
+}
+
+impl Rig {
+    fn new(recorded: bool = false) -> Rig {
+        let dir = a_folder()
+        let net = Net.new()!
+        let s = network(if recorded { Link.record(net) } else { Link.live(net) }, dir)
+        let port = s.listen("127.0.0.1", 0)!
+        return Rig { dir: dir, net: net, other: Net.new()!, server: s, port: port, still: Net.new()! }
+    }
+
+    // Publishes `bytes` as `name`, as a plugin's `resource_pack_publish` does at the cut.
+    fn publish(mut self, name: str, bytes: List<u8>) -> String {
+        let file = path.join(self.dir.copy(), "{name}.zip")
+        write(file.copy(), bytes)!
+        let hash = hex(sha1(bytes))
+        put(mut self.server, name, Pack { sha1: hash.copy(), size: u64(bytes.len()), file_name: "{name}.zip", file: file })
+        return hash
+    }
+
+    fn withdraw(mut self, name: str) {
+        if let d = mut self.server.driver.value {
+            for file in d.host.withdraw_pack_for_test("demo", name) { remove_file(file.copy())! }
+        }
+    }
+
+    fn connect(mut self) -> usize {
+        self.clients.push(Client { conn: self.other.connect("127.0.0.1", self.port)! })
+        return self.clients.len() - 1
+    }
+
+    fn send(self, at: usize, text: String) {
+        self.other.write(self.clients[at].conn, text.to_bytes())
+    }
+
+    fn ask(mut self, line: String) -> usize {
+        let at = self.connect()
+        self.send(at, "{line} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        return at
+    }
+
+    // A client that asks for a pack and takes the first `n` bytes, then no more till `wake`.
+    fn ask_and_stop(mut self, sha: String, n: usize) -> usize {
+        let conn = self.still.connect("127.0.0.1", self.port)!
+        self.still.write(conn, "GET /{sha}.zip HTTP/1.1\r\n\r\n".to_bytes())
+        self.clients.push(Client { conn: conn, still: true })
+        let at = self.clients.len() - 1
+        self.awake = true
+        if n > 0 { self.until(at, n) } else { self.step() }
+        self.awake = false
+        self.settle()
+        return at
+    }
+
+    // Has the clients on `net` take what has come to them.
+    fn take(mut self, net: Net, still: bool) {
+        var events = List<Event>()
+        // A poll gives a client at most 16 KiB, so it takes what's come in many.
+        for i in 0..256 {
+            net.poll(if i == 0 { 1 } else { 0 }, mut events)
+            if events.is_empty() { break }
+            for e in events {
+                for client in mut self.clients {
+                    if client.still != still { continue }
+                    if e == Event.Received(client.conn) { _ = net.read(client.conn, mut client.got) }
+                    if e == Event.Closed(client.conn) { client.closed = true }
+                }
+            }
+        }
+    }
+
+    fn step(mut self) {
+        var events = List<Event>()
+        self.other.flush()
+        self.net.poll(1, mut events)
+        for e in events { _ = self.server.handle(e, self.now) }
+        if let problem = self.server.serve_packs(self.now) { panic(problem) }
+        self.net.flush()
+        let other = self.other
+        self.take(other, false)
+        let still = self.still
+        if self.awake { self.take(still, true) }
+        self.now += 20000000
+    }
+
+    // Runs till `at`'s connection has closed, and gives what it got.
+    fn finish(mut self, at: usize) -> List<u8> {
+        let began = unsafe { Instant.now() }
+        while not self.clients[at].closed {
+            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "client {at} is still open, with {self.clients[at].got.len()} bytes")
+            self.step()
+        }
+        return self.clients[at].got.copy()
+    }
+
+    // Runs till `at` has got `n` bytes.
+    fn until(mut self, at: usize, n: usize) {
+        let began = unsafe { Instant.now() }
+        while self.clients[at].got.len() < n {
+            assert(unsafe { Instant.now() }.secs_since(began) < 20.0 and not self.clients[at].closed, "client {at} has {self.clients[at].got.len()} bytes")
+            self.step()
+        }
+    }
+
+    fn settle(mut self) {
+        for _ in 0..30 { self.step() }
+    }
+
+    fn end(own self) {
+        if let err(_) = remove_dir_all(self.dir.copy()) {}
+    }
+}
+
+fn put(server: mut Network, name: str, pack: own Pack) {
+    if let d = mut server.driver.value { d.host.publish_pack_for_test("demo", name, pack) }
+}
+
+// An answer's status and head, and its body.
+fn answer(got: List<u8>) -> (i32, String, List<u8>) {
+    let end = find(got, "\r\n\r\n".to_bytes()) else panic("no whole answer in {got.len()} bytes")
+    let head = String.from_utf8(got[..end].copy())!
+    return (i32.parse(head.split(" ")[1].copy())!, head, got[end + 4..].copy())
+}
+
+fn status_of(got: List<u8>) -> i32 {
+    let (status, _, _) = answer(got)
+    return status
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+@test
+fn a_pack_comes_through_the_games_port() {
+    var rig = Rig.new()
+    let bytes = noise(9000001, 7)
+    let sha = rig.publish("main", bytes)
+    let at = rig.ask("GET /{sha}.zip")
+    let (status, head, body) = answer(rig.finish(at))
+    assert(status == 200 and body == bytes, "{status}, {body.len()} bytes")
+    assert(head == "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 9000001\r\nContent-Disposition: attachment; filename=\"main.zip\"\r\nConnection: close", head)
+    // It's no player's connection while it runs, and none at all after.
+    rig.settle()
+    assert(rig.server.open() == 0 and rig.server.pack_downloads() == 0)
+
+    // Just the head, for a link's preview.
+    let asks = rig.ask("HEAD /{sha}.zip")
+    let (seen, same, nothing) = answer(rig.finish(asks))
+    assert(seen == 200 and same == head and nothing.is_empty())
+    // What a browser asks for besides, and what isn't there.
+    for target in [String("/favicon.ico"), String("/"), "/{"0".repeat(40)}.zip", String("/../main.zip")] {
+        let other = rig.ask("GET {target}")
+        let (missing, _, rest) = answer(rig.finish(other))
+        assert(missing == 404 and rest.is_empty(), target)
+    }
+
+    // A head that comes a byte at a time, and a second request after the first, which isn't read.
+    let slow = rig.connect()
+    let text = "GET /{sha}.zip HTTP/1.1\r\nHost: a\r\nX-Minecraft-Username: Alice\r\n\r\n"
+    for i in 0..text.len() {
+        rig.send(slow, text[i..i + 1].copy())
+        rig.step()
+    }
+    assert(answer(rig.finish(slow)).2 == bytes)
+    let twice = rig.connect()
+    rig.send(twice, "{text}{text}")
+    assert(answer(rig.finish(twice)).2 == bytes)
+    rig.end()
+}
+
+@test
+fn a_clients_own_http_reads_it() {
+    // Java's and a browser's clients differ in little from this one, which knows only HTTP.
+    var rig = Rig.new()
+    let bytes = noise(3000000, 9)
+    let sha = rig.publish("main", bytes)
+    let inbox = Receiver<List<u8>>()
+    let thread = unsafe { Thread.spawn(Getter { url: "http://127.0.0.1:{rig.port}/{sha}.zip", to: inbox.sender() }) }
+    var from = inbox
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.step()
+        if let got = from.next() {
+            assert(got == bytes, "{got.len()} bytes")
+            break
+        }
+        assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "no answer")
+    }
+    thread.join()
+    rig.end()
+}
+
+// A whole download, as Calx's own HTTP client gets it.
+fn fetch(url: String) -> (i32, List<u8>) {
+    var asked = http_get(url, [], 20000, 100000000)
+    let got = asked.wait()!
+    return (i32.wrap(got.status), got.body.copy())
+}
+
+struct Getter {
+    url: String
+    to: Sender<List<u8>>
+}
+
+impl Task for Getter {
+    fn run(own self) {
+        var to = self.to
+        let (_, body) = fetch(self.url)
+        to.send(body)
+    }
+}
+
+@test
+fn everything_else_on_the_port_is_as_before() {
+    // The same with a pack published and with none.
+    for published in [false, true] {
+        var rig = Rig.new()
+        if published { _ = rig.publish("main", noise(1000, 1)) }
+        var codec = Codec.new()
+        let list = rig.connect()
+        rig.other.write(rig.clients[list].conn, codec.encode(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake))!)
+        rig.other.write(rig.clients[list].conn, codec.encode(packet(ServerboundStatusRequest {}, State.Status))!)
+        rig.until(list, 10)
+        assert(rig.server.open() == 1, "the server list's connection")
+        codec.push(rig.clients[list].got)
+        assert(codec.next()!!.len() > 100, "the server list's status")
+        // The ping of the clients before 1.7, and the first packets that aren't any client's.
+        let old = rig.connect()
+        rig.other.write(rig.clients[old].conn, [0xfeu8, 1])
+        assert(rig.finish(old)[0] == 0xff, "the old ping's answer")
+        for first in ["POST / HTTP/1.1\r\n\r\n                                                                    ", "GETS                                                                                        "] {
+            let broken = rig.connect()
+            rig.send(broken, String(first))
+            assert(rig.finish(broken).is_empty(), first)
+        }
+        rig.end()
+    }
+    // With nothing published, a request is a broken first packet too.
+    var rig = Rig.new()
+    let at = rig.ask("GET /{"0".repeat(40)}.zip HTTP/1.1\r\nUser-Agent: something long enough to be a frame")
+    assert(rig.finish(at).is_empty())
+    rig.end()
+}
+
+@test
+fn an_address_has_so_many_downloads_at_once() {
+    var rig = Rig.new()
+    rig.server.set_pack_downloads(2)
+    let bytes = noise(12000000, 3)
+    let sha = rig.publish("main", bytes)
+    // Two that don't read, so theirs go on.
+    let first = rig.ask_and_stop(sha, 0)
+    let second = rig.ask_and_stop(sha, 0)
+    let third = rig.ask("GET /{sha}.zip")
+    let (status, head, _) = answer(rig.finish(third))
+    assert(status == 503 and head.contains("Retry-After: "), head)
+    // One that asks only what it is isn't a download.
+    let asks = rig.ask("HEAD /{sha}.zip")
+    assert(status_of(rig.finish(asks)) == 200)
+    rig.awake = true
+    assert(answer(rig.finish(first)).2 == bytes and answer(rig.finish(second)).2 == bytes)
+    let fourth = rig.ask("GET /{sha}.zip")
+    assert(answer(rig.finish(fourth)).2 == bytes, "once one's done there's room")
+    rig.server.set_pack_downloads(0)
+    let small = rig.publish("small", noise(1000000, 4))
+    var many = List<usize>()
+    for _ in 0..20 { many.push(rig.ask("GET /{small}.zip")) }
+    for at in many { assert(status_of(rig.finish(at)) == 200, "no limit") }
+    rig.end()
+}
+
+@test
+fn a_request_has_to_come_in_time_and_be_short() {
+    var rig = Rig.new()
+    let sha = rig.publish("main", noise(1000, 5))
+    let slow = rig.connect()
+    rig.send(slow, "GET /{sha}.zip HTTP/1.1\r\n")
+    rig.settle()
+    assert(not rig.clients[slow].closed and rig.server.pack_downloads() == 1)
+    // A header every now and then doesn't give it longer.
+    for _ in 0..6 {
+        rig.now += SECOND
+        rig.send(slow, "A: b\r\n")
+        rig.settle()
+    }
+    assert(rig.clients[slow].closed and rig.clients[slow].got.is_empty(), "a head that takes too long")
+
+    let long = rig.connect()
+    rig.send(long, "GET /{sha}.zip HTTP/1.1\r\nCookie: {"a".repeat(MAX_HEAD)}\r\n\r\n")
+    assert(status_of(rig.finish(long)) == 431)
+
+    // So many that never finish: the oldest go as more come, and one that does finish gets its pack.
+    var held = List<usize>()
+    for _ in 0..80 {
+        let at = rig.connect()
+        rig.send(at, "GET /{sha}.zip HTTP/1.1\r\n")
+        held.push(at)
+        rig.step()
+    }
+    rig.settle()
+    var open: usize = 0
+    for at in held {
+        if not rig.clients[at].closed { open += 1 }
+    }
+    assert(open == 64 and rig.clients[held[0]].closed and not rig.clients[held[79]].closed, "{open} open")
+    let whole = rig.ask("GET /{sha}.zip")
+    assert(status_of(rig.finish(whole)) == 200)
+    assert(rig.server.pack_downloads() <= MAX_HELD)
+    rig.end()
+}
+
+@test
+fn a_client_that_stops_reading_is_given_up() {
+    var rig = Rig.new()
+    rig.server.set_pack_downloads(1)
+    let bytes = noise(40000000, 11)
+    let sha = rig.publish("main", bytes)
+    let at = rig.ask_and_stop(sha, 1000000)
+    rig.now += 59 * SECOND
+    rig.settle()
+    rig.now += 2 * SECOND
+    rig.settle()
+    // What's still on its way comes, then the end, long before all of it.
+    rig.awake = true
+    assert(rig.finish(at).len() < bytes.len(), "a stalled download went on")
+    rig.settle()
+    assert(rig.server.pack_downloads() == 0)
+    let next = rig.ask("GET /{sha}.zip")
+    assert(answer(rig.finish(next)).2 == bytes, "its place is free again")
+    rig.end()
+}
+
+@test
+fn a_download_that_began_ends_after_its_pack_is_gone() {
+    var rig = Rig.new()
+    let bytes = noise(20000000, 13)
+    let sha = rig.publish("main", bytes)
+    _ = rig.publish("other", noise(10, 1))
+    let at = rig.ask("GET /{sha}.zip")
+    rig.until(at, 1000000)
+    rig.withdraw("main")
+    let late = rig.ask("GET /{sha}.zip")
+    assert(status_of(rig.finish(late)) == 404)
+    assert(answer(rig.finish(at)).2 == bytes)
+    // A pack whose copy someone deleted isn't there either.
+    let gone = rig.publish("gone", noise(5000, 2))
+    remove_file(path.join(rig.dir.copy(), "gone.zip"))!
+    let none_of_it = rig.ask("GET /{gone}.zip")
+    assert(status_of(rig.finish(none_of_it)) == 404)
+    rig.end()
+}
+
+@test
+fn a_client_may_go_whenever_it_likes() {
+    var rig = Rig.new()
+    let sha = rig.publish("main", noise(20000000, 17))
+    for text in [String("GET "), "GET /{sha}.zip HTTP/1.1\r\n", "GET /{sha}.zip HTTP/1.1\r\n\r\n", "HEAD /{sha}.zip HTTP/1.1\r\n\r\n", String("GET / HTTP/1.1\r\n\r\n")] {
+        for wait in [0, 3, 30] {
+            let at = rig.connect()
+            rig.send(at, text.copy())
+            for _ in 0..wait { rig.step() }
+            _ = rig.other.unsent(rig.clients[at].conn)
+            rig.other.close(rig.clients[at].conn, 0)
+        }
+    }
+    let began = unsafe { Instant.now() }
+    while rig.server.pack_downloads() > 0 or rig.server.open() > 0 {
+        assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{rig.server.pack_downloads()} downloads and {rig.server.open()} connections left")
+        rig.step()
+        // Those that never said a word wait for the tick to find them gone.
+        rig.server.tick(rig.now)
+    }
+    rig.end()
+}
+
+@test
+fn a_recording_with_a_download_replays() {
+    var rig = Rig.new(recorded: true)
+    let sha = rig.publish("main", noise(3000000, 19))
+    let first = rig.ask("GET /{sha}.zip")
+    // A server list's client beside it, whose reads come between the download's.
+    var codec = Codec.new()
+    let list = rig.connect()
+    rig.other.write(rig.clients[list].conn, codec.encode(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake))!)
+    rig.step()
+    rig.other.write(rig.clients[list].conn, codec.encode(packet(ServerboundStatusRequest {}, State.Status))!)
+    let cut = rig.connect()
+    rig.send(cut, "GET /{sha}")
+    rig.until(list, 10)
+    assert(status_of(rig.finish(first)) == 200)
+    rig.now += 6 * SECOND
+    _ = rig.finish(cut)
+    let missing = rig.ask("GET /favicon.ico")
+    assert(status_of(rig.finish(missing)) == 404)
+    _ = rig.server.take_logs()
+    var replay = network(Link.replay(rig.server.take_log())!, rig.dir)
+    // The replay has the pack, as its input log would give it, but not the file.
+    put(mut replay, "main", Pack { sha1: sha, size: 3000000, file_name: "main.zip", file: String() })
+    let report = replay.replay_all()
+    assert(report.same(), "the replay differs: {report.to_string()}")
+    rig.end()
+}
+
+@test
+fn the_gate_sends_it_and_goes_on_when_the_server_dies() {
+    for (sends, dies) in [(false, false), (true, false), (true, true)] {
+        let dir = a_folder()
+        let gate_net = Net.new()!
+        var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
+        gate.up = true
+        let net = Net.new()!
+        var rig = Rig { dir: dir.copy(), net: net, other: Net.new()!, server: network(Link.live(net), dir), port: gate.port, still: Net.new()! }
+        rig.server.set_gate(gate.local.copy())
+        rig.server.set_gate_sends(sends)
+        let bytes = noise(30000000, 23)
+        let sha = rig.publish("main", bytes)
+        let at = rig.ask("GET /{sha}.zip")
+        let began = unsafe { Instant.now() }
+        var died = false
+        while not rig.clients[at].closed {
+            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "the gate's client has {rig.clients[at].got.len()} bytes")
+            var events = List<Event>()
+            gate_net.poll(1, mut events)
+            for e in events { _ = gate.handle(e) }
+            gate.tick()
+            gate_net.flush()
+            for line in gate.lines {
+                if let offer = offer_of(line.copy()) { rig.server.gate_offer(offer, rig.now) }
+            }
+            gate.lines.clear()
+            if dies and not died and rig.clients[at].got.len() > 1000000 {
+                died = true
+                rig.withdraw("main")
+                gate.server_died()
+            }
+            rig.step()
+        }
+        let (status, _, body) = answer(rig.clients[at].got)
+        if sends {
+            assert(status == 200 and body == bytes and died == dies, "{status}, {body.len()} bytes")
+        } else {
+            assert(status == 503, "a gate that can't send files: {status}")
+        }
+        for _ in 0..50 {
+            var events = List<Event>()
+            gate_net.poll(1, mut events)
+            for e in events { _ = gate.handle(e) }
+            gate.tick()
+            rig.step()
+        }
+        assert(not gate.sending() and gate.counts() == (0, 0) and rig.server.pack_downloads() == 0, "{gate.counts()}, {rig.server.pack_downloads()} downloads")
+        rig.end()
+    }
+}
+
+@test
+fn the_listener_serves_both_kinds() {
+    let reserved = Net.new()!
+    let port = reserved.listen("127.0.0.1", 0)!
+    reserved.free()
+    let base = "http://127.0.0.1:{port}/packs/"
+    let settings = listener_settings("127.0.0.1:{port}", base)!!
+    let dir = a_folder()
+    let bytes = noise(5000000, 29)
+    let file = path.join(dir.copy(), "1.zip")
+    write(file.copy(), bytes)!
+    let pack = Pack { sha1: hex(sha1(bytes)), size: u64(bytes.len()), file_name: "main.zip", file: file }
+    var conflicts = List<(String, String, String)>()
+    let merged = merge([(String("demo"), Shared([(String("assets/demo/textures/a.png"), noise(300000, 31))]))], mut conflicts)!!
+    var listener = Listener.start(settings, none)!
+    let mine = "{base}{pack.sha1}.zip"
+    let theirs = "{base}{merged.hash}.zip"
+    assert(fetch(mine).0 == 404 and fetch(theirs).0 == 404)
+    listener.publish([pack.copy()])
+    listener.update(some(merged.copy()))
+    // The thread takes what it's told at its next poll.
+    let began = unsafe { Instant.now() }
+    while fetch(theirs).0 != 200 { assert(unsafe { Instant.now() }.secs_since(began) < 10.0) }
+    assert(fetch(mine).1 == bytes and fetch(theirs).1 == merged.bytes.value)
+    listener.publish(List<Pack>())
+    while fetch(mine).0 != 404 { assert(unsafe { Instant.now() }.secs_since(began) < 20.0) }
+    assert(fetch(theirs).0 == 200)
+    listener.stop()
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+@test
+fn an_address_alone_is_for_the_games_port() {
+    assert(listener_settings("", "https://packs.example.org/a")! == none)
+    assert(read_base("https://packs.example.org/a")!.path == "/a/")
+    match listener_settings("", "packs.example.org") {
+        ok(_) => panic("an address that isn't one"),
+        err(_) => {},
+    }
+    match listener_settings("127.0.0.1:8660", "") {
+        ok(_) => panic("a listener with no address"),
+        err(_) => {},
+    }
+}
