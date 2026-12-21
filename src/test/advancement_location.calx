@@ -1,11 +1,13 @@
-/// A location criterion reads each player's live biome, even after a revoke.
+/// Location criteria read each player's live biome and advancement progress, even after a revoke.
 module test.advancement_location
 
 import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
-import test.support.hostile.{answer, load_vanilla_data, one_player, stopped, Rig}
-import world.advancements.{Advancement, Advancements}
+import test.support.hostile.{answer, load_vanilla_data, one_player, stopped, with_registries, Rig}
+import world.advancements.{Advancements}
 
 fn revoke_desert(rig: mut Rig, name: String) -> bool {
     let reply = answer(mut rig, "advancement revoke {name} only minecraft:adventure/adventuring_time minecraft:desert")
@@ -13,14 +15,53 @@ fn revoke_desert(rig: mut Rig, name: String) -> bool {
     return reply.contains("Revoked criterion")
 }
 
+fn watching(player: str) -> Tag {
+    let condition = "\{type:\"minecraft:entity_properties\",entity:\"this\",predicate:\{\"minecraft:type_specific/player\":{player}\}\}"
+    let value = "\{criteria:\{watch:\{trigger:\"minecraft:location\",conditions:\{player:{condition}\}\}\},requirements:[[\"watch\"]]\}"
+    return parse(value)!
+}
+
+fn change_criterion(rig: mut Rig, action: str, id: str, criterion: str) {
+    let reply = answer(mut rig, "advancement {action} Alice only test:{id} {criterion}")
+    if action == "grant" {
+        assert(reply.contains("Granted criterion"), reply)
+    } else {
+        assert(reply.contains("Revoked criterion"), reply)
+    }
+}
+
+fn earned(rig: mut Rig, name: str, id: str) -> bool {
+    let reply = answer(mut rig, "execute if entity @a[name={name},advancements=\{test:{id}=true\}]")
+    assert(reply.contains("Test passed") or reply.contains("Test failed"), reply)
+    return reply.contains("Test passed")
+}
+
 pub fn main() {
-    var v = load_vanilla_data()
+    let vanilla = load_vanilla_data()
     // This one also checks altitude, so a biome match alone must not award it.
     let high = parse(String(#"{criteria:{high:{trigger:"minecraft:location",conditions:{player:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:location":{biomes:"minecraft:desert",position:{y:{min:-45}}}}}}}},requirements:[["high"]]}"#))!
-    var all = v.advancements.value.all.copy()
-    all.push(Advancement.of(String("test:high_desert"), high))
+    let source = parse(String(#"{criteria:{a:{trigger:"minecraft:impossible"},b:{trigger:"minecraft:impossible"}},requirements:[["a"],["b"]]}"#))!
+    // Commands resolve advancement IDs through the pack registry before looking up progress.
+    let fixtures: List<(str, Tag)> = [
+        ("high_desert", high),
+        ("source", source),
+        ("complete", watching(#"{advancements:{"test:source":true}}"#)),
+        ("unfinished", watching(#"{advancements:{"test:source":false}}"#)),
+        ("missing", watching(#"{advancements:{"test:missing_source":false}}"#)),
+        ("partial", watching(#"{advancements:{"test:source":{a:true}}}"#)),
+        ("extra", watching(#"{advancements:{"test:source":true},level:{min:100}}"#)),
+    ]
+    var regs = vanilla.registries.value.copy()
+    let at = regs.find_reloadable(String("advancement")) ?? panic("no advancement registry")
+    for (path, tag) in fixtures {
+        var bytes = List<u8>()
+        tag.write_any(mut bytes)!
+        regs.reloadable[at].add(Identifier { namespace: "test", path: String(path) }, none)
+        regs.reloadable[at].contents.push(bytes)
+    }
+    var v = with_registries(vanilla, regs)
     var logs = List<Entry>()
-    v.advancements = Shared(Advancements.made(all, mut logs))
+    v.advancements = Shared(Advancements.of(v.registries.value, mut logs))
     v.world.advancements = some(v.advancements.copy())
     let (made, _) = one_player(v, RsaKey.generate(1024), String("advancement_location"), String("Alice"), true)
     var rig = made
@@ -28,6 +69,24 @@ pub fn main() {
     rig.console(String("tp Alice 8 -60 8"))
     rig.console(String("tp Bob -8 -60 -8"))
     rig.tick_n(21)
+    assert(earned(mut rig, "Alice", "unfinished"), "unstarted advancement")
+    assert(not earned(mut rig, "Alice", "missing"), "unknown advancement matched false")
+    change_criterion(mut rig, "grant", "source", "a")
+    rig.tick_n(21)
+    assert(earned(mut rig, "Alice", "partial"), "missed named criterion")
+    assert(not earned(mut rig, "Alice", "complete"), "partial progress counted as done")
+    change_criterion(mut rig, "grant", "source", "b")
+    rig.tick_n(21)
+    assert(earned(mut rig, "Alice", "complete"), "missed completed advancement")
+    assert(not earned(mut rig, "Bob", "complete"), "shared another player's progress")
+    assert(not earned(mut rig, "Alice", "extra"), "ignored the level requirement")
+    change_criterion(mut rig, "revoke", "complete", "watch")
+    change_criterion(mut rig, "revoke", "source", "a")
+    rig.tick_n(21)
+    assert(not earned(mut rig, "Alice", "complete"), "stale completion after revoke")
+    change_criterion(mut rig, "grant", "source", "a")
+    rig.tick_n(21)
+    assert(earned(mut rig, "Alice", "complete"), "missed completion after regrant")
     assert(not revoke_desert(mut rig, String("Alice")), "started in plains")
     rig.console(String("fillbiome 0 -64 0 15 -16 15 minecraft:desert"))
     rig.tick_n(21)

@@ -318,10 +318,12 @@ pub struct Start {
 }
 
 impl Start {
-    /// `StructureStart.createTag` of a valid start.
-    pub fn tag(self) -> Tag {
+    /// Standalone starts need an ID. A 26.4 chunk already stores it as the map key.
+    pub fn tag(self, include_id: bool = true) -> Tag {
         var tag = JavaHashMap<String, Tag>()
-        tag.insert("id", Tag.Str(self.id.copy()))
+        if include_id {
+            tag.insert("id", Tag.Str(self.id.copy()))
+        }
         tag.insert("ChunkX", Tag.Int(self.chunk_x))
         tag.insert("ChunkZ", Tag.Int(self.chunk_z))
         tag.insert("references", Tag.Int(self.references))
@@ -332,6 +334,73 @@ impl Start {
         tag.insert("Children", Tag.List(children))
         return Tag.Compound(tag)
     }
+}
+
+/// A piece of a chunk's start that a decoration changed after the chunk's finishing took its copy
+/// of its starts: the start's structure, its index in the start's `Children`, and its tag now,
+/// for the chunk's save to hold, as vanilla's shared start holds it when the chunk saves after
+/// (CAL-2554).
+pub struct StartPatch {
+    pub id: String
+    pub piece: usize
+    pub tag: Tag
+}
+
+/// The chunk's starts' changed pieces, in the order they changed, with what chunk they belong to
+/// and whether its finishing is still out, so its save is still to come and takes them in place.
+pub struct LateStarts {
+    pub x: i32
+    pub z: i32
+    pub finishing: bool
+    pub pieces: List<StartPatch>
+}
+
+/// `structures`, a chunk's `structures` compound as it's saved, with each of `patches` in its
+/// start's `Children` in place of what's there, in order, so a later one of the same piece wins;
+/// one whose start or piece isn't there, or is a piece of another kind, is left out (CAL-2554).
+pub fn with_late_pieces(structures: Tag, patches: List<StartPatch>) -> Tag {
+    let Tag.Compound(root) = structures else return structures.copy()
+    if not root.contains("starts") {
+        return structures.copy()
+    }
+    let Tag.Compound(saved) = root["starts"] else return structures.copy()
+    var starts = saved.copy()
+    var changed = false
+    for p in patches {
+        if not starts.contains(p.id) {
+            continue
+        }
+        let Tag.Compound(held) = starts[p.id].copy() else continue
+        var start = held
+        if not start.contains("Children") {
+            continue
+        }
+        let Tag.List(held_children) = start["Children"].copy() else continue
+        var kids = held_children
+        if p.piece >= kids.len() or not same_kind(kids[p.piece], p.tag) {
+            continue
+        }
+        kids[p.piece] = p.tag.copy()
+        start.insert("Children", Tag.List(kids))
+        starts.insert(p.id.copy(), Tag.Compound(start))
+        changed = true
+    }
+    if not changed {
+        return structures.copy()
+    }
+    var out = root.copy()
+    out.insert("starts", Tag.Compound(starts))
+    return Tag.Compound(out)
+}
+
+// Whether two pieces' tags are of the same kind of piece, by their `id`.
+fn same_kind(a: Tag, b: Tag) -> bool {
+    let Tag.Compound(x) = a else return false
+    let Tag.Compound(y) = b else return false
+    if not x.contains("id") or not y.contains("id") {
+        return false
+    }
+    return x["id"].java_equals(y["id"])
 }
 
 impl Piece {
@@ -547,12 +616,16 @@ impl PieceLoads for KeptBoxes {
 /// it (CAL-1213). Also none where a piece's ID, lower-cased, isn't an identifier, which
 /// `Identifier.parse` throws out of `PiecesContainer.load`, so the start fails, logged with the
 /// exception (CAL-1164).
-pub fn start_of_tag<L: PieceLoads>(t: Tag, loads: mut L, logs: mut List<Entry>) -> Start? {
-    let m = match t {
-        Tag.Compound(c) => c.copy(),
-        _ => JavaHashMap<String, Tag>(),
+pub fn start_of_tag<L: PieceLoads>(t: Tag, loads: mut L, logs: mut List<Entry>, key: String = String()) -> Start? {
+    let (is_compound, m) = match t {
+        Tag.Compound(c) => (true, c.copy()),
+        _ => (false, JavaHashMap<String, Tag>()),
     }
-    let id = text_in(m, "id") ?? String()
+    let id = if is_compound {
+        if m.contains("id") { text_in(m, "id") ?? String() } else { key.copy() }
+    } else {
+        String()
+    }
     if id == "INVALID" {
         return none
     }
@@ -595,7 +668,7 @@ pub fn start_of_tag<L: PieceLoads>(t: Tag, loads: mut L, logs: mut List<Entry>) 
 /// the chunk's that holds it; `INVALID` alone where no piece is left; none where it failed, as
 /// `start_of_tag` logs it.
 pub fn reloaded_start<L: PieceLoads>(named: String, start: Tag, pos: ChunkPos, loads: mut L, lines: mut List<Entry>) -> Tag? {
-    let read = start_of_tag(start, mut loads, mut lines) else return none
+    let read = start_of_tag(start, mut loads, mut lines, named) else return none
     if read.pieces.is_empty() {
         var invalid = JavaHashMap<String, Tag>()
         invalid.insert("id", Tag.Str(String("INVALID")))
@@ -605,7 +678,7 @@ pub fn reloaded_start<L: PieceLoads>(named: String, start: Tag, pos: ChunkPos, l
     s.id = named.copy()
     s.chunk_x = pos.x
     s.chunk_z = pos.z
-    return some(s.tag())
+    return some(s.tag(has_start_id(start)))
 }
 
 /// The ID of `worldgen/structure_piece` among `builtin_names`.
@@ -1110,15 +1183,14 @@ fn start_id(start: Tag) -> String {
 // validates `"id"` as before.
 fn start_read<L: PieceLoads>(format: ChunkFormat, key_named: String, start: Tag, pos: ChunkPos, loads: mut L, lines: mut List<Entry>) -> Tag? ! String {
     if not has_start_id(start) {
-        let read = start_of_tag(start, mut loads, mut lines) else return none
+        let read = start_of_tag(start, mut loads, mut lines, key_named) else return none
         if read.pieces.is_empty() {
             return none
         }
         var s = read
-        s.id = key_named.copy()
         s.chunk_x = pos.x
         s.chunk_z = pos.z
-        return some(s.tag())
+        return some(s.tag(false))
     }
     let id = start_id(start)
     if id == "INVALID" {

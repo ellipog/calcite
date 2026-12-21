@@ -189,6 +189,7 @@ Durante el inicio de sesión, un payload que envía el plugin sale como una cons
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registra un canal, al cargar. Un nombre sin espacio de nombres recibe `minecraft:`. Registrar el mismo canal otra vez con los mismos estados no hace nada. | `bad_argument` para un nombre que no es un ID con espacio de nombres, ningún estado, o un estado distinto de inicio de sesión, configuración y juego. `conflict` para el canal de otro plugin, el mismo canal con otros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` y `velocity:player_info`. `wrong_phase` después de la carga. |
+| `custom_payload_channel()` | Lee el nombre completo del canal del mensaje entrante. El destino numérico y los bytes no cambian. | `wrong_phase` fuera de un mensaje de red de un canal de este plugin. |
 | `custom_payload_send(connection, channel, payload)` | Envía un payload por uno de los canales del plugin. En una llamada net sale cuando la llamada termina. | `bad_argument` por encima de 1 MiB. `not_found` para un canal que ningún plugin registró. `denied` para el canal de otro plugin. En una llamada net, `wrong_phase` para un canal que no está abierto en el estado de la conexión, y `stale_handle` para otra conexión. |
 | `connection_player(connection)` | Devuelve el jugador de la conexión actual durante el juego, por ejemplo quien envió un payload. | `wrong_phase` fuera del juego. `stale_handle` para otra conexión. |
 

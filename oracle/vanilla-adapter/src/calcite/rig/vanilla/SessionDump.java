@@ -43,6 +43,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
@@ -99,6 +100,11 @@ public final class SessionDump {
                 dumpFile(file);
             }
             return;
+        }
+        // ItemStack components print shared enchantment descriptions. Resolve their
+        // lazy translations before two workers can see different text for the same packet.
+        for (var enchantment : RegistriesProbe.access().lookupOrThrow(Registries.ENCHANTMENT)) {
+            enchantment.description().getString();
         }
         int threads = Math.min(args.length, Math.min(8, Math.max(1, Runtime.getRuntime().availableProcessors())));
         ExecutorService pool = Executors.newFixedThreadPool(threads);

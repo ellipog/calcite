@@ -79,6 +79,27 @@ Los tipos de mapas de altura del juego original.
 | `motion_blocking` | 4 | El bloque más alto que impide el movimiento o contiene un fluido. |
 | `motion_blocking_no_leaves` | 5 | Como `motion_blocking`, sin contar las hojas. |
 
+### BlockMirror
+
+La dirección en la que se refleja una selección de bloques antes de girarla.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | No se refleja la selección. |
+| `left_right` | 1 | Invierte el eje Z e intercambia el norte y el sur. |
+| `front_back` | 2 | Invierte el eje X e intercambia el este y el oeste. |
+
+### BlockRotation
+
+El giro alrededor del eje Y, visto desde arriba.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Sin giro. |
+| `clockwise_90` | 1 | Gira 90° en sentido horario, del norte al este. |
+| `clockwise_180` | 2 | Gira 180°. |
+| `counterclockwise_90` | 3 | Gira 90° en sentido antihorario, del norte al oeste. |
+
 ### BlockUpdate
 
 Cómo aplicar un cambio de bloque, según los indicadores de `setBlock` del juego original. Lo habitual es combinar `neighbors` y `clients`. Un conjunto de bits.
@@ -972,3 +993,13 @@ El nivel de alimento y la saturación del jugador. 8 bytes, con alineación de 4
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Nivel de alimento de 0 a 20. |
 | `saturation` | `f32` | 4 | Saturación de 0 al nivel de alimento. |
+
+### ExperienceStatus
+
+La experiencia del jugador al inicio de la llamada. 12 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | Nivel actual. |
+| `progress` | `f32` | 4 | Fracción de la barra completada hacia el siguiente nivel. |
+| `total` | `i32` | 8 | El contador `XpTotal` guardado, independiente del nivel y del progreso. |

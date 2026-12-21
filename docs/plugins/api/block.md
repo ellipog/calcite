@@ -233,7 +233,7 @@ Returns 0 on success.
 
 ## try_break_as_player
 
-Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block.
+Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block. With `mine_from_origin`, a target outside normal reach is also eligible at most 16 blocks from the original harvest in three dimensions. Follow-up breaks never move the center or renew the time limit.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -272,13 +272,34 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 Result: `u32`. The runtime block-state ID.
 
+## blocks_transform
+
+Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement. Custom states keep their IDs. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 239 | 1.6 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Only the inclusive dimensions matter, up to 4,096 blocks. |
+| `states` | `bytes` | The bytes from `blocks_read`, one little-endian `u32` per block in Y, Z, X order. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | The reflection to apply first. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | The turn after reflection. |
+
+Result: `bytes`. The same layout for `blocks_write`, starting at the new minimum corner. A quarter turn swaps X and Z lengths. Y stays the same.
+
 ## break_blocks_as_player
 
 Queue 1 to 1024 distinct blocks in order after a direct survival harvest. Subscribe to `player_mined`. The server validates the entire list before queuing it, then checks each target again as it runs. A failed parent blocks its descendants. Poll `break_batch_result` instead of waiting for `player_break_result`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.6 | region | `mine_as_player` | `core` | version-resilient |
+| 244 | 1.6 | region | `mine_as_player` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -300,7 +321,7 @@ Starting next tick, read up to 64 settled results in order. Advance by the numbe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region, global | `mine_as_player` | `core` | version-resilient |
+| 245 | 1.6 | region, global | `mine_as_player` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);

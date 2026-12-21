@@ -39,7 +39,7 @@ import protocol.common.{ClientboundDisconnect, ClientboundUpdateTags, RegistryTa
 import protocol.configuration.{ClientboundFinishConfiguration, ClientboundRegistryData, RegistryEntry, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
-import protocol.login.{ClientboundKey, ClientboundLoginDisconnect, ClientboundLoginFinished, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundCookieRequest, ClientboundKey, ClientboundLoginDisconnect, ClientboundLoginFinished, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
 import protocol.play.{ClientboundBlockUpdate, ClientboundLogin}
 import protocol.state.{State}
 import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
@@ -50,8 +50,10 @@ import server.client_ids.{client_packet, mapped, shares_view, view_only}
 import server.configuration.{Configuration}
 import server.i18n.{Locale}
 import server.link.{Link}
-import server.network.{LoginSettings, Network, StatusInfo}
+import server.log.{Level as LogLevel}
+import server.network.{LoginSettings, MAX_LOGIN_TICKS, NET_EVENTS_PER_TICK, Network, StatusInfo}
 import server.play.{World}
+import server.restart_transfer.{secret_at}
 import server.status.{ServerStatus}
 import std.bytes.{put_u32_le}
 import std.crypto.{X25519Key}
@@ -651,6 +653,7 @@ struct Rig {
     net: Net
     server: Network
     clients: List<Client>
+    port: u16 = 0
     now: u64 = 0
 }
 
@@ -659,11 +662,33 @@ impl Rig {
         loopback.settle(self.net, mut self.server, self.now, mut self.clients)
     }
 
-    fn send(mut self, p: own List<u8>) {
-        let frame = self.clients[0].codec.encode(p)!
-        self.clients[0].sent += u64(frame.len())
-        self.net.write(self.clients[0].conn, frame)
+    fn send(mut self, p: own List<u8>, who: usize = 0) {
+        let frame = self.clients[who].codec.encode(p)!
+        self.clients[who].sent += u64(frame.len())
+        self.net.write(self.clients[who].conn, frame)
         self.settle()
+    }
+
+    // Another client, connected and accepted: its place in `clients`.
+    fn connect(mut self) -> usize {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(Client { conn: conn, codec: Codec.new() })
+        let who = self.clients.len() - 1
+        self.clients[who].server_conn = some(loopback.accept(self.net, mut self.server, self.now, mut self.clients))
+        self.settle()
+        return who
+    }
+
+    // Whether client `who` has been sent the packet `id`, taking every frame it has.
+    fn took(mut self, who: usize, id: i32) -> bool {
+        var found = false
+        while let frame = self.clients[who].frame() {
+            var rd = Reader.new(frame)
+            if rd.varint()! == id {
+                found = true
+            }
+        }
+        return found
     }
 
     fn tick(mut self, ms: u64) {
@@ -671,6 +696,30 @@ impl Rig {
         self.server.tick(self.now)
         self.settle()
     }
+
+    fn close(mut self, who: usize) {
+        if self.clients[who].closed { return }
+        self.net.close(self.clients[who].conn)
+        self.clients[who].closed = true
+    }
+}
+
+fn no_error_logs(server: mut Network, what: str) {
+    for e in server.take_logs() {
+        if e.level == LogLevel.Error or e.message.contains("Internal Exception") or e.message.contains("Failed to handle") {
+            panic("{what}: unexpected server error log: {e.message}")
+        }
+    }
+}
+
+fn plugin_logs(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, line) = n { lines.push(line.copy()) }
+        }
+    }
+    return lines
 }
 
 fn empty_config() -> Configuration {
@@ -689,7 +738,7 @@ fn open_rig(settings: own LoginSettings, hooks: NetHooks?, host: own PluginHost?
     }
     let port = server.listen("127.0.0.1", 0)!
     let conn = net.connect("127.0.0.1", port)!
-    var rig = Rig { net: net, server: server, clients: [Client { conn: conn, codec: Codec.new() }] }
+    var rig = Rig { net: net, server: server, clients: [Client { conn: conn, codec: Codec.new() }], port: port }
     rig.clients[0].server_conn = some(loopback.accept(rig.net, mut rig.server, rig.now, mut rig.clients))
     rig.settle()
     return rig
@@ -1114,14 +1163,214 @@ fn tcp_own_login_ack_and_hot_restart_refused() {
 }
 
 // ---------------------------------------------------------------------------
+// 6c. Live TCP: TRANSLATE_FLAG_OWN_LOGIN with enter_configuration = 0 while the login waits for
+//     a player with the same UUID to leave the world
+// ---------------------------------------------------------------------------
+
+fn tcp_own_login_ack_waits_for_duplicate() {
+    var h = NetHooks()
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    h.plugins = OwnLoginAckTranslator()
+    h.freeze()
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
+
+    // The first AckPlayer joins the world.
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    rig.send(packet_bytes(0x55, []))
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig.tick(50)
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    yes(rig.took(0, ClientboundLogin.id(State.Play)), "the first player is in the world")
+
+    // The second logs in with the same name. Its translator answers the login at once, so its
+    // client's acknowledgement and first configuration packet come while Calcite still waits
+    // for the first player to go: they must be read once it has, not dropped as login frames.
+    let second = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), second)
+    rig.send(packet_bytes(0x55, []), second)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), second)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), second)
+    yes(rig.took(0, ClientboundDisconnect.id(State.Play)), "the first player is kicked for the duplicate login")
+    yes(not rig.took(second, ClientboundFinishConfiguration.id(State.Configuration)), "the second login waits while the first player is in the world")
+    rig.tick(50)
+    rig.tick(50)
+    yes(rig.took(second, ClientboundFinishConfiguration.id(State.Configuration)), "the acknowledgement sent during the wait enters Configuration once the first player is gone")
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), second)
+    rig.tick(50)
+    yes(rig.took(second, ClientboundLogin.id(State.Play)), "the second player joins the world")
+}
+
+// ---------------------------------------------------------------------------
+// 6d. Live TCP: TRANSLATE_FLAG_OWN_LOGIN resuming from a login wait right on tick
+//     MAX_LOGIN_TICKS enters Configuration without being kicked for slow_login
+// ---------------------------------------------------------------------------
+
+fn tcp_own_login_ack_waits_until_max_login_ticks() {
+    var h = NetHooks()
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    h.plugins = OwnLoginAckTranslator()
+    h.freeze()
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
+
+    // The first AckPlayer joins the world.
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    rig.send(packet_bytes(0x55, []))
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig.tick(50)
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    yes(rig.took(0, ClientboundLogin.id(State.Play)), "first player is in the world")
+
+    // Connect `second` (will wait in WaitingForDupe and resume right on tick MAX_LOGIN_TICKS)
+    // and `laggard` (stays in Login to prove the next tick is indeed tick MAX_LOGIN_TICKS).
+    let second = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), second)
+    let laggard = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), laggard)
+
+    for _ in 0..MAX_LOGIN_TICKS {
+        rig.server.tick(rig.now)
+    }
+    rig.settle()
+    yes(not rig.clients[second].closed and not rig.clients[laggard].closed, "neither login timed out before MAX_LOGIN_TICKS")
+
+    rig.send(packet_bytes(0x55, []), second)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), second)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), second)
+    yes(rig.took(0, ClientboundDisconnect.id(State.Play)), "first player kicked for duplicate login")
+    yes(not rig.took(second, ClientboundFinishConfiguration.id(State.Configuration)), "second login waits in WaitingForDupe")
+
+    // This tick runs with login_ticks == MAX_LOGIN_TICKS: `laggard` is disconnected with
+    // slow_login, while `second` resumes via login_waited into Phase.Configuration and stays up.
+    rig.tick(50)
+    let lag_raw = rig.clients[laggard].frame() ?? panic("expected slow_login disconnect for laggard control")
+    var lr = Reader.new(lag_raw)
+    check("{lr.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "laggard slow_login packet ID")
+    let lag_disc = ClientboundLoginDisconnect.read(mut lr)!
+    yes(lag_disc.reason_json.contains("multiplayer.disconnect.slow_login"), "laggard kicked with slow_login: {lag_disc.reason_json}")
+    yes(rig.clients[laggard].closed, "laggard closed on tick MAX_LOGIN_TICKS")
+    yes(not rig.clients[second].closed, "second not kicked with slow_login after entering Configuration on tick MAX_LOGIN_TICKS")
+
+    rig.tick(50)
+    yes(rig.took(second, ClientboundFinishConfiguration.id(State.Configuration)), "second finished Configuration after resuming on MAX_LOGIN_TICKS")
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), second)
+    rig.tick(50)
+    yes(rig.took(second, ClientboundLogin.id(State.Play)), "second entered Play after resuming on MAX_LOGIN_TICKS")
+
+    rig.close(second)
+    rig.settle()
+    rig.tick(50)
+    no_error_logs(mut rig.server, "MAX_LOGIN_TICKS resume")
+}
+
+// ---------------------------------------------------------------------------
+// 6e. Live TCP: client disconnecting mid-wait cleans up cleanly without errors or leaks
+// ---------------------------------------------------------------------------
+
+struct OwnLoginCloseTracker {
+    closed_states: Sender<u32>
+}
+
+impl NetPlugins for OwnLoginCloseTracker {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = plugin
+        _ = connection
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            var r = Reader.new(input.copy())
+            var p = ClientIntention.read(mut r)!
+            p.protocol_version = PROTOCOL_VERSION
+            _ = out.replace(body(p))
+            out.translate_claim = some((777, TRANSLATE_FLAG_OWN_LOGIN))
+            return out
+        }
+        if kind != CALL_KIND_FRAME { return out }
+        let state = u32.wrap(target & 0xFFu64)
+        let dir = u32.wrap((target >> 8) & 0xFFu64)
+        let pid = u32.wrap(target >> 16)
+        if dir == FRAME_DIRECTION_CLOSED {
+            self.closed_states.send(state)
+            return out
+        }
+        if state == PROTOCOL_STATE_LOGIN and dir == DIRECTION_SERVERBOUND and pid == 0x55 {
+            _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x7A, [9u8])
+            out.frame_ops.push(FrameOp.CompleteLogin(profile_nbt("DropWait", none, some(false))))
+        }
+        return out
+    }
+}
+
+fn tcp_own_login_disconnect_mid_wait() {
+    var closed_rx = Receiver<u32>()
+    var h = NetHooks()
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", "hook")
+    h.plugins = OwnLoginCloseTracker { closed_states: closed_rx.sender() }
+    h.freeze()
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
+
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    rig.send(packet_bytes(0x55, []))
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    rig.tick(50)
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    yes(rig.took(0, ClientboundLogin.id(State.Play)), "first DropWait player is in Play")
+
+    // Second player buffers LoginAcknowledged + SelectKnownPacks while waiting in WaitingForDupe,
+    // then disconnects before the wait ends.
+    let second = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), second)
+    rig.send(packet_bytes(0x55, []), second)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), second)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), second)
+    yes(rig.took(0, ClientboundDisconnect.id(State.Play)), "first DropWait kicked for duplicate login")
+    yes(not rig.took(second, ClientboundFinishConfiguration.id(State.Configuration)) and not rig.clients[second].closed, "second waits mid-login")
+
+    rig.close(second)
+    rig.settle()
+    rig.tick(50)
+    rig.tick(50)
+    var saw_login_closed = false
+    while let st = closed_rx.next() {
+        if st == PROTOCOL_STATE_LOGIN {
+            saw_login_closed = true
+        }
+    }
+    yes(saw_login_closed, "translator received FRAME_DIRECTION_CLOSED in Login when client dropped mid-wait")
+    no_error_logs(mut rig.server, "disconnect mid WaitingForDupe wait")
+
+    // A third connection logs in cleanly with the same profile afterward.
+    let third = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), third)
+    rig.send(packet_bytes(0x55, []), third)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), third)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), third)
+    rig.tick(50)
+    yes(rig.took(third, ClientboundFinishConfiguration.id(State.Configuration)), "third login finishes Configuration cleanly")
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), third)
+    rig.tick(50)
+    yes(rig.took(third, ClientboundLogin.id(State.Play)), "third player joins Play cleanly after mid-wait disconnect")
+
+    rig.close(third)
+    rig.settle()
+    rig.tick(50)
+    no_error_logs(mut rig.server, "post-disconnect login")
+}
+
+// ---------------------------------------------------------------------------
 // 7. Full native Calx 1.3 SDK plugin end-to-end (runs whenever `calx` is available)
 // ---------------------------------------------------------------------------
 
 const NATIVE_TRANSLATOR_SRC: str = #"
 import calcite.{
     AbiError, CALL_KIND_FRAME, CALL_KIND_PACKET, Connection, DIRECTION_CLIENTBOUND,
-    DIRECTION_SERVERBOUND, FRAME_DIRECTION_CLOSED, GlobalCtx, NetCtx, PRIORITY_NORMAL,
-    PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, Player, REGISTRY_BLOCK, RegionCtx,
+    DIRECTION_SERVERBOUND, FRAME_DIRECTION_CLOSED, GlobalCtx, LOG_LEVEL_INFO, NetCtx,
+    PRIORITY_NORMAL, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, Player, REGISTRY_BLOCK,
+    RegionCtx, TRANSLATE_FLAG_OWN_LOGIN,
 }
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, Text, from_bytes, to_bytes}
@@ -1155,9 +1404,26 @@ fn read_varint(data: List<u8>, at: mut usize) -> i32 {
     return -1
 }
 
+fn event_text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String()
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => String(),
+    }
+}
+
+fn own_profile(name: own String, enter_config: bool) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("name"), Tag.String(name))
+    m.insert(String("enter_configuration"), Tag.Byte(if enter_config { 1i8 } else { 0i8 }))
+    return to_bytes(Tag.Compound(m))
+}
+
 @plugin(id: "refract_e2e")
 pub struct RefractE2e {
     on_ping: OnPing
+    on_pre_auth: OnPreAuth
+    on_player_login: OnPlayerLogin
     on_join: OnJoin
     wire: WirePart
 }
@@ -1174,6 +1440,20 @@ pub fn on_ping(ctx: NetCtx, e: Event) ! AbiError {
         try ctx.event_set_field("protocol", to_bytes(Tag.Int(778)))
         try ctx.event_set_field("motd", try Text.plain("cfg:{cfg.trim()}").component(ctx))
     }
+}
+
+@on("pre_auth")
+pub fn on_pre_auth(ctx: NetCtx, e: Event) ! AbiError {
+    let name = event_text(e, "name")
+    try ctx.log(LOG_LEVEL_INFO, "pre_auth {name}")
+}
+
+@on("player_login")
+pub fn on_player_login(ctx: NetCtx, e: Event) ! AbiError {
+    let raw: u64 = e.get("player") ?? 0
+    let name = try ctx.player_name(Player { raw: raw })
+    let transferred: bool = e.get("transferred") ?? false
+    try ctx.log(LOG_LEVEL_INFO, "player_login {name} {transferred}")
 }
 
 @on("player_join")
@@ -1194,14 +1474,22 @@ pub fn on_join(ctx: RegionCtx, e: Event) ! AbiError {
 fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
     let net = NetCtx { token: token }
     if kind == CALL_KIND_PACKET {
-        let is_login = not data.is_empty() and data[data.len() - 1] == 2u8
-        if not is_login { return }
+        let intent = if not data.is_empty() { data[data.len() - 1] } else { 0u8 }
+        if intent != 2u8 and intent != 3u8 { return }
         var at: usize = 0
         let proto = read_varint(data, mut at)
         let rest = data[at..]
         if proto == 47 {
             let bytes = to_bytes(Tag.String(String("SDK custom refuse")))
             try net.connection_disconnect(CURRENT, bytes)
+            return
+        }
+        if proto == 777 {
+            var rewritten = List<u8>()
+            write_varint(mut rewritten, 779)
+            rewritten.extend(rest)
+            try net.packet_replace(rewritten)
+            try net.connection_translate(CURRENT, 777, TRANSLATE_FLAG_OWN_LOGIN)
             return
         }
         if proto == 778 {
@@ -1240,6 +1528,15 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
         let state = u32.wrap(target & 0xFFu64)
         let dir = u32.wrap((target >> 8) & 0xFFu64)
         let pid = u32.wrap(target >> 16)
+        if dir == DIRECTION_SERVERBOUND and state == PROTOCOL_STATE_LOGIN and pid == 0x55 {
+            let raw_name = String.from_utf8(data.copy()) ?? String("OwnSdk")
+            let pname = if raw_name.is_empty() { String("OwnSdk") } else { raw_name }
+            try net.frame_emit(CURRENT, DIRECTION_CLIENTBOUND, 0x7A, [9u8])
+            try net.connection_login_complete(CURRENT, own_profile(pname, false))
+        }
+        if dir == DIRECTION_CLIENTBOUND and state == PROTOCOL_STATE_LOGIN and pid == 5 {
+            try net.log(LOG_LEVEL_INFO, String("login_cookie_request"))
+        }
         if dir == DIRECTION_CLIENTBOUND and state == PROTOCOL_STATE_LOGIN and pid == 2 {
             let st = try net.connection_state_read(CURRENT)
             let info_bytes = try net.connection_info(CURRENT)
@@ -1332,7 +1629,7 @@ fn exercise_native_translator(dir: String) {
     var server = Network.new(
         Link.record(net),
         status,
-        LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none },
+        LoginSettings { online_mode: false, accepts_transfers: true, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none },
         Language.empty(),
         Services.offline(),
         empty_config(),
@@ -1343,7 +1640,7 @@ fn exercise_native_translator(dir: String) {
 
     // 7a. Status ping with protocol 778 -> plugin reads config.toml in net scope & overrides status protocol to 778!
     let c1 = net.connect("127.0.0.1", port)!
-    var rig = Rig { net: net, server: server, clients: [Client { conn: c1, codec: Codec.new() }] }
+    var rig = Rig { net: net, server: server, clients: [Client { conn: c1, codec: Codec.new() }], port: port }
     rig.clients[0].server_conn = some(loopback.accept(rig.net, mut rig.server, rig.now, mut rig.clients))
     rig.settle()
     rig.send(packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake))
@@ -1377,6 +1674,189 @@ fn exercise_native_translator(dir: String) {
     check("{dr.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "SDK login disconnect ID")
     let disc = ClientboundLoginDisconnect.read(mut dr)!
     yes(disc.reason_json.contains("SDK custom refuse"), "SDK custom refuse: {disc.reason_json}")
+    rig.tick(50)
+    _ = plugin_logs(mut rig)
+    _ = rig.server.take_logs()
+
+    // 7d. LoginState.PreAuth wait (`pre_auth_waiting` -> `login_waited`) with TRANSLATE_FLAG_OWN_LOGIN.
+    let cap = usize(NET_EVENTS_PER_TICK)
+    rig.clients = []
+    var pre_fillers = List<usize>()
+    for _ in 0..cap {
+        let who = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), who)
+        pre_fillers.push(who)
+    }
+    // Reset `net_handshakes` so the 17th client's handshake runs immediately before we fill `net_logins`.
+    rig.tick(50)
+    let pre_waiter = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), pre_waiter)
+    for i in 0..cap {
+        rig.send(packet(ServerboundHello { name: "PreFill{i}", profile_id: Uuid.new(0, 0) }, State.Login), pre_fillers[i])
+    }
+    rig.send(packet_bytes(0x55, String("PreAuthWait").to_bytes()), pre_waiter)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), pre_waiter)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), pre_waiter)
+    let pre_before = plugin_logs(mut rig)
+    yes(not pre_before.contains(String("pre_auth PreAuthWait")), "PreAuthWait deferred in LoginState.PreAuth: {pre_before}")
+    yes(not rig.clients[pre_waiter].closed and rig.took(pre_waiter, 0x7A), "PreAuthWait open with custom 0x7A reply")
+    rig.tick(50)
+    let pre_after = plugin_logs(mut rig)
+    yes(pre_after.contains(String("pre_auth PreAuthWait")), "pre_auth_waiting resumed PreAuthWait: {pre_after}")
+    yes(pre_after.contains(String("player_login PreAuthWait false")), "PreAuthWait ran player_login after pre_auth_waiting: {pre_after}")
+    yes(rig.took(pre_waiter, ClientboundFinishConfiguration.id(State.Configuration)), "PreAuthWait buffered ack + known packs entered Configuration via login_waited")
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), pre_waiter)
+    rig.tick(50)
+    yes(rig.took(pre_waiter, ClientboundLogin.id(State.Play)), "PreAuthWait entered Play cleanly")
+    rig.close(pre_waiter)
+    for who in pre_fillers { rig.close(who) }
+    rig.settle()
+    rig.tick(50)
+    rig.tick(50)
+    no_error_logs(mut rig.server, "PreAuth wait")
+    _ = plugin_logs(mut rig)
+
+    // 7e. LoginState.Verifying wait (`player_login` wait -> `tick_login` -> `login_waited`).
+    rig.clients = []
+    var ver_fillers = List<usize>()
+    for i in 0..cap {
+        let who = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), who)
+        rig.send(packet(ServerboundHello { name: "VerFill{i}", profile_id: Uuid.new(0, 0) }, State.Login), who)
+        ver_fillers.push(who)
+    }
+    // Tick once so the 16 vanilla fillers consume NET_EVENTS_PER_TICK `player_login` slots while
+    // `net_logins` resets to 0.
+    rig.tick(50)
+    _ = plugin_logs(mut rig)
+    let ver_waiter = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), ver_waiter)
+    rig.send(packet_bytes(0x55, String("VerifyWait").to_bytes()), ver_waiter)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), ver_waiter)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), ver_waiter)
+    let ver_before = plugin_logs(mut rig)
+    yes(ver_before.contains(String("pre_auth VerifyWait")), "VerifyWait passed pre_auth: {ver_before}")
+    yes(not ver_before.contains(String("player_login VerifyWait false")), "VerifyWait deferred in LoginState.Verifying: {ver_before}")
+    yes(not rig.clients[ver_waiter].closed and rig.took(ver_waiter, 0x7A), "VerifyWait open with custom 0x7A reply")
+    rig.tick(50)
+    let ver_after = plugin_logs(mut rig)
+    yes(ver_after.contains(String("player_login VerifyWait false")), "tick_login resumed VerifyWait: {ver_after}")
+    yes(not rig.clients[ver_waiter].closed, "VerifyWait remained open after tick_login")
+    rig.tick(50)
+    yes(rig.took(ver_waiter, ClientboundFinishConfiguration.id(State.Configuration)), "VerifyWait buffered ack + known packs entered Configuration via login_waited")
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), ver_waiter)
+    rig.tick(50)
+    yes(rig.took(ver_waiter, ClientboundLogin.id(State.Play)), "VerifyWait entered Play cleanly")
+    rig.close(ver_waiter)
+    for who in ver_fillers { rig.close(who) }
+    rig.settle()
+    rig.tick(50)
+    rig.tick(50)
+    no_error_logs(mut rig.server, "Verifying wait")
+    _ = plugin_logs(mut rig)
+
+    // 7f. Transferred TRANSLATE_FLAG_OWN_LOGIN waiting in LoginState.Verifying on a server with a
+    //     restart secret must skip asks_restart_cookie rather than entering LoginState.Cookie.
+    let secret = join(dir.copy(), "calcite-restart.secret")
+    _ = secret_at(secret.copy())!
+    rig.server.set_restart_secret_path(secret)
+    rig.clients = []
+    let v_ctrl = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Transfer }, State.Handshake), v_ctrl)
+    rig.send(packet(ServerboundHello { name: "VanillaXfer", profile_id: Uuid.new(0, 0) }, State.Login), v_ctrl)
+    rig.tick(50)
+    yes(rig.took(v_ctrl, ClientboundCookieRequest.id(State.Login)), "vanilla transfer control receives restart ClientboundCookieRequest")
+    rig.close(v_ctrl)
+    rig.settle()
+    rig.tick(50)
+    _ = plugin_logs(mut rig)
+
+    rig.clients = []
+    var xfer_fillers = List<usize>()
+    for i in 0..cap {
+        let who = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), who)
+        rig.send(packet(ServerboundHello { name: "XferFill{i}", profile_id: Uuid.new(0, 0) }, State.Login), who)
+        xfer_fillers.push(who)
+    }
+    rig.tick(50)
+    _ = plugin_logs(mut rig)
+    let xfer_waiter = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Transfer }, State.Handshake), xfer_waiter)
+    rig.send(packet_bytes(0x55, String("TransferWait").to_bytes()), xfer_waiter)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), xfer_waiter)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), xfer_waiter)
+    let xfer_before = plugin_logs(mut rig)
+    yes(xfer_before.contains(String("pre_auth TransferWait")), "TransferWait passed pre_auth: {xfer_before}")
+    yes(not xfer_before.contains(String("player_login TransferWait true")), "TransferWait deferred in LoginState.Verifying: {xfer_before}")
+    yes(not rig.clients[xfer_waiter].closed and rig.took(xfer_waiter, 0x7A), "TransferWait open with 0x7A reply")
+    rig.tick(50)
+    let xfer_after = plugin_logs(mut rig)
+    yes(not xfer_after.contains(String("login_cookie_request")), "asks_restart_cookie skipped own_login without sending ClientboundCookieRequest: {xfer_after}")
+    yes(xfer_after.contains(String("player_login TransferWait true")), "TransferWait ran player_login directly with transferred=true: {xfer_after}")
+    rig.tick(50)
+    yes(rig.took(xfer_waiter, ClientboundFinishConfiguration.id(State.Configuration)), "TransferWait entered Configuration without dropping buffered ack")
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), xfer_waiter)
+    rig.tick(50)
+    yes(rig.took(xfer_waiter, ClientboundLogin.id(State.Play)), "TransferWait entered Play cleanly")
+    rig.close(xfer_waiter)
+    for who in xfer_fillers { rig.close(who) }
+    rig.settle()
+    rig.tick(50)
+    rig.tick(50)
+    no_error_logs(mut rig.server, "transferred own_login Verifying wait")
+    _ = plugin_logs(mut rig)
+
+    // 7g. Client disconnecting mid-PreAuth wait and mid-Verifying wait cleans up cleanly.
+    rig.clients = []
+    var drop_pre_fillers = List<usize>()
+    for _ in 0..cap {
+        let who = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), who)
+        drop_pre_fillers.push(who)
+    }
+    rig.tick(50)
+    let drop_pre = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), drop_pre)
+    for i in 0..cap {
+        rig.send(packet(ServerboundHello { name: "DropPre{i}", profile_id: Uuid.new(0, 0) }, State.Login), drop_pre_fillers[i])
+    }
+    rig.send(packet_bytes(0x55, String("DropPreAuth").to_bytes()), drop_pre)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), drop_pre)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), drop_pre)
+    yes(not plugin_logs(mut rig).contains(String("pre_auth DropPreAuth")) and not rig.clients[drop_pre].closed, "DropPreAuth waiting in PreAuth")
+    rig.close(drop_pre)
+    for who in drop_pre_fillers { rig.close(who) }
+    rig.settle()
+    rig.tick(50)
+    rig.tick(50)
+    yes(not plugin_logs(mut rig).contains(String("pre_auth DropPreAuth")), "disconnected DropPreAuth skipped on pre_auth_waiting")
+    no_error_logs(mut rig.server, "disconnect mid PreAuth wait")
+
+    rig.clients = []
+    var drop_ver_fillers = List<usize>()
+    for i in 0..cap {
+        let who = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), who)
+        rig.send(packet(ServerboundHello { name: "DropVer{i}", profile_id: Uuid.new(0, 0) }, State.Login), who)
+        drop_ver_fillers.push(who)
+    }
+    rig.tick(50)
+    _ = plugin_logs(mut rig)
+    let drop_ver = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), drop_ver)
+    rig.send(packet_bytes(0x55, String("DropVerify").to_bytes()), drop_ver)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), drop_ver)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), drop_ver)
+    let drop_ver_before = plugin_logs(mut rig)
+    yes(drop_ver_before.contains(String("pre_auth DropVerify")) and not drop_ver_before.contains(String("player_login DropVerify false")), "DropVerify waiting in Verifying")
+    rig.close(drop_ver)
+    for who in drop_ver_fillers { rig.close(who) }
+    rig.settle()
+    rig.tick(50)
+    rig.tick(50)
+    yes(not plugin_logs(mut rig).contains(String("player_login DropVerify false")), "disconnected DropVerify skipped on tick_login")
+    no_error_logs(mut rig.server, "disconnect mid Verifying wait")
 
     // 7c. Handshake with protocol 778 -> plugin claims translation, verifies state + connection_info, emits 0x65!
     let c3 = rig.net.connect("127.0.0.1", port)!
@@ -1434,6 +1914,9 @@ pub fn main() {
     tcp_raw_frame_translation()
     tcp_own_login_encryption_and_compression()
     tcp_own_login_ack_and_hot_restart_refused()
+    tcp_own_login_ack_waits_for_duplicate()
+    tcp_own_login_ack_waits_until_max_login_ticks()
+    tcp_own_login_disconnect_mid_wait()
     native_plugin_sdk_e2e()
     println("ok")
 }

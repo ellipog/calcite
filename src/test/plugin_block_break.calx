@@ -29,6 +29,7 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.time.{Timestamp}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos}
 import storage.level.{LevelData, REDSTONE_EXPERIMENTS}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
@@ -2746,6 +2747,7 @@ import std.nbt.{Tag}
 @plugin(id: "quarry")
 pub struct Quarry {
     guard: Guard
+    audit_guard: AuditGuard
     late: Late
     mined: Mined
     second: Second
@@ -2753,6 +2755,7 @@ pub struct Quarry {
     outcome: Outcome
     paced: Paced
     resume: Resume
+    chain: Chain
 }
 
 @on("player_break_check")
@@ -2768,6 +2771,28 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
         if let err(reason) = ctx.event_cancel(false) {
             if reason.code == STATUS_DENIED {
                 try ctx.log(LOG_LEVEL_INFO, "veto {pos[0]} {op} {origin}")
+                return
+            }
+        }
+        fail AbiError { code: -1 }
+    }
+}
+
+@on("block_break_check")
+pub fn audit_guard(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(m) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = m["pos"] else fail AbiError { code: -1 }
+    if pos[1] != -52 { return }
+    let Tag.Long(op) = m["op"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = m["origin"] else fail AbiError { code: -1 }
+    let Tag.Byte(secondary) = m["secondary"] else fail AbiError { code: -1 }
+    if origin <= 0 or op < origin or (secondary == 0) != (op == origin) { fail AbiError { code: -1 } }
+    if pos[0] == -5 { fail AbiError { code: -1 } }
+    if pos[0] == 5 {
+        try ctx.event_cancel(true)
+        if let err(reason) = ctx.event_cancel(false) {
+            if reason.code == STATUS_DENIED {
+                try ctx.log(LOG_LEVEL_INFO, "audit_veto {pos[0]} {op} {origin}")
                 return
             }
         }
@@ -2849,6 +2874,19 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     if secondary != 0 {
         if let err(reason) = ctx.try_break_as_player(actor, world, here, after, origin) {
             if reason.code == STATUS_WRONG_PHASE or reason.code == STATUS_CONFLICT {
+                if pos[1] == -60 and pos[2] == 3 and pos[0] == 15 {
+                    for (delay, tx, ty, tz) in [(1u32, 15, -60, 4), (100u32, 14, -60, 3)] {
+                        var capture = e.fields.copy()
+                        capture.insert(String("next"), Tag.IntArray([tx, ty, tz]))
+                        _ = try schedule(ctx, TaskOn.Player(actor), delay, 0, Chain.callback(), to_bytes(Tag.Compound(capture)))
+                    }
+                } else if pos[1] == -60 and pos[2] == 3 and pos[0] == 14 {
+                    for delay in [98u32, 101u32] {
+                        var capture = e.fields.copy()
+                        capture.insert(String("next"), Tag.IntArray([13, -60, 3]))
+                        _ = try schedule(ctx, TaskOn.Player(actor), delay, 0, Chain.callback(), to_bytes(Tag.Compound(capture)))
+                    }
+                }
                 try ctx.log(LOG_LEVEL_INFO, "child {pos[0]} {op} {origin} {tick}")
                 return
             }
@@ -2863,6 +2901,28 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     }
     if pos[0] == 0 {
         try ctx.log(LOG_LEVEL_INFO, "direct {op}")
+        return
+    }
+    if pos[2] == 3 and pos[0] == -1 {
+        // Request the boundary, two near misses, and four guarded targets
+        // (ordinary veto and fault for both player_break_check and block_break_check).
+        for (tx, ty, tz) in [(15, -60, 3), (15, -60, 4), (14, -54, 3), (3, -52, 3), (-4, -52, 3), (5, -52, 3), (-5, -52, 3)] {
+            let target = BlockPos { x: tx, y: ty, z: tz }
+            let expected = try ctx.block_get(world, target)
+            let ticket = try ctx.try_break_as_player(actor, world, target, expected, origin)
+            try ctx.log(LOG_LEVEL_INFO, "root {pos[0]} {op} {ticket} {tick}")
+        }
+        return
+    }
+    if pos[2] == 3 and pos[0] == 2 {
+        // 3D all-axes diagonal boundary relative to (2, -60, 3):
+        // (+12, +8, +6) has d^2 = 244 <= 256; (+12, +8, +7) has d^2 = 257 > 256.
+        for (tx, ty, tz) in [(14, -52, 9), (14, -52, 10)] {
+            let target = BlockPos { x: tx, y: ty, z: tz }
+            let expected = try ctx.block_get(world, target)
+            let ticket = try ctx.try_break_as_player(actor, world, target, expected, origin)
+            try ctx.log(LOG_LEVEL_INFO, "root {pos[0]} {op} {ticket} {tick}")
+        }
         return
     }
     let x = if pos[2] == 3 { 12 } else if pos[0] == 2 { 3 } else if pos[0] == -2 { -3 } else { 0 }
@@ -2952,6 +3012,26 @@ pub fn paced(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     }
 }
 
+@task
+pub fn chain(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let e = match Event.read(0u32, captures) { ok(value) => value, err(_) => fail AbiError { code: -1 } }
+    let actor = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Long(raw) = e.fields["world"] else fail AbiError { code: -1 }
+    let Tag.Long(origin) = e.fields["origin"] else fail AbiError { code: -1 }
+    let Tag.IntArray(next) = e.fields["next"] else fail AbiError { code: -1 }
+    let world = World { raw: u64.wrap(raw) }
+    let target = BlockPos { x: next[0], y: next[1], z: next[2] }
+    let state = try ctx.block_get(world, target)
+    let tick = try ctx.server_tick()
+    match ctx.try_break_as_player(actor, world, target, state, origin) {
+        ok(ticket) => try ctx.log(LOG_LEVEL_INFO, "chain {next[0]} {origin} {ticket} {tick}"),
+        err(reason) => {
+            if reason.code != STATUS_CONFLICT { fail reason }
+            try ctx.log(LOG_LEVEL_INFO, "expired {origin} {tick}")
+        },
+    }
+}
+
 @on("player_break_result")
 pub fn outcome(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
@@ -2963,6 +3043,9 @@ pub fn outcome(ctx: GlobalCtx, e: Event) ! AbiError {
     _ = try ctx.world_by_name(String("minecraft:overworld"))
     if (try ctx.server_players()).is_empty() { fail AbiError { code: -1 } }
     if ticket <= 0 or origin <= 0 or (op != 0 and op <= origin) { fail AbiError { code: -1 } }
+    if pos[0] == -4 or pos[0] == -5 {
+        if reason != "denied" or e.fields["check_failed"] != Tag.Byte(1) { fail AbiError { code: -1 } }
+    } else if e.fields.contains("check_failed") { fail AbiError { code: -1 } }
     try ctx.log(LOG_LEVEL_INFO, "result {reason} {pos[0]} {op} {origin} {ticket} {tick}")
 }
 "#
@@ -3034,6 +3117,8 @@ fn quarry_result(lines: List<String>, direct: String, reason: str, x: i32) {
         assert(lines == ["child {x} {pieces[3]} {root[2]} {settled}", reply.copy()], "missing committed child: {lines}")
     } else if x == 3 {
         assert(lines == ["veto 3 {pieces[3]} {root[2]}", reply.copy()], "preflight did not veto: {lines}")
+    } else if x == 5 {
+        assert(lines == ["audit_veto 5 {pieces[3]} {root[2]}", reply.copy()], "audit preflight did not veto: {lines}")
     } else {
         assert(lines.len() == 1 and (pieces[3] == "0") == (reason != "denied"), "unexpected operation: {lines}")
     }
@@ -3481,8 +3566,204 @@ fn quarry_scene(rig: mut Rig) {
     assert(answer(mut rig, "data get entity Steve SelectedItem") == before)
 }
 
-fn quarry_test(dir: String) {
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\"]\n")!
+fn quarry_reach(rig: mut Rig) {
+    let steve = steady_join(mut rig, "Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.tick()
+    _ = notices(mut rig)
+
+    // The same far side as the ordinary out_of_reach case. Only a linked
+    // request may use the grant. Walking away is different from teleporting.
+    quarry_set(mut rig, 1, 12, z: 3)
+    dig(mut rig, steve, 12, START_DESTROY_BLOCK, 10, 3)
+    assert(notices(mut rig).is_empty())
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:diamond_ore")
+    let direct = quarry_begin(mut rig, steve, 1, 11, 3)
+    rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(steve, packet(ServerboundMovePlayerPos { x: -5.5, y: -60.0, z: 0.5, flags: 1 }, State.Play))
+    rig.tick()
+    quarry_result(notices(mut rig), direct, "mined", 12)
+    quarry_pass(mut rig, "if entity @a[name=Steve,x=-5.5,y=-60,z=0.5,distance=..0.2] if block 12 -60 3 minecraft:air")
+    quarry_pick(mut rig, "Steve", 2)
+    let xp = ore_xp(mut rig)
+    assert(xp >= 3 and xp <= 7, "linked ore XP {xp}")
+    quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:diamond",count:1}}]"#)
+
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    quarry_set(mut rig, 1, 12, z: 3)
+    let stale = quarry_begin(mut rig, steve, 1, 12, 3)
+    rig.console("setblock 12 -60 3 minecraft:gold_ore")
+    rig.tick()
+    quarry_result(notices(mut rig), stale, "stale", 12)
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:gold_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    quarry_set(mut rig, 1, 12, z: 3)
+    let interrupted = quarry_begin(mut rig, steve, 1, 13, 3)
+    rig.console("tp Steve 0.5 -60 -0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+    quarry_result(notices(mut rig), interrupted, "interrupted", 12)
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    // Dimension change invalidates origin reach both while away (wrong_world)
+    // and after returning to the original dimension (interrupted).
+    quarry_set(mut rig, 1, 12, z: 3)
+    let cross_dim = quarry_begin(mut rig, steve, 1, 14, 3)
+    rig.console("execute in minecraft:the_nether run tp Steve 0.5 64 0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+    quarry_result(notices(mut rig), cross_dim, "wrong_world", 12)
+    quarry_pass(mut rig, "in minecraft:overworld if block 12 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+    rig.console("execute in minecraft:overworld run tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+
+    quarry_set(mut rig, 1, 12, z: 3)
+    let roundtrip = quarry_begin(mut rig, steve, 1, 15, 3)
+    rig.console("execute in minecraft:the_nether run tp Steve 0.5 64 0.5")
+    rig.accept_pending(steve)
+    rig.console("execute in minecraft:overworld run tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+    quarry_result(notices(mut rig), roundtrip, "interrupted", 12)
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    // Death and respawn invalidate origin reach even when keep_inventory
+    // preserves the exact tool at the same spawn position.
+    rig.console("gamerule keep_inventory true")
+    rig.console("spawnpoint Steve 0 -60 0")
+    quarry_set(mut rig, 1, 12, z: 3)
+    let respawned = quarry_begin(mut rig, steve, 1, 16, 3)
+    rig.console("kill Steve")
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    quarry_result(notices(mut rig), respawned, "interrupted", 12)
+    rig.accept_pending(steve)
+    rig.send(steve, named("player_loaded", Writer.new()))
+    rig.console("gamerule keep_inventory false")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+    quarry_pass(mut rig, "if block 12 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+
+    // 3D all-axes diagonal boundary relative to origin (2, -60, 3):
+    // (+12, +8, +6) -> (14, -52, 9) has d^2 = 244 <= 256 (allowed);
+    // (+12, +8, +7) -> (14, -52, 10) has d^2 = 257 > 256 (out_of_reach).
+    quarry_set(mut rig, 2, 12, z: 3)
+    for pos in ["14 -52 9", "14 -52 10"] {
+        rig.console("setblock {pos} minecraft:diamond_ore")
+    }
+    rig.tick()
+    _ = notices(mut rig)
+    dig(mut rig, steve, 2, START_DESTROY_BLOCK, 17, 3)
+    let diag_roots = notices(mut rig)
+    assert(diag_roots.len() == 2 and diag_roots[0].starts_with("root 2 ") and diag_roots[1].starts_with("root 2 "), "diagonal roots: {diag_roots}")
+    rig.tick()
+    let diag_replies = notices(mut rig)
+    assert(diag_replies.len() == 3, "diagonal results: {diag_replies}")
+    quarry_result([diag_replies[0].copy(), diag_replies[1].copy()], diag_roots[0].copy(), "mined", 14)
+    quarry_result([diag_replies[2].copy()], diag_roots[1].copy(), "out_of_reach", 14)
+    quarry_pass(mut rig, "if block 14 -52 9 minecraft:air if block 14 -52 10 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 2)
+    let diag_xp = ore_xp(mut rig)
+    assert(diag_xp >= 3 and diag_xp <= 7, "diagonal ore XP {diag_xp}")
+
+    // The first child lies exactly 16 blocks from the root. The next is only
+    // one block from that child, but its squared distance from the root is 257.
+    // Guarded targets cover ordinary veto vs fault on both player_break_check
+    // and block_break_check (action_audit). After child (15, -60, 3) finishes
+    // mining, chained follow-ups verify remember_break neither re-anchors to
+    // the child nor resets the 200-tick lifetime.
+    quarry_set(mut rig, -1, 15, z: 3)
+    for pos in ["15 -60 4", "14 -54 3", "3 -52 3", "-4 -52 3", "5 -52 3", "-5 -52 3", "14 -60 3", "13 -60 3"] {
+        rig.console("setblock {pos} minecraft:diamond_ore")
+    }
+    rig.tick()
+    _ = notices(mut rig)
+    dig(mut rig, steve, -1, START_DESTROY_BLOCK, 18, 3)
+    let roots = notices(mut rig)
+    assert(roots.len() == 7, "linked requests: {roots}")
+    for row in roots { assert(row.starts_with("root -1 "), "linked requests: {roots}") }
+    let origin = roots[0].split(" ")[2].copy()
+    quarry_pass(mut rig, "if block -1 -60 3 minecraft:air if block 15 -60 3 minecraft:diamond_ore")
+    rig.tick()
+    let replies = notices(mut rig)
+    assert(replies.len() == 12, "linked results: {replies}")
+    quarry_result([replies[0].copy(), replies[1].copy()], roots[0].copy(), "mined", 15)
+    quarry_result([replies[2].copy()], roots[1].copy(), "out_of_reach", 15)
+    quarry_result([replies[3].copy()], roots[2].copy(), "out_of_reach", 14)
+    quarry_result([replies[4].copy(), replies[5].copy()], roots[3].copy(), "denied", 3)
+    assert(replies[6] == "fault quarry", "missing guard failure: {replies}")
+    quarry_result([replies[7].copy()], roots[4].copy(), "denied", -4)
+    quarry_result([replies[8].copy(), replies[9].copy()], roots[5].copy(), "denied", 5)
+    assert(replies[10] == "fault quarry", "missing audit guard failure: {replies}")
+    quarry_result([replies[11].copy()], roots[6].copy(), "denied", -5)
+    quarry_pass(mut rig, "if block 15 -60 3 minecraft:air")
+    for pos in ["15 -60 4", "14 -54 3", "3 -52 3", "-4 -52 3", "5 -52 3", "-5 -52 3", "14 -60 3", "13 -60 3"] {
+        quarry_pass(mut rig, "if block {pos} minecraft:diamond_ore")
+    }
+    quarry_pick(mut rig, "Steve", 2)
+    let earned = ore_xp(mut rig)
+    assert(earned >= 3 and earned <= 7, "wrong XP after refusals: {earned}")
+
+    // Follow-up chained after child (15, -60, 3) finished mining: (15, -60, 4)
+    // is 1 block from that child, yet still out_of_reach from root (-1, -60, 3).
+    rig.tick()
+    let reanchor = notices(mut rig)
+    assert(reanchor.len() == 1 and reanchor[0].starts_with("chain 15 {origin} "), "chained reanchor request: {reanchor}")
+    rig.tick()
+    quarry_result(notices(mut rig), reanchor[0].copy(), "out_of_reach", 15)
+    quarry_pass(mut rig, "if block 15 -60 4 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 2)
+
+    // Mid-lifetime chained child at root_tick + 101 -> mined at root_tick + 102.
+    // Its own follow-ups at root_tick + 200 (settled at +201) and +203 are only
+    // ~100 ticks after the child, yet must still fail because remember_break
+    // keeps root_tick instead of resetting the 200-tick lifetime.
+    rig.tick_n(97)
+    assert(notices(mut rig).is_empty(), "unexpected mid-chain notices")
+    rig.tick()
+    let mid = notices(mut rig)
+    assert(mid.len() == 1 and mid[0].starts_with("chain 14 {origin} "), "mid-lifetime chain request: {mid}")
+    rig.tick()
+    quarry_result(notices(mut rig), mid[0].copy(), "mined", 14)
+    quarry_pass(mut rig, "if block 14 -60 3 minecraft:air if block 13 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 3)
+
+    rig.tick_n(97)
+    assert(notices(mut rig).is_empty(), "unexpected pre-expiry notices")
+    rig.tick()
+    let boundary = notices(mut rig)
+    assert(boundary.len() == 1 and boundary[0].starts_with("chain 13 {origin} "), "boundary chain request: {boundary}")
+    rig.tick()
+    quarry_result(notices(mut rig), boundary[0].copy(), "interrupted", 13)
+    rig.tick()
+    assert(notices(mut rig).is_empty(), "unexpected post-boundary notices")
+    rig.tick()
+    let expired = notices(mut rig)
+    assert(expired.len() == 1 and expired[0].starts_with("expired {origin} "), "post-expiry chain request: {expired}")
+    quarry_pass(mut rig, "if block 13 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 3)
+}
+
+fn quarry_test(dir: String, extended: bool = false) {
+    if extended {
+        write_text(join(dir.copy(), "plugins/quarry.toml"), "id = \"quarry\"\nversion = \"1.0.0\"\napi_version = \"1.6\"\ncapabilities = [\"events\", \"mine_as_player\", \"protect_mining\", \"mine_from_origin\", \"action_audit\"]\n")!
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\", \"mine_from_origin\", \"action_audit\"]\n")!
+    } else {
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\", \"action_audit\"]\n")!
+    }
     let net = Net.new()!
     var server = open_server_on(quarry_data(), Link.record(net), "{dir}/record", true)
     server.install_plugins(mining_host(dir, false))
@@ -3490,14 +3771,15 @@ fn quarry_test(dir: String) {
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let runtime = rig.server.driver.value!.host.plugins[0].runtime.copy()
-    quarry_scene(mut rig)
+    if extended { quarry_reach(mut rig) } else { quarry_scene(mut rig) }
     stopped(mut rig)
     _ = rig.server.take_logs()
     write("{dir}/quarry.log", rig.server.take_log())!
     for workers in [1usize, 4usize] {
         run_child_on("plugin_block_break", "CALCITE_QUARRY_REPLAY", dir.copy(), workers, true)
     }
-    println("{runtime} player mining checked with 1 and 4 worker replay")
+    if extended { println("{runtime} origin reach checked with 1 and 4 worker replay") }
+    else { println("{runtime} player mining checked with 1 and 4 worker replay") }
 }
 
 fn quarry_fixtures() {
@@ -3508,7 +3790,7 @@ fn quarry_fixtures() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "quarry", String(QUARRY), "\"events\", \"mine_as_player\", \"protect_mining\"", runtime == "wasm", "1.4"), "building quarry needs calx")
+            assert(build_plugin(dir.copy(), "quarry", String(QUARRY), "\"events\", \"mine_as_player\", \"protect_mining\", \"action_audit\"", runtime == "wasm", "1.4"), "building quarry needs calx")
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_block_break", "CALCITE_QUARRY_DIR", dir)
@@ -3892,7 +4174,14 @@ pub fn main() {
         if let d = mut server.driver.value { d.host.shutdown() }
         return
     }
+    if let dir = variable("CALCITE_QUARRY_REACH") {
+        quarry_test(dir, true)
+        return
+    }
     if let dir = variable("CALCITE_QUARRY_DIR") {
+        let linked = temp_dir()!
+        copy_dir_all(join(dir.copy(), "plugins"), join(linked.copy(), "plugins"))!
+        run_child("plugin_block_break", "CALCITE_QUARRY_REACH", linked)
         quarry_test(dir)
         return
     }

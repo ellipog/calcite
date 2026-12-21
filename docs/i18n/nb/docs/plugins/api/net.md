@@ -496,3 +496,17 @@ int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, ui
 | `mapping` | `bytes` | Little-endian `u32`-par: server-ID (eller blokktilstands-ID for `block`), deretter klientens reserve-ID. |
 
 Returnerer 0 når kallet lykkes.
+
+## custom_payload_channel
+
+Identifiserer kanalen for den gjeldende egendefinerte nyttelasten. Det numeriske målet og bytene i nyttelasten er uendret. Gir `wrong_phase` utenfor et `message`-kall i nettverksomfanget for en kanal som dette programtillegget eier, også under en konfigurasjonsoppgave.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 240 | 1.6 | net | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Kanalens fulle ID med navnerom.

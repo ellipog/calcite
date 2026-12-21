@@ -47,3 +47,22 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 | `properties` | `bytes` | Um composto NBT com as propriedades e as configurações de cada estado. |
 
 Resultado: `u32`. O primeiro ID de estado do bloco. Os demais seguem em ordem de base mista.
+
+## recipe_register
+
+Registra uma receita durante o carregamento. Use o prefixo `minecraft:` com `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` ou `smithing_trim`. Pacotes de dados têm prioridade. Alterações exigem reiniciar o servidor. O limite é de 256 receitas por plugin e 1024 no total. Em receitas com formato, sem formato e de transmutação, defina `player_only` como true para excluir a fabricação automática e a mistura de corantes. Verifique as permissões do jogador em `craft_item`. O padrão é false. Para um ornamento, informe o identificador de `pattern` no lugar de `result`. O servidor ignora receitas cujo padrão não está disponível.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, somente durante o carregamento | `registries` | `custom_registries` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | ID da receita no espaço de nomes deste plugin, com até 256 bytes. |
+| `definition` | `str` | JSON de pacote de dados com até 8192 bytes. Resultados e ingredientes da grade aceitam itens do jogo ou itens baseados neles que o plugin já registrou. Na grade, `{item, components}` exige correspondência exata de cada componente indicado, incluindo os valores padrão do item. Essas receitas ficam fora do livro de receitas. Resultados e verificações na grade aceitam nomes, descrição, modelo de item, dados de modelo personalizados, `minecraft:potion_contents` e `minecraft:potion_duration_scale` (ponto flutuante de 0 a 64). Uma poção pode combinar uma base do jogo com até 32 efeitos personalizados (1–1000000 ticks, amplificador de 0 a 255). As estações aceitam como entrada IDs do jogo ou listas não vazias de IDs. O cozimento e o cortador de pedras usam um único `ingredient`. O cozimento exige `cookingtime` (1–32767 ticks). O campo opcional `experience` aceita de 0 a 32767 e deve ser 0 em fogueiras. Na fabricação de poções, `input` e `reagent` são objetos com `item` e o filtro opcional `potion_contents.potions` para poções base. `output` gera um item por frasco compatível. A ferraria exige `base`, aceita `template` e `addition` opcionais e gera um único item em `result`. A transmutação recebe IDs do jogo ou listas sem sobreposição para `input` e `material`. Copia as alterações de componentes da entrada para um único `result` distinto do jogo, sem sobrescrever componentes. `material_count` fixa de 1 a 8 espaços, com padrão 1. Na fermentação, filtre `potion_contents.effects` com `contains`, `count` e `size`. Cada teste associa IDs de efeitos a intervalos opcionais de `duration` e `amplifier` e aos booleanos `ambient` e `visible`. Cada lista e teste aceita de 1 a 32 entradas. Se indicar `potions` e `effects`, ambos devem corresponder. |
+
+Retorna 0 se a operação for bem-sucedida.

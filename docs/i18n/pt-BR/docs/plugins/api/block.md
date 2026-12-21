@@ -233,7 +233,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## try_break_as_player
 
-Coloca um bloco na fila para um tick posterior. Primeiro, inscreva-se em `player_mined` e `player_break_result`. A última quebra direta bem-sucedida no modo sobrevivência autoriza solicitações por até 200 ticks. Antes de minerar, o servidor verifica novamente o jogador conectado, o mundo, a região, o alcance, o bloco e a ferramenta. Uma solicitação rejeitada nunca minera o bloco.
+Coloca um bloco na fila para um tick posterior. Primeiro, inscreva-se em `player_mined` e `player_break_result`. A última quebra direta bem-sucedida no modo sobrevivência autoriza solicitações por até 200 ticks. Antes de minerar, o servidor verifica novamente o jogador conectado, o mundo, a região, o alcance, o bloco e a ferramenta. Uma solicitação rejeitada nunca minera o bloco. Com `mine_from_origin`, alvos fora do alcance normal também são aceitos a até 16 blocos da extração original em três dimensões. As quebras seguintes não alteram o centro nem renovam o prazo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -272,13 +272,34 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 Resultado: `u32`. O ID de execução do estado do bloco.
 
+## blocks_transform
+
+Espelha uma caixa de estados de bloco e depois a gira. As posições e os estados seguem as regras de posicionamento de estruturas do vanilla. Os estados personalizados mantêm seus IDs. Nenhum bloco é lido ou gravado. O buffer não contém dados de entidades de bloco nem entidades. Retorna `wrong_phase` se o registro ativo da região não estiver disponível e `bad_argument` se a caixa, o tamanho do buffer, um ID de estado, o espelhamento ou a rotação forem inválidos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 239 | 1.6 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Só as dimensões importam, incluindo as duas extremidades. O limite é de 4.096 blocos. |
+| `states` | `bytes` | Os bytes de `blocks_read`, um `u32` little-endian por bloco na ordem Y, Z, X. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | O espelhamento aplicado primeiro. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | A rotação após o espelhamento. |
+
+Resultado: `bytes`. O mesmo formato para `blocks_write`, a partir do novo canto com as menores coordenadas. Um quarto de volta troca os comprimentos em X e Z. Y não muda.
+
 ## break_blocks_as_player
 
 Após minerar um bloco diretamente no modo sobrevivência, enfileire de 1 a 1024 blocos distintos em ordem. Inscreva-se em `player_mined`. O servidor valida toda a lista antes de aceitá-la e verifica cada bloco novamente ao processá-lo. Se um bloco pai falhar, todos os descendentes ficam bloqueados. Consulte `break_batch_result` em vez de esperar por `player_break_result`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.6 | region | `mine_as_player` | `core` | independente da versão do protocolo |
+| 244 | 1.6 | region | `mine_as_player` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -300,7 +321,7 @@ A partir do próximo tick, leia até 64 resultados já definidos em ordem. Avanc
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region, global | `mine_as_player` | `core` | independente da versão do protocolo |
+| 245 | 1.6 | region, global | `mine_as_player` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);

@@ -233,7 +233,7 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 ## try_break_as_player
 
-ブロック 1 個を後続のティックで処理するキューに入れます。先に `player_mined` と `player_break_result` を購読してください。サバイバルでプレイヤーが最後に直接採掘に成功してから最大 200 ティックの間、要求を送れます。採掘前にサーバーがプレイヤーの現在の状態、ワールド、リージョン、リーチ、ブロック、道具を再確認します。拒否された要求でブロックを採掘することはありません。
+ブロック 1 個を後続のティックで処理するキューに入れます。先に `player_mined` と `player_break_result` を購読してください。サバイバルでプレイヤーが最後に直接採掘に成功してから最大 200 ティックの間、要求を送れます。採掘前にサーバーがプレイヤーの現在の状態、ワールド、リージョン、リーチ、ブロック、道具を再確認します。拒否された要求でブロックを採掘することはありません。`mine_from_origin` があれば、通常のリーチ外でも最初に採掘したブロックからの三次元距離が 16 ブロック以内なら対象にできます。追加の採掘で中心や期限は変わりません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -272,13 +272,34 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 結果: `u32`. ブロック状態のランタイム ID。
 
+## blocks_transform
+
+直方体の範囲のブロック状態を反転してから回転します。位置と状態にはバニラの構造物配置と同じ規則を使います。カスタム状態の ID は変わりません。ワールドのブロックの読み書きは行いません。バッファにはブロックエンティティのデータもエンティティも含まれません。リージョンの有効なレジストリを利用できない場合は `wrong_phase`、範囲、バッファ長、状態 ID、反転または回転が不正な場合は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 239 | 1.6 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 両端を含めた各辺の長さだけを使います。最大 4,096 ブロックです。 |
+| `states` | `bytes` | `blocks_read` のバイト列。Y、Z、X の順にブロックごとにリトルエンディアンの `u32` を 1 つ格納します。 |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | 最初に適用する反転。 |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | 反転後に適用する回転。 |
+
+結果: `bytes`. 変換後の各座標が最小の角を起点とする `blocks_write` と同じ形式です。90° 回すと X と Z の長さが入れ替わります。Y は変わりません。
+
 ## break_blocks_as_player
 
 サバイバルでプレイヤーが直接採掘した後、異なるブロックを 1～1024 個、指定順にキューに入れます。`player_mined` を購読してください。サーバーは受理前にリスト全体を検証し、実行時に各ブロックを再確認します。親の採掘に失敗すると、その子孫も処理しません。`player_break_result` を待たずに `break_batch_result` を確認してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.6 | region | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+| 244 | 1.6 | region | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -300,7 +321,7 @@ int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region, global | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+| 245 | 1.6 | region, global | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);

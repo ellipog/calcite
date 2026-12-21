@@ -1,0 +1,429 @@
+module test.cal_2568
+
+// CAL-2568: during a split tick, a lend of a mob takes only the running owner's rows, by its owner
+// and not by where `source` would read it. One owner's turn asking for another owner's mob, by
+// `lend_mob` or `lend_mob_box`, giving it orders, telling it it holds a knot, or pushing it with a
+// removed boat, gets none and leaves the row and its cut copy alone: with no cut read, as a split
+// tick's callbacks run, with the cut read and the row not yet copied, with live remote reads forced
+// for a test, and with the row a sealed owner's lent mob that kept no cut copy (CAL-2305), which a
+// read by `source` stops the server for. Its own mobs, a command in the turn and the barrier still
+// lend them. A knot another owner's turn made this tick, past its cut, which a mob here found and
+// held as `knot_for` does, is mailed to the barrier by its live UUID when a leash leaves it, as one
+// in the cut is. In the rig, a West pig and an East pig, 714 blocks apart, whose saved leads name
+// the same West fence share one knot on their first tick, the East pig's lead dropped, with the
+// West owner sealed that tick (CAL-2305), and the run sends the same raw play bytes and keeps the
+// same state with cut copies skipped on 1 and 4 workers, every cut copy kept, and the eager cut.
+
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import nbt.tag.{Tag}
+import world.attributes.{Wearing}
+import world.boat.{Boat}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.entities.{AreaEffect, Entities, EntityMail, EntityTicking, StackSizes}
+import world.experience_orb.{Follower}
+import world.knot.{LeashKnot}
+import world.living.{LivingFacts, Shown}
+import world.mob.{Mob, MobLight, MobOrder, PIG}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct FlatWorld {
+    stone: u32
+}
+
+impl CollisionBlocks for FlatWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = (x, z)
+        return some(if y <= 0 { self.stone } else { 0 })
+    }
+}
+
+impl EntityTicking for FlatWorld {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+}
+
+impl MobLight for FlatWorld {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 {
+        _ = (x, y, z)
+        return 0.0f32
+    }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return true
+    }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
+        _ = (x, y, z)
+        return none
+    }
+    fn bright_outside(self) -> bool {
+        return false
+    }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+}
+
+struct NoWear {}
+
+impl StackSizes for NoWear {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
+impl Wearing for NoWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+struct Setup {
+    lf: LivingFacts
+    f: Facts
+    mf: MobFacts
+    pig: u32
+    world: FlatWorld
+}
+
+// Owner 0's pig 1 at x 0.5 and knot 3 by it, owner 1's pig 2 at x 1024.5, the tick's cut taken.
+fn split_pigs(s: Setup) -> Entities {
+    var list = Entities.new()
+    list.add_mob(Mob.made(s.lf, s.mf, PIG, s.pig, 1, 1, 0.5, 1.0, 0.5))
+    list.add_mob(Mob.made(s.lf, s.mf, PIG, s.pig, 2, 2, 1024.5, 1.0, 0.5))
+    list.add_knot(LeashKnot.made(3, 3, (2, 1, 0)))
+    var homes = Map<i32, usize>()
+    homes.insert(1, 0)
+    homes.insert(2, 1)
+    homes.insert(3, 0)
+    list.migrate(homes, 2)
+    list.begin_tick()
+    return list
+}
+
+// Owner 0's turn asks for owner 1's pig 2 every way a mob is lent, and gets none, freezing nothing.
+fn refused(list: mut Entities, case: str) {
+    let frozen = list.dirty_cut_count()
+    if let m = list.lend_mob(2) {
+        list.give_back_mob(m)
+        panic("{case}: owner 0's turn lent owner 1's pig")
+    }
+    if let bx = list.lend_mob_box(2) {
+        list.give_back_mob_box(bx)
+        panic("{case}: owner 0's turn lent owner 1's pig boxed")
+    }
+    list.give_orders(2, [MobOrder.Stop])
+    list.hold_knot(2, 3)
+    check(list.dirty_cut_count() == frozen, "{case}: owner 0's turn froze owner 1's pig")
+    check(list.contains(2), "{case}: owner 0's turn lost owner 1's pig")
+}
+
+// Owner 0's turn lends its own pig and gives it orders and its knot.
+fn own_lends(list: mut Entities, case: str) {
+    let m = list.lend_mob(1) else panic("{case}: owner 0's turn didn't lend its own pig")
+    list.give_back_mob(m)
+    let bx = list.lend_mob_box(1) else panic("{case}: owner 0's turn didn't lend its own pig boxed")
+    list.give_back_mob_box(bx)
+    list.give_orders(1, [MobOrder.Stop])
+    list.hold_knot(1, 3)
+}
+
+// At the barrier: owner 1's pig has no orders and holds nothing, owner 0's has both, and both lend.
+fn after_turn(list: mut Entities, case: str) {
+    let theirs = list.mob(2)
+    check(theirs.ai_orders == none, "{case}: owner 0's turn gave owner 1's pig orders")
+    check(theirs.holding == none, "{case}: owner 0's turn told owner 1's pig it holds a knot")
+    let mine = list.mob(1)
+    check(mine.ai_orders != none, "{case}: owner 0's turn didn't give its own pig orders")
+    let held = mine.holding else panic("{case}: owner 0's turn didn't tell its own pig it holds its knot")
+    check(held.held.id == 3, "{case}: owner 0's pig holds {held.held.id}, not knot 3")
+    for id in [1, 2] {
+        let m = list.lend_mob(id) else panic("{case}: the barrier didn't lend pig {id}")
+        list.give_back_mob(m)
+    }
+}
+
+// A callback in owner 0's turn, which runs with no cut read, where `source` gives the live row.
+fn no_cut_read(s: Setup) {
+    var list = split_pigs(s)
+    list.begin_owner(0)
+    refused(mut list, "no cut read")
+    own_lends(mut list, "no cut read")
+    // A command in owner 0's turn isn't the turn: it lends owner 1's pig.
+    list.commanding = true
+    let m = list.lend_mob(2) else panic("a command in owner 0's turn couldn't lend owner 1's pig")
+    list.give_back_mob(m)
+    list.commanding = false
+    list.end_owner()
+    after_turn(mut list, "no cut read")
+    list.end_tick()
+}
+
+// Owner 0's turn reading the cut, owner 1's pig not yet copied, where `source` gives the live row.
+fn cut_read(s: Setup) {
+    var list = split_pigs(s)
+    list.begin_owner(0)
+    list.read_cut(0)
+    refused(mut list, "cut read")
+    own_lends(mut list, "cut read")
+    list.close_cut()
+    list.end_owner()
+    after_turn(mut list, "cut read")
+    list.end_tick()
+}
+
+// Owner 0's turn reading the cut with live remote reads forced, owner 1's pig copied at the cut.
+fn forced_live(s: Setup) {
+    var list = split_pigs(s)
+    let m = list.lend_mob(2) else panic("the barrier didn't lend owner 1's pig")
+    list.give_back_mob(m)
+    check(list.dirty_cut_count() == 1, "the barrier's lend kept no cut copy of owner 1's pig")
+    list.debug_force_live_remote = true
+    list.begin_owner(0)
+    list.read_cut(0)
+    refused(mut list, "forced live")
+    own_lends(mut list, "forced live")
+    list.close_cut()
+    list.end_owner()
+    list.debug_force_live_remote = false
+    after_turn(mut list, "forced live")
+    list.end_tick()
+}
+
+// Owner 1 sealed, its pig lent to a worker turn with no cut copy (CAL-2305); owner 0's turn,
+// reading the cut, then asks for it.
+fn skipped_row(s: Setup) {
+    var list = split_pigs(s)
+    list.debug_skip_census = true
+    list.debug_skip_reach = true
+    list.plan_skips(s.world, List<Follower>(), some(s.lf.copy()), true)
+    check(list.sealed_owner(1) and not list.sealed_owner(0), "owner 1 wasn't sealed alone, 1024 blocks from owner 0")
+    list.begin_owner(1)
+    check(list.next_up(u64.MAX) == some(2), "owner 1's turn doesn't start with its pig")
+    list.end_owner()
+    var ctx = Entities.new()
+    _ = list.lend_turn(1, mut ctx, s.lf, s.f, s.world, NoWear {}, List<Follower>())
+    check(list.skipped_count() == 1, "owner 1's sealed turn kept a cut copy of its pig")
+    list.begin_owner(0)
+    list.read_cut(0)
+    refused(mut list, "skipped row")
+    own_lends(mut list, "skipped row")
+    list.close_cut()
+    list.end_owner()
+}
+
+// A knot owner 1's turn made on a fence this tick, past its cut, as its pig's saved lead does:
+// owner 0's turn finds it there, as `knot_for` does, and its pig holds it; a leash leaving it in
+// owner 0's turn mails it to the barrier by its live UUID, and lends it nothing.
+fn fresh_knot(s: Setup) {
+    var list = split_pigs(s)
+    list.begin_owner(1)
+    list.add_knot(LeashKnot.made(4, 4, (1026, 1, 0)))
+    list.end_owner()
+    list.begin_owner(0)
+    list.add_knot(LeashKnot.made(5, 5, (4, 1, 0)))
+    check(list.owner_slot(4) == some(1usize) and list.owner_slot(5) == some(0usize), "the new knots weren't owner 1's and owner 0's")
+    let frozen = list.dirty_cut_count()
+    check(list.knot_at((1026, 1, 0)) == some(4), "owner 0's turn didn't find owner 1's new knot")
+    check(not list.defer_own(5, Shown.KnotLeft(5)), "owner 0's turn deferred its own new knot")
+    check(not list.has_mail(0), "owner 0's turn mailed its own new knot")
+    check(list.defer_own(4, Shown.KnotLeft(4)), "owner 0's turn dealt with owner 1's new knot then and there")
+    if let k = list.lend_knot(4) {
+        list.give_back_knot(k)
+        panic("owner 0's turn lent owner 1's new knot")
+    }
+    let mail = list.take_mail(0)
+    check(mail.len() == 1, "owner 0's turn sent {mail.len()} letters for owner 1's new knot")
+    for (letter, _) in mail {
+        let EntityMail.Area(to, uuid, effect) = letter else panic("owner 0's turn sent owner 1's new knot no area letter")
+        check(to == 4 and some(uuid) == list.uuid_of(4), "owner 0's turn sent the letter for {to} by another UUID")
+        let AreaEffect.Callback(source, by, what) = effect.value else panic("owner 0's turn sent owner 1's new knot no callback")
+        check(source == 4 and by == uuid, "owner 0's turn sent the knot's callback as {source}'s, not its own")
+        let Shown.KnotLeft(knot) = what.value else panic("owner 0's turn sent owner 1's new knot another callback")
+        check(knot == 4, "owner 0's turn sent KnotLeft({knot}) to knot 4")
+    }
+    list.hold_knot(2, 4)
+    check(list.dirty_cut_count() == frozen, "owner 0's turn froze owner 1's new knot or pig")
+    list.hold_knot(1, 4)
+    list.end_owner()
+    let held = list.mob(1).holding else panic("owner 0's pig doesn't hold owner 1's new knot")
+    check(held.held.id == 4, "owner 0's pig holds {held.held.id}, not knot 4")
+    check(list.mob(2).holding == none, "owner 0's turn told owner 1's pig it holds a knot")
+    check(not list.defer_own(4, Shown.KnotLeft(4)), "the barrier deferred owner 1's new knot")
+    list.end_tick()
+}
+
+// A boat removed in owner 0's turn, reading the cut as a boat's tick does, pushes its own pig and
+// not owner 1's.
+fn removed_boat(s: Setup) {
+    var list = split_pigs(s)
+    var theirs = Boat.placed(6, 6, 1024.0, 1.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    theirs.body.removed = true
+    var mine = Boat.placed(7, 7, 0.0, 1.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    mine.body.removed = true
+    list.begin_owner(0)
+    list.read_cut(0)
+    let frozen = list.dirty_cut_count()
+    list.boat_push_removed_for_test(theirs.body, 2, s.lf, s.f, s.world)
+    check(list.dirty_cut_count() == frozen, "owner 0's removed boat froze owner 1's pig")
+    list.boat_push_removed_for_test(mine.body, 1, s.lf, s.f, s.world)
+    list.close_cut()
+    list.end_owner()
+    check(list.mob(2).living.body.vx == 0.0, "owner 0's removed boat pushed owner 1's pig")
+    check(list.mob(1).living.body.vx != 0.0, "owner 0's removed boat didn't push its own pig")
+    list.end_tick()
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    // Whether the West player's owner was sealed on the tick the pigs found their knot.
+    sealed: bool
+}
+
+fn passed(rig: mut Rig, command: str) -> bool {
+    return answer(mut rig, String(command)).contains("Test passed")
+}
+
+// Two creative players 720 blocks apart, quiet mobs by each and a fence in West; then a pig in West
+// by the fence and one in East, both with saved leads naming it, which make or find its knot on
+// their first tick, the East one's snapping.
+fn run_shared(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2568-{mode}-{threads}", "West", true, some(100))
+    var rig = made
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.tick_n(3)
+    let west = rig.clients[west_at].id
+    rig.server.set_eager_cut(mode == "eager")
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    for c in ["summon cow 6 -60 -4", "summon cow 716 -60 -4", "setblock 14 -60 14 minecraft:oak_fence"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(3)
+    check(not passed(mut rig, "execute if entity @e[type=minecraft:leash_knot]"), "{mode} {threads}: a knot was there before the pigs came")
+    let west_region = rig.server.entity_region(0, west)
+    let east_region = rig.server.entity_region(0, rig.clients[east_at].id)
+    check(west_region != none and west_region != east_region, "{mode} {threads}: the players didn't split: {west_region} and {east_region}")
+    let mobs = rig.server.mob_ids_for_test(0)
+    rig.console(String("summon pig 16 -60 16 \{NoAI:1b,leash:[I;14,-60,14],Tags:[\"p_west\"]\}"))
+    rig.console(String("summon pig 730 -60 14 \{NoAI:1b,leash:[I;14,-60,14],Tags:[\"p_east\"]\}"))
+    var pigs = List<i32>()
+    for id in rig.server.mob_ids_for_test(0) {
+        if not mobs.contains(id) {
+            pigs.push(id)
+        }
+    }
+    check(pigs.len() == 2, "{mode} {threads}: {pigs.len()} pigs came, not 2")
+    rig.tick_n(1)
+    var west_pigs = 0
+    var east_pigs = 0
+    for id in pigs {
+        let r = rig.server.entity_region(0, id)
+        if r == west_region {
+            west_pigs += 1
+        } else if r == east_region {
+            east_pigs += 1
+        }
+    }
+    check(west_pigs == 1 and east_pigs == 1, "{mode} {threads}: the pigs weren't one in each region: West {west_pigs}, East {east_pigs}")
+    let sealed = rig.server.mob_home_sealed(0, west)
+    let knots = answer(mut rig, String("execute if entity @e[type=minecraft:leash_knot]"))
+    check(knots.contains("Count: 1"), "{mode} {threads}: the pigs didn't share one knot: {knots}")
+    let east_lead = passed(mut rig, "execute if entity @e[type=minecraft:item,x=730,y=-60,z=14,distance=..3]")
+    check(east_lead, "{mode} {threads}: the East pig's snapped lead wasn't dropped")
+    rig.tick_n(20)
+    let state = "{answer(mut rig, "data get entity @e[tag=p_west,limit=1] leash")}\n{answer(mut rig, "data get entity @e[tag=p_east,limit=1] Pos")}\n{knots}\n{answer(mut rig, "execute if entity @e[type=minecraft:leash_knot]")}\n{answer(mut rig, "execute if entity @e[type=minecraft:item]")}"
+    check(mode != "eager" or rig.server.mob_turn_width(0) == 2, "{mode} {threads}: the players never split into two mob waves")
+    let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { west: w_bytes, east: e_bytes, state: state, sealed: sealed }
+}
+
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    let left = if i < a.len() { "ID {a[i].0}, {a[i].1.len()} bytes" } else { String("none") }
+    let right = if i < b.len() { "ID {b[i].0}, {b[i].1.len()} bytes" } else { String("none") }
+    return "first at packet {i} ({left} vs {right})"
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west)}")
+    check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east)}")
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    let types = v.registries.value.find_builtin(String("entity_type"))!
+    let f = Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    let pig = u32.wrap(v.registries.value.builtin[types].id(Identifier { namespace: "minecraft", path: String("pig") })!)
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    let s = Setup { lf: LivingFacts.new(f), f: f, mf: MobFacts.vanilla(1, [0], [0]), pig: pig, world: FlatWorld { stone: stone } }
+    no_cut_read(s)
+    cut_read(s)
+    forced_live(s)
+    skipped_row(s)
+    fresh_knot(s)
+    removed_boat(s)
+
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let skip1 = run_shared(v, rsa, 1usize, "skip")
+    let skip4 = run_shared(v, rsa, 4usize, "skip")
+    let full1 = run_shared(v, rsa, 1usize, "freeze_all")
+    let eager = run_shared(v, rsa, 1usize, "eager")
+    set_workers(original)
+    check(not skip1.west.is_empty() and not skip1.east.is_empty(), String("clients received no play packets"))
+    check(skip1.sealed and skip4.sealed and not full1.sealed and not eager.sealed, "the West owner wasn't sealed on the knot tick with cut copies skipped, or was without: skip {skip1.sealed}, 4 workers {skip4.sealed}, freeze all {full1.sealed}, eager {eager.sealed}")
+    check_same(skip1, full1, "skip vs CALCITE_FREEZE_ALL (1 worker)")
+    check_same(skip1, eager, "skip vs eager reference (1 worker)")
+    check_same(skip1, skip4, "skip 1 worker vs 4 workers")
+    println("cal_2568: foreign mob lends refused with no cut read, the cut read, live reads forced and a skipped row; a foreign new knot mailed by its live UUID; a removed boat pushed only its own pig; West sealed on the knot tick {skip1.sealed}; West {skip1.west.len()} and East {skip1.east.len()} packets identical (skip 1w vs 4w vs freeze-all vs eager)")
+    println("ok")
+}

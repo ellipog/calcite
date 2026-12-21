@@ -1,0 +1,308 @@
+// Held item requests use the player's actual hand and cooldown group. Replay the
+// interaction with one and four workers after comparing it with a vanilla control.
+module test.plugin_item_use
+
+import plugin.abi_v1.{EVENT_PLAYER_USE_ITEM}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ClientboundCooldown, ClientboundOpenScreen, ClientboundSetEntityData, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundUseItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+
+const ACTION: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "action", api: "1.6")
+pub struct Action {
+    request: Request
+}
+
+@on("player_use_item")
+pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else fail AbiError { code: -1 }
+    let name = try ctx.player_name(p)
+    let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -2 }
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -3 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -4 }
+    assert(e.fields["sneaking"] == Tag.Byte(0))
+    assert(e.fields["handled"] == Tag.Byte(0) and e.fields["cooldown_ticks"] == Tag.Int(0))
+    try ctx.log(LOG_LEVEL_INFO, "{name} {hand} {id}")
+    if name == "Alex" { return }
+    if id == "minecraft:compass" {
+        let menu = try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3")
+        _ = try ctx.inventory_open_virtual(p, menu, to_bytes(Tag.String(String("Gear"))))
+        try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
+        try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(22)))
+        return
+    }
+    if id == "minecraft:bow" {
+        try Event.cancel(ctx, true)
+        return
+    }
+    for bad in [-1, 72001] {
+        let err(problem) = ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(bad))) else fail AbiError { code: -5 }
+        assert(problem.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(field) = ctx.event_set_field("item", to_bytes(Tag.Compound(stack.copy()))) else fail AbiError { code: -6 }
+    assert(field.code == STATUS_DENIED)
+    if id == "minecraft:snowball" and stack.contains("count") and stack["count"] == Tag.Int(2) {
+        let inv = try ctx.player_inventory(p)
+        let slot = if hand == 0 { 0u32 } else { 40u32 }
+        let same = try ctx.inventory_get(inv, slot)
+        try ctx.inventory_set(inv, slot, same)
+        // Do not throw the replacement or apply a timer to it.
+        if hand == 0 { return }
+    }
+    if id == "minecraft:experience_bottle" {
+        // The edit must not turn this request into a throw of the new item.
+        let inv = try ctx.player_inventory(p)
+        try ctx.inventory_set(inv, 0, to_bytes(parse_snbt("\{id:'minecraft:snowball',count:1\}")!))
+        return
+    }
+    try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
+    if id == "minecraft:stick" or (id == "minecraft:ender_pearl" and hand == 1) { return }
+    try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(40)))
+    if id == "minecraft:egg" or id == "minecraft:ender_pearl" { try Event.cancel(ctx, true) }
+}
+"#
+
+fn notices(host: mut PluginHost) -> List<String> {
+    var lines = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("item-use listener {f.handler}: {f.message}") }
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+    }
+    return lines
+}
+
+fn check(rig: mut Rig, conditions: String) {
+    let result = answer(mut rig, "execute {conditions}")
+    assert(result.contains("Test passed"), "{conditions} gave {result}")
+}
+
+// Each recipient should get at most one add. Repeated or corrected packets
+// would be observable by a client even if the saved effect looked correct.
+fn request(rig: mut Rig, slot: usize, hand: i32, seq: i32, expected: List<(String, i32)>, repeat: bool = false, stop_use: bool = false) {
+    rig.clients[slot].play_bytes = some([])
+    rig.send(slot, packet(ServerboundUseItem { hand: hand, sequence: seq, y_rot: 0.0f32, x_rot: -20.0f32 }, State.Play))
+    if repeat {
+        rig.send(slot, packet(ServerboundUseItem { hand: hand, sequence: seq + 1, y_rot: 0.0f32, x_rot: -20.0f32 }, State.Play))
+    }
+    rig.send(slot, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(3)
+    var corrected = false
+    let last = if repeat { seq + 1 } else { seq }
+    assert(rig.clients[slot].acks.contains(last), "missing item ack {seq}")
+    var sent = List<(String, i32)>()
+    for (pid, bytes) in rig.clients[slot].play_bytes.copy()! {
+        if pid == ClientboundSetEntityData.id(State.Play) {
+            var r = Reader.new(bytes.copy())
+            let flags = ClientboundSetEntityData.read(mut r)!
+            if flags.entity_id == rig.clients[slot].id and flags.items == [8u8, 0, 0, 255] { corrected = true }
+        }
+        if pid == ClientboundCooldown.id(State.Play) {
+            var reader = Reader.new(bytes.copy())
+            let msg = ClientboundCooldown.read(mut reader)!
+            sent.push((msg.group.to_string(), msg.duration))
+        }
+    }
+    if stop_use { assert(corrected, "release the predicted draw on the local client") }
+    assert(sent == expected, "cooldowns {seq}: {sent}, expected {expected}")
+}
+
+fn scene(rig: mut Rig, active: bool) -> List<String> {
+    let start = rig.game_time() + 40
+    let steve = rig.join("Steve", some(start))
+    let alex = rig.join("Alex", some(start + 40))
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival @a")
+    rig.console("tp Alex 12.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick_n(4)
+    rig.clients[steve].listening = true
+    rig.clients[alex].listening = true
+    request(mut rig, steve, 0, 1, [])
+    rig.console("item replace entity Steve weapon.offhand with minecraft:egg")
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:snowball")
+    rig.tick_n(2)
+    request(mut rig, steve, 1, 2, [])
+    if active {
+        check(mut rig, "if items entity Steve weapon.offhand minecraft:egg")
+        request(mut rig, steve, 1, 3, [])
+    } else {
+        check(mut rig, "unless items entity Steve weapon.offhand *")
+    }
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:snowball")
+    rig.tick_n(2)
+    if active {
+        request(mut rig, steve, 0, 4, [(String("minecraft:snowball"), 40)])
+        request(mut rig, steve, 0, 5, [])
+        check(mut rig, "if items entity Steve weapon.mainhand minecraft:snowball")
+    } else {
+        request(mut rig, steve, 0, 4, [])
+        check(mut rig, "unless items entity Steve weapon.mainhand *")
+    }
+    request(mut rig, alex, 0, 6, [])
+    check(mut rig, "unless items entity Alex weapon.mainhand *")
+    rig.tick_n(45)
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:experience_bottle")
+    rig.tick_n(3)
+    request(mut rig, steve, 0, 7, [])
+    if active {
+        check(mut rig, "if items entity Steve weapon.mainhand minecraft:snowball")
+    } else {
+        check(mut rig, "unless items entity Steve weapon.mainhand *")
+    }
+    rig.console("item replace entity Steve weapon.offhand with minecraft:stick")
+    rig.tick_n(3)
+    request(mut rig, steve, 1, 8, [])
+    if active {
+        for which in ["mainhand", "offhand"] {
+            let side = if which == "mainhand" { 0 } else { 1 }
+            rig.console("item replace entity Steve weapon.{which} with minecraft:snowball 2")
+            rig.tick_n(2)
+            request(mut rig, steve, side, 10 + side, [])
+            let left = answer(mut rig, "execute if items entity Steve weapon.{which} minecraft:snowball")
+            assert(left == "Test passed. Count: 2", "used an equal replacement in {which}: {left}")
+        }
+    }
+    if active {
+        for which in ["mainhand", "offhand"] {
+            let side = if which == "mainhand" { 0 } else { 1 }
+            rig.console("item replace entity Steve weapon.{which} with minecraft:ender_pearl[minecraft:use_cooldown=\{seconds:1.0f,cooldown_group:\"action:warp\"\}]")
+            rig.tick_n(2)
+            request(mut rig, steve, side, 12 + side, [(String("action:warp"), 0)])
+            check(mut rig, "if items entity Steve weapon.{which} minecraft:ender_pearl unless entity @e[type=ender_pearl]")
+        }
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:snowball[minecraft:use_cooldown=\{seconds:1.0f,cooldown_group:\"action:warp\"\}]")
+        rig.tick_n(2)
+        request(mut rig, steve, 0, 14, [(String("action:warp"), 40)], repeat: true)
+        request(mut rig, steve, 1, 16, [])
+        check(mut rig, "if items entity Steve weapon.offhand minecraft:ender_pearl")
+    }
+    if active {
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:bow")
+        rig.console("give Steve minecraft:arrow")
+        rig.tick_n(3)
+        request(mut rig, steve, 0, 17, [], stop_use: true)
+        check(mut rig, "if items entity Steve weapon.mainhand minecraft:bow")
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:compass")
+        rig.tick_n(3)
+        request(mut rig, steve, 0, 18, [(String("minecraft:compass"), 22)])
+        var opened = 0
+        for (pid, bytes) in rig.clients[steve].play_bytes.copy()! {
+            if pid != ClientboundOpenScreen.id(State.Play) { continue }
+            var r = Reader.new(bytes.copy())
+            let menu = ClientboundOpenScreen.read(mut r)!
+            assert(opened == 0 and menu.title.to_json().contains("Gear"))
+            opened = menu.container_id
+        }
+        assert(opened != 0, "custom action opened a menu")
+        rig.send(steve, packet(ServerboundContainerClose { container_id: opened }, State.Play))
+        rig.tick_n(2)
+        request(mut rig, steve, 0, 19, [])
+        check(mut rig, "if items entity Steve weapon.mainhand minecraft:compass")
+        rig.tick_n(42)
+    }
+    rig.console("gamemode spectator Steve")
+    rig.tick_n(3)
+    request(mut rig, steve, 1, 20, [])
+    let driver = mut rig.server.driver.value else panic("missing item-use driver")
+    let got = notices(mut driver.host)
+    let expected: List<String> = [
+        String("Steve 1 minecraft:egg"), String("Steve 1 minecraft:egg"),
+        String("Steve 0 minecraft:snowball"), String("Alex 0 minecraft:snowball"),
+        String("Steve 0 minecraft:experience_bottle"), String("Steve 1 minecraft:stick"),
+        String("Steve 0 minecraft:snowball"), String("Steve 1 minecraft:snowball"),
+        String("Steve 0 minecraft:ender_pearl"), String("Steve 1 minecraft:ender_pearl"), String("Steve 0 minecraft:snowball"),
+        String("Steve 0 minecraft:bow"), String("Steve 0 minecraft:compass"),
+    ]
+    if active {
+        assert(got == expected, "uses {got}, expected {expected}")
+    } else {
+        assert(got.is_empty(), "unsubscribed item use {got}")
+    }
+    return got
+}
+
+fn exercise(dir: String, active: bool, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["action"], wasm: some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 500
+    if not active { settings.quarantined = ["action"] }
+    let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    assert(host.listens(EVENT_PLAYER_USE_ITEM) == active)
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
+    var server = open_server_on(vanilla, link, "{dir}/world-{active}-{replay}-{workers}", true, not replay)
+    server.install_plugins(host)
+    server.reseed_levels(0, 1685)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        let driver = mut server.driver.value else panic("missing replay driver")
+        let got = notices(mut driver.host)
+        assert(got.len() == 13 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        driver.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let trace = scene(mut rig, active)
+    assert(trace.len() == (if active { 13usize } else { 0usize }), "item use events {trace}")
+    stopped(mut rig)
+    if active {
+        write_text("{dir}/events", trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write("{dir}/inputs", rig.server.take_log())!
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ITEM_USE_CONTROL") {
+        exercise(dir, false, false)
+        return
+    }
+    if let dir = variable("CALCITE_ITEM_USE_RECORD") {
+        exercise(dir, true, false)
+        return
+    }
+    if let dir = variable("CALCITE_ITEM_USE_REPLAY") {
+        exercise(dir, true, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_ITEM_USE_FIXTURES")
+    let publish = "CALCITE_BUILD_ITEM_USE_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["action"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\"", runtime == "wasm", "1.6"))
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_item_use", "CALCITE_ITEM_USE_CONTROL", dir.copy(), true)
+            run_child("plugin_item_use", "CALCITE_ITEM_USE_RECORD", dir.copy(), true)
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_item_use", "CALCITE_ITEM_USE_REPLAY", dir.copy(), workers, true)
+            }
+            remove_dir_all(dir)!
+            println("{runtime} item use, cooldowns, control, 1 and 4 worker replay passed")
+        }
+    }
+    println("ok")
+}

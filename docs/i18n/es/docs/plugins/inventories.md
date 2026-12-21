@@ -71,4 +71,12 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
+## Cambiar el título sin volver a abrir el cofre
+
+Para pasar de página en un cofre virtual con seguimiento, pasa la edición de `inventory_edit_virtual` a `inventory_set_virtual_title` en la misma llamada. Actualiza las ranuras en esa misma edición. Si falla una escritura, se descarta la edición completa.
+
+## Entregar un kit completo
+
+En un comando de entrega de kits en la región del jugador, lee `player_grant_sequence` y pasa el número siguiente a `player_grant_items`. Si no cabe el kit entero, no se entrega nada. Vuelve a consultar la secuencia en otro comando antes de marcar el kit como recibido.
+
 Referencia (en inglés): [inventario](../../../../../docs/plugins/api/inventory.md).

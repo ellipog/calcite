@@ -190,4 +190,8 @@ The server refuses an item with no `base` unless the plugin has the `modded_clie
 
 `"calcite:item"` in `custom_data` is the server's: `registry_register` refuses an item definition whose components set it, and `item_make` refuses components that set it.
 
+## Register a recipe
+
+Call `recipe_register` while the plugin loads. A data pack recipe with the same key takes precedence. Restart the server after changing plugin recipes. For a grid recipe that only players should craft, set `player_only` to `true`.
+
 Reference: [registry](api/registry.md).

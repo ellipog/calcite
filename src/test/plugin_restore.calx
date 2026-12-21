@@ -1,0 +1,726 @@
+/// Checks `world_restore` (CAL-2537) on the case issue #1273 names, natively and on Wasmtime: one
+/// chest and two players. A protection check refuses Steve's break and lets Alex's through, Alex
+/// picks up part of what spilled, and a plugin built on the break and pickup records undoes it
+/// twice. The first undo puts the chest and its items back and takes the drops and Alex's extra
+/// apple; the second finds the chest there and changes nothing. A second chest, broken, picked
+/// from and then built over, keeps its new block, and Alex the apple, through both of its undos.
+/// The items in the scene count the same after every step, and again after a save and a restart,
+/// where both undos still change nothing. Plans that would make items, let a container spill,
+/// name another world or a block twice, or don't parse are refused as the call is made, and those
+/// for a chunk that isn't loaded or data for a block with no block entity conflict.
+
+module test.plugin_restore
+
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_OUT_OF_REGION}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat, ServerboundPlayerAction}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read_text, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const ID: str = "undo"
+const CAPABILITIES: str = "\"commands\", \"events\", \"action_audit\", \"world_write\", \"persistence\""
+
+const UNDO: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_GLOBAL, Entity, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, World}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.kit.{Event, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+import std.uuid.{Uuid}
+
+@plugin(id: "undo")
+pub struct Undo {
+    claim: Claim
+    broken: Broken
+    picked_up: PickedUp
+    rollback: Rollback
+    tally: Tally
+    bad_plan: BadPlan
+    restored: Restored
+}
+
+// Steve isn't trusted at the chests; Alex is.
+@on("block_break_check", priority: Priority.Early)
+pub fn claim(ctx: RegionCtx, e: Event) ! AbiError {
+    let who = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Compound(m) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = m["pos"] else fail AbiError { code: -1 }
+    let name = try ctx.player_name(who)
+    if name == "Steve" { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "claim {name} {pos[0]}")
+}
+
+@on("block_break_committed")
+pub fn broken(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(m) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.IntArray(pos) = m["pos"] else fail AbiError { code: -1 }
+    let Tag.List(spills) = m["spills"] else fail AbiError { code: -1 }
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "break {pos[0]}", to_bytes(e.fields["record"].copy()))
+    try ctx.log(LOG_LEVEL_INFO, "broken {pos[0]} {spills.len()}")
+}
+
+// What the plugin saved as `name`; none where it saved nothing, which reads as no bytes.
+fn saved(ctx: RegionCtx, name: String) -> Tag? ! AbiError {
+    let bytes = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, name)
+    if bytes.is_empty() { return none }
+    return some(try from_bytes(bytes))
+}
+
+// The pickup records saved so far, kept in a compound, as plugin data is.
+fn pickups(ctx: RegionCtx) -> List<Tag> ! AbiError {
+    let Tag.Compound(m) = try saved(ctx, String("pickups")) else return []
+    let Tag.List(all) = m["records"] else fail AbiError { code: -1 }
+    return all.copy()
+}
+
+@on("item_pickup_committed")
+pub fn picked_up(ctx: RegionCtx, e: Event) ! AbiError {
+    var all = try pickups(ctx)
+    all.push(e.fields["record"].copy())
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, String("pickups"), to_bytes(compound([("records", Tag.List(all))])))
+    let Tag.Compound(m) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.Int(gained) = m["gained"] else fail AbiError { code: -1 }
+    let Tag.Int(left) = m["remaining"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "picked {gained} {left}")
+}
+
+fn compound(pairs: List<(str, Tag)>) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    for (k, v) in pairs { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn overworld(ctx: RegionCtx) -> World ! AbiError {
+    return try ctx.world_by_name(String("minecraft:overworld"))
+}
+
+// The dropped items in chunk 0, 0: their UUIDs, stacks and X.
+fn dropped(ctx: RegionCtx, world: World) -> List<(String, Tag, f64)> ! AbiError {
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item")
+    var out = List<(String, Tag, f64)>()
+    let box = BlockBox { min_x: 0, min_y: -62, min_z: 0, max_x: 15, max_y: -56, max_z: 15 }
+    for s in try ctx.entities_in_box(world, box) {
+        if s.kind != kind.raw { continue }
+        let Tag.Compound(data) = try from_bytes(try ctx.entity_nbt_read(Entity { raw: s.entity })) else fail AbiError { code: -1 }
+        out.push(("{Uuid.new(s.uuid_most, s.uuid_least)}", data["Item"].copy(), s.x))
+    }
+    return out
+}
+
+// The undo of the break at `x`: the chest back, the items that spilled and the chest's own drop
+// taken from the ground, and what Alex picked up of them taken from their slots. A plan made once
+// is kept, so that a second undo asks for the same.
+fn plan_for(ctx: RegionCtx, world: World, x: i32) -> List<u8> ! AbiError {
+    let name = "plan {x}"
+    let kept = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, name.copy())
+    if not kept.is_empty() { return kept }
+    let Tag.Compound(change) = try saved(ctx, "break {x}") else fail AbiError { code: -2 }
+    let Tag.List(spills) = change["spills"] else fail AbiError { code: -1 }
+    var ids = List<String>()
+    for row in spills {
+        let Tag.Compound(r) = row else fail AbiError { code: -1 }
+        let Tag.String(uuid) = r["uuid"] else fail AbiError { code: -1 }
+        ids.push(uuid.copy())
+    }
+    var items = List<Tag>()
+    for (uuid, stack, at) in try dropped(ctx, world) {
+        let Tag.Compound(s) = stack.copy() else fail AbiError { code: -1 }
+        let dropped_chest = s["id"] == Tag.String("minecraft:chest") and at > f64(x) - 1.0 and at < f64(x) + 2.0
+        if not ids.contains(uuid.copy()) and not dropped_chest { continue }
+        items.push(compound([("uuid", Tag.String(uuid.copy())), ("expect", stack.copy())]))
+    }
+    var slots = List<Tag>()
+    for p in try pickups(ctx) {
+        let Tag.Compound(m) = p else fail AbiError { code: -1 }
+        let Tag.String(uuid) = m["uuid"] else fail AbiError { code: -1 }
+        if not ids.contains(uuid.copy()) { continue }
+        let Tag.List(changed) = m["slots"] else fail AbiError { code: -1 }
+        for c in changed {
+            let Tag.Compound(d) = c else fail AbiError { code: -1 }
+            var entry = LinkedMap<String, Tag>()
+            entry.insert(String("player"), m["actor"].copy())
+            entry.insert(String("slot"), d["slot"].copy())
+            entry.insert(String("expect"), d["after"].copy())
+            if d.contains("before") { entry.insert(String("set"), d["before"].copy()) }
+            slots.push(Tag.Compound(entry))
+        }
+    }
+    let block = compound([("pos", change["pos"].copy()), ("expect", change["after"].copy()), ("state", change["before"].copy()), ("entity", change["before_entity"].copy())])
+    let plan = to_bytes(compound([("key", Tag.Long(i64(x))), ("blocks", Tag.List([block])), ("items", Tag.List(items)), ("slots", Tag.List(slots))]))
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, name, plan.copy())
+    return plan
+}
+
+fn roll(ctx: RegionCtx, x: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let request = try ctx.world_restore(world, try plan_for(ctx, world, x))
+    return "rollback {request}."
+}
+
+@command("rollback")
+pub fn rollback(ctx: RegionCtx, x: i32) -> Text {
+    return Text.plain(match roll(ctx, x) { ok(s) => s, err(e) => "rollback error {e.code}." })
+}
+
+fn add(counts: mut List<(String, i32)>, stack: Tag) {
+    let Tag.Compound(s) = stack else return
+    let Tag.String(id) = s["id"] else return
+    if id == "minecraft:stone" { return }
+    var n = 1
+    if s.contains("count") {
+        if let Tag.Int(c) = s["count"] { n = c }
+    }
+    for i in 0..counts.len() {
+        if counts[i].0 == id {
+            counts[i].1 += n
+            return
+        }
+    }
+    counts.push((id.copy(), n))
+}
+
+// Every item in the scene, but the stone that fills the players' inventories: those on the ground,
+// those in the chests, the chests themselves, and those the players hold.
+fn counted(ctx: RegionCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    var counts = List<(String, i32)>()
+    for (_, stack, _) in try dropped(ctx, world) { add(mut counts, stack.copy()) }
+    for x in [2, 9] {
+        let ok(bytes) = ctx.block_entity_nbt_read(world, BlockPos { x: x, y: -60, z: 2 }) else continue
+        let Tag.Compound(chest) = try from_bytes(bytes) else fail AbiError { code: -1 }
+        add(mut counts, compound([("id", Tag.String("minecraft:chest"))]))
+        if let Tag.List(items) = chest["Items"] {
+            for item in items { add(mut counts, item.copy()) }
+        }
+    }
+    for p in try ctx.server_players() {
+        let inventory = try ctx.player_inventory(Player { raw: p.player })
+        let size = try ctx.inventory_size(inventory)
+        for slot in 0..size {
+            let bytes = try ctx.inventory_get(inventory, u32.wrap(slot))
+            if not bytes.is_empty() { add(mut counts, try from_bytes(bytes)) }
+        }
+    }
+    var words = List<String>()
+    for (id, n) in counts { words.push("{id}={n}") }
+    words.sort()
+    return "tally {words.join(" ")}."
+}
+
+@command("tally")
+pub fn tally(ctx: RegionCtx) -> Text {
+    return Text.plain(match counted(ctx) { ok(s) => s, err(e) => "tally error {e.code}." })
+}
+
+fn block_of(x: i32, expect: str, state: str, entity: Tag?) -> LinkedMap<String, Tag> {
+    var block = LinkedMap<String, Tag>()
+    block.insert(String("pos"), Tag.IntArray([x, -60, 6]))
+    block.insert(String("expect"), Tag.String(String(expect)))
+    block.insert(String("state"), Tag.String(String(state)))
+    if let e = entity { block.insert(String("entity"), e.copy()) }
+    return block
+}
+
+fn block_plan(mode: i32, x: i32, state: str, entity: Tag?) -> List<u8> {
+    let block = block_of(x, "minecraft:air", state, entity)
+    return to_bytes(compound([("key", Tag.Long(i64(mode))), ("blocks", Tag.List([Tag.Compound(block)]))]))
+}
+
+fn chest_of(rows: List<Tag>) -> Tag {
+    return compound([("Items", Tag.List(rows.copy()))])
+}
+
+// A plan whose chest keeps its block entity, and its diamond, and gives a diamond to a slot too.
+fn kept_and_given(mode: i32) -> List<u8> {
+    let diamond = compound([("Slot", Tag.Byte(0)), ("id", Tag.String("minecraft:diamond")), ("count", Tag.Int(1))])
+    var block = block_of(4, "minecraft:chest[facing=north,type=single,waterlogged=false]", "minecraft:chest[facing=east,type=single,waterlogged=false]", none)
+    block.insert(String("expect_entity"), chest_of([diamond]))
+    let slot = compound([
+        ("player", Tag.String("00000000-0000-0000-0000-000000000001")), ("slot", Tag.Int(9)),
+        ("expect", compound([("id", Tag.String("minecraft:stone")), ("count", Tag.Int(64))])),
+        ("set", compound([("id", Tag.String("minecraft:diamond")), ("count", Tag.Int(1))])),
+    ])
+    return to_bytes(compound([("key", Tag.Long(i64(mode))), ("blocks", Tag.List([Tag.Compound(block)])), ("slots", Tag.List([slot]))]))
+}
+
+// A plan that moves Alex's stack of stone from slot 9 into a chest slot past the chest's 27,
+// which the chest drops as it loads.
+fn past_its_slots(ctx: RegionCtx, mode: i32) -> List<u8> ! AbiError {
+    let who = try ctx.player_uuid(try ctx.player_by_name(String("Alex")))
+    let row = compound([("Slot", Tag.Byte(27)), ("id", Tag.String("minecraft:stone")), ("count", Tag.Int(64))])
+    let block = block_of(4, "minecraft:air", "minecraft:chest", some(chest_of([row])))
+    let stone = compound([("id", Tag.String("minecraft:stone")), ("count", Tag.Int(64))])
+    let slot = compound([("player", Tag.String("{Uuid.new(who.most, who.least)}")), ("slot", Tag.Int(9)), ("expect", stone)])
+    return to_bytes(compound([("key", Tag.Long(i64(mode))), ("blocks", Tag.List([Tag.Compound(block)])), ("slots", Tag.List([slot]))]))
+}
+
+// A plan that takes the diamond a vault has to give out and gives it to a slot. Where `entity` has
+// no `server_data`, the vault keeps its own, diamond and all, so the slot's would be made.
+fn vault_given(mode: i32, entity: Tag) -> List<u8> {
+    let diamond = compound([("id", Tag.String("minecraft:diamond")), ("count", Tag.Int(1))])
+    var block = block_of(4, "minecraft:vault", "minecraft:vault", some(entity.copy()))
+    block.insert(String("expect_entity"), compound([("server_data", compound([("items_to_eject", Tag.List([diamond.copy()]))]))]))
+    let slot = compound([
+        ("player", Tag.String("00000000-0000-0000-0000-000000000001")), ("slot", Tag.Int(9)),
+        ("expect", compound([("id", Tag.String("minecraft:stone")), ("count", Tag.Int(64))])),
+        ("set", diamond),
+    ])
+    return to_bytes(compound([("key", Tag.Long(i64(mode))), ("blocks", Tag.List([Tag.Compound(block)])), ("slots", Tag.List([slot]))]))
+}
+
+// A plan that takes away a piston's head, then its base.
+fn piston_gone(mode: i32) -> List<u8> {
+    let head = block_of(5, "minecraft:piston_head[facing=east]", "minecraft:air", none)
+    let base = block_of(4, "minecraft:piston[extended=true,facing=east]", "minecraft:air", none)
+    return to_bytes(compound([("key", Tag.Long(i64(mode))), ("blocks", Tag.List([Tag.Compound(head), Tag.Compound(base)]))]))
+}
+
+// A plan naming the same block twice.
+fn twice(mode: i32) -> List<u8> {
+    var block = LinkedMap<String, Tag>()
+    block.insert(String("pos"), Tag.IntArray([4, -60, 6]))
+    block.insert(String("expect"), Tag.String("minecraft:air"))
+    block.insert(String("state"), Tag.String("minecraft:stone"))
+    return to_bytes(compound([("key", Tag.Long(i64(mode))), ("blocks", Tag.List([Tag.Compound(block.copy()), Tag.Compound(block)]))]))
+}
+
+// Plans the host refuses as the call is made, but for 4, which a chunk that isn't loaded holds,
+// and 10, whose stone can't hold the chest's data: each conflicts once it runs.
+fn bad(ctx: RegionCtx, mode: i32) -> String ! AbiError {
+    var world = try overworld(ctx)
+    let diamond = compound([("Slot", Tag.Byte(0)), ("id", Tag.String("minecraft:diamond")), ("count", Tag.Int(1))])
+    let taken = compound([("Slot", Tag.Byte(1)), ("id", Tag.String("minecraft:diamond")), ("count", Tag.Int(-1))])
+    if mode == 2 { world = try ctx.world_by_name(String("minecraft:the_nether")) }
+    let plan = match mode {
+        0 => block_plan(mode, 4, "minecraft:chest", some(chest_of([diamond.copy()]))),
+        1 => block_plan(mode, 4, "minecraft:chest[", none),
+        2 => block_plan(mode, 4, "minecraft:stone", none),
+        3 => to_bytes(compound([])),
+        5 => twice(mode),
+        // Flags that let a replaced container spill.
+        6 => to_bytes(compound([("key", Tag.Long(6)), ("flags", Tag.Int(3)), ("blocks", Tag.List([Tag.Compound(block_of(4, "minecraft:air", "minecraft:stone", none))]))])),
+        // A stack of minus one, which would make the diamond beside it look moved.
+        7 => block_plan(mode, 4, "minecraft:chest", some(chest_of([diamond.copy(), taken]))),
+        // Two stacks in one slot.
+        8 => block_plan(mode, 4, "minecraft:chest", some(chest_of([diamond.copy(), diamond.copy()]))),
+        // A chest that fills itself as it's opened.
+        9 => block_plan(mode, 4, "minecraft:chest", some(compound([("LootTable", Tag.String("minecraft:chests/simple_dungeon"))]))),
+        10 => block_plan(mode, 4, "minecraft:stone", some(chest_of([]))),
+        11 => kept_and_given(mode),
+        // A loot table component named as the component codec reads it, without its namespace.
+        12 => block_plan(mode, 4, "minecraft:chest", some(compound([("components", compound([("container_loot", compound([("loot_table", Tag.String("minecraft:chests/simple_dungeon"))]))]))]))),
+        // A vault with a diamond to give out.
+        13 => block_plan(mode, 4, "minecraft:vault", some(compound([("server_data", compound([("items_to_eject", Tag.List([compound([("id", Tag.String("minecraft:diamond")), ("count", Tag.Int(1))])]))]))]))),
+        14 => try past_its_slots(ctx, mode),
+        15 => vault_given(mode, compound([])),
+        16 => vault_given(mode, compound([("server_data", compound([]))])),
+        17 => piston_gone(mode),
+        // A sponge, which takes in the water under it as it's placed, and is wet then.
+        18 => block_plan(mode, 4, "minecraft:sponge", none),
+        _ => block_plan(mode, 4000, "minecraft:stone", none),
+    }
+    let request = try ctx.world_restore(world, plan)
+    return "bad {mode} made {request}."
+}
+
+@command("badplan")
+pub fn bad_plan(ctx: RegionCtx, mode: i32) -> Text {
+    return Text.plain(match bad(ctx, mode) { ok(s) => s, err(e) => "bad {mode} {e.code}." })
+}
+
+@on("world_restore_result")
+pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.Long(request) = e.fields["request"] else fail AbiError { code: -1 }
+    let Tag.Compound(m) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.String(outcome) = m["outcome"] else fail AbiError { code: -1 }
+    let Tag.List(conflicts) = m["conflicts"] else fail AbiError { code: -1 }
+    let Tag.Long(key) = m["key"] else fail AbiError { code: -1 }
+    assert(m["schema"] == Tag.Int(1) and m["world"] == Tag.String("minecraft:overworld"))
+    assert(m.contains("op") == (outcome == "applied") and conflicts.is_empty() == (outcome == "applied"))
+    // Each kind of conflict once, in order, with how many there were where there was more than one.
+    var said = List<String>()
+    var times = List<i32>()
+    for c in conflicts {
+        let Tag.Compound(row) = c else fail AbiError { code: -1 }
+        let Tag.String(kind) = row["kind"] else fail AbiError { code: -1 }
+        let Tag.String(reason) = row["reason"] else fail AbiError { code: -1 }
+        var line = "{kind} {reason}"
+        if kind == "block" and row.contains("found") {
+            if let Tag.String(found) = row["found"] { line = "{line} {found}" }
+        }
+        var seen = false
+        for (k, s) in said.enumerate() {
+            if s == line {
+                times[k] = times[k] + 1
+                seen = true
+            }
+        }
+        if not seen {
+            said.push(line)
+            times.push(1)
+        }
+    }
+    var lines = List<String>()
+    for (k, s) in said.enumerate() {
+        if times[k] > 1 { lines.push("{s} x{times[k]}") } else { lines.push(s.copy()) }
+    }
+    var text = "restored {request} {key} {outcome}"
+    if not lines.is_empty() { text = "{text}: {lines.join(", ")}" }
+    if m.contains("failed") {
+        let Tag.List(failed) = m["failed"] else fail AbiError { code: -1 }
+        var entries = List<String>()
+        for c in failed {
+            let Tag.Compound(row) = c else fail AbiError { code: -1 }
+            let Tag.String(kind) = row["kind"] else fail AbiError { code: -1 }
+            let Tag.Int(index) = row["index"] else fail AbiError { code: -1 }
+            let Tag.String(reason) = row["reason"] else fail AbiError { code: -1 }
+            entries.push("{kind} {index} {reason}")
+        }
+        text = "{text}, failed: {entries.join(", ")}"
+    }
+    try ctx.log(LOG_LEVEL_INFO, text)
+}
+"#
+
+// The 27 stacks each chest holds: three apples, then one each of 26 other items, so that no two
+// stacks that spill merge on the ground.
+fn chest() -> String {
+    let others: List<str> = [
+        "gold_ingot", "iron_ingot", "copper_ingot", "diamond", "emerald", "coal", "redstone", "lapis_lazuli", "quartz",
+        "flint", "stick", "string", "feather", "bone", "leather", "paper", "book", "slime_ball", "clay_ball", "brick",
+        "melon_seeds", "wheat", "sugar", "glowstone_dust", "gunpowder", "bowl",
+    ]
+    var items = List<String>()
+    items.push(#"{Slot:0b,id:"minecraft:apple",count:3}"#)
+    for (i, id) in others.enumerate() { items.push(#"{Slot:#{i + 1}b,id:"minecraft:#{id}",count:1}"#) }
+    return #"minecraft:chest[facing=north]{Items:[#{items.join(",")}]}"#
+}
+
+fn notices(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { lines.push("fault {f.plugin} {f.handler}: {f.message}") }
+        }
+    }
+    return lines
+}
+
+fn holds(rig: mut Rig, command: String) {
+    let result = answer(mut rig, "execute {command}")
+    assert(result.contains("Test passed"), "{command}: {result}")
+}
+
+fn dig(rig: mut Rig, client: usize, x: i32, sequence: i32) {
+    let pos = BlockPos { x: x, y: -60, z: 2 }
+    rig.send(client, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: sequence }, State.Play))
+    rig.tick()
+}
+
+// What player `at` is told after running `line`.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    var reply: String? = none
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+        rig.wait_step()
+    }
+    let got = reply else panic("no answer to {line}")
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    rig.settle()
+    return got
+}
+
+fn expect(rig: mut Rig, at: usize, line: String, want: String) {
+    let got = said(mut rig, at, line.copy())
+    assert(got.contains(want), "{line}: {got}, not {want}")
+}
+
+fn counts(rig: mut Rig, at: usize) -> String {
+    let got = said(mut rig, at, String("tally"))
+    assert(got.contains("tally minecraft:"), "tally: {got}")
+    return got
+}
+
+// The tally stays `total`.
+fn same_counts(rig: mut Rig, at: usize, total: String, when: str) {
+    let now = counts(mut rig, at)
+    assert(now == total, "{when}: {now}, not {total}")
+}
+
+fn undo_server(dir: String, wipe: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], wasm: some(WasmConfig { allow_download: true }), fault_limit: 2 }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(plugin_id, problem) = n { panic("{plugin_id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.find(String(ID)) != none, "the undo plugin didn't load")
+    let (vanilla, ready) = load_vanilla_data_for(host)
+    let net = Net.new()!
+    let world = join(dir, "world")
+    var server = open_server_on(vanilla, Link.live(net), world.copy(), wipe)
+    // The players are saved too, so Alex holds after the restart what they held before it.
+    let players = join(world.copy(), "players/data")
+    make_dir_all(players.copy())!
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players.copy() }))
+    server.open_saving(PlayerFiles { folder: players }, world)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn player(rig: mut Rig, name: str, at: str) -> usize {
+    let client = rig.join(String(name))
+    rig.console("op {name}")
+    rig.console("tp {name} {at}")
+    rig.accept_pending(client)
+    rig.tick_n(5)
+    return client
+}
+
+const FIRST_UNDO_AGAIN: str = "conflict: block changed minecraft:chest[facing=north,type=single,waterlogged=false], item missing x28, slot changed"
+// Past the second pickup, Alex's slot holds what the first undo expects there again, and the chest
+// and the 28 items it takes back still conflict.
+const FIRST_UNDO_LATER: str = "conflict: block changed minecraft:chest[facing=north,type=single,waterlogged=false], item missing x28"
+const BUILT_OVER: str = "conflict: block changed minecraft:torch"
+
+// The chests set, broken, picked from and undone; then the chest built over and undone. Gives the
+// tally and chest A's items, which the restart must keep.
+fn first_run(dir: String) -> (String, String) {
+    var rig = undo_server(dir, true)
+    let steve = player(mut rig, "Steve", "0.5 -60 0.5")
+    let alex = player(mut rig, "Alex", "5.5 -60 0.5")
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival @a"))
+    for name in ["Steve", "Alex"] { rig.console("attribute {name} minecraft:block_break_speed base set 1024") }
+    rig.console(String("give Steve stone 2304"))
+    rig.console(String("give Alex apple 63"))
+    rig.console(String("give Alex stone 2240"))
+    for x in [2, 9] { rig.console("setblock {x} -60 2 {chest()}") }
+    rig.tick()
+    _ = notices(mut rig)
+    let total = counts(mut rig, alex)
+    assert(total.contains("minecraft:apple=69") and total.contains("minecraft:chest=2") and total.contains("minecraft:bowl=2"), "tally: {total}")
+    let kept = answer(mut rig, String("data get block 2 -60 2 Items"))
+    assert(kept.contains("minecraft:apple") and kept.contains("minecraft:bowl"), "chest: {kept}")
+
+    // A plan that would make items, one in another world and malformed ones are refused, and
+    // nothing runs.
+    expect(mut rig, alex, String("badplan 0"), "bad 0 {STATUS_CONFLICT}.")
+    expect(mut rig, alex, String("badplan 1"), "bad 1 {STATUS_BAD_ARGUMENT}.")
+    expect(mut rig, alex, String("badplan 2"), "bad 2 {STATUS_OUT_OF_REGION}.")
+    expect(mut rig, alex, String("badplan 3"), "bad 3 {STATUS_BAD_ARGUMENT}.")
+    expect(mut rig, alex, String("badplan 5"), "bad 5 {STATUS_BAD_ARGUMENT}.")
+    expect(mut rig, alex, String("badplan 6"), "bad 6 {STATUS_BAD_ARGUMENT}.")
+    expect(mut rig, alex, String("badplan 7"), "bad 7 {STATUS_BAD_ARGUMENT}.")
+    expect(mut rig, alex, String("badplan 8"), "bad 8 {STATUS_BAD_ARGUMENT}.")
+    expect(mut rig, alex, String("badplan 9"), "bad 9 {STATUS_BAD_ARGUMENT}.")
+    expect(mut rig, alex, String("badplan 12"), "bad 12 {STATUS_BAD_ARGUMENT}.")
+    expect(mut rig, alex, String("badplan 13"), "bad 13 {STATUS_CONFLICT}.")
+    // A chest that keeps its block entity keeps its diamond, so one given to a slot is made.
+    expect(mut rig, alex, String("badplan 11"), "bad 11 {STATUS_CONFLICT}.")
+    // A block whose chunk isn't loaded is queued, and conflicts as it runs, as does a chest's data
+    // for stone.
+    expect(mut rig, alex, String("badplan 4"), "bad 4 made 1.")
+    expect(mut rig, alex, String("badplan 10"), "bad 10 made 2.")
+    let refused = notices(mut rig)
+    assert(refused == [String("restored 1 4 conflict: block unloaded"), String("restored 2 10 conflict: block no_block_entity")], "refused plans: {refused}")
+    holds(mut rig, String("if block 4 -60 6 minecraft:air"))
+
+    // Stone moved into a chest slot past its 27 is dropped as the chest loads: the restore
+    // applies, and says the chest's data didn't take. Alex has the stone again after.
+    expect(mut rig, alex, String("badplan 14"), "bad 14 made 3.")
+    let lost = notices(mut rig)
+    assert(lost == [String("restored 3 14 applied, failed: block 0 failed")], "stack past the slots: {lost}")
+    holds(mut rig, String("if block 4 -60 6 minecraft:chest"))
+    holds(mut rig, String("unless data block 4 -60 6 Items[0]"))
+    holds(mut rig, String(#"unless data entity Alex Inventory[{Slot:9b}]"#))
+    rig.console(String("setblock 4 -60 6 minecraft:air"))
+    rig.console(String("give Alex stone 64"))
+    rig.tick()
+    _ = notices(mut rig)
+    same_counts(mut rig, alex, total.copy(), "tally after the stack past the slots")
+
+    // A vault's data without `server_data` leaves it the diamond it has to give out, so a plan
+    // that gives that diamond to a slot as well is refused; with its own `server_data`, it isn't.
+    expect(mut rig, alex, String("badplan 15"), "bad 15 {STATUS_CONFLICT}.")
+    expect(mut rig, alex, String("badplan 16"), "bad 16 made 4.")
+    let vault = notices(mut rig)
+    assert(vault == [String("restored 4 16 conflict: block changed minecraft:air, slot offline")], "vault: {vault}")
+
+    // A piston's head and base taken away together: no block hears of another's going until all
+    // are set, so the head's doesn't break the base and drop it.
+    rig.console(String("setblock 4 -60 7 minecraft:redstone_block"))
+    rig.console(String("setblock 4 -60 6 minecraft:piston[facing=east]"))
+    rig.tick_n(10)
+    holds(mut rig, String("if block 5 -60 6 minecraft:piston_head"))
+    expect(mut rig, alex, String("badplan 17"), "bad 17 made 5.")
+    let piston = notices(mut rig)
+    assert(piston == [String("restored 5 17 applied")], "piston: {piston}")
+    holds(mut rig, String("if block 4 -60 6 minecraft:air"))
+    holds(mut rig, String("if block 5 -60 6 minecraft:air"))
+    holds(mut rig, String("unless entity @e[type=minecraft:item]"))
+    rig.console(String("setblock 4 -60 7 minecraft:air"))
+
+    // A block that isn't what the plan gave once all are set is named: a sponge that took in the
+    // water under it.
+    rig.console(String("setblock 4 -61 6 minecraft:water"))
+    rig.tick()
+    expect(mut rig, alex, String("badplan 18"), "bad 18 made 6.")
+    let wet = notices(mut rig)
+    assert(wet == [String("restored 6 18 applied, failed: block 0 failed")], "sponge: {wet}")
+    holds(mut rig, String("if block 4 -60 6 minecraft:wet_sponge"))
+    holds(mut rig, String("if block 4 -61 6 minecraft:air"))
+    rig.console(String("setblock 4 -60 6 minecraft:air"))
+    rig.console(String("setblock 4 -61 6 minecraft:grass_block"))
+    rig.tick()
+    _ = notices(mut rig)
+    same_counts(mut rig, alex, total.copy(), "tally after the piston and the sponge")
+
+    // Steve may not break the chest; Alex may.
+    dig(mut rig, steve, 2, 1)
+    let denied = notices(mut rig)
+    assert(denied == [String("claim Steve 2")], "denied break: {denied}")
+    assert(answer(mut rig, String("data get block 2 -60 2 Items")) == kept)
+    holds(mut rig, String("unless entity @e[type=minecraft:item]"))
+    dig(mut rig, alex, 2, 1)
+    let allowed = notices(mut rig)
+    assert(allowed == [String("claim Alex 2"), String("broken 2 27")], "allowed break: {allowed}")
+    holds(mut rig, String("if block 2 -60 2 minecraft:air"))
+    holds(mut rig, String(#"if entity @e[type=item,nbt={Item:{id:"minecraft:chest"}}]"#))
+    same_counts(mut rig, alex, total.copy(), "tally after the break")
+
+    // Alex has room for one of the three apples.
+    rig.console(String(#"tp @e[type=item,nbt={Item:{id:"minecraft:apple"}}] Alex"#))
+    rig.tick_n(2)
+    let picked = notices(mut rig)
+    assert(picked == [String("picked 1 2")], "partial pickup: {picked}")
+    holds(mut rig, String(#"if data entity Alex Inventory[{id:"minecraft:apple",count:64}]"#))
+    holds(mut rig, String(#"if entity @e[type=item,nbt={Item:{id:"minecraft:apple",count:2}}]"#))
+    same_counts(mut rig, alex, total.copy(), "tally after the pickup")
+
+    // The first undo puts it all back, and takes back what spilled and what Alex picked up.
+    expect(mut rig, alex, String("rollback 2"), "rollback 7.")
+    let applied = notices(mut rig)
+    assert(applied == [String("restored 7 2 applied")], "first undo: {applied}")
+    assert(answer(mut rig, String("data get block 2 -60 2 Items")) == kept, "chest after the undo")
+    holds(mut rig, String("unless entity @e[type=minecraft:item]"))
+    holds(mut rig, String(#"if data entity Alex Inventory[{id:"minecraft:apple",count:63}]"#))
+    same_counts(mut rig, alex, total.copy(), "tally after the first undo")
+
+    // The second finds the chest there and the items gone, and changes nothing.
+    expect(mut rig, alex, String("rollback 2"), "rollback 8.")
+    let again = notices(mut rig)
+    assert(again == ["restored 8 2 {FIRST_UNDO_AGAIN}"], "second undo: {again}")
+    assert(answer(mut rig, String("data get block 2 -60 2 Items")) == kept)
+    holds(mut rig, String(#"if data entity Alex Inventory[{id:"minecraft:apple",count:63}]"#))
+    same_counts(mut rig, alex, total.copy(), "tally after the second undo")
+
+    // The second chest is broken, and Alex picks up an apple of it, which they keep: its block is
+    // built over before its undo, which then changes nothing.
+    dig(mut rig, alex, 9, 2)
+    let second = notices(mut rig)
+    assert(second == [String("claim Alex 9"), String("broken 9 27")], "second chest: {second}")
+    same_counts(mut rig, alex, total.copy(), "tally after the second break")
+    rig.console(String(#"tp @e[type=item,nbt={Item:{id:"minecraft:apple"}}] Alex"#))
+    rig.tick_n(2)
+    let picked_again = notices(mut rig)
+    assert(picked_again == [String("picked 1 2")], "second pickup: {picked_again}")
+    holds(mut rig, String(#"if data entity Alex Inventory[{id:"minecraft:apple",count:64}]"#))
+    // A torch, as a full block pushes the drops inside it out, some below the counted box.
+    rig.console(String("setblock 9 -60 2 minecraft:torch"))
+    rig.tick()
+    expect(mut rig, alex, String("rollback 9"), "rollback 9.")
+    let built = notices(mut rig)
+    assert(built == ["restored 9 9 {BUILT_OVER}"], "built over: {built}")
+    holds(mut rig, String("if block 9 -60 2 minecraft:torch"))
+    holds(mut rig, String(#"if data entity Alex Inventory[{id:"minecraft:apple",count:64}]"#))
+    holds(mut rig, String(#"if entity @e[type=item,nbt={Item:{id:"minecraft:chest"}}]"#))
+    same_counts(mut rig, alex, total.copy(), "tally after the built-over undo")
+    _ = answer(mut rig, String("save-all flush"))
+    stopped(mut rig)
+    return (total, kept)
+}
+
+// After the restart, both undos run again and change nothing.
+fn second_run(dir: String, total: String, kept: String) {
+    var rig = undo_server(dir, false)
+    _ = player(mut rig, "Steve", "0.5 -60 0.5")
+    let alex = player(mut rig, "Alex", "5.5 -60 0.5")
+    rig.tick_n(20)
+    _ = notices(mut rig)
+    same_counts(mut rig, alex, total.copy(), "tally after the restart")
+    assert(answer(mut rig, String("data get block 2 -60 2 Items")) == kept, "chest after the restart")
+    holds(mut rig, String("if block 9 -60 2 minecraft:torch"))
+    holds(mut rig, String(#"if data entity Alex Inventory[{id:"minecraft:apple",count:64}]"#))
+    expect(mut rig, alex, String("rollback 2"), "rollback 1.")
+    expect(mut rig, alex, String("rollback 9"), "rollback 2.")
+    let after = notices(mut rig)
+    assert(after == ["restored 1 2 {FIRST_UNDO_LATER}", "restored 2 9 {BUILT_OVER}"], "undos after the restart: {after}")
+    holds(mut rig, String("if block 9 -60 2 minecraft:torch"))
+    holds(mut rig, String(#"if data entity Alex Inventory[{id:"minecraft:apple",count:64}]"#))
+    assert(answer(mut rig, String("data get block 2 -60 2 Items")) == kept)
+    same_counts(mut rig, alex, total.copy(), "tally after the undos past the restart")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    // A native library stays loaded till its process exits, so each run is a child of its own.
+    if let dir = variable("CALCITE_RESTORE_DIR") {
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.undo]\ngrant = [\"action_audit\", \"world_write\"]\n")!
+        let (total, kept) = first_run(dir.copy())
+        write_text(join(dir.copy(), "tally.txt"), total)!
+        write_text(join(dir, "chest.txt"), kept)!
+        return
+    }
+    if let dir = variable("CALCITE_RESTORE_AGAIN") {
+        let total = read_text(join(dir.copy(), "tally.txt"))!!
+        let kept = read_text(join(dir.copy(), "chest.txt"))!!
+        second_run(dir, total, kept)
+        return
+    }
+    let prebuilt = variable("CALCITE_RESTORE_FIXTURES")
+    let publish = "CALCITE_BUILD_RESTORE_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(UNDO), CAPABILITIES, runtime == "wasm", "1.5"), "building undo needs calx")
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_restore", "CALCITE_RESTORE_DIR", dir.copy(), true)
+            run_child("plugin_restore", "CALCITE_RESTORE_AGAIN", dir)
+            println("{runtime} chest undo checked across a restart")
+        }
+    }
+    println("ok")
+}

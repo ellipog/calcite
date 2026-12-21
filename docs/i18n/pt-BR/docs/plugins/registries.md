@@ -190,4 +190,8 @@ No modo criativo quem escreve `custom_data` é o cliente, como no vanilla, entã
 
 `"calcite:item"` em `custom_data` é do servidor: `registry_register` recusa uma definição de item cujos componentes o definem, e `item_make` recusa componentes que o definem.
 
+## Registrar uma receita
+
+Chame `recipe_register` ao carregar o plugin. Uma receita de um pacote de dados com a mesma chave tem prioridade. Reinicie o servidor após alterar as receitas do plugin. Para reservar uma receita da grade de criação aos jogadores, defina `player_only` como `true`.
+
 Referência (em inglês): [registry](../../../../../docs/plugins/api/registry.md).

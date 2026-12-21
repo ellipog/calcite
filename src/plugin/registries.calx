@@ -27,6 +27,7 @@ import command.reader.{is_unquoted_unit}
 import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{BLOCK_CALLBACK_TICK, STATUS_BUDGET_EXCEEDED}
+import plugin.crafting.{DeclaredRecipes, RecipeReader}
 import plugin.manifest.{reserved_namespace}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
@@ -576,6 +577,7 @@ pub struct PluginRegistries {
     // Vanilla's block states, which custom blocks' go on from, and how many there are now.
     vanilla_states: u32
     states: u32
+    pub crafting: DeclaredRecipes = DeclaredRecipes()
     frozen: bool = false
     /// The IDs every connection's client is sent, `remap` for all.
     pub server_remap: RemapTable = RemapTable()
@@ -592,6 +594,18 @@ pub struct PluginRegistries {
 }
 
 impl PluginRegistries {
+    // Extend the load's reader only with newly declared items from this
+    // plugin. A displayed base is never substituted for the actual ingredient.
+    pub fn bind_recipe_items(self, reader: mut RecipeReader, plugin: u32) {
+        let kind = usize(REGISTRY_ITEM)
+        for i in reader.next_item..self.entries[kind].len() {
+            if self.entries[kind][i].plugin != plugin { continue }
+            let Def.Item(item) = self.entries[kind][i].def else continue
+            if item.base != none { reader.bind(self.entries[kind][i].name, item.max_stack) }
+        }
+        reader.next_item = self.entries[kind].len()
+    }
+
     pub fn has_items(self) -> bool {
         return self.custom_count(REGISTRY_ITEM) != 0 or self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) != 0
     }
@@ -777,6 +791,7 @@ impl PluginRegistries {
 
     /// Whether any plugin added an entry.
     pub fn is_empty(self) -> bool {
+        if not self.crafting.entries.is_empty() { return false }
         for list in self.entries {
             if not list.is_empty() {
                 return false
@@ -793,6 +808,7 @@ impl PluginRegistries {
     /// Whether the plugin numbered `plugin` added any entry, which clients are sent as they
     /// join, so only a restart changes it.
     pub fn owns(self, plugin: u32) -> bool {
+        if self.crafting.owns(plugin) { return true }
         for list in self.entries {
             for e in list {
                 if e.plugin == plugin { return true }
@@ -811,6 +827,7 @@ impl PluginRegistries {
     }
 
     pub fn reload_matches(self, plugin: u32) -> bool {
+        if not self.crafting.complete(plugin) { return false }
         let seen = self.reload_entries else return false
         for list in self.entries {
             for e in list {
@@ -834,6 +851,7 @@ impl PluginRegistries {
                 if self.custom_count(key) != self.reload_counts[usize(key)] { added = true }
             }
         }
+        self.crafting.finish()
         self.reload_entries = none
         self.reload_states.clear()
         self.reload_counts.clear()
@@ -1226,6 +1244,24 @@ impl PluginRegistries {
         let (plugin, entry) = (self.entries[usize(registry)][at].plugin, self.entries[usize(registry)][at].id)
         let Def.Entity(en) = self.entries[usize(registry)][at].def else return none
         return if en.callbacks == 0 { none } else { some((plugin, entry_handle(REGISTRY_ENTITY_TYPE, entry).raw, en.callbacks)) }
+    }
+
+    /// Whether a custom block or entity type has callbacks or a custom block entity type ticks,
+    /// which the server may call in an entity's or a player's turn, its plugin enabled or not
+    /// (CAL-2549).
+    pub fn calls_back(self) -> bool {
+        for registry in [REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE] {
+            for e in self.entries[usize(registry)] {
+                let calls = match e.def {
+                    Def.Block(b) => b.callbacks != 0,
+                    Def.BlockEntity(be) => be.ticks,
+                    Def.Entity(en) => en.callbacks != 0,
+                    _ => false,
+                }
+                if calls { return true }
+            }
+        }
+        return false
     }
 
     /// How many block states there are, vanilla's and every custom block's.

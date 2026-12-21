@@ -36,6 +36,7 @@ import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
+import world.entity_facts.{attribute_max}
 import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, insecure_uuid, push_between}
 import chat.component.{Component}
 import world.combat.{Blame}
@@ -63,7 +64,7 @@ import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motio
 import world.entity_data.{FALL_FLYING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, TICKS_FROZEN, Value}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
-import world.effects.{ActiveEffect, HERO_OF_THE_VILLAGE}
+import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE, SPEED, effect_id}
 import world.explosion.{Explosion}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, can_merge}
 import world.knot.{LeashKnot}
@@ -82,7 +83,7 @@ import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
 import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, DragonStrike, Fanged, Fell, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
 import world.hopper.{container_block}
-import world.menu.{count_of, same_components, same_held_components, with_count}
+import world.menu.{count_of, same_components, same_held_components, same_stack, with_count}
 import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
@@ -1349,20 +1350,174 @@ fn stack_enchanted(stack: Tag) -> bool {
     return not levels.is_empty()
 }
 
+// How far around where it is at the cut a carrier of Speed past vanilla's may give it this tick
+// (CAL-2548): a splash's box reaches 4 past where it lands in its move, an arrow hits what its
+// move meets, a cloud's radius is at most 32 and a mob picks up what its box, grown by 1, meets,
+// with the rest to spare.
+const DOSE_REACH: f64 = 40.0
+
+// Whether the stack's own attribute modifiers may change a mob's movement speed, flying speed or
+// follow range, as modifiers that don't read as a list may, read without copying it (CAL-2548).
+// Vanilla's items give none of those by their type.
+fn moves_attributes(stack: Tag, lf: LivingFacts) -> bool {
+    let Tag.Compound(s) = stack else return false
+    if not s.contains("components") {
+        return false
+    }
+    let Tag.Compound(c) = s["components"] else return false
+    if not c.contains("minecraft:attribute_modifiers") {
+        return false
+    }
+    let Tag.List(entries) = c["minecraft:attribute_modifiers"] else return true
+    for e in entries {
+        let Tag.Compound(m) = e else continue
+        if not m.contains("type") {
+            continue
+        }
+        let Tag.Str(named) = m["type"] else continue
+        let a = attribute_id(named.copy()) else continue
+        if a == lf.movement_speed or a == lf.flying_speed or a == lf.follow_range {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the effect `t`, as its codec writes it, or one it hides, is Speed past vanilla's
+// strongest, Speed II, which may quicken a mob past what `SEAL_GAP` covers (CAL-2548).
+fn past_vanilla_speed(t: Tag) -> bool {
+    let Tag.Compound(m) = t else return false
+    if not m.contains("id") {
+        return false
+    }
+    let Tag.Str(named) = m["id"] else return false
+    let id = effect_id(named.copy()) else return false
+    return id == SPEED and amplified_past(t)
+}
+
+// Whether the effect details `t`, or any it hides, have an amplifier past Speed II's, read as the
+// unsigned byte the codec reads (CAL-2548). How deep they nest is bounded by the NBT reader.
+fn amplified_past(t: Tag) -> bool {
+    let Tag.Compound(m) = t else return false
+    if m.contains("amplifier") {
+        if let n = m["amplifier"].number_int() {
+            if (i32(i8.wrap(n)) & 255) > 1 {
+                return true
+            }
+        }
+    }
+    return m.contains("hidden_effect") and amplified_past(m["hidden_effect"])
+}
+
+// Whether any effect in `list`, effects as their codec writes them, is `past_vanilla_speed`
+// (CAL-2548).
+fn any_past_vanilla(list: Tag) -> bool {
+    let Tag.List(effects) = list else return false
+    for e in effects {
+        if past_vanilla_speed(e) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the potion contents `contents` give Speed past vanilla's, in their own effects, as no
+// potion of vanilla's does (CAL-2548).
+fn contents_past_vanilla(contents: Tag) -> bool {
+    let Tag.Compound(m) = contents else return false
+    return m.contains("custom_effects") and any_past_vanilla(m["custom_effects"])
+}
+
+// Whether the stack's own potion contents give Speed past vanilla's, read without copying it
+// (CAL-2548).
+fn potion_past_vanilla(stack: Tag) -> bool {
+    let Tag.Compound(m) = stack else return false
+    if not m.contains("components") {
+        return false
+    }
+    let Tag.Compound(c) = m["components"] else return false
+    return c.contains("minecraft:potion_contents") and contents_past_vanilla(c["minecraft:potion_contents"])
+}
+
+// What the consume effects `list`, as their codec writes them, may do to who takes them this
+// tick (CAL-2548): whether they give Speed past vanilla's, and how far across x or z their random
+// teleports may take them, half of each diameter, one after another, 0 for none.
+fn consumed_reach(list: Tag) -> (bool, f64) {
+    var quick = false
+    var teleport = 0.0
+    let Tag.List(effects) = list else return (quick, teleport)
+    for e in effects {
+        let Tag.Compound(m) = e else continue
+        if m.contains("effects") and any_past_vanilla(m["effects"]) {
+            quick = true
+        }
+        if not m.contains("type") {
+            continue
+        }
+        let Tag.Str(named) = m["type"] else continue
+        if named != "minecraft:teleport_randomly" and named != "teleport_randomly" {
+            continue
+        }
+        var diameter = 16.0
+        if m.contains("diameter") {
+            if let d = m["diameter"].number_float() {
+                diameter = f64(d)
+            }
+        }
+        teleport += diameter.abs() / 2.0
+    }
+    return (quick, teleport)
+}
+
+// `consumed_reach` of the effects list `list` in the component `name` of the stack components
+// `components`, read without copying them (CAL-2548).
+fn component_reach(components: Tag, name: str, list: str) -> (bool, f64) {
+    let Tag.Compound(c) = components else return (false, 0.0)
+    if not c.contains(name) {
+        return (false, 0.0)
+    }
+    let Tag.Compound(m) = c[name] else return (false, 0.0)
+    if not m.contains(list) {
+        return (false, 0.0)
+    }
+    return consumed_reach(m[list])
+}
+
+// What a stack held in a hand may do to its holder's reach this tick, drunk, eaten or saving its
+// holder from death, as a witch's, a wandering trader's, a fox's or any mob's totem may
+// (CAL-2548): whether it gives Speed past vanilla's, by its potion's own effects, its
+// consumable's or its death protection's, and how far their random teleports may take its
+// holder, eaten and then saved in one tick.
+fn held_reach(stack: Tag) -> (bool, f64) {
+    let Tag.Compound(m) = stack else return (false, 0.0)
+    if not m.contains("components") {
+        return (false, 0.0)
+    }
+    let (eaten, eaten_teleport) = component_reach(m["components"], "minecraft:consumable", "on_consume_effects")
+    let (saved, saved_teleport) = component_reach(m["components"], "minecraft:death_protection", "death_effects")
+    return (potion_past_vanilla(stack) or eaten or saved, eaten_teleport + saved_teleport)
+}
+
 // What an acting row at the cut may reach beyond where it is and how it moves (CAL-2305): `far`,
 // how much wider its span is for what its turn may reach past `SEAL_GAP`; `blast`, whether it may
 // go off and push what's near it; `wild`, whether it may reach where nothing bounds, as through
-// an end gateway, so no owner seals this tick.
+// an end gateway, so no owner seals this tick; `dose`, whether it may give Speed past vanilla's
+// to what's within `DOSE_REACH` of its move, a splash potion, a tipped arrow or a cloud
+// (CAL-2548).
 struct Reach {
     far: f64 = 0.0
     blast: bool = false
     wild: bool = false
+    dose: bool = false
 }
 
-// `Reach` of the row `e` with the body `b`: its own blast, a mob's movement and flying speed, its
-// follow range past `QUERY_REACH` and its enchanted gear, a fireball's acceleration, an arrow's
-// enchanted weapon; wild where it's in a portal that takes it within the level, or a moving
-// projectile near an end gateway, or a command block minecart (CAL-2305).
+// `Reach` of the row `e` with the body `b`: its own blast; a mob's movement and flying speed and
+// its follow range past `QUERY_REACH`, each as high as it may come as modifiers come off or worn
+// items not yet counted go on, or a held stack or hidden effect gives Speed past vanilla's; its
+// enchanted gear and a held stack's random teleport; a fireball's acceleration, an arrow's
+// enchanted weapon; a potion, tipped arrow or cloud's dose past vanilla's; wild where it's in a
+// portal that takes it within the level, or a moving projectile near an end gateway, or a command
+// block minecart (CAL-2305, CAL-2548).
 fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, blocks: B) -> Reach {
     var r = Reach()
     if let p = b.portal_process {
@@ -1375,20 +1530,48 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
     match e {
         Entity.Mob(__mb) => {
             let m = __mb.value else panic("empty mob")
-            let walk = m.living.cached_movement_speed_val(lf)
-            let fly = m.living.attributes.value(lf.flying_speed)
-            r.far += SPEED_REACH * (if walk > fly { walk } else { fly })
-            let follow = m.living.cached_follow_range_val(lf)
-            if follow > QUERY_REACH {
-                r.far += follow - QUERY_REACH
-            }
-            for slot in m.living.equipment {
-                if let s = slot {
-                    if stack_enchanted(s) {
+            // Each as high as it may come as modifiers come off this tick, as an effect ends, milk
+            // or a totem clears it, or a worn item changes (CAL-2548).
+            var walk = m.living.attributes.ceiling(lf.movement_speed)
+            var fly = m.living.attributes.ceiling(lf.flying_speed)
+            var follow = m.living.attributes.ceiling(lf.follow_range)
+            var enchanted = false
+            for slot in 0..m.living.equipment.len() {
+                if let worn = m.living.equipment[slot] {
+                    if not enchanted and stack_enchanted(worn) {
+                        enchanted = true
                         r.far += ENCHANT_REACH
-                        break
+                    }
+                    // A worn item whose modifiers aren't on yet, put on or picked up since its
+                    // last turn, which puts them on before it moves (CAL-2548).
+                    if moves_attributes(worn, lf) and not same_stack(m.living.last_worn(slot), some(worn.copy())) {
+                        walk = attribute_max(lf.movement_speed)
+                        fly = attribute_max(lf.flying_speed)
+                        follow = attribute_max(lf.follow_range)
+                    }
+                    if slot < 2 {
+                        let (quick, teleport) = held_reach(worn)
+                        if quick {
+                            walk = attribute_max(lf.movement_speed)
+                        }
+                        r.far += teleport
                     }
                 }
+            }
+            // Speed past vanilla's hidden under its own, which takes over as its own ends.
+            for effect in m.living.effects {
+                if effect.id != SPEED {
+                    continue
+                }
+                for hidden in effect.hidden {
+                    if hidden.amplifier > 1 {
+                        walk = attribute_max(lf.movement_speed)
+                    }
+                }
+            }
+            r.far += SPEED_REACH * (if walk > fly { walk } else { fly })
+            if follow > QUERY_REACH {
+                r.far += follow - QUERY_REACH
             }
             // A creeper's as charged, as lightning may charge it this tick.
             if m.species == CREEPER {
@@ -1436,10 +1619,15 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
             if stack_enchanted(a.item) {
                 r.far += ENCHANT_REACH
             }
+            r.dose = potion_past_vanilla(a.item)
             projectile = true
         },
-        Entity.Thrown(_) => {
+        Entity.Thrown(t) => {
+            r.dose = potion_past_vanilla(t.item)
             projectile = true
+        },
+        Entity.Cloud(c) => {
+            r.dose = contents_past_vanilla(c.contents)
         },
         _ => {},
     }
@@ -2491,6 +2679,18 @@ impl Entities {
         return self.stores[k].rows[off].take()
     }
 
+    // The live row `id` names, with its handle, taken out for a lend: none where it isn't here,
+    // or where it's another owner's while an owner's turn runs, as only a row's owner changes it
+    // in a split tick, and no other turn may freeze it or take it for a moment (CAL-2544).
+    fn take_own_row(mut self, id: i32) -> (usize, Box<Entity?>)? {
+        let i = self.at.get(id) else return none
+        if self.nonlocal(i) {
+            return none
+        }
+        let taken = self.take_live_row(i) else return none
+        return some((i, taken))
+    }
+
     // Whether owner `k`'s row `off` is a lent mob that kept no cut copy this tick (CAL-2305).
     fn skip_marked(self, k: usize, off: usize) -> bool {
         return off < self.stores[k].skip_at.len() and self.stores[k].skip_at[off] != 0usize
@@ -2602,6 +2802,11 @@ impl Entities {
             acting.push(Span())
         }
         var blasts = 0.0
+        // Each acting carrier of Speed past vanilla's or a far random teleport, its owner, where it
+        // is and how far its dose reaches, and the widest any acting row's span reaches around it
+        // (CAL-2548).
+        var doses = List<(usize, f64, f64, f64)>()
+        var widest = 0.0
         for i in 0..self.home.len() {
             let k = self.home[i]
             let off = self.offset[i]
@@ -2613,6 +2818,17 @@ impl Entities {
             let b = body_of(e)
             let moves = (b.vx * b.vx + b.vz * b.vz).sqrt()
             rows[k].add(b.x, b.z, moves)
+            // A stack on the ground a mob of any owner may pick up and die holding this tick, its
+            // death protection taking it as far as its random teleports go, read where its chunk
+            // ticks no entities too, as a mob that ticks may still reach it (CAL-2548).
+            if not self.debug_skip_reach {
+                if let Entity.Item(dropped) = e {
+                    let (quick, teleport) = held_reach(dropped.stack)
+                    if quick or teleport > 0.0 {
+                        doses.push((k, b.x, b.z, moves + DOSE_REACH + teleport))
+                    }
+                }
+            }
             let at = ChunkPos.containing(b.x, b.z)
             if k != 0 or blocks.ticks_entities(at.x, at.z) {
                 if self.debug_skip_reach {
@@ -2626,8 +2842,21 @@ impl Entities {
                 if r.blast {
                     blasts += BLAST_PUSH
                 }
-                acting[k].add(b.x, b.z, moves + r.far)
+                if r.dose {
+                    doses.push((k, b.x, b.z, moves + DOSE_REACH))
+                }
+                let span = moves + r.far
+                if span > widest {
+                    widest = span
+                }
+                acting[k].add(b.x, b.z, span)
             }
+        }
+        // A mob a dose reaches may move as fast as any mob may, past the span its own speed gave
+        // it, from anywhere the dose reaches (CAL-2548).
+        let quickest = SPEED_REACH * attribute_max(lf.movement_speed)
+        for (k, x, z, reach) in doses {
+            acting[k].add(x, z, reach + quickest + widest)
         }
         for p in players {
             // What goes through an end gateway may come out anywhere.
@@ -3092,6 +3321,35 @@ impl Entities {
         let by = self.uuid_of(source) else return true
         self.mail_area(id, uuid, AreaEffect.Callback(source, by, Box(what.copy())))
         return true
+    }
+
+    // Where `id` is another owner's row while an owner's turn runs, `what`, which lends it,
+    // mailed to the barrier to show as the row's own, and true: only a row's owner changes it
+    // in a split tick, and what left it, a mob or boat a leash came off or a dragon whose
+    // breath ended, may be gone by then, through death or a portal (CAL-2544). A row another
+    // owner added this tick has no cut copy to name it, so it goes by its live UUID: a knot
+    // another owner's mob made on a fence this tick, which a mob here found and held, is still
+    // checked when that mob's leash leaves it (CAL-2568).
+    pub fn defer_own(mut self, id: i32, what: Shown) -> bool {
+        var to = self.remote_impact(id)
+        if to == none {
+            to = self.fresh_remote(id)
+        }
+        let uuid = to else return false
+        self.mail_area(id, uuid, AreaEffect.Callback(id, uuid, Box(what.copy())))
+        return true
+    }
+
+    // The live UUID of `id` where it's another owner's row, while an owner's turn runs, that
+    // owner added past its cut this tick (CAL-2568).
+    fn fresh_remote(self, id: i32) -> (i64, i64)? {
+        let i = self.remote_row(id) else return none
+        let k = self.home[i]
+        if self.offset[i] < self.stores[k].cut_len {
+            return none
+        }
+        let row = self.stores[k].rows[self.offset[i]] else return none
+        return some(uuid_of_entity(row.value!))
     }
 
     // Transfer the pause itself, not just the first recipient. The next
@@ -5597,11 +5855,7 @@ impl Entities {
 
     /// The minecart `id` taken out to be worked on, where it's a minecart here (CAL-315).
     pub fn lend_cart(mut self, id: i32) -> Minecart? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Cart(c) => {
@@ -6342,16 +6596,11 @@ impl Entities {
     }
 
     /// Gives the mob `id` the orders a plugin's `mob_ai` `act` gave it as its turn began, which it
-    /// follows as it thinks (CAL-1568).
+    /// follows as it thinks (CAL-1568). Another owner's mob, while an owner's turn runs, gets none
+    /// (CAL-2568).
     pub fn give_orders(mut self, id: i32, orders: own List<MobOrder>) {
-        if not self.at.contains(id) {
-            return
-        }
-        let i = self.at[id]
-        if self.source(i) != self.home[i] {
-            return
-        }
-        var taken = self.take_live_row(i) else return
+        let (i, lent) = self.take_own_row(id) else return
+        var taken = lent
         match taken.value.take() {
             some(Entity.Mob(mb)) => {
                 var given = mb
@@ -6784,6 +7033,16 @@ impl Entities {
     /// Number of entities currently indexed in section `key`, or `0` if empty (CAL-1763).
     pub fn section_len(self, key: i64) -> usize {
         return self.section_live.get(key) ?? 0usize
+    }
+
+    /// How many entities, players among them, are in the chunk `k`, by `ChunkPos.pack` (CAL-2454).
+    pub fn count_in_chunk(self, k: i64) -> usize {
+        let keys = self.chunk_sections.find(k) else return 0
+        var n = 0usize
+        for key in keys {
+            n += self.section_live.get(key) ?? 0usize
+        }
+        return n
     }
 
     /// The chicken `id` as `free_chickens` has it, where it's here, accessible, a chicken and free
@@ -7368,11 +7627,7 @@ impl Entities {
 
     /// Takes the lightning bolt `id` out to be worked on, as `lend` takes an item (CAL-326).
     pub fn lend_bolt(mut self, id: i32) -> LightningBolt? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Bolt(p) => return some(p),
@@ -7414,11 +7669,7 @@ impl Entities {
 
     /// Takes the ominous item spawner `id` out to be worked on, as `lend` takes an item (CAL-459).
     pub fn lend_omen(mut self, id: i32) -> OminousItemSpawner? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Omen(p) => return some(p),
@@ -7462,11 +7713,7 @@ impl Entities {
     /// Takes the marker, interaction or display `id` out to be worked on, as `lend` takes an item
     /// (CAL-484).
     pub fn lend_prop(mut self, id: i32) -> Prop? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Prop(p) => return some(p),
@@ -7496,11 +7743,7 @@ impl Entities {
 
     /// Takes the custom entity `id` out to be worked on, as `lend` takes an item (CAL-1592).
     pub fn lend_custom(mut self, id: i32) -> CustomEntity? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Custom(c) => return some(c),
@@ -7625,11 +7868,7 @@ impl Entities {
 
     /// Takes the fangs `id` out to be worked on, as `lend` takes an item (CAL-200).
     pub fn lend_fangs(mut self, id: i32) -> EvokerFangs? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Fangs(p) => return some(p),
@@ -7716,11 +7955,7 @@ impl Entities {
 
     /// Takes the hanging entity `id` out to be worked on, as `lend` takes an item (CAL-354).
     pub fn lend_hanging(mut self, id: i32) -> Hanging? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let e_bx = self.take_live_row(i) else return none
+        let (i, e_bx) = self.take_own_row(id) else return none
         let e = unbox_entity(e_bx)
         match e {
             Entity.Hanging(h) => return some(h),
@@ -7817,11 +8052,7 @@ impl Entities {
 
     /// Takes the leash knot `id` out to be worked on, as `lend` takes an item (CAL-179).
     pub fn lend_knot(mut self, id: i32) -> LeashKnot? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Knot(k) => return some(k),
@@ -7858,14 +8089,14 @@ impl Entities {
     }
 
     /// The mob `mob` told the knot `knot` holds its leash, for its tick to tie it to (CAL-179), as
-    /// `restoreLeashFromSave` ties it to the one it gets or makes.
+    /// `restoreLeashFromSave` ties it to the one it gets or makes. Only the mob's owner tells it
+    /// (CAL-2568).
     pub fn hold_knot(mut self, mob: i32, knot: i32) {
         if not self.at.contains(mob) {
             return
         }
         let h = self.knot_hold(knot) else return
-        let i = self.at[mob]
-        let taken_bx = self.take_live_row(i) else return
+        let (i, taken_bx) = self.take_own_row(mob) else return
         let taken = unbox_entity(taken_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
             Entity.Mob(__mb92) => {
@@ -8651,11 +8882,7 @@ impl Entities {
     /// Takes the item `id` out to be worked on, leaving its place, for `give_back` to put it back
     /// in; `none` if it isn't here, is out already, or isn't an item.
     pub fn lend(mut self, id: i32) -> ItemEntity? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Item(e) => return some(e),
@@ -8684,11 +8911,7 @@ impl Entities {
 
     /// Takes the orb `id` out to be worked on, as `lend` takes an item.
     pub fn lend_orb(mut self, id: i32) -> ExperienceOrb? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Orb(o) => return some(o),
@@ -8716,11 +8939,7 @@ impl Entities {
 
     /// Takes the armor stand `id` out to be worked on, as `lend` takes an item.
     pub fn lend_stand(mut self, id: i32) -> ArmorStand? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Stand(__sb104) => {
@@ -8749,16 +8968,10 @@ impl Entities {
         }
     }
 
-    /// Takes the boxed mob `id` out without unboxing or copying `Mob`.
+    /// Takes the boxed mob `id` out without unboxing or copying `Mob`, as `lend_mob` does.
     pub fn lend_mob_box(mut self, id: i32) -> Box<Entity?>? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        if self.source(i) != self.home[i] {
-            return none
-        }
-        var taken_bx = self.take_live_row(i) else return none
+        let (i, lent) = self.take_own_row(id) else return none
+        var taken_bx = lent
         var is_mob = false
         if let e = mut taken_bx.value {
             if let Entity.Mob(__mb105) = mut e {
@@ -8812,16 +9025,13 @@ impl Entities {
         }
     }
 
-    /// Takes the mob `id` out to be worked on, as `lend` takes an item.
+    /// Takes the mob `id` out to be worked on, as `lend` takes an item. Another owner's mob, while
+    /// an owner's turn runs, gets none, as `take_own_row` has it, whether the turn reads the cut or
+    /// not and whatever the cut kept of it: a split tick's callbacks run with no cut read, where
+    /// `source` gives the live row, and a skipped row has no cut copy to give (CAL-2568).
     pub fn lend_mob(mut self, id: i32) -> Mob? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        if self.source(i) != self.home[i] {
-            return none
-        }
-        var taken_bx = self.take_live_row(i) else return none
+        let (i, row) = self.take_own_row(id) else return none
+        var taken_bx = row
         match taken_bx.value.take() {
             some(Entity.Mob(mb)) => {
                 // With the range any mob's sensors last set, which what it's asked of what it sees
@@ -8869,11 +9079,7 @@ impl Entities {
 
     /// Takes the arrow `id` out to be worked on, as `lend` takes an item (CAL-159).
     pub fn lend_arrow(mut self, id: i32) -> Arrow? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Arrow(a) => return some(a),
@@ -8901,11 +9107,7 @@ impl Entities {
 
     /// Takes the thrown potion `id` out to be worked on, as `lend` takes an item (D527).
     pub fn lend_thrown(mut self, id: i32) -> ThrownItem? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Thrown(p) => return some(p),
@@ -9076,11 +9278,7 @@ impl Entities {
 
     /// Takes the area effect cloud `id` out to be worked on, as `lend` takes an item (D529).
     pub fn lend_cloud(mut self, id: i32) -> EffectCloud? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Cloud(c) => return some(c),
@@ -9108,11 +9306,7 @@ impl Entities {
 
     /// Takes the end crystal `id` out to be worked on, as `lend` takes an item (D589).
     pub fn lend_crystal(mut self, id: i32) -> EndCrystal? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Crystal(c) => return some(c),
@@ -9140,11 +9334,7 @@ impl Entities {
 
     /// Takes the eye of ender `id` out to be worked on, as `lend` takes an item (D598).
     pub fn lend_eye(mut self, id: i32) -> EyeOfEnder? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Eye(e) => return some(e),
@@ -9172,11 +9362,7 @@ impl Entities {
 
     /// Takes the dragon fireball `id` out to be worked on, as `lend` takes an item (D618).
     pub fn lend_fireball(mut self, id: i32) -> Fireball? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Fireball(b) => return some(b),
@@ -9204,11 +9390,7 @@ impl Entities {
 
     /// Takes the boat `id` out to be worked on, as `lend` takes an item (CAL-315).
     pub fn lend_boat(mut self, id: i32) -> Boat? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Boat(b) => return some(b),
@@ -9240,11 +9422,7 @@ impl Entities {
 
     /// Takes the falling block `id` out to be worked on, as `lend` takes an item (CAL-243).
     pub fn lend_falling(mut self, id: i32) -> FallingBlock? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Falling(p) => return some(p),
@@ -9283,11 +9461,7 @@ impl Entities {
 
     /// Takes the primed TNT `id` out to be worked on, as `lend` takes an item (CAL-182).
     pub fn lend_tnt(mut self, id: i32) -> PrimedTnt? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let i = self.at[id]
-        let taken_bx = self.take_live_row(i) else return none
+        let (i, taken_bx) = self.take_own_row(id) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Tnt(p) => return some(p),
@@ -12693,6 +12867,19 @@ impl Entities {
         }
         if nautilus_kind(m.species) {
             return some("nautilus_one_cm")
+        }
+        return none
+    }
+
+    /// The active layer of one effect, before a new dose reaches this mob.
+    pub fn mob_effect_details(self, id: i32, kind: i32) -> Details? {
+        if not self.at.contains(id) { return none }
+        let at = self.at[id]
+        let row = self.stores[self.source(at)].rows[self.offset[at]] else return none
+        let Entity.Mob(body) = row.value else return none
+        let mob = body.value else return none
+        for effect in mob.living.effects {
+            if effect.id == kind { return some(effect.now) }
         }
         return none
     }
@@ -22065,7 +22252,8 @@ impl Entities {
             self.give_back_cart(o)
         } else {
             let oidx = self.at.get(other) else return
-            if self.source(oidx) != self.home[oidx] {
+            // Not another owner's mob, as `lend_mob` has it (CAL-2568).
+            if self.nonlocal(oidx) {
                 return
             }
             var has_no_passengers = false
@@ -22093,6 +22281,13 @@ impl Entities {
                 }
             }
         }
+    }
+
+    /// `boat_push_removed` of `other` by the removed boat `me`, from where `other` is, for a test
+    /// (CAL-2568).
+    pub fn boat_push_removed_for_test<B: CollisionBlocks + EntityTicking>(mut self, me: Body, other: i32, lf: LivingFacts, f: Facts, blocks: B) {
+        let ob = self.body_at(other) else return
+        self.boat_push_removed(me, other, ob.bounding_box().min_y, ob.x, ob.z, lf, f, blocks)
     }
 
     /// The boxes of the boats and living shulkers meeting `area`, but the one the player `player`
