@@ -48,6 +48,9 @@ pub const MANIFEST: str = "plugin.toml"
 pub const WASM_ENTRY: str = "plugin.wasm"
 /// The extension of a bundle.
 pub const BUNDLE_EXT: str = ".calcite"
+/// An operator can place a bundle here to grant it raw packet access. The
+/// leading plus keeps the directory out of the plugin ID namespace.
+pub const PACKET_DIR: str = "+raw_packets"
 /// Maximum size both on disk and summed across all uncompressed entries.
 pub const BUNDLE_MAX: u64 = 536870912
 /// Maximum size of an entry other than the manifest, uncompressed.
@@ -95,6 +98,7 @@ impl Kind {
 /// A plugin found in `plugins/`, before it's loaded.
 pub struct Artifact {
     pub kind: Kind
+    pub packet_folder: bool = false
     /// The file or folder.
     pub path: String
     /// Its `plugin.toml`, where it has one: in the bundle, in the folder, or beside the library.
@@ -683,7 +687,7 @@ pub fn write_whole(to: String, data: List<u8>) ! String {
 // What a name in `plugins/` is, or none for what isn't a plugin: the SDK, the operator's
 // capabilities.toml, a sidecar manifest, a header, an import library, a debug file, or a hidden one.
 fn kind_of(dir: String, name: String) -> Kind? {
-    if name.starts_with(".") or name == "sdk" {
+    if name.starts_with(".") or name == "sdk" or name == PACKET_DIR {
         return none
     }
     let full = join(dir, name.copy())
@@ -702,6 +706,24 @@ fn kind_of(dir: String, name: String) -> Kind? {
     return none
 }
 
+// Only direct, regular bundle files count. Do not follow links, search plugin
+// data folders, or allow a manifest to opt in to this grant.
+fn packet_bundles(dir: String) -> List<String> ! String {
+    let folder = join(dir, PACKET_DIR)
+    let ok(some(FileKind.Dir)) = file_kind(folder.copy()) else return []
+    let names = match list(folder.copy()) {
+        ok(n) => n,
+        err(e) => fail "{folder}: {e}",
+    }
+    var paths: List<String> = []
+    for name in names {
+        if name.starts_with(".") or not name.ends_with(BUNDLE_EXT) { continue }
+        let path = join(folder.copy(), name.copy())
+        if let ok(some(FileKind.File)) = file_kind(path.copy()) { paths.push(path) }
+    }
+    return paths
+}
+
 /// Checks names without reading or loading any artifacts.
 pub fn may_have_plugins(dir: String) -> bool {
     if not is_dir(dir.copy()) {
@@ -713,7 +735,8 @@ pub fn may_have_plugins(dir: String) -> bool {
             return true
         }
     }
-    return false
+    let ok(paths) = packet_bundles(dir) else return true
+    return not paths.is_empty()
 }
 
 /// What `plugins/` at `dir` holds, in the order of the names, read in parallel, and why each one
@@ -735,6 +758,15 @@ pub fn discover(dir: String, concurrent: bool = true) -> (List<Artifact>, List<R
     for (k, p) in found {
         slots.push(Slot { kind: k, path: p.copy() })
     }
+    var problems: List<ReadError> = []
+    match packet_bundles(dir) {
+        ok(paths) => {
+            for path in paths {
+                slots.push(Slot { kind: Kind.Bundle, path: path.copy(), packet_folder: true })
+            }
+        },
+        err(e) => problems.push(ReadError.Failed(e)),
+    }
     if concurrent {
         parallel for s in mut slots {
             s.read()
@@ -745,10 +777,11 @@ pub fn discover(dir: String, concurrent: bool = true) -> (List<Artifact>, List<R
         }
     }
     var out: List<Artifact> = []
-    var problems: List<ReadError> = []
     for s in slots {
-        if let a = s.found.copy() {
-            out.push(a)
+        if let found_art = s.found.copy() {
+            var art = found_art
+            art.packet_folder = s.packet_folder
+            out.push(art)
         }
         if let e = s.problem.copy() {
             problems.push(e)
@@ -760,6 +793,7 @@ pub fn discover(dir: String, concurrent: bool = true) -> (List<Artifact>, List<R
 // One name to read in `discover`, and what reading it found.
 struct Slot {
     kind: Kind
+    packet_folder: bool = false
     path: String
     found: Artifact? = none
     problem: ReadError? = none
