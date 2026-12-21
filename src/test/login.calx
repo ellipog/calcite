@@ -6,7 +6,8 @@
 module test.login
 
 import auth.services.{Environment, Services}
-import auth.session.{SessionKeys, iv_pair, x25519_public_der}
+import auth.profile.{GameProfile}
+import auth.session.{SessionKeys, iv_pair, server_hash, x25519_public_der}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
@@ -14,11 +15,13 @@ import plugin.abi_v1.{PROTOCOL_STATE_LOGIN, STATUS_OK, STATUS_STALE_HANDLE, STAT
 import plugin.abi_v1.{CALL_KIND_MESSAGE, SCOPE_GLOBAL, STATUS_CONFLICT}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Problem, Settings}
-import plugin.net_hooks.{NetHooks, connection_handle}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, TRANSLATE_FLAG_LEGACY_LOGIN}
+import plugin.net_hooks.{FrameOp, NetActions, NetHooks, NetPlugins, body as handshake_body, connection_handle}
 import protocol.codec.{Codec}
 import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ClientboundLegacyKey, ServerboundLegacyKey}
 import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
@@ -31,7 +34,7 @@ import server.network.{LoginSettings, MAX_LOGIN_TICKS, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
 import std.bytes.{put_u32_le}
-import std.crypto.{X25519Key}
+import std.crypto.{RsaPublicKey, X25519Key, random_bytes}
 import std.env.{args}
 import std.fs.{copy_dir_all, read}
 import std.hash.{hmac_sha256}
@@ -627,6 +630,126 @@ fn apply_client_encryption(net: Net, c: mut Client, keys: SessionKeys) {
     c.codec.start_encryption(keys.stream_a_to_b.copy(), ivs.server_to_client, keys.stream_b_to_a.copy(), ivs.client_to_server)
 }
 
+// The translator changes the handshake, applies compression at the 26.3 boundary
+// and removes the options byte. It never handles a secret or supplies a profile.
+struct LegacyTranslator {
+    claim: i32
+}
+
+impl NetPlugins for LegacyTranslator {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            var r = Reader.new(input.copy())
+            var p = ClientIntention.read(mut r)!
+            p.protocol_version = PROTOCOL_VERSION
+            _ = out.replace(handshake_body(p))
+            out.translate_claim = some((self.claim, TRANSLATE_FLAG_LEGACY_LOGIN))
+        } else if kind == CALL_KIND_FRAME and u32.wrap(target & 255) == PROTOCOL_STATE_LOGIN and u32.wrap((target >> 8) & 255) == DIRECTION_CLIENTBOUND {
+            match target >> 16 {
+                3 => {
+                    var r = Reader.new(input.copy())
+                    out.frame_ops.push(FrameOp.SetCompression(r.varint()!))
+                },
+                2 => {
+                    var reply = input.copy()
+                    _ = reply.pop()
+                    _ = out.replace_frame(2, reply)
+                },
+                _ => {},
+            }
+        }
+        return out
+    }
+}
+
+fn legacy_hooks(protocol: i32) -> NetHooks {
+    var hooks = NetHooks()
+    check("{hooks.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}")
+    hooks.plugins = LegacyTranslator { claim: protocol }
+    return hooks
+}
+
+fn legacy_start(net: Net, s: mut Network, port: u16, clients: mut List<Client>, protocol: i32, name: String) -> usize {
+    connect(net, mut s, port, mut clients)
+    let at = clients.len() - 1
+    clients[at].send(net, packet(ClientIntention { protocol_version: protocol, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
+    clients[at].send(net, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+    settle(net, mut s, mut clients)
+    return at
+}
+
+fn answer_legacy(net: Net, c: mut Client, wrong: bool) -> String {
+    var r = Reader.new(c.codec.next()!!)
+    check("{r.varint()!}", "1")
+    let hello = ClientboundLegacyKey.read(mut r)!
+    assert(r.left() == 0 and hello.server_id.is_empty() and hello.should_authenticate and hello.challenge.len() == 4)
+    let key = RsaPublicKey.from_der(hello.public_key)!
+    var token = hello.challenge.copy()
+    if wrong { token[0] ^= 1u8 }
+    let secret = random_bytes(16)
+    c.send(net, packet(ServerboundLegacyKey { key_bytes: key.encrypt(secret)!, encrypted_challenge: key.encrypt(token)! }, State.Login))
+    if not wrong { c.codec.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy()) }
+    return server_hash(secret, hello.public_key)
+}
+
+fn legacy_online(net: Net, protocol: i32) {
+    var web = Web.new()
+    let ip = protocol == 776
+    var s = online_server(net, web.url("/discovery"), ip)
+    s.set_net_hooks(legacy_hooks(protocol))
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let prefix = if ip { "ip=127.0.0.1&" } else { "" }
+
+    for name in ["Nobody", "Down", "Steve", "Unlisted"] {
+        if name == "Unlisted" { s.set_access(Access.empty(true)) }
+        let a = legacy_start(net, mut s, port, mut clients, protocol, String(name))
+        let hash = answer_legacy(net, mut clients[a], false)
+        var seen = String()
+        run_until(net, mut web, mut s, mut clients, a, "", mut seen)
+        let expected = "/hasJoined?{prefix}serverId={hash}&username={name}"
+        var count = 0
+        for url in web.asked {
+            if url == expected { count += 1 }
+        }
+        assert(count == 1, "expected one matching session request")
+        if name == "Steve" {
+            check(clients[a].next(), "3:8002")
+            clients[a].codec.start_compression(256)
+            var r = Reader.new(clients[a].codec.next()!!)
+            check("{r.varint()!}", "2")
+            let profile = GameProfile.read(mut r)!
+            check(profile.id.to_string(), "069a79f4-44e9-4726-a5be-fca90e38aaf5")
+            check(profile.name, "Steve")
+            assert(profile.properties.len() == 3 and r.left() == 16, "properties and 26.3 session UUID")
+            clients[a].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+            settle(net, mut s, mut clients)
+            check(clients[a].next(), "1:0f{hex("minecraft:brand".to_bytes())}07{hex("calcite".to_bytes())}")
+            net.close(clients[a].conn)
+            settle(net, mut s, mut clients)
+        } else {
+            let reason = if name == "Nobody" { "unverified_username" } else if name == "Down" { "authservers_down" } else { "not_whitelisted" }
+            assert(clients[a].reason().contains("multiplayer.disconnect.{reason}"), "wrong encrypted refusal for {name}")
+            check(clients[a].next(), "closed")
+        }
+    }
+
+    // A wrong token must not reach the session service. A translator cannot
+    // select this exchange for a native handshake by claiming an older version.
+    let bad = legacy_start(net, mut s, port, mut clients, protocol, "BadToken")
+    _ = answer_legacy(net, mut clients[bad], true)
+    settle(net, mut s, mut clients)
+    assert(clients[bad].closed, "bad challenge accepted")
+    let native = legacy_start(net, mut s, port, mut clients, PROTOCOL_VERSION, "Native")
+    check(clients[native].next(), "closed")
+    var requests = 0
+    for url in web.asked {
+        if url.starts_with("/hasJoined?") { requests += 1 }
+    }
+    assert(requests == 4, "unexpected extra session lookup")
+}
+
 fn online(net: Net) {
     var web = Web.new()
     var s = online_server(net, web.url("/discovery"), false)
@@ -1208,6 +1331,8 @@ pub fn main() {
     uncompressed(net)
     failures(net)
     online(net)
+    legacy_online(net, 776)
+    legacy_online(net, 777)
     online_subprocess(net)
     unreachable(net)
     velocity(net)
