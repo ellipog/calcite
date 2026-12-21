@@ -1483,19 +1483,69 @@ fn component_reach(components: Tag, name: str, list: str) -> (bool, f64) {
     return consumed_reach(m[list])
 }
 
+// How many use remainders deep, each nested in the one before, the cut reads a held stack
+// (CAL-2590). A fox's eating or a wandering trader's drinking puts at most one in its hand a
+// tick; a deeper chain reads as reaching where nothing bounds.
+const REMAINDER_DEPTH: i32 = 16
+
+// What a stack held in a hand may do to its holder's reach this tick (CAL-2548, CAL-2590):
+// `quick`, whether it or what it leaves gives Speed past vanilla's; `teleport`, how far their
+// random teleports may take its holder; and of what it leaves, which isn't worn yet: `moves`,
+// whether its attribute modifiers may change its holder's movement speed, flying speed or follow
+// range, and `enchanted`, whether it carries enchantments; `deep`, whether what it leaves nests
+// past `REMAINDER_DEPTH`.
+struct HeldReach {
+    quick: bool = false
+    teleport: f64 = 0.0
+    moves: bool = false
+    enchanted: bool = false
+    deep: bool = false
+}
+
 // What a stack held in a hand may do to its holder's reach this tick, drunk, eaten or saving its
 // holder from death, as a witch's, a wandering trader's, a fox's or any mob's totem may
 // (CAL-2548): whether it gives Speed past vanilla's, by its potion's own effects, its
 // consumable's or its death protection's, and how far their random teleports may take its
-// holder, eaten and then saved in one tick.
-fn held_reach(stack: Tag) -> (bool, f64) {
-    let Tag.Compound(m) = stack else return (false, 0.0)
+// holder, eaten and then saved in one tick. What it leaves as it's used up, its own
+// `minecraft:use_remainder`, is in its holder's hand from then, as a fox that eats or a wandering
+// trader that drinks holds it, and is read as the stack is and as worn gear is, and so is each
+// remainder nested in that one (CAL-2590). Read without copying it.
+fn held_reach(stack: Tag, lf: LivingFacts) -> HeldReach {
+    var h = HeldReach()
+    add_held(stack, lf, 0, mut h)
+    return h
+}
+
+// Adds to `h` what the stack `stack`, `depth` use remainders into a held stack, may do to its
+// holder's reach this tick, then what its own remainder may (CAL-2590).
+fn add_held(stack: Tag, lf: LivingFacts, depth: i32, h: mut HeldReach) {
+    let Tag.Compound(m) = stack else return
     if not m.contains("components") {
-        return (false, 0.0)
+        return
     }
+    let Tag.Compound(c) = m["components"] else return
     let (eaten, eaten_teleport) = component_reach(m["components"], "minecraft:consumable", "on_consume_effects")
     let (saved, saved_teleport) = component_reach(m["components"], "minecraft:death_protection", "death_effects")
-    return (potion_past_vanilla(stack) or eaten or saved, eaten_teleport + saved_teleport)
+    if potion_past_vanilla(stack) or eaten or saved {
+        h.quick = true
+    }
+    h.teleport += eaten_teleport + saved_teleport
+    if depth > 0 {
+        if moves_attributes(stack, lf) {
+            h.moves = true
+        }
+        if stack_enchanted(stack) {
+            h.enchanted = true
+        }
+    }
+    if not c.contains("minecraft:use_remainder") {
+        return
+    }
+    if depth >= REMAINDER_DEPTH {
+        h.deep = true
+        return
+    }
+    add_held(c["minecraft:use_remainder"], lf, depth + 1, mut h)
 }
 
 // What an acting row at the cut may reach beyond where it is and how it moves (CAL-2305): `far`,
@@ -1514,10 +1564,11 @@ struct Reach {
 // `Reach` of the row `e` with the body `b`: its own blast; a mob's movement and flying speed and
 // its follow range past `QUERY_REACH`, each as high as it may come as modifiers come off or worn
 // items not yet counted go on, or a held stack or hidden effect gives Speed past vanilla's; its
-// enchanted gear and a held stack's random teleport; a fireball's acceleration, an arrow's
-// enchanted weapon; a potion, tipped arrow or cloud's dose past vanilla's; wild where it's in a
-// portal that takes it within the level, or a moving projectile near an end gateway, or a command
-// block minecart (CAL-2305, CAL-2548).
+// enchanted gear and a held stack's random teleport; what a held stack leaves as it's used up,
+// `held_reach`; a fireball's acceleration, an arrow's enchanted weapon; a potion, tipped arrow or
+// cloud's dose past vanilla's; wild where it's in a portal that takes it within the level, or a
+// moving projectile near an end gateway, or a command block minecart, or a held stack's
+// remainders nest too deep to read (CAL-2305, CAL-2548, CAL-2590).
 fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, blocks: B) -> Reach {
     var r = Reach()
     if let p = b.portal_process {
@@ -1550,11 +1601,26 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
                         follow = attribute_max(lf.follow_range)
                     }
                     if slot < 2 {
-                        let (quick, teleport) = held_reach(worn)
-                        if quick {
+                        let h = held_reach(worn, lf)
+                        if h.deep {
+                            r.wild = true
+                            return r
+                        }
+                        if h.quick {
                             walk = attribute_max(lf.movement_speed)
                         }
-                        r.far += teleport
+                        // What it leaves as it's used up puts its modifiers on as a worn item
+                        // not yet counted does, before it moves (CAL-2590).
+                        if h.moves {
+                            walk = attribute_max(lf.movement_speed)
+                            fly = attribute_max(lf.flying_speed)
+                            follow = attribute_max(lf.follow_range)
+                        }
+                        if h.enchanted and not enchanted {
+                            enchanted = true
+                            r.far += ENCHANT_REACH
+                        }
+                        r.far += h.teleport
                     }
                 }
             }
@@ -2820,12 +2886,16 @@ impl Entities {
             rows[k].add(b.x, b.z, moves)
             // A stack on the ground a mob of any owner may pick up and die holding this tick, its
             // death protection taking it as far as its random teleports go, read where its chunk
-            // ticks no entities too, as a mob that ticks may still reach it (CAL-2548).
+            // ticks no entities too, as a mob that ticks may still reach it (CAL-2548), and what
+            // it leaves as it's used up read as a held stack's is (CAL-2590).
             if not self.debug_skip_reach {
                 if let Entity.Item(dropped) = e {
-                    let (quick, teleport) = held_reach(dropped.stack)
-                    if quick or teleport > 0.0 {
-                        doses.push((k, b.x, b.z, moves + DOSE_REACH + teleport))
+                    let h = held_reach(dropped.stack, lf)
+                    if h.deep {
+                        return
+                    }
+                    if h.quick or h.teleport > 0.0 {
+                        doses.push((k, b.x, b.z, moves + DOSE_REACH + h.teleport))
                     }
                 }
             }
