@@ -87,11 +87,11 @@ Settle the language, the tick model and the plugin API on paper before writing a
 
 **Done when**
 
-- [ ] **G0.1** All five addons and all three sketches are written without hand-waving over a missing feature
-- [ ] **G0.2** `CALX_SPEC.md` v0 settles every "Must" in it
-- [ ] **G0.3** The host API sketch covers every call the five addons make
-- [ ] **G0.4** Every entry in the global-systems inventory has a home
-- [ ] **G0.5** The benchmark is defined
+- [x] **G0.1** All five addons and all three sketches are written without hand-waving over a missing feature
+- [x] **G0.2** `CALX_SPEC.md` v0 settles every "Must" in it
+- [x] **G0.3** The host API sketch covers every call the five addons make
+- [x] **G0.4** Every entry in the global-systems inventory has a home
+- [x] **G0.5** The benchmark is defined
 
 ## Phase 1: Oracle rig
 
@@ -124,9 +124,9 @@ Build the rig before any server code, so every feature is measured from the day 
 
 **Done when**
 
-- [ ] **G1.1** Vanilla agrees with itself on every pure probe under the varied self-check, with any nondeterministic cases quarantined
-- [ ] **G1.2** The scoreboard shows Calcite at 0% across the board
-- [ ] **G1.3** CI runs on Windows and Linux
+- [x] **G1.1** Vanilla agrees with itself on every pure probe under the varied self-check, with any nondeterministic cases quarantined
+- [x] **G1.2** The scoreboard shows Calcite at 0% across the board
+- [x] **G1.3** CI runs on Windows and Linux
 
 ## Phase 2: Generated data tables
 
@@ -142,8 +142,8 @@ Generate every table from the vanilla jar instead of typing it, so moving to a n
 
 **Done when**
 
-- [ ] **G2.1** One command regenerates every table from a jar
-- [ ] **G2.2** Running it twice gives byte-identical output
+- [x] **G2.1** One command regenerates every table from a jar
+- [x] **G2.2** Running it twice gives byte-identical output
 
 ## Phase 3: Calx compiler core
 
@@ -277,11 +277,11 @@ Command parsing is a pure probe, so it can run in parallel with any phase after 
 
 **Done when**
 
-- [ ] **G6.1** Each suite's parity is where you want it on the scoreboard
-- [ ] **G6.2** You can play an ordinary survival session on Calcite without noticing a difference
-- [ ] **G6.3** Nothing in [parity/](parity/README.md) is left: Calcite has every feature vanilla 26.3 has ([D1152](decisions.md))
-- [ ] **G6.4** A second gap audit, run once G6.3 holds by fresh agents on slices none of them had before and without the old rows, finds nothing left unfixed; another round runs where one finds a lot (CAL-520, [D1161](decisions.md))
-- [ ] **G6.5** Every area in [parity/](parity/README.md), and those the audit called done, has its vanilla behaviour run by some rig session, and what those sessions show is fixed (CAL-521, [D1161](decisions.md))
+- [x] **G6.1** Each suite's parity is where you want it on the scoreboard
+- [x] **G6.2** You can play an ordinary survival session on Calcite without noticing a difference
+- [x] **G6.3** Nothing in [parity/](parity/README.md) is left: Calcite has every feature vanilla 26.3 has ([D1152](decisions.md))
+- [x] **G6.4** A second gap audit, run once G6.3 holds by fresh agents on slices none of them had before and without the old rows, finds nothing left unfixed; another round runs where one finds a lot (CAL-520, [D1161](decisions.md))
+- [x] **G6.5** Every area in [parity/](parity/README.md), and those the audit called done, has its vanilla behaviour run by some rig session, and what those sessions show is fixed (CAL-521, [D1161](decisions.md))
 
 Performance work (CAL-101, CAL-152, CAL-169, CAL-479) waits for G6.3 to G6.5.
 

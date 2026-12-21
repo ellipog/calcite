@@ -20,7 +20,6 @@ import { markPNG, pngBlob, save, socialCard, wordMask } from '@/lib/brand/files'
 import { ICONS } from '@/lib/brand/icons';
 import { BANNER_SEED, firstFrame } from '@/lib/brand/hero';
 import { CAMS, still } from '@/lib/brand/terrain';
-import { SITE } from '@/lib/site';
 import { cn } from '@/lib/cn';
 import { BarChart, LineChart, type LineCfg } from '@/components/charts';
 import { Cap, Section, Wm } from './_parts';
@@ -389,16 +388,10 @@ export function InUse() {
 				</div>
 				<div>
 					<Sub first>README header</Sub>
-					{/* the home page's first screen, as scripts/banner.tsx draws it at 1600 × 704: 1cqi is 16 px of it */}
-					<div className={cn(frame, 'relative aspect-[1600/704] [container-type:inline-size]')}>
-						<Flight seed={BANNER_SEED} className="absolute inset-x-0 bottom-0 h-[59.66%] w-full" />
-						<div className="absolute inset-x-[4cqi] top-[3.5cqi] flex items-end justify-between">
-							<div>
-								<p className="font-mono text-[1.25cqi] leading-none tracking-label uppercase">Minecraft: Java Edition</p>
-								<b className="mt-[1.4cqi] -ml-[0.5cqi] block font-display text-[14.75cqi] leading-[0.8] font-extrabold tracking-display">calcite</b>
-							</div>
-							<p className="w-[40cqi] text-[1.875cqi] leading-[1.45]">{SITE.lead}</p>
-						</div>
+					{/* as scripts/banner.tsx draws it at 1600 × 600: 1cqi is 16 px of it */}
+					<div className={cn(frame, 'relative aspect-[1600/600] [container-type:inline-size]')}>
+						<Flight seed={BANNER_SEED} className="absolute inset-x-0 bottom-0 h-[61.67%] w-full" />
+						<b className="absolute top-[2.5cqi] left-[3.125cqi] font-display text-[18.75cqi] leading-[0.8] font-extrabold tracking-display">calcite</b>
 					</div>
 					<Sub>Browser tab</Sub>
 					<div className={frame}>
