@@ -1,6 +1,6 @@
 ---
 title: World generation
-description: Generating a dimension's terrain with a worldgen provider, a chunk section at a time.
+description: Generating a dimension with a plugin, from its terrain alone to a whole generator.
 ---
 
 # World generation
@@ -44,13 +44,91 @@ A legacy dimension claim replaces only vanilla's `terrain` stage, which fills th
 
 An `initial_mobs` wrapper can keep or suppress vanilla spawning and add entities with `worldgen_add_entity`, but cannot inspect or rewrite vanilla's mobs. Vanilla spawning still runs after lighting; provider entities use the normal entity IDs and seeds. Replay uses the recorded spawn decision and entities.
 
-The explicit `worldgen_claim` registration uses a stage mask. In that mask, surface rules and carving form one stage, `surface_and_carvers`. Vanilla interleaves them, so they cannot be claimed separately. A wrapper that only forwards to vanilla must leave the chunk unchanged from vanilla.
+The explicit `worldgen_claim` registration uses a stage mask. Surface rules and carving are one stage, `surface_and_carvers`, unless a plugin claims `carvers`. Then `surface_and_carvers` applies only the surface rules, and `carvers` runs after it. A wrapper that only forwards to vanilla must leave the chunk unchanged from vanilla.
 
-Spawn position and structure lookup are replace-only for now. A wrap mask that includes either operation returns `bad_argument`.
+Spawn position, structure and biome lookup and base heights are replace-only. A wrap mask that includes one of them returns `bad_argument`.
 
 For `structure_starts`, a replacement returns an NBT list of saved-format structure starts via `invocation_output`. An invalid start rejects the entire result with a warning. Vanilla is used only if explicitly requested. Replay uses the recorded output without calling the provider, and starts reload unchanged from the saved world.
 
 Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit, and once it's disabled the next claim or vanilla generates later chunks.
+
+## A whole generator
+
+`@generator` makes the plugin the generator of a dimension. Vanilla makes nothing in the stages it names, and a stage that fails leaves the chunk ungenerated instead of falling back to vanilla.
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}
+import calcite.attrs.{generator, plugin}
+
+@plugin(id: "plateau")
+pub struct Plateau {
+    generator: Generate
+}
+
+const STONE: u32 = 1
+
+// The height of the land, which a world keeps from the day it's made.
+pub fn settings(_ctx: GlobalCtx) -> List<u8> ! AbiError { return [80] }
+
+// Structure starts, terrain, surface and carvers, features, and the spawn position: 1 + 4 + 8 + 32 + 128.
+@generator(target: "minecraft:overworld", version: "1", stages: 173, settings: "settings")
+pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let top = i32((try ctx.worldgen_config())[0])
+    if op != PROVIDER_WORLDGEN_OP_STAGE { return BlockPos { x: 0, y: top, z: 0 }.encode() }
+    let info = try ctx.worldgen_stage()
+    if info.stage == WORLDGEN_STAGE_TERRAIN {
+        for y in info.min_y / 16..top / 16 {
+            var section = try ctx.worldgen_section_read(y)
+            for i in 0usize..4096 { section.states[i] = STONE }
+            try ctx.worldgen_section_write(y, section)
+        }
+    }
+    if info.stage == WORLDGEN_STAGE_FEATURES { try ctx.worldgen_place_vanilla(VANILLA_PART_FEATURES) }
+    return []
+}
+```
+
+`stages` adds together `1 << stage` for each stage and these operations:
+
+| Bit | Value | What it covers |
+| --- | --- | --- |
+| 0 | 1 | `structure_starts` |
+| 1 | 2 | `biomes` |
+| 2 | 4 | `terrain` |
+| 3 | 8 | `surface_and_carvers` |
+| 5 | 32 | `features` |
+| 6 | 64 | `initial_mobs` |
+| 7 | 128 | The spawn position |
+| 8 | 256 | `/locate structure` |
+| 9 | 512 | `/locate biome` |
+| 10 | 1024 | Base heights |
+| 11 | 2048 | `carvers` |
+
+Vanilla makes the stages the mask leaves out. If `initial_mobs` fails, the chunk is finished without its first mobs.
+
+Vanilla fits the structures it lays out to the ground. Claim base heights when the terrain isn't vanilla's, or villages end up at the heights vanilla's own land would have. `/place structure`, and `/locate structure` without a claim, still use vanilla's heights.
+
+### What a world remembers
+
+A world saves its generator's plugin, `version`, stages and settings in `data/calcite/generator.dat` in the dimension's folder the first time it opens with one. An existing world gets the file too, and its old chunks stay as they are.
+
+The server won't start if the plugin is missing or its `version` or stages differ from the file, as new chunks wouldn't match the old ones. Install the version the world was made with, or delete the file to accept the new one. The saved settings win over the plugin's, which `settings` gives only to a world without any, and a difference is logged.
+
+Change `version` whenever the same seed and settings would make other chunks.
+
+### Work that covers many chunks
+
+Chunks generate in any order on several workers. Anything larger than a chunk, such as rivers or eroded mountains, has to come out the same whichever chunk asks first. Work it out for a fixed area from the seed and the area's position, then share it with `worldgen_cache_put`. The cache is only for speed: a value can be dropped at any time, and two workers can work out the same one at once, so equal keys must always give equal bytes.
+
+`features` can also read and write the eight chunks around its own. The terrain and caves there are always finished, but their features may not be. In the other stages, use the cache or work out the neighbour's part again.
+
+The [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) module has Perlin, simplex and cellular noise, octaves with ridges and billows, warping, splines, seeds and hashes, and `Grid`, a square of heights that can be shared through the cache. Results are the same on every platform and on WASM.
+
+### Data kept with a chunk
+
+`keep_with_chunk(ctx, record)` keeps a `@save(per: Owner.Chunk)` record while its chunk generates, from `terrain` on, and `kept_with_chunk<T>(ctx, chunk_x, chunk_z)` reads it in a later stage. Once the chunk is in the world it's the chunk's saved record, and `T.of(ctx, chunk)` reads it from the `chunk_load` event on. Both functions are in `calcite.kit`.
+
+[Eroded highlands](../../plugins/samples/worldgen_generator/README.md) is a whole overworld generator that uses all of this.
 
 ## Worker cache
 
@@ -73,6 +151,20 @@ Only a `WorldgenCtx` has these. Called through the ABI from another scope, they 
 | `worldgen_add_entity(kind, at, nbt)` | Nothing. | The position must be inside the chunk. Extra NBT is empty or one unnamed compound without passengers. The host sets the type and position. |
 | `worldgen_add_block_entity(pos, nbt)` | Nothing. | One unnamed compound with a known block entity `id`. The host uses the supplied position and keeps the result only if the finished terrain has a matching block there. |
 | `worldgen_density(function, x, y, z)` | The density at a block. | Resolve the function in `REGISTRY_DENSITY_FUNCTION` with `id_resolve` during the stage. Sampling uses the generating dimension's seed and data packs, without consuming stage random draws. |
+| `worldgen_config()` | The generator's settings in this world. | `unsupported` for a claim that isn't a `@generator`. |
+| `worldgen_cache_get(key)`, `worldgen_cache_put(key, value)` | Bytes shared by the claim's workers in this world. A key has up to 64 bytes and a value up to 16 MiB. | `not_found` for a key that isn't there. |
+| `worldgen_block_get(pos)`, `worldgen_section_read_at(chunk_x, section_y, chunk_z)` | A block's state, or a section. | `out_of_region` outside the chunk, or in `features` outside the eight around it. |
+| `worldgen_block_set(pos, state, flags)` | Nothing. | Works only in `features`. |
+| `worldgen_schedule_tick(pos, target, priority)` | Nothing. The block or fluid ticks once the chunk is loaded. | |
+| `worldgen_place_vanilla(parts)` | Nothing. Vanilla places the biomes' features, the structures' pieces or its carvers over the stage's result. | `conflict` for a part that has already run. `wrong_phase` for carvers outside `surface_and_carvers`, and the others outside `features`. |
+| `worldgen_place_feature(id, pos, seed)` | Nothing. | Works only in `features`. `not_found` without such a feature. |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | Nothing. | Works only in `features`. A missing template is a warning in the log. |
+| `worldgen_start_structure(structure, any_biome)` | Nothing. Vanilla lays the structure out. | Works only in `structure_starts`. |
+| `worldgen_data_write(key, value)`, `worldgen_data_read(chunk_x, chunk_z, key)` | The plugin's data kept with a chunk, up to 64 KiB each. | `not_found` when there is none. |
+
+These answer for vanilla's own generator in the dimension, anywhere in the world, whatever a plugin has generated there: `worldgen_height_at`, `worldgen_column_read`, `worldgen_biome_at`, `worldgen_climate` and `worldgen_sea_level`.
+
+What a call in `features` places happens after it returns, in the order it asked, so the same call can't read it back. Writing a whole section drops the blocks set in it before.
 
 Read or write the whole stage with `worldgen_sections_read()` and `worldgen_sections_write(bytes)`. The buffer holds exactly `height / 16` consecutive `ChunkSection` records in little-endian order, bottom first. Use `ChunkSection.decode_all` and `ChunkSection.encode_all` to convert it. Reads include pending writes; a rejected bulk write does not replace any pending sections.
 

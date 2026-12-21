@@ -38,6 +38,7 @@ Use a test server: clients that do not announce `modded_showcase:version` in `mi
 ## World generation and mob AI/combat showcases
 
 - [World generation](worldgen_showcase/README.md): Replace Overworld terrain with granite ridges and seeded diorite seams.
+- [Eroded highlands](worldgen_generator/README.md): Generate the whole Overworld, with eroded mountains, caves, biomes and villages.
 - [Mob AI and combat](mob_ai_showcase/README.md): Make zombies hunt pigs and take half damage.
 
 ## How a plugin is laid out
