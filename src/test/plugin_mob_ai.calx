@@ -491,6 +491,56 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
 }
 "#
 
+// Claims the zombie's AI and walks it to 9.5, 2.5 (CAL-2551). Each `sense` takes 2 MiB, which it
+// gives back as it returns, and each `act` keeps 256 KiB of its instance's memory for good, so
+// under its operator's 8 MiB cap its own instance in time has no room for a `sense` that a store
+// of its own, a lane's, finishes.
+const HOARDER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_OK, Vec3}
+import std.bytes.{u32_le}
+import std.registration
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    if abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h) != STATUS_OK { return -1 }
+    if not registration.set(1, i64.wrap(h)) { return -1 }
+    return STATUS_OK
+}
+
+// Handed to the host as its state, so the compiler can't leave the scratch out.
+fn sense(ctx: u64) -> i32 {
+    var scratch = List<u8>()
+    scratch.reserve(2097152)
+    scratch.push(1)
+    return abi.invocation_output(ctx, scratch)
+}
+
+fn act(ctx: u64, me: EntitySnapshot) -> i32 {
+    var hoard = List<u8>()
+    hoard.reserve(262144)
+    hoard.push(1)
+    let kept = Box(hoard)
+    unsafe {
+        _ = kept.into_ptr()
+    }
+    return abi.mob_navigate(ctx, me.entity, Vec3 { x: 9.5, y: me.y, z: 2.5 }.encode(), 1.0)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    let claimed = registration.get(1) ?? 0
+    if kind != CALL_KIND_PROVIDER or target != u64.wrap(claimed) { return -2 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -3 }
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx) }
+    if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, EntitySnapshot.read(input, 4)) }
+    return -5
+}
+"#
+
 // Claims the zombie's AI (CAL-1799). Its `sense` checks that targeting, attacks, damage, healing
 // and effects return `wrong_phase` and hands `act` the first other mob around. Its `act` checks
 // what those calls refuse, then has the zombie target, chase and hit that mob while it lives,
@@ -1052,11 +1102,12 @@ pub fn source(code: str, pairs: List<(str, str)>) -> String {
 
 // Builds `code` as the plugin `id` into `dest`, from the folder `folder` of `dir`, with `events`
 // among its capabilities if it subscribes to any, for Wasmtime with `wasm`.
-pub fn build(dir: String, calx: String, folder: str, id: str, code: String, dest: String, events: bool = false, wasm: bool = false, interrupt: bool = false, release: bool = false) {
+pub fn build(dir: String, calx: String, folder: str, id: str, code: String, dest: String, events: bool = false, wasm: bool = false, interrupt: bool = false, release: bool = false, own_unsafe: bool = false) {
     let src = join(dir.copy(), String(folder))
     make_dir_all(src.copy())!
     make_dir_all(dest.copy())!
-    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    let modules = if own_unsafe { "\"calcite.abi\", \"{id}\"" } else { String("\"calcite.abi\"") }
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [{modules}]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
     if code.contains("import mob_showcase_rules.") {
         copy("plugins/samples/mob_ai_showcase/mob_showcase_rules.calx", join(src.copy(), "mob_showcase_rules.calx"))!
     }
@@ -1125,6 +1176,13 @@ fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
     let faulty = join(plugins.copy(), "faulty")
     copy_dir_all(join(plugins.copy(), "calm"), faulty.copy())!
     build(dir.copy(), calx.copy(), "faulty", "faulty", source(RIVAL, [("@PRIORITY@", "5"), ("@RESULT@", "-1")]), faulty, wasm: wasm)
+    // Only for Wasmtime, whose store keeps its memory from call to call, as a sandboxed library's
+    // heap doesn't.
+    if wasm {
+        let hoarder = join(plugins.copy(), "hoarder")
+        build(dir.copy(), calx.copy(), "hoarder", "herd", String(HOARDER), hoarder.copy(), wasm: true, own_unsafe: true)
+        write_text(join(hoarder, "capabilities.toml"), "[plugins.herd]\nheap-mb = 8\n")!
+    }
     build(dir, calx, "limits", "limits", String(LIMITS), join(plugins, "limits"), wasm: wasm)
 }
 
@@ -1567,11 +1625,13 @@ fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usi
 
 // The scene recorded with the plugins in `plugins`, `tick_ms` a tick, their host bound to vanilla's
 // registries with `registries`, each call into the herd taking `herd_ns` where that isn't 0, with
-// `zombies` zombies.
-pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false, sandboxed: String? = none, zombies: usize = 1) -> Scene {
+// `zombies` zombies, and the `sense` calls running ahead stopped at the clock reading
+// `ahead_until` where that isn't 0.
+pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false, sandboxed: String? = none, zombies: usize = 1, ahead_until: u64 = 0) -> Scene {
     let net = Net.new()!
     var server = mob_server(v, Link.record(net), join(dir.copy(), "world-{name}"))
     var host = mob_host(dir, plugins, name, tick_ms, 1000, true, false, wasm, sandboxed: sandboxed)
+    host.ahead_until_for_test = ahead_until
     if registries { host.bind_registries(v.registries.copy()) }
     time_herd(mut host, herd_ns)
     _ = host.take_notices()
@@ -1587,10 +1647,12 @@ pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_
 
 // The recording `log` replayed with the plugins in `plugins`, `tick_ms` a tick, their host bound to
 // vanilla's registries with `registries`, each call into the herd taking `herd_ns` where that isn't
-// 0: it must send and log what the recording did.
-pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false, sandboxed: String? = none) -> Scene {
+// 0, its `sense` calls running ahead on the workers unless `ahead` is false: it must send and log
+// what the recording did.
+pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>, registries: bool = false, herd_ns: u64 = 0, wasm: bool = false, sandboxed: String? = none, ahead: bool = true) -> Scene {
     var server = mob_server(v, Link.replay(log.copy())!, join(dir.copy(), "world-{name}"))
     var host = mob_host(dir, plugins, name, tick_ms, 1000, true, true, wasm, sandboxed: sandboxed)
+    host.runs_ahead = ahead
     if registries { host.bind_registries(v.registries.copy()) }
     time_herd(mut host, herd_ns)
     _ = host.take_notices()
@@ -2866,6 +2928,38 @@ fn clocks(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     }
 }
 
+// A replay's `sense` call takes a run ahead where the recording's turn took one, and only there
+// (CAL-2551), on the hoarder, whose own instance in time can't fit a `sense` its lanes finish.
+// Recorded with its runs ahead stopped by their time before they start, each `sense` runs in its
+// turn till one fails there, its instance full: replayed with lanes that finish each call, each
+// turn still runs as the recording's did, the one that failed too, and fails the same. Recorded
+// with its runs ahead taken, each `act` filling its instance alone, and replayed with none ahead,
+// each turn that took one runs its call in a store of its own, and the instance fills as the
+// recording's did.
+fn lane_replays(v: Vanilla, dir: String, plugins: String) {
+    let hoarder = join(plugins, "hoarder")
+    let halted = recorded_scene(v, dir.copy(), hoarder.copy(), "hoard-stopped", 5000, wasm: true, ahead_until: 1)
+    let halted_faults = faults_of(halted.notices, "herd")
+    // A `sense` call each tick from the one after the zombie was summoned; some before the fault.
+    let senses = usize.wrap(SCENE_TICKS - 1)
+    assert(halted.ahead == 0 and not halted_faults.is_empty() and halted_faults.len() < senses, "the hoarder recorded with its runs ahead stopped took {halted.ahead} and faulted {halted_faults}")
+    assert(halted_faults[0].starts_with("mob_ai.sense ") and halted_faults[0].contains("MiB of memory"), "the hoarder's first fault with its runs ahead stopped: {halted_faults[0]}")
+    let back = replayed_scene(v, dir.copy(), hoarder.copy(), "hoard-stopped-back", 5000, halted.log.copy(), wasm: true)
+    assert(back.ahead == 0, "the replay of a recording that took no run ahead took {back.ahead}")
+    same_lines(halted.zombie, back.zombie, "the zombie the hoarder claimed, replayed with lanes that finish")
+    same_lines(halted_faults, faults_of(back.notices, "herd"), String("the hoarder's faults, replayed with lanes that finish"))
+    assert(halted.tape == back.tape and halted.plugins == back.plugins, "the hoarder replayed with lanes that finish otherwise: {back.plugins} against {halted.plugins}")
+
+    let taken = recorded_scene(v, dir.copy(), hoarder.copy(), "hoard-taken", 5000, wasm: true)
+    let taken_faults = faults_of(taken.notices, "herd")
+    assert(taken.ahead > 0 and not taken_faults.is_empty() and taken_faults[0].starts_with("mob_ai.act ") and taken_faults[0].contains("MiB of memory"), "the hoarder recorded with its runs ahead taken took {taken.ahead} and faulted {taken_faults}")
+    let turns = replayed_scene(v, dir, hoarder, "hoard-taken-turns", 5000, taken.log.copy(), wasm: true, ahead: false)
+    assert(turns.ahead == taken.ahead, "the replay with no lanes took {turns.ahead} runs ahead in stores of their own, against the recording's {taken.ahead}")
+    same_lines(taken.zombie, turns.zombie, "the zombie the hoarder claimed, replayed with no lanes")
+    same_lines(taken_faults, faults_of(turns.notices, "herd"), String("the hoarder's faults, replayed with no lanes"))
+    assert(taken.tape == turns.tape and taken.plugins == turns.plugins, "the hoarder replayed with no lanes otherwise: {turns.plugins} against {taken.plugins}")
+}
+
 fn query_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     let queries = join(plugins, "queries")
     let live = recorded_scene(v, dir.copy(), queries.copy(), "query-live", 5000, herd_ns: 1, wasm: wasm)
@@ -3424,6 +3518,7 @@ fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     query_replay(v, dir.copy(), plugins.copy(), wasm)
     act_service_replay(v, dir.copy(), plugins.copy(), wasm)
     act_service_fallback(v, dir.copy(), plugins.copy(), wasm)
+    if wasm { lane_replays(v, dir.copy(), plugins.copy()) }
     clocks(v, dir, plugins, wasm)
 }
 
@@ -3495,7 +3590,7 @@ fn suite_in(dir: String) -> bool {
         copy_dir_all(root, plugins.copy())!
         let wasm = join(plugins.copy(), "reader-wasm/reader.wasm")
         assert(is_file(wasm.copy()) and metadata(wasm)!.size > 0, "the published fixtures have no reader for Wasmtime")
-        for file in ["herd/herd", "calm/herd", "idle/idle", "rivals/herd", "rivals/rival", "faulty/herd", "faulty/faulty", "limits/limits"] {
+        for file in ["herd/herd", "calm/herd", "idle/idle", "rivals/herd", "rivals/rival", "faulty/herd", "faulty/faulty", "limits/limits", "hoarder/herd"] {
             let path = join(plugins.copy(), "core-wasm/{file}.wasm")
             assert(is_file(path.copy()) and metadata(path)!.size > 0, "missing or empty fixture: {path}")
         }
