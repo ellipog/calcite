@@ -50,7 +50,7 @@ import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
-import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, WorldgenCall, WorldgenContinuation}
+import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, TerrainTicket, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
@@ -3519,7 +3519,8 @@ pub struct PluginHost {
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
     pub terrain_requests: List<TerrainRequest> = []
-    pub terrain_tickets: List<(TerrainRequest, u64)> = []
+    pub terrain_tickets: List<TerrainTicket> = []
+    terrain_held_cache: Shared<Set<TerrainRequest>>? = none
     mines: List<(usize, u64, MineRequest)> = []
     batch_mines: MiningQueue = MiningQueue {}
     batch_serial: i64 = 0
@@ -5377,6 +5378,22 @@ impl PluginHost {
         return runs
     }
 
+    pub fn invalidate_terrain_held(mut self) {
+        self.terrain_held_cache = none
+    }
+
+    fn held_terrain_requests(mut self) -> Shared<Set<TerrainRequest>> {
+        if let cached = self.terrain_held_cache {
+            return cached.copy()
+        }
+        var held = Set<TerrainRequest>()
+        for request in self.terrain_requests { held.insert(request) }
+        for ticket in self.terrain_tickets { held.insert(ticket.request) }
+        let shared = Shared(held)
+        self.terrain_held_cache = some(shared.copy())
+        return shared
+    }
+
     pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
         if i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
@@ -5385,9 +5402,7 @@ impl PluginHost {
         self.bindings.terrain_ticket_limit = self.settings.terrain_ticket_limit
         self.bindings.terrain_requests_open = (self.bindings.levels != none or self.bindings.terrain_levels != none) and slot != SLOT_SUGGEST
         if self.bindings.terrain_requests_open and (not self.terrain_requests.is_empty() or not self.terrain_tickets.is_empty()) {
-            var held = self.terrain_requests.copy()
-            for (request, _) in self.terrain_tickets { held.push(request) }
-            self.bindings.terrain_held = some(Shared(held))
+            self.bindings.terrain_held = some(self.held_terrain_requests())
         }
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND)
@@ -5527,6 +5542,7 @@ impl PluginHost {
         if not out.effects.blocks.is_empty() { self.block_writes.extend(out.effects.blocks) }
         if out.fault == none and out.status != none and out.code() >= 0 and not out.effects.terrain_requests.is_empty() {
             self.terrain_requests.extend(out.effects.terrain_requests)
+            self.terrain_held_cache = none
         }
         if not out.effects.world_opens.is_empty() {
             if let active = self.bindings.world_opens.copy() {
