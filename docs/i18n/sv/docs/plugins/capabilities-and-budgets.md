@@ -1,0 +1,92 @@
+---
+title: Behörigheter och budgetar
+description: Behörigheterna som en plugin ber om, tiden och minnet som vart och ett av dess anrop får, och vad som händer när ett anrop kraschar.
+---
+
+# Behörigheter och budgetar
+
+En plugin ber om behörigheter i sin `plugin.toml`. Som standard (`require-trusted-plugins=false`) får pluginer de behörigheter de deklarerar om de inte nekas i `plugins/capabilities.toml`; med `require-trusted-plugins=true` kräver utökade behörigheter uttryckliga tilldelningar. Varje anrop in i pluginen körs med en tidsbudget och inom ett minnestak. Ett anrop som får panik eller överskrider sin budget kraschar, och en plugin som kraschar för ofta inaktiveras tills servern startas om.
+
+## Behörigheter {#capabilities}
+
+En behörighet är något som pluginen får göra, som `files` eller `net_http`. Pluginen listar de som den behöver i `plugin.toml`:
+
+```toml
+id = "notes"
+version = "0.1.0"
+api_version = "1.0"
+capabilities = ["files", "net_http"]
+```
+
+Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
+
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 26 behörigheterna på begäran, och de övriga 17 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+
+```toml
+[plugins.notes]
+grant = ["net_http"]
+deny = ["files"]
+```
+
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
+
+En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
+
+## Budgetar {#budgets}
+
+| Anrop | Budget |
+|---|---|
+| De flesta anrop i en tick: händelser, kommandon, uppgifter | Tickbudgeten, 10 ms som standard, delad av pluginens anrop i ticken. Varje anrop får det som återstår av den i ticken. |
+| Ett anrop för något som en klient skickade, som en `"player_move"`-hanterare, eller en hanteringsklients anrop av en plugins [RPC-metod](services.md#management-rpc-methods) | Tickbudgeten för varje anrop, där varje klients anrop hålls till en andel av ytterligare en tickbudget ([flöden](events.md#floods)) |
+| Ett steg i världsgenereringen | Världsgenereringsbudgeten, 500 ms som standard, för varje chunksteg |
+| En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
+| En annan plugins anrop av en av dess [tjänster](services.md#time) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
+| Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
+| `on_load` och `on_unload` | 5 s |
+
+När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch.
+
+Serverns tickdeadline är skild från en plugins budget. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten.
+
+Operatören sätter standardvärdena med `plugin-tick-budget-ms` (1 till 1000) och `plugin-worldgen-budget-ms` (1 till 60000) i `calcite.properties`, och en plugins egna i `plugins/capabilities.toml`, där `tick-budget-ms` går upp till 60000 och `worldgen-budget-ms` upp till 600000:
+
+```toml
+[plugins.notes]
+tick-budget-ms = 20
+worldgen-budget-ms = 1000
+heap-mb = 512
+```
+
+För en protokollöversättare sätter `frame-budget-ms` en separat gräns för varje inkommande eller utgående ram och stängningsbeskedet (1 till 60000 ms). En ny installation tillåter 20 ms per översättarram och 10 ms för vanligt tickarbete. Om `frame-budget-ms` saknas gäller fortfarande en uttrycklig `tick-budget-ms` för den här pluginen, följt av en servergräns för tick som inte är standard. Inkommande ramar räknas fortfarande mot den sändande klientens andel. Ett översättarfel kopplar fortfarande från klienten.
+
+### Vad en budget mäter {#what-a-budget-measures}
+
+En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken.
+
+### Hur ett anrop stoppas {#how-a-call-is-stopped}
+
+- **Native.** Kod som byggts med `--plugin` räknar bränsle vid loopars bakåthopp och funktioners ingångar, 1 000 000 för varje millisekund budget, och ett anrop som får slut stoppas där det är. Ett anrop som överskrider sin budget utan att få slut, som ett som lägger sin tid i värden eller sover, körs till sitt slut och kraschar när det returnerar.
+- **WebAssembly.** Bränslet räknar instruktioner, 2 000 000 för varje millisekund budget, så en skenande loop stoppas vid samma instruktion på varje maskin. Motorn kontrollerar också tiden varje millisekund och stoppar ett anrop ungefär 1 ms efter att det passerat hela sin budget eller sin gräns i verklig tid (16 ms på Windows). Ett anrop som slutar över det som dess tick hade kvar kraschar när det returnerar.
+
+## Minne {#memory}
+
+`plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne.
+
+- **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`.
+- **WebAssembly.** Taket gäller varje instans linjära minne, som finns kvar mellan anrop och aldrig krymper. Pluginens anrop delar en instans, och en terrängplugin har upp till 16 till för sina världsgenereringssteg. Modulen kan inte växa sitt minne förbi taket: en Calx-plugin får panik, vilket är en krasch.
+
+## Krascher {#faults}
+
+Ett anrop kraschar när:
+
+- det får panik, eller ett WebAssembly-anrop fångas (trap),
+- det får slut på bränsle eller överskrider sin budget,
+- dess `on_call` returnerar en negativ status, utom en tjänsts eller en hanterares för en annan plugins händelse, vars status går tillbaka till dess anropare.
+
+Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, uppställd som vanillas kraschrapporter. Efter en panik, en trap eller ett anrop som stoppats över sin budget nekar en WebAssembly-plugins instans varje senare anrop, som kraschar, tills pluginen laddas om, men dess världsgenereringssteg får en ny instans. En native plugins nästa anrop körs som vanligt.
+
+Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/calcite plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig.
+
+## Karantän {#quarantine}
+
+Isolering kan inte begränsa allt som en betrodd native plugin gör: en krasch i dess `unsafe`-kod, som ett segmenteringsfel, avslutar servern. Varje anrop körs under kontexten `plugin:<id>:<handler>`, så kraschrapporten namnger pluginen, och servern [sätter den i karantän](../hosting.md#the-crash-report-and-the-quarantine). Den laddas inte vid nästa start förrän en operatör tar bort dess post med `quarantine release`, med numret som `quarantine list` ger den.

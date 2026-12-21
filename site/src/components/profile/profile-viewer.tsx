@@ -9,6 +9,7 @@ import { Head, phaseFills } from '@/components/profile/parts';
 import { TickTimeline } from '@/components/profile/tick-timeline';
 import { useLocale } from '@/components/locale-provider';
 import { profileError, profileText } from '@/lib/i18n/profile';
+import { spacesUnits, type Locale } from '@/lib/i18n/config';
 import { profilePhases } from '@/lib/i18n/profile-charts';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { Button } from '@/components/ui/button';
@@ -43,12 +44,12 @@ function clearToken(id: string): void {
 	}
 }
 
-function formatCountdown(expiresAt: number, now: number, nb: boolean): string {
+function formatCountdown(expiresAt: number, now: number, locale: Locale): string {
 	const left = Math.max(0, expiresAt - now);
 	const mins = Math.floor(left / 60_000);
 	const hrs = Math.floor(mins / 60);
-	if (nb) {
-		if (hrs >= 1) return `${hrs} t ${mins % 60} min`;
+	if (spacesUnits(locale)) {
+		if (hrs >= 1) return `${hrs} ${locale === 'nb' ? 't' : 'h'} ${mins % 60} min`;
 		if (mins >= 1) return `${mins} min`;
 		return `${Math.ceil(left / 1000)} s`;
 	}
@@ -408,7 +409,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 				mode={mode}
 				isSample={isSample}
 				path={profileId ? href(`/profile/${profileId}`) : null}
-				expiresIn={expiresAt ? formatCountdown(expiresAt, nowMs, locale === 'nb') : null}
+				expiresIn={expiresAt ? formatCountdown(expiresAt, nowMs, locale) : null}
 				busy={busy}
 				canDelete={Boolean(profileId && editToken)}
 				onShare={handleShare24h}

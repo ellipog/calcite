@@ -10,6 +10,7 @@ import { useToast } from '@/components/ui/overlay';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { profileNumbers, profileText } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
+import { spacesUnits } from '@/lib/i18n/config';
 import { cn } from '@/lib/cn';
 import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
 import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, Search, Seg, Swatch, type Fill, type Fills } from './parts';
@@ -231,7 +232,7 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 	const s = profile.summary, sv = profile.server;
 	const rate = Math.max(1, sv.tick_rate || 20);
 	const rateLabel = rate.toLocaleString(intl);
-	const minute = locale === 'nb' ? 'min' : 'm';
+	const minute = spacesUnits(locale) ? 'min' : 'm';
 	const budget = 1000 / rate;
 	const [ramNum, ramUnit] = fmtRam(sv.rss_bytes, locale).split(' ');
 	const over = profile.ticks.filter((t) => t.ns / 1e6 > budget).length;

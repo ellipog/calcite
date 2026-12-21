@@ -1,0 +1,65 @@
+---
+title: Kommandon
+description: Funktionerna i calcite_v1 i gruppen command.
+---
+
+# Kommandon
+
+Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
+
+Brigadier-kommandoträd som registreras vid inläsningen, svar till avsändare och konsolkommandon.
+
+## command_register
+
+Registrerar ett kommandoträd. Värden skickar det till klienterna inuti vanillas träd, filtrerat efter behörighet, så att det kompletterar och kontrollerar argument som vanillas gör.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 80 | 1.0 | global, bara inläsningsfasen | `commands` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `spec` | `bytes` | En NBT-compound: den bokstavliga sökvägen, argumenten med deras Brigadier-tolkare, behörighetsnoden och om konsolen får köra det. |
+
+Resultat: [`handle:command`](README.md#handles). Kommandot.
+
+## command_reply
+
+Svarar avsändaren av det aktuella kommandot.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 81 | 1.0 | region, global | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `text` | `bytes` | Svaret, som en NBT-textkomponent. |
+| `failure` | `bool` | Visa det som ett misslyckande, i rött, som vanillas fel. |
+
+Returnerar 0 vid framgång.
+
+## command_run_console
+
+Kör ett kommando som konsolen, vid barriären.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 82 | 1.0 | global | `console` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `line` | `str` | Kommandot, utan `/`. |
+
+Returnerar 0 vid framgång.

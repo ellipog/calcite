@@ -1,0 +1,259 @@
+---
+title: Inventarier och föremål
+description: Funktionerna i calcite_v1 i gruppen inventory.
+---
+
+# Inventarier och föremål
+
+Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
+
+Inventarier efter handtag, virtuella behållare, och föremålsstaplar som NBT.
+
+## inventory_size
+
+Hur många platser ett inventarium har.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 68 | 1.0 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet. |
+
+Returnerar antalet. Hur många platser det har.
+
+## inventory_get
+
+Föremålsstapeln på en plats.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 69 | 1.0 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet. |
+| `slot` | `u32` | Platsen. |
+
+Resultat: `bytes`. Föremålsstapeln som NBT, tom för en tom plats.
+
+## inventory_set
+
+Lägger en föremålsstapel på en plats.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 70 | 1.0 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet. |
+| `slot` | `u32` | Platsen. |
+| `item` | `bytes` | Föremålsstapeln som NBT, eller tom för att tömma platsen. |
+
+Returnerar 0 vid framgång.
+
+## inventory_open_virtual
+
+Ställer en skärm för kista, städ eller tratt i kö utan ett underliggande block. Klick ger `inventory_click` utan att flytta föremål.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 71 | 1.0 | region | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | Menytypen. |
+| `title` | `bytes` | Titeln, som en NBT-textkomponent. |
+
+Resultat: [`handle:inventory`](README.md#handles). Behållarens inventarium, skrivbart under det aktuella anropet.
+
+## item_make
+
+Bygger en föremålsstapel, och kontrollerar dess datakomponenter mot deras kodekar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 72 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålet. |
+| `count` | `i32` | Stapelns storlek. |
+| `components` | `bytes` | En NBT-compound med ändringar av datakomponenter, eller tom. |
+
+Resultat: `bytes`. Föremålsstapeln som NBT.
+
+## item_component
+
+En datakomponent i en föremålsstapel, med föremålets standardvärde om stapeln inte ändrar den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 73 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Föremålsstapeln som NBT. |
+| `component` | [`handle:registry_entry`](README.md#handles) | Datakomponentens typ. |
+
+Resultat: `bytes`. Komponentens värde som NBT, tomt om stapeln inte har någon.
+
+## inventory_track_virtual
+
+Följ en väntande virtuell meny en gång under anropet som öppnar den. Bara ägaren får besked från `virtual_menu`. Vänta på `opened` innan du redigerar eller stänger vyn.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 221 | 1.4 | region | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet som `inventory_open_virtual` returnerade. |
+| `key` | `i64` | Ett icke-negativt nummer som pluginen väljer, även noll. |
+
+Resultat: `i64`. Ett positivt vynummer för den här spelaren, giltigt bara under den här körningen av servern.
+
+## inventory_edit_virtual
+
+Redigera en kopia av de visade platserna i din öppna meny. Ändringarna tillämpas tillsammans när anropet lyckas och samma vy fortfarande är öppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 222 | 1.4 | region | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som tittar på menyn i den här regionen. |
+| `view` | `i64` | Vynumret som `inventory_track_virtual` returnerade. |
+
+Resultat: [`handle:inventory`](README.md#handles). En skrivbar kopia som bara är giltig under det här anropet. Att skriva med `inventory_set` kräver `world_write`.
+
+## inventory_close_virtual
+
+Ställ en stängning av din öppna meny i kö. Den börjar gälla efter ett lyckat anrop bara om samma vy fortfarande är öppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 223 | 1.4 | region | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som tittar på menyn i den här regionen. |
+| `view` | `i64` | Vynumret som `inventory_track_virtual` returnerade. |
+
+Returnerar 0 vid framgång.
+
+## inventory_set_virtual_title
+
+Förbered en ny titel på en ändring av en spårad virtuell kista. Titel och platser tillämpas tillsammans utan att stänga vyn. En misslyckad skrivning kastar ändringen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ändringen som returnerades av `inventory_edit_virtual` i det här anropet. |
+| `title` | `bytes` | Titeln, som en NBT-textkomponent. |
+
+Returnerar 0 vid framgång.
+
+## player_grant_sequence
+
+Läs den här pluginens senast bekräftade tilldelningsnummer för avsändaren av ett regionkommando. Bekräfta en tilldelning i ett senare kommando, aldrig genom att anta att förberedelsen lyckades. Numren är lokala för den aktiva sessionen och serverprocessen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Avsändaren av det här spelarkommandot. |
+
+Resultat: `i64`. Noll före den första tilldelningen, sedan det senast bekräftade numret.
+
+## player_grant_items
+
+Förbered en allt-eller-inget-tilldelning till avsändarens 36 platser i snabbfältet och inventariet. En full väska returnerar `denied`, även i kreativt läge. Ett upprepat eller överhoppat nummer eller en motstridig platsändring returnerar `conflict`. Inget spills och utrustning ändras inte. Bekräftelse sker efter ett lyckat kommando och andra köade ändringar bara om sessionen, positionen, valet och väskan fortfarande stämmer. Ett felsvar kastar tilldelningen. Kontrollera `player_grant_sequence` senare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Avsändaren av det här spelarkommandot. |
+| `sequence` | `i64` | Nästa nummer, med start på ett. Återanvänd samma nummer vid ett nytt försök inom samma session. |
+| `items` | `bytes` | En namnlös NBT-lista med 1 till 36 giltiga föremålsstackar, upp till 262144 byte. Varje stack måste rymmas inom sin egen gräns. |
+
+Returnerar 0 vid framgång.
+
+## player_item_lore
+
+Ersätter den här pluginens visade beskrivning i en betraktares inventarium och öppna behållare. Matchar stackens nyckel calcite:lore i custom_data, eller dess registrerade föremåls-id när ingen nyckel finns. Bara den anropande pluginens namnrymd godtas. Den sparade stacken förblir oförändrad. Kreativt läge visar originalet. Ändringarna gäller tills de ersätts, pluginen laddas om eller spelaren kopplar från.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 246 | 1.7 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Betraktaren i den här regionen. |
+| `rows` | `bytes` | Ett NBT-compound från upp till 32 id:n med namnrymd till listor med upp till 16 ordagranna strängar, 256 UTF-8-byte per rad och 8192 byte totalt. En tom lista döljer beskrivningen. Tomma bytes rensar alla den här pluginens åsidosättningar för betraktaren. |
+
+Returnerar 0 vid framgång.

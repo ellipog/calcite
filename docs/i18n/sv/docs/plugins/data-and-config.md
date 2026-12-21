@@ -1,0 +1,125 @@
+---
+title: Data och konfiguration
+description: Behålla poster per spelare, entitet, chunk, värld eller för pluginen med @save och @session, och läsa pluginens config.toml med @config.
+---
+
+# Data och konfiguration
+
+Värden förvarar en plugins data åt den: NBT-poster som hör till en spelare, en entitet, en chunk, en värld eller pluginens globala instans. En post flyttar med sin ägare från region till region, och sparade poster skrivs bredvid världen med dess sparningar. En native plugin behåller inget eget tillstånd mellan anrop, så allt som den måste komma ihåg hamnar här. Dess inställningar ligger i `plugins/<id>/config.toml`, som värden läser och pluginen fyller med sina standardvärden.
+
+## Exempel {#example}
+
+Varje spelare hälsas med hur många gånger hen har anslutit. Hälsningen kommer från konfigurationen.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{Owner, config, on, plugin, save}
+import calcite.kit.{Event, Text, tell}
+
+@plugin(id: "visits", name: "Visits", version: "0.1.0")
+pub struct Visits {
+    config: Config
+    tally: Tally
+    join: Join
+}
+
+@config
+pub struct Config {
+    /// Shown before the number of visits.
+    pub greeting: String = "Welcome back"
+}
+
+@save(per: Owner.Player)
+pub struct Tally {
+    pub visits: i64 = 0
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    var tally = try Tally.of(ctx, player)
+    tally.visits += 1
+    try tally.put(ctx, player)
+    let cfg = try Config.get(ctx)
+    try tell(ctx, player, Text.plain("{cfg.greeting}, visit {tally.visits}"))
+}
+```
+
+Pluginen begär `events` och `persistence` i `plugin.toml`, som beviljas på begäran. Vid första körningen skriver värden `plugins/visits/config.toml` med standardvärdet:
+
+```toml
+# Shown before the number of visits.
+greeting = "Welcome back"
+```
+
+## Ägare och livslängder {#owners-and-lifetimes}
+
+En post hittas via sin ägare, sin livslängd och sitt namn. Ägaren är en `DataOwner` och en nyckel:
+
+| Ägare | Nyckel | Behålls via |
+| --- | --- | --- |
+| `global` | 0 | Pluginen. |
+| `player` | Ett spelarhandtag | Spelarens UUID, så den finns där igen när hen återansluter. |
+| `entity` | Ett entitetshandtag | Entitetens UUID. |
+| `chunk` | Ett chunkhandtag | Chunkens värld och position. Den flyttar med chunken när regioner delas och slås ihop. |
+| `world` | Ett världshandtag | Världens namn. |
+
+Entiteter och chunkar namnges inte för dataanropen ännu, så en `entity`- eller `chunk`-nyckel misslyckas med `stale_handle`. Bara `global`-, `player`- och `world`-poster fungerar i dag. Tabellen anger hur entitets- och chunkposter kommer att behållas.
+
+Livslängden är en `Lifetime`:
+
+| Livslängd | Varar |
+| --- | --- |
+| `saved` | Tills den tas bort. Skrivs bredvid världen vid varje autosparning och vid avstängning, och genom rescue-journalen, så en krasch lämnar den aldrig i otakt med världen. |
+| `session` | I minnet tills dess ägare försvinner (en spelare loggar ut, en entitet tas bort, en chunk laddas ur) eller servern stoppas. En hot restart för den vidare. |
+
+Sparade poster ligger i `plugins-data/<id>/` bredvid världens katalog, aldrig inuti den, så att världens egna filer förblir som vanilla skriver dem.
+
+## När skrivningar syns {#when-writes-are-seen}
+
+Ett anrops egna läsningar ser dess skrivningar direkt. I en region ser senare anrop i den regionen dem resten av ticken. En annan region ser dem före barriären i bara två fall: en spelares sessionspost, skriven i ett anrop för den spelaren, följer spelarens handtag, och en spelares sparade poster följer hen från ett av hens kommandon till nästa. Barriären i slutet av ticken tillämpar varje regions skrivningar i stigande regionordning, varefter varje region och den globala instansen ser dem. Servern kör i dag världen som en region. Skrivningar från den globala instansen tillämpas när dess anrop returnerar. Ett anrop som misslyckas kastar sina skrivningar.
+
+## Poster med @save och @session {#records-with-save-and-session}
+
+`@save(per: Owner.Player)` sätts på en struct och gör den till en sparad post, en per ägare. `@session` gör en sessionspost. `per` är `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` eller `Owner.World`, fast entitets- och chunkposter fungerar inte ännu. Varje fält behöver ett standardvärde, eftersom en post som inte finns ännu läses som en tom.
+
+Structen får tre metoder. Ägarparametern utelämnas för `Owner.Global`:
+
+| Metod | Gör |
+| --- | --- |
+| `of(ctx, owner)` | Posten, eller en tom där det inte finns någon. |
+| `put(ctx, owner)` | Lagrar posten. |
+| `clear(ctx, owner)` | Tar bort den. |
+
+De omsluter SDK:ns `load`, `save` och `forget`, som tar vilken typ som helst som implementerar `Stored` och en `Per`, som `load<RegionCtx, Tally>(ctx, Per.Player(player))`. En posts namn är dess typs namn, så att byta namn på structen startar en ny post.
+
+När fälten ändras, höj `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. En post som lagrats med en äldre version skickas till `@migrate`-funktionen `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` innan den läses. Ett fält som bytt namn kan fortsätta läsa sitt gamla namn med `@was("old")`. En post som lagrats med en nyare version än pluginens läses inte: `of` loggar varför och misslyckas med `bad_layout`.
+
+## Dataanrop {#data-calls}
+
+Dessa fungerar i en region och i den globala instansen, och kräver `persistence`.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `data_read(owner, key, lifetime, name)` | Posten som ett NBT-compound, eller tomma bytes om det inte finns någon. | `bad_argument` för en okänd ägare, eller en `global`-nyckel som inte är 0. `bad_handle` för en nyckel som inte är ägarens sorts handtag. `stale_handle` för en spelare eller värld som servern inte känner till, och för varje entitet och chunk. |
+| `data_write(owner, key, lifetime, name, nbt)` | Lagrar posten. | Som `data_read`, och `bad_argument` för ett namn som är tomt eller över 256 byte, en post över 1 MiB eller en okänd livslängd. `bad_layout` om `nbt` inte är ett NBT-compound, om att skriva ut det igen skulle göra en nyckel eller sträng över 65535 byte eller posten över 1 MiB, eller om en sparad post är nästlad för djupt för att sparas. `io_error` om ägarens sparade fil finns men inte kan läsas. |
+| `data_remove(owner, key, lifetime, name)` | Tar bort posten. | Som `data_read`, och `bad_argument` för en okänd livslängd. `io_error` som för `data_write`. Från den globala instansen, `not_found` om det inte finns någon post. I en region lyckas borttagning av en post som saknas. |
+
+I en global kontext med `persistence` ger `player_data_read(uuid, name)` och `player_data_write(uuid, name, nbt)` åtkomst till din plugins sparade poster via UUID, även när spelaren är offline. En post som saknas läses som tomma bytes. Att skriva för en spelare som aldrig har anslutit skapar ingen profil eller session.
+
+## Konfiguration {#config}
+
+`@config` sätts på en struct vars fält är pluginens inställningar, var och en med sitt standardvärde. Ett fälts `///`-kommentar skrivs ovanför dess nyckel. Fält kan vara `bool`, heltal, `f32`, `f64`, `String`, `List<String>` och `List<i64>`. Ett fält märkt `@derived` finns inte i filen, och structens egen `derive(mut self)` sätter det efter att resten har lästs.
+
+Vid laddningen anropar structen `write_default_config`: första gången skriver den standardvärdena till `plugins/<id>/config.toml`, och senare lägger den till varje nyckel som filen saknar, och behåller operatörens värden och kommentarer. `Config.get(ctx)` returnerar konfigurationen som den är den här ticken. Nycklar som filen saknar har sina standardvärden. Om filen har ett värde av fel typ loggar `get` varför och returnerar alla standardvärden. En struct som implementerar `Configured` kan läsas med SDK:ns `config<C, T>(ctx)` i stället.
+
+Värden läser filen när pluginen laddas, och igen när en [live-omladdning](reloading.md) laddar dess nya version. Den kan förbereda en omladdning av bara filen, som träder i kraft vid barriären så att varje region och den globala instansen ser samma konfiguration under en hel tick, men ingenting i servern startar en sådan ännu: annars träder en ändring i filen i kraft när servern startas om.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `config_read()` | Texten i `config.toml` som den är den här ticken. Region eller global instans. | |
+| `config_write_default(toml)` | Skriver `toml` som konfigurationen om det inte finns någon fil ännu, eller lägger till nycklarna från den som filen saknar. Filen skrivs när laddningen lyckas. `@config` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` om `toml` inte är TOML. `io_error` om den befintliga filen inte kan läsas. En fil som inte kan skrivas loggas. `wrong_phase` efter laddningen. |
+
+Plugindata är skild från var världens chunkar förvaras. En plugin som ville lagra chunkar själv skulle vara en leverantör för chunklagring, som är designad i [kontraktet för leverantörer av världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska) men inte byggd.
+
+Referens: [data](api/data.md), [config](api/config.md).

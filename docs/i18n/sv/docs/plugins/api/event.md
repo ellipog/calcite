@@ -1,0 +1,137 @@
+---
+title: Händelser
+description: Funktionerna i calcite_v1 i gruppen event.
+---
+
+# Händelser
+
+Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
+
+Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som pluginer definierar.
+
+## event_subscribe
+
+Prenumererar pluginen på en händelse. Värden skickar bara ut händelser som någon plugin prenumererar på, så en oanvänd händelse kostar ingenting.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 74 | 1.0 | global, bara inläsningsfasen | `events` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `event` | Händelsens id. |
+| `priority` | [`enum:Priority`](types.md#priority) | När hanteraren körs. |
+
+Resultat: [`handle:subscription`](README.md#handles). Prenumerationen.
+
+## event_cancel
+
+Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse förblir avbruten om inte en senare hanterare häver det. Returnerar `denied` i en hanterare för `observe`, eller där händelsen inte kan avbrytas, som en `block_break` som inte kan avbrytas. Det en hanterare gör genomförs när den returnerar, oavsett om händelsen till slut avbryts eller inte. Ett veto i `player_break_check` kan inte återkallas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 75 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cancelled` | `bool` | Om den är avbruten. |
+
+Returnerar 0 vid framgång.
+
+## event_cancelled
+
+Om den aktuella händelsen hittills är avbruten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 76 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_cancelled(uint64_t ctx);
+```
+
+Returnerar 1 för ja och 0 för nej.
+
+## event_set_field
+
+Ändrar ett av den aktuella händelsens ändringsbara fält, som senare hanterare ser, och för en pluginhändelse även dess utlösare. Returnerar `denied` i en hanterare för `observe`, för en pluginhändelses skrivskyddade fält, eller för ett fält som inte längre kan ändras, som en `block_break`s `drops` när en del har spawnat. För en pluginhändelse returneras `not_found` för ett fält som dess schema inte anger och `bad_argument` för ett värde vars NBT-tagg skiljer sig från fältets.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 77 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `field` | `str` | Fältets namn. |
+| `value` | `bytes` | Det nya värdet, som den NBT-tagg som dess typ använder. Tomt utelämnar ett valfritt fält; en pluginhändelses fält kan inte utelämnas. |
+
+Returnerar 0 vid framgång.
+
+## event_define
+
+Definierar en pluginhändelse som andra pluginer kan prenumerera på. En händelse behåller sitt id genom pluginens omladdningar under drift: en ny version som definierar den igen kan lägga till fält, och en som tar bort ett fält eller ändrar ett fälts typ eller om det är ändringsbart laddas inte om. Returnerar `bad_argument` för ett felaktigt namn eller schema, `conflict` för ett namn som pluginen redan definierat i den här inläsningen och `budget_exceeded` över 256 händelser som en plugin definierat i den här körningen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 78 | 1.0 | global, bara inläsningsfasen | `messaging` | `plugin_events` | versionstålig |
+
+```c
+int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Händelsens namn, i pluginens namnrymd: 1 till 128 av `a-z`, `0-9`, `_`, `-` och `.`, som en tjänsts. |
+| `schema` | `bytes` | En NBT-compound med en post för varje fält, högst 64: en compound med `type`, en sträng som anger fältets typ för prenumeranterna, och `mutable`, en byte, 1 där prenumeranter får ändra fältet med `event_set_field`. Ett fält utan `mutable` är skrivskyddat. |
+
+Resultat: `u32`. Händelsens id, på eller över `plugin_event_base`.
+
+## event_fire
+
+Utlöser en pluginhändelse som pluginen definierat, och kör dess prenumeranter i det här omfånget innan den returnerar, i den ordning och med det avbrott som inbyggda händelser har. Varje hanterare körs som ett tjänsteanrop: begränsad till den tid som utlösaren har kvar, högst 4 anrop djupt räknat med tjänsteanrop och utlösningar, och behålls bara om utlösarens anrop lyckas. En hanterare som avvisas av tidsskäl, eller vars plugin redan finns i kedjan, hoppas över. Returnerar `denied` för en annan plugins händelse och i ett `mob_ai`-anrop, `on_unload` eller en behörighetsleverantörs anrop, `not_found` för en okänd, `bad_argument` för en payload som inte har exakt schemats fält, efter namn, vart och ett en gång och i sin kortaste form, eller med en rå nollbyte i en sträng, oavsett om någon prenumererar eller inte, och `wrong_phase` i `on_load`. Fältens typer kontrolleras inte.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 79 | 1.0 | region, global | `messaging` | `plugin_events` | versionstålig |
+
+```c
+int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `u32` | Id:t som `event_define` gav. |
+| `payload` | `bytes` | Fälten, som en NBT-compound med vart och ett av schemats. |
+
+Resultat: `bytes`. En byte, 1 där händelsen slutade avbruten och 0 där inte, och sedan dess fält som hanterarna lämnade dem, som en NBT-compound: payloadens egna byte där ingen hanterare satte någon.
+
+## event_lookup
+
+Hittar en annan plugins händelse efter dess namn, för att prenumerera på den med `event_subscribe`. Pluginen som definierar den läses in först där anroparen beror på den, hårt eller mjukt. Returnerar `not_found` där den pluginen inte är inläst eller inte definierar någon sådan händelse.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 156 | 1.0 | global, bara inläsningsfasen | `events` | `plugin_events` | versionstålig |
+
+```c
+int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `plugin` | `str` | Den definierande pluginens id. |
+| `name` | `str` | Händelsens namn. |
+
+Resultat: `u32`. Händelsens id.

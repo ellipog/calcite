@@ -17,8 +17,24 @@ const PHASES_NB: PhaseLabels = {
 	other: { label: 'Annet', short: 'Annet' },
 };
 
+const PHASES_SV: PhaseLabels = {
+	entities: { label: 'Entiteter', short: 'Entiteter' },
+	block_entities: { label: 'Blockentiteter', short: 'Blockent.' },
+	chunks: { label: 'Tick för chunkar', short: 'Chunkar' },
+	block_ticks: { label: 'Tick för block och vätskor', short: 'Block' },
+	block_events: { label: 'Blockhändelser', short: 'Händelser' },
+	functions: { label: 'Funktioner i datapaket', short: 'Funktioner' },
+	network: { label: 'Nätverk och paket', short: 'Nätverk' },
+	persistence: { label: 'Sparande och journal', short: 'Sparande' },
+	scheduled: { label: 'Schemalagda uppgifter', short: 'Uppgifter' },
+	between: { label: 'Mellan tick', short: 'Mellan tick' },
+	other: { label: 'Övrigt', short: 'Övrigt' },
+};
+
+const PHASES: Partial<Record<Locale, PhaseLabels>> = { nb: PHASES_NB, sv: PHASES_SV };
+
 export function profilePhases(locale: Locale): PhaseLabels {
-	return locale === 'nb' ? PHASES_NB : PHASE_META;
+	return PHASES[locale] ?? PHASE_META;
 }
 
 const EN = {
@@ -143,6 +159,69 @@ const NB: typeof EN = {
 	copied: 'Kopiert',
 };
 
+const SV: typeof EN = {
+	emptyTimeline: 'Den här profilen har ingen tidslinje för varje tick.',
+	ticks: 'Tick',
+	mean: 'Snitt',
+	max: 'Max',
+	overBudget: 'Över budget',
+	allPhases: 'Alla faser',
+	worstTick: 'Långsammaste tick',
+	resetZoom: 'Återställ zoom',
+	timeline: 'Tidslinje med {n} tick. Bläddra med piltangenterna, zooma in med Enter och ut med Escape.',
+	over: 'över',
+	save: 'sparning',
+	tickCount: '{n} tick',
+	slowest: 'Långsammast',
+	ofBudget: 'av budgeten',
+	meanOfThese: 'Snitt för urvalet',
+	spike: 'lagspik',
+	autosave: 'autosparning',
+	journal: 'journal',
+	showPhase: 'Visa en fas',
+	collapse: 'Fäll ihop',
+	expand: 'Fäll ut',
+	scope: 'Omfång',
+	find: 'Hitta en anropsram',
+	placeholder: 'hitta en anropsram',
+	view: 'Visning',
+	both: 'Båda',
+	flame: 'Flamgraf',
+	tree: 'Anropsträd',
+	noMatch: 'Inga anropsramar matchar sökningen.',
+	frame: 'anropsram',
+	frames: 'anropsramar',
+	msTick: 'ms per tick',
+	ofTick: 'av ticktiden',
+	ownTime: 'Egen tid',
+	none: 'ingen',
+	upTo: 'upp till',
+	ofScope: 'Av omfånget',
+	callsTick: 'Anrop per tick',
+	share: 'Andel av ticktiden',
+	ofParent: 'Av överordnat anrop',
+	ownMs: 'Egen tid i ms',
+	calls: 'Anrop per tick',
+	emptyMap: 'Den här profilen har inga chunkdata.',
+	dimension: 'Dimension',
+	measure: 'Mätning',
+	tickTime: 'Ticktid',
+	entities: 'Entiteter',
+	blockEntities: 'Blockentiteter',
+	shortBlockEntities: 'Blockent.',
+	map: 'Chunkkarta för {dim}, X från {minX} till {maxX}, Z från {minZ} till {maxZ}. Flytta markören med piltangenterna.',
+	scale: 'En ruta är en chunk, med norr uppåt',
+	outside: '{n} till utanför kartan (se listan)',
+	selected: 'Chunken under markören',
+	blocks: 'block',
+	total: 'Totalt',
+	inactive: 'Ingenting tickade här.',
+	copyTp: 'Kopiera /tp',
+	copied: 'Kopierat',
+};
+
+const LABELS: Partial<Record<Locale, typeof EN>> = { nb: NB, sv: SV };
+
 // The charts redraw on every pointer move. Reuse the formatters across frames and tooltip updates.
 function chartFormats(locale: Locale) {
 	const intl = INTL_LOCALE[locale];
@@ -151,7 +230,7 @@ function chartFormats(locale: Locale) {
 	const numbers = [format(0), format(1), format(2)];
 	const percentages = [format(0, 'percent'), format(1, 'percent')];
 	return {
-		label: locale === 'nb' ? NB : EN,
+		label: LABELS[locale] ?? EN,
 		number: (v: number, digits: 0 | 1 | 2 = 0) => numbers[digits](v),
 		percent: (v: number, digits: 0 | 1 = 1) => percentages[digits](v / 100),
 		axis: new Intl.NumberFormat(intl, { maximumFractionDigits: 6, useGrouping: false }).format,
