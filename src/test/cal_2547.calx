@@ -1,0 +1,326 @@
+module test.cal_2547
+
+// CAL-2547: the cut copies of the mobs a split tick lends are made on the pool in one batch as
+// the mob turns begin, before any lend reads another owner's rows, rather than each lend making
+// its own on the tick thread. Four players in a row, the first three within the seal gap of the
+// next and the last far off, so the batch copies mobs of owners that copy beside one that's
+// sealed. Each owner lends its mobs in the order they were summoned, so the first three line up
+// across owners: wolves angry at another owner's pig and zombies following 400 blocks to another
+// owner's villager read rows that, one at a time, another owner's lend would copy in the same
+// wave, both before and after that lend, and that the batch copied before any wave. The pool-copy
+// runs at 1 and 4 workers, the pool-copy run keeping every copy (CALCITE_FREEZE_ALL) and the
+// eager reference send the same raw play bytes and end in the same entity state as the run whose
+// turns copy one at a time on the tick thread, and so do the FREEZE_ALL runs copying one at a time
+// and on the pool, and the live split runs one at a time and on the pool at 1 and 4 workers;
+// each pool-copy run copies as many rows as the run it's checked against, with no lend left to
+// copy one. A unit check covers the batch's bound at the first mob that came into the level after
+// a player, and a test's missed barrier. With CAL2547_BENCH set it times one leg instead.
+
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{read_text}
+import std.json.{Json, parse}
+import std.pool.{set_workers, workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, stopped}
+import world.chunk.{BlockStates}
+import world.entities.{Entities, EntityTicking}
+import world.living.{LivingFacts}
+import world.mob.{Mob, PIG}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Where each player stands along x: the first three within the seal gap of the next, the last
+// far from them all.
+fn spot(p: usize) -> i32 {
+    return [0, 260, 520, 2000][p]
+}
+
+const PLAYERS: usize = 4
+
+struct Run {
+    bytes: List<List<(i32, List<u8>)>>
+    state: String
+    sealed: String
+    skips: u64
+    pool: u64
+    lends: u64
+    widest: usize
+    cut: u64
+    width: usize
+}
+
+// The players in place and creative, at night so the zombies keep, with what `mode` switches.
+fn start(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, live: bool) -> (Rig, List<usize>) {
+    set_workers(threads)
+    let (made, first) = one_player(v, rsa, "cal2547-{mode}-{threads}-{live}", "P0", true, some(100))
+    var rig = made
+    if live {
+        rig.server.enable_live_actors()
+    }
+    var at: List<usize> = [first]
+    for p in 1usize..PLAYERS {
+        let c = rig.join("P{p}", some(100 + 100 * i32.wrap(p)))
+        rig.console("tp P{p} {spot(p)} -60 0")
+        rig.accept_pending(c)
+        at.push(c)
+    }
+    for p in 0usize..PLAYERS {
+        rig.console("gamemode creative P{p}")
+    }
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    rig.server.set_eager_cut(mode == "eager")
+    rig.server.set_mob_skips(mode == "freeze_all" or mode == "freeze_all_serial", false, false)
+    rig.server.set_serial_lends(mode == "serial" or mode == "freeze_all_serial")
+    return (rig, at)
+}
+
+fn run(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, live: bool) -> Run {
+    let (made, at) = start(v, rsa, threads, mode, live)
+    var rig = made
+    rig.server.check_entities(true)
+    for c in at {
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    // Lent first, second and third by P0 to P3. Wave 1: P1's wolf reads P0's pig. Wave 2: P0's and
+    // P2's wolves read P1's pig, either side of P1's lend. Wave 3: P0's and P2's zombies look for
+    // P1's villager the same way. P3's wolf reads P1's pig too, but nothing reads P3's rows.
+    let zombie = "attributes:[\{id:\"minecraft:follow_range\",base:400.0\}]"
+    let lined: List<String> = [
+        "summon pig 2 -60 3 \{UUID:[I;0,1,0,1],Tags:[\"pig0\"]\}",
+        "summon wolf 260 -60 8 \{anger_end_time:100000L,angry_at:[I;0,1,0,1],Tags:[\"wolf1\"]\}",
+        "summon pig 522 -60 3 \{UUID:[I;0,3,0,1],Tags:[\"pig2\"]\}",
+        "summon pig 2002 -60 3 \{UUID:[I;0,4,0,1],Tags:[\"pig3\"]\}",
+        "summon pig 262 -60 3 \{UUID:[I;0,2,0,1],Tags:[\"pig1\"]\}",
+        "summon wolf 0 -60 8 \{anger_end_time:100000L,angry_at:[I;0,2,0,1],Tags:[\"wolf0\"]\}",
+        "summon wolf 520 -60 8 \{anger_end_time:100000L,angry_at:[I;0,2,0,1],Tags:[\"wolf2\"]\}",
+        "summon wolf 2000 -60 8 \{anger_end_time:100000L,angry_at:[I;0,2,0,1],Tags:[\"wolf3\"]\}",
+        "summon zombie -6 -60 6 \{{zombie},Tags:[\"zombie0\"]\}",
+        "summon villager 266 -60 6 \{Tags:[\"villager\"]\}",
+        "summon zombie 514 -60 6 \{{zombie},Tags:[\"zombie2\"]\}",
+        "summon sheep 2003 -60 -6",
+    ]
+    for c in lined {
+        rig.console(c)
+    }
+    for p in 0usize..PLAYERS {
+        let x = spot(p)
+        for j in 0..3 {
+            rig.console("summon cow {x - 4 - j * 2} -60 -3")
+        }
+        for j in 0..2 {
+            rig.console("summon sheep {x + 3} -60 {-8 - j * 2}")
+            rig.console("summon pig {x + 4 + j * 2} -60 3")
+        }
+    }
+    rig.tick_n(40)
+    var state = String()
+    for tag in ["pig0", "pig1", "pig2", "pig3", "wolf0", "wolf1", "wolf2", "wolf3", "villager", "zombie0", "zombie2"] {
+        state.push_str("{tag} {answer(mut rig, "data get entity @e[tag={tag},limit=1] Pos")} {answer(mut rig, "data get entity @e[tag={tag},limit=1] Health")}\n")
+    }
+    var sealed = String()
+    for c in at {
+        sealed.push_str(if rig.server.mob_home_sealed(0, rig.clients[c].id) { "S" } else { "-" })
+    }
+    let skips = rig.server.mob_skips(0).0
+    let (pool, lends, widest, cut) = rig.server.lent_copies(0)
+    let width = rig.server.mob_turn_width(0)
+    var bytes = List<List<(i32, List<u8>)>>()
+    for c in at {
+        bytes.push(rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>())
+    }
+    stopped(mut rig)
+    return Run { bytes: bytes, state: state, sealed: sealed, skips: skips, pool: pool, lends: lends, widest: widest, cut: cut, width: width }
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    for p in 0usize..PLAYERS {
+        check(a.bytes[p] == b.bytes[p], "{what} differed on P{p}'s raw play bytes ({a.bytes[p].len()} vs {b.bytes[p].len()} packets)")
+    }
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+}
+
+// No lend left to copy one on the tick thread, at least as many copies on the pool as `serial`
+// made at its lends, in batches wider than a wave, as many rows copied in all as `serial`, and
+// `sealed` the owners sealed at the end.
+fn check_pooled(r: Run, serial: Run, sealed: str, what: str) {
+    check(r.lends == 0u64 and r.pool >= serial.lends and r.cut == serial.cut, "{what}: {r.pool} copies on the pool and {r.lends} at lends against {serial.lends} one at a time, {r.cut} rows copied against {serial.cut}")
+    check(r.widest > r.width, "{what}: at most {r.widest} copies at once on the pool, no more than a wave of {r.width} owners")
+    check(r.sealed == sealed, "{what}: the owners sealed at the end were {r.sealed}, not {sealed}")
+}
+
+fn load_facts(v: Vanilla) -> Facts {
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    return Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+}
+
+// Every chunk ticks its entities.
+struct Ticking {}
+
+impl EntityTicking for Ticking {
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+}
+
+// A pig `id` that came into the level at `entered`, `x` blocks along.
+fn pig(lf: LivingFacts, mf: MobFacts, id: i32, uuid: i64, x: f64, entered: u64) -> Mob {
+    var m = Mob.made(lf, mf, PIG, 0u32, id, uuid, x, 64.0, 2.5)
+    m.living.body.entered = entered
+    return m
+}
+
+// The batches over owners 0 (none to lend), 1 (pigs 101 and 102) and 2 (pig 201). The first, as
+// the turns before a player who came into the level with pig 201 begin, copies only 101, as each
+// owner stops at the first that came in at or after the player; the next, as the rest begin,
+// copies 201 and 102. A tick later the batch passes over the pig a test names to miss its barrier
+// (cal_1866), which stays for its own lend to clear.
+fn check_batches(v: Vanilla) {
+    let lf = LivingFacts.new(load_facts(v))
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var es = Entities.new()
+    es.add_mob(pig(lf, mf, 101, 1001i64, 2.5, 5u64))
+    es.add_mob(pig(lf, mf, 201, 2001i64, 1025.5, 9u64))
+    es.add_mob(pig(lf, mf, 102, 1002i64, 6.5, 12u64))
+    var homes = Map<i32, usize>()
+    homes.insert(101, 1)
+    homes.insert(102, 1)
+    homes.insert(201, 2)
+    es.migrate(homes, 3)
+    es.begin_tick()
+    es.freeze_mob_turns(9u64, Ticking {})
+    check(es.pool_copies == 1u64 and es.dirty_cut_count() == 1, "the batch before the player made {es.pool_copies} copies, {es.dirty_cut_count()} dirty")
+    es.freeze_mob_turns(u64.MAX, Ticking {})
+    check(es.pool_copies == 3u64 and es.widest_copies == 2 and es.dirty_cut_count() == 3, "the batch after the player made {es.pool_copies} copies in all, at most {es.widest_copies} at once, {es.dirty_cut_count()} dirty")
+    es.end_tick()
+    es.debug_skip_row_barrier_id = some(101)
+    es.begin_tick()
+    es.freeze_mob_turns(u64.MAX, Ticking {})
+    check(es.pool_copies == 5u64 and es.dirty_cut_count() == 2, "the missed barrier's row was copied on the pool: {es.pool_copies} copies, {es.dirty_cut_count()} dirty")
+    check(es.debug_skip_row_barrier_id == some(101), String("the pool cleared the missed barrier its lend should"))
+    // Its lend finds no copy, so it's the one that misses the barrier.
+    es.begin_owner(1)
+    let lent = es.lend_mob(101) ?? panic("101 missing")
+    es.give_back_mob(lent)
+    es.end_owner()
+    check(es.debug_skip_row_barrier_id == none and es.dirty_cut_count() == 2, "the lend of the missed barrier's row found it copied: {es.dirty_cut_count()} dirty")
+    es.end_tick()
+}
+
+// One timing leg: eight players `spacing` blocks apart along x with 64 cows and pigs each, then
+// 120 ticks profiled; `leg` "serial" copies one turn at a time, "pool" a batch at once.
+fn bench(v: Vanilla, fixture: String, leg: String, threads: usize, freeze_all: bool) {
+    set_workers(threads)
+    let spacing = if fixture == "crowded" { 260 } else { 1024 }
+    let folder = "cal2547-bench-{fixture}-{leg}-{threads}-{freeze_all}"
+    let (made, _) = one_player(v, RsaKey.generate(1024), folder.copy(), "P0", true)
+    var rig = made
+    rig.server.enable_live_actors()
+    for p in 1..8 {
+        let c = rig.join("P{p}")
+        rig.console("tp P{p} {p * spacing} -60 0")
+        rig.accept_pending(c)
+    }
+    rig.tick_n(20)
+    rig.server.set_mob_skips(freeze_all, false, false)
+    rig.server.set_serial_lends(leg == "serial")
+    rig.server.seed_entities(911)
+    rig.server.reseed_levels(0, 84756)
+    for p in 0..8 {
+        for k in 0..64 {
+            let x = p * spacing + k % 8 * 2
+            let z = k / 8 * 2
+            let kind = if k % 4 == 0 { "cow" } else { "pig" }
+            rig.console("summon {kind} {x}.5 -60 {z}.5")
+        }
+    }
+    rig.tick_n(40)
+    let (logical, _) = rig.server.lockstep_region_counts()
+    check(logical == 8, "bench fixture has {logical} owners")
+    let (pool_before, lends_before, _, cut_before) = rig.server.lent_copies(0)
+    let skips_before = rig.server.mob_skips(0).0
+    rig.server.start_cli_profile("{WORLDS}/{folder}/bench.json")
+    for _ in 0..120 {
+        rig.now += 50000000
+        let began = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        rig.server.tick_took(unsafe { Instant.now() }.nanos_since(began))
+        rig.settle()
+    }
+    let report = parse(read_text(rig.server.finish_cli_profile()!)!!)!
+    let summary = report.get("summary")!
+    var entities = 0.0
+    let Json.Array(phases) = report.get("phases")! else panic("missing phase timings")
+    for entry in phases {
+        if entry.get("id")!.as_str()! == "entities" {
+            entities = f64.nearest(entry.get("total_ns")!.as_i64()!) / 120.0 / 1000000.0
+        }
+    }
+    let (pool_after, lends_after, _, cut_after) = rig.server.lent_copies(0)
+    let copies = cut_after - cut_before
+    let skips = rig.server.mob_skips(0).0 - skips_before
+    check(if leg == "pool" { lends_after == lends_before } else { pool_after == pool_before }, "bench leg {leg} made {pool_after - pool_before} copies on the pool and {lends_after - lends_before} at lends")
+    println("cal2547 bench fixture={fixture} leg={leg} pool={threads} freeze_all={freeze_all} copies={copies} pooled={pool_after - pool_before} skips={skips} mean {summary.get("mspt_mean")!.as_f64()!} p50 {summary.get("mspt_p50")!.as_f64()!} p95 {summary.get("mspt_p95")!.as_f64()!} entities {entities}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let fixture = variable("CAL2547_BENCH") {
+        let leg = variable("CAL2547_LEG") ?? String("pool")
+        let threads = if let n = variable("CAL2547_POOL") { usize.parse(n)! } else { 4usize }
+        bench(load_vanilla_data(), fixture, leg, threads, variable("CAL2547_FREEZE_ALL") == some(String("1")))
+        return
+    }
+    let v = load_vanilla_data()
+    check_batches(v)
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let serial = run(v, rsa, 1usize, "serial", false)
+    let pool1 = run(v, rsa, 1usize, "pool", false)
+    let pool4 = run(v, rsa, 4usize, "pool", false)
+    let all_serial = run(v, rsa, 1usize, "freeze_all_serial", false)
+    let all4 = run(v, rsa, 4usize, "freeze_all", false)
+    let eager = run(v, rsa, 1usize, "eager", false)
+    let live_serial = run(v, rsa, 1usize, "serial", true)
+    let live1 = run(v, rsa, 1usize, "pool", true)
+    let live4 = run(v, rsa, 4usize, "pool", true)
+    set_workers(original)
+
+    for p in 0usize..PLAYERS {
+        check(not serial.bytes[p].is_empty(), "P{p} received no play packets")
+    }
+    check(pool1.width == 4, "the waves lent at most {pool1.width} owners' mobs at once")
+    check(serial.sealed == "---S", "the owners sealed at the end were {serial.sealed}, not only P3's")
+    check(all_serial.sealed == "----" and all4.sealed == "----" and eager.sealed == "----", "CALCITE_FREEZE_ALL or the eager cut sealed {all_serial.sealed}, {all4.sealed}, {eager.sealed}")
+    check(serial.pool == 0u64 and serial.lends > 0u64 and eager.pool == 0u64 and eager.lends == 0u64, "one at a time made {serial.pool} copies on the pool and {serial.lends} at lends, the eager cut {eager.pool} and {eager.lends}")
+    check(all_serial.pool == 0u64 and all_serial.lends > serial.lends and all_serial.cut > serial.cut, "CALCITE_FREEZE_ALL one at a time made {all_serial.pool} copies on the pool and {all_serial.lends} at lends, of {all_serial.cut} rows copied")
+    check_pooled(pool1, serial, "---S", "1 worker")
+    check_pooled(pool4, serial, "---S", "4 workers")
+    check_pooled(all4, all_serial, "----", "CALCITE_FREEZE_ALL, 4 workers")
+    check_pooled(live1, live_serial, "---S", "live split, 1 worker")
+    check_pooled(live4, live_serial, "---S", "live split, 4 workers")
+    check(pool1.skips > 0u64 and serial.skips == pool1.skips and pool4.skips == pool1.skips and all_serial.skips == 0u64 and all4.skips == 0u64, "the far owner's lends kept a copy or skipped differently: {serial.skips}, {pool1.skips}, {pool4.skips}, {all_serial.skips}, {all4.skips}")
+    check_same(serial, pool1, "pool copies vs copies one at a time (1 worker)")
+    check_same(serial, pool4, "pool copies (4 workers) vs copies one at a time")
+    check_same(serial, all_serial, "CALCITE_FREEZE_ALL copies one at a time vs copies one at a time")
+    check_same(all_serial, all4, "CALCITE_FREEZE_ALL pool copies (4 workers) vs copies one at a time")
+    check_same(serial, eager, "eager reference vs copies one at a time")
+    check_same(live_serial, live1, "live split pool copies (1 worker) vs copies one at a time")
+    check_same(live1, live4, "live split pool copies 1 vs 4 workers")
+    println("cal_2547: {pool1.pool} mobs copied on the pool, at most {pool1.widest} at once ({all4.pool} keeping every copy, at most {all4.widest}), {pool1.skips} kept none, waves {pool1.width} owners wide; raw play bytes and entity state identical (one at a time vs pool at 1 and 4 workers, CALCITE_FREEZE_ALL one at a time and on the pool, eager, and live split one at a time and at 1 and 4 workers)")
+    println("ok")
+}
