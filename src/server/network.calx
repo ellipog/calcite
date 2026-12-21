@@ -27797,6 +27797,8 @@ impl Network {
 
     // Refreshes `sitting_cats`, `carts`, and `cart_outputs` in `self.levels[d].place` from a live
     // `Entities` list (used both when entities are in place and when lent out, CAL-1468, CAL-1475).
+    // In an owner's turn another owner's cats and carts are read as the cut has them, and the
+    // snapshot stays dirty for the next read outside a turn to take them live (CAL-2572).
     fn refresh_entity_place_from(mut self, d: usize, list: mut Entities) {
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             list.cart_unpacked(cart, slots)
@@ -27805,20 +27807,25 @@ impl Network {
             return
         }
         self.levels[d].place_refreshes += 1
+        let turn = list.sender() != none and not list.commanding
+        let view = list.callback_view()
         if let s = self.levels[d].shared_env() {
             let (cats, carts, outputs) = list.place_snapshot(s.value.facts)
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
             self.levels[d].place.cart_outputs = outputs
-            list.place_dirty = false
+            if not turn {
+                list.place_dirty = false
+            }
         } else {
             let (cats, carts) = list.place_snapshot_plain()
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
-            if not list.has_place_entities() {
+            if not turn and not list.has_place_entities() {
                 list.place_dirty = false
             }
         }
+        list.restore_view(view)
     }
 
     // Refreshes `sitting_cats`, `carts`, and `cart_outputs` in `self.levels[d].place` from live
@@ -56949,26 +56956,45 @@ impl Network {
         // A piglin's hunt, `StartHuntingHoglin`'s end (CAL-200): the grown piglins near it told
         // of the hoglin, `broadcastAngerTarget`, then those it sees not hunting for a while,
         // `dontKillAnyMoreHoglinsForAWhile`, each drawn from the level's random in turn.
+        // Another owner's row it reads as the cut has it. Another owner's piglin, which it still
+        // remembers from before that one crossed, its own owner tells: of the hoglin as a hurt
+        // piglin's alert, and not to hunt at the barrier (CAL-2572).
         self.send_level_events(d)
-        let lf = self.living_facts.take() else return es
+        var all = es
+        let lf = self.living_facts.take() else return all
         var target: Near? = none
         if let shared = self.levels[d].shared_env() {
             let Env { facts: f, .. } = shared.value
-            target = self.attacker_near(es, h.target, PIGLIN, lf, f)
+            let view = all.list.callback_view()
+            target = self.attacker_near(all, h.target, PIGLIN, lf, f)
+            all.list.restore_view(view)
         }
         self.living_facts = some(lf)
-        var all = es
         var random = self.levels[d].lend_level_random()
         if let by = target {
+            var held = List<i32>()
             for p in h.told {
-                var told = all.list.lend_mob(p) else continue
+                var told = all.list.lend_mob(p) else {
+                    if held_elsewhere(all.list, p) {
+                        held.push(p)
+                    }
+                    continue
+                }
+                let view = all.list.callback_view()
                 let (current, player) = self.told_reads(all, d, told)
+                all.list.restore_view(view)
                 told.piglin_told(by, false, current, player, mut random)
                 all.list.give_back_mob(told)
             }
+            if not held.is_empty() {
+                self.piglin_alerts.push(PiglinAlert { dim: d, target: by, piglins: held, universal: false })
+            }
         }
         for p in h.nearest {
-            var seen = all.list.lend_mob(p) else continue
+            var seen = all.list.lend_mob(p) else {
+                _ = all.list.defer_own(p, Shown.Hunt(Hunt { target: h.target, told: List<i32>(), nearest: [p] }))
+                continue
+            }
             seen.dont_hunt(mut random)
             all.list.give_back_mob(seen)
         }
@@ -56983,22 +57009,28 @@ impl Network {
         // `start_riding` boards, a baby piglin onto what rides a hoglin on top,
         // `Piglin.startRiding`'s `getTopPassenger` (CAL-1203), where it waits to board for
         // nothing and nothing rides that, `canRide` and `canAddPassenger`; then
-        // `ENTITY_MOUNT` where what it boarded is, made by it (CAL-275).
+        // `ENTITY_MOUNT` where what it boarded is, made by it (CAL-275). Another owner's vehicle
+        // and riders it reads as the cut has them, and a boarding onto them is mailed to the
+        // barrier, whose boarding posts its `ENTITY_MOUNT` and triggers where it boards, as
+        // `mount_entity` has it (CAL-2572).
         var all = es
-        if all.list.start_riding(id, v, false) {
-            let vehicle = all.list.vehicle_of(id) ?? v
-            let by = all.list.event_source(id)
-            let riders = all.list.indirect_player_riders(vehicle)
-            if let p = all.list.place(vehicle) {
-                self.post_by_entity(d, "minecraft:entity_mount", p, by)
-            }
-            // And the players riding it given `started_riding` (CAL-1106), with `es` back so
-            // `looted` resolves `vehicle_kind` and `vehicle_passengers` (CAL-1471).
-            self.put_entities(d, all)
-            self.trigger_started_riding(riders)
-            return self.take_entities(d)
+        let view = all.list.callback_view()
+        let on = all.list.start_riding(id, v, false)
+        all.list.restore_view(view)
+        if not on {
+            return all
         }
-        return all
+        let vehicle = all.list.vehicle_of(id) else return all
+        let by = all.list.event_source(id)
+        let riders = all.list.indirect_player_riders(vehicle)
+        if let p = all.list.place(vehicle) {
+            self.post_by_entity(d, "minecraft:entity_mount", p, by)
+        }
+        // And the players riding it given `started_riding` (CAL-1106), with `es` back so
+        // `looted` resolves `vehicle_kind` and `vehicle_passengers` (CAL-1471).
+        self.put_entities(d, all)
+        self.trigger_started_riding(riders)
+        return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Boarded`, in a function of its own, so its locals aren't in a debug
@@ -58303,6 +58335,44 @@ impl Network {
             all.list.give_back_mob(hog)
         }
         return all
+    }
+
+    // The piglins of the level `d` told of what hurt one of them or of a hoglin hunted while its
+    // entities `all` were out, as `broadcastAngerTarget` and `broadcastRetreat` tell them then and
+    // there (CAL-200). Another owner's piglin, in an owner's turn, stays in its alert until its own
+    // owner has it, in its turn or at the barrier (CAL-2572).
+    fn tell_piglins(mut self, all: mut LevelEntities, d: usize) {
+        var left = List<PiglinAlert>()
+        for a in self.piglin_alerts.copy() {
+            if a.dim != d {
+                left.push(a.copy())
+                continue
+            }
+            var held = List<i32>()
+            for p in a.piglins {
+                var told = all.list.lend_mob(p) else {
+                    if held_elsewhere(all.list, p) {
+                        held.push(p)
+                    }
+                    continue
+                }
+                let (current, player) = self.told_reads(all, d, told)
+                var random = self.levels[d].lend_level_random()
+                if a.retreat {
+                    told.piglin_retreat(a.target, mut random)
+                } else {
+                    told.piglin_told(a.target, a.universal, current, player, mut random)
+                }
+                self.levels[d].give_back_level_random(random)
+                all.list.give_back_mob(told)
+            }
+            if not held.is_empty() {
+                var kept = a.copy()
+                kept.piglins = held
+                left.push(kept)
+            }
+        }
+        self.piglin_alerts = left
     }
 
     // Where the entity `id` is, a mob of `es` or a player, if it's found.
@@ -67627,8 +67697,15 @@ impl Network {
     // own `can_break` holds of the block and its block entity, `AdventureModePredicate.test`, with
     // what that last tested kept, `adventure_given` (CAL-495).
     // Whether any entity (including non-living) with UUID `uuid` exists in any loaded dimension,
-    // matching `EntityReference.getEntity(owner, level)` (CAL-1423).
+    // matching `EntityReference.getEntity(owner, level)` (CAL-1423). Another owner's, in a turn, as
+    // the impact saw it at the cut, as `owned_by_any` has it (CAL-2572).
     fn has_entity_uuid(mut self, d: usize, list: Entities, uuid: (i64, i64)) -> bool {
+        if self.missing_shooter(list, uuid) {
+            return false
+        }
+        if self.observed_shooter(list, uuid) != none {
+            return true
+        }
         if list.id_with_uuid(uuid) != none {
             return true
         }
@@ -80751,26 +80828,7 @@ impl Network {
                 }
             }
             if not self.piglin_alerts.is_empty() {
-                var piglins_left = List<PiglinAlert>()
-                for a in self.piglin_alerts.copy() {
-                    if a.dim == d {
-                        for p in a.piglins {
-                            var told = all.list.lend_mob(p) else continue
-                            let (current, player) = self.told_reads(all, d, told)
-                            var random = self.levels[d].lend_level_random()
-                            if a.retreat {
-                                told.piglin_retreat(a.target, mut random)
-                            } else {
-                                told.piglin_told(a.target, a.universal, current, player, mut random)
-                            }
-                            self.levels[d].give_back_level_random(random)
-                            all.list.give_back_mob(told)
-                        }
-                    } else {
-                        piglins_left.push(a.copy())
-                    }
-                }
-                self.piglin_alerts = piglins_left
+                self.tell_piglins(mut all, d)
             }
             if not self.forgiven.is_empty() {
                 var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
@@ -81682,26 +81740,7 @@ impl Network {
             self.hoglin_alerts = left
         }
         if not self.piglin_alerts.is_empty() {
-            var piglins_left = List<PiglinAlert>()
-            for a in self.piglin_alerts.copy() {
-                if a.dim == d {
-                    for p in a.piglins {
-                        var told = all.list.lend_mob(p) else continue
-                        let (current, player) = self.told_reads(all, d, told)
-                        var random = self.levels[d].lend_level_random()
-                        if a.retreat {
-                            told.piglin_retreat(a.target, mut random)
-                        } else {
-                            told.piglin_told(a.target, a.universal, current, player, mut random)
-                        }
-                        self.levels[d].give_back_level_random(random)
-                        all.list.give_back_mob(told)
-                    }
-                } else {
-                    piglins_left.push(a.copy())
-                }
-            }
-            self.piglin_alerts = piglins_left
+            self.tell_piglins(mut all, d)
         }
         if not self.forgiven.is_empty() {
             var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
@@ -158440,6 +158479,17 @@ struct PiglinAlert {
     universal: bool
     // Whether those told are to retreat from it, `broadcastRetreat`, rather than be angry at it.
     retreat: bool = false
+}
+
+// Whether `id` is another owner's row of `list` while an owner's turn runs, which only its own
+// owner lends (CAL-2568, CAL-2572).
+fn held_elsewhere(list: Entities, id: i32) -> bool {
+    let k = list.sender() else return false
+    if list.commanding {
+        return false
+    }
+    let home = list.owner_slot(id) else return false
+    return home != k
 }
 
 // What a player's attack did to a mob, `player_attack`, an armor stand, `attack_stand` (D441), or
