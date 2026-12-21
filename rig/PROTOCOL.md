@@ -38,8 +38,8 @@ The first request.
 The adapter answers with what it is and which probes it knows, each with its version:
 
 ```json
-{"type": "hello", "protocol": 1, "adapter": "vanilla", "game_version": "26.3",
- "probes": {"ping": 1, "rng": 1, "nbt": 1, "text": 1, "math": 1, "strictmath": 1, "mth": 1},
+{"type": "hello", "protocol": 1, "adapter": "vanilla", "game_version": "26.4.1",
+ "probes": {"ping": 1, "rng": 1, "nbt": 1, "text": 1, "math": 2, "strictmath": 2, "mth": 2},
  "about": {"java.vm.version": "25.0.5+8-LTS", "os.arch": "amd64"}}
 ```
 
@@ -88,7 +88,7 @@ The runner hashes each `ok` result with SHA-256 over:
 1. The `output` object as canonical JSON: keys sorted, no whitespace, UTF-8, non-ASCII characters written as themselves.
 2. For each blob in order: its length as 8 bytes, unsigned, big-endian, then its bytes.
 
-The hash of vanilla's result is what gets committed, in `expected/26.3/<probe>.json`.
+The hash of vanilla's result is what gets committed, in `expected/<version>/<probe>.json`.
 
 So that results hash the same from any language:
 
@@ -319,7 +319,7 @@ What a server with only the vanilla data pack sends a client in configuration: i
 
 A chunk section's paletted containers, as vanilla keeps, sends and saves them, and the packed longs under them. Each operation's result goes into one blob, big-endian: an `int` is 4 bytes, a `long` 8, a byte 1, and a *message* an `int` length and then its UTF-8 bytes.
 
-Input `{"of": "container", "strategy": s, "registry": n, "value": v, "ops": [...]}` runs `new PalettedContainer(v, strategy)`, with `strategy` `block_states` or `biomes` for `Strategy.createForBlockStates` or `createForBiomes`. The registry holds `n` values, 1 to 1,048,576: objects compared by identity, as block states and biomes are, the value with ID `i` written as `i`. An index `i` is a position among the container's 4,096 or 64 values, which vanilla's `set` and `get` take as its `x`, `y` and `z`: `i` is `(y << b | z) << b | x`, with `b` 4 for block states and 2 for biomes.
+Input `{"of": "container", "strategy": s, "registry": n, "value": v, "ops": [...]}` runs `new PalettedContainer(v, strategy)`, with `strategy` `block_states`, `biomes` or `noise_biomes` for `Strategy.createForBlockStates`, `createForBiomes` or `createForNoiseBiomes`. The registry holds `n` values, 1 to 1,048,576: objects compared by identity, as block states and biomes are, the value with ID `i` written as `i`. An index `i` is a position among the container's 4,096 or 64 values, which vanilla's `set` and `get` take as its `x`, `y` and `z`: `i` is `(y << b | z) << b | x`, with `b` 4 for block states and 2 for biomes.
 
 | Operation | Result |
 | --- | --- |
@@ -408,7 +408,7 @@ The result is one blob: what was logged while it was read and written, as `chunk
 
 Blobs and SNBT that isn't a compound are an `error` status.
 
-### `world_folder` (v5)
+### `world_folder` (v6)
 
 A world's folder, as vanilla's `LevelStorageSource` and its `LevelStorageAccess` keep it, its players' data, as `PlayerDataStorage` keeps it, its saved data, as `SavedDataStorage` keeps it, and its players' advancements and statistics, as `PlayerAdvancements` and `ServerStatsCounter` keep them: operations on `world`, in a new folder of its own, which is the server's folder, the universe. Results go into one blob, each after what its operation logged, as `region` writes them. In what was logged and in names, the folder's path is taken out, `/` goes between names, the time in a `level.dat_corrupted_` file's name becomes `<time>`, and the random number in a new `level<n>.dat` becomes `<n>`, since each is the run's own.
 
@@ -713,7 +713,7 @@ If anything throws, the result is the rejection, as `rng`'s is, and no blob. Set
 
 ### `surface` (v1)
 
-Chunks filled with a noise settings' terrain shape and then given their materials, as `NoiseBasedChunkGenerator.buildTerrain` does before its carvers: `doFill`, then 26.3's `MaterialSystem.buildSurface` in the same `NoiseChunk`, with the biomes of a biome source. The registries are vanilla's own, as `density`'s are, so a rule, condition, noise, biome or tag named by ID is vanilla's.
+Chunks filled with a noise settings' terrain shape and then given their materials, as `NoiseBasedChunkGenerator.buildTerrain` does before its carvers: `doFill`, then `MaterialSystem.buildSurface` in the same `NoiseChunk`, with the biomes of a biome source. The registries are vanilla's own, as `density`'s are, so a rule, condition, noise, biome or tag named by ID is vanilla's.
 
 Input `{"seed": s, "settings": id, "level": [min_y, height], "source": v, "ops": [...]}`, with `"rule": r` or without, and no blobs. `s` is a `long` as a decimal string, and the `RandomState` is `RandomState.create(noises, seed, settings)` of the noise settings `id`. `v` is read by `BiomeSource.CODEC` and `r` by `MaterialRule.CODEC`, both with the registries' ops; without `r`, the rule is the settings' own `material_rule`. The generator is a `NoiseBasedChunkGenerator` of `v` and the settings, and the world is `LevelHeightAccessor.create(min_y, height)`, whole sections, `height` positive, within -2032 and 2032.
 
@@ -730,7 +730,7 @@ A source the codec doesn't read is `{"invalid": "source"}`, and then a rule it d
 
 ### `carvers` (v1)
 
-Chunks filled, given their materials and then carved: the whole of 26.3's `buildTerrain`, whose carvers run after the surface in the same `NoiseChunk`. Everything is as in `surface`, with these differences.
+Chunks filled, given their materials and then carved: the whole of `buildTerrain`, whose carvers run after the surface in the same `NoiseChunk`. Everything is as in `surface`, with these differences.
 
 The input may also have `"carvers": c`, read by `WorldCarver.LIST_CODEC` with the registries' ops: one carver or a list, each by ID or written out. Each op is `["carve", x, z]`, and step 3 goes on, if any of the noise is left, to carve the chunk:
 
@@ -743,7 +743,7 @@ The chunk is written as in `surface`. After a source and a rule, carvers that do
 
 ### `features` (v10)
 
-Chunks decorated as 26.3's `ChunkGenerator.applyBiomeDecoration` decorates them, or one placed feature placed, in a `WorldGenRegion` for the `features` step. The registries are vanilla's own, as `density`'s are, so a feature, placed feature, block state provider, biome or tag named by ID is vanilla's.
+Chunks decorated as `ChunkGenerator.applyBiomeDecoration` decorates them, or one placed feature placed, in a `WorldGenRegion` for the `features` step. The registries are vanilla's own, as `density`'s are, so a feature, placed feature, block state provider, biome or tag named by ID is vanilla's.
 
 Input `{"seed": s, "settings": id, "level": [min_y, height], "source": v, "ops": [...]}`, with `"feature": f` or without, `"shared": b` or without, `"final": b` or without, and no blobs. `s`, `id`, `level` and `v` are as in `surface`. `f` is read by `PlacedFeature.CODEC` with the registries' ops: a placed feature by ID or written out. The generator is a `NoiseBasedChunkGenerator` of `v` and the settings. Each case runs on a thread of its own, as `surface`'s do. The ops, in order, at most 64:
 
@@ -775,7 +775,7 @@ Version 4 added `structured`.
 
 ### `structures` (v2)
 
-Where 26.3's structure sets place structures, and the starts `ChunkGenerator.createStructures` makes. The registries are vanilla's own, as `features`' are, so the structure sets are every one in vanilla's data, in their registry's order.
+Where vanilla's structure sets place structures, and the starts `ChunkGenerator.createStructures` makes. The registries are vanilla's own, as `features`' are, so the structure sets are every one in vanilla's data, in their registry's order.
 
 Input `{"seed": s, "settings": id, "level": [min_y, height], "source": v, "ops": [...]}` and no blobs, `s`, `id`, `level` and `v` as in `surface`. The generator is a `NoiseBasedChunkGenerator` with the settings and the source, and its structure state is `createState` of the structure set registry, the settings' random state and the seed, as a server makes it: the sets with a structure whose biomes the source may give, in order.
 
@@ -796,7 +796,7 @@ Version 2 added `bearded` and `ring_bearded`.
 
 ### `datafix` (v2)
 
-Data saved by an older game, upgraded to 26.3's by vanilla's data fixers, as the server upgrades it where it reads it.
+Data saved by an older game, upgraded to the current version's by vanilla's data fixers, as the server upgrades it where it reads it.
 
 Input `{"type": kind, "snbt": text, "version": v, "dimension": d, "generator": g}`. `kind` is a `DataFixTypes` name in lower case:
 
@@ -823,7 +823,7 @@ Version 2 added the kinds besides `structure`, and `dimension` and `generator`.
 
 ### `filefix` (v3)
 
-A world saved by an older game, upgraded as `Main` upgrades it as the server starts: `validateAndCreateAccess("world")` in a new folder of its own, the universe, `getUnfixedDataTagWithFallback`, then `DataFixers.getFileFixer().fix`, which moves a world saved before data version 4899 into 26.3's layout and upgrades its level data.
+A world saved by an older game, upgraded as `Main` upgrades it as the server starts: `validateAndCreateAccess("world")` in a new folder of its own, the universe, `getUnfixedDataTagWithFallback`, then `DataFixers.getFileFixer().fix`, which moves a world saved before data version 4899 into the current layout and upgrades its level data.
 
 Input `{"files": [...], "dirs": [...]}`, with no blobs. Each file is `{"path": name, "snbt": text}`, a compound in SNBT written as a gzipped NBT file, `{"path": name, "text": text}`, written as UTF-8, or `{"path": name, "chunks": [{"x": x, "z": z, "snbt": text}]}`, a region file holding each compound at `x`, `z` in the region, 0 to 31, zlib-compressed, one after another from its third sector, or for a chunk `{"x": x, "z": z, "raw": base64}`, the bytes after its length as they are, its compression's ID and then its data; each dir is a name, an empty folder made. A name is a path in `world` with `/` between names.
 
@@ -838,15 +838,34 @@ Calcite answers `unimplemented` for world generation settings it can't type, or 
 
 Version 2 added region files, and version 3 chunks given as their bytes (CAL-740).
 
-### `block_entity` (v1)
+### `block_entity` (v2)
 
 A block entity loaded from data and saved again, as a structure template's are when it places them: `StructureTemplate.placeInWorld` calls `loadWithComponents` with the template's data, and the chunk saves what `saveAdditional` writes.
 
-Input `{"id": type, "snbt": text}`: `type` is a block entity type's ID, and `text` its data, a compound in SNBT as `TagParser.parseCompoundFully` reads it. The block entity is new, at the origin, in the first block whose default state its type is valid for, and has no level, as one in a chunk that's still generating has none. Its data is read through `TagValueInput` with `ProblemReporter.DISCARDING`, over vanilla's built-in registries.
+Input `{"id": type, "snbt": text}`, with `"problems": true` or without: `type` is a block entity type's ID, and `text` its data, a compound in SNBT as `TagParser.parseCompoundFully` reads it. The block entity is new, at the origin, in the first block whose default state its type is valid for, and has no level, as one in a chunk that's still generating has none. Its data is read through `TagValueInput` with a `ProblemReporter.Collector`, over the vanilla data pack's registries.
 
-The output is `{"snbt": s}`, `s` what `saveCustomOnly` writes, as `CompoundTag.toString` writes it, its keys sorted.
+The output is `{"snbt": s}`, `s` what `saveCustomOnly` writes, as `CompoundTag.toString` writes it, its keys sorted. With `problems`, it also has `"problems": [p]`, each problem the load reported, in order: its path, `|` and its description.
 
-Calcite reads the items with vanilla's codecs, against the vanilla data pack's registries, with the items' default components bound (D367). It answers `unimplemented` for what it doesn't load yet: a jigsaw with no joint, whose joint is its facing's, and the other parts named in D286.
+Calcite reads the items with vanilla's codecs, against the vanilla data pack's registries, with the items' default components bound (D367). It answers `unimplemented` for data it can't load.
+
+Version 2 added `problems` (CAL-894).
+
+### `stats` (v1)
+
+A player's statistics, as vanilla's `ServerStatsCounter` reads, counts, sends and saves them ([D542](../docs/decisions.md)).
+
+Input `{"json": text, "ops": [...]}`, with no blobs, and either may be left out. `text` is what the player's file held, read by `ServerStatsCounter.parse` as a server reads it as the player joins; without it the player has no file. The cases give the current `DataVersion`. The ops, in order:
+
+| Operation | Result |
+| --- | --- |
+| `["award", type, value, by]` | nothing: `increment` of the stat, by an `int`. `type` and `value` are whole IDs in their registries |
+| `["mark_all_dirty"]` | nothing: `markAllDirty`, so every stat is sent |
+| `["send"]` | `{"sent": [[type, value, count], ...]}`: the stats `sendStats` would send, in the order its packet writes them, no longer marked |
+| `["save"]` | `{"saved": text, "lines": [...]}`: the file `save` writes, with its stat types in their registry's order, since vanilla groups them in a map by identity, and what was logged |
+
+The output is `{"lines": [...], "results": [...]}`: what reading `text` logged, then each `send`'s and `save`'s result. The probe's folder is taken out of the lines.
+
+A `json` that isn't JSON, an operation it doesn't have, and a stat type or value that isn't one are an `error` status.
 
 ### `environment` (v1)
 
@@ -874,7 +893,7 @@ Input `{"input": text, "level": l}`: `text` is the command without its `/`, and 
 
 The output is `{"contexts": [c], "cursor": n, "error": e}`. Each `c` is a context, from the first and then each child a redirect made, `{"nodes": [[name, start, end]], "arguments": [[name, start, end]], "command": b}`: the nodes read and the arguments, in the order the builder has them, each with its `StringRange`, and whether the context has a command. `n` is where the reader stopped. `e` is null if the command would run, or `{"cursor": at}` for the error `Commands.finishParsing` throws, `-1` where it has no place: `Commands.getParseException`'s, or the dispatcher's unknown command where `ContextChain.tryFlatten` gives none. Its message is the one blob, the component `ComponentUtils.fromMessage` makes, written with `ComponentSerialization.CODEC` to NBT as `writeAnyTag` writes it.
 
-Calcite reads it with `command.dispatcher.parse` over `Tree.vanilla()`, with the names, items, loot and blocks the vanilla data pack's registries give, as the server's tree has them, and fails it with `finish` (CAL-367). As in vanilla's validation context, every tag is there, empty where the registry has none, wherever it's named, an item's components and a particle's options among them (CAL-521), and the reloadable registries, `LootDataType`'s, have no lookup, so their arguments are read by their grammar alone. A feature given whole and a data component predicate's value in an item predicate, which Calcite reads only as the command runs, are unimplemented ([D973](../docs/decisions.md)).
+Calcite reads it with `command.dispatcher.parse` over `Tree.vanilla()`, with the names, items, loot and blocks the vanilla data pack's registries give, as the server's tree has them, and fails it with `finish` (CAL-367). As in vanilla's validation context, every tag is there, empty where the registry has none, wherever it's named, an item's components and a particle's options among them (CAL-521), and the reloadable registries, `LootDataType`'s, have no lookup, so their arguments are read by their grammar alone. A feature given whole to `place feature` is read too (CAL-373).
 
 The cases are generated by [`cases/command_parse/gen.calx`](../cases/command_parse/gen.calx) from vanilla's `commands.json` report: every command the rig's sessions run, cut short after each word and with a character changed, every path of literals three deep, and the first words at each permission level. [`tags.json`](../cases/command_parse/tags.json) holds commands written by hand that name a tag no registry has, in an item's components, an item predicate, a particle's item and a dialog's (CAL-521).
 
