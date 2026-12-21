@@ -1415,7 +1415,7 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     if stages != -1 and provider != "worldgen" {
         fail "`stages` in `@override` limits a `worldgen` claim, not a `{provider}` one"
     }
-    if stages != -1 and (stages <= 0 or stages & ~495 != 0) {
+    if stages != -1 and (stages <= 0 or stages & ~WORLDGEN_MASK != 0) {
         fail "`stages` in `@override` must name at least one worldgen stage or operation, not {stages}"
     }
     let part = camel(decl.name)
@@ -1436,16 +1436,6 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     let token = if scope == "u64" { "ctx" } else { "ctx.token" }
     let limit = if ops != -1 { "try ctx.provider_claim_ops(claimed, {ops})" } else { "" }
     let claim = if stages == -1 { "provider_claim({constant}, String({quote(target)}), {mode}, {priority})" } else { "worldgen_claim(String({quote(target)}), {mode}, {priority}, {stages})" }
-    let result = if decl.can_fail {
-        #"
-                let answer = match #{decl.name}(ctx, op, rest) {
-                    ok(a) => a,
-                    err(e) => return some(e.code),
-                }
-        "#
-    } else {
-        "        let answer = {decl.name}(ctx, op, rest)\n"
-    }
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@override` provider", "it never runs"))
     out.add(g.imports())
@@ -1466,7 +1456,25 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
                 return try provider_layer(#{token}, String(#{key}), op, rest, true)
             }
         }
+        "#)
+    out.add(claimed_part(decl, scope, part, key, claim, limit))
+    return out
+}
 
+// The `Part` of a provider claim: `claim` made while the plugin loads, then `limit`, and each call
+// for it handed to the function.
+fn claimed_part(decl: FnDecl, scope: String, part: String, key: String, claim: String, limit: String) -> String {
+    let result = if decl.can_fail {
+        #"
+                let answer = match #{decl.name}(ctx, op, rest) {
+                    ok(a) => a,
+                    err(e) => return some(e.code),
+                }
+        "#
+    } else {
+        "        let answer = {decl.name}(ctx, op, rest)\n"
+    }
+    return #"
         impl Part for #{part} {
             fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
                 let claimed = try ctx.#{claim}
@@ -1488,7 +1496,55 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
                 }
             }
         }
+        "#
+}
+
+// Every stage and operation a worldgen claim can name: chunk stages 0 to 3, 5, 6 and 11, and the
+// operations on bits 7 to 10.
+const WORLDGEN_MASK: i32 = 4079
+
+/// Makes the plugin a whole generator for the dimension `target`, such as `minecraft:overworld`, or
+/// `*` for all of them, with `worldgen_generator`: vanilla makes nothing in the stages it names.
+/// `stages` is `1 << stage` for each `WorldgenStage`, added together, with 128 for the spawn
+/// position, 256 for `/locate structure`, 512 for `/locate biome` and 1024 for base heights.
+/// `version` is that of what it generates: change it when the same seed and settings would make
+/// other chunks. `settings` names a `fn(ctx: GlobalCtx) -> List<u8> ! AbiError` that gives the
+/// settings of a world without saved ones, and the generator reads the ones in use with
+/// `worldgen_config`. The function, `fn(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8>`,
+/// runs each stage and operation, as for `@override`.
+@attribute
+pub fn generator(decl: FnDecl, target: String, version: String, stages: i32, priority: i32 = 0, settings: String = "") -> Generated ! String {
+    let scope = try scope_of(decl, "@generator")
+    if (scope != "WorldgenCtx" and scope != "u64") or decl.params.len() != 3 or decl.params[1].ty.text != "u32" or decl.params[2].ty.text != "List<u8>" or decl.result.text != "List<u8>" {
+        fail "`@generator` goes on `fn {decl.name}(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8>`"
+    }
+    if version.is_empty() or version.len() > 64 {
+        fail "`version` in `@generator` has 1 to 64 bytes"
+    }
+    if stages <= 0 or stages & ~WORLDGEN_MASK != 0 or stages & 2159 == 0 {
+        fail "`stages` in `@generator` must name at least one chunk stage, not {stages}"
+    }
+    let part = camel(decl.name)
+    var g = Gen.new(part)
+    for k in ["Part", "matches_target", "output", "u64_le"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_PROVIDER", "GlobalCtx"] {
+        g.use_sdk(String(s))
+    }
+    if scope != "u64" {
+        g.use_sdk(scope.copy())
+    }
+    let given = if settings.is_empty() { String("[]") } else { "try {settings}(ctx)" }
+    let claim = "worldgen_generator(String({quote(target)}), {priority}, {stages}, String({quote(version)}), {given})"
+    var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "a `@generator`", "it never runs"))
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the generator `#{decl.name}`.
+        pub struct #{part} {}
         "#)
+    out.add(claimed_part(decl, scope, part, quote("calcite:provider:{decl.name}"), claim, String()))
     return out
 }
 
