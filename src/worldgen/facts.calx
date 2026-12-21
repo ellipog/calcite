@@ -672,6 +672,14 @@ struct Tables {
     waterlogged_true: List<u32>
     waterlogged_false: List<u32>
     snowy_true: List<u32>
+    sculk_sensor_first: u32
+    sculk_sensor_count: u32
+    cal_sculk_first: u32
+    cal_sculk_count: u32
+    sculk_phase_table: List<u8>
+    sculk_to_cooldown: List<u32>
+    sculk_to_inactive: List<u32>
+    sculk_to_active: List<u32>
 }
 
 pub const TICK_OTHER: u8 = 0
@@ -682,6 +690,11 @@ pub const TICK_COMPARATOR: u8 = 4
 pub const TICK_LAMP: u8 = 5
 pub const TICK_TORCH: u8 = 6
 pub const TICK_FALLING: u8 = 7
+pub const TICK_SCULK_SENSOR: u8 = 8
+
+pub const VIB_FLAG_OCCLUDES: u8 = 1u8
+pub const VIB_FLAG_RESONATOR: u8 = 2u8
+pub const VIB_FLAG_DAMPENS: u8 = 4u8
 
 pub const NEIGH_OTHER: u8 = 0
 pub const NEIGH_NONE: u8 = 1
@@ -907,6 +920,10 @@ struct TagTables {
     shulker_boxes: BlockSet
     copper_chests: BlockSet
     wall_side_shape_override: BlockSet
+    occludes_vibration_signals: BlockSet
+    vibration_resonators: BlockSet
+    dampens_vibrations: BlockSet
+    vibration_flags: Shared<List<u8>>
 }
 
 fn tag_copy(tags: Map<String, BlockSet>, name: str, count: u32) -> BlockSet {
@@ -914,9 +931,23 @@ fn tag_copy(tags: Map<String, BlockSet>, name: str, count: u32) -> BlockSet {
     return if tags.contains(key) { tags[key].copy() } else { BlockSet.empty(count) }
 }
 
+fn build_vibration_flags(blocks_of: List<u16>, occludes: BlockSet, resonators: BlockSet, dampens: BlockSet) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(blocks_of.len())
+    for b16 in blocks_of {
+        let b = u32(b16)
+        var bits = 0u8
+        if occludes.contains(b) { bits |= VIB_FLAG_OCCLUDES }
+        if resonators.contains(b) { bits |= VIB_FLAG_RESONATOR }
+        if dampens.contains(b) { bits |= VIB_FLAG_DAMPENS }
+        out.push(bits)
+    }
+    return out
+}
+
 impl TagTables {
     // The tags of `blocks` and `fluids`, the `block` and `fluid` registries, of `count` blocks.
-    fn of(blocks: Registry, fluids: Registry, count: u32) -> TagTables {
+    fn of(blocks: Registry, fluids: Registry, count: u32, blocks_of: List<u16>) -> TagTables {
         var tags = Map<String, BlockSet>()
         var tag_lists = Map<String, List<i32>>()
         for t in blocks.tags {
@@ -994,6 +1025,10 @@ impl TagTables {
         let shulker_boxes = tag_copy(tags, "minecraft:shulker_boxes", count)
         let copper_chests = tag_copy(tags, "minecraft:copper_chests", count)
         let wall_side_shape_override = tag_copy(tags, "minecraft:wall_side_shape_override", count)
+        let occludes_vibration_signals = tag_copy(tags, "minecraft:occludes_vibration_signals", count)
+        let vibration_resonators = tag_copy(tags, "minecraft:vibration_resonators", count)
+        let dampens_vibrations = tag_copy(tags, "minecraft:dampens_vibrations", count)
+        let vibration_flags = Shared(build_vibration_flags(blocks_of, occludes_vibration_signals, vibration_resonators, dampens_vibrations))
         return TagTables {
             tags: tags,
             tag_lists: tag_lists,
@@ -1047,6 +1082,10 @@ impl TagTables {
             shulker_boxes: shulker_boxes,
             copper_chests: copper_chests,
             wall_side_shape_override: wall_side_shape_override,
+            occludes_vibration_signals: occludes_vibration_signals,
+            vibration_resonators: vibration_resonators,
+            dampens_vibrations: dampens_vibrations,
+            vibration_flags: vibration_flags,
         }
     }
 }
@@ -1134,6 +1173,9 @@ pub struct Known {
     pub lava_state: u32
     pub sculk_shrieker_summon: u32
     pub sculk_shrieker_summon_wl: u32
+    pub sculk_sensor: u32
+    pub calibrated_sculk_sensor: u32
+    pub sculk_shrieker: u32
     pub sculk_sensor_state: u32
     pub sculk_sensor_wl: u32
 }
@@ -1736,6 +1778,7 @@ impl Facts {
                 "RedstoneLampBlock" => TICK_LAMP,
                 "RedstoneTorchBlock" => TICK_TORCH,
                 "FallingBlock" => TICK_FALLING,
+                "SculkSensorBlock" => TICK_SCULK_SENSOR,
                 _ => TICK_OTHER,
             }
             tick_kind_of.push(tk)
@@ -1924,7 +1967,7 @@ impl Facts {
             place_on_kind_of.push(pok)
             var fb: u8 = 0u8
             let pc = names[usize(place_arr[bi])].copy()
-            if pc == "RedstoneWireBlock" or pc == "ObserverBlock" or pc == "HopperBlock" or pc == "PistonBaseBlock" or pc == "CopperBulbBlock" {
+            if pc == "RedstoneWireBlock" or pc == "ObserverBlock" or pc == "HopperBlock" or pc == "PistonBaseBlock" or pc == "CopperBulbBlock" or pc == "SculkSensorBlock" {
                 fb = fb | 8u8
             }
             var has_lid = false
@@ -1954,6 +1997,69 @@ impl Facts {
             }
             block_fast_bits.push(fb)
         }
+        var sculk_sensor_first: u32 = 0
+        var sculk_sensor_count: u32 = 0
+        var cal_sculk_first: u32 = 0
+        var cal_sculk_count: u32 = 0
+        var cur_st: u32 = 0
+        for b in 0..count {
+            let n = codec.state_count(b)
+            if b == known.sculk_sensor {
+                sculk_sensor_first = cur_st
+                sculk_sensor_count = n
+            } else if b == known.calibrated_sculk_sensor {
+                cal_sculk_first = cur_st
+                cal_sculk_count = n
+            }
+            cur_st += n
+        }
+        let sculk_total = usize(sculk_sensor_count + cal_sculk_count)
+        var sculk_phase_table = List<u8>()
+        var sculk_to_cooldown = List<u32>()
+        var sculk_to_inactive = List<u32>()
+        var sculk_to_active = List<u32>()
+        sculk_phase_table.reserve(sculk_total)
+        sculk_to_cooldown.reserve(sculk_total)
+        sculk_to_inactive.reserve(sculk_total)
+        sculk_to_active.reserve(sculk_total * 16usize)
+        for pair in [(known.sculk_sensor, sculk_sensor_first, sculk_sensor_count), (known.calibrated_sculk_sensor, cal_sculk_first, cal_sculk_count)] {
+            let (sb, first_s, cnt_s) = pair
+            let p_phase = codec.prop(sb, String("sculk_sensor_phase"))
+            let p_power = codec.prop(sb, String("power"))
+            var idx_inactive: u32 = 0
+            var idx_active: u32 = 1
+            var idx_cooldown: u32 = 2
+            if let pp = p_phase {
+                idx_inactive = codec.index_of(pp, "inactive") ?? 0u32
+                idx_active = codec.index_of(pp, "active") ?? 1u32
+                idx_cooldown = codec.index_of(pp, "cooldown") ?? 2u32
+            }
+            for off in 0..cnt_s {
+                let st = first_s + off
+                var ph_id: u8 = 0u8
+                var to_cd = st
+                var to_in = st
+                var active_base = st
+                if let pp = p_phase {
+                    let cur_v = pp.get(st)
+                    ph_id = if cur_v == idx_active { 1u8 } else if cur_v == idx_cooldown { 2u8 } else { 0u8 }
+                    to_cd = pp.set(st, idx_cooldown)
+                    to_in = pp.set(st, idx_inactive)
+                    active_base = pp.set(st, idx_active)
+                }
+                if let pw = p_power {
+                    to_cd = pw.set(to_cd, 0u32)
+                }
+                sculk_phase_table.push(ph_id)
+                sculk_to_cooldown.push(to_cd)
+                sculk_to_inactive.push(to_in)
+                for pwr in 0..16u32 {
+                    let st_act = if let pw = p_power { pw.set(active_base, pwr) } else { active_base }
+                    sculk_to_active.push(st_act)
+                }
+            }
+        }
+        let tags_built = TagTables.of(blocks, fluids, count, block)
         return Facts {
             codec: codec,
             table: table,
@@ -2061,8 +2167,16 @@ impl Facts {
                 waterlogged_true: waterlogged_true,
                 waterlogged_false: waterlogged_false,
                 snowy_true: snowy_true,
+                sculk_sensor_first: sculk_sensor_first,
+                sculk_sensor_count: sculk_sensor_count,
+                cal_sculk_first: cal_sculk_first,
+                cal_sculk_count: cal_sculk_count,
+                sculk_phase_table: sculk_phase_table,
+                sculk_to_cooldown: sculk_to_cooldown,
+                sculk_to_inactive: sculk_to_inactive,
+                sculk_to_active: sculk_to_active,
             }),
-            tags: Shared(TagTables.of(blocks, fluids, count)),
+            tags: Shared(tags_built),
         }
     }
 
@@ -2072,7 +2186,7 @@ impl Facts {
     /// shared with these, as the blocks and fluids don't change.
     pub fn retagged(self, blocks: Registry, fluids: Registry) -> Facts {
         var out = self.copy()
-        out.tags = Shared(TagTables.of(blocks, fluids, self.block_count))
+        out.tags = Shared(TagTables.of(blocks, fluids, self.block_count, self.t.value.blocks_of))
         return out
     }
 
@@ -2247,6 +2361,9 @@ impl Facts {
         out.codec = codec
         out.table = table
         out.block_count = count
+        var next_tags = self.tags.value.copy()
+        next_tags.vibration_flags = Shared(build_vibration_flags(t.blocks_of, next_tags.occludes_vibration_signals, next_tags.vibration_resonators, next_tags.dampens_vibrations))
+        out.tags = Shared(next_tags)
         out.t = Shared(t)
         return out
     }
@@ -3860,6 +3977,90 @@ impl Facts {
         return self.get_bool(state, String("persistent"))
     }
 
+    /// Per-state vibration tag flag table (`VIB_FLAG_*`), shared by reference for fast chunk
+    /// section palette queries.
+    pub fn vibration_flags_shared(self) -> Shared<List<u8>> {
+        return self.tags.value.vibration_flags.copy()
+    }
+
+    /// Whether `state` is in `#minecraft:occludes_vibration_signals`.
+    pub fn occludes_vibration(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.tags.value.vibration_flags.value.len() {
+            return (self.tags.value.vibration_flags.value[i] & VIB_FLAG_OCCLUDES) != 0u8
+        }
+        return self.tags.value.occludes_vibration_signals.contains(self.block(state))
+    }
+
+    /// Whether `state` is in `#minecraft:vibration_resonators`.
+    pub fn is_vibration_resonator(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.tags.value.vibration_flags.value.len() {
+            return (self.tags.value.vibration_flags.value[i] & VIB_FLAG_RESONATOR) != 0u8
+        }
+        return self.tags.value.vibration_resonators.contains(self.block(state))
+    }
+
+    /// Whether `state` is in `#minecraft:dampens_vibrations`.
+    pub fn dampens_vibration(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.tags.value.vibration_flags.value.len() {
+            return (self.tags.value.vibration_flags.value[i] & VIB_FLAG_DAMPENS) != 0u8
+        }
+        return self.tags.value.dampens_vibrations.contains(self.block(state))
+    }
+
+    fn sculk_slot(self, state: u32) -> usize? {
+        let s0 = self.t.value.sculk_sensor_first
+        let n0 = self.t.value.sculk_sensor_count
+        if state >= s0 and state < s0 + n0 {
+            return some(usize(state - s0))
+        }
+        let s1 = self.t.value.cal_sculk_first
+        let n1 = self.t.value.cal_sculk_count
+        if state >= s1 and state < s1 + n1 {
+            return some(usize(n0 + (state - s1)))
+        }
+        return none
+    }
+
+    /// Compact phase ID for a sculk sensor state: 0 = inactive, 1 = active, 2 = cooldown.
+    pub fn sculk_phase_id(self, state: u32) -> u8 {
+        if let slot = self.sculk_slot(state) {
+            return self.t.value.sculk_phase_table[slot]
+        }
+        let name = self.get_name(state, String("sculk_sensor_phase")) ?? String("inactive")
+        if name == "active" { return 1u8 }
+        if name == "cooldown" { return 2u8 }
+        return 0u8
+    }
+
+    /// Fast transition of a sculk sensor state to `sculk_sensor_phase=active, power=power`.
+    pub fn sculk_with_active(self, state: u32, power: i32) -> u32 ! Thrown {
+        if power >= 0 and power <= 15 {
+            if let slot = self.sculk_slot(state) {
+                return self.t.value.sculk_to_active[slot * 16usize + usize.wrap(power)]
+            }
+        }
+        return try self.with_int(try self.with_name(state, String("sculk_sensor_phase"), String("active")), String("power"), power)
+    }
+
+    /// Fast transition of a sculk sensor state to `sculk_sensor_phase=cooldown, power=0`.
+    pub fn sculk_with_cooldown(self, state: u32) -> u32 ! Thrown {
+        if let slot = self.sculk_slot(state) {
+            return self.t.value.sculk_to_cooldown[slot]
+        }
+        return try self.with_int(try self.with_name(state, String("sculk_sensor_phase"), String("cooldown")), String("power"), 0)
+    }
+
+    /// Fast transition of a sculk sensor state to `sculk_sensor_phase=inactive`.
+    pub fn sculk_with_inactive(self, state: u32) -> u32 ! Thrown {
+        if let slot = self.sculk_slot(state) {
+            return self.t.value.sculk_to_inactive[slot]
+        }
+        return try self.with_name(state, String("sculk_sensor_phase"), String("inactive"))
+    }
+
     pub fn is_rail(self, block: u32) -> bool {
         let i = usize(block)
         return i < self.t.value.block_fast_bits.len() and (self.t.value.block_fast_bits[i] & 1u8) != 0u8
@@ -4038,6 +4239,9 @@ fn known_blocks(codec: StateCodec) -> Known ! String {
         lava_state: codec.default_state(lava),
         sculk_shrieker_summon: known_bool(codec, try named(codec, "sculk_shrieker"), "can_summon", true, false),
         sculk_shrieker_summon_wl: known_bool(codec, try named(codec, "sculk_shrieker"), "can_summon", true, true),
+        sculk_sensor: try named(codec, "sculk_sensor"),
+        calibrated_sculk_sensor: try named(codec, "calibrated_sculk_sensor"),
+        sculk_shrieker: try named(codec, "sculk_shrieker"),
         sculk_sensor_state: codec.default_state(try named(codec, "sculk_sensor")),
         sculk_sensor_wl: known_bool(codec, try named(codec, "sculk_sensor"), "", false, true),
     }

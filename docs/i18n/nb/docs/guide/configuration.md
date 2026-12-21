@@ -102,14 +102,14 @@ Med `seed-protection=true` i `calcite.properties` bruker Calcite en hemmelig nø
 
 ## Språk {#language}
 
-Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`) og norsk bokmål (`nb`).
+Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`), norsk bokmål (`nb`) og svensk (`sv`).
 
 Som standard står `language=auto` i `calcite.properties`:
 
 - Hver spiller i spillet ser Calcite-meldingene på språket til Minecraft-klienten sin, og på engelsk hvis Calcite ikke har det språket ennå. En klient på nynorsk (`nn_no`) får norsk bokmål.
 - Interaktive terminaler finner språket til systemet (`LC_ALL`, `LC_MESSAGES`, `LANG`). Pipes, hostingpaneler og `logs/latest.log` forblir kompatible med vanilla.
-- Du kan velge språk for serveren ved å sette `language` til `zh`, `ja`, `es`, `pt`, `nb` eller `en`. Du kan også bruke språkkoder som `zh-CN`, `pt-BR` og `nb-NO`.
-- Operatører og konsollen kan bytte språk mens serveren kjører, med `/calcite language [auto|en|zh|ja|es|pt|nb]`.
+- Du kan velge språk for serveren ved å sette `language` til `zh`, `ja`, `es`, `pt`, `nb`, `sv` eller `en`. Du kan også bruke språkkoder som `zh-CN`, `pt-BR`, `nb-NO` og `sv-SE`.
+- Operatører og konsollen kan bytte språk mens serveren kjører, med `/calcite language [auto|en|zh|ja|es|pt|nb|sv]`.
 - Egne meldinger om omstart eller krasj som du har skrevet i `calcite.properties`, vises ordrett og blir ikke oversatt.
 
 ## Heartbeat {#heartbeat}
@@ -156,11 +156,11 @@ Installer en WASM-plugin **på bare én måte**: Legg `plugins/hello.calcite` me
 
 For plugins som ikke står i `trusted-plugins`, bruker serveren som standard `plugin.wasm` hvis filen finnes, ellers en passende native-utgave. For plugins på listen foretrekker den en native-utgave som passer til operativsystemet og prosessoren, for eksempel `native/linux-x64.so`. Finnes ingen slik utgave, bruker den `plugin.wasm` hvis den finnes.
 
-Sett `require-trusted-plugins=true` for å avvise ferdigbygde native-biblioteker fra plugins utenfor listen. Da avvises en pakke utenfor listen hvis den har en passende native-utgave, selv om den også inneholder `plugin.wasm`. Unntaket er når `wasm-plugins` velger WASM.
+Sett `require-trusted-plugins=true` for streng modus. Da avviser serveren ferdigbygde native-biblioteker fra plugins utenfor listen, krever eksplisitte rettigheter i `plugins/capabilities.toml` for utvidede rettigheter og laster bare medfølgende `data/`-pakker fra klarerte native-plugins. I denne modusen avvises en pakke utenfor listen hvis den har en passende native-utgave, selv om den også inneholder `plugin.wasm`. Unntaket er når `wasm-plugins` velger WASM.
 
 Vil du kjøre `plugin.wasm` i stedet, legger du til plugin-ID-en i `wasm-plugins`. Skill flere ID-er med komma. Da brukes WASM selv om pluginen har en native-utgave eller mangler i `trusted-plugins`. Har du oppgitt ID-en og `plugin.wasm` mangler, lastes ikke pluginen inn. `wasm-plugins=*` velger WASM for alle plugins med `plugin.wasm`. Andre plugins lastes som før, og konsollen varsler én gang hvis de kjører native. Du kan kombinere `*` og ID-er. Plugins du har navngitt, må fortsatt ha `plugin.wasm`.
 
-En plugin som tvinges til å bruke WASM, beholder rettighetene sine. En klarert plugin får fortsatt alle rettigheter den ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` og `protect_mining`, akkurat som når den kjører native. Alle virker i WASM. Datapacken i `data/` lastes bare for klarerte native-plugins og blir derfor utelatt. Det er også noen forskjeller i hvordan koden kjører:
+En plugin som tvinges til å bruke WASM, beholder rettighetene sine. Med `require-trusted-plugins=true` får en klarert plugin fortsatt alle rettigheter den ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` og `protect_mining`, akkurat som når den kjører native. Alle virker i WASM. Datapacken i `data/` lastes bare for native-plugins og blir derfor utelatt. Det er også noen forskjeller i hvordan koden kjører:
 
 - `usize` og `isize` er 32 bit i stedet for 64.
 - `plugin-heap-mb` begrenser minnet til hver instans i stedet for minnet til ett kall. Minnet beholdes mellom kall og krymper aldri. Alle kall deler én instans. En terrengplugin har i tillegg opptil 16 instanser for trinnene i verdensgenereringen.
@@ -177,7 +177,9 @@ Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen av
 
 Budsjettene måler CPU-tiden kallene bruker på tråden sin. Tid maskinen bruker på annet arbeid, for eksempel ved overbelastning eller veksling til disk, belastes ikke pluginen. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes budsjettet likevel som overskredet. Slik fanges også plugins som sover eller venter på en lås eller I/O.
 
-Rettigheter som en plugin ikke får bare ved å be om dem, gis i `plugins/capabilities.toml`. Hvis filen finnes, men ikke kan leses eller tolkes, lastes ingen plugins før den er rettet. Filen kan også gi en plugin egne budsjetter:
+`plugin-terrain-tickets` begrenser det samlede antallet ventende og aktive [terrengforespørsler](../plugins/api/world.md#terrain_request) for alle plugins. Standardverdien er 16, og minsteverdien er 1. Hver tillatelse venter i opptil 100 tick på at chunken skal bli ferdig lastet. Når chunken er ferdig lastet, styrer `plugin-terrain-ready-ticks` (standard 100, minst 1) hvor lenge tillatelsen holdes aktiv: verdier på 100 eller lavere begrenser den gjenværende tiden uten å forlenge den, mens verdier over 100 holder den ferdig lastede chunken i så mange tick. Kort varighet passer for bakgrunnsgenerering, men serveren kan laste ut chunken før pluginen får lest den. Høyere verdier lar serveren generere eller holde flere chunker lastet samtidig, og kan øke minnebruken og størrelsen på verdenen.
+
+Som standard (`require-trusted-plugins=false`) får plugins de kjente rettighetene som står i `plugin.toml`, med mindre de står i `deny`, og utvidede rettigheter skrives til oppstartsloggen. Med `require-trusted-plugins=true` gis utvidede rettigheter i `plugins/capabilities.toml`. Filen kan også trekke tilbake rettigheter eller gi en plugin egne budsjetter. Hvis filen finnes, men ikke kan leses eller tolkes, lastes ingen plugins før den er rettet:
 
 ```toml
 [plugins.homes]
@@ -189,7 +191,7 @@ heap-mb = 512
 
 Alle plugins kan kalle tjenestene en annen plugin tilbyr. Tjenesten kjører som en del av kallet. Grensen per tjenestekall er den laveste av tjenestens eget tick-budsjett og tiden den som kaller har igjen, minus 1 ms. Den som kaller, belastes høyst denne grensen. Bruker tjenesten mer enn 2 ms CPU-tid utover grensen (18 ms for WebAssembly på Windows), føres feilen på tjenesten. Det samme gjelder hvis den bruker mer enn fire ganger grensen i faktisk tid og minst 50 ms. Her regnes også tiden i underliggende tjenester med. Grensen for faktisk tid begrenses av det den som kaller har igjen av sitt firedoble budsjett etter tidligere tjenestekall, men ligger aldri mindre enn 2 ms over grensen per kall. Har den som kaller brukt opp tiden, avvises tjenestekallet. Ticken venter til tjenesten stopper. En WebAssembly-tjeneste stoppes omtrent 1 ms etter grensen, eller 16 ms på Windows, der klokka går i trinn på 15,6 ms. En native-tjeneste stopper når den går tom for drivstoff. Jo lengre tid den bruker per enhet drivstoff, desto senere stopper den. En tjeneste som overskrider grensen kraftig, for eksempel fordi den sover, forsinker ticken ved hvert kall til feilene deaktiverer den. Standardgrensen er fem feil på ett minutt.
 
-Når et ferdigbygd native-bibliotek åpnes, kan det kjøre kode før Calcite rekker å undersøke det. Native-kode kjører direkte i serverprosessen uten sandbox, også for plugins som ikke står på listen. Calcite varsler når det laster inn et slikt bibliotek. Plugins utenfor listen får bare rettigheter som tildeles på forespørsel eller i `plugins/capabilities.toml`. Legg bare til en ID i `trusted-plugins` hvis du stoler på programfilen. Plugins på listen får alle rettigheter de ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` og `protect_mining`. Disse må du gi eksplisitt i `plugins/capabilities.toml`.
+Når et ferdigbygd native-bibliotek åpnes, kan det kjøre kode før Calcite rekker å undersøke det. Native-kode kjører direkte i serverprosessen uten sandbox, også for plugins som ikke står på listen. Calcite varsler når det laster inn et slikt bibliotek, og logger utvidede rettigheter som gis automatisk når `require-trusted-plugins=false`. Legg bare til en ID i `trusted-plugins` hvis du stoler på programfilen. I streng modus (`require-trusted-plugins=true`) får plugins utenfor listen bare de 9 grunnleggende rettighetene eller det som gis eksplisitt i `plugins/capabilities.toml`, mens plugins på listen får alle rettigheter de ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` og `protect_mining`. Disse må du gi eksplisitt i `plugins/capabilities.toml`.
 
 Under utvikling legger du bare til ID-er med kildekode du stoler på, i `trusted-source-plugins` (kommaseparert). Det tillater bygg med `--safe-only` uten å gi ekstra rettigheter fra hosten eller tillate ferdigbygde biblioteker. Det er ingen sandbox: Selv en hjelpemodul kan skrive filer eller stoppe serveren. Kildekode som bruker `unsafe`, `extern`, C (`[c]`) eller ekstra avhengigheter, krever `trusted-plugins` i stedet.
 

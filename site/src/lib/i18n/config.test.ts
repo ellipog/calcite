@@ -20,6 +20,17 @@ test('Norwegian browser tags select Bokmål and respect language priorities', ()
 	assert.deepEqual(stripLocale('/nb/docs'), { locale: 'nb', path: '/docs' });
 });
 
+test('Swedish browser tags select Swedish and respect language priorities', () => {
+	for (const tag of ['sv', 'sv-SE', 'sv-FI']) {
+		assert.equal(pickLocale(`${tag},en;q=0.8`), 'sv');
+	}
+	assert.equal(pickLocale('sv;q=0.5,nb'), 'nb');
+	assert.equal(pickLocale('sv;q=0'), 'en');
+	assert.equal(openGraphLocale('sv'), 'sv');
+	assert.equal(localePath('sv', '/docs'), '/sv/docs');
+	assert.deepEqual(stripLocale('/sv/docs'), { locale: 'sv', path: '/docs' });
+});
+
 test('the English fallback rewrite leaves all explicit locale prefixes intact', async () => {
 	const nextConfig = config('phase-production-build');
 	async function rewrite(path: string) {
@@ -56,14 +67,22 @@ test('legacy /store URLs redirect permanently to /plugins while preserving subpa
 		['/en/store', 'https://calcitemc.com/plugins'],
 		['/en/store/plugins/red', 'https://calcitemc.com/plugins/red'],
 		['/en/store/studio', 'https://calcitemc.com/plugins/studio'],
-		['/ja/store', 'https://calcitemc.com/ja/plugins'],
-		['/ja/store/plugins', 'https://calcitemc.com/ja/plugins'],
-		['/ja/store/plugins/red?q=1', 'https://calcitemc.com/ja/plugins/red?q=1'],
-		['/nb/store/ports/via', 'https://calcitemc.com/nb/plugins/ports/via'],
-		['/plugins/plugins', 'https://calcitemc.com/plugins'],
-		['/plugins/plugins/red', 'https://calcitemc.com/plugins/red'],
-		['/ja/plugins/plugins', 'https://calcitemc.com/ja/plugins'],
-		['/ja/plugins/plugins/red', 'https://calcitemc.com/ja/plugins/red'],
+		...LOCALES.flatMap((locale) => {
+			const to = `https://calcitemc.com${localePath(locale, '/plugins')}`;
+			const from = localePath(locale, '/store');
+			const plugins = localePath(locale, '/plugins');
+			return [
+				[from, to],
+				[`${from}/plugins`, to],
+				[`${from}/plugins/red?q=1`, `${to}/red?q=1`],
+				[`${from}/ports/via`, `${to}/ports/via`],
+				[`${from}/creators/github/42`, `${to}/creators/github/42`],
+				[`${from}/studio/new`, `${to}/studio/new`],
+				[`${from}/admin/verified`, `${to}/admin/verified`],
+				[`${plugins}/plugins`, to],
+				[`${plugins}/plugins/red`, `${to}/red`],
+			] as const;
+		}),
 		['/en/plugins/plugins', 'https://calcitemc.com/plugins'],
 		['/en/plugins/plugins/red', 'https://calcitemc.com/plugins/red'],
 	] as const) {
@@ -84,4 +103,18 @@ test('Bokmål preserves the placeholders in every English string', () => {
 	}
 	for (const get of [getClientDict, getServerDict, getStoreDict, profileText]) check(get('en'), get('nb'), get.name);
 	check(profileCharts('en').label, profileCharts('nb').label, 'charts');
+});
+
+test('Swedish preserves the placeholders in every English string', () => {
+	function check(en: unknown, sv: unknown, key: string) {
+		if (typeof en === 'string') {
+			assert.ok(typeof sv === 'string' && (sv.trim() || !en.trim()), key);
+			const tokens = (value: string) => (value.match(/\{\w+\}/g) ?? []).sort();
+			assert.deepEqual(tokens(sv), tokens(en), key);
+		} else if (en && typeof en === 'object') {
+			for (const [name, value] of Object.entries(en)) check(value, (sv as Record<string, unknown>)[name], `${key}.${name}`);
+		}
+	}
+	for (const get of [getClientDict, getServerDict, getStoreDict, profileText]) check(get('en'), get('sv'), get.name);
+	check(profileCharts('en').label, profileCharts('sv').label, 'charts');
 });

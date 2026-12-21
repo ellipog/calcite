@@ -1,0 +1,111 @@
+/// Login variants selected by the original, explicitly claimed release handshake.
+module protocol.legacy_login
+
+import java.base64.{encode}
+import java.uuid.{Uuid}
+import protocol.chat.{ChatSession}
+import protocol.login.{ServerboundLegacyKey}
+import protocol.wire.{Reader, Writer}
+import std.crypto.{RsaPublicKey}
+import std.hash.{Algorithm}
+
+/// Snapshots and unknown protocols must never select an older exchange.
+pub fn legacy_protocol(protocol: i32) -> bool {
+    return match protocol {
+        47 | 107 | 108 | 109 | 110 | 210 | 315 | 316 | 335 | 338 | 340 => true,
+        393 | 401 | 404 | 477 | 480 | 485 | 490 | 498 | 573 | 575 | 578 => true,
+        735 | 736 | 751 | 753 | 754 | 755 | 756 | 757 | 758 | 759 | 760 => true,
+        761 | 762 | 763 | 764 | 765 | 766 | 767 | 768 | 769 | 770 | 771 => true,
+        772 | 773 | 774 | 775 | 776 | 777 => true,
+        _ => false,
+    }
+}
+
+pub fn has_login_key(protocol: i32) -> bool {
+    return protocol == 759 or protocol == 760
+}
+
+/// Keep the original credential across translation. It is never installed as a chat session.
+pub struct LegacyHello {
+    pub name: String
+    pub credential: ChatSession?
+}
+
+pub fn original_hello(payload: own List<u8>, protocol: i32) -> LegacyHello? {
+    var r = Reader.new(payload)
+    let ok(name) = r.string(16) else return none
+    let ok(flag) = r.u8() else return none
+    if flag > 1 { return none }
+    var credential: ChatSession? = none
+    if flag == 1 {
+        let ok(expires) = r.i64() else return none
+        let ok(key) = RsaPublicKey.read(mut r) else return none
+        let ok(signature) = r.byte_array(4096) else return none
+        if signature.is_empty() { return none }
+        credential = some(ChatSession { session_id: Uuid.new(0, 0), expires_at: expires, key: key, key_signature: signature })
+    }
+    // The optional UUID is only a hint. Bind the certificate to hasJoined's UUID.
+    if protocol == 760 {
+        let ok(present) = r.u8() else return none
+        if present > 1 { return none }
+        if present == 1 {
+            let ok(_) = r.uuid() else return none
+        }
+    }
+    if r.left() != 0 { return none }
+    return some(LegacyHello { name: name, credential: credential })
+}
+
+/// In 1.19 the last field can be a signature of the challenge and a big-endian salt.
+pub struct LegacyReply {
+    pub key_bytes: List<u8>
+    pub proof: List<u8>
+    pub salt: i64? = none
+}
+
+pub fn decode_legacy_key(r: own Reader) -> LegacyReply? {
+    var rd = r
+    let ok(_) = rd.varint() else return none
+    let ok(p) = ServerboundLegacyKey.read(mut rd) else return none
+    if rd.left() != 0 { return none }
+    return some(LegacyReply { key_bytes: p.key_bytes, proof: p.encrypted_challenge })
+}
+
+pub fn decode_login_proof(r: own Reader) -> LegacyReply? {
+    var rd = r
+    let ok(_) = rd.varint() else return none
+    let ok(secret) = rd.byte_array(128) else return none
+    let ok(encrypted) = rd.u8() else return none
+    if encrypted > 1 { return none }
+    var salt: i64? = none
+    if encrypted == 0 {
+        let ok(value) = rd.i64() else return none
+        salt = some(value)
+    }
+    let ok(proof) = rd.byte_array(if encrypted == 1 { 128 } else { 512 }) else return none
+    if rd.left() != 0 { return none }
+    return some(LegacyReply { key_bytes: secret, proof: proof, salt: salt })
+}
+
+pub fn signed_challenge(key: RsaPublicKey, challenge: List<u8>, salt: i64, signature: List<u8>) -> bool {
+    if signature.len() != key.size() { return false }
+    var w = Writer.new()
+    w.raw(challenge)
+    w.i64(salt)
+    return key.verify(Algorithm.Sha256, w.into_bytes(), signature.copy())
+}
+
+/// 1.19.0's certificate precedes the UUID-bound format used from 1.19.1 onward.
+pub fn certificate_v1(session: ChatSession) -> List<u8> {
+    let body = encode(session.key.der())
+    var pem = "{session.expires_at}-----BEGIN RSA PUBLIC KEY-----\n"
+    var i: usize = 0
+    while i < body.len() {
+        let end = if i + 76 < body.len() { i + 76 } else { body.len() }
+        pem.push_str(body[i..end])
+        pem.push_str("\n")
+        i = end
+    }
+    pem.push_str("-----END RSA PUBLIC KEY-----\n")
+    return pem.to_bytes()
+}

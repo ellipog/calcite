@@ -27,6 +27,8 @@ export interface Publisher {
 	/** The GitHub login the publisher last signed in with. */
 	login?: string;
 	profile: Profile;
+	/** Whether an admin verified them: their releases and media skip review. */
+	verified: boolean;
 }
 
 /** A publisher in the catalogue, with their projects most downloaded first. */
@@ -68,6 +70,7 @@ export function publisherOf(v: unknown): Publisher | null {
 			...(discord ? { discord } : {}),
 			...(HANDLE.test(x) ? { x } : {}),
 		},
+		verified: v.verified === true,
 	};
 }
 
@@ -90,15 +93,14 @@ export function creatorsOf(projects: Project[]): Creator[] {
 	return list.sort((a, b) => b.downloads - a.downloads || a.account.account_id.localeCompare(b.account.account_id));
 }
 
-/** The prototype's avatar for an account: a hue, and the cells of the left half of a 5 by 5
+/** An account's identicon: the inked cells of the left half of a 5 by 5
  *  pattern, mirrored, inside a 7 by 7 square. */
-export function avatarOf(a: Account): { hue: number; cells: [number, number][] } {
+export function avatarOf(a: Account): [number, number][] {
 	return avatarPattern(`${a.provider}:${a.account_id}`);
 }
 
-export function avatarPattern(from: string): { hue: number; cells: [number, number][] } {
+export function avatarPattern(from: string): [number, number][] {
 	let seed = [...from].reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0);
-	const hue = seed % 360;
 	const cells: [number, number][] = [];
 	for (let y = 1; y < 6; y++) {
 		for (let x = 1; x < 4; x++) {
@@ -106,5 +108,5 @@ export function avatarPattern(from: string): { hue: number; cells: [number, numb
 			if (seed % 2) cells.push([x, y]);
 		}
 	}
-	return { hue, cells };
+	return cells;
 }

@@ -9,10 +9,10 @@ import { usePathname } from 'next/navigation';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { stripLocale } from '@/lib/i18n/config';
 import type { StoreDict } from '@/lib/i18n/store-en';
-import { ApiError, pending as loadPending, session as loadSession, signInTo, type ReleaseDetails, type Session } from '@/lib/store/admin';
-import { ADMIN, STORE_BASE } from '@/lib/store/config';
+import { ApiError, pending as loadPending, session as loadSession, type ReleaseDetails, type Session } from '@/lib/store/admin';
+import { ADMIN, STUDIO } from '@/lib/store/config';
 import { useStore } from '../context';
-import { Icon } from '../icons';
+import { Gate, WorkHead, Workspace, WorkNav } from '../workspace';
 
 /** A refusal the page itself found, one line per problem. */
 export class Problems extends Error {
@@ -127,72 +127,42 @@ export function AdminShell({ children }: { children: ReactNode }) {
 		[fail],
 	);
 
-	const tabs: [string, string, ReactNode][] = [
-		[ADMIN, d.admin.reviews, pending && <small>{pending.length}</small>],
-		[`${ADMIN}/webhooks`, d.admin.webhooks, null],
-		[`${ADMIN}/featured`, d.admin.featured, null],
+	const pages: [string, string, number?][] = [
+		[ADMIN, d.admin.reviews, pending?.length],
+		[`${ADMIN}/featured`, d.admin.featured],
+		[`${ADMIN}/verified`, d.admin.verified],
+		[`${ADMIN}/webhooks`, d.admin.webhooks],
+		[`${ADMIN}/mcp`, d.admin.mcp],
 	];
 
+	if (state.kind === 'loading') return <div className="workspace" aria-busy />;
+	if (state.kind === 'out') return <Gate title={d.admin.title} next={href(path || ADMIN)} />;
+	if (state.kind === 'error') return <Gate title={d.admin.title} lines={state.lines} />;
+	if (!admin) return <Gate title={d.admin.title} lines={[d.admin.notAdmin]} />;
 	return (
-		<div className="admin" aria-busy={busy || undefined}>
-			<div className="admin-nav">
-				<Link className="back" href={href(STORE_BASE)}>
-					<Icon name="back" /> {d.meta.title}
-				</Link>
-			</div>
-			<div className="admin-heading">
-				<h1>{d.admin.title}</h1>
-				{admin && (
-					<button
-						type="button"
-						className="link"
-						onClick={() => {
-							setStatus(null);
-							setVersion((v) => v + 1);
-						}}
-					>
-						{d.admin.refresh}
-					</button>
-				)}
-			</div>
-			{state.kind === 'out' && (
-				<div className="connect">
-					<a className="action" href={signInTo(href(path || ADMIN))}>
-						{d.studio.signIn} <Icon name="arrow" />
-					</a>
-				</div>
-			)}
-			{state.kind === 'in' && !state.session.admin && <p className="connect">{d.admin.notAdmin}</p>}
-			{state.kind === 'error' && (
-				<div role="status" className="status">
-					{state.lines.map((l) => (
-						<p key={l}>{l}</p>
-					))}
-				</div>
-			)}
-			{admin && (
-				<>
-					<nav className="tabs" aria-label={d.admin.nav}>
-						{tabs.map(([to, label, extra]) => (
-							<Link key={to} href={href(to)} aria-current={path === to ? 'page' : undefined}>
-								{label} {extra}
-							</Link>
-						))}
-					</nav>
-					<div role="status" className="status" ref={statusRef} data-success={status?.ok || undefined}>
-						{status?.lines.map((l, n) => (
-							<p key={n}>{l}</p>
-						))}
-					</div>
-					<AdminContext.Provider value={{ token: state.session.form_token, version, pending, reloadPending, run, fail, busy }}>{children}</AdminContext.Provider>
-				</>
-			)}
-		</div>
+		<Workspace
+			title={d.admin.title}
+			nav={
+				<WorkNav label={d.admin.nav} pages={pages} current={path}>
+					<Link className="over" href={href(STUDIO)}>{d.studio.title}</Link>
+				</WorkNav>
+			}
+			busy={busy}
+			onRefresh={() => {
+				setStatus(null);
+				setVersion((v) => v + 1);
+			}}
+			outcome={status}
+			outcomeRef={statusRef}
+		>
+			<WorkHead title={pages.find(([to]) => to === path)?.[1] ?? d.admin.title} />
+			<AdminContext.Provider value={{ token: state.session.form_token, version, pending, reloadPending, run, fail, busy }}>{children}</AdminContext.Provider>
+		</Workspace>
 	);
 }
 
-/** A "Required" or "Optional" mark after a field's name. */
+/** Marks a field that can be left empty. Every other field is needed. */
 export function Requirement({ required }: { required: boolean }) {
 	const { d } = useStore();
-	return <small className="requirement">{required ? d.admin.required : d.admin.optional}</small>;
+	return required ? null : <small className="requirement">{d.admin.optional}</small>;
 }

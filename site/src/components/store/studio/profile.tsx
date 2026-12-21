@@ -10,6 +10,7 @@ import { BIO_MAX, NAME_MAX, profileProblems, type Profile as ProfileValue, type 
 import { Problems, Requirement } from '../admin/shell';
 import { Avatar } from '../avatar';
 import { useStore } from '../context';
+import { WorkHead } from '../workspace';
 import { useStudio } from './shell';
 
 export function Profile() {
@@ -48,43 +49,46 @@ export function Profile() {
 	];
 
 	return (
-		<div className="admin-columns">
-			<form onSubmit={submit} noValidate>
-				{field('name', { placeholder: accountName, maxLength: NAME_MAX })}
-				<label>
-					{f.bio} <Requirement required={false} />
-					<small className="count">
-						{[...value.bio].length}/{BIO_MAX}
-					</small>
-					<textarea name="bio" value={value.bio} maxLength={BIO_MAX} aria-invalid={wrong.has('bio') || undefined} onChange={(e) => set('bio', e.target.value)} />
-				</label>
-				{field('website', { type: 'url', placeholder: 'https://' })}
-				<div className="field-pair">
-					{field('discord', { type: 'url', placeholder: 'https://discord.gg/...' })}
-					{field('x', { placeholder: '@handle' })}
-				</div>
-				<div className="form-actions">
-					<button className="action">{s.saveProfile}</button>
-				</div>
-			</form>
-			<section className="profile-card">
-				<Avatar account={account} />
-				<h2>{value.name.trim() || accountName}</h2>
-				{value.name.trim() && <small>{accountName}</small>}
-				{value.bio.trim() && <p>{value.bio.trim()}</p>}
-				<ul>
-					{links.map(([url, host]) =>
-						host ? (
-							<li key={url}>
-								<a className="link" href={url} rel="noopener noreferrer nofollow ugc" target="_blank">
-									{host}
-								</a>
-							</li>
-						) : null,
-					)}
-					{value.x && /^@?[A-Za-z0-9_]{1,15}$/.test(value.x.trim()) && <li>@{value.x.trim().replace(/^@/, '')}</li>}
-				</ul>
-			</section>
-		</div>
+		<>
+			<WorkHead title={s.profile} />
+			<div className="work-columns">
+				<form onSubmit={submit} noValidate>
+					{field('name', { placeholder: accountName, maxLength: NAME_MAX })}
+					<label>
+						{f.bio} <Requirement required={false} />
+						<small className="count">
+							{[...value.bio].length}/{BIO_MAX}
+						</small>
+						<textarea name="bio" value={value.bio} maxLength={BIO_MAX} aria-invalid={wrong.has('bio') || undefined} onChange={(e) => set('bio', e.target.value)} />
+					</label>
+					{field('website', { type: 'url', placeholder: 'https://' })}
+					<div className="field-pair">
+						{field('discord', { type: 'url', placeholder: 'https://discord.gg/...' })}
+						{field('x', { placeholder: '@handle' })}
+					</div>
+					<div className="form-actions">
+						<button className="action">{s.saveProfile}</button>
+					</div>
+				</form>
+				<section className="profile-card">
+					<Avatar account={account} />
+					<h2>{value.name.trim() || accountName}</h2>
+					{value.name.trim() && <small>{accountName}</small>}
+					{value.bio.trim() && <p>{value.bio.trim()}</p>}
+					<ul>
+						{links.map(([url, host]) =>
+							host ? (
+								<li key={url}>
+									<a className="link" href={url} rel="noopener noreferrer nofollow ugc" target="_blank">
+										{host}
+									</a>
+								</li>
+							) : null,
+						)}
+						{value.x && /^@?[A-Za-z0-9_]{1,15}$/.test(value.x.trim()) && <li>@{value.x.trim().replace(/^@/, '')}</li>}
+					</ul>
+				</section>
+			</div>
+		</>
 	);
 }

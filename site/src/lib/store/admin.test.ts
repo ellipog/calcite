@@ -200,7 +200,7 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 	assert.ok(!html.includes('href="javascript:'), html);
 	assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'), html);
 	assert.ok(html.includes('<li>&lt;script&gt;alert(1)&lt;/script&gt;</li>'), html);
-	assert.ok(html.includes('Creator / Jan 1, 1970, 00:00 UTC'), html);
+	assert.ok(html.includes('<span>Creator</span> <span>Jan 1, 1970, 00:00 UTC</span>'), html);
 });
 
 test('a withdrawn release shows how, when, by whom and why, as text', () => {
@@ -236,7 +236,7 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 	assert.ok(gone.includes('<dt>Taken down</dt><dd>Jan 1, 1970, 00:03 UTC</dd>'), gone);
 	assert.ok(gone.includes('<dt>Withdrawn by</dt><dd>@mod-ann</dd>'), gone);
 	assert.ok(render({ revoked_by: { provider: 'github', account_id: '3' } }).includes('<dt>Withdrawn by</dt><dd>Admin</dd>'), 'no login yet');
-	assert.ok(gone.includes('@tea-maker / Jan 1, 1970, 00:00 UTC') && gone.includes('<dt>Decided by</dt><dd>Admin</dd>'), gone);
+	assert.ok(gone.includes('<span>@tea-maker</span> <span>Jan 1, 1970, 00:00 UTC</span>') && gone.includes('<dt>Decided by</dt><dd>Admin</dd>'), gone);
 	assert.ok(render({ decided_by: { provider: 'github', account_id: '2', login: 'mod-bo' } }).includes('<dt>Decided by</dt><dd>@mod-bo</dd>'), 'with a login');
 	assert.ok(!gone.includes('GitHub'), gone);
 	assert.ok(gone.includes('<dt>Reason</dt><dd>&lt;b&gt;Malware&lt;/b&gt;</dd>'), gone);

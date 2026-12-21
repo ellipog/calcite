@@ -1,0 +1,372 @@
+/// Checks CAL-2618: a box at a huge, infinite or NaN height, as a dispenser's `shoot_projectile`
+/// behavior can put a firework rocket at, is swept through without a panic or a hang. Its rows
+/// stay within the world's reach, `swept_rows`, the level's air checks take no rows upside down,
+/// its fluid check finds nothing below the world, and a walk along a line from or to an infinity
+/// or NaN ends, meeting nothing; a rocket above keeps flying and bursts at
+/// its lifetime, and one below is gone, as vanilla's are.
+module test.cal_2618
+
+import nbt.tag.{Tag}
+import rig.registries.{Loaded, load_vanilla}
+import server.chunk_jobs.{ChunkContext, Loaded as ChunkLoaded}
+import server.level.{Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.attributes.{Wearing}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.clip.{ResetFacts, clip_collider, clip_collider_misses, resets_fall}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, WAY_ABOVE_MAX_Y, WAY_BELOW_MIN_Y, swept_rows}
+import world.currents.{FlowFacts, fluids_at}
+import world.entities.{Entities, StackSizes}
+import world.experience_orb.{Follower}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.inside.{intersected}
+import world.level_writer.{UPDATE_ALL}
+import world.living.{LivingFacts, Shown}
+import world.movement.{MovementStates, Mover}
+import world.pos.{ChunkPos}
+import world.thrown.{ThrownItem, rocket_item}
+import world.vibrations.{line_blocks, occlusion_lines}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+const HEIGHTS: [f64; 5] = [1.0e20, f64.INFINITY, -1.0e20, f64.NEG_INFINITY, f64.NAN]
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct NoWear {}
+
+impl StackSizes for NoWear {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
+impl Wearing for NoWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+// Air everywhere, whose air checks take rows only bottom to top and within the world's reach,
+// as the level's do, and whose blocks are read only there.
+struct Upright {}
+
+impl CollisionBlocks for Upright {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = x + z
+        check(y >= WAY_BELOW_MIN_Y and y <= WAY_ABOVE_MAX_Y, "row {y} read")
+        return some(0)
+    }
+
+    fn swept_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        _ = x0 + z0 + x1 + z1
+        check(y0 <= y1, "rows {y0} to {y1} asked")
+        check(y0 >= WAY_BELOW_MIN_Y and y1 <= WAY_ABOVE_MAX_Y, "rows {y0} to {y1} out of reach")
+        return false
+    }
+}
+
+// Air everywhere, every section of it holding a fluid, whose sections are asked of a few rows
+// at most.
+struct Wet {}
+
+impl CollisionBlocks for Wet {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = x + y + z
+        return some(0)
+    }
+
+    fn fluid_sections(self, cx: i32, cz: i32, y0: i32, y1: i32) -> bool {
+        _ = cx + cz
+        check(i64(y1) - i64(y0) < 64, "sections of rows {y0} to {y1} asked")
+        return true
+    }
+}
+
+// Stone everywhere.
+struct Solid {
+    stone: u32
+}
+
+impl CollisionBlocks for Solid {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = x + y + z
+        return some(self.stone)
+    }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("no flat chunk")
+    return made
+}
+
+fn vanilla_facts(loaded: Loaded) -> Facts {
+    let regs = loaded.registries.copy()
+    let blocks = regs.find_builtin(String("minecraft:block")) else panic("no block registry")
+    let fluids = regs.find_builtin(String("minecraft:fluid")) else panic("no fluid registry")
+    return Facts.new(regs.builtin[blocks].copy(), regs.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn make_level(loaded: Loaded, f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    let format = ChunkFormat.new(loaded.registries.copy())!
+    level.open(none, ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }, none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], ChunkLoaded.Generate, []), String("spawn chunk unread"))
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), String("spawn not full"))
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+// A box a quarter wide about 8.5, `y`, 8.5, a rocket's, `y` to a quarter above it.
+fn rocket_box(y: f64) -> Aabb {
+    return Aabb { min_x: 8.375, min_y: y, min_z: 8.375, max_x: 8.625, max_y: y + 0.25, max_z: 8.625 }
+}
+
+// A box 0.6 wide about 8.5, from `y0` to `y1`.
+fn column_box(y0: f64, y1: f64) -> Aabb {
+    return Aabb { min_x: 8.2, min_y: y0, min_z: 8.2, max_x: 8.8, max_y: y1, max_z: 8.8 }
+}
+
+fn same(a: f64, b: f64) -> bool {
+    return a == b or (a.is_nan() and b.is_nan())
+}
+
+// The rows `BlockCollisions` goes through, kept within the world's reach and at least 3 apart.
+fn rows() {
+    check(swept_rows(64.0, 65.8) == (62, 66), String("rows of a box at 64"))
+    check(swept_rows(64.0, 65.0) == (62, 66), String("rows of a box on whole blocks"))
+    check(swept_rows(-64.5, -63.5) == (-66, -63), String("rows of a box at the world's bottom"))
+    check(swept_rows(319.5, 320.5) == (318, 321), String("rows of a box at the world's top"))
+    check(swept_rows(64.25, 64.25) == (63, 65), String("rows of a flat box"))
+    check(swept_rows(f64(WAY_ABOVE_MAX_Y) - 0.5, f64(WAY_ABOVE_MAX_Y) + 0.5) == (WAY_ABOVE_MAX_Y - 2, WAY_ABOVE_MAX_Y), String("rows at the reach's top"))
+    check(swept_rows(40000.0, 40001.0) == (WAY_ABOVE_MAX_Y - 2, WAY_ABOVE_MAX_Y), String("rows past the reach's top"))
+    check(swept_rows(-40001.0, -40000.0) == (WAY_BELOW_MIN_Y, WAY_BELOW_MIN_Y + 2), String("rows past the reach's bottom"))
+    check(swept_rows(1.0e20, 1.0e20) == (WAY_ABOVE_MAX_Y - 2, WAY_ABOVE_MAX_Y), String("rows at 1e20"))
+    check(swept_rows(f64.INFINITY, f64.INFINITY) == (WAY_ABOVE_MAX_Y - 2, WAY_ABOVE_MAX_Y), String("rows at infinity"))
+    check(swept_rows(-1.0e20, -1.0e20) == (WAY_BELOW_MIN_Y, WAY_BELOW_MIN_Y + 2), String("rows at -1e20"))
+    check(swept_rows(f64.NEG_INFINITY, f64.NEG_INFINITY) == (WAY_BELOW_MIN_Y, WAY_BELOW_MIN_Y + 2), String("rows at minus infinity"))
+    // NaN floors to 0, as `(int)` casts it.
+    check(swept_rows(f64.NAN, f64.NAN) == (-1, 1), String("rows at NaN"))
+    // A box from the world's bottom to past an `int`: every row of the world.
+    check(swept_rows(-64.0, 1.0e20) == (-66, WAY_ABOVE_MAX_Y), String("rows of a tall box"))
+    println("ok rows")
+}
+
+// Each of `BlockCollisions`' sweeps, the movement's and the spawn checks', at each height asks
+// the level's air checks for rows bottom to top within reach, reads blocks only there, and meets
+// nothing.
+fn sweeps_upright(f: Facts) {
+    let m = MovementStates.new(f)
+    let c = CollisionStates.new()
+    let blocks = Upright {}
+    for y in HEIGHTS {
+        let b = rocket_box(y)
+        check(m.colliders(f, blocks, b, Mover.empty()).boxes.is_empty(), "colliders at {y}")
+        check(not m.has_collider(f, blocks, b, Mover.empty()), "a collider at {y}")
+        check(m.supporting_at(f, blocks, b, 8.5, y, 8.5, Mover.empty()) == none, "support at {y}")
+        let area = Aabb { min_x: b.min_x, min_y: b.min_y - 0.5, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y, max_z: b.max_z }
+        let (mx, my, mz) = m.collide_move_direct(f, blocks, b, area, 0.0, -0.5, 0.0, Mover.empty())
+        check(mx == 0.0 and same(my, -0.5) and mz == 0.0, "moved {mx} {my} {mz} at {y}")
+        check(c.no_collision(blocks, b), "a block met at {y}")
+        check(c.no_collision_without_fluids(f, blocks, b, List<bool>()), "a block met without fluids at {y}")
+    }
+    println("ok sweeps upright")
+}
+
+// The fluid check of a box below an `int`'s reach asks a few rows' sections, not every one's, and
+// finds nothing; above it and at NaN it finds nothing either.
+fn fluids_below(f: Facts) {
+    let w = FlowFacts.new(f)
+    for y in HEIGHTS {
+        let found = fluids_at(f, w, Wet {}, rocket_box(y), false)
+        check(not found.any and found.water == 0.0 and found.lava == 0.0, "fluids at {y}")
+    }
+    println("ok fluids below")
+}
+
+// Lines from or to an infinity or NaN through stone everywhere, crossing a block's edge across, as
+// a move or a look from such a height makes: each walk along one ends, and meets nothing on its
+// way, where vanilla's steps along it go on forever; a finite line still meets the stone.
+fn lines_unbounded(f: Facts) {
+    let m = MovementStates.new(f)
+    let blocks = Solid { stone: f.default_state(f.named_block(String("stone"))!) }
+    let reset = ResetFacts.new(f)
+    for y in [f64.INFINITY, f64.NEG_INFINITY, f64.NAN] {
+        let from = (8.2, y, 8.5)
+        let to = (7.7, y, 8.45)
+        check(clip_collider(f, m, blocks, Mover.empty(), from, to).missed, "a clip at {y} met a block")
+        check(clip_collider_misses(f, m, blocks, Mover.empty(), from, to), "a collider clip at {y} met a block")
+        check(not resets_fall(f, reset, blocks, false, false, from, to), "a fall at {y} reset")
+        let target = Aabb { min_x: 7.575, min_y: y, min_z: 8.325, max_x: 7.825, max_y: y + 0.25, max_z: 8.575 }
+        let walked = intersected(from, to, target)
+        check(not walked.met.is_empty(), "nothing met on a walk at {y}")
+        for met in walked.met {
+            check(met.step <= 1, "a walk at {y} stepped to {met.step}")
+        }
+    }
+    let from = (8.2, 64.5, 8.5)
+    let to = (7.7, 64.5, 8.45)
+    check(not clip_collider(f, m, blocks, Mover.empty(), from, to).missed, "a finite clip met nothing")
+    check(not clip_collider_misses(f, m, blocks, Mover.empty(), from, to), "a finite collider clip met nothing")
+    println("ok lines unbounded")
+}
+
+// The lines a vibration's occlusion check goes along from a source at an infinity or NaN start
+// at the middle of its block as vanilla's `Mth.floor` puts it, an `int`'s, row 0's for NaN, so
+// the walk along one from NaN, which a listener near row 0 hears, ends.
+fn vibration_lines() {
+    for (y, row) in [(f64.NAN, 0.5), (f64.INFINITY, 2147483647.5), (f64.NEG_INFINITY, -2147483647.5)] {
+        for (from, _) in occlusion_lines((8.5, y, 8.5), (7.5, 0.5, 8.5)) {
+            let (_, fy, _) = from
+            check((fy - row).abs() < 1.0e-4, "a vibration line from {y} starts at {fy}")
+        }
+    }
+    for (from, to) in occlusion_lines((8.5, f64.NAN, 8.5), (7.5, 0.5, 8.5)) {
+        let went = line_blocks(from, to).len()
+        check(went <= 4, "a vibration line from NaN went through {went} blocks")
+    }
+    println("ok vibration lines")
+}
+
+// The level's air checks of rows upside down, as a wrapped sweep would ask, are no answer, not a
+// panic, nor air.
+fn level_rows_upside_down(level: Level) {
+    check(not level.swept_air(8, i32.MAX - 1, 8, 9, i32.MIN, 9), String("air of wrapped rows above"))
+    check(not level.swept_air(7, i32.MAX, 7, 9, i32.MIN + 1, 9), String("air of wrapped rows below"))
+    check(not level.read_plain(8, i32.MAX - 1, 8, 9, i32.MIN, 9, List<bool>()), String("plain wrapped rows"))
+    check(not level.read_plain(8, 100, 8, 9, 99, 9, List<bool>()), String("plain rows upside down"))
+    check(not level.read_air(8, 100, 8, 9, 99, 9), String("air of rows upside down"))
+}
+
+// Blocks at the world's bottom and top row are still met, by boxes that reach past the world.
+fn world_edges(f: Facts, level: Level) {
+    let m = MovementStates.new(f)
+    let c = CollisionStates.new()
+    for (row, below, above) in [(-64, -64.5, -63.5), (319, 319.5, 320.5)] {
+        let b = column_box(below, above)
+        check(m.has_collider(f, level, b, Mover.empty()), "no collider at row {row}")
+        let found = m.colliders(f, level, b, Mover.empty())
+        check(found.at.contains((8, row, 8)), "row {row} not among the colliders")
+        check(m.supporting_at(f, level, b, 8.5, below, 8.5, Mover.empty()) == some((8, row, 8)), "not supported by row {row}")
+        check(not c.no_collision(level, b), "row {row} not met")
+    }
+    // Falling onto the top row's block stops on it; above it, nothing is met.
+    let fall = column_box(321.0, 322.0)
+    let area = column_box(319.5, 322.0)
+    let (_, my, _) = m.collide_move_direct(f, level, fall, area, 0.0, -1.5, 0.0, Mover.empty())
+    check(my == -1.0, "fell {my} onto the top row")
+    check(not m.has_collider(f, level, column_box(320.0, 321.0), Mover.empty()), String("a collider above the top"))
+    check(c.no_collision(level, column_box(320.0, 321.0)), String("a block met above the top"))
+    println("ok world edges")
+}
+
+struct Flight {
+    kept: bool
+    at: (f64, f64, f64)?
+    bursts: List<(f64, f64, f64)>
+}
+
+// A rocket shot up from x, y, z, as a dispenser shoots one, ticked `ticks` times in `level`:
+// whether it's still there after, where, and where it burst.
+fn fly(f: Facts, level: mut Level, x: f64, y: f64, z: f64, ticks: i32) -> Flight {
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    var store = Entities.new()
+    var r = ThrownItem.rocket_made(7, 155i64, x, y, z, none, rocket_item(), 1, 0)
+    r.at_angle = true
+    r.shoot(0.0, 1.0, 0.0, 1.1f32, 6.0f32)
+    store.add_thrown(r)
+    var sounds = List<EntitySound>()
+    var bursts = List<(f64, f64, f64)>()
+    for _ in 0..ticks {
+        store.begin_tick()
+        while store.tick_next_live(u64.MAX, f, m, t, lf, NoWear {}, mut level, -64, false, List<Follower>(), mut sounds, none) {}
+        store.end_tick()
+        for s in store.take_shown() {
+            match s {
+                Shown.Burst(b) => bursts.push(b.at),
+                _ => {},
+            }
+        }
+    }
+    return Flight { kept: store.is_thrown(7), at: store.place(7), bursts: bursts }
+}
+
+// Rockets at each height: above the world and at NaN they fly on where they are and burst at
+// their lifetime, 20 to 31 ticks; below it they're gone at once, unburst.
+fn rockets(f: Facts, level: mut Level, what: str) {
+    for y in HEIGHTS {
+        let first = fly(f, mut level, 8.5, y, 8.5, 3)
+        let gone = y < 0.0
+        check(first.kept != gone, "{what} rocket at {y} kept {first.kept}")
+        check(first.bursts.is_empty(), "{what} rocket at {y} burst early")
+        if gone {
+            continue
+        }
+        let (_, ay, _) = first.at!
+        check(same(ay, y), "{what} rocket at {y} moved to {ay}")
+        let whole = fly(f, mut level, 8.5, y, 8.5, 40)
+        check(not whole.kept, "{what} rocket at {y} outlived its lifetime")
+        check(whole.bursts.len() == 1, "{what} rocket at {y} burst {whole.bursts.len()} times")
+        let (_, by, _) = whole.bursts[0]
+        check(same(by, y), "{what} rocket at {y} burst at {by}")
+    }
+    println("ok {what} rockets")
+}
+
+pub fn main() {
+    rows()
+    let loaded = load_vanilla()!
+    let f = vanilla_facts(loaded)
+    sweeps_upright(f)
+    fluids_below(f)
+    lines_unbounded(f)
+    vibration_lines()
+    var level = make_level(loaded, f)
+    level_rows_upside_down(level)
+    rockets(f, mut level, "flat")
+    // The chunk under them made its own, with blocks at its bottom and top rows, water in it, and
+    // a floor at 0, where a line of NaN height reads, under where they drift.
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let water = f.default_state(f.named_block(String("water"))!)
+    check(level.set_block(8, -64, 8, stone, UPDATE_ALL), String("no stone at the bottom"))
+    check(level.set_block(8, 319, 8, stone, UPDATE_ALL), String("no stone at the top"))
+    check(level.set_block(8, -50, 8, water, UPDATE_ALL), String("no water"))
+    for x in 4..=10 {
+        for z in 3..=10 {
+            check(level.set_block(x, 0, z, stone, UPDATE_ALL), "no floor at {x}, {z}")
+        }
+    }
+    level_rows_upside_down(level)
+    world_edges(f, level)
+    rockets(f, mut level, "wet")
+    println("ok")
+}

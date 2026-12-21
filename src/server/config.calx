@@ -58,7 +58,7 @@ pub struct CalciteConfig {
     /// file, a pipe or a hosting panel's console it's the plain log. Any other value is `off`.
     pub console_dashboard: String
     /// `language`, default `auto`: language for Calcite's commands, in-game messages, and
-    /// Calcite-styled console UI (`auto`, `en`, `zh`, `ja`, `es`, `pt`, `nb`, or a standard locale tag
+    /// Calcite-styled console UI (`auto`, `en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`, or a standard locale tag
     /// such as `zh-CN` or `pt-BR`). `auto` follows each player's Minecraft client language in game
     /// and the terminal's system locale on interactive consoles (falling back to English).
     pub language: String
@@ -242,12 +242,16 @@ pub struct CalciteConfig {
     /// `trusted-source-plugins`: IDs trusted for --safe-only source builds, not prebuilt libraries.
     pub trusted_source_plugins: String
     /// `trusted-plugins`, default empty: plugin IDs, separated by commas, trusted to load prebuilt
-    /// native libraries, loose or bundled. They're built from source with
-    /// `--allow-unsafe` and granted every requested capability except `session_op`,
-    /// `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` and `protect_mining`.
-    /// Grant those explicitly in `plugins/capabilities.toml` (D15, CAL-1563).
+    /// native libraries (loose or bundled) in strict mode and to build from source with
+    /// `--allow-unsafe`. In strict mode (`require-trusted-plugins=true`) they are also granted
+    /// every requested capability except `session_op`, `action_audit`, `udp_listen`,
+    /// `mine_from_origin`, `mine_as_player` and `protect_mining`; grant those explicitly in
+    /// `plugins/capabilities.toml` (D15, CAL-1563, CAL-2621).
     pub trusted_plugins: String
-    /// `require-trusted-plugins`, default false: refuse unlisted prebuilt native libraries.
+    /// `require-trusted-plugins`, default false: strict mode. When true, refuse unlisted prebuilt
+    /// native libraries and require explicit capability grants in `plugins/capabilities.toml` for
+    /// elevated capabilities. When false, plugins dropped in `plugins/` get the capabilities
+    /// declared in `plugin.toml` unless listed in `deny` (CAL-2473, CAL-2621).
     pub require_trusted_plugins: bool
     /// `wasm-plugins`, default empty: plugin IDs, separated by commas, that run their bundle's
     /// `plugin.wasm` even where it has a native library for this system or isn't in
@@ -263,6 +267,12 @@ pub struct CalciteConfig {
     /// `plugin-tick-budget-ms`, default 10: the milliseconds a plugin's calls may take in one tick,
     /// from 1 to 1000. `plugins/capabilities.toml` can give a plugin its own (CAL-1563).
     pub plugin_tick_budget_ms: i32
+    /// `plugin-terrain-tickets`, default 16: the pending and active terrain tickets shared across
+    /// all plugins, at least 1.
+    pub plugin_terrain_tickets: i32
+    /// `plugin-terrain-ready-ticks`, default 100: the ticks to keep a terrain ticket once its
+    /// chunk is full, at least 1.
+    pub plugin_terrain_ready_ticks: i32
     /// `plugin-worldgen-budget-ms`, default 500: the milliseconds a plugin's call for one chunk
     /// stage may take, from 1 to 60000 (CAL-1563).
     pub plugin_worldgen_budget_ms: i32
@@ -436,7 +446,7 @@ fn auto_update_when(p: Properties) -> String {
     return if when == "empty" { when } else { String("anytime") }
 }
 
-// `language`: `auto` or a normalized locale code (`en`, `zh`, `ja`, `es`, `pt`, `nb`).
+// `language`: `auto` or a normalized locale code (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`).
 fn language_setting(p: Properties) -> String {
     return normalize_setting(string(p, "language", "auto"))
 }
@@ -444,6 +454,11 @@ fn language_setting(p: Properties) -> String {
 // `n`, at least `least` and at most `most`.
 fn within(n: i32, least: i32, most: i32) -> i32 {
     return if n < least { least } else if n > most { most } else { n }
+}
+
+// `n`, at least `least`.
+fn at_least(n: i32, least: i32) -> i32 {
+    return if n < least { least } else { n }
 }
 
 impl CalciteConfig {
@@ -517,6 +532,8 @@ impl CalciteConfig {
             plugin_resource_pack_bind: string(p, "plugin-resource-pack-bind", ""),
             plugin_resource_pack_url: string(p, "plugin-resource-pack-url", ""),
             plugin_tick_budget_ms: within(int(p, "plugin-tick-budget-ms", 10), 1, 1000),
+            plugin_terrain_tickets: at_least(int(p, "plugin-terrain-tickets", 16), 1),
+            plugin_terrain_ready_ticks: at_least(int(p, "plugin-terrain-ready-ticks", 100), 1),
             plugin_worldgen_budget_ms: within(int(p, "plugin-worldgen-budget-ms", 500), 1, 60000),
             plugin_heap_mb: within(int(p, "plugin-heap-mb", 256), 1, 1024),
             plugin_fault_limit: within(int(p, "plugin-fault-limit", 5), 1, 1000),
@@ -630,7 +647,7 @@ pub fn default_text() -> String {
     out.push_str("# server is doing: TPS, MSPT, players, RAM, CPU, chunks and uptime. Commands are typed\n")
     out.push_str("# beside it. It's drawn only on a terminal, never in a file, a pipe or a hosting panel.\n")
     out.push_str("console-dashboard=off\n")
-    out.push_str("# language: auto, en, zh, ja, es, pt, or nb (standard tags like zh-CN and pt-BR also work).\n")
+    out.push_str("# language: auto, en, zh, ja, es, pt, nb, or sv (standard tags like zh-CN and pt-BR also work).\n")
     out.push_str("# auto follows each player's Minecraft client language in game and the terminal's system\n")
     out.push_str("# locale on interactive consoles. logs/latest.log always stays in vanilla's format.\n")
     out.push_str("language=auto\n")
@@ -764,12 +781,14 @@ pub fn default_text() -> String {
     out.push_str("# No extra host capabilities or prebuilt libraries. Code can still write files or exit the server.\n")
     out.push_str("trusted-source-plugins=\n")
     out.push_str("# trusted-plugins: comma-separated plugin IDs allowed to load prebuilt native libraries (loose\n")
-    out.push_str("# or bundled) or build with --allow-unsafe. They get every requested capability except\n")
-    out.push_str("# session_op, action_audit, udp_listen, mine_from_origin, mine_as_player and protect_mining.\n")
-    out.push_str("# Grant those explicitly in plugins/capabilities.toml.\n")
+    out.push_str("# or bundled) in strict mode or build with --allow-unsafe. In strict mode they also get every\n")
+    out.push_str("# requested capability except session_op, action_audit, udp_listen, mine_from_origin,\n")
+    out.push_str("# mine_as_player and protect_mining (grant those explicitly in plugins/capabilities.toml).\n")
     out.push_str("trusted-plugins=\n")
-    out.push_str("# require-trusted-plugins: refuse unlisted prebuilt native libraries when true. Otherwise\n")
-    out.push_str("# unlisted plugins prefer WASM when bundled, or load native code without a sandbox.\n")
+    out.push_str("# require-trusted-plugins: strict mode. When true, refuse unlisted prebuilt native libraries\n")
+    out.push_str("# and require explicit grants in plugins/capabilities.toml for elevated capabilities. When\n")
+    out.push_str("# false, plugins get the capabilities declared in plugin.toml (unless denied) and unlisted\n")
+    out.push_str("# plugins prefer WASM when bundled, or load native code without a sandbox.\n")
     out.push_str("require-trusted-plugins=false\n")
     out.push_str("# wasm-plugins: comma-separated plugin IDs that run their bundle's plugin.wasm, even where it\n")
     out.push_str("# has a native build or isn't in trusted-plugins. A plugin named here without one isn't loaded.\n")
@@ -784,6 +803,10 @@ pub fn default_text() -> String {
     out.push_str("plugin-resource-pack-url=\n")
     out.push_str("# plugin-tick-budget-ms: the milliseconds a plugin's calls may take in one tick, from 1 to 1000.\n")
     out.push_str("plugin-tick-budget-ms=10\n")
+    out.push_str("# plugin-terrain-tickets: pending and active terrain tickets across all plugins, at least 1.\n")
+    out.push_str("plugin-terrain-tickets=16\n")
+    out.push_str("# plugin-terrain-ready-ticks: ticks to retain a full chunk, at least 1.\n")
+    out.push_str("plugin-terrain-ready-ticks=100\n")
     out.push_str("# plugin-worldgen-budget-ms: the milliseconds a plugin may take for one chunk stage, from 1 to 60000.\n")
     out.push_str("plugin-worldgen-budget-ms=500\n")
     out.push_str("# plugin-heap-mb: the MiB of memory each plugin may hold, from 1 to 1024.\n")
@@ -875,7 +898,7 @@ fn plugin_reload_registry_policy() {
     let invalid = CalciteConfig.from(Properties.parse("plugin-reload-registry-policy=other")!)
     let english = invalid.problem()!
     assert(english.contains("refuse") and english.contains("reconfigure"))
-    for loc in [Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt, Locale.Nb] {
+    for loc in [Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt, Locale.Nb, Locale.Sv] {
         let message = invalid.problem_in(loc)!
         assert(message != english and message.contains("refuse") and message.contains("reconfigure"))
     }
@@ -920,6 +943,7 @@ fn anti_xray_settings_text() {
     assert(c.anti_xray_line(Locale.En) == s.summary())
     assert(c.anti_xray_line(Locale.Pt) == "Anti-xray: ligado, com minérios falsos (veins) e linha de visão; blocos extras: vault, trial_spawner")
     assert(c.anti_xray_line(Locale.Nb) == "Anti-xray: på, med falsk malm (veins) og fri sikt. Ekstra blokker: vault, trial_spawner")
+    assert(c.anti_xray_line(Locale.Sv) == "Anti-xray: på, med falsk malm (veins) och fri sikt. Extra block: vault, trial_spawner")
     assert(c.anti_xray_line(Locale.Zh) == "反矿透：已开启，含假矿石（veins）和视线检测；额外方块：vault, trial_spawner")
     // veins, full, and anything else off, with a warning.
     let veins = CalciteConfig.from(Properties.parse("hide-ores=true\nhide-ores-decoys=veins\n")!)

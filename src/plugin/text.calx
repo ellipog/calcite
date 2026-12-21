@@ -1,14 +1,14 @@
 /// Plugins' text (CAL-1564): the markup `text_parse` reads into a text component, such as
-/// `<green>Home <white>{name}</white> set.`, the plain text `text_plain` gives back, and the masks
-/// a plugin hides parts of a signed chat message with, which go with vanilla's filter mask so a
-/// signed message stays signed (D45).
+/// `<green>Home <white>{name}</white> set.`, and the masks a plugin hides parts of a signed chat
+/// message with, which go with vanilla's filter mask so a signed message stays signed (D45).
 ///
 /// Markup tags: the 16 colour names and `#rrggbb`; `bold` (`b`), `italic` (`i`), `underlined`
 /// (`u`), `strikethrough` (`st`) and `obfuscated` (`obf`); `reset`, which ends every tag; and a
 /// closing `</tag>` for each. `\<` is a `<` that starts no tag, and a tag it doesn't know is text.
 module plugin.text
 
-import chat.component.{Argument, Component, Contents, Style, TextColor}
+import chat.component.{Component, Style, TextColor}
+import chat.language.{Language}
 import nbt.path.{too_deep}
 import nbt.snbt.{from_units, units_of}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
@@ -178,7 +178,7 @@ pub fn component_bytes(c: Component) -> List<u8> {
         // A string past 65,535 bytes: the component written as its plain text, cut short.
         err(_) => {
             out.clear()
-            var cut = plain(c)
+            var cut = c.get_string(Language.empty())
             if cut.len() > 32767 {
                 var end: usize = 32767
                 while end > 0 and (cut.byte_at(end) & 0xc0) == 0x80 {
@@ -241,36 +241,6 @@ pub fn checked_wire(text: List<u8>, codecs: Shared<ItemCodecs>?, failure: bool =
     return (reader.into_bytes(), bytes)
 }
 
-/// The text a component shows, without its styles: its own text, then its siblings', a
-/// translation by its key and arguments.
-pub fn plain(c: Component) -> String {
-    var out = String()
-    plain_into(c, mut out)
-    return out
-}
-
-fn plain_into(c: Component, out: mut String) {
-    match c.contents {
-        Contents.Text(t) => out.push_str(t),
-        Contents.Translatable(t) => {
-            out.push_str(t.key)
-            for a in t.args {
-                match a {
-                    Argument.Text(inner) => {
-                        out.push(' ')
-                        plain_into(inner, mut out)
-                    },
-                    _ => {},
-                }
-            }
-        },
-        _ => {},
-    }
-    for e in c.extra {
-        plain_into(e, mut out)
-    }
-}
-
 /// The mask hiding the UTF-16 units of `message` in each `[start, end)` of `ranges`, as a plugin's
 /// chat handler hides parts of a signed message: none hidden for no ranges, all for every unit.
 pub fn mask_ranges(message: String, ranges: List<(i32, i32)>) -> FilterMask {
@@ -299,50 +269,88 @@ pub fn mask_ranges(message: String, ranges: List<(i32, i32)>) -> FilterMask {
 
 /// The mask hiding each of `words` wherever it is in `message`, without regard to case.
 pub fn mask_words(message: String, words: List<String>) -> FilterMask {
-    // Lowercase the whole message, as Java's toLowerCase(Locale.ROOT) does, so a capital sigma
-    // ending a word becomes ς. Each lowered unit keeps the range of the rune it came from: a rune
-    // can expand when lowercased (U+0130 becomes i and a combining dot), shifting later offsets.
-    // Context only picks σ or ς, one unit each, so a rune lowers to as many units alone as in
-    // place.
-    let whole = units_of(message.to_lower_root())
-    var each = List<char>()
-    var starts = List<usize>()
-    var ends = List<usize>()
-    var at: usize = 0
-    for r in message.runes() {
-        var one = String()
-        one.push(r)
-        let orig = units_of(one)
-        let lowered = units_of(one.to_lower_root())
-        for u in lowered {
-            each.push(u)
-            starts.push(at)
-            ends.push(at + orig.len())
-        }
-        at += orig.len()
-    }
-    // Should the counts ever differ, the rune-by-rune units still line up with the ranges.
-    let units = if whole.len() == each.len() { whole } else { each }
+    // Fold each UTF-16 unit as Java's equalsIgnoreCase compares, one key per original unit, so
+    // matches keep the message's offsets and a match hides the same number of units.
+    let folded = fold_text(message)
     var ranges = List<(i32, i32)>()
     for w in words {
-        let wu = units_of(w.to_lower_root())
-        if wu.is_empty() or wu.len() > units.len() {
+        let wu = fold_text(w)
+        if wu.is_empty() or wu.len() > folded.len() {
             continue
         }
-        for start in 0..units.len() - wu.len() + 1 {
+        for start in 0..folded.len() - wu.len() + 1 {
             var same = true
             for k in 0..wu.len() {
-                if units[start + k] != wu[k] {
+                if folded[start + k] != wu[k] {
                     same = false
                     break
                 }
             }
             if same {
-                ranges.push((i32.wrap(starts[start]), i32.wrap(ends[start + wu.len() - 1])))
+                ranges.push((i32.wrap(start), i32.wrap(start + wu.len())))
             }
         }
     }
     return mask_ranges(message, ranges)
+}
+
+// Each UTF-16 unit of `s` folded as Java's equalsIgnoreCase compares: a BMP unit through its
+// upper case and the lower case of that, and a rune outside the BMP through its lower case.
+fn fold_text(s: String) -> List<u32> {
+    var out = List<u32>()
+    for r in s.runes() {
+        var one = String()
+        one.push(r)
+        let orig = units_of(one)
+        if orig.len() == 1 {
+            out.push(fold_unit(orig[0]))
+        } else {
+            let lower = units_of(one.to_lower_root())
+            if lower.len() == 2 {
+                out.push(u32(lower[0]))
+                out.push(u32(lower[1]))
+            } else {
+                for u in orig {
+                    out.push(u32(u))
+                }
+            }
+        }
+    }
+    return out
+}
+
+// A BMP UTF-16 unit folded as Java's equalsIgnoreCase matches: its upper case, then the lower
+// case of that, one unit where both are one. A unit whose upper or lower case expands takes the
+// one case mapping Java keeps, or stays itself as ß does, since equalsIgnoreCase compares one unit
+// at a time.
+fn fold_unit(u: char) -> u32 {
+    let v = u32(u)
+    if v < 0x80 {
+        return if v >= 0x41 and v <= 0x5A { v + 32 } else { v }
+    }
+    if v >= 0xD800 and v <= 0xDFFF {
+        return v
+    }
+    var one_units = List<char>()
+    one_units.push(u)
+    let one = from_units(one_units, 0, 1)
+    let upper = units_of(one.to_upper_root())
+    if upper.len() == 1 {
+        let up = from_units(upper, 0, 1)
+        let lower = units_of(up.to_lower_root())
+        if lower.len() == 1 {
+            return u32(lower[0])
+        }
+        if v == 0x130 {
+            return 0x69
+        }
+        return v
+    }
+    let lower = units_of(one.to_lower_root())
+    if lower.len() == 1 {
+        return u32(lower[0])
+    }
+    return v
 }
 
 /// `a` and `b` together: what either hides, as vanilla's filter's mask and a plugin's are put

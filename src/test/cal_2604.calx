@@ -1,0 +1,984 @@
+module test.cal_2604
+
+// CAL-2604: with light split over threads by 16 by 16 tiles, as more chunk workers split it, a
+// chunk on one thread whose light changes as that thread lights its copy of a chunk on another is
+// marked unsaved before that chunk's lit is handed on, as on one thread, so the level can't let it
+// go unsaved first. The router held the lit till each thread with a copy lit it, but not in every
+// order: the chunk came after its neighbour was made full; a chunk about the copy went from the
+// thread, or the chunk itself, before the copy was lit there; the copy a thread kept of a chunk
+// that went was let go; or the thread lost its engine and was copied its chunks again.
+//
+// CAL-2646: a thread kept its copy of a chunk that went while a chunk of its own about it was
+// unlit, so it lit a chunk about the one that went while another thread with a copy of it didn't,
+// and one thread doesn't, and the chunks that thread had were never marked for its light. Each
+// thread with a copy lets it go as the chunk goes, and lights its chunks ready to be lit about it
+// first, as it does its copies.
+//
+// Here CAL-2592's 3 by 3 saved lit is read again beside the glowstone, split 2, 3 and 4 ways, with
+// the thread of the 3 by 3's east middle held while the glowstone's chunk is lit on its own, in each
+// of those orders. The chunks the glowstone's light reached are marked unsaved as on one thread,
+// and before its lit is handed on, which comes after the east middle's thread lit its copy. A
+// thread that lost its engine and can't light its copy again isn't waited on for it. Once every
+// chunk has gone, the router holds nothing for any.
+
+import protocol.play.{LightData}
+import registry.builtin.{builtin_entries}
+import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightRouter, LightService, LightSetup, SavedLight, ShardDone, light_halo_shards, light_shard_of}
+import std.fs.{remove_dir, remove_file}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.light.{SkySources}
+import world.pos.{ChunkPos}
+
+const MIN_SECTION: i32 = -4
+const SECTIONS: i32 = 24
+// Light keeps a column's sections from the one below the world to the one above.
+const LAYERS: i32 = SECTIONS + 2
+// The 3 by 3 saved lit is about `WEST`, 0; the glowstone's chunk is `GLOW`, 0, east of its east
+// middle, on another tile.
+const WEST: i32 = -2
+const GLOW: i32 = 0
+// The glowstone's height and z: on the flat world's grass, halfway along the chunk's edge.
+const GLOW_Y: i32 = -60
+const GLOW_Z: i32 = 8
+// A chunk well inside the east middle's tile, and one well inside the glowstone's chunk's, whose
+// lighting panics where a test has it.
+const PANIC_X: i32 = -8
+const GLOW_PANIC_X: i32 = 8
+const PANIC_Z: i32 = 8
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn table() -> BlockStates {
+    return BlockStates.new([1], [1], 1)
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, table())
+    let chunk = world.take_chunk() else panic("the flat world has no chunk")
+    return chunk
+}
+
+fn key(x: i32, z: i32) -> i64 {
+    return ChunkPos { x: x, z: z }.pack()
+}
+
+fn named(k: i64) -> String {
+    let x = i32.wrap(k)
+    let z = i32.wrap(k >> 32)
+    return "{x}, {z}"
+}
+
+// The keys of the 3 by 3 about `cx`, 0.
+fn middle_at(cx: i32) -> List<i64> {
+    var out = List<i64>()
+    for x in cx - 1..cx + 2 {
+        for z in -1..2 {
+            out.push(key(x, z))
+        }
+    }
+    return out
+}
+
+// Whether bit `i` of a `BitSet`'s bytes is set.
+fn mask_has(bits: List<u8>, i: i32) -> bool {
+    let byte = usize.wrap(i >> 3)
+    return byte < bits.len() and (i32(bits[byte]) >> (i & 7)) & 1 != 0
+}
+
+// A chunk's light as its save holds it, and as the level hands it to light as it reads it: each
+// section's layer from the one below the world, `none` where it's empty or there's none.
+struct Saved {
+    sky: List<List<u8>?>
+    block: List<List<u8>?>
+}
+
+fn saved_of(data: LightData) -> Saved {
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    var s = 0usize
+    var b = 0usize
+    for i in 0..LAYERS {
+        if mask_has(data.sky_mask, i) {
+            check(s < data.sky.len(), "the sky's mask has more layers than it gives")
+            sky.push(some(data.sky[s].data.copy()))
+            s += 1
+        } else {
+            sky.push(none)
+        }
+        if mask_has(data.block_mask, i) {
+            check(b < data.block.len(), "the blocks' mask has more layers than it gives")
+            block.push(some(data.block[b].data.copy()))
+            b += 1
+        } else {
+            block.push(none)
+        }
+    }
+    return Saved { sky: sky, block: block }
+}
+
+// What one thread's light marked unsaved and lit, and the light it gave to save chunks with.
+struct Marks {
+    unsaved: List<i64> = List<i64>()
+    lit: List<i64> = List<i64>()
+    saves: List<Saved> = List<Saved>()
+}
+
+// The light of each save in `saves` that has its light, in turn, to `out`.
+fn add_saves(out: mut List<Saved>, saves: List<SavedLight>) {
+    for s in saves {
+        if let data = s.light.copy() {
+            out.push(saved_of(data))
+        }
+    }
+}
+
+// Steps light with what's asked, then until it has nothing more to do.
+fn settle(service: mut LightService, asks: mut Deque<LightAsk>, marks: mut Marks) {
+    for _ in 0..100 {
+        let n = asks.len()
+        let d = service.step(mut asks, n) else return
+        for k in d.unsaved {
+            marks.unsaved.push(k)
+        }
+        for k in d.lit {
+            marks.lit.push(k)
+        }
+        add_saves(mut marks.saves, d.saves)
+    }
+    panic("light didn't settle in 100 steps")
+}
+
+// The light of each chunk of `order`, as light gives it to save it with, lit.
+fn saves_of(service: mut LightService, order: List<i64>) -> Map<i64, Saved> {
+    var asks = Deque<LightAsk>()
+    for k in order {
+        asks.push_last(LightAsk.Save(k))
+    }
+    let n = asks.len()
+    let d = service.step(mut asks, n) else panic("a step with saves did nothing")
+    check(d.saves.len() == order.len(), "{d.saves.len()} saves given, want {order.len()}")
+    var out = Map<i64, Saved>()
+    for i in 0..order.len() {
+        let s = d.saves[i].copy()
+        check(s.on, "{named(order[i])} was saved with its light off")
+        let data = s.light else panic("{named(order[i])} was saved without its light")
+        out.insert(order[i], saved_of(data))
+    }
+    return out
+}
+
+// A new world's 5 by 5 of flat chunks about `cx`, 0, all made full: the middle 3 by 3, whose 3 by
+// 3 around each is there, is lit, and saved.
+fn made_at(cx: i32) -> Map<i64, Saved> {
+    var service = LightService.new(MIN_SECTION, SECTIONS, true, flat_chunk())
+    var asks = Deque<LightAsk>()
+    for x in cx - 2..cx + 3 {
+        for z in -2..3 {
+            asks.push_last(LightAsk.Came { k: key(x, z), body: LightBody.Flat, sky: [], block: [], lighted: false })
+            asks.push_last(LightAsk.Full { k: key(x, z), full: true })
+        }
+    }
+    var marks = Marks {}
+    settle(mut service, mut asks, mut marks)
+    check(marks.lit.len() == 9, "{marks.lit.len()} chunks lit making the world, want 9")
+    return saves_of(mut service, middle_at(cx))
+}
+
+fn block_state(name: str) -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no block {name}")
+}
+
+// The flat chunk with glowstone at its west and east edges, as a chunk whose blocks were changed
+// and that wasn't saved lit.
+fn glowing() -> LightBody {
+    let flat = flat_chunk()
+    var chunk = flat.chunk.copy()
+    let glowstone = block_state("glowstone")
+    _ = chunk.set_block(table(), 0, GLOW_Y, GLOW_Z, glowstone)
+    _ = chunk.set_block(table(), 15, GLOW_Y, GLOW_Z, glowstone)
+    var sources = SkySources.new(MIN_SECTION * 16)
+    sources.fill_from(chunk, flat.states)
+    return LightBody.Saved(chunk.without_packed().into_shared(), sources)
+}
+
+fn glow_key() -> i64 {
+    return key(GLOW, 0)
+}
+
+// The 3 by 3's east middle, whose light the glowstone's reaches, on a thread of its own.
+fn east() -> i64 {
+    return key(WEST + 1, 0)
+}
+
+// The chunk south of the east middle, on its thread, about the glowstone's chunk too.
+fn east_next() -> i64 {
+    return key(WEST + 1, 1)
+}
+
+// The chunk two south of the east middle, on its thread, not about the glowstone's chunk.
+fn east_far() -> i64 {
+    return key(WEST + 1, 2)
+}
+
+// The chunk south of the glowstone's, on its thread, copied to the east middle's.
+fn glow_next() -> i64 {
+    return key(GLOW, 1)
+}
+
+// The chunk north of the east middle, about the glowstone's chunk, on a thread of its own when
+// light's split 4 ways, and copied to the east middle's and the glowstone's.
+fn corner() -> i64 {
+    return key(WEST + 1, -1)
+}
+
+fn panic_key() -> i64 {
+    return key(PANIC_X, PANIC_Z)
+}
+
+fn glow_panic_key() -> i64 {
+    return key(GLOW_PANIC_X, PANIC_Z)
+}
+
+// The chunks read again beside the glowstone: the 5 by 5 about `WEST`, 0, and the glowstone's
+// 3 by 3, so it can be lit.
+fn glow_keys() -> List<i64> {
+    var out = List<i64>()
+    for x in WEST - 2..GLOW + 2 {
+        for z in -2..3 {
+            out.push(key(x, z))
+        }
+    }
+    return out
+}
+
+// The 3 by 3 about the chunk at `k`.
+fn keys_about(k: i64) -> List<i64> {
+    let cx = i32.wrap(k)
+    let cz = i32.wrap(k >> 32)
+    var out = List<i64>()
+    for x in cx - 1..cx + 2 {
+        for z in cz - 1..cz + 2 {
+            out.push(key(x, z))
+        }
+    }
+    return out
+}
+
+// The chunk at `k` read again: the 3 by 3 saved lit as it was saved, the glowstone's chunk
+// unlit, and the rest flat and unlit.
+fn came_of(saved: Map<i64, Saved>, k: i64) -> LightAsk {
+    if k == glow_key() {
+        return LightAsk.Came { k: k, body: glowing(), sky: [], block: [], lighted: false }
+    }
+    let s = saved.find(k) else return LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false }
+    return LightAsk.Came { k: k, body: LightBody.Flat, sky: s.sky.copy(), block: s.block.copy(), lighted: true }
+}
+
+// Each chunk beside the glowstone, but `gone`, coming.
+fn came_but(saved: Map<i64, Saved>, gone: i64?) -> List<LightAsk> {
+    var out = List<LightAsk>()
+    for k in glow_keys() {
+        if gone != some(k) {
+            out.push(came_of(saved, k))
+        }
+    }
+    return out
+}
+
+fn full(k: i64) -> LightAsk {
+    return LightAsk.Full { k: k, full: true }
+}
+
+fn went(k: i64) -> LightAsk {
+    return LightAsk.Went { k: k, save: false }
+}
+
+// The chunk at `k` going, saved with its light, as the level has an unsaved chunk go.
+fn went_saved(k: i64) -> LightAsk {
+    return LightAsk.Went { k: k, save: true }
+}
+
+// The light `saves` gives `what` is one save, with some block light, of the glowstone's.
+fn one_glowing(saves: List<Saved>, what: String) {
+    check(saves.len() == 1, "{what}: {saves.len()} saves, want 1")
+    var lit = false
+    for layer in saves[0].block {
+        if layer != none {
+            lit = true
+        }
+    }
+    check(lit, "{what}: saved without the glowstone's light")
+}
+
+// One thread's light, bulk, as a pregen has it, taking each of `steps` in turn and settling
+// before the next.
+fn stepped(steps: own List<List<LightAsk>>) -> Marks {
+    var service = LightService.new(MIN_SECTION, SECTIONS, true, flat_chunk())
+    var asks = Deque<LightAsk>()
+    var marks = Marks {}
+    asks.push_last(LightAsk.Bulk(true))
+    for step in steps {
+        for a in step {
+            asks.push_last(a.copy())
+        }
+        settle(mut service, mut asks, mut marks)
+    }
+    return marks
+}
+
+// `stepped`, which lights the glowstone's chunk and marks the east middle unsaved.
+fn one_thread(steps: own List<List<LightAsk>>) -> Marks {
+    let marks = stepped(steps)
+    check(marks.lit.contains(glow_key()), "the glowstone's chunk wasn't lit on one thread")
+    check(marks.unsaved.contains(east()), "the east middle wasn't marked unsaved on one thread")
+    return marks
+}
+
+// Light's setup, which panics as it lights the chunk at `panics`, if any.
+fn split_setup(panics: i64?) -> LightSetup {
+    var setup = LightSetup { min_section: MIN_SECTION, sections: SECTIONS, sky: true, flat: flat_chunk(), table: table() }
+    if let k = panics {
+        setup.test_lit = some((i32.wrap(k), i32.wrap(k >> 32)))
+    }
+    return setup
+}
+
+// The east middle's thread, which isn't the glowstone's chunk's, and has the chunks south of the
+// east middle and the 3 by 3 about the chunk that panics, inside its tile.
+fn east_thread(router: LightRouter, what: String) -> usize {
+    let shards = router.shard_count()
+    let b = router.owner_of(east())
+    let a = router.owner_of(glow_key())
+    check(a != b, "{what}: the east middle is on the glowstone's thread")
+    check(router.owner_of(east_next()) == b and router.owner_of(east_far()) == b, "{what}: the chunks south of the east middle aren't on its thread")
+    check(router.owner_of(glow_next()) == a, "{what}: the chunk south of the glowstone's isn't on its thread")
+    for k in keys_about(panic_key()) {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        check(router.owner_of(k) == b and light_halo_shards(x, z, shards, b) == 0u64, "{what}: {named(k)} isn't inside the east middle's tile")
+    }
+    return b
+}
+
+// What light split over threads handed on, in the order taken: the step each chunk was first
+// marked unsaved at, the step each was lit at, each thread's steps that said it lit its copy of a
+// chunk, and the light it gave to save chunks with.
+struct Seen {
+    steps: usize = 0
+    unsaved: Map<i64, usize> = Map<i64, usize>()
+    lit: Map<i64, usize> = Map<i64, usize>()
+    copies: List<(usize, i64, usize)> = List<(usize, i64, usize)>()
+    saves: List<Saved> = List<Saved>()
+}
+
+// A step taken back from light's threads, as the next.
+fn record(seen: mut Seen, sd: ShardDone) {
+    seen.steps += 1
+    for k in sd.done.unsaved {
+        if not seen.unsaved.contains(k) {
+            seen.unsaved.insert(k, seen.steps)
+        }
+    }
+    for k in sd.done.lit {
+        if not seen.lit.contains(k) {
+            seen.lit.insert(k, seen.steps)
+        }
+    }
+    for g in sd.done.ghost_lit {
+        seen.copies.push((sd.shard, g, seen.steps))
+    }
+    add_saves(mut seen.saves, sd.done.saves)
+}
+
+// Hands light's threads the asks for those not held and takes their steps back, till only the
+// threads held have work: the thread that lost its engine and the asks it had taken, if one did,
+// so it's copied its chunks again before the next flush, as the level does.
+fn drain(router: mut LightRouter, seen: mut Seen) -> (usize, u64)? {
+    for _ in 0..100000 {
+        router.flush()
+        if router.idle_but_held_for_test() {
+            return none
+        }
+        let sd = router.wait() else panic("light's threads stopped")
+        record(mut seen, sd)
+        if sd.done.reset {
+            for entry in sd.done.logged {
+                if let at = entry.message.find("crash-reports/") {
+                    let report_path = entry.message[at..]
+                    match remove_file(report_path) {
+                        ok => {},
+                        err(_) => {},
+                    }
+                    match remove_dir(String("crash-reports")) {
+                        ok => {},
+                        err(_) => {},
+                    }
+                }
+            }
+            return some((sd.shard, sd.done.covered))
+        }
+    }
+    panic("light split over threads didn't settle")
+}
+
+// `drain`, where no thread loses its engine.
+fn quiet(router: mut LightRouter, seen: mut Seen, what: String) {
+    if let (s, _) = drain(mut router, mut seen) {
+        panic("{what}: thread {s} lost its engine")
+    }
+}
+
+// With the east middle's thread held, the rest settle, and the glowstone's chunk isn't handed on
+// lit, as that thread hasn't lit its copy.
+fn held_unlit(router: mut LightRouter, seen: mut Seen, thread: usize, what: String) {
+    quiet(mut router, mut seen, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was handed on lit before thread {thread} lit its copy")
+}
+
+// The glowstone's chunk was handed on lit after the east middle's thread said it lit its copy,
+// past step `since`, and after each chunk of `want` that's still there, but it, was marked unsaved.
+fn marked_first(seen: Seen, want: List<i64>, gone: List<i64>, thread: usize, since: usize, what: String) {
+    let g = glow_key()
+    let at = seen.lit.get(g) else panic("{what}: the glowstone's chunk wasn't lit")
+    var copy: usize? = none
+    for (s, k, step) in seen.copies {
+        if s == thread and k == g and step > since and copy == none {
+            copy = some(step)
+        }
+    }
+    let first = copy else panic("{what}: thread {thread} didn't light its copy of the glowstone's chunk")
+    check(first < at, "{what}: the glowstone's chunk was handed on lit at step {at}, before thread {thread} lit its copy at step {first}")
+    for k in want {
+        if k == g or gone.contains(k) {
+            continue
+        }
+        let m = seen.unsaved.get(k) else panic("{what}: {named(k)}, whose light the glowstone's reached, wasn't marked unsaved")
+        check(m <= at, "{what}: {named(k)} was marked unsaved at step {m}, after the glowstone's chunk was handed on lit at step {at}")
+    }
+}
+
+// The chunks marked unsaved are those one thread marks.
+fn same_marks(seen: Seen, one: Marks, what: String) {
+    for k in one.unsaved {
+        check(seen.unsaved.contains(k), "{what}: {named(k)} wasn't marked unsaved, as on one thread")
+    }
+    for (k, _) in seen.unsaved {
+        check(one.unsaved.contains(k), "{what}: {named(k)} was marked unsaved, and not on one thread")
+    }
+}
+
+// What the level does as thread `shard` lost its engine, having taken `covered` asks, as
+// `light_shard_lost` does: each chunk it has a copy of is copied to it again, told full if it's
+// full; each of its own it took comes again unlit; and each of its own that's full is told so.
+fn reseed(router: mut LightRouter, saved: Map<i64, Saved>, fulls: List<i64>, shard: usize, covered: u64) {
+    let shards = router.shard_count()
+    let bit = 1u64 << u64(shard)
+    var copies = List<i64>()
+    var owned = List<i64>()
+    for (k, at) in router.came_at {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let owner = light_shard_of(x, z, shards)
+        if owner == shard {
+            if at <= covered {
+                owned.push(k)
+            }
+        } else if (light_halo_shards(x, z, shards, owner) & bit) != 0u64 {
+            copies.push(k)
+        }
+    }
+    for k in copies {
+        match came_of(saved, k) {
+            LightAsk.Came { k: ck, body, sky, block, lighted } => router.reseed_ghost(shard, ck, body, sky, block, lighted),
+            _ => panic("{named(k)} didn't come"),
+        }
+        if fulls.contains(k) {
+            router.send_to_shard(shard, LightAsk.GhostFull { k: k, full: true })
+        }
+    }
+    for k in owned {
+        match came_of(saved, k) {
+            LightAsk.Came { k: ck, body, .. } => router.reseed_owned(shard, ck, body, [], [], false),
+            _ => panic("{named(k)} didn't come"),
+        }
+    }
+    for k in fulls {
+        if router.owner_of(k) == shard {
+            router.send_to_shard(shard, LightAsk.Full { k: k, full: true })
+        }
+    }
+    router.flush()
+}
+
+// The thread of the chunk at `at`, which panics, held, is given that chunk made full and `fill`
+// more asks that do nothing, so the step that loses its engine takes those and no more.
+fn panics_next(router: mut LightRouter, at: i64, fill: usize) {
+    router.send(full(at))
+    for _ in 0..fill {
+        router.send(LightAsk.Release(at))
+    }
+}
+
+// Thread `thread`, unheld, loses its engine on the step that took `LIGHT_ASKS` asks past `before`,
+// before the east middle came to it, if `came` says it did: the asks it had taken.
+fn lost(router: mut LightRouter, seen: mut Seen, thread: usize, before: u64, came: bool, what: String) -> u64 {
+    router.hold_for_test(thread, false)
+    let r = drain(mut router, mut seen) else panic("{what}: thread {thread} didn't lose its engine")
+    let (shard, covered) = r
+    check(shard == thread, "{what}: thread {shard} lost its engine, not thread {thread}")
+    check(covered == before + u64(LIGHT_ASKS), "{what}: thread {thread} lost its engine having taken {covered} asks, want {before + u64(LIGHT_ASKS)}")
+    if came {
+        check((router.came_at.get(east()) ?? 0u64) > covered, "{what}: the east middle came before thread {thread} lost its engine")
+    }
+    return covered
+}
+
+// Every chunk goes, and once light's threads let go of them, the router holds nothing for any.
+fn went_all(router: mut LightRouter, what: String) {
+    var keys = List<i64>()
+    for (k, _) in router.came_at {
+        keys.push(k)
+    }
+    for k in keys {
+        router.send(went(k))
+    }
+    var seen = Seen {}
+    quiet(mut router, mut seen, "{what}, every chunk gone")
+    check(router.ghost_lit_pending_for_test() == 0, "{what}: {router.ghost_lit_pending_for_test()} lits held or waited on after every chunk went")
+    check(router.ghost_count() == 0, "{what}: {router.ghost_count()} chunks still copied after every chunk went")
+    check(router.unlit_for_test() == 0, "{what}: {router.unlit_for_test()} chunks still waited on to be lit after every chunk went")
+}
+
+// The east middle comes after the glowstone's chunk is made full: only then has its thread each
+// chunk about its copy, and only then is it waited on.
+fn came_after_full(saved: Map<i64, Saved>, shards: usize) {
+    let what = "the east middle coming after the glowstone's chunk is made full, split {shards} ways"
+    let one = one_thread([came_but(saved, some(east())), [full(glow_key())], [came_of(saved, east())]])
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, some(east())) {
+        router.send(ask.copy())
+    }
+    router.send(full(glow_key()))
+    quiet(mut router, mut seen, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit before its 3 by 3 had all come")
+    router.hold_for_test(b, true)
+    router.send(came_of(saved, east()))
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, one.unsaved, [], b, 0, what)
+    same_marks(seen, one, what)
+    went_all(mut router, what)
+}
+
+// The chunk at `gone`, about the glowstone's chunk on the east middle's thread, goes after the
+// glowstone's chunk is made full, before that thread lit its copy: it lights it first. If `again`,
+// the glowstone's chunk is made full again after, and that thread is still waited on, though its
+// copy's 3 by 3 isn't all there, as other threads with copies are waited on again. If `apart`, it
+// goes in the level's next step, so the glowstone's thread lights the glowstone's chunk the step
+// before, and the east middle's thread, still held, takes both in one step (CAL-2646).
+fn neighbour_went(saved: Map<i64, Saved>, shards: usize, gone: i64, again: bool, apart: bool) {
+    let twice = if again { " twice" } else { "" }
+    let after = if apart { " the step before" } else { "" }
+    let what = "{named(gone)} going as the glowstone's chunk is made full{twice}{after}, split {shards} ways"
+    let one = one_thread([came_but(saved, none), [full(glow_key())], [went(gone)]])
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(b, true)
+    router.send(full(glow_key()))
+    if apart {
+        router.flush()
+    }
+    router.send(went(gone))
+    if again {
+        router.send(full(glow_key()))
+    }
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, one.unsaved, [gone], b, 0, what)
+    same_marks(seen, one, what)
+    went_all(mut router, what)
+}
+
+// The east middle comes as the chunk south of it goes, in one step, after the glowstone's chunk
+// is made full: the east middle is initialized and the copy lit before that chunk goes.
+fn came_as_went(saved: Map<i64, Saved>, shards: usize) {
+    let what = "the east middle coming as the chunk south of it goes, split {shards} ways"
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, some(east())) {
+        router.send(ask.copy())
+    }
+    router.send(full(glow_key()))
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(b, true)
+    router.send(came_of(saved, east()))
+    router.send(went(east_next()))
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, [east()], [], b, 0, what)
+    went_all(mut router, what)
+}
+
+// The east middle's thread lights its copy of the glowstone's chunk, which goes, comes again and
+// is made full again before the router takes that step back: the step is of the older copy, and
+// the thread is waited on still to light its copy of the new one.
+fn came_again(saved: Map<i64, Saved>, shards: usize) {
+    let what = "the glowstone's chunk coming again before its copy's lit was taken, split {shards} ways"
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    quiet(mut router, mut seen, what)
+    for s in 0..shards {
+        router.hold_for_test(s, s != b)
+    }
+    router.send(full(glow_key()))
+    router.flush()
+    let old = router.wait_unnoted_for_test() else panic("light's threads stopped")
+    check(old.shard == b and old.done.ghost_lit.contains(glow_key()), "{what}: thread {b} didn't light its copy of the glowstone's chunk")
+    router.hold_for_test(b, true)
+    router.send(went(glow_key()))
+    router.send(came_of(saved, glow_key()))
+    router.send(full(glow_key()))
+    record(mut seen, router.note_for_test(old))
+    let since = seen.steps
+    for s in 0..shards {
+        router.hold_for_test(s, s == b)
+    }
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, [east()], [], b, since, what)
+    went_all(mut router, what)
+}
+
+// The glowstone's chunk is made full and the chunk at `gone`, about it, goes, in the level's next
+// step, or in the same one if `together` (CAL-2646). One thread lights the glowstone's chunk in the
+// step it's made full, before `gone` goes, but not if it takes both in one step, as it takes the
+// chunk going before it lights any. Split, the glowstone's thread may take both in one step either
+// way, as its steps aren't the level's: here it's held till both are sent. So a thread lights its
+// chunks ready to be lit about a chunk before that chunk goes, as it does its copies (CAL-2604), and
+// the glowstone's chunk is lit before `gone` goes either way, as on one thread a step apart. `gone`
+// is saved as it goes, with the glowstone's light, as on one thread.
+fn full_then_went(saved: Map<i64, Saved>, shards: usize, gone: i64, together: bool) {
+    let step = if together { "in the step" } else { "the step after" }
+    let what = "{named(gone)} going {step} the glowstone's chunk is made full, split {shards} ways"
+    let one = one_thread([came_but(saved, none), [full(glow_key())], [went_saved(gone)]])
+    one_glowing(one.saves, "{what}, on one thread")
+    let same = stepped([came_but(saved, none), [full(glow_key()), went_saved(gone)]])
+    check(not same.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit on one thread that took both in one step")
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let a = router.owner_of(glow_key())
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(a, true)
+    router.send(full(glow_key()))
+    if not together {
+        router.flush()
+    }
+    router.send(went_saved(gone))
+    quiet(mut router, mut seen, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit before its thread took it made full")
+    router.hold_for_test(a, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, one.unsaved, [gone], b, 0, what)
+    same_marks(seen, one, what)
+    one_glowing(seen.saves, what)
+    check(seen.saves[0].sky == one.saves[0].sky and seen.saves[0].block == one.saves[0].block, "{what}: {named(gone)} was saved with light other than one thread's")
+    went_all(mut router, what)
+}
+
+// The east middle comes, the last of the full glowstone's chunk's 3 by 3, and the chunk at `gone`,
+// about it, goes, in the level's next step, or in the same one if `together` (CAL-2646). As in
+// `full_then_went`, the glowstone's thread, held till both are sent, initializes what came and
+// lights the glowstone's chunk before `gone` goes, though `gone` is its own and no copy.
+fn came_then_went(saved: Map<i64, Saved>, shards: usize, gone: i64, together: bool) {
+    let step = if together { "in the step" } else { "the step after" }
+    let what = "{named(gone)} going {step} the east middle comes, split {shards} ways"
+    let one = one_thread([came_but(saved, some(east())), [full(glow_key())], [came_of(saved, east())], [went(gone)]])
+    let same = stepped([came_but(saved, some(east())), [full(glow_key())], [came_of(saved, east()), went(gone)]])
+    check(not same.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit on one thread that took both in one step")
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let a = router.owner_of(glow_key())
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, some(east())) {
+        router.send(ask.copy())
+    }
+    router.send(full(glow_key()))
+    quiet(mut router, mut seen, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit before its 3 by 3 had all come")
+    router.hold_for_test(a, true)
+    router.send(came_of(saved, east()))
+    if not together {
+        router.flush()
+    }
+    router.send(went(gone))
+    quiet(mut router, mut seen, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit before its thread took the east middle")
+    router.hold_for_test(a, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, one.unsaved, [gone], b, 0, what)
+    same_marks(seen, one, what)
+    went_all(mut router, what)
+}
+
+// The east middle's thread loses its engine before the glowstone's chunk is lit, with the east
+// middle still to come to it, and is copied its chunks again: it's waited on to light its copy
+// again before the glowstone's chunk is handed on lit.
+fn lost_before_lit(saved: Map<i64, Saved>, shards: usize) {
+    let what = "the east middle's thread losing its engine before the glowstone's chunk is lit, split {shards} ways"
+    var router = LightRouter.new(split_setup(some(panic_key())), shards, none)
+    let a = router.owner_of(glow_key())
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, some(east())) {
+        router.send(ask.copy())
+    }
+    for k in keys_about(panic_key()) {
+        router.send(came_of(saved, k))
+    }
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(a, true)
+    router.send(full(glow_key()))
+    quiet(mut router, mut seen, what)
+    let before = router.covered_of(b)
+    router.hold_for_test(b, true)
+    panics_next(mut router, panic_key(), LIGHT_ASKS - 1)
+    router.send(came_of(saved, east()))
+    held_unlit(mut router, mut seen, b, what)
+    let covered = lost(mut router, mut seen, b, before, true, what)
+    let since = seen.steps
+    router.hold_for_test(b, true)
+    reseed(mut router, saved, [glow_key(), panic_key()], b, covered)
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(a, false)
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, [east()], [], b, since, what)
+    went_all(mut router, what)
+}
+
+// The east middle's thread loses its engine while the glowstone's chunk's lit is held for it, and
+// is copied its chunks again: the lit stays held till it lights its copy again.
+fn lost_while_held(saved: Map<i64, Saved>, shards: usize) {
+    let what = "the east middle's thread losing its engine with the glowstone's chunk's lit held, split {shards} ways"
+    var router = LightRouter.new(split_setup(some(panic_key())), shards, none)
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, some(east())) {
+        router.send(ask.copy())
+    }
+    for k in keys_about(panic_key()) {
+        router.send(came_of(saved, k))
+    }
+    quiet(mut router, mut seen, what)
+    let before = router.covered_of(b)
+    router.hold_for_test(b, true)
+    panics_next(mut router, panic_key(), LIGHT_ASKS - 1)
+    router.send(came_of(saved, east()))
+    router.send(full(glow_key()))
+    held_unlit(mut router, mut seen, b, what)
+    let covered = lost(mut router, mut seen, b, before, true, what)
+    let since = seen.steps
+    router.hold_for_test(b, true)
+    reseed(mut router, saved, [glow_key(), panic_key()], b, covered)
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, [east()], [], b, since, what)
+    went_all(mut router, what)
+}
+
+// The east middle's thread loses its engine on the step that took the chunk at `gone`, about the
+// glowstone's chunk, going, with the glowstone's chunk's lit held for it: copied its chunks again,
+// its copy's 3 by 3 isn't all there, so it's waited on no more, and the lit is handed on at the
+// next flush.
+fn lost_after_went(saved: Map<i64, Saved>, shards: usize, gone: i64) {
+    let what = "the east middle's thread losing its engine as {named(gone)} goes, split {shards} ways"
+    var router = LightRouter.new(split_setup(some(panic_key())), shards, none)
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    for k in keys_about(panic_key()) {
+        router.send(came_of(saved, k))
+    }
+    quiet(mut router, mut seen, what)
+    let before = router.covered_of(b)
+    router.hold_for_test(b, true)
+    router.send(full(glow_key()))
+    router.send(went(gone))
+    held_unlit(mut router, mut seen, b, what)
+    let taken = usize.wrap(router.sent_of(b) - before)
+    panics_next(mut router, panic_key(), LIGHT_ASKS - taken - 1)
+    check(router.sent_of(b) - before == u64(LIGHT_ASKS), "{what}: {router.sent_of(b) - before} asks for thread {b}, want {LIGHT_ASKS}")
+    let covered = lost(mut router, mut seen, b, before, false, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was handed on lit before thread {b} was copied its chunks again")
+    router.hold_for_test(b, true)
+    reseed(mut router, saved, [glow_key(), panic_key()], b, covered)
+    quiet(mut router, mut seen, what)
+    check(seen.lit.contains(glow_key()), "{what}: the glowstone's chunk wasn't handed on lit once thread {b} was copied its chunks again")
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    went_all(mut router, what)
+}
+
+// The chunk at `gone`, about the glowstone's chunk, goes before that chunk is made full, each of
+// `lit` made full and lit first, and comes again after (CAL-2646). On one thread the glowstone's
+// chunk isn't lit while `gone` is gone, as its 3 by 3 isn't all there, nor is it now split, where
+// the glowstone's thread once kept a copy of `gone` and another thread with a copy of the
+// glowstone's chunk didn't. Once `gone` is back, it's lit after the east middle's thread lit its
+// copy. `lit` are the east middle's thread's chunks about `gone`, lit so that thread once kept no
+// copy of it, where the glowstone's thread did.
+fn went_before_full(saved: Map<i64, Saved>, shards: usize, gone: i64, lit: List<i64>) {
+    let what = "{named(gone)} going before the glowstone's chunk is made full, split {shards} ways"
+    var fulls = List<LightAsk>()
+    for k in lit {
+        fulls.push(full(k))
+    }
+    let early = stepped([came_but(saved, none), fulls.copy(), [went(gone)], [full(glow_key())]])
+    check(not early.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit on one thread while {named(gone)} was gone")
+    let one = one_thread([came_but(saved, none), fulls.copy(), [went(gone)], [full(glow_key())], [came_of(saved, gone)]])
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    for k in lit {
+        router.send(full(k))
+    }
+    quiet(mut router, mut seen, what)
+    for k in lit {
+        check(seen.lit.contains(k), "{what}: {named(k)} wasn't lit")
+    }
+    router.send(went(gone))
+    quiet(mut router, mut seen, what)
+    router.send(full(glow_key()))
+    quiet(mut router, mut seen, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit while {named(gone)} was gone, as it isn't on one thread")
+    router.hold_for_test(b, true)
+    router.send(came_of(saved, gone))
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, one.unsaved, [], b, 0, what)
+    same_marks(seen, one, what)
+    went_all(mut router, what)
+}
+
+// The chunk at `gone`, about the glowstone's chunk, goes before that chunk is made full, and the
+// thread of the chunk at `at` loses its engine as it lights that chunk, and is copied its chunks
+// again, while `gone` is gone (CAL-2646). With no copy of `gone` kept to copy to it, nor to any
+// thread, the glowstone's chunk isn't lit till `gone` is back, as on one thread, and then after the
+// east middle's thread lit its copy, and after each chunk the glowstone's light reached, on a thread
+// that kept its engine, was marked unsaved, as one that lost it has its own come again unlit.
+fn lost_while_gone(saved: Map<i64, Saved>, shards: usize, gone: i64, at: i64) {
+    let what = "the thread of {named(at)} losing its engine while {named(gone)} is gone, split {shards} ways"
+    let one = one_thread([came_but(saved, none), [went(gone)], [full(glow_key())], [came_of(saved, gone)]])
+    var router = LightRouter.new(split_setup(some(at)), shards, none)
+    let b = east_thread(router, what)
+    let t = router.owner_of(at)
+    for k in keys_about(at) {
+        check(router.owner_of(k) == t and light_halo_shards(i32.wrap(k), i32.wrap(k >> 32), shards, t) == 0u64, "{what}: {named(k)} isn't inside the tile of {named(at)}")
+    }
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    for k in keys_about(at) {
+        router.send(came_of(saved, k))
+    }
+    quiet(mut router, mut seen, what)
+    router.send(went(gone))
+    quiet(mut router, mut seen, what)
+    router.send(full(glow_key()))
+    quiet(mut router, mut seen, what)
+    let before = router.covered_of(t)
+    router.hold_for_test(t, true)
+    panics_next(mut router, at, LIGHT_ASKS - 1)
+    let covered = lost(mut router, mut seen, t, before, false, what)
+    reseed(mut router, saved, [glow_key(), at], t, covered)
+    quiet(mut router, mut seen, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit while {named(gone)} was gone, as it isn't on one thread")
+    let since = seen.steps
+    router.hold_for_test(b, true)
+    router.send(came_of(saved, gone))
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    var kept = List<i64>()
+    for k in one.unsaved {
+        if router.owner_of(k) != t {
+            kept.push(k)
+        }
+    }
+    marked_first(seen, kept, [], b, since, what)
+    went_all(mut router, what)
+}
+
+pub fn main() {
+    let saved = made_at(WEST)
+    for shards in 2usize..5usize {
+        went_before_full(saved, shards, east_next(), [])
+        if shards == 4 {
+            went_before_full(saved, shards, corner(), [east(), key(WEST, 0)])
+        }
+        full_then_went(saved, shards, east_next(), false)
+        full_then_went(saved, shards, east_next(), true)
+        full_then_went(saved, shards, glow_next(), false)
+        full_then_went(saved, shards, glow_next(), true)
+        came_then_went(saved, shards, glow_next(), false)
+        came_then_went(saved, shards, glow_next(), true)
+        came_then_went(saved, shards, east_next(), false)
+        lost_while_gone(saved, shards, east_next(), panic_key())
+        lost_while_gone(saved, shards, east_next(), glow_panic_key())
+        came_after_full(saved, shards)
+        neighbour_went(saved, shards, east_next(), false, false)
+        neighbour_went(saved, shards, east(), false, false)
+        neighbour_went(saved, shards, glow_next(), false, false)
+        neighbour_went(saved, shards, east_next(), true, false)
+        neighbour_went(saved, shards, east_next(), false, true)
+        neighbour_went(saved, shards, glow_next(), false, true)
+        came_as_went(saved, shards)
+        came_again(saved, shards)
+        lost_before_lit(saved, shards)
+        lost_while_held(saved, shards)
+        lost_after_went(saved, shards, east_next())
+        lost_after_went(saved, shards, glow_next())
+        println("ok split {shards} ways")
+    }
+    println("ok")
+}

@@ -8,6 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import protocol.legacy_login.{legacy_protocol}
+
 import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
 import chat.component.{Component}
 import command.block_state.{parse_for_block}
@@ -22,10 +24,12 @@ import world.implicit_components.{op_only}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
+import plugin.abi_v1.{EVENT_PLAYER_EQUIPMENT_CHANGED}
+import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{PROVIDER_TRADES}
@@ -357,6 +361,7 @@ impl ConnSnapshot {
 }
 
 pub struct NetCall {
+    pub connection_heap: bool = false
     pub connection: u64 = 0
     pub state: u32 = 0
     pub kind: u32 = 0
@@ -381,6 +386,24 @@ impl NetCall {
             return STATUS_STALE_HANDLE
         }
         return STATUS_OK
+    }
+
+    fn frame_direction(self) -> u64 {
+        return (self.target >> 8) & 0xFFu64
+    }
+
+    fn is_closed_frame(self) -> bool {
+        return self.kind == CALL_KIND_FRAME and self.frame_direction() == u64(FRAME_DIRECTION_CLOSED)
+    }
+
+    fn is_accepted_frame(self) -> bool {
+        return self.kind == CALL_KIND_FRAME and self.frame_direction() == u64(FRAME_DIRECTION_ACCEPTED)
+    }
+
+    fn is_packet_frame(self) -> bool {
+        if self.kind != CALL_KIND_FRAME { return false }
+        let dir = self.frame_direction()
+        return dir != u64(FRAME_DIRECTION_CLOSED) and dir != u64(FRAME_DIRECTION_ACCEPTED)
     }
 }
 
@@ -577,12 +600,18 @@ pub struct BlockWrite {
     pub biomes: List<u32>? = none
 }
 
-pub const MAX_TERRAIN_REQUESTS: usize = 16
+pub const DEFAULT_TERRAIN_TICKETS: usize = 16
 
 pub struct TerrainRequest {
     pub world: u64
     pub cx: i32
     pub cz: i32
+}
+
+pub struct TerrainTicket {
+    pub request: TerrainRequest
+    pub left: u64
+    pub ready: bool = false
 }
 
 /// The levels of the server's worlds, by world index, which a region call reads where they are
@@ -624,6 +653,18 @@ pub interface LentWorlds {
     }
 }
 
+pub enum EntityNbtRead {
+    Missing
+    Empty
+    Value(Tag)
+}
+
+pub interface LentRegionEntities {
+    fn entity(self, raw: u64, region_world: u64) -> EventEntity?
+    fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead
+    fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>)
+}
+
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
 /// where it is while the call runs, which nothing changes until the call returns. So every `sense`
 /// of a tick reads the blocks as they are before any entity moves, and an `act` as they are as its
@@ -649,11 +690,6 @@ pub struct EventEntity {
     pub region: u32
     pub world: u64
     pub owned: bool = false
-}
-
-pub struct RegionEntity {
-    pub target: EventEntity
-    pub nbt: Shared<Tag>? = none
 }
 
 pub struct EventCall {
@@ -692,6 +728,8 @@ pub enum PlayerChange {
     Experience(u64, i32)
     Food(u64, FoodStatus)
     Title(u64, List<u8>, List<u8>, i32, i32, i32)
+    ItemLore(u64, u64, JavaHashMap<String, Tag>)
+    EquipmentEffects(u64, u64, i64, List<(i32, i32)>)
     ClearTitle(u64, bool)
     OpenBook(u64, SentStack)
     // Where to, as `/tp` takes them, into another world too.
@@ -1199,6 +1237,7 @@ pub struct Effects {
     /// (CAL-2200).
     pub blocks: List<BlockWrite> = List<BlockWrite>()
     pub terrain_requests: List<TerrainRequest> = []
+    terrain_request_set: Set<TerrainRequest>? = none
     pub mines: List<MineRequest> = []
     pub batch_mines: List<MineRequest> = []
     /// The restores the call queued, in call order (CAL-2537).
@@ -1678,7 +1717,7 @@ pub struct Bindings {
     /// Where it's a `sense` call running ahead on a worker, what it reads in place of the services
     /// (CAL-1801).
     pub ahead: AheadCall? = none
-    pub region_entities: Shared<List<RegionEntity>>? = none
+    pub region_entities: dyn LentRegionEntities? = none
     /// The blocks a `mob_ai` call reads, while it runs (CAL-1832).
     pub blocks: dyn MobBlocks? = none
     /// The entity IDs and seeds the call's world lent it, in a call that may spawn entities
@@ -1690,7 +1729,8 @@ pub struct Bindings {
     pub levels: dyn LentWorlds? = none
     pub terrain_levels: dyn LentWorlds? = none
     pub terrain_requests_open: bool = false
-    pub terrain_held: Shared<List<TerrainRequest>>? = none
+    pub terrain_ticket_limit: usize = DEFAULT_TERRAIN_TICKETS
+    pub terrain_held: Shared<Set<TerrainRequest>>? = none
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
@@ -2547,8 +2587,9 @@ impl CoreHost {
     }
 
     // Whether the call is a packet call, for the handshake where `handshake` says so (CAL-2071),
-    // or an active (non-closed) `CALL_KIND_FRAME` call when `not handshake`.
-    fn in_packet_call(self, handshake: bool) -> bool {
+    // or a `CALL_KIND_FRAME` call when `not handshake`. Notice frames (`accepted`) carry readable
+    // input for `packet_read`, while `mutate` restricts to serverbound/clientbound packet frames.
+    fn in_packet_call(self, handshake: bool, mutate: bool = false) -> bool {
         let s = unsafe { state_at(self.state) }
         let net = s.value.bindings!.net
         unsafe { _ = s.into_ptr() }
@@ -2558,14 +2599,17 @@ impl CoreHost {
         if net.kind == CALL_KIND_PACKET {
             return true
         }
-        return net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFF) != u64(FRAME_DIRECTION_CLOSED)
+        if mutate {
+            return net.is_packet_frame()
+        }
+        return net.kind == CALL_KIND_FRAME and not net.is_closed_frame()
     }
 
     // `packet_replace`, and `handshake_replace` where `handshake` says so. A packet the server sends
     // takes a body no longer than one `packet_send` sends (CAL-2072); a `frame` call takes up to
     // `MAX_FRAME_BODY`.
     fn replace_packet(self, data: List<u8>, handshake: bool) -> i32 {
-        let packet = self.in_packet_call(handshake)
+        let packet = self.in_packet_call(handshake, mutate: true)
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
@@ -2596,7 +2640,7 @@ impl CoreHost {
         var live = 0u64
         if let b = s.value.bindings {
             if ctx.scope() == SCOPE_NET {
-                let closed_frame = b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
+                let closed_frame = b.net.is_closed_frame()
                 if not read_only and (closed_frame or b.net.kind == CALL_KIND_PROVIDER) {
                     status = STATUS_WRONG_PHASE
                 } else if not read_only and b.net.observe and not allow_observe {
@@ -3086,7 +3130,7 @@ impl CoreHost {
         let s = unsafe { state_at(self.state) }
         var allowed = false
         if let b = s.value.bindings {
-            let active_login_frame = b.net.kind == CALL_KIND_FRAME and b.net.state == PROTOCOL_STATE_LOGIN and ((b.net.target >> 8) & 0xFFu64) != u64(FRAME_DIRECTION_CLOSED)
+            let active_login_frame = b.net.is_packet_frame() and b.net.state == PROTOCOL_STATE_LOGIN
             let translator_login = if let info = b.net_info {
                 active_login_frame and info.handle == b.net.connection and info.translator == some(b.plugin)
             } else { false }
@@ -3137,10 +3181,10 @@ impl CoreHost {
         return got
     }
 
-    fn region_entities(self) -> (Shared<List<RegionEntity>>, u32, u64) ! i32 {
+    fn region_entities(self) -> (dyn LentRegionEntities, u32, u64) ! i32 {
         let s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
-        var found: (Shared<List<RegionEntity>>, u32, u64)? = none
+        var found: (dyn LentRegionEntities, u32, u64)? = none
         if let b = s.value.bindings {
             if b.subject != none or b.serving or b.mob != none {
                 status = STATUS_WRONG_PHASE
@@ -3158,8 +3202,7 @@ impl CoreHost {
         if region == 0 or world == 0 { fail STATUS_OUT_OF_REGION }
         if not entity.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
         if entity.generation() == MOB_HANDLE_GENERATION {
-            if let found = entities.value.find(|v| v.target.snapshot.entity == entity.raw) {
-                let target = found.target
+            if let target = entities.entity(entity.raw, world) {
                 if target.region != region or target.world != world { fail STATUS_OUT_OF_REGION }
                 if attacker and target.owned { fail STATUS_BAD_ARGUMENT }
                 return (world, region, 0)
@@ -4510,6 +4553,79 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn player_equipment_effects(mut self, ctx: CtxToken, player: AbiHandle, revision: i64, rows: List<u8>) -> i32 {
+        if let err(e) = self.local_player(player, true) { return e }
+        if revision <= 0 or rows.len() > 1024 { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let call = s.value.event()
+        let epoch = s.value.reload_epoch
+        unsafe { _ = s.into_ptr() }
+        let event = call else return STATUS_WRONG_PHASE
+        if event.event != EVENT_PLAYER_EQUIPMENT_CHANGED { return STATUS_WRONG_PHASE }
+        var input = List<u8>()
+        let status = self.invocation_input(ctx, mut input)
+        if status != STATUS_OK { return status }
+        let ok(Tag.Compound(fields)) = component_tag(input) else return STATUS_BAD_LAYOUT
+        let Tag.Long(raw) = fields.find(String("player")) else return STATUS_BAD_LAYOUT
+        let Tag.Long(rev) = fields.find(String("revision")) else return STATUS_BAD_LAYOUT
+        if raw != i64.wrap(player.raw) { return STATUS_DENIED }
+        if rev != revision or fields.contains("unavailable") { return STATUS_CONFLICT }
+        var bonuses = List<(i32, i32)>()
+        if not rows.is_empty() {
+            var at: usize = 0
+            var budget = Accounter.new(4096, 4)
+            let ok(tag) = read_any(rows, mut at, mut budget) else return STATUS_BAD_LAYOUT
+            if at != rows.len() { return STATUS_BAD_LAYOUT }
+            let Tag.Compound(m) = tag else return STATUS_BAD_ARGUMENT
+            if m.len() > 8 { return STATUS_BAD_ARGUMENT }
+            for (name, value) in m {
+                // No instant, damaging, absorption or on-death effects.
+                match name {
+                    "minecraft:speed" | "minecraft:haste" | "minecraft:strength" | "minecraft:jump_boost" => {},
+                    "minecraft:resistance" | "minecraft:fire_resistance" | "minecraft:water_breathing" => {},
+                    "minecraft:night_vision" | "minecraft:slow_falling" | "minecraft:dolphins_grace" => {},
+                    _ => return STATUS_BAD_ARGUMENT,
+                }
+                let id = gear_effect_id(name.copy()) else return STATUS_BAD_ARGUMENT
+                let Tag.Int(amp) = value else return STATUS_BAD_ARGUMENT
+                if amp < 0 or amp > 255 { return STATUS_BAD_ARGUMENT }
+                bonuses.push((id, amp))
+            }
+        }
+        return self.queue_player(PlayerChange.EquipmentEffects(player.raw, epoch, revision, bonuses), rows.len(), some(player))
+    }
+
+    fn player_item_lore(mut self, ctx: CtxToken, player: AbiHandle, rows: List<u8>) -> i32 {
+        if let err(e) = self.local_player(player) { return e }
+        if rows.len() > 8192 { return STATUS_BAD_ARGUMENT }
+        var owner = String()
+        _ = self.plugin_id(ctx, mut owner)
+        var values = JavaHashMap<String, Tag>()
+        if not rows.is_empty() {
+            var at: usize = 0
+            var budget = Accounter.new(65536, 4)
+            let ok(tag) = read_any(rows, mut at, mut budget) else return STATUS_BAD_LAYOUT
+            if at != rows.len() { return STATUS_BAD_LAYOUT }
+            let Tag.Compound(entries) = tag else return STATUS_BAD_ARGUMENT
+            if entries.len() > 32 { return STATUS_BAD_ARGUMENT }
+            for (key, value) in entries {
+                let ok(id) = Identifier.parse(key.copy()) else return STATUS_BAD_ARGUMENT
+                if id.namespace != owner or id.to_string() != key { return STATUS_DENIED }
+                let Tag.List(lines) = value else return STATUS_BAD_ARGUMENT
+                if lines.len() > 16 { return STATUS_BAD_ARGUMENT }
+                for line in lines {
+                    let Tag.Str(text) = line else return STATUS_BAD_ARGUMENT
+                    if text.len() > 256 { return STATUS_BAD_ARGUMENT }
+                }
+                values.insert(key.copy(), value.copy())
+            }
+        }
+        let state = unsafe { state_at(self.state) }
+        let epoch = state.value.reload_epoch
+        unsafe { _ = state.into_ptr() }
+        return self.queue_player(PlayerChange.ItemLore(player.raw, epoch, values), rows.len(), some(player))
+    }
+
     fn player_send_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>, subtitle: List<u8>, fade_in: i32, stay: i32, fade_out: i32) -> i32 {
         if fade_in < 0 or stay < 0 or fade_out < 0 { return STATUS_BAD_ARGUMENT }
         if i64(fade_in) + i64(stay) + i64(fade_out) > 2147483647 { return STATUS_BAD_ARGUMENT }
@@ -5179,8 +5295,7 @@ impl HostV1 for CoreHost {
                 return STATUS_OK
             }
             let (entities, region, world) = match self.region_entities() { ok(v) => v, err(e) => return e }
-            let found = entities.value.find(|v| v.target.snapshot.entity == entity.raw) else return STATUS_STALE_HANDLE
-            let target = found.target
+            let target = entities.entity(entity.raw, world) else return STATUS_STALE_HANDLE
             if region == 0 or target.region != region or target.world != world { return STATUS_OUT_OF_REGION }
             out = target.snapshot
             return STATUS_OK
@@ -5268,17 +5383,20 @@ impl HostV1 for CoreHost {
 
     fn entity_nbt_read(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
         let (_, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
-        let data = if player != 0 {
+        if player != 0 {
             let online = self.directory() else return STATUS_STALE_HANDLE
             let p = online.value.find(|p| p.info.player == player) else return STATUS_STALE_HANDLE
-            p.nbt.copy()
+            let tag = p.nbt.copy() else return STATUS_UNSUPPORTED
+            if let err(_) = tag.value.write_any(mut out) { return STATUS_INTERNAL }
         } else {
-            let (entities, _, _) = match self.region_entities() { ok(v) => v, err(e) => return e }
-            let target = entities.value.find(|v| v.target.snapshot.entity == entity.raw) else return STATUS_STALE_HANDLE
-            target.nbt.copy()
+            let (entities, _, world) = match self.region_entities() { ok(v) => v, err(e) => return e }
+            let tag = match entities.entity_nbt(entity.raw, world) {
+                EntityNbtRead.Missing => return STATUS_STALE_HANDLE,
+                EntityNbtRead.Empty => return STATUS_UNSUPPORTED,
+                EntityNbtRead.Value(v) => v,
+            }
+            if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
         }
-        let tag = data else return STATUS_UNSUPPORTED
-        if let err(_) = tag.value.write_any(mut out) { return STATUS_INTERNAL }
         return if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED } else { STATUS_OK }
     }
 
@@ -5290,7 +5408,7 @@ impl HostV1 for CoreHost {
 
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
         let provider = self.mob_call()
-        var normal: Shared<List<RegionEntity>>? = none
+        var normal: dyn LentRegionEntities? = none
         let (region, region_world) = if let (_, r, w) = provider { (r, w) } else {
             let (entities, r, w) = match self.region_entities() { ok(v) => v, err(e) => return e }
             normal = some(entities)
@@ -5324,10 +5442,7 @@ impl HostV1 for CoreHost {
                 if v.region == region and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
             }
         } else if let entities = normal {
-            for found in entities.value {
-                let v = found.target
-                if v.region == region and v.world == region_world and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
-            }
+            entities.in_box(dim, region, region_world, box, mut out)
         }
         return STATUS_OK
     }
@@ -5820,16 +5935,25 @@ impl HostV1 for CoreHost {
             unsafe { _ = s.into_ptr() }
             return status
         }
+        let limit = s.value.bindings!.terrain_ticket_limit
         let held = s.value.bindings!.terrain_held.copy()
         let request = TerrainRequest { world: world.raw, cx: x >> 4, cz: z >> 4 }
         var e = s.value.changes()
-        if e.value.terrain_requests.contains(request) { return leave(s, e, STATUS_OK) }
+        let dup = if let seen = e.value.terrain_request_set { seen.contains(request) } else { false }
+        if dup { return leave(s, e, STATUS_OK) }
         if let active = held {
             if active.value.contains(request) { return leave(s, e, STATUS_OK) }
         }
-        let active = if let list = held { list.value.len() } else { 0usize }
-        if active + e.value.terrain_requests.len() >= MAX_TERRAIN_REQUESTS { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let active = if let set = held { set.value.len() } else { 0usize }
+        if active + e.value.terrain_requests.len() >= limit { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         e.value.terrain_requests.push(request)
+        if let seen = mut e.value.terrain_request_set {
+            seen.insert(request)
+        } else {
+            var seen = Set<TerrainRequest>()
+            seen.insert(request)
+            e.value.terrain_request_set = some(seen)
+        }
         return leave(s, e, STATUS_OK)
     }
 
@@ -6511,7 +6635,7 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
-        let is_frame = net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFF) != u64(FRAME_DIRECTION_CLOSED)
+        let is_frame = net.is_packet_frame()
         let status = if net.kind != CALL_KIND_PACKET and not is_frame {
             STATUS_WRONG_PHASE
         } else if not is_frame and (net.state == PROTOCOL_STATE_HANDSHAKE or net.no_cancel) {
@@ -6649,7 +6773,11 @@ impl HostV1 for CoreHost {
     }
 
     fn connection_translate(mut self, ctx: CtxToken, connection: AbiHandle, client_protocol: i32, flags: u32) -> i32 {
-        if client_protocol <= 0 or (flags & ~TRANSLATE_FLAG_OWN_LOGIN) != 0 {
+        let legacy = (flags & TRANSLATE_FLAG_LEGACY_LOGIN) != 0
+        if client_protocol <= 0 or
+            (flags & ~(TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_CONNECTION_HEAP | TRANSLATE_FLAG_NOTIFY_ACCEPTED | TRANSLATE_FLAG_LEGACY_LOGIN)) != 0 or
+            ((flags & TRANSLATE_FLAG_NOTIFY_ACCEPTED) != 0 and (flags & TRANSLATE_FLAG_OWN_LOGIN) == 0) or
+            (legacy and ((flags & TRANSLATE_FLAG_OWN_LOGIN) != 0 or not legacy_protocol(client_protocol))) {
             return STATUS_BAD_ARGUMENT
         }
         var s = unsafe { state_at(self.state) }
@@ -6659,6 +6787,8 @@ impl HostV1 for CoreHost {
             if b.net.kind == CALL_KIND_PACKET and b.net.state == PROTOCOL_STATE_HANDSHAKE {
                 if b.net.observe {
                     status = STATUS_DENIED
+                } else if (flags & TRANSLATE_FLAG_CONNECTION_HEAP) != 0 and not b.net.connection_heap {
+                    status = STATUS_UNSUPPORTED
                 } else {
                     status = b.net.check(connection)
                     if status == STATUS_OK {
@@ -6667,6 +6797,7 @@ impl HostV1 for CoreHost {
                                 if let owner = info.translator {
                                     if owner != b.plugin { status = STATUS_CONFLICT }
                                 }
+                                if legacy and info.protocol != client_protocol { status = STATUS_BAD_ARGUMENT }
                             }
                         }
                     }
@@ -6690,7 +6821,7 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
-        let active_frame = net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFF) != u64(FRAME_DIRECTION_CLOSED)
+        let active_frame = net.is_packet_frame()
         let status = if not active_frame {
             STATUS_WRONG_PHASE
         } else if not s.value.reserve(data.len()) {
@@ -6715,7 +6846,13 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let plugin = s.value.bindings!.plugin
         let claimed_here = ctx.scope() == SCOPE_NET and e.value.actions.translate_claim != none
-        var status = if snap.translator == some(plugin) or claimed_here { STATUS_OK } else { STATUS_DENIED }
+        var status = if ctx.scope() == SCOPE_NET and direction == DIRECTION_SERVERBOUND and s.value.bindings!.net.is_accepted_frame() {
+            STATUS_WRONG_PHASE
+        } else if snap.translator == some(plugin) or claimed_here {
+            STATUS_OK
+        } else {
+            STATUS_DENIED
+        }
         if status == STATUS_OK and not s.value.reserve(data.len() + 5) {
             status = STATUS_BUDGET_EXCEEDED
         }
@@ -6794,8 +6931,8 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         var status = STATUS_WRONG_PHASE
         if let b = s.value.bindings {
-            let closed_frame = b.net.kind == CALL_KIND_FRAME and ((b.net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
-            if closed_frame or b.net.kind == CALL_KIND_PROVIDER {
+            let notice_frame = b.net.is_closed_frame() or b.net.is_accepted_frame()
+            if notice_frame or b.net.kind == CALL_KIND_PROVIDER {
                 status = STATUS_WRONG_PHASE
             } else if b.net.observe {
                 status = STATUS_DENIED
@@ -6901,6 +7038,9 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let plugin = s.value.bindings!.plugin
         var status = if snap.translator == some(plugin) { STATUS_OK } else { STATUS_DENIED }
+        if status == STATUS_OK and (snap.translate_flags & TRANSLATE_FLAG_LEGACY_LOGIN) != 0 {
+            status = STATUS_DENIED
+        }
         if status == STATUS_OK and (snap.state != PROTOCOL_STATE_LOGIN or snap.encrypted) {
             status = STATUS_WRONG_PHASE
         }
@@ -6976,7 +7116,7 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let plugin = s.value.bindings!.plugin
         var status = if snap.translator == some(plugin) and (snap.translate_flags & TRANSLATE_FLAG_OWN_LOGIN) != 0 { STATUS_OK } else { STATUS_DENIED }
-        if status == STATUS_OK and (snap.state != PROTOCOL_STATE_LOGIN or not snap.login_ready) {
+        if status == STATUS_OK and (snap.state != PROTOCOL_STATE_LOGIN or not snap.login_ready or (ctx.scope() == SCOPE_NET and s.value.bindings!.net.is_accepted_frame())) {
             status = STATUS_WRONG_PHASE
         }
         if status == STATUS_OK {
@@ -7011,9 +7151,9 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
-        let closed_frame = net.kind == CALL_KIND_FRAME and ((net.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED)
+        let notice_frame = net.is_closed_frame() or net.is_accepted_frame()
         let bad_packet = net.kind == CALL_KIND_PACKET and net.state != PROTOCOL_STATE_HANDSHAKE
-        var status = if closed_frame or bad_packet or net.kind == CALL_KIND_PROVIDER {
+        var status = if notice_frame or bad_packet or net.kind == CALL_KIND_PROVIDER {
             STATUS_WRONG_PHASE
         } else if net.observe {
             STATUS_DENIED

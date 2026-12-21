@@ -272,6 +272,36 @@ fn say(out: mut Log, level: Level, message: String, look: own Look) {
     out.write("Server thread", level, message, look)
 }
 
+// A line on the server thread that the player who asked from chat for what it's about, `by` as
+// `Network.tell_asker` takes them, is told too; 0, as for the console or RCON, tells no one.
+fn answer(out: mut Log, network: mut Network, by: u64, level: Level, message: own String) {
+    network.tell_asker(by, message.copy())
+    say(mut out, level, message, Look.Plain)
+}
+
+// `msg` sent to the updater, which tells the player `by` is, where one asked from chat, what comes
+// of it.
+fn ask_updater(up: mut Updater, by: u64, msg: own UpdateMsg) {
+    if by != 0 {
+        up.send(UpdateMsg.ReplyTo(by))
+    }
+    up.send(msg)
+}
+
+// What a restart the player `by` asked for from chat said, they're told, where the server runs on
+// with them: it couldn't start, it's warming the new process, or it failed and the server took its
+// players back. Where it stopped, or handed them to the new process, they're told nothing here, as
+// their connection is no longer this server's to write to.
+fn tell_restart_asker(out: mut Log, network: mut Network, by: u64) {
+    let said = out.take_said()
+    if by == 0 or network.stopping() {
+        return
+    }
+    for line in said {
+        network.tell_asker(by, line.copy())
+    }
+}
+
 // `runServer`'s end for a server whose `initServer` failed, as it couldn't listen or the lists
 // from before 1.7.6 are still there (CAL-742), `Failed to initialize server` thrown, or threw
 // `exception` itself, as a ban list does (CAL-1095): logged as an unexpected exception, its crash
@@ -1023,6 +1053,7 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     }
     let features = feature_ids(boot.features)
     plugins.bind_registries(registries)
+    plugins.bind_language(language.copy())
     var configuration = match Configuration.with_plugins("calcite", links, features, registries.value, boot.packs, some(plugins.bindings.custom.copy())) {
         ok(config) => config,
         err(message) => {
@@ -3893,6 +3924,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     var waiting_empty_update: StagedUpdate? = none
     var waiting_restart_update: StagedUpdate? = none
     var update_restart_pending = false
+    // Who asked for the update that waits for a restart already running, `waiting_restart_update`:
+    // they're told when it goes in.
+    var waiting_restart_asker: u64 = 0
     var timed = match bar {
         some(_) => true,
         none => tick_times != none,
@@ -4107,54 +4141,56 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 let restart_busy = not restarter.can_restart()
                 let update_loc = out.locale()
                 if let ask = network.take_update() {
+                    let by = network.update_asker()
                     match ask {
-                        UpdateAsk.Check => up.send(UpdateMsg.CheckUpdate),
+                        UpdateAsk.Check => ask_updater(mut up, by, UpdateMsg.CheckUpdate),
                         UpdateAsk.PluginSearch(term, client) => up.send(UpdateMsg.SearchPlugins(term, client)),
                         UpdateAsk.PluginInstall(release, client) => {
-                            if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
+                            if restart_busy { answer(mut out, mut network, client, Level.Warn, updater_restart_busy(update_loc)) }
                             else { up.send(UpdateMsg.InstallPlugin(release, client)) }
                         },
                         UpdateAsk.Rollback => {
-                            if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
-                            else { up.send(UpdateMsg.Rollback) }
+                            if restart_busy { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
+                            else { ask_updater(mut up, by, UpdateMsg.Rollback) }
                         },
                         UpdateAsk.Apply(tag, include_plugins, force) => {
-                            if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
-                            else { up.send(UpdateMsg.ApplyUpdate { tag: tag, include_plugins: include_plugins, force: force }) }
+                            if restart_busy { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
+                            else { ask_updater(mut up, by, UpdateMsg.ApplyUpdate { tag: tag, include_plugins: include_plugins, force: force }) }
                         },
                     }
                 }
                 if let ask = network.take_upgrade() {
+                    let by = network.upgrade_asker()
                     match ask {
-                        UpgradeAsk.Check => up.send(UpdateMsg.CheckUpgrade),
+                        UpgradeAsk.Check => ask_updater(mut up, by, UpdateMsg.CheckUpgrade),
                         UpgradeAsk.Apply(ver, backup, include_plugins, force) => {
-                            if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
-                            else { up.send(UpdateMsg.ApplyUpgrade { target_version: ver, backup: backup, include_plugins: include_plugins, force: force }) }
+                            if restart_busy { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
+                            else { ask_updater(mut up, by, UpdateMsg.ApplyUpgrade { target_version: ver, backup: backup, include_plugins: include_plugins, force: force }) }
                         },
                     }
                 }
                 while let ev = up.next_event() {
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
-                        UpdateEvent.PluginLog(level, msg, client) => {
-                            network.tell_plugin_directory(client, msg.copy())
-                            say(mut out, level, msg, Look.Plain)
-                        },
-                        UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
+                        UpdateEvent.PluginLog(level, msg, client) => answer(mut out, mut network, client, level, msg),
+                        UpdateEvent.ReadyHotRestart { tag, commit, auto, client } => {
                             let loc = out.locale()
                             let windows = os() == "windows"
+                            // One the updater readied by itself was asked for by no one.
+                            let by = if auto { 0u64 } else { client }
                             // A plugin rollback restarts cold: an old process taking the server
                             // back would run on with the folders the rollback swapped (CAL-1732).
                             let plugin_restore = restore_pending(String(BACKUPS))
                             match restart_way(windows, auto and auto_update_when == "empty", network.players_online() > 0, network.restart_in_progress() or not restarter.can_restart(), plugin_restore) {
                                 RestartWay.WaitEmpty => {
                                     waiting_empty_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: true })
-                                    say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), is_hot(restart_after_wait(windows, plugin_restore))), Look.Plain)
+                                    answer(mut out, mut network, by, Level.Info, updater_waiting_empty(loc, tag.copy(), is_hot(restart_after_wait(windows, plugin_restore))))
                                 },
                                 RestartWay.WaitRestart => {
                                     waiting_empty_update = none
                                     waiting_restart_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: false })
-                                    say(mut out, Level.Info, updater_waiting_restart(loc, tag.copy()), Look.Plain)
+                                    waiting_restart_asker = by
+                                    answer(mut out, mut network, by, Level.Info, updater_waiting_restart(loc, tag.copy()))
                                 },
                                 RestartWay.Cold => {
                                     waiting_empty_update = none
@@ -4166,7 +4202,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                                     waiting_empty_update = none
                                     waiting_restart_update = none
                                     update_restart_pending = true
-                                    network.ask_restart(RestartAsk.Here)
+                                    network.ask_restart(RestartAsk.Here, by)
                                 },
                             }
                         },
@@ -4174,7 +4210,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             cold_exec = true
                             network.stop_for_upgrade_version(target_version)
                         },
-                        UpdateEvent.ReadyColdPluginUpdate { tag, commit, with_binary: _ } => {
+                        UpdateEvent.ReadyColdPluginUpdate { tag, commit, with_binary: _, client } => {
                             if restarter.prewarming() {
                                 restarter.cancel_prewarm()
                                 network.preflush_clear()
@@ -4183,6 +4219,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             }
                             waiting_empty_update = none
                             waiting_restart_update = some(StagedUpdate { tag: tag, commit: commit, wait_empty: false, cold: true })
+                            waiting_restart_asker = client
                         },
                     }
                 }
@@ -4205,10 +4242,12 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if waiting_restart_update != none and not network.stopping() and not network.restart_in_progress() and restarter.can_restart() {
                 if let pending = waiting_restart_update.take() {
                     let loc = out.locale()
+                    let by = waiting_restart_asker
+                    waiting_restart_asker = 0
                     if is_hot(restart_after_wait(os() == "windows", pending.cold or restore_pending(String(BACKUPS)))) {
-                        say(mut out, Level.Info, updater_restart_resuming(loc, pending.tag.copy()), Look.Plain)
+                        answer(mut out, mut network, by, Level.Info, updater_restart_resuming(loc, pending.tag.copy()))
                         update_restart_pending = true
-                        network.ask_restart(RestartAsk.Here)
+                        network.ask_restart(RestartAsk.Here, by)
                     } else {
                         cold_exec = true
                         network.stop_for_update()
@@ -4239,7 +4278,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     watch = some(s)
                 }
                 restarter.set_pending_update(waiting_restart_update.copy() ?? waiting_empty_update.copy())
+                let restart_by = network.restart_asker()
+                if restart_by != 0 { out.copy_said() }
                 restarter.restart(ask, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when.copy(), mut out)
+                tell_restart_asker(mut out, mut network, restart_by)
                 if restarter.prewarm_has_update() {
                     update_restart_pending = true
                     waiting_restart_update = none
@@ -4270,8 +4312,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     // whatever update was undone after it (CAL-1998).
                     let loc = out.locale()
                     match rollback_binary(update_exe.copy(), past_undone: true) {
-                        ok(_) => say(mut out, Level.Warn, updater_start_rolled_back(loc, false), Look.Plain),
-                        err(e) => say(mut out, Level.Error, updater_start_rollback_failed(loc, false, e), Look.Plain),
+                        ok(_) => answer(mut out, mut network, restart_by, Level.Warn, updater_start_rolled_back(loc, false)),
+                        err(e) => answer(mut out, mut network, restart_by, Level.Error, updater_start_rollback_failed(loc, false, e)),
                     }
                 }
                 let reset_now = unsafe { Instant.now() }.nanos_since(start)
@@ -4290,7 +4332,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     watch = some(s)
                 }
                 restarter.set_pending_update(waiting_restart_update.copy() ?? waiting_empty_update.copy())
+                let restart_by = network.restart_asker()
+                if restart_by != 0 { out.copy_said() }
                 restarter.restart_prewarmed(net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when.copy(), mut out)
+                tell_restart_asker(mut out, mut network, restart_by)
                 let ran_update = restarter.take_last_child_had_update()
                 if ran_update {
                     update_restart_pending = true
@@ -4312,8 +4357,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     update_restart_pending = false
                     let loc = out.locale()
                     match rollback_binary(update_exe.copy(), past_undone: true) {
-                        ok(_) => say(mut out, Level.Warn, updater_start_rolled_back(loc, true), Look.Plain),
-                        err(e) => say(mut out, Level.Error, updater_start_rollback_failed(loc, true, e), Look.Plain),
+                        ok(_) => answer(mut out, mut network, restart_by, Level.Warn, updater_start_rolled_back(loc, true)),
+                        err(e) => answer(mut out, mut network, restart_by, Level.Error, updater_start_rollback_failed(loc, true, e)),
                     }
                 }
                 let reset_now = unsafe { Instant.now() }.nanos_since(start)
@@ -4681,6 +4726,8 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
         }
     }
     s.budgets = Budgets { tick_ms: config.plugin_tick_budget_ms, worldgen_ms: config.plugin_worldgen_budget_ms, heap_mb: config.plugin_heap_mb }
+    s.terrain_ticket_limit = usize.wrap(config.plugin_terrain_tickets)
+    s.terrain_ready_ticks = u64.wrap(config.plugin_terrain_ready_ticks)
     s.fault_limit = config.plugin_fault_limit
     s.fault_window_seconds = config.plugin_fault_window_seconds
     if let calx = variable("CALX") {

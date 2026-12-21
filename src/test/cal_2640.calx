@@ -1,0 +1,323 @@
+module test.cal_2640
+
+// CAL-2640: an advancement's reward function runs at the game masters' level, so it can reload
+// the data packs, which Calcite does there and then while vanilla waits till what's under way is
+// done. A reward run by a command waits for the command to end, as vanilla queues it, but one run
+// as a player boards a boat doesn't. What was done before the reload is granted as it was done,
+// and what's still to award finds its advancement by ID:
+// - B in a boat, A boarding: B's `started_riding` grant is held while A's runs its reward, which
+//   disables a pack, taking B's advancement out, or enables one, moving the others. B still gets
+//   the reward of the advancement they did.
+// - B's two grants held as A boards, or A's own two as they kill a chicken, the first's reward
+//   enabling a pack as they're given: the second is still given as it was done.
+// - A's two criteria for boarding, the first finishing an advancement whose reward enables a
+//   pack: the second is awarded to its own advancement. Or whose reward disables the pack with
+//   the second's advancement: it's skipped, not awarded to the one now in its place.
+// - A player whose tick found every `minecraft:tick` criterion of theirs done, after a reload
+//   adding a new one and a criterion done before their next tick: they're granted it.
+// Each player's rewards add to their `cal2640` score: 100 A's boarding, 10 A's second criterion,
+// 1 and 2 B's or A's, 3 and 4 A's kills, 1000 any advancement of the pack enabled, 5 and 50 the
+// tick ones.
+
+import pack.repository.{Setup as PackSetup}
+import protocol.play.{ServerboundAttack, ServerboundInteract}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.modes.{Difficulty, GameType}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The packs: `rel` has `zz_b:ride`, `zz_d:also`, `zz_f:ride`, `zz_k:kill` and `zz_m:kill` and
+// every function; `held` has
+// `zz_e:ride`; `front` has `zz_a:a`, which the registry puts before every other, as it orders
+// them by path, then namespace, so a reload enabling it moves each of the rest a place on;
+// `tick` has `zz_0:one` and `late` `zz_z:tick`. `front`, `tick` and `late` start off.
+
+// Done by a player tagged `tag` as the trigger `trigger` goes off for them, rewarded with the
+// function `reward`.
+fn tagged(trigger: str, tag: str, reward: str) -> String {
+    return "\{\"criteria\":\{\"go\":\{\"trigger\":\"minecraft:{trigger}\",\"conditions\":\{\"player\":\{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":\{\"minecraft:nbt\":\"\{Tags:[\\\"{tag}\\\"]\}\"\}\}\}\}\},\"requirements\":[[\"go\"]],\"rewards\":\{\"function\":\"cal2640:{reward}\"\}\}"
+}
+
+// Done on every tick, rewarded with the function `reward`.
+fn ticking(reward: str) -> String {
+    return "\{\"criteria\":\{\"go\":\{\"trigger\":\"minecraft:tick\"\}\},\"requirements\":[[\"go\"]],\"rewards\":\{\"function\":\"cal2640:{reward}\"\}\}"
+}
+
+// Never done by playing.
+const WRONG: str = #"{"criteria":{"go":{"trigger":"minecraft:impossible"}},"requirements":[["go"]],"rewards":{"function":"cal2640:a"}}"#
+
+const ENABLE_FRONT: str = "execute if entity @s[tag=front] run datapack enable \"file/front\"\n"
+const FN_A: str = "scoreboard players add @s cal2640 1000\n"
+const FN_B: str = "scoreboard players add @s cal2640 100\nexecute if entity @s[tag=drop] run datapack disable \"file/held\"\n"
+const FN_D: str = "scoreboard players add @s cal2640 10\n"
+const FN_E: str = "scoreboard players add @s cal2640 1\n"
+const FN_F: str = "scoreboard players add @s cal2640 2\n"
+const FN_K: str = "scoreboard players add @s cal2640 3\n"
+const FN_M: str = "scoreboard players add @s cal2640 4\n"
+const FN_T1: str = "scoreboard players add @s cal2640 5\n"
+const FN_T2: str = "scoreboard players add @s cal2640 50\n"
+
+const MCMETA: str = #"{"pack":{"description":"cal2640","min_format":129,"max_format":129}}"#
+
+// `text` as the file `name` in the folder `dir`, made where it isn't.
+fn put(dir: String, name: String, text: String) {
+    make_dir_all(dir.copy())!
+    write_text(join(dir, name), text)!
+}
+
+// The pack `name` in `packs` with its advancements, each `(namespace, path, json)`.
+fn write_pack(packs: String, name: str, advancements: List<(String, String, String)>) {
+    let root = join(packs, name)
+    put(root.copy(), String("pack.mcmeta"), String(MCMETA))
+    for (namespace, path, json) in advancements {
+        put(join(root.copy(), "data/{namespace}/advancement"), "{path}.json", json.copy())
+    }
+}
+
+// The packs, in the world's data pack folder `packs`, emptied first.
+fn write_packs(packs: String) {
+    if is_dir(packs.copy()) {
+        remove_dir_all(packs.copy())!
+    }
+    write_pack(packs.copy(), "rel", [(String("zz_b"), String("ride"), tagged("started_riding", "a", "b")), (String("zz_d"), String("also"), tagged("started_riding", "a2", "d")), (String("zz_f"), String("ride"), tagged("started_riding", "b2", "f")), (String("zz_k"), String("kill"), tagged("player_killed_entity", "k", "k")), (String("zz_m"), String("kill"), tagged("player_killed_entity", "k", "m"))])
+    let functions = join(packs.copy(), "rel/data/cal2640/function")
+    for (name, text, front) in [("a", FN_A, false), ("b", FN_B, true), ("d", FN_D, true), ("e", FN_E, true), ("f", FN_F, true), ("k", FN_K, true), ("m", FN_M, true), ("t1", FN_T1, false), ("t2", FN_T2, false)] {
+        put(functions.copy(), "{name}.mcfunction", if front { "{text}{ENABLE_FRONT}" } else { String(text) })
+    }
+    write_pack(packs.copy(), "held", [(String("zz_e"), String("ride"), tagged("started_riding", "b", "e"))])
+    write_pack(packs.copy(), "front", [(String("zz_a"), String("a"), String(WRONG))])
+    write_pack(packs.copy(), "tick", [(String("zz_0"), String("one"), ticking("t1"))])
+    write_pack(packs, "late", [(String("zz_z"), String("tick"), ticking("t2"))])
+}
+
+// `base` with its data packs in `packs`.
+fn with_packs(base: Vanilla, packs: String) -> Vanilla {
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup {
+        datapacks: packs.copy(),
+        make: false,
+        safe: false,
+        init: true,
+        features: VANILLA_FEATURES,
+        config: DataPacks { enabled: [String("vanilla")], disabled: [] },
+    })
+    v.world.allow = some(AllowList.nothing())
+    return v
+}
+
+// A server for the case `name` with the players `names`, in that order, in creative mode, the
+// packs `rel` and `held` on, the rest off, and the `cal2640` score. Its world has a `level.dat`,
+// where the packs on are kept.
+fn begin(v: Vanilla, rsa: RsaKey, name: String, names: List<str>) -> Rig {
+    let (made, _) = one_player(v, rsa, "cal2640-{name}", String(names[0]), true)
+    var rig = made
+    var data = LevelData.new_world(String("cal2640"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [String("file/front"), String("file/tick"), String("file/late")] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("cal2640"), String("calcite"))
+    rig.server.find_packs_at_start()
+    for i in 1..names.len() {
+        _ = rig.join(String(names[i]))
+    }
+    rig.console(String("reload"))
+    let on = answer(mut rig, String("datapack list enabled"))
+    check(on.contains("file/rel") and on.contains("file/held") and not on.contains("file/front") and not on.contains("file/tick") and not on.contains("file/late"), "{name}: packs on: {on}")
+    rig.console(String("scoreboard objectives add cal2640 dummy"))
+    for n in names {
+        rig.console("scoreboard players set {n} cal2640 0")
+    }
+    rig.console(String("gamemode creative @a"))
+    return rig
+}
+
+// The player `who`'s `cal2640` score.
+fn score(rig: mut Rig, who: str) -> i32 {
+    let got = answer(mut rig, "scoreboard players get {who} cal2640")
+    let at = got.find(" has ") ?? panic("no score for {who}: {got}")
+    let rest = got[at + 5..]
+    let end = rest.find(" ") ?? rest.len()
+    return i32.parse(rest[..end]) ?? panic("could not parse a score from {got}")
+}
+
+fn expect(rig: mut Rig, case: String, who: str, want: i32) {
+    let got = score(mut rig, who)
+    check(got == want, "{case}: {who} scored {got}, want {want}")
+}
+
+// The entity `what` summoned by A, the rig's first client, its entity ID as A's client was told
+// it.
+fn summoned(rig: mut Rig, what: str) -> i32 {
+    let before = rig.clients[0].seen.len()
+    rig.console("execute at A run summon {what}")
+    rig.tick()
+    check(rig.clients[0].seen.len() == before + 1, "A saw {rig.clients[0].seen.len() - before} entities added, not {what} alone")
+    return rig.clients[0].seen[before]
+}
+
+// A boat by A.
+fn boat(rig: mut Rig) -> i32 {
+    return summoned(mut rig, "minecraft:oak_boat ~ ~ ~1")
+}
+
+// B in the boat, put there by the console.
+fn seat_b(rig: mut Rig) {
+    rig.console(String("ride B mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.tick()
+}
+
+// A boarding the boat `id` as the client asks to, `ServerboundInteract`, outside any command.
+fn board(rig: mut Rig, id: i32) {
+    rig.send(0, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(2)
+    let aboard = answer(mut rig, String("execute as @e[type=minecraft:oak_boat] on passengers if entity @s[name=A]"))
+    check(aboard.contains("Test passed"), "A never boarded: {aboard}")
+}
+
+// B in the boat, tagged "b", then A boarding, tagged "a" and `mode`: B's grant of `zz_e:ride` is
+// held while A's of `zz_b:ride` runs its reward, which with "drop" disables `held`, taking
+// `zz_e:ride` out, and with "front" enables `front`, moving the rest. B gets 1, as they did
+// `zz_e:ride`, and A 100.
+fn held_rider(v: Vanilla, rsa: RsaKey, mode: str) {
+    let case = "held rider ({mode})"
+    var rig = begin(v, rsa, "held-{mode}", ["A", "B"])
+    let id = boat(mut rig)
+    seat_b(mut rig)
+    rig.console(String("tag B add b"))
+    rig.console(String("tag A add a"))
+    rig.console("tag A add {mode}")
+    board(mut rig, id)
+    let on = answer(mut rig, String("datapack list enabled"))
+    check(on.contains("file/held") == (mode != "drop") and on.contains("file/front") == (mode == "front"), "{case}: the reward never changed the packs: {on}")
+    expect(mut rig, case, "B", 1)
+    expect(mut rig, case, "A", 100)
+    stopped(mut rig)
+}
+
+// B in the boat, tagged "b", "b2" and "front", then A boarding: B's grants of `zz_e:ride` and
+// `zz_f:ride` are both held and given one after the other, and the first's reward enables
+// `front`. B gets 1 and 2 all the same.
+fn held_pair(v: Vanilla, rsa: RsaKey) {
+    let case = String("held pair")
+    var rig = begin(v, rsa, String("pair"), ["A", "B"])
+    let id = boat(mut rig)
+    seat_b(mut rig)
+    rig.console(String("tag B add b"))
+    rig.console(String("tag B add b2"))
+    rig.console(String("tag B add front"))
+    board(mut rig, id)
+    check(answer(mut rig, String("datapack list enabled")).contains("file/front"), "{case}: B's reward never enabled front")
+    expect(mut rig, case, "B", 3)
+    expect(mut rig, case, "A", 0)
+    stopped(mut rig)
+}
+
+// A, tagged "a", "a2" and "front", boarding the boat alone: `zz_b:ride` and `zz_d:also` both
+// listen, and whichever is awarded first enables `front` with its reward. A gets 100 and 10.
+fn two_criteria(v: Vanilla, rsa: RsaKey) {
+    let case = String("two criteria")
+    var rig = begin(v, rsa, String("criteria"), ["A"])
+    let id = boat(mut rig)
+    rig.console(String("tag A add a"))
+    rig.console(String("tag A add a2"))
+    rig.console(String("tag A add front"))
+    board(mut rig, id)
+    check(answer(mut rig, String("datapack list enabled")).contains("file/front"), "{case}: A's reward never enabled front")
+    expect(mut rig, case, "A", 110)
+    stopped(mut rig)
+}
+
+// A, tagged "a", "b" and "drop", boarding the boat alone: `zz_b:ride` and `zz_e:ride` both
+// listen, and `zz_b:ride`'s reward, awarded first, disables `held`, taking `zz_e:ride` out. It's
+// skipped, A's progress being read again without it, so A gets 100 and never `zz_f:ride`, which
+// took its place. Vanilla, reloading only once what's under way is done, would give it as well
+// (CAL-2652).
+fn criterion_removed(v: Vanilla, rsa: RsaKey) {
+    let case = String("criterion removed")
+    var rig = begin(v, rsa, String("removed"), ["A"])
+    let id = boat(mut rig)
+    rig.console(String("tag A add a"))
+    rig.console(String("tag A add b"))
+    rig.console(String("tag A add drop"))
+    board(mut rig, id)
+    check(not answer(mut rig, String("datapack list enabled")).contains("file/held"), "{case}: A's reward never disabled held")
+    let other = answer(mut rig, String("execute if entity @a[name=A,advancements=\{zz_f:ride=true\}]"))
+    check(not other.contains("Test passed"), "{case}: A was awarded zz_f:ride")
+    expect(mut rig, case, "A", 100)
+    stopped(mut rig)
+}
+
+// A, tagged "k" and "front", killing a chicken with one blow: their grants of `zz_k:kill` and
+// `zz_m:kill` are both held while the level's entities are out and given once they're back, and
+// the first's reward enables `front`. A gets 3 and 4 all the same.
+fn held_kills(v: Vanilla, rsa: RsaKey) {
+    let case = String("held kills")
+    var rig = begin(v, rsa, String("kills"), ["A"])
+    let id = summoned(mut rig, "minecraft:chicken ~ ~ ~1 \{NoAI:1b,Health:1.0f\}")
+    rig.console(String("tag A add k"))
+    rig.console(String("tag A add front"))
+    rig.tick_n(10)
+    rig.send(0, packet(ServerboundAttack { entity_id: id }, State.Play))
+    rig.tick_n(2)
+    let left = answer(mut rig, String("execute if entity @e[type=minecraft:chicken]"))
+    check(not left.contains("Test passed"), "{case}: the chicken lived: {left}")
+    check(answer(mut rig, String("datapack list enabled")).contains("file/front"), "{case}: A's reward never enabled front")
+    expect(mut rig, case, "A", 7)
+    stopped(mut rig)
+}
+
+// `tick` enabled, so A does `zz_0:one`, after which their tick finds every `minecraft:tick`
+// criterion of theirs done and notes it; then `late` enabled, adding `zz_z:tick`, and before A's
+// next tick, `minecraft:story/root` granted them, a criterion no longer listened for again, as
+// one was before the reload read their advancements again. A gets 5 and then 50.
+fn tick_added(v: Vanilla, rsa: RsaKey) {
+    let case = String("tick added")
+    var rig = begin(v, rsa, String("tick"), ["A"])
+    rig.console(String("datapack enable \"file/tick\""))
+    rig.tick_n(3)
+    expect(mut rig, case, "A", 5)
+    rig.console(String("datapack enable \"file/late\""))
+    rig.console(String("advancement grant A only minecraft:story/root"))
+    rig.tick_n(3)
+    expect(mut rig, case, "A", 55)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    let only = variable("CALCITE_CAL2640_CASE") ?? String()
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "packs")
+    write_packs(packs.copy())
+    let v = with_packs(load_vanilla_data(), packs)
+    let rsa = RsaKey.generate(1024)
+    for c in ["front", "drop", "pair", "kills", "criteria", "removed", "tick"] {
+        if not only.is_empty() and only != c {
+            continue
+        }
+        if c == "front" or c == "drop" {
+            held_rider(v, rsa, c)
+        } else if c == "pair" {
+            held_pair(v, rsa)
+        } else if c == "kills" {
+            held_kills(v, rsa)
+        } else if c == "criteria" {
+            two_criteria(v, rsa)
+        } else if c == "removed" {
+            criterion_removed(v, rsa)
+        } else {
+            tick_added(v, rsa)
+        }
+        println("cal_2640: {c} ok")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -4,7 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
 import { CreatorList, CreatorPage } from '@/components/store/creators';
-import { StoreAccountActions } from '@/components/store/header';
+import { listAt, StoreAccountActions, StoreTabs } from '@/components/store/header';
 import { SaveButton } from '@/components/store/parts';
 import { StoreImage } from '@/components/store/store-image';
 import { Rich } from '@/components/store/rich';
@@ -515,9 +515,11 @@ const RECORD = {
 };
 
 test('a publisher record keeps only what the pages can show safely', () => {
-	assert.deepEqual(publisherOf(RECORD), { account: RECORD.publisher, login: 'some-one', profile: RECORD.profile });
+	assert.deepEqual(publisherOf(RECORD), { account: RECORD.publisher, login: 'some-one', profile: RECORD.profile, verified: false });
+	assert.equal(publisherOf({ ...RECORD, verified: true })?.verified, true);
+	assert.equal(publisherOf({ ...RECORD, verified: 'yes' })?.verified, false);
 	const bare = publisherOf({ ...RECORD, login: '-lead', profile: { name: ' ', bio: '', website: 'http://plain.invalid', discord: 'javascript:alert(1)', x: 'not a handle' } });
-	assert.deepEqual(bare, { account: RECORD.publisher, profile: { name: '', bio: '' } });
+	assert.deepEqual(bare, { account: RECORD.publisher, profile: { name: '', bio: '' }, verified: false });
 	for (const account_id of ['0042', '', 'x', '1'.repeat(21)]) assert.equal(publisherOf({ ...RECORD, publisher: { provider: 'github', account_id } }), null, account_id);
 	assert.equal(publisherOf({ ...RECORD, publisher: { provider: 'gitlab', account_id: '4242' } }), null);
 	assert.equal(displayName(STORE_EN, bare), 'Creator');
@@ -557,7 +559,7 @@ test('creators group the catalogue by publisher, most downloaded first', () => {
 	assert.ok(creators.every((c, i) => i === 0 || creators[i - 1].downloads >= c.downloads));
 	const a = avatarOf(RECORD.publisher);
 	assert.deepEqual(avatarOf(RECORD.publisher), a);
-	assert.ok(a.hue >= 0 && a.hue < 360 && a.cells.every(([x, y]) => x >= 1 && x <= 3 && y >= 1 && y <= 5));
+	assert.ok(a.every(([x, y]) => x >= 1 && x <= 3 && y >= 1 && y <= 5));
 	assert.notDeepEqual(avatarOf({ provider: 'github', account_id: '4243' }), a);
 });
 
@@ -581,15 +583,50 @@ test('plugins, mod ports and creators have the same browse tabs without counts',
 	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
 	const render = (content: React.ReactNode) => renderToStaticMarkup(createElement(StoreProvider, store, content));
 	for (const tab of ['plugins', 'ports', 'creators'] as const) {
-		const html = render(tab === 'creators' ? createElement(CreatorList, { creators: [] }) :
-			createElement(Shop, { tab, projects: [], shelves: [], event: null }));
-		const nav = html.match(/<nav class="tabs"[^>]*>.*?<\/nav>/)?.[0] ?? '';
+		const nav = render(createElement(StoreTabs, { current: tab }));
 		const active = tab === 'plugins' ? '/plugins' : `/plugins/${tab}`;
+		assert.match(nav, /^<nav class="tabs"/);
 		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="page")(?=[^>]*href="${active}")[^>]*>`));
+		assert.equal(nav.match(/aria-current/g)?.length, 1);
 		assert.match(nav, />Plugins<\/a>.*>Mod Ports<\/a>.*>Creators<\/a>/);
 		assert.doesNotMatch(nav, /<small|target="_blank"/);
-		assert.doesNotMatch(html, /<h1>Browse.*?<small|class="btn saved-filter"[^>]*>.*?<small/);
+		// a page inside a list marks the list, not itself
+		assert.match(render(createElement(StoreTabs, { current: tab, inside: true })), new RegExp(`<a(?=[^>]*aria-current="true")(?=[^>]*href="${active}")[^>]*>`));
+		// the bar over the page has the tabs, so the page has none of its own
+		const html = render(tab === 'creators' ? createElement(CreatorList, { creators: [] }) :
+			createElement(Shop, { tab, projects: [], shelves: [], event: null }));
+		assert.doesNotMatch(html, /<nav class="tabs"/);
 	}
+	const catalogued = catalogueOf(NEWEST);
+	for (const tab of ['plugins', 'ports'] as const) {
+		const html = render(createElement(Shop, { tab, projects: catalogued[tab], shelves: [], event: null }));
+		const tools = html.match(/<div class="tools">.*?<div class="layouts"/)?.[0] ?? '';
+		assert.match(tools, /<h2>Browse<\/h2>/);
+		assert.match(tools, /class="toggle saved-filter"/);
+		assert.doesNotMatch(tools.replace(/<[^>]*>/g, ' '), /\d/);
+		// the Filters button comes before the filters it opens
+		assert.ok(html.indexOf('class="toggle filters"') < html.indexOf('id="store-filters"'), html);
+	}
+});
+
+test('a store page marks the list it is, or the one it belongs to', () => {
+	const at = (path: string) => {
+		const { current, inside } = listAt(path);
+		return [current, inside];
+	};
+	assert.deepEqual(at('/plugins'), ['plugins', false]);
+	assert.deepEqual(at('/plugins/teacup'), ['plugins', true]);
+	assert.deepEqual(at('/plugins/ports'), ['ports', false]);
+	assert.deepEqual(at('/plugins/ports/teacup'), ['ports', true]);
+	assert.deepEqual(at('/plugins/creators'), ['creators', false]);
+	assert.deepEqual(at('/plugins/creators/github/4242'), ['creators', true]);
+	assert.deepEqual(at('/plugins/studio'), [undefined, false]);
+	assert.deepEqual(at('/plugins/studio/new'), [undefined, false]);
+	assert.deepEqual(at('/plugins/admin'), [undefined, false]);
+	assert.deepEqual(at('/plugins/admin/webhooks'), [undefined, false]);
+	// a plugin whose ID only starts like a store page's name is still a plugin
+	assert.deepEqual(at('/plugins/studio-lights'), ['plugins', true]);
+	assert.deepEqual(at('/plugins/portstone'), ['plugins', true]);
 });
 
 test('the Store account menu and Studio link to Admin only for an admin session', () => {
@@ -626,4 +663,7 @@ test('a creator page shows the profile as text, with tabs only when there are bo
 	assert.match(empty, /0 downloads/);
 	assert.match(empty, /No published plugins yet/);
 	assert.doesNotMatch(empty, /class="portfolio"/);
+	assert.doesNotMatch(empty, /class="verified"/);
+	assert.match(render([], { ...RECORD, verified: true }), /class="verified".*Verified/);
+	assert.doesNotMatch(render([], { ...RECORD, verified: true }), /Remove verification|>Verify</, 'no admin button before the session says admin');
 });

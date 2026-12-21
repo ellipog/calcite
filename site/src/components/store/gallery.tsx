@@ -52,15 +52,19 @@ function Viewer({ project, start, onClose }: { project: Project; start: number; 
 			{/* eslint-disable-next-line @next/next/no-img-element */}
 			<img alt={shot.alt} src={shot.url} width={shot.width} height={shot.height} />
 			<footer>
-				<button type="button" className="btn" onClick={() => setI(wrap(i - 1))}>
-					{d.gallery.prev}
-				</button>
-				<span>
-					{i + 1} / {shots.length}
-				</span>
-				<button type="button" className="btn" onClick={() => setI(wrap(i + 1))}>
-					{d.gallery.nextShort}
-				</button>
+				{shots.length > 1 && (
+					<>
+						<button type="button" className="btn" onClick={() => setI(wrap(i - 1))}>
+							{d.gallery.prev}
+						</button>
+						<button type="button" className="btn" onClick={() => setI(wrap(i + 1))}>
+							{d.gallery.nextShort}
+						</button>
+						<span>
+							{i + 1} / {shots.length}
+						</span>
+					</>
+				)}
 				<button type="button" className="btn" onClick={() => ref.current?.close()}>
 					{d.gallery.close}
 				</button>
@@ -103,9 +107,6 @@ export function Gallery({ project, children }: { project: Project; children?: Re
 			</div>
 			{shots.length > 1 && (
 				<>
-					<span className="frame-count">
-						{current + 1} / {shots.length}
-					</span>
 					<div className="thumbs">
 						<button type="button" className="btn" aria-label={d.gallery.previous} onClick={() => show(current - 1)}>
 							<Icon name="back" />

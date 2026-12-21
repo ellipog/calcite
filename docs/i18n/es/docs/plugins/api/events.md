@@ -1081,3 +1081,20 @@ Pérdida neta de durabilidad tras aplicar encantamientos y reparaciones del mism
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `changes` | `nbt` | no | Lista de compuestos con slot (índice del menú del jugador 0-45, o 46 para el cursor del menú abierto), item (pila antes del primer cambio de durabilidad de ese objeto en el tick), max y left (durabilidad restante, 0 si se rompió). |
+
+## player_equipment_changed
+
+Estado final del equipo en la barrera de plugins. La primera observación, la reaparición y la recarga del plugin generan una instantánea nueva. Después se agrupan los cambios, incluidos los de cantidad y componentes. Se omiten las ranuras vacías.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 72 | 1.7 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que lleva o sostiene los objetos. |
+| `revision` | `i64` | no | Número positivo de observación en esta conexión. Cada revisión nueva sustituye por completo la anterior. |
+| `initial` | `bool` | no | Verdadero para una instantánea nueva, incluso sin equipo. |
+| `before` | `nbt` | no | Equipo anterior por ranura o un compuesto vacío en una instantánea nueva. |
+| `after` | `nbt` | no | Objetos actuales por ranura (mainhand, offhand, feet, legs, chest, head, body, saddle). |
+| `unavailable` | `bool` | no | Si el equipo no cabe en el evento, ambos compuestos están vacíos. Descarta las bonificaciones anteriores y espera una instantánea nueva. Opcional. |

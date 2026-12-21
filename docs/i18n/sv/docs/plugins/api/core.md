@@ -1,0 +1,191 @@
+---
+title: Kärna
+description: Funktionerna i calcite_v1 i gruppen core.
+---
+
+# Kärna
+
+Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
+
+ABI-versionen, funktioner, behörigheter, fel, loggning, och indata och utdata för det aktuella anropet.
+
+## abi_version
+
+Värdens ABI-version. En plugin som byggts mot en senare delversion kontrollerar funktioner innan den använder funktioner som lagts till sedan dess.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: `u32`. Versionen som `major << 16 | minor`.
+
+## has_feature
+
+Om den här värden tillhandahåller en funktion (`host.has(feature)`).
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `feature` | `u32` | Funktionens bit. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## has_capability
+
+Om den här pluginen har tilldelats en behörighet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `capability` | `u32` | Behörighetens bit. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## last_error
+
+Varför det senaste anropet i det här anropet misslyckades, i ord, för loggar och meddelanden.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Meddelandet, tomt om inget anrop har misslyckats.
+
+## log
+
+Skriver en rad till serverloggen under pluginens namn.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `level` | [`enum:LogLevel`](types.md#loglevel) | Hur allvarlig raden är. |
+| `message` | `str` | Raden. |
+
+Returnerar 0 vid framgång.
+
+## plugin_id
+
+Pluginens id, från dess `plugin.toml`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 5 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Id:t.
+
+## invocation_input
+
+Indata för det aktuella anropet från värden, som dess `CallKind` beskriver. Indata hämtas av pluginen, så värden skriver aldrig oinbjuden i pluginens minne.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 6 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Indata.
+
+## invocation_output
+
+Sätter utdata för det aktuella anropet från värden: resultatet av en leverantörsåtgärd eller ett tjänsteanrop, eller ett kommandos förslag.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 7 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `data` | `bytes` | Utdata, som ersätter det som satts tidigare. |
+
+Returnerar 0 vid framgång.
+
+## scratch_read
+
+Läser upp till `len` byte av en tillfällig buffert med början vid `offset`, för stora resultat som läses i delar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | Bufferten. |
+| `offset` | `u64` | Den första byten att läsa. |
+| `len` | `u32` | Största antal byte att läsa. |
+
+Resultat: `bytes`. Högst `len` byte från `offset`, eller tomt när `offset` är vid eller efter slutet.
+
+## scratch_free
+
+Frigör en tillfällig buffert innan anropet slutar, vilket ändå skulle frigöra den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 9 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | Bufferten. |
+
+Returnerar 0 vid framgång.
+
+## take_result
+
+Hela resultatet av det här anropets senaste anrop vars resultat av typen `str`, `bytes` eller layout var längre än dess buffert, som värden behöll, så att anroparen läser det utan att köra anropet igen. Ger `not_found` när inget är behållet. Behållna byte tillhör anropet, rensas när ett anrop får plats med dem, behålls om det här anropets buffert är för liten, och släpps när anropet slutar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 135 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. De behållna resultatbytena.

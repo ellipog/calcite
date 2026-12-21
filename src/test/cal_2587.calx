@@ -1,0 +1,108 @@
+/// The idle allocator trim, which has glibc's `malloc_trim` give the system's allocator's free
+/// pages back, must never close libc (CAL-2587), as the chunk workers' start helpers must not
+/// (CAL-2578). Closing a library has the runtime write out each live panic trace with frames in
+/// it, nearly every trace for libc, under the lock a native plugin call takes as it leaves its
+/// heap after a panic or with a reset, so a trim that closed libc soon after a plugin's panic or
+/// fuel trap would hold plugin calls up for seconds. A caught panic's trace stands in for the
+/// plugin's here: the runtime keeps both in one list. This catches a close, not how often libc is
+/// opened, which nothing counts. Off Linux the trim doesn't open libc at all.
+module test.cal_2587
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import registry.registries.{Registries}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.network.{ALLOC_IDLE_TICKS, LoginSettings, Network, StatusInfo}
+import server.play.{World, WorldState}
+import server.status.{ServerStatus}
+import std.env.{os}
+import std.net.{Net}
+import std.panic.{Panic, isolate_owned}
+import world.clocks.{Clocks}
+import world.weather.{Weather}
+
+extern "C" {
+    // How many traces the runtime has written out, as Calx's own lazy-trace tests count them.
+    fn cx_trace_symbolize_count() -> u64
+}
+
+fn written_out() -> u64 {
+    return unsafe { cx_trace_symbolize_count() }
+}
+
+fn dive(n: own i64) -> i64 {
+    if n <= 0 {
+        panic("cal_2587 trace")
+    }
+    return dive(n - 1) + 1
+}
+
+// A caught panic, holding a trace the runtime hasn't written out yet.
+fn caught() -> Panic {
+    return match isolate_owned(40, dive) {
+        ok(_) => panic("dive returned"),
+        err(p) => p,
+    }
+}
+
+fn make_server(link: own Link) -> Network {
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-2587"), 20, none), motd: "CAL-2587" }
+    let config = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    return Network.new(link, status, settings, Language.empty(), Services.offline(), config, World.defaults())
+}
+
+fn test_idle_trims_leave_live_traces() {
+    var live = List<Panic>()
+    for _ in 0..4 {
+        live.push(caught())
+    }
+    let before = written_out()
+
+    // An empty server trims after `ALLOC_IDLE_TICKS` quiet ticks, then again 39 and 99 ticks on.
+    var idle = make_server(Link.live(Net.new()!))
+    var now: u64 = 1000000000
+    for _ in 0u32..(ALLOC_IDLE_TICKS + 110) {
+        idle.tick(now)
+        now += 50000000
+    }
+    assert(idle.alloc_trim_count() == 1, "idle server trimmed {idle.alloc_trim_count()} times, not once")
+
+    // Emptied for a second, it pauses and trims at once, through `trim_alloc_now`.
+    var pausing = make_server(Link.live(Net.new()!))
+    pausing.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], pause_when_empty: 1, seeds: [] })
+    var paused = false
+    for _ in 0..20 {
+        pausing.tick(now)
+        now += 50000000
+        for e in pausing.take_logs() {
+            if e.message.contains("Server empty for 1 seconds, pausing") {
+                paused = true
+            }
+        }
+        if paused {
+            break
+        }
+    }
+    assert(paused, "server never paused")
+    assert(pausing.alloc_trim_count() == 1, "pausing server trimmed {pausing.alloc_trim_count()} times, not once")
+
+    let after = written_out()
+    assert(after == before, "idle trims wrote out {after - before} live panic traces, so they closed a library")
+    // The traces were live all along: reading them is what writes them out. Windows CI runs the
+    // tests without their PDB, where a trace is written out empty, so only Linux checks the names.
+    for p in live {
+        let named = p.trace.contains("cal_2587.dive")
+        assert(named or os() != "linux", "trace names dive: {p.trace}")
+    }
+    let read = written_out() - after
+    assert(read >= 4, "reading the 4 held traces wrote out {read}, so the check above didn't see them all live")
+    println("ok test_idle_trims_leave_live_traces")
+}
+
+pub fn main() {
+    test_idle_trims_leave_live_traces()
+    println("ok")
+}

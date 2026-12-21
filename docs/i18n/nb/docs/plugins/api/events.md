@@ -1081,3 +1081,20 @@ Netto tap av holdbarhet etter fortryllelser og reparasjoner i samme tikk, som Me
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `changes` | `nbt` | nei | Liste med sammensatte tagger med slot (plass 0-45 i spillerens meny, eller 46 for markøren i åpen meny), item (stabelen før itemets første holdbarhetsendring i tikket), max og left (gjenværende holdbarhet, 0 når ødelagt). |
+
+## player_equipment_changed
+
+Spillerens endelige utstyr ved synkronisering av programtillegg. Første observasjon, gjenoppståelse og ny innlasting gir et nytt øyeblikksbilde. Senere endringer samles, også antall og komponenter. Tomme plasser utelates.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 72 | 1.7 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som bærer eller holder gjenstandene. |
+| `revision` | `i64` | nei | Positivt observasjonsnummer for denne tilkoblingen. En ny revisjon erstatter hele forrige øyeblikksbilde. |
+| `initial` | `bool` | nei | Sann ved nytt øyeblikksbilde, også uten utstyr. |
+| `before` | `nbt` | nei | Forrige utstyr per plass eller en tom sammensatt tagg ved nytt øyeblikksbilde. |
+| `after` | `nbt` | nei | Gjeldende stabler etter plass (mainhand, offhand, feet, legs, chest, head, body, saddle). |
+| `unavailable` | `bool` | nei | Sann når utstyret ikke får plass i hendelsen. Begge taggene er tomme. Forkast tidligere bonuser og vent på et nytt øyeblikksbilde. Valgfritt. |

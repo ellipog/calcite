@@ -4,8 +4,8 @@
 import type { ApiListing, Image, Shelf } from '../listing';
 import { INDEX } from './index';
 
-const TOP = { en: 'Top this month', zh: '本月热门', ja: '今月のトップ', es: 'Lo más descargado del mes', pt: 'Mais baixados do mês', nb: 'Mest lastet ned denne måneden' };
-const PICKS = { en: 'Elliot’s picks', zh: 'Elliot 精选', ja: 'Elliot のおすすめ', es: 'Selección de Elliot', pt: 'Escolhas do Elliot', nb: 'Elliots favoritter' };
+const TOP = { en: 'Top this month', zh: '本月热门', ja: '今月のトップ', es: 'Lo más descargado del mes', pt: 'Mais baixados do mês', nb: 'Mest lastet ned denne måneden', sv: 'Mest nedladdade den här månaden' };
+const PICKS = { en: 'Elliot’s picks', zh: 'Elliot 精选', ja: 'Elliot のおすすめ', es: 'Selección de Elliot', pt: 'Escolhas do Elliot', nb: 'Elliots favoritter', sv: 'Elliots favoriter' };
 
 export const SHELVES: Shelf[] = [
 	{ id: 'plugins-top', tab: 'plugins', title: TOP, ranked: true, items: ['whalefall', 'pillowferry', 'snailpress', 'puddleswap', 'cloudcustoms'] },

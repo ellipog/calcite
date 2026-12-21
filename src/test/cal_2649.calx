@@ -1,0 +1,488 @@
+/// Regression test for CAL-2649: a border chunk saved at `minecraft:initialize_light` keeps the
+/// light its lit neighbors spread into it (CAL-901) when the generator reads it for a chunk made
+/// beside it and lets it go again, as vanilla's `SerializableChunkData.read` queues the light
+/// saved for its engine and `copyOf` saves the layers the engine holds, at the chunk's own
+/// persisted status. It's run from the repository's root, on the overworld read from the server
+/// jar at oracle/jars/.
+///
+/// - Parked as the server stops, as the scheduler starts again, or evicted as cold, it's saved
+///   with that light at that status, and with what the decoration beside it put in it.
+/// - The same where a map claims its structure start meanwhile, whose reference it's saved with.
+/// - One saved there with no light gets none, and one saved at `minecraft:features` or
+///   `minecraft:terrain` is saved again at the status it was taken to, with no light.
+/// - Over a restart, on the disk, with nothing asked of the chunk itself.
+module test.cal_2649
+
+import protocol.play.{LightData, LightLayer}
+import server.chunk_jobs.{Ask, ChunkContext, ChunkJobs, Done, INIT_GONE, INIT_WANT, LetGo, Loaded, SavedChunk, Whole, let_go_asks, pending_read, saved_of}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.time.{Instant}
+import storage.chunk.{ChunkData, Retrogen}
+import storage.region.{Compression, Stored, encode}
+import storage.regions.{ChunkRead, StartsScan}
+import test.support.refs_saved.{OverworldEnv, load_overworld, written_and_read}
+import world.pos.{ChunkPos}
+import worldgen.generator.{BLOCK_SHIFT, Job, Made, TerrainJob, Worker, parked_data}
+import worldgen.locate.{Saved as Look, scan_known}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
+
+const MIN_SECTION: i32 = -4
+const SECTIONS: i32 = 24
+// The light layers saved, from the section below the world: that one, section -1, and the one
+// above the world.
+const BELOW: usize = 0
+const MID: usize = 4
+const ABOVE: usize = 25
+const LAYERS: usize = 26
+
+const MOST: u64 = 180000000000
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+/// A light layer no light engine would make, so one saved is the one read.
+fn pattern(seed: u32) -> List<u8> {
+    var out = List<u8>()
+    for i in 0u32..2048u32 {
+        out.push(u8.wrap((i * 37u32 + seed) % 255u32 + 1u32))
+    }
+    return out
+}
+
+fn signed(layer: List<u8>) -> List<i8> {
+    var out = List<i8>()
+    for b in layer {
+        out.push(i8.wrap(b))
+    }
+    return out
+}
+
+fn no_layers() -> List<List<u8>?> {
+    var out = List<List<u8>?>()
+    for _ in 0..LAYERS {
+        out.push(none)
+    }
+    return out
+}
+
+/// `data` as a save the generator looks at.
+fn look(ctx: ChunkContext, data: ChunkData) -> Stored {
+    var bytes = List<u8>()
+    data.copy().write_bytes(ctx.format, mut bytes)!
+    return pending_read(encode(bytes, Compression.Stored))
+}
+
+/// The light in `data`, one layer a section from below the world up, the last saved at a height
+/// over those before it, as vanilla's read queues them.
+fn layers_in(data: ChunkData) -> (List<List<i8>?>, List<List<i8>?>) {
+    var sky = List<List<i8>?>()
+    var block = List<List<i8>?>()
+    for _ in 0..LAYERS {
+        sky.push(none)
+        block.push(none)
+    }
+    for s in data.sections {
+        let l = usize.wrap(s.y - MIN_SECTION + 1)
+        if let layer = s.sky_light {
+            sky[l] = some(layer.copy())
+        }
+        if let layer = s.block_light {
+            block[l] = some(layer.copy())
+        }
+    }
+    return (sky, block)
+}
+
+/// Whether `data` has the border chunk's light, each layer where it was saved, and no other.
+fn check_lit(data: ChunkData, label: String) {
+    let (sky, block) = layers_in(data)
+    check(sky[MID] == some(signed(pattern(13))), "{label}: the sky light saved in section -1 was lost")
+    check(sky[ABOVE] == some(signed(pattern(12))), "{label}: the sky light saved above the world was lost")
+    check(block[MID] == some(signed(pattern(22))), "{label}: the block light saved in section -1 was lost")
+    check(block[BELOW] == some(signed(pattern(21))), "{label}: the block light saved below the world was lost")
+    for l in 0..LAYERS {
+        check(sky[l] == none or l == MID or l == ABOVE, "{label}: sky light in layer {l} that wasn't saved")
+        check(block[l] == none or l == MID or l == BELOW, "{label}: block light in layer {l} that wasn't saved")
+    }
+}
+
+fn check_dark(data: ChunkData, label: String) {
+    let (sky, block) = layers_in(data)
+    for l in 0..LAYERS {
+        check(sky[l] == none and block[l] == none, "{label}: light in layer {l} that wasn't saved")
+    }
+}
+
+/// How many blocks of the world differ between two saves of a chunk.
+fn blocks_changed(before: ChunkData, after: ChunkData) -> i32 {
+    var n = 0
+    for a in before.sections {
+        let was = a.blocks else continue
+        for b in after.sections {
+            let now = b.blocks else continue
+            if a.y != b.y {
+                continue
+            }
+            for y in 0..16 {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        if was.get(x, y, z) != now.get(x, y, z) {
+                            n += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return n
+}
+
+/// The references a map search reads on the start of `id` in `data`, none where it has none.
+fn references(data: ChunkData, id: String) -> i32? {
+    let Look.Starts(list) = scan_known(StartsScan { structures: some(data.structures.copy()) }) else return none
+    for (sid, refs) in list {
+        if sid == id {
+            return some(refs)
+        }
+    }
+    return none
+}
+
+/// The first chunk about the origin with a structure start, and its start's structure.
+fn a_start(env: OverworldEnv, w: mut Worker) -> (ChunkPos, String) {
+    var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+    for bz in -2..3 {
+        for bx in -2..3 {
+            let x0 = bx << BLOCK_SHIFT
+            let z0 = bz << BLOCK_SHIFT
+            s.want_starts(x0, z0)
+            while s.starts_tag(x0, z0, false) == none {
+                while let (px, pz) = s.next_peek() {
+                    s.peeked(px, pz, Saved.Nothing)
+                }
+                let job = s.next() else panic("the starts of {x0}, {z0} were never made")
+                s.take(w.run(job))
+            }
+            for z in z0..z0 + (1 << BLOCK_SHIFT) {
+                for x in x0..x0 + (1 << BLOCK_SHIFT) {
+                    let tag = s.starts_tag(x, z, false) else panic("a chunk of the block has no starts")
+                    if let Look.Starts(list) = scan_known(StartsScan { structures: some(tag) }) {
+                        if not list.is_empty() {
+                            return (ChunkPos { x: x, z: z }, list[0].0.copy())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    panic("no start about the origin")
+}
+
+/// Runs what `s` has to do, each look finding what `disk` has.
+fn drive(ctx: ChunkContext, s: mut Scheduler, w: mut Worker, disk: Map<i64, ChunkData>) {
+    loop {
+        while let (x, z) = s.next_peek() {
+            if let data = disk.find(chunk_key(x, z)) {
+                let pos = ChunkPos { x: x, z: z }
+                let (saved, starts, _, _) = saved_of(ctx, pos, look(ctx, data))
+                s.peeked_with(x, z, saved, starts)
+            } else {
+                s.peeked(x, z, Saved.Nothing)
+            }
+        }
+        let job = s.next() else break
+        s.take(w.run(job))
+        while let _ = s.take_finished() {}
+    }
+}
+
+/// A chunk saved about the one made: the status it's saved at, and the one it's to be saved at
+/// again.
+struct Beside {
+    pos: ChunkPos
+    status: str
+    again: str
+    lit: bool
+    what: str
+}
+
+/// The chunks saved about the one made, at `border`'s east: `border` at
+/// `minecraft:initialize_light` with its light; one there with none; one at `minecraft:features`;
+/// and one at `minecraft:terrain`, decorated for the one made.
+fn besides(border: ChunkPos) -> List<Beside> {
+    return [
+        Beside { pos: border, status: "minecraft:initialize_light", again: "minecraft:initialize_light", lit: true, what: "the border chunk" },
+        Beside { pos: ChunkPos { x: border.x + 2, z: border.z }, status: "minecraft:initialize_light", again: "minecraft:initialize_light", lit: false, what: "the unlit border chunk" },
+        Beside { pos: ChunkPos { x: border.x + 1, z: border.z + 1 }, status: "minecraft:features", again: "minecraft:features", lit: false, what: "the decorated chunk" },
+        Beside { pos: ChunkPos { x: border.x + 1, z: border.z - 1 }, status: "minecraft:terrain", again: "minecraft:features", lit: false, what: "the chunk decorated since" },
+    ]
+}
+
+/// The saves of `besides`, made as a generator makes them, and of what it parks about them.
+fn saves(env: OverworldEnv, ctx: ChunkContext, w: mut Worker, border: ChunkPos) -> Map<i64, ChunkData> {
+    var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+    for b in besides(border) {
+        if b.status != "minecraft:terrain" {
+            s.want_decorated(b.pos.x, b.pos.z, false)
+        }
+    }
+    drive(ctx, mut s, mut w, Map<i64, ChunkData>())
+    var disk = Map<i64, ChunkData>()
+    for p in s.parked() {
+        disk.insert(chunk_key(p.x, p.z), parked_data(ctx.format, ctx.table, p))
+    }
+    for b in besides(border) {
+        let key = chunk_key(b.pos.x, b.pos.z)
+        var data = disk.remove(key) else panic("{b.what} wasn't made")
+        if b.status == "minecraft:initialize_light" {
+            // As the level saves one its holder let go of.
+            data.status = ctx.format.init_light_status()
+        }
+        check(ctx.format.statuses.name(data.status) == b.status, "{b.what} was made to {ctx.format.statuses.name(data.status)}")
+        if b.lit {
+            var sky = no_layers()
+            var block = no_layers()
+            sky[MID] = some(pattern(11))
+            sky[ABOVE] = some(pattern(12))
+            block[BELOW] = some(pattern(20))
+            block[MID] = some(pattern(22))
+            data.add_light(sky, block)
+            // Two sections saved again: section -1 with other sky light and no block light, which
+            // stays the first's, and the one below the world with other block light.
+            for i in 0..data.sections.len() {
+                var again = data.sections[i].copy()
+                if again.y == MIN_SECTION + i32.wrap(MID) - 1 {
+                    again.sky_light = some(signed(pattern(13)))
+                    again.block_light = none
+                    data.sections.push(again)
+                } else if again.y == MIN_SECTION - 1 {
+                    again.block_light = some(signed(pattern(21)))
+                    data.sections.push(again)
+                }
+            }
+            check_lit(data, "{b.what} as it's saved")
+        } else {
+            check_dark(data, "{b.what} as it's saved")
+        }
+        disk.insert(key, data)
+    }
+    return disk
+}
+
+/// A chunk made in full beside `besides`, its scheduler then let go as `how` says, the border
+/// chunk's start of the structure `claimed` claimed first, where there's one.
+fn test_let_go(env: OverworldEnv, ctx: ChunkContext, w: mut Worker, border: ChunkPos, disk: Map<i64, ChunkData>, how: LetGo, claimed: String?, name: str, net: Net) {
+    let label = if claimed != none { "{name}, its start claimed" } else { String(name) }
+    var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+    s.want(border.x + 1, border.z)
+    drive(ctx, mut s, mut w, disk)
+    if let id = claimed {
+        s.claim(border.x, border.z, id.copy())
+    }
+    var parked = Map<i64, ChunkData>()
+    // How many read from the disk at `minecraft:terrain` were taken no further.
+    var terrain = 0
+    for ask in let_go_asks(ctx.copy(), s, how, net.waker()!) {
+        if let Ask.Park(pos, _, p) = ask {
+            let key = chunk_key(pos.x, pos.z)
+            let data = written_and_read(ctx.format, parked_data(ctx.format, ctx.table, p.value))
+            if not besides(border).any(|b| b.pos == pos) {
+                // Made here, or saved with no light at a status no further than it's taken to.
+                let what = "{label}: the chunk at {pos.x}, {pos.z}"
+                let want = if p.value.decorated { "minecraft:features" } else { "minecraft:terrain" }
+                let status = ctx.format.statuses.name(data.status)
+                check(status == want, "{what} was saved at {status}, not {want}")
+                check_dark(data, what)
+                if not p.value.decorated and disk.contains(key) {
+                    terrain += 1
+                }
+            }
+            parked.insert(key, data)
+        }
+    }
+    check(terrain > 0, "{label}: no chunk was read with its terrain alone and left so")
+    for b in besides(border) {
+        let what = "{label}: {b.what}"
+        let data = parked.find(chunk_key(b.pos.x, b.pos.z)) else panic("{what} wasn't parked")
+        let status = ctx.format.statuses.name(data.status)
+        check(status == b.again, "{what}, saved at {b.status}, was saved again at {status}, not {b.again}")
+        check(not data.light_correct, "{what} was saved with its light on")
+        if b.lit {
+            check_lit(data, what.copy())
+            check(blocks_changed(written_and_read(ctx.format, disk[chunk_key(b.pos.x, b.pos.z)].copy()), data) > 0, "{what} was saved without what was decorated beside it")
+            if let id = claimed {
+                check(references(data, id) == some(1), "{what}: its start was saved with {references(data, id) ?? -1} references, not 1")
+            }
+        } else {
+            check_dark(data, what.copy())
+        }
+        // Read again, it's carried on from as it was.
+        let (again, _, _, _) = saved_of(ctx, b.pos, look(ctx, data))
+        let Saved.Decorated(_) = again else panic("{what} isn't carried on from decorated")
+    }
+    println("ok {label}")
+}
+
+/// The border chunk's save as a look reads it: in a world with no sky light, without its sky's,
+/// as `read` doesn't queue it; and, upgraded so only its biomes are made again, at the status it's
+/// taken back to. Read through as a full chunk, it keeps neither.
+fn test_read(ctx: ChunkContext, w: mut Worker, border: ChunkPos, disk: Map<i64, ChunkData>) {
+    let data = disk[chunk_key(border.x, border.z)].copy()
+    var unlit_sky = ctx.copy()
+    unlit_sky.sky_light = false
+    let (Saved.Decorated(dim), _, _, _) = saved_of(unlit_sky, border, look(ctx, data)) else panic("the border chunk wasn't read decorated with no sky light")
+    let (dim_sky, dim_block) = layers_in(dim)
+    check(dim_sky.all(|l| l == none), "sky light was read in a world with none")
+    check(dim_block[MID] == some(signed(pattern(22))) and dim_block[BELOW] == some(signed(pattern(21))), "block light was lost in a world with no sky light")
+
+    var upgraded = data.copy()
+    upgraded.status = ctx.format.noise_biomes_status()
+    upgraded.retrogen = some(Retrogen { target_status: ctx.format.init_light_status(), statuses_to_rerun: [ctx.format.biomes_status_id()] })
+    let (Saved.Decorated(back), _, _, _) = saved_of(ctx, border, look(ctx, upgraded)) else panic("the upgraded border chunk wasn't read decorated")
+    let status = ctx.format.statuses.name(back.status)
+    check(status == "minecraft:initialize_light", "the upgraded border chunk goes on from {status}")
+    check_lit(back, String("upgraded"))
+
+    let Made.Terrain(_, _, full, _) = w.run(Job.Terrain(TerrainJob { x: border.x, z: border.z, beard: none, biomes: List<Shared<List<i32>>>(), saved: some(data), imposter: true })) else panic("the full chunk wasn't read")
+    check(full.imposter and full.saved_light == none and full.saved_status == 0, "a full chunk read through keeps its save's light or status")
+    println("ok read")
+}
+
+/// Jobs over `dir` that let it go as they close, so others opened on it after read what they saved.
+fn opened(dir: String, env: OverworldEnv, ctx: ChunkContext, net: Net) -> ChunkJobs {
+    var jobs = ChunkJobs.new(dir, ctx.copy(), some(env.setup.copy()), net.waker()!, 2, false)
+    jobs.close_permanently_on_stop()
+    _ = jobs.gate()
+    return jobs
+}
+
+fn close(net: Net, jobs: mut ChunkJobs, label: String) {
+    jobs.close()
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        check(unsafe { Instant.now() }.nanos_since(start) < MOST, "{label}: timed out waiting for the jobs to close")
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_, durable) => {
+                    check(durable, "{label}: the last flush failed")
+                    return
+                },
+                Done.NotSaved(_) => panic("{label}: a chunk wasn't saved"),
+                _ => {},
+            }
+        }
+        net.poll(50, mut events)
+    }
+}
+
+/// The chunk at `pos` as it's handed back, and its read.
+fn made(net: Net, jobs: mut ChunkJobs, pos: ChunkPos, label: String) -> (SavedChunk, ChunkRead) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        check(unsafe { Instant.now() }.nanos_since(start) < MOST, "{label}: timed out waiting for chunk {pos.x}, {pos.z}")
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            if let Done.Chunk(p, _, read, _, loaded) = d {
+                if p == pos {
+                    let Loaded.Saved(sc) = loaded else panic("{label}: chunk {pos.x}, {pos.z} wasn't made")
+                    return (sc, read)
+                }
+            }
+        }
+    }
+}
+
+/// Layer `l`'s bit in its byte of a light mask.
+fn bit(l: usize) -> u8 {
+    return u8.wrap(1u32 << u32.wrap(l))
+}
+
+/// Saves the chunk at `pos` as the level saves a border chunk its holder lets go of, decorated,
+/// with the light its neighbors spread into it.
+fn border_saved(dir: String, env: OverworldEnv, ctx: ChunkContext, pos: ChunkPos, label: String) {
+    let net = Net.new()!
+    var jobs = opened(dir, env, ctx, net)
+    jobs.init_only(pos, INIT_WANT)
+    jobs.ask_chunk(pos)
+    let (held, _) = made(net, mut jobs, pos, label.copy())
+    check(held.init_only, "{label}: expected the chunk held decorated")
+    let rest = held.rest.copy() else panic("{label}: the decorated chunk has nothing to save beside its sections")
+    let light = LightData {
+        sky_mask: [bit(MID), 0, 0, bit(ABOVE - 24)],
+        block_mask: [bit(BELOW) | bit(MID)],
+        empty_sky_mask: List<u8>(),
+        empty_block_mask: List<u8>(),
+        sky: [LightLayer { data: pattern(13) }, LightLayer { data: pattern(12) }],
+        block: [LightLayer { data: pattern(21) }, LightLayer { data: pattern(22) }],
+    }
+    jobs.save_chunk(pos, Whole { chunk: held.chunk.copy(), rest: rest, spawn_due: held.spawn_due, upgrade: held.upgrade.copy(), light_on: false, part_way: held.part_way.copy(), init_only: held.init_only }, some(light))
+    jobs.init_only(pos, INIT_GONE)
+    close(net, mut jobs, label)
+}
+
+/// Opens the world again and makes the chunk at `beside` in full, then closes it.
+fn beside_made(dir: String, env: OverworldEnv, ctx: ChunkContext, beside: ChunkPos, label: String) {
+    let net = Net.new()!
+    var jobs = opened(dir, env, ctx, net)
+    jobs.ask_chunk(beside)
+    _ = made(net, mut jobs, beside, label.copy())
+    close(net, mut jobs, label)
+}
+
+/// What's on the disk of the chunk at `pos`, as a last run's read finds it.
+fn on_disk(dir: String, env: OverworldEnv, ctx: ChunkContext, pos: ChunkPos, label: String) -> ChunkData {
+    let net = Net.new()!
+    var jobs = opened(dir, env, ctx, net)
+    jobs.ask_chunk(pos)
+    let (full, read) = made(net, mut jobs, pos, label.copy())
+    close(net, mut jobs, label.copy())
+    let ChunkRead.Stored(stored) = read else panic("{label}: the chunk wasn't saved")
+    let (Saved.Decorated(data), _, _, _) = saved_of(ctx, pos, stored) else panic("{label}: the chunk wasn't saved decorated")
+    let status = ctx.format.statuses.name(data.status)
+    check(status == "minecraft:initialize_light", "{label}: the border chunk was saved again at {status}")
+    check(full.sky.len() == LAYERS and full.block.len() == LAYERS, "{label}: the chunk was made full without the light saved")
+    check(full.sky[MID] == some(pattern(13)) and full.sky[ABOVE] == some(pattern(12)), "{label}: the chunk was made full without the sky light saved")
+    check(full.block[BELOW] == some(pattern(21)) and full.block[MID] == some(pattern(22)), "{label}: the chunk was made full without the block light saved")
+    return data
+}
+
+/// Saved in one run, and read in the next only for the chunk made beside it.
+fn test_restart(env: OverworldEnv, ctx: ChunkContext, border: ChunkPos) {
+    let label = String("restart")
+    let dir = temp_dir()!
+    border_saved(dir.copy(), env, ctx, border, label.copy())
+    beside_made(dir.copy(), env, ctx, ChunkPos { x: border.x + 1, z: border.z }, label.copy())
+    check_lit(on_disk(dir.copy(), env, ctx, border, label.copy()), label.copy())
+    remove_dir_all(dir)!
+    println("ok {label}")
+}
+
+pub fn main() {
+    let env = load_overworld()
+    let ctx = ChunkContext { format: env.format.copy(), table: env.setup.table.copy(), min_section: MIN_SECTION, sections: SECTIONS, sky_light: true }
+    let net = Net.new()!
+    var w = Worker.new(env.zip.copy(), env.setup.copy())!
+    let (border, id) = a_start(env, mut w)
+    let disk = saves(env, ctx, mut w, border)
+    test_read(ctx, mut w, border, disk)
+    test_let_go(env, ctx, mut w, border, disk, LetGo.Stop, none, "stopped", net)
+    test_let_go(env, ctx, mut w, border, disk, LetGo.Renew, none, "renewed", net)
+    test_let_go(env, ctx, mut w, border, disk, LetGo.Stop, some(id.copy()), "stopped", net)
+    test_let_go(env, ctx, mut w, border, disk, LetGo.Renew, some(id), "renewed", net)
+    // A chunk with a start isn't evicted while one about it's still to be decorated, so another.
+    let bare = ChunkPos { x: border.x + 32, z: border.z }
+    let bare_disk = saves(env, ctx, mut w, bare)
+    test_let_go(env, ctx, mut w, bare, bare_disk, LetGo.Evict, none, "evicted", net)
+    test_restart(env, ctx, border)
+    println("ok")
+}

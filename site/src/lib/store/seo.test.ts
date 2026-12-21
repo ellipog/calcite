@@ -127,7 +127,7 @@ test('a card draws an icon only when it is an https PNG or JPEG of at most 2 MiB
 	assert.equal(seen.length, before, 'no request for an icon that is not https');
 });
 
-test("a creator card's avatar matches the creator page's colours", () => {
+test("a creator card's avatar is drawn in the page's ink", () => {
 	const svg = Buffer.from(avatarData({ provider: 'github', account_id: '4242' }).split(',')[1], 'base64').toString();
 	assert.match(svg, /^<svg xmlns="http:\/\/www.w3.org\/2000\/svg" viewBox="0 0 7 7"/);
 	assert.match(svg, /<rect width="7" height="7" fill="#[0-9a-f]{6}"\/><path fill="#[0-9a-f]{6}" d="(M\d \dh1v1h-1z)*"\/>/);

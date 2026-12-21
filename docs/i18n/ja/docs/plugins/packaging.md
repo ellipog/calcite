@@ -51,7 +51,7 @@ players = "no_client_install"
 - `license`: リリースのライセンス。256 バイト以内の SPDX ライセンス式で、`MIT` や `Apache-2.0 OR MIT` のように書きます。Mod の移植版の上流のライセンスは引き続き `license_or_permission` に書きます。
 - `notes`: このリリースの変更点。2000 文字以内で、複数行にできます。
 - `description_file`: アーカイブの `assets/` ディレクトリにある Markdown ファイル（`assets/description.md` など）で、ディレクトリのページでプラグインを説明します。UTF-8 で 20000 文字以内、タブと改行を除いてほかのテキストと同じ文字の規則に従います。ディレクトリはアップロード時にこれを確認してエントリの横に表示しますが、署名されたエントリには含まれません。
-- `translations_file`: `assets/translations.json` など、`assets/` に置く任意の UTF-8 JSON ファイルです。Studio から掲載情報のテーブルと一緒に書き出せます。`en`、`zh`、`ja`、`es`、`pt`、`nb` をキーにします（例: `{"ja":{"summary":"拠点を保存する"}}`）。言語ごとに `name`、`summary`、Markdown の `description` を個別に上書きでき、省略した項目には既定の文章が使われます。ディレクトリはバンドルと一緒に翻訳を検証、審査し、署名付きエントリとは別に公開します。
+- `translations_file`: `assets/translations.json` など、`assets/` に置く任意の UTF-8 JSON ファイルです。Studio から掲載情報のテーブルと一緒に書き出せます。`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv` をキーにします（例: `{"ja":{"summary":"拠点を保存する"}}`）。言語ごとに `name`、`summary`、Markdown の `description` を個別に上書きでき、省略した項目には既定の文章が使われます。ディレクトリはバンドルと一緒に翻訳を検証、審査し、署名付きエントリとは別に公開します。
 - `commands`: ディレクトリのページに載せる、プラグインのコマンドの使い方です。16 個まで、重複なし、それぞれ 128 文字以内で、`/` とコマンド名で始まります（`/home set <name>` など）。
 - `trailer`: プラグインの動画があるページへの `https://` リンクで、パスが必要です。規則は `homepage` と同じです。ディレクトリのページはこれにリンクし、再生はしません。説明と同じく、`commands` と `trailer` は署名されたエントリには含まれません。
 - `[[directory.compatibility]]`（1 行以上）: リリースが対応する Minecraft のバージョンとプロトコル、および動作する Calcite のバージョン。`plugin.toml` で `mc_version` や `protocol` を指定している場合、すべての行がそれに一致する必要があります。`players` は `no_client_install` か、プレイヤーが導入する Mod を示す `[directory.compatibility.players]` テーブルです。このテーブルには `mod`、`mod_version`、`loader`、`loader_version` と、Mod 名とバージョンを並べた省略可能な `dependencies` テーブルを書きます。エントリの各行には `[dependencies]` の必須依存関係が入ります。
@@ -124,6 +124,6 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 `create_project` で非公開の下書きを作成し、編集やアップロードの前に `get_project` で現在のリビジョンを取得します。Base64 のアーカイブは `upload_release` で送ります。stdio の `upload_file` には `.calcite` のファイル名だけを指定します。下書きはプラグイン ID を予約せず、署名済みの掲載情報も変更しません。
 
-掲載名、概要、Markdown の説明、カテゴリ、タグ、リンク、翻訳（`en`、`zh`、`ja`、`es`、`pt`、`nb`）は `update_project` で編集します。`delete_project` で削除できるのは非公開の下書きのみです。審査状況とフィードバックは `list_releases`、`get_release`、`list_events` で確認できます。リリースを承認・公開できるのはストア管理者だけです。
+掲載名、概要、Markdown の説明、カテゴリ、タグ、リンク、翻訳（`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv`）は `update_project` で編集します。`delete_project` で削除できるのは非公開の下書きのみです。審査状況とフィードバックは `list_releases`、`get_release`、`list_events` で確認できます。リリースを承認・公開できるのはストア管理者だけです。
 
-最初のリリースが承認されたら、`list_media` でメディアのダイジェストと審査状況を確認できます。`upload_media` でアイコン（`icon`）、ギャラリー画像（`gallery`）、動画（`trailer`）を送信するには、リダイレクトしない公開 HTTPS の `url` または `base64` 文字列を指定します。ギャラリー画像には `alt` が必要です。メディアも審査対象で、新しいアイコンや動画は承認後に既存のものと入れ替わります。ギャラリー画像を差し替えるには、新しい画像を送信し、`delete_media` で古い画像を削除します。空きがない場合は先に削除してください。`order_media` にはダイジェストの順序を指定し、`focus_media` ではバナーの切り抜き位置を設定します。
+最初のリリースが承認されたら、`list_media` でメディアのダイジェストと審査状況を確認できます。`upload_media` でアイコン（`icon`）、ギャラリー画像（`gallery`）、動画（`trailer`）を送信するには、リダイレクトしない公開 HTTPS の `url` または `base64` 文字列を指定します。ギャラリー画像には `alt` が必要です。ストア管理者が認証したアカウントのリリースとメディアは、アップロード時に承認・公開されます。PNG で送ったピクセルアートは整数倍で拡大されるため、くっきり表示されます。メディアも審査対象で、新しいアイコンや動画は承認後に既存のものと入れ替わります。ギャラリー画像を差し替えるには、新しい画像を送信し、`delete_media` で古い画像を削除します。空きがない場合は先に削除してください。`order_media` にはダイジェストの順序を指定し、`focus_media` ではバナーの切り抜き位置を設定します。

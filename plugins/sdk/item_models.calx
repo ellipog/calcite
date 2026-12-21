@@ -1,0 +1,392 @@
+/// Helpers for plugin build tools. Write each returned entry under the plugin
+/// root before --pack-plugin. Calcite merges assets and supplies pack.mcmeta.
+/// No filesystem access, downloads or per-player model generation here.
+module item_models
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT}
+import std.json.{Json}
+import std.zlib.{crc32_range}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+fn path_ok(path: String) -> bool {
+    if path.is_empty() or path.starts_with("/") or path.ends_with("/") or path.contains("//") { return false }
+    for part in path.split("/") {
+        if part.starts_with(".") or part.ends_with(".") { return false }
+    }
+    for i in 0..path.len() {
+        let c = path.byte_at(i)
+        if not ((c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 47 or c == 46) { return false }
+    }
+    return true
+}
+
+fn resource(id: String) -> Json ! AbiError {
+    let parts = id.split(":")
+    if parts.len() != 2 or parts[0].contains("/") or not path_ok(parts[0]) or not path_ok(parts[1]) { fail invalid() }
+    return Json.Str(id.copy())
+}
+
+fn kind(name: String) -> LinkedMap<String, Json> {
+    var m = LinkedMap<String, Json>()
+    m.insert("type", Json.Str("minecraft:{name}"))
+    return m
+}
+
+/// Tint slots follow layer order. Colors use the client's packed color int.
+pub enum Tint {
+    Constant(i32)
+    Dye(i32)
+    Potion(i32)
+    Custom(i32, i32)
+}
+
+impl Tint {
+    fn node(self) -> Json ! AbiError {
+        var m = match self {
+            Tint.Constant(_) => kind("constant"),
+            Tint.Dye(_) => kind("dye"),
+            Tint.Potion(_) => kind("potion"),
+            Tint.Custom(_, _) => kind("custom_model_data"),
+        }
+        match self {
+            Tint.Constant(value) => m.insert("value", Json.Int(i64(value))),
+            Tint.Dye(value) => m.insert("default", Json.Int(i64(value))),
+            Tint.Potion(value) => m.insert("default", Json.Int(i64(value))),
+            Tint.Custom(index, fallback) => {
+                if index < 0 { fail invalid() }
+                m.insert("index", Json.Int(i64(index)))
+                m.insert("default", Json.Int(i64(fallback)))
+            },
+        }
+        return Json.Object(m)
+    }
+}
+
+pub struct ModelCase {
+    pub when: List<String>
+    pub model: Json
+}
+
+pub struct Threshold {
+    pub at: f32
+    pub model: Json
+}
+
+/// The three branches of custom_model_data use independent indices.
+/// The fourth channel, colors, is read by Tint.Custom.
+pub enum Selector {
+    StringAt(i32)
+    DisplayContext
+    MainHand
+}
+
+pub enum Condition {
+    Flag(i32)
+    UsingItem
+    HasComponent(String)
+}
+
+pub enum RangeSource {
+    FloatAt(i32)
+    Damage
+    Count
+    UseDuration
+}
+
+fn index_value(index: i32) -> Json ! AbiError {
+    if index < 0 { fail invalid() }
+    return Json.Int(i64(index))
+}
+
+fn child(model: Json) -> Json ! AbiError {
+    let Json.Str(id) = model.get("type") else fail invalid()
+    if id.is_empty() { fail invalid() }
+    return model.copy()
+}
+
+/// Reference a generated model or an artist's full 3D model.
+pub fn model_ref(id: String, tints: List<Tint> = []) -> Json ! AbiError {
+    var m = kind("model")
+    m.insert("model", try resource(id))
+    if not tints.is_empty() {
+        var colors = List<Json>()
+        for tint in tints { colors.push(try tint.node()) }
+        m.insert("tints", Json.Array(colors))
+    }
+    return Json.Object(m)
+}
+
+pub fn composite(models: List<Json>) -> Json ! AbiError {
+    if models.is_empty() { fail invalid() }
+    var m = kind("composite")
+    var nodes = List<Json>()
+    for model in models { nodes.push(try child(model)) }
+    m.insert("models", Json.Array(nodes))
+    return Json.Object(m)
+}
+
+pub fn condition(source: Condition, yes: Json, no: Json) -> Json ! AbiError {
+    var m = kind("condition")
+    match source {
+        Condition.Flag(index) => {
+            m.insert("property", Json.Str("minecraft:custom_model_data"))
+            m.insert("index", try index_value(index))
+        },
+        Condition.UsingItem => m.insert("property", Json.Str("minecraft:using_item")),
+        Condition.HasComponent(id) => {
+            m.insert("property", Json.Str("minecraft:has_component"))
+            m.insert("component", try resource(id))
+        },
+    }
+    m.insert("on_true", try child(yes))
+    m.insert("on_false", try child(no))
+    return Json.Object(m)
+}
+
+pub fn select_model(source: Selector, cases: List<ModelCase>, fallback: Json) -> Json ! AbiError {
+    if cases.is_empty() { fail invalid() }
+    var m = kind("select")
+    match source {
+        Selector.StringAt(index) => {
+            m.insert("property", Json.Str("minecraft:custom_model_data"))
+            m.insert("index", try index_value(index))
+        },
+        Selector.DisplayContext => m.insert("property", Json.Str("minecraft:display_context")),
+        Selector.MainHand => m.insert("property", Json.Str("minecraft:main_hand")),
+    }
+    var seen = Set<String>()
+    var entries = List<Json>()
+    for branch in cases {
+        if branch.when.is_empty() { fail invalid() }
+        var values = List<Json>()
+        for key in branch.when {
+            if seen.contains(key) { fail invalid() }
+            seen.insert(key.copy())
+            values.push(Json.Str(key.copy()))
+        }
+        var entry = LinkedMap<String, Json>()
+        entry.insert("when", Json.Array(values))
+        entry.insert("model", try child(branch.model))
+        entries.push(Json.Object(entry))
+    }
+    m.insert("cases", Json.Array(entries))
+    m.insert("fallback", try child(fallback))
+    return Json.Object(m)
+}
+
+pub fn range_model(source: RangeSource, steps: List<Threshold>, fallback: Json, scale: f32 = 1.0f32) -> Json ! AbiError {
+    if steps.is_empty() or not scale.is_finite() { fail invalid() }
+    var m = kind("range_dispatch")
+    match source {
+        RangeSource.FloatAt(index) => {
+            m.insert("property", Json.Str("minecraft:custom_model_data"))
+            m.insert("index", try index_value(index))
+        },
+        RangeSource.Damage => m.insert("property", Json.Str("minecraft:damage")),
+        RangeSource.Count => m.insert("property", Json.Str("minecraft:count")),
+        RangeSource.UseDuration => m.insert("property", Json.Str("minecraft:use_duration")),
+    }
+    m.insert("scale", Json.Float(f64(scale)))
+    var entries = List<Json>()
+    var last: f32? = none
+    for step in steps {
+        if not step.at.is_finite() { fail invalid() }
+        if let previous = last {
+            if step.at <= previous { fail invalid() }
+        }
+        last = some(step.at)
+        var entry = LinkedMap<String, Json>()
+        entry.insert("threshold", Json.Float(f64(step.at)))
+        entry.insert("model", try child(step.model))
+        entries.push(Json.Object(entry))
+    }
+    m.insert("entries", Json.Array(entries))
+    m.insert("fallback", try child(fallback))
+    return Json.Object(m)
+}
+
+/// Tiles are square when width and height are omitted. Explicit dimensions
+/// also support horizontal and rectangular sprite sheets.
+pub struct Animation {
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub ticks: i32 = 1
+    pub interpolate: bool = false
+    pub frames: List<i32> = []
+}
+
+impl Animation {
+    fn metadata(self, w: i32, h: i32) -> Json ! AbiError {
+        var width = self.width
+        var height = self.height
+        if width == 0 and height == 0 {
+            width = if w < h { w } else { h }
+            height = width
+        }
+        if width <= 0 or height <= 0 or self.ticks < 1 or w % width != 0 or h % height != 0 { fail invalid() }
+        let count = (w / width) * (h / height)
+        var settings = LinkedMap<String, Json>()
+        settings.insert("width", Json.Int(i64(width)))
+        settings.insert("height", Json.Int(i64(height)))
+        settings.insert("frametime", Json.Int(i64(self.ticks)))
+        settings.insert("interpolate", Json.Bool(self.interpolate))
+        if not self.frames.is_empty() {
+            var indices = List<Json>()
+            for i in self.frames {
+                if i < 0 or i >= count { fail invalid() }
+                indices.push(Json.Int(i64(i)))
+            }
+            settings.insert("frames", Json.Array(indices))
+        }
+        var root = LinkedMap<String, Json>()
+        root.insert("animation", Json.Object(settings))
+        return Json.Object(root)
+    }
+}
+
+fn word(bytes: List<u8>, at: usize) -> u32 {
+    return (u32(bytes[at]) << 24) | (u32(bytes[at + 1]) << 16) | (u32(bytes[at + 2]) << 8) | u32(bytes[at + 3])
+}
+
+// Check PNG framing, dimensions and chunk checksums without expanding
+// the pixel data. The asset pipeline still needs to decode the image.
+fn dimensions(bytes: List<u8>) -> (i32, i32) ! AbiError {
+    if bytes.len() < 57 or bytes.len() > 67108864 or word(bytes, 0) != 0x89504e47u32 or word(bytes, 4) != 0x0d0a1a0au32 { fail invalid() }
+    var at: usize = 8
+    var data = false
+    while bytes.len() - at >= 12 {
+        let n = usize(word(bytes, at))
+        if n > bytes.len() - at - 12 { fail invalid() }
+        let end = at + 8 + n
+        if crc32_range(bytes, at + 4, end) != word(bytes, end) { fail invalid() }
+        let code = word(bytes, at + 4)
+        if code == 0x49484452u32 {
+            if n != 13 or at != 8 { fail invalid() }
+        } else if at == 8 {
+            fail invalid()
+        } else if code == 0x49444154u32 and n > 0 {
+            data = true
+        } else if code == 0x49454e44u32 {
+            if not data or n != 0 or end + 4 != bytes.len() { fail invalid() }
+            let w = word(bytes, 16)
+            let h = word(bytes, 20)
+            if w == 0 or h == 0 or w > 16384 or h > 16384 { fail invalid() }
+            return (i32.wrap(w), i32.wrap(h))
+        }
+        at = end + 4
+    }
+    fail invalid()
+}
+
+/// Worn textures resolve under textures/entity/equipment/<part>/, so
+/// smith:steel in humanoid uses smith's humanoid/steel.png.
+pub struct EquipmentLayer {
+    pub texture: String
+    pub undyed_color: i32? = none
+    pub player_texture: bool = false
+}
+
+pub struct EquipmentLayers {
+    pub part: String
+    pub layers: List<EquipmentLayer>
+}
+
+/// Paths passed to item, model and texture are relative to their respective
+/// directories. References inside a definition must include their namespace.
+pub struct ModelPack {
+    pub namespace: String
+    entries: LinkedMap<String, List<u8>> = LinkedMap<String, List<u8>>()
+    size: usize = 0
+}
+
+impl ModelPack {
+    pub fn files(self) -> LinkedMap<String, List<u8>> { return self.entries.copy() }
+
+    fn asset(self, folder: String, path: String, suffix: String) -> String ! AbiError {
+        if not path_ok(self.namespace) or self.namespace.contains("/") or not path_ok(path) { fail invalid() }
+        return "assets/{self.namespace}/{folder}/{path}.{suffix}"
+    }
+
+    fn check(self, path: String, size: usize, count: usize) ! AbiError {
+        if self.entries.contains(path) or self.entries.len() + count > 16384 or size > 67108864 - self.size { fail invalid() }
+    }
+
+    fn json_file(mut self, path: String, value: Json) ! AbiError {
+        let bytes = "{value}".to_bytes()
+        try self.check(path, bytes.len(), 1)
+        self.size += bytes.len()
+        self.entries.insert(path.copy(), bytes)
+    }
+
+    pub fn item(mut self, path: String, model: Json, animate_swap: bool = true, oversized: bool = false) ! AbiError {
+        var m = LinkedMap<String, Json>()
+        m.insert("model", try child(model))
+        m.insert("hand_animation_on_swap", Json.Bool(animate_swap))
+        m.insert("oversized_in_gui", Json.Bool(oversized))
+        let file = try self.asset("items", path, "json")
+        try self.json_file(file, Json.Object(m))
+    }
+
+    /// For custom geometry, display transforms and other client model fields.
+    pub fn model(mut self, path: String, value: Json) ! AbiError {
+        let Json.Object(_) = value else fail invalid()
+        let file = try self.asset("models", path, "json")
+        try self.json_file(file, value)
+    }
+
+    pub fn layers(mut self, path: String, textures: List<String>, handheld: bool = false) ! AbiError {
+        if textures.is_empty() or textures.len() > 5 { fail invalid() }
+        var m = LinkedMap<String, Json>()
+        m.insert("parent", Json.Str(if handheld { String("minecraft:item/handheld") } else { String("minecraft:item/generated") }))
+        var layers = LinkedMap<String, Json>()
+        for (i, id) in textures.enumerate() { layers.insert("layer{i}", try resource(id)) }
+        m.insert("textures", Json.Object(layers))
+        try self.model(path, Json.Object(m))
+    }
+
+    /// Pass the resulting equipment ID as the asset argument of ItemEdit.equip.
+    pub fn equipment(mut self, path: String, parts: List<EquipmentLayers>) ! AbiError {
+        if parts.is_empty() { fail invalid() }
+        var groups = LinkedMap<String, Json>()
+        for part in parts {
+            if part.layers.is_empty() or groups.contains(part.part) { fail invalid() }
+            let supported: List<String> = ["humanoid", "humanoid_leggings", "humanoid_baby", "wings", "wolf_body", "horse_body", "llama_body", "happy_ghast_body", "nautilus_body", "camel_husk_saddle", "camel_saddle", "donkey_saddle", "horse_saddle", "mule_saddle", "nautilus_saddle", "pig_saddle", "skeleton_horse_saddle", "strider_saddle", "zombie_horse_saddle"]
+            if not supported.contains(part.part) { fail invalid() }
+            var rows = List<Json>()
+            for layer in part.layers {
+                var row = LinkedMap<String, Json>()
+                row.insert("texture", try resource(layer.texture))
+                if let color = layer.undyed_color {
+                    var dye = LinkedMap<String, Json>()
+                    dye.insert("color_when_undyed", Json.Int(i64(color)))
+                    row.insert("dyeable", Json.Object(dye))
+                }
+                if layer.player_texture { row.insert("use_player_texture", Json.Bool(true)) }
+                rows.push(Json.Object(row))
+            }
+            groups.insert(part.part.copy(), Json.Array(rows))
+        }
+        var root = LinkedMap<String, Json>()
+        root.insert("layers", Json.Object(groups))
+        let file = try self.asset("equipment", path, "json")
+        try self.json_file(file, Json.Object(root))
+    }
+
+    pub fn texture(mut self, path: String, png: List<u8>, animation: Animation?) ! AbiError {
+        let name = try self.asset("textures", path, "png")
+        let (w, h) = try dimensions(png)
+        try self.check(name, png.len(), 1)
+        if let spec = animation {
+            let value = try spec.metadata(w, h)
+            let meta = "{name}.mcmeta"
+            let bytes = "{value}".to_bytes()
+            if bytes.len() > 67108864 - png.len() { fail invalid() }
+            try self.check(meta, png.len() + bytes.len(), 2)
+            self.size += bytes.len()
+            self.entries.insert(meta, bytes)
+        }
+        self.size += png.len()
+        self.entries.insert(name, png.copy())
+    }
+}

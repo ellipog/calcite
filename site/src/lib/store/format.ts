@@ -13,6 +13,9 @@ export const count = (intl: string, n: number) => new Intl.NumberFormat(intl, { 
 
 export const number = (intl: string, n: number) => new Intl.NumberFormat(intl).format(n);
 
+/** "24.5K downloads", or "1 download". */
+export const downloadCount = (d: StoreDict, intl: string, n: number) => fill(n === 1 ? d.page.download : d.page.downloads, { n: count(intl, n) });
+
 /** How long before `asOf` a YYYY-MM-DD date was, as "3 days ago". */
 export function age(intl: string, ymd: string, asOf: string): string {
 	const days = Math.round((utc(asOf) - utc(ymd)) / DAY);
@@ -20,9 +23,10 @@ export function age(intl: string, ymd: string, asOf: string): string {
 }
 
 export const date = (intl: string, ymd: string) => new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(utc(ymd));
-/** The UTC days from `starts` to `ends` as one range. */
+/** The UTC days from `starts` to `ends` as one range. The server and the browser space its dash
+ *  with different characters, so every space is made the same one. */
 export const dayRange = (intl: string, starts: string, ends: string) =>
-	new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).formatRange(utc(starts), utc(ends));
+	new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).formatRange(utc(starts), utc(ends)).replace(/\s/g, ' ');
 
 export function size(intl: string, d: StoreDict, bytes: number): string {
 	const n = (v: number, digits: number) => new Intl.NumberFormat(intl, { maximumFractionDigits: digits }).format(v);

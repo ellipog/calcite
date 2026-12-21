@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 6u
-#define CALCITE_V1_ABI_VERSION 0x10006u
-#define CALCITE_V1_FN_COUNT 246u
+#define CALCITE_V1_ABI_MINOR 7u
+#define CALCITE_V1_ABI_VERSION 0x10007u
+#define CALCITE_V1_FN_COUNT 248u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -279,6 +279,7 @@ extern "C" {
 #define CALCITE_V1_FRAME_DIRECTION_SERVERBOUND 0u
 #define CALCITE_V1_FRAME_DIRECTION_CLIENTBOUND 1u
 #define CALCITE_V1_FRAME_DIRECTION_CLOSED 2u
+#define CALCITE_V1_FRAME_DIRECTION_ACCEPTED 3u
 #define CALCITE_V1_CALL_KIND_EVENT 0u
 #define CALCITE_V1_CALL_KIND_COMMAND 1u
 #define CALCITE_V1_CALL_KIND_TASK 2u
@@ -295,6 +296,9 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_SERVICE_UNDO 13u
 #define CALCITE_V1_CALL_KIND_FRAME 14u
 #define CALCITE_V1_TRANSLATE_FLAG_OWN_LOGIN 1u
+#define CALCITE_V1_TRANSLATE_FLAG_CONNECTION_HEAP 2u
+#define CALCITE_V1_TRANSLATE_FLAG_NOTIFY_ACCEPTED 4u
+#define CALCITE_V1_TRANSLATE_FLAG_LEGACY_LOGIN 8u
 #define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
 #define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
 #define CALCITE_V1_BLOCK_CALLBACK_RANDOM_TICK 4u
@@ -482,6 +486,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_CRAFTED 69u
 #define CALCITE_V1_EVENT_PLAYER_EFFECT_REMOVED 70u
 #define CALCITE_V1_EVENT_PLAYER_ITEM_WEAR 71u
+#define CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED 72u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1406,6 +1411,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_teleport_cost)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
     int32_t (*break_blocks_as_player)(void* host, uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
     int32_t (*break_batch_result)(void* host, uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+    int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1802,15 +1809,15 @@ CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, 
 /* Destroys a packet-only object, removing it from every player who sees it. (ID 114) */
 CALCITE_V1_IMPORT("virtual_destroy") int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 /* Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
- * callback and a translator plugin's login `frame` calls (excluding `closed`) may start one. (ID
- * 115)
+ * callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may
+ * start one. (ID 115)
  */
 CALCITE_V1_IMPORT("async_http") int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
 /* Starts a file operation under `plugins/<id>/files/`, off the tick. (ID 116) */
 CALCITE_V1_IMPORT("async_file") int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
 /* Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth
- * provider's login callback and a translator plugin's login `frame` calls (excluding `closed`) may
- * start one. (ID 117)
+ * provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and
+ * `accepted`) may start one. (ID 117)
  */
 CALCITE_V1_IMPORT("async_sql") int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
 /* Opens a socket off the tick. Each message it receives completes the operation again. (ID 118) */
@@ -2244,10 +2251,10 @@ CALCITE_V1_IMPORT("frame_replace") int32_t calcite_v1_frame_replace(uint64_t ctx
  * `connection_set_encryption` and `connection_set_compression`; `serverbound` frames are fed
  * directly into Calcite's inbound packet handler without re-entering `frame`. From `global` scope,
  * the frame is applied on the network thread. Returns `denied` if this plugin did not claim the
- * connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed` or auth-provider calls,
- * `bad_argument` for an invalid direction, packet ID over `0x7FFFFFFF` or body over 2 MiB,
- * `stale_handle` if the connection is gone, and `budget_exceeded` past the call's 8 MiB change
- * limit. (ID 208)
+ * connection or in `PRIORITY_OBSERVE`, `wrong_phase` on `closed`, auth-provider calls, or
+ * `serverbound` on `accepted`, `bad_argument` for an invalid direction, packet ID over
+ * `0x7FFFFFFF` or body over 2 MiB, `stale_handle` if the connection is gone, and `budget_exceeded`
+ * past the call's 8 MiB change limit. (ID 208)
  */
 CALCITE_V1_IMPORT("frame_emit") int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
 /* Reads this plugin's private per-connection byte buffer stored on `connection`, or returns empty
@@ -2264,8 +2271,8 @@ CALCITE_V1_IMPORT("connection_state_write") int32_t calcite_v1_connection_state_
 /* Sets the client protocol version recorded on the current connection, which `connection_info`
  * reports and online-mode X25519 session key derivation uses in login. Returns `denied` in
  * `PRIORITY_OBSERVE` or if another plugin claimed the connection with `connection_translate`,
- * `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, auth-provider calls,
- * after login encryption starts, or in configuration/play, and `stale_handle` for another
+ * `bad_argument` for a non-positive protocol, `wrong_phase` on `closed`, `accepted`, auth-provider
+ * calls, after login encryption starts, or in configuration/play, and `stale_handle` for another
  * connection. (ID 211)
  */
 CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, int32_t protocol);
@@ -2315,9 +2322,9 @@ CALCITE_V1_IMPORT("connection_login_complete") int32_t calcite_v1_connection_log
  * are `(server_block_state_id, client_block_state_id)`; for all other registries, pairs are
  * `(server_id, client_id)`. An empty mapping clears an active fallback without disturbing a
  * bijective `registry_remap`. Returns `denied` in `PRIORITY_OBSERVE`, `wrong_phase` in
- * non-handshake packet hooks, `closed`, or auth-provider calls, `bad_argument` for an unknown
- * registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID, and
- * `stale_handle` for another connection. (ID 217)
+ * non-handshake packet hooks, `closed`, `accepted`, or auth-provider calls, `bad_argument` for an
+ * unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client
+ * ID, and `stale_handle` for another connection. (ID 217)
  */
 CALCITE_V1_IMPORT("registry_remap_fallback") int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
 /* Reads up to `len` bytes from a regular store file at `offset`. A missing file returns not_found.
@@ -2354,8 +2361,8 @@ CALCITE_V1_IMPORT("terrain_block_get") int32_t calcite_v1_terrain_block_get(uint
 CALCITE_V1_IMPORT("terrain_top_y") int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* Queues a temporary loading ticket for one destination chunk after a successful call. Applies on
  * a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or
- * terrain_block_get. At most 16 tickets may be pending or active across the server; returns
- * budget_exceeded when full. (ID 226)
+ * terrain_block_get. Returns budget_exceeded when pending and active tickets reach the server-wide
+ * plugin-terrain-tickets limit, which defaults to 16. (ID 226)
  */
 CALCITE_V1_IMPORT("terrain_request") int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
 /* The unmodified seed of the world being generated. Vanilla dimensions share the world seed;
@@ -2463,6 +2470,18 @@ CALCITE_V1_IMPORT("break_blocks_as_player") int32_t calcite_v1_break_blocks_as_p
  * tickets and tickets from before reload return `not_found`. (ID 245)
  */
 CALCITE_V1_IMPORT("break_batch_result") int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+/* Replace this plugin's display lore for one viewer's inventory and open container. Matches the
+ * stack's calcite:lore key in custom_data, or its registered item ID when no key is present. Only
+ * the calling plugin's namespace is accepted. The saved stack stays unchanged. Creative mode shows
+ * the original. Changes last until replaced, plugin reload or disconnect. (ID 246)
+ */
+CALCITE_V1_IMPORT("player_item_lore") int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+/* Replace this plugin's passive bonuses for the current player_equipment_changed snapshot.
+ * Ordinary effects of the same type take priority. The highest gear amplifier wins. Bonuses expire
+ * on gear change, death, disconnect, grant loss or plugin reload and are never saved. Stale queued
+ * changes are discarded. (ID 247)
+ */
+CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

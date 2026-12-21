@@ -68,12 +68,18 @@ fn mask_bit(bits: List<u8>, i: i32) -> bool {
     return (bits[byte] & u8.wrap(1 << (i & 7))) != 0u8
 }
 
+// An empty layer, in the empty mask or as `Export`'s layer of no bytes (CAL-2583), comes out as
+// 2048 bytes of 0.
 fn decode_layers(mask: List<u8>, empty_mask: List<u8>, layers: List<LightLayer>, total: i32) -> List<List<u8>?> {
     var out = List<List<u8>?>()
     var idx: usize = 0
     for i in 0..total {
         if mask_bit(mask, i) and idx < layers.len() {
-            out.push(some(layers[idx].data.copy()))
+            if layers[idx].data.is_empty() {
+                out.push(some([0u8; 2048]))
+            } else {
+                out.push(some(layers[idx].data.copy()))
+            }
             idx += 1
         } else if mask_bit(empty_mask, i) {
             out.push(some([0u8; 2048]))
@@ -82,6 +88,40 @@ fn decode_layers(mask: List<u8>, empty_mask: List<u8>, layers: List<LightLayer>,
         }
     }
     return out
+}
+
+// Which of the sections' layers are empty: in the empty mask, or layers of no bytes.
+fn empty_layers(mask: List<u8>, empty_mask: List<u8>, layers: List<LightLayer>, total: i32) -> List<bool> {
+    var out = List<bool>()
+    var idx: usize = 0
+    for i in 0..total {
+        if mask_bit(mask, i) and idx < layers.len() {
+            out.push(layers[idx].data.is_empty())
+            idx += 1
+        } else {
+            out.push(mask_bit(empty_mask, i))
+        }
+    }
+    return out
+}
+
+// Whether each layer is 2048 bytes, or none if `none_too`.
+fn layer_lengths_are(layers: List<LightLayer>, none_too: bool) -> bool {
+    for l in layers {
+        if l.data.len() != 2048 and not (none_too and l.data.is_empty()) {
+            return false
+        }
+    }
+    return true
+}
+
+fn no_bits(bits: List<u8>) -> bool {
+    for b in bits {
+        if b != 0u8 {
+            return false
+        }
+    }
+    return true
 }
 
 fn assert_saved_equal(k: i64, a: SavedLight, b: SavedLight, label: String) {
@@ -345,7 +385,7 @@ fn test_grid_parity_k4_vs_k1() {
         assert_saved_equal(k, saved_k1[k], saved_k4[k], String("grid_parity_k4_vs_k1"))
     }
 
-    // Unload everything and verify zero leaked ghosts / deferred entries / owned_unlit.
+    // Unload everything and verify nothing is left copied, held or waited on.
     for k in full_keys {
         router.send(LightAsk.Full { k: k, full: false })
     }
@@ -354,8 +394,8 @@ fn test_grid_parity_k4_vs_k1() {
     }
     _ = drain_router(mut router)
     assert(router.ghost_count() == 0, "ghost_count not 0 after full unload: {router.ghost_count()}")
-    assert(router.deferred_went_len() == 0, "deferred_went not 0 after full unload: {router.deferred_went_len()}")
-    assert(router.owned_unlit_len() == 0, "owned_unlit not 0 after full unload: {router.owned_unlit_len()}")
+    assert(router.unlit_for_test() == 0, "chunks still waited on to be lit after full unload: {router.unlit_for_test()}")
+    assert(router.ghost_lit_pending_for_test() == 0, "lits held or waited on after full unload: {router.ghost_lit_pending_for_test()}")
     println("ok test_grid_parity_k4_vs_k1")
 }
 
@@ -384,125 +424,131 @@ fn roofed_chunk_body(table: BlockStates, states: LightStates, stone: u32, emitte
     return LightBody.Saved(ch.without_packed().into_shared(), src)
 }
 
-fn test_deferred_ghost_went_and_reload() {
+// Sends `ask` to light split 4 ways and to one thread's.
+fn send_both(router: mut LightRouter, asks: mut Deque<LightAsk>, ask: own LightAsk) {
+    router.send(ask.copy())
+    asks.push_last(ask)
+}
+
+// Whether the chunk at `k` was lit, on one thread and split 4 ways, as each takes what it's sent.
+fn lit_both(router: mut LightRouter, svc: mut LightService, asks: mut Deque<LightAsk>, k: i64) -> (bool, bool) {
+    var one = false
+    for d in drain_service(mut svc, mut asks) {
+        if d.lit.contains(k) {
+            one = true
+        }
+    }
+    var split = false
+    for (_, d) in drain_router(mut router) {
+        if d.lit.contains(k) {
+            split = true
+        }
+    }
+    return (one, split)
+}
+
+// The light the chunk at `k` is saved with, on one thread and split 4 ways.
+fn saved_both(router: mut LightRouter, svc: mut LightService, asks: mut Deque<LightAsk>, k: i64) -> (SavedLight, SavedLight) {
+    send_both(mut router, mut asks, LightAsk.Save(k))
+    var one: SavedLight? = none
+    for d in drain_service(mut svc, mut asks) {
+        var saves = d.saves.copy()
+        if not saves.is_empty() {
+            one = some(SavedLight { light: saves[0].light.take(), on: saves[0].on })
+        }
+    }
+    var split: SavedLight? = none
+    for (_, d) in drain_router(mut router) {
+        var saves = d.saves.copy()
+        if not saves.is_empty() {
+            split = some(SavedLight { light: saves[0].light.take(), on: saves[0].on })
+        }
+    }
+    let a = one else panic("no save on one thread")
+    let b = split else panic("no save split 4 ways")
+    return (a, b)
+}
+
+// The block light the chunk saved as `s` has at (0, 64, 8), beside the glowstone.
+fn glow_nibble(s: SavedLight) -> u8 {
+    let lb = s.light.copy()!
+    let blocks = decode_layers(lb.block_mask, lb.empty_block_mask, lb.block, 26)
+    // y = 64 is in section index 9 (min_section=-4 => index 0 is -5, index 9 is y=64..79)
+    let sec8 = blocks[9].copy()!
+    return sec8[usize.wrap(((0 << 8) | (8 << 4) | 0) >> 1)] & 15u8
+}
+
+// `a`, with glowstone, goes from beside `b`, on another thread, before `b` is made full
+// (CAL-2646): `b` isn't lit while `a` is gone, as on one thread, where `b`'s thread once kept a copy
+// of `a` and lit `b` with it. Once `a` comes again, `b` is lit with its light, as on one thread.
+fn test_went_ghost_and_reload() {
     let (table, states, setup) = make_setup()
     let stone = block_state("stone")
     let glowstone = block_state("glowstone")
     let (pa, pb) = find_cross_shard_pair(4)
     let ka = pa.pack()
     let kb = pb.pack()
-    let sa = light_shard_of(pa.x, pa.z, 4)
-    let sb = light_shard_of(pb.x, pb.z, 4)
-    assert(sa != sb, "pair must span shards")
+    assert(light_shard_of(pa.x, pa.z, 4) != light_shard_of(pb.x, pb.z, 4), "pair must span shards")
 
-    // Case 1: `a` (with glowstone) unloads while `b` is still unlit; `a` stays deferred until `b` lights.
+    // Case 1: `a` goes while `b` is unlit, then the rest of `b`'s 3x3 comes and `b` is made full.
     var router = LightRouter.new(setup.copy(), 4, none)
     var svc = setup.service(0)
     var asks_k1 = Deque<LightAsk>()
-
     let body_a = roofed_chunk_body(table, states, stone, some(glowstone))
-    let body_b = roofed_chunk_body(table, states, stone, none)
-    router.send(LightAsk.Came { k: ka, body: copy_light_body(body_a), sky: [], block: [], lighted: false })
-    router.send(LightAsk.Full { k: ka, full: true })
-    router.send(LightAsk.Came { k: kb, body: copy_light_body(body_b), sky: [], block: [], lighted: false })
-    asks_k1.push_last(LightAsk.Came { k: ka, body: body_a, sky: [], block: [], lighted: false })
-    asks_k1.push_last(LightAsk.Full { k: ka, full: true })
-    asks_k1.push_last(LightAsk.Came { k: kb, body: body_b, sky: [], block: [], lighted: false })
-    _ = drain_router(mut router)
-
-    router.send(LightAsk.Went { k: ka, save: false })
-    assert(router.is_deferred_ghost(sb, ka), "expected chunk a to be deferred in shard {sb}")
-    assert(router.deferred_went_len() == 1, "expected exactly 1 deferred ghost")
-    _ = drain_router(mut router)
-    assert(router.is_deferred_ghost(sb, ka), "deferred ghost dropped before neighbor lit")
-
-    // Now supply the rest of b's 3x3 and mark b full. Also supply the remaining 3 neighbors of `a`
-    // in the K=1 reference so K=1 lights `a` (which is already marked Full) alongside `b`.
-    for dz in -1..2 {
-        let nb = roofed_chunk_body(table, states, stone, none)
-        asks_k1.push_last(LightAsk.Came { k: ChunkPos { x: pa.x - 1, z: pa.z + dz }.pack(), body: nb, sky: [], block: [], lighted: false })
-    }
+    send_both(mut router, mut asks_k1, LightAsk.Came { k: ka, body: copy_light_body(body_a), sky: [], block: [], lighted: false })
+    send_both(mut router, mut asks_k1, LightAsk.Full { k: ka, full: true })
+    send_both(mut router, mut asks_k1, LightAsk.Came { k: kb, body: roofed_chunk_body(table, states, stone, none), sky: [], block: [], lighted: false })
+    _ = lit_both(mut router, mut svc, mut asks_k1, kb)
+    send_both(mut router, mut asks_k1, LightAsk.Went { k: ka, save: false })
+    _ = lit_both(mut router, mut svc, mut asks_k1, kb)
     for dx in -1..2 {
         for dz in -1..2 {
-            let np = ChunkPos { x: pb.x + dx, z: pb.z + dz }
-            let nk = np.pack()
-            if nk == ka or nk == kb {
-                continue
+            let nk = ChunkPos { x: pb.x + dx, z: pb.z + dz }.pack()
+            if nk != ka and nk != kb {
+                send_both(mut router, mut asks_k1, LightAsk.Came { k: nk, body: roofed_chunk_body(table, states, stone, none), sky: [], block: [], lighted: false })
             }
-            let nb = roofed_chunk_body(table, states, stone, none)
-            router.send(LightAsk.Came { k: nk, body: copy_light_body(nb), sky: [], block: [], lighted: false })
-            asks_k1.push_last(LightAsk.Came { k: nk, body: nb, sky: [], block: [], lighted: false })
         }
     }
-    router.send(LightAsk.Full { k: kb, full: true })
-    asks_k1.push_last(LightAsk.Full { k: kb, full: true })
-    _ = drain_router(mut router)
-    _ = drain_service(mut svc, mut asks_k1)
-    // `(8, z-1)` and `(8, z+1)` are also adjacent to `a` and still unlit, so `a` stays deferred
-    // until they unload or light too.
-    assert(router.is_deferred_ghost(sb, ka), "expected a to stay deferred while sibling border chunks are unlit")
+    send_both(mut router, mut asks_k1, LightAsk.Full { k: kb, full: true })
+    let (one_early, split_early) = lit_both(mut router, mut svc, mut asks_k1, kb)
+    assert(not one_early and not split_early, "b lit while a was gone: one thread {one_early}, split {split_early}")
+    let (one_unlit, split_unlit) = saved_both(mut router, mut svc, mut asks_k1, kb)
+    assert(glow_nibble(split_unlit.copy()) == 0u8, "a's glowstone lit b while a was gone")
+    assert_saved_equal(kb, one_unlit, split_unlit, String("went_ghost_unlit"))
 
-    router.send(LightAsk.Save(kb))
-    asks_k1.push_last(LightAsk.Save(kb))
-    var saved_k1: SavedLight? = none
-    for d in drain_service(mut svc, mut asks_k1) {
-        var saves = d.saves.copy()
-        if not saves.is_empty() {
-            saved_k1 = some(SavedLight { light: saves[0].light.take(), on: saves[0].on })
-        }
+    // `a` comes again, with the rest of its 3x3, and is made full: `b` is lit, and `a` with it, so
+    // its glowstone's light reaches `b`.
+    for dz in -1..2 {
+        send_both(mut router, mut asks_k1, LightAsk.Came { k: ChunkPos { x: pa.x - 1, z: pa.z + dz }.pack(), body: roofed_chunk_body(table, states, stone, none), sky: [], block: [], lighted: false })
     }
-    var saved_k4: SavedLight? = none
-    for (shard, d) in drain_router(mut router) {
-        var saves = d.saves.copy()
-        if not saves.is_empty() {
-            assert(shard == sb, "save came from wrong shard")
-            saved_k4 = some(SavedLight { light: saves[0].light.take(), on: saves[0].on })
-        }
-    }
-    assert_saved_equal(kb, saved_k1!, saved_k4!, String("deferred_ghost_glowstone"))
-
-    // Verify block light from deferred ghost `a` actually reached `b` at (x=0, y=64, z=8).
-    let lb = saved_k4!.light.copy()!
-    let blocks_b = decode_layers(lb.block_mask, lb.empty_block_mask, lb.block, 26)
-    let sec8 = blocks_b[9].copy()! // y = 64 is in section index 9 (min_section=-4 => index 0 is -5, index 9 is y=64..79)
-    let nib = sec8[usize.wrap(((0 << 8) | (8 << 4) | 0) >> 1)] & 15u8
-    assert(nib == 14u8, "expected deferred ghost glowstone to light (0,64,8) to 14, got {nib}")
-
-    // Unload the two unlit sibling border chunks `(8, z-1)` and `(8, z+1)` while `b` remains loaded;
-    // `a`'s deferred ghost must now flush immediately.
-    let bn = ChunkPos { x: pb.x, z: pb.z - 1 }.pack()
-    let bs = ChunkPos { x: pb.x, z: pb.z + 1 }.pack()
-    router.send(LightAsk.Went { k: bn, save: false })
-    router.send(LightAsk.Went { k: bs, save: false })
-    _ = drain_router(mut router)
-    assert(not router.is_deferred_ghost(sb, ka), "deferred ghost not flushed after sibling unlit chunks unloaded")
-    assert(router.is_deferred_ghost(sa, bn), "expected bn deferred in shard sa while (7,z-1)/(7,z+1) stay unlit")
+    send_both(mut router, mut asks_k1, LightAsk.Came { k: ka, body: body_a, sky: [], block: [], lighted: false })
+    send_both(mut router, mut asks_k1, LightAsk.Full { k: ka, full: true })
+    let (one_lit, split_lit) = lit_both(mut router, mut svc, mut asks_k1, kb)
+    assert(one_lit and split_lit, "b not lit once a came again: one thread {one_lit}, split {split_lit}")
+    let (one_saved, split_saved) = saved_both(mut router, mut svc, mut asks_k1, kb)
+    let one_nib = glow_nibble(one_saved.copy())
+    let nib = glow_nibble(split_saved.copy())
+    assert(one_nib == 14u8 and nib == 14u8, "expected a's glowstone to light (0,64,8) to 14 once a came again, got {one_nib} on one thread, {nib} split")
+    assert_saved_equal(kb, one_saved, split_saved, String("went_ghost_reload"))
 
     // Unload all remaining chunks and verify zero residue.
-    router.send(LightAsk.Full { k: kb, full: false })
-    for dx in -1..2 {
+    for dx in -2..2 {
         for dz in -1..2 {
-            let np = ChunkPos { x: pb.x + dx, z: pb.z + dz }
-            let nk = np.pack()
-            if nk != ka and nk != bn and nk != bs {
-                router.send(LightAsk.Went { k: nk, save: false })
-            }
+            router.send(LightAsk.Went { k: ChunkPos { x: pb.x + dx, z: pb.z + dz }.pack(), save: false })
         }
     }
     _ = drain_router(mut router)
-    assert(router.ghost_count() == 0 and router.deferred_went_len() == 0 and router.owned_unlit_len() == 0, "state leaked after deferred ghost test")
+    assert(router.ghost_count() == 0 and router.unlit_for_test() == 0 and router.ghost_lit_pending_for_test() == 0, "state leaked after went ghost test")
 
-    // Case 2: reload `a` (without glowstone) while `a` is in deferred_went[sb].
+    // Case 2: `a` comes again without its glowstone before `b` is lit: `b` has no block light.
     var r2 = LightRouter.new(setup.copy(), 4, none)
     r2.send(LightAsk.Came { k: ka, body: roofed_chunk_body(table, states, stone, some(glowstone)), sky: [], block: [], lighted: false })
     r2.send(LightAsk.Full { k: ka, full: true })
     r2.send(LightAsk.Came { k: kb, body: roofed_chunk_body(table, states, stone, none), sky: [], block: [], lighted: false })
     _ = drain_router(mut r2)
     r2.send(LightAsk.Went { k: ka, save: false })
-    assert(r2.is_deferred_ghost(sb, ka), "expected deferred before reload")
     r2.send(LightAsk.Came { k: ka, body: roofed_chunk_body(table, states, stone, none), sky: [], block: [], lighted: false })
     r2.send(LightAsk.Full { k: ka, full: true })
-    assert(not r2.is_deferred_ghost(sb, ka), "reload should clear deferred_went")
     for dx in -1..2 {
         for dz in -1..2 {
             let np = ChunkPos { x: pb.x + dx, z: pb.z + dz }
@@ -524,7 +570,7 @@ fn test_deferred_ghost_went_and_reload() {
         }
     }
     assert(reloaded_b!.light.copy()!.block.is_empty(), "expected zero block light after reloading ghost without glowstone")
-    println("ok test_deferred_ghost_went_and_reload")
+    println("ok test_went_ghost_and_reload")
 }
 
 fn test_prelit_border_chunks_parity() {
@@ -694,6 +740,18 @@ fn test_staggered_seam_arrival_and_export() {
     assert(exported_k4.len() == full_keys.len(), "exported count mismatch: got={exported_k4.len()} want={full_keys.len()}")
     for k in full_keys {
         assert_saved_equal(k, saved_k1[k], exported_k4[k], String("staggered_seam_and_export"))
+        // And the same layers empty, which the engine taking it keeps empty and doesn't save.
+        let ls = saved_k1[k].light else panic("staggered_seam_and_export: no saved light")
+        let le = exported_k4[k].light else panic("staggered_seam_and_export: no exported light")
+        let es = empty_layers(le.sky_mask, le.empty_sky_mask, le.sky, 26)
+        let eb = empty_layers(le.block_mask, le.empty_block_mask, le.block, 26)
+        assert(empty_layers(ls.sky_mask, ls.empty_sky_mask, ls.sky, 26) == es, "staggered_seam_and_export: empty SkyLight layers differ at {k}")
+        assert(empty_layers(ls.block_mask, ls.empty_block_mask, ls.block, 26) == eb, "staggered_seam_and_export: empty BlockLight layers differ at {k}")
+        // `Save` gives an empty layer in the empty mask, as a packet does, and every layer whole;
+        // `Export` gives it as a layer of no bytes and nothing in the empty mask (CAL-2583).
+        assert(layer_lengths_are(ls.sky, false) and layer_lengths_are(ls.block, false), "staggered_seam_and_export: a saved layer at {k} isn't 2048 bytes")
+        assert(layer_lengths_are(le.sky, true) and layer_lengths_are(le.block, true), "staggered_seam_and_export: an exported layer at {k} is neither 0 nor 2048 bytes")
+        assert(no_bits(le.empty_sky_mask) and no_bits(le.empty_block_mask), "staggered_seam_and_export: the export at {k} has an empty mask")
     }
     println("ok test_staggered_seam_arrival_and_export")
 }
@@ -736,8 +794,10 @@ fn test_went_clears_full_and_shard_reset_reseed() {
     }
     assert(saved!.light.copy()!.block.is_empty(), "Went without Full(false) leaked stale GhostFull on reload")
 
-    // 2. Shard panic with a deferred ghost: test_lit triggers reset on sb; reseed_deferred_ghost
-    // restores `pa` so `pb` still finishes lighting with `pa`'s glowstone instead of deadlocking.
+    // 2. `pb`'s shard panics as it lights `pb` once `pa` comes again after it went, made full, and
+    // is copied its chunks again: with no copy of `pa` kept while it was gone, `pb` isn't lit till
+    // `pa` is back, then lit with `pa`'s glowstone after the reset instead of deadlocking
+    // (CAL-2646).
     var panic_setup = setup.copy()
     panic_setup.test_lit = some((pb.x, pb.z))
     var r2 = LightRouter.new(panic_setup, 4, none)
@@ -746,7 +806,6 @@ fn test_went_clears_full_and_shard_reset_reseed() {
     r2.send(LightAsk.Full { k: ka, full: true })
     r2.send(LightAsk.Came { k: kb, body: roofed_chunk_body(table, states, stone, none), sky: [], block: [], lighted: false })
     _ = drain_router(mut r2)
-    assert(r2.would_defer_went(ka), "expected would_defer_went(ka) before unloading pa")
     r2.send(LightAsk.Went { k: ka, save: false })
     _ = drain_router(mut r2)
     for dx in -1..2 {
@@ -758,6 +817,14 @@ fn test_went_clears_full_and_shard_reset_reseed() {
         }
     }
     r2.send(LightAsk.Full { k: kb, full: true })
+    for (_, d) in drain_router(mut r2) {
+        assert(not d.reset and not d.lit.contains(kb), "pb was lit while pa was gone")
+    }
+    for dz in -1..2 {
+        r2.send(LightAsk.Came { k: ChunkPos { x: pa.x - 1, z: pa.z + dz }.pack(), body: roofed_chunk_body(table, states, stone, none), sky: [], block: [], lighted: false })
+    }
+    r2.send(LightAsk.Came { k: ka, body: copy_light_body(body_a), sky: [], block: [], lighted: false })
+    r2.send(LightAsk.Full { k: ka, full: true })
     var saw_reset = false
     for (sh, d) in drain_router(mut r2) {
         if d.reset and sh == sb {
@@ -777,22 +844,19 @@ fn test_went_clears_full_and_shard_reset_reseed() {
             }
         }
     }
-    assert(saw_reset, "expected shard sb to panic and reset on test_lit")
-    let lost = r2.take_lost_deferred()
-    assert(lost.len() == 1 and lost[0] == ka, "expected lost_deferred to contain ka")
+    assert(saw_reset, "expected shard sb to panic and reset on test_lit once pa came again")
     for dx in -1..2 {
         for dz in -1..2 {
             let np = ChunkPos { x: pb.x + dx, z: pb.z + dz }
             let nk = np.pack()
-            if nk == ka { continue }
+            let nb = if nk == ka { copy_light_body(body_a) } else { roofed_chunk_body(table, states, stone, none) }
             if r2.owner_of(nk) == sb {
-                r2.reseed_owned(sb, nk, roofed_chunk_body(table, states, stone, none), [], [], false)
+                r2.reseed_owned(sb, nk, nb, [], [], false)
             } else {
-                r2.reseed_ghost(sb, nk, roofed_chunk_body(table, states, stone, none), [], [], false)
+                r2.reseed_ghost(sb, nk, nb, [], [], false)
             }
         }
     }
-    r2.reseed_deferred_ghost(sb, ka, body_a, [], [], false, true)
     r2.send_to_shard(sb, LightAsk.Full { k: kb, full: true })
     var lit_after = false
     for (sh, d) in drain_router(mut r2) {
@@ -802,7 +866,7 @@ fn test_went_clears_full_and_shard_reset_reseed() {
             }
         }
     }
-    assert(lit_after, "pb deadlocked after shard reset instead of lighting with reseeded deferred ghost")
+    assert(lit_after, "pb deadlocked after shard reset instead of lighting once pa came again")
     r2.send(LightAsk.Save(kb))
     var saved2: SavedLight? = none
     for (_, d) in drain_router(mut r2) {
@@ -811,24 +875,20 @@ fn test_went_clears_full_and_shard_reset_reseed() {
             saved2 = some(SavedLight { light: saves[0].light.take(), on: saves[0].on })
         }
     }
-    let lb2 = saved2!.light.copy()!
-    let blocks2 = decode_layers(lb2.block_mask, lb2.empty_block_mask, lb2.block, 26)
-    let nib2 = blocks2[9].copy()![usize.wrap(((0 << 8) | (8 << 4) | 0) >> 1)] & 15u8
-    assert(nib2 == 14u8, "expected reseeded deferred ghost glowstone to light (0,64,8) to 14, got {nib2}")
+    let nib2 = glow_nibble(saved2!)
+    assert(nib2 == 14u8, "expected pa's glowstone to light (0,64,8) to 14 after the reset, got {nib2}")
     println("ok test_went_clears_full_and_shard_reset_reseed")
 }
 
-fn test_release_owner_unlit_clears_pending_ghost_lit() {
+fn test_went_releases_pending_ghost_lit() {
     let (table, states, setup) = make_setup()
     let stone = block_state("stone")
     let pg = ChunkPos { x: -1, z: 4 }
     let pnk = ChunkPos { x: -1, z: 5 }
-    // pa is in 3x3(pg) on s0, keeping pg deferred, but outside 3x3(pnk) so unloading pa cannot
-    // clear pending_ghost_lit[pnk] directly via release_pending_ghost_for_unloaded(pa).
+    // pa is in 3x3(pg) on s0, and unlit, but outside 3x3(pnk).
     let pa = ChunkPos { x: 0, z: 3 }
     let kg = pg.pack()
     let knk = pnk.pack()
-    let ka = pa.pack()
     let s0 = light_shard_of(pa.x, pa.z, 4)
     let s1 = light_shard_of(pg.x, pg.z, 4)
     assert(s0 != s1 and light_shard_of(pnk.x, pnk.z, 4) == s1 and light_shard_of(0, 4, 4) == s0, "unexpected shard layout")
@@ -855,7 +915,7 @@ fn test_release_owner_unlit_clears_pending_ghost_lit() {
     for p in coords {
         r.send(LightAsk.Came { k: p.pack(), body: copy_light_body(body), sky: [], block: [], lighted: false })
     }
-    // Light (0, 4) and (0, 5) on s0 first so only pa = (0, 3) keeps pg deferred on s0.
+    // Light (0, 4) and (0, 5) on s0 first, so only pa = (0, 3) about pg there is unlit.
     r.send(LightAsk.Full { k: ChunkPos { x: 0, z: 4 }.pack(), full: true })
     r.send(LightAsk.Full { k: ChunkPos { x: 0, z: 5 }.pack(), full: true })
     _ = drain_router(mut r)
@@ -878,25 +938,9 @@ fn test_release_owner_unlit_clears_pending_ghost_lit() {
     }
     assert(not saw_early, "expected pnk lit to be held while waiting on s0 ghost")
 
-    // Unloading pg defers pg on s0 (pa remains unlit), keeping s0's bit in pending_ghost_lit[pnk].
+    // Unloading pg goes to s0 at once, though pa beside it there is unlit, so s0 is waited on for
+    // its copy of pnk only till it takes that, and pnk's held lit is handed on (CAL-2646).
     r.send(LightAsk.Went { k: kg, save: false })
-    assert(r.is_deferred_ghost(s0, kg), "expected kg deferred on s0")
-    var saw_held = false
-    for (sh, d) in drain_router(mut r) {
-        if sh == s1 {
-            for lk in d.lit {
-                if lk == knk {
-                    saw_held = true
-                }
-            }
-        }
-    }
-    assert(not saw_held, "expected pnk lit to stay held while kg is deferred on s0")
-
-    // Unloading pa (outside 3x3(pnk)) releases pg from deferred_went[s0] via release_owner_unlit,
-    // which must clear pending_ghost_lit[pnk] and unblock pnk's held lit.
-    r.send(LightAsk.Went { k: ka, save: false })
-    assert(not r.is_deferred_ghost(s0, kg), "expected kg released from deferred_went[s0]")
     var saw_released = false
     for (sh, d) in drain_router(mut r) {
         if sh == s1 {
@@ -907,8 +951,15 @@ fn test_release_owner_unlit_clears_pending_ghost_lit() {
             }
         }
     }
-    assert(saw_released, "pnk deadlocked in held_lit after release_owner_unlit released kg")
-    println("ok test_release_owner_unlit_clears_pending_ghost_lit")
+    assert(saw_released, "pnk deadlocked in held_lit after kg went")
+
+    // Unloading everything leaves nothing held or waited on.
+    for p in coords {
+        r.send(LightAsk.Went { k: p.pack(), save: false })
+    }
+    _ = drain_router(mut r)
+    assert(r.ghost_count() == 0 and r.unlit_for_test() == 0 and r.ghost_lit_pending_for_test() == 0, "state leaked after pending ghost lit test")
+    println("ok test_went_releases_pending_ghost_lit")
 }
 
 fn test_same_batch_ghost_full_and_went() {
@@ -973,11 +1024,11 @@ fn test_decode_layers_preserves_empty_mask() {
 pub fn main() {
     test_shard_geometry()
     test_grid_parity_k4_vs_k1()
-    test_deferred_ghost_went_and_reload()
+    test_went_ghost_and_reload()
     test_prelit_border_chunks_parity()
     test_staggered_seam_arrival_and_export()
     test_went_clears_full_and_shard_reset_reseed()
-    test_release_owner_unlit_clears_pending_ghost_lit()
+    test_went_releases_pending_ghost_lit()
     test_same_batch_ghost_full_and_went()
     test_decode_layers_preserves_empty_mask()
     println("ok")

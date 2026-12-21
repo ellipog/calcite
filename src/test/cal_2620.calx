@@ -1,0 +1,120 @@
+/// Checks a map's claim of a structure start whose starts aren't made yet as the generator's
+/// scheduler starts again (CAL-2620), on the overworld's own starts, read from the server jar at
+/// oracle/jars/ as the rig's adapter loads it, so it's run from the repository's root: the claim
+/// is taken as the renewed scheduler makes the starts, and the chunk's structures, as it's saved
+/// with them, are as they are with no renewal, the start read with its reference as a map search
+/// reads a save; and a claim already taken isn't taken again by a later renewal.
+module test.cal_2620
+
+import nbt.tag.{Tag}
+import storage.regions.{StartsScan}
+import test.support.refs_saved.{OverworldEnv, load_overworld}
+import worldgen.generator.{BLOCK_SHIFT, Worker}
+import worldgen.locate.{Saved as Look, scan_known}
+import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+// The structures saved of the chunk x, z, its starts made by running the jobs they wait for, each
+// look finding nothing saved.
+fn starts_made(s: mut Scheduler, w: mut Worker, x: i32, z: i32) -> Tag {
+    loop {
+        if let tag = s.starts_tag(x, z, false) {
+            return tag
+        }
+        while let (px, pz) = s.next_peek() {
+            s.peeked(px, pz, Saved.Nothing)
+        }
+        let job = s.next() else panic("the starts of {x}, {z} were never made")
+        s.take(w.run(job))
+    }
+}
+
+// The starts a map search reads in `structures`, as it reads a chunk's save, with their references.
+fn read(structures: Tag) -> List<(String, i32)> {
+    return match scan_known(StartsScan { structures: some(structures.copy()) }) {
+        Look.Starts(list) => list,
+        _ => panic("the saved starts didn't read"),
+    }
+}
+
+// The references a map search reads on the start of `id` in `structures`, none where it has none.
+fn references(structures: Tag, id: String) -> i32? {
+    for (sid, refs) in read(structures) {
+        if sid == id {
+            return some(refs)
+        }
+    }
+    return none
+}
+
+// What a map search reads of the start of `id` in `structures`, for a failure to say.
+fn said(structures: Tag, id: String) -> String {
+    return match references(structures, id) {
+        some(refs) => "{refs} references",
+        none => "no start of {id}",
+    }
+}
+
+// The first chunk about the origin with a start, and its start's structure.
+fn a_start(env: OverworldEnv, w: mut Worker) -> (i32, i32, String) {
+    var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+    for bz in -2..3 {
+        for bx in -2..3 {
+            s.want_starts(bx << BLOCK_SHIFT, bz << BLOCK_SHIFT)
+            _ = starts_made(mut s, mut w, bx << BLOCK_SHIFT, bz << BLOCK_SHIFT)
+            for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
+                for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
+                    let list = read(s.starts_tag(x, z, false)!)
+                    if not list.is_empty() {
+                        check(list[0].1 == 0, "a start no map claimed has a reference")
+                        return (x, z, list[0].0.copy())
+                    }
+                }
+            }
+        }
+    }
+    panic("no start about the origin")
+}
+
+pub fn main() {
+    let env = load_overworld()
+    var w = Worker.new(env.zip.copy(), env.setup.copy())!
+    let (x, z, id) = a_start(env, mut w)
+    // With no renewal, the claim is taken as the starts are made.
+    var plain = scheduler_for(env.zip.copy(), env.setup.copy())!
+    plain.claim(x, z, id.copy())
+    let want = starts_made(mut plain, mut w, x, z)
+    check(references(want, id) == some(1), "the claim of {id} at {x}, {z} wasn't taken with no renewal")
+    // Started again before the starts are made, at once or once the looks they wait for are done;
+    // then the starts made as the claim asks for them, or as a chunk's read asks for them anyway.
+    for (looked, asked) in [(false, false), (true, false), (false, true)] {
+        var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+        s.claim(x, z, id.copy())
+        if looked {
+            while let (px, pz) = s.next_peek() {
+                s.peeked(px, pz, Saved.Nothing)
+            }
+        }
+        var renewed = s.renewed()
+        if asked {
+            renewed.want_starts(x, z)
+        } else {
+            let (px, pz) = renewed.next_peek() else panic("the renewed scheduler didn't ask for the claimed starts")
+            renewed.peeked(px, pz, Saved.Nothing)
+        }
+        let got = starts_made(mut renewed, mut w, x, z)
+        check(got.java_equals(want), "the claim of {id} at {x}, {z} was lost to a renewal: {said(got, id)}")
+        // Taken already, a later renewal keeps it as it is and doesn't take it again.
+        var again = renewed.renewed()
+        check(again.next_peek() == none, "a renewal asked again for a claim already taken")
+        let kept = starts_made(mut again, mut w, x, z)
+        check(kept.java_equals(want), "a renewal took the claim of {id} at {x}, {z} again: {said(kept, id)}")
+    }
+    println("claimed: the start of {id} at {x}, {z} kept its claim across a renewal")
+    println("ok")
+}

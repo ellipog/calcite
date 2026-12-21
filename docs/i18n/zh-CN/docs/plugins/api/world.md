@@ -398,7 +398,7 @@ int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_
 
 ## terrain_request
 
-调用成功后，为一个目标区块排入临时加载票据。票据在之后的刻生效，不会移动玩家。用 `terrain_top_y` 或 `terrain_block_get` 查询区块是否就绪。服务器已排队和生效的票据达到 16 张时返回 `budget_exceeded`。
+调用成功后，为一个目标区块排入临时加载票据。票据在之后的刻生效，不会移动玩家。用 `terrain_top_y` 或 `terrain_block_get` 查询区块是否就绪。当服务器上待处理和生效中的票据总数达到 `plugin-terrain-tickets` 设置的上限时，返回 `budget_exceeded`。默认上限为 16 张。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

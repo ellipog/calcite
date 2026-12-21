@@ -49,14 +49,15 @@ function Tile({ label, value, unit, first }: { label: string; value: string; uni
 }
 
 export async function profileCard(profile: CalciteProfile, headers?: HeadersInit, locale: Locale = 'en') {
-	const nb = locale === 'nb';
+	// Swedish shares Norwegian's `Snitt per tick`, `%` after a space and `av tiden`.
+	const nb = locale === 'nb' || locale === 'sv';
 	const v = profilePreview(profile, locale);
 	const mark = url(bitsToPNG(markBits(32), 32, 32, 2, INK, null));
 	// the phases come largest first, so the first is the one that took the most time
 	const top = v.phases[0];
 	const tiles = [
 		{ label: nb ? 'Snitt per tick' : 'Mean tick', value: v.mean, unit: 'ms' },
-		{ label: nb ? 'Tregeste tick' : 'Slowest tick', value: v.slowest, unit: 'ms' },
+		{ label: locale === 'sv' ? 'Långsammaste tick' : nb ? 'Tregeste tick' : 'Slowest tick', value: v.slowest, unit: 'ms' },
 		...(top ? [{ label: nb ? top.short : top.label, value: `${Math.round(top.share * 100)}${nb ? ' %' : '%'}`, unit: nb ? 'av tiden' : 'of the time' }] : []),
 	];
 

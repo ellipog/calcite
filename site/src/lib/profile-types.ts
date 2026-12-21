@@ -1,7 +1,7 @@
 // Schema, validation, diagnostics, diffing, ZIP/JSON loading, and sample data for `calcite-profile` v1.
 
 import { profileText, profileNumbers } from './i18n/profile';
-import type { Locale } from './i18n/config';
+import { spacesUnits, type Locale } from './i18n/config';
 import { t as tpl } from './i18n/client-en';
 
 export const PHASE_ORDER = [
@@ -579,7 +579,7 @@ export function fmtMs(ns: number, locale: Locale = 'en'): string {
 	if (ms >= 100) return `${fixed(ms, 1)} ms`;
 	if (ms >= 1) return `${fixed(ms, 2)} ms`;
 	if (ms >= 0.01) return `${fixed(ms, 3)} ms`;
-	return `${fixed(ns / 1e3, 1)} ${locale === 'nb' ? 'µs' : 'us'}`;
+	return `${fixed(ns / 1e3, 1)} ${spacesUnits(locale) ? 'µs' : 'us'}`;
 }
 
 export function fmtRam(bytes: number, locale: Locale = 'en'): string {
@@ -591,11 +591,12 @@ export function fmtRam(bytes: number, locale: Locale = 'en'): string {
 
 export function fmtDuration(ms: number, locale: Locale = 'en'): string {
 	const s = Math.floor(ms / 1000);
-	if (locale === 'nb') {
+	if (spacesUnits(locale)) {
+		const h = locale === 'nb' ? 't' : 'h';
 		if (s < 60) return `${s} s`;
 		if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
-		if (s < 86400) return `${Math.floor(s / 3600)} t ${Math.floor((s % 3600) / 60)} min`;
-		return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} t`;
+		if (s < 86400) return `${Math.floor(s / 3600)} ${h} ${Math.floor((s % 3600) / 60)} min`;
+		return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} ${h}`;
 	}
 	if (s < 60) return `${s}s`;
 	if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;

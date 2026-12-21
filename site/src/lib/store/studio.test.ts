@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { createElement } from 'react';
@@ -13,7 +13,9 @@ import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
 import { STORE_NB } from '@/lib/i18n/store-nb';
 import { STORE_PT } from '@/lib/i18n/store-pt';
+import { STORE_SV } from '@/lib/i18n/store-sv';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
+import { read, ROOT } from '@/lib/repo';
 import { change, csv, daily, dailyActivity, dailyRate, dates, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
 import { ApiError } from './admin';
 import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
@@ -39,6 +41,7 @@ import {
 	emptyDraft,
 	galleryOf,
 	iconOf,
+	labelOf,
 	listOf,
 	mediaSrc,
 	moved,
@@ -48,6 +51,7 @@ import {
 	profileProblems,
 	projectsOf,
 	removeDraft,
+	RESERVED_IDS,
 	runCropSave,
 	saveDraft,
 	saveCrop,
@@ -65,7 +69,7 @@ import {
 	trailerProblem,
 } from './studio';
 import { clock, nextRate, RATES, seekStep } from './player';
-import { studioPath } from './config';
+import { STORE_BASE, studioPath } from './config';
 import { CATEGORIES } from './listing';
 
 const realFetch = globalThis.fetch;
@@ -346,6 +350,29 @@ test('projects group uploads by ID and take their state from them', () => {
 	for (const p of projects) assert.ok(STATUSES.includes(p.status));
 });
 
+test('projects with the same name are told apart by their IDs', () => {
+	const projects = projectsOf([], [draft({ id: 'homes', name: 'Homes' }), draft({ id: 'homes_two', name: 'Homes' }), draft({ id: 'mug', name: 'Mug' })]);
+	assert.equal(labelOf('homes', projects), 'Homes (homes)');
+	assert.equal(labelOf('homes_two', projects), 'Homes (homes_two)');
+	assert.equal(labelOf('mug', projects), 'Mug');
+	assert.equal(labelOf('gone', projects), 'gone');
+});
+
+test('no plugin ID can be the name of a store page', () => {
+	const pages = readdirSync(join(ROOT, 'site/src/app/[locale]', STORE_BASE), { withFileTypes: true }).flatMap((e) => {
+		if (e.isDirectory()) return e.name.startsWith('[') ? [] : [e.name];
+		// a file Next serves at its own name, such as opengraph-image.tsx
+		const name = e.name.replace(/\.tsx?$/, '');
+		return name === e.name || ['page', 'layout', 'loading', 'error', 'not-found', 'template', 'default'].includes(name) ? [] : [name];
+	});
+	assert.deepEqual(pages.sort(), ['admin', 'creators', 'opengraph-image', 'ports', 'studio']);
+	for (const name of pages) assert.ok(RESERVED_IDS.has(name), name);
+	// the directory refuses the same IDs
+	const rule = /fn reserved_directory_id[^}]*\}/.exec(read('src/plugin/directory_listing.calx'))?.[0] ?? '';
+	const refused = [...rule.matchAll(/id == "([^"]+)"/g)].map((m) => m[1]);
+	assert.deepEqual([...refused, 'minecraft', 'calcite'].sort(), [...RESERVED_IDS].sort());
+});
+
 test('a draft is checked as the directory checks its table', () => {
 	const cats = ['utility'];
 	assert.deepEqual(draftProblems(draft(), cats), []);
@@ -459,7 +486,7 @@ test('every dictionary has the creator pages in full', () => {
 	const keys = (o: object, at = ''): string[] =>
 		Object.entries(o).flatMap(([k, v]) => (v && typeof v === 'object' ? keys(v, `${at}${k}.`) : [`${at}${k}`]));
 	const want = keys(STORE_EN.studio).sort();
-	for (const d of [STORE_ZH, STORE_JA, STORE_ES, STORE_PT, STORE_NB] as StoreDict[]) {
+	for (const d of [STORE_ZH, STORE_JA, STORE_ES, STORE_PT, STORE_NB, STORE_SV] as StoreDict[]) {
 		assert.deepEqual(keys(d.studio).sort(), want);
 		for (const k of keys(d.studio)) {
 			const v = k.split('.').reduce<unknown>((o, p) => (o as Record<string, unknown>)[p], d.studio);
@@ -473,7 +500,7 @@ test('directory categories match the server list', () => {
 	const block = calx.slice(calx.indexOf('pub const DIRECTORY_CATEGORIES'));
 	const rows = [...block.slice(0, block.indexOf('\n]')).matchAll(/^\s*\(("[^)]*)\),$/gm)].map((m) => JSON.parse(`[${m[1]}]`) as string[]);
 	assert.deepEqual(
-		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb]),
+		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb, c.name.sv]),
 		rows,
 	);
 });
@@ -658,8 +685,8 @@ test('a creator key shows when it was made, and an upload a short hash', () => {
 	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
 	assert.ok(!key.includes('k'.repeat(43)), key);
 	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
-	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), id: true }));
+	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), name: 'Teacup' }));
 	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
 	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
-	assert.ok(row.includes('v1.0.0'), row);
+	assert.ok(row.includes('Teacup v1.0.0'), row);
 });

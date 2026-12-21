@@ -1,0 +1,67 @@
+---
+title: Behörigheter
+description: Funktionerna i calcite_v1 i gruppen permission.
+---
+
+# Behörigheter
+
+Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
+
+Behörighetsnoder med standardvärden efter op-nivå, och kontroll av dem.
+
+## permission_register
+
+Registrerar en behörighetsnod med dess standardvärde.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 83 | 1.0 | global, bara inläsningsfasen | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_register(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `node` | `str` | Noden, som `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Vem som har den som standard. |
+
+Returnerar 0 vid framgång.
+
+## permission_check
+
+Om en spelare har en behörighetsnod, och frågar behörighetsleverantören om någon har gjort anspråk.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 84 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `node` | `str` | Noden. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## permission_register_namespace
+
+Sätter ett standardvärde för giltiga underliggande behörighetsnoder, även sådana som används först efter inläsningen. Uttryckliga noder har företräde, och sedan den mest specifika registrerade namnrymden. En behörighetsleverantörs tilldelning eller nekande vinner fortfarande. Namnrymden tas bort när pluginen laddas ur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | global, bara inläsningsfasen | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `prefix` | `str` | Pluginens eget id eller en punktseparerad nod under det, som `homes.warps` för `homes.warps.spawn`. Omfattar inte själva prefixet, en avslutande punkt eller ett jokertecken. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Vem som har underliggande noder som standard. |
+
+Returnerar 0 vid framgång.

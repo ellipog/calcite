@@ -1,0 +1,103 @@
+/// Validate plugin-built item NBT before calling the infallible standard writer.
+module item_nbt
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT}
+import std.nbt.{Tag, encode_any}
+import std.text.mutf8
+
+const LIMIT: usize = 2097152
+const CONTAINERS: usize = 64
+
+// The host charges the decoded size (nbt.tag.Accounter). Also bound the output
+// allocation: a string can take more bytes on the wire than in UTF-16.
+struct Size {
+    wire: usize = 1
+    heap: usize = 0
+}
+
+impl Size {
+    fn add(mut self, wire: usize, heap: usize) -> bool {
+        if wire > LIMIT - self.wire or heap > LIMIT - self.heap { return false }
+        self.wire += wire
+        self.heap += heap
+        return true
+    }
+
+    fn text(mut self, s: String) -> bool {
+        if s.len() > 65535 { return false }
+        let n = mutf8.encoded_len(s)
+        return n <= 65535 and self.add(2 + n, 2 * s.utf16_len())
+    }
+
+    fn array(mut self, count: usize, width: usize) -> bool {
+        if count > LIMIT / width { return false }
+        return self.add(4 + count * width, 24 + count * width)
+    }
+
+    fn payload(mut self, tag: Tag, depth: usize) -> bool {
+        return match tag {
+            Tag.End => false,
+            Tag.Byte(_) => self.add(1, 9),
+            Tag.Short(_) => self.add(2, 10),
+            Tag.Int(_) => self.add(4, 12),
+            Tag.Long(_) => self.add(8, 16),
+            Tag.Float(_) => self.add(4, 12),
+            Tag.Double(_) => self.add(8, 16),
+            Tag.ByteArray(v) => self.array(v.len(), 1),
+            Tag.IntArray(v) => self.array(v.len(), 4),
+            Tag.LongArray(v) => self.array(v.len(), 8),
+            Tag.String(s) => self.add(0, 36) and self.text(s),
+            Tag.Compound(m) => {
+                if depth >= CONTAINERS or not self.add(1, 48) { return false }
+                for (key, child) in m {
+                    if not self.add(1, 64) or not self.text(key) or not self.payload(child, depth + 1) { return false }
+                }
+                true
+            },
+            Tag.List(items) => {
+                if depth >= CONTAINERS or items.len() > LIMIT / 4 or not self.add(5, 36 + 4 * items.len()) { return false }
+                let wrapped = needs_wrappers(items)
+                for child in items {
+                    var level = depth + 1
+                    if wrapped and needs_wrapper(child) {
+                        // A compound with one entry under the empty name.
+                        if level >= CONTAINERS or not self.add(4, 112) { return false }
+                        level += 1
+                    }
+                    if not self.payload(child, level) { return false }
+                }
+                true
+            },
+        }
+    }
+}
+
+// std.nbt writes a heterogeneous list as compounds. A compound that
+// already looks like a wrapper needs wrapping too, even in a uniform list.
+fn needs_wrapper(tag: Tag) -> bool {
+    let Tag.Compound(m) = tag else return true
+    return m.len() == 1 and m.contains("")
+}
+
+fn needs_wrappers(items: List<Tag>) -> bool {
+    if items.is_empty() { return false }
+    let first = items[0].id()
+    for item in items {
+        if item.id() != first { return true }
+        if let Tag.Compound(_) = item {
+            if needs_wrapper(item) { return true }
+        }
+    }
+    return false
+}
+
+/// Encodes one unnamed item tag. Reject end tags, invalid string lengths,
+/// more than 64 nested containers or more than 2 MiB encoded or accounted.
+pub fn item_bytes(tag: Tag) -> List<u8> ! AbiError {
+    var size = Size {}
+    if not size.payload(tag, 0) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var out = List<u8>()
+    out.reserve(size.wire)
+    encode_any(tag, mut out)
+    return out
+}
