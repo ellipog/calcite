@@ -9467,6 +9467,9 @@ pub struct Network {
     // Unclaimed charged-creeper drops survive removal only until this barrier.
     blast_skulls: Map<(usize, i32), (i64, i64)> = Map<(usize, i32), (i64, i64)>()
     shooter_draws: Map<(usize, usize, i32), LegacyRandom> = Map<(usize, usize, i32), LegacyRandom>()
+    // What the listeners another owner held heard while an owner's turn ran, by level and ID in
+    // the order heard, each told once no owner's turn runs (CAL-2623).
+    split_hearings: List<(usize, i32, Hearing)> = List<(usize, i32, Hearing)>()
     // The chunks kept as the way of the nether portal of the entity about to step began to be
     // read, just before its step, `portal_ways_read`, for its travel in that step,
     // `entity_travel` (D578, CAL-527).
@@ -20074,19 +20077,42 @@ impl Network {
     // `hear_entities` of each level, between ticks (CAL-978).
     fn hear_all_entities(mut self) {
         for d in 0..self.levels.len() {
-            if not self.levels[d].entity_hearings.is_empty() {
+            if not self.levels[d].entity_hearings.is_empty() or self.split_hearings.any(|h| h.0 == d) {
                 self.hear_entities(d)
             }
         }
     }
 
     // What the listeners of the level `d`'s entities heard as game events were posted, each told
-    // it in turn, `Mob.hear` (CAL-275).
+    // it in turn, `Mob.hear` (CAL-275). One another owner holds can't be lent in an owner's turn,
+    // so what it heard there waits, and it's told once no owner's turn runs, after what the turns
+    // run so far told and before what's heard after them, at the next player's tick or as the
+    // block entities tick, before the barrier (CAL-2623). It hears it as it and its source are
+    // then, after its own turn where that ran in between, where a single owner's run tells it as
+    // the poster ticks.
     fn hear_entities(mut self, d: usize) {
-        if self.levels[d].entity_hearings.is_empty() {
+        var waited = false
+        if not self.split_hearings.is_empty() and d < self.entities.len() {
+            if let cx_eb_2623 = self.entities[d] {
+                let es = cx_eb_2623.value else panic("empty es")
+                waited = es.list.sender() == none and self.split_hearings.any(|h| h.0 == d)
+            }
+        }
+        if self.levels[d].entity_hearings.is_empty() and not waited {
             return
         }
-        let hearings = self.levels[d].take_entity_hearings()
+        var hearings = self.levels[d].take_entity_hearings()
+        if waited {
+            var first = List<(i32, Hearing)>()
+            for (at, id, heard) in self.split_hearings {
+                if at == d {
+                    first.push((id, heard.copy()))
+                }
+            }
+            self.split_hearings.retain(|h| h.0 != d)
+            first.extend(hearings)
+            hearings = first
+        }
         var es_bx = self.take_entities_box(d)
         if let es = mut es_bx.value {
             for (id, heard) in hearings {
@@ -20106,6 +20132,8 @@ impl Network {
                         }
                     }
                     es.list.give_back_mob_box(mbx)
+                } else if es.list.remote_entity(id) {
+                    self.split_hearings.push((d, id, heard.copy()))
                 }
             }
         }
@@ -20215,6 +20243,8 @@ impl Network {
     // added, `onTrackingStart`. Each one's feet that something else put in another section, as
     // riding does, `positionRider`, or a teleport, has its radii sent then and there, as
     // `setPosRaw` moves it, `DynamicGameEventListener.move`, its level's entities put back for it.
+    // One another owner holds in an owner's turn can't be lent to move it, so it's kept as it's
+    // read, where it's registered, until its own owner follows it (CAL-2623).
     fn follow_listeners(mut self, d: usize, es: own LevelEntities, ticking: i32?) -> LevelEntities {
         if self.levels[d].listening.is_empty() {
             let need_ticking = match ticking {
@@ -20250,7 +20280,7 @@ impl Network {
                     break
                 }
                 let (peeked, moved_peek) = all.list.peek_listener(l.id)
-                if moved_peek {
+                if moved_peek and not all.list.remote_entity(l.id) {
                     need_update = true
                     break
                 }
@@ -20287,7 +20317,7 @@ impl Network {
                 continue
             }
             let (peeked, moved_peek) = all.list.peek_listener(id)
-            if not moved_peek {
+            if not moved_peek or all.list.remote_entity(id) {
                 if let now = peeked {
                     kept.push(now)
                 }
@@ -20314,6 +20344,33 @@ impl Network {
             self.debug_listener_radii(d, id, radii)
         }
         return self.take_entities(d)
+    }
+
+    /// For tests (CAL-2623): the listener of the mob `id` in the level `d` registered nowhere yet
+    /// at the section `stale`, as one read from its chunk is before its first tick, then the
+    /// level's listeners followed in the turn of the owner holding `turn_of`; its listener among
+    /// them after.
+    pub fn follow_listeners_in_turn(mut self, d: usize, id: i32, stale: (i32, i32, i32), turn_of: i32) -> EntityListener? {
+        var es = self.take_entities(d)
+        var mob = es.list.lend_mob(id) else panic("no mob {id}")
+        if let ls = mut mob.living.listening {
+            ls.feet = none
+            ls.at = some(stale)
+        } else {
+            panic("{id} has no listener")
+        }
+        es.list.give_back_mob(mob)
+        let k = es.list.owner_slot(turn_of) else panic("no owner holds {turn_of}")
+        es.list.begin_owner(k)
+        var followed = self.follow_listeners(d, es, none)
+        followed.list.end_owner()
+        self.put_entities(d, followed)
+        for l in self.levels[d].listening {
+            if l.id == id {
+                return some(l)
+            }
+        }
+        return none
     }
 
     // `follow_listeners` while the player `con` is taken out of the connections, as `move_vehicle`
