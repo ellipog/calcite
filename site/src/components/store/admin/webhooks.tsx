@@ -130,7 +130,7 @@ export function Webhooks() {
 
 	if (!data) return null;
 	return (
-		<div className="admin-columns">
+		<div className="work-columns">
 			<div>
 				<section>
 					<h2>{a.destinations}</h2>
@@ -191,7 +191,7 @@ export function Webhooks() {
 								</button>
 							)}
 							<small>
-								{deliveryStatus(x.status, { failed: a.connectionFailed, queued: a.queued })} / {fill(x.attempts === 1 ? a.attempt : a.attempts, { n: x.attempts })}
+								<span>{deliveryStatus(x.status, { failed: a.connectionFailed, queued: a.queued })}</span> <span>{fill(x.attempts === 1 ? a.attempt : a.attempts, { n: x.attempts })}</span>
 							</small>
 						</div>
 					))}

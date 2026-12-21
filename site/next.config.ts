@@ -55,8 +55,12 @@ export default function config(phase: string): NextConfig {
 		// Canonical English lives at / without a locale prefix; internally serve it from app/[locale]
 		// via afterFiles rewrites so host binding (-H 127.0.0.1 vs Host: calcitemc.com) never turns
 		// an internal rewrite into an external HTTP proxy hop.
+		// The deployment's reverse proxy sends the browser's /api/v1 calls to the directory. Under
+		// `next dev` there's no proxy, so they go to CALCITE_DIRECTORY_URL from here.
 		async rewrites() {
+			const directory = dev ? process.env.CALCITE_DIRECTORY_URL?.replace(/\/+$/, '') : undefined;
 			return {
+				beforeFiles: directory ? [{ source: '/api/v1/:path*', destination: `${directory}/api/v1/:path*` }] : [],
 				afterFiles: [
 					{ source: '/', destination: '/en' },
 					{

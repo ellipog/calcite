@@ -79,7 +79,7 @@ export function AdminMcp() {
 	const reload = async () => setKeys(await adminKeys());
 
 	return (
-		<div className="admin-columns">
+		<div className="work-columns">
 			<div>
 				<section>
 					<h2>{p.connection}</h2>

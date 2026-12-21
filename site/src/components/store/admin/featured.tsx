@@ -223,7 +223,7 @@ export function Featured() {
 				void save();
 			}}
 		>
-			<div className="admin-columns">
+			<div className="work-columns">
 				{TABS.map((tab) => {
 					const own = rows.filter((r) => r.shelf.tab === tab);
 					return (
