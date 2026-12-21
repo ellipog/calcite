@@ -120,6 +120,8 @@ Servern startar inte om pluginen saknas eller om dess `version` eller steg skilj
 
 Chunkar genereras i valfri ordning på flera arbetstrådar. Allt som är större än en chunk, som floder eller eroderade berg, måste bli likadant oavsett vilken chunk som frågar först. Räkna ut det för ett fast område från seeden och områdets position, och dela det med `worldgen_cache_put`. Cachen finns bara för hastigheten. Ett värde kan försvinna när som helst, och två arbetstrådar kan räkna ut samma värde samtidigt, så lika nycklar måste alltid ge lika byte.
 
+Ett steg får 500 ms, och chunken som fyller cachen kan behöva mer. Höj `worldgen-budget-ms` för pluginen i [`plugins/capabilities.toml`](capabilities-and-budgets.md): fem anrop som får slut på tid inom en minut stänger av pluginen, och en värld vars generator är avstängd skapar inga nya chunkar.
+
 `features` kan också läsa och ändra de åtta chunkarna runt sin egen. Terrängen och grottorna där är alltid klara, men kanske inte deras egna features. I de andra stegen använder du cachen eller räknar ut grannens del igen.
 
 Modulen [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) har Perlin-, simplex- och cellbrus, oktaver med åsar och rundade kullar, förvrängning, splines, seeds och hashar samt `Grid`, en kvadrat med höjder som kan delas genom cachen. Resultaten är desamma på alla plattformar och i WASM.

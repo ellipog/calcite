@@ -7,11 +7,12 @@ A generator for the whole Overworld: continents and seas, mountain ranges worn d
 1. Put `calx.toml` and `worldgen_generator.calx` in `plugins/worldgen_generator/`, with `worldgen_generator.toml` beside them as `plugin.toml`.
 2. Copy the SDK to `plugins/sdk` and set the `calcite` path in `calx.toml` to `../sdk`.
 3. Set `compile-source-plugins=true` and `trusted-source-plugins=worldgen_generator` in `calcite.properties`. Leave the plugin out of `trusted-plugins`: a prebuilt native library can't generate terrain.
-4. Grant `providers` in `plugins/capabilities.toml`:
+4. Grant its capabilities in `plugins/capabilities.toml`, with more time for the chunks that erode new land:
 
 ```toml
 [plugins.worldgen_generator]
 grant = ["events", "persistence", "providers"]
+worldgen-budget-ms = 5000
 ```
 
 For WASM, run `calx build --target wasm32 --release worldgen_generator.calx -o worldgen_generator.wasm`, install it beside the manifest, enable Wasmtime and list `worldgen_generator` in `wasm-plugins`.
@@ -27,7 +28,7 @@ Set `preset` in `plugins/worldgen_generator/config.toml` before the world is mad
 | `realistic` | 40,000 |
 | `extreme` | 150,000 |
 
-Every preset has the same continents, ranges, biomes and villages for a seed.
+Every preset has the same continents, ranges, biomes and villages for a seed. A tile takes about 4 ms without erosion and up to 180 ms on `extreme`, and the first chunk in new land can need four of them.
 
 ## How it works
 

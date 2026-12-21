@@ -120,6 +120,8 @@ Mude `version` sempre que a mesma seed e as mesmas configurações forem gerar o
 
 Os chunks são gerados em qualquer ordem e em várias threads. Tudo que for maior que um chunk, como rios ou montanhas erodidas, precisa sair igual, seja qual for o chunk que peça primeiro. Calcule para uma área fixa a partir da seed e da posição da área e compartilhe com `worldgen_cache_put`. O cache serve só para ganhar velocidade: um valor pode sumir a qualquer momento, e duas threads podem calcular o mesmo valor ao mesmo tempo, então chaves iguais devem dar sempre bytes iguais.
 
+Um estágio tem 500 ms, e o chunk que preenche o cache pode precisar de mais. Aumente `worldgen-budget-ms` para o plugin em [`plugins/capabilities.toml`](capabilities-and-budgets.md): cinco chamadas que esgotem o tempo em um minuto desativam o plugin, e um mundo com o gerador desativado não cria chunks novos.
+
 `features` também pode ler e alterar os oito chunks ao redor do seu. O terreno e as cavernas ali estão sempre prontos, mas talvez não os próprios elementos deles. Nos outros estágios, use o cache ou calcule de novo a parte do vizinho.
 
 O módulo [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) tem ruído Perlin, simplex e celular, oitavas com cristas e colinas arredondadas, distorção, splines, seeds e hashes, e `Grid`, um quadrado de alturas que pode ser compartilhado pelo cache. Os resultados são iguais em todas as plataformas e no WASM.

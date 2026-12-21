@@ -120,6 +120,8 @@ Cambia `version` siempre que la misma semilla y los mismos ajustes vayan a produ
 
 Los chunks se generan en cualquier orden y en varios hilos. Todo lo que sea mayor que un chunk, como los ríos o las montañas erosionadas, debe salir igual sea cual sea el chunk que lo pida primero. Calcúlalo para un área fija a partir de la semilla y de la posición del área, y compártelo con `worldgen_cache_put`. La caché solo sirve para ganar velocidad: un valor puede desaparecer en cualquier momento y dos hilos pueden calcular el mismo a la vez, así que claves iguales deben dar siempre bytes iguales.
 
+Una etapa dispone de 500 ms, y el chunk que llena la caché puede necesitar más. Aumenta `worldgen-budget-ms` para el plugin en [`plugins/capabilities.toml`](capabilities-and-budgets.md): cinco llamadas que agoten su tiempo en un minuto desactivan el plugin, y un mundo con el generador desactivado no crea chunks nuevos.
+
 `features` también puede leer y modificar los ocho chunks que rodean al suyo. Allí el terreno y las cuevas ya están siempre terminados, pero quizá no sus propios elementos. En las demás etapas, usa la caché o vuelve a calcular la parte del vecino.
 
 El módulo [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) tiene ruido Perlin, simplex y celular, octavas con crestas y colinas redondeadas, deformación, splines, semillas y hashes, y `Grid`, un cuadrado de alturas que se puede compartir mediante la caché. Los resultados son iguales en todas las plataformas y en WASM.
