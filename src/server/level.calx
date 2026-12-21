@@ -291,6 +291,9 @@ const RTICK_LIVE: u8 = 3
 // The most chunks given a body or let go a level keeps for `Level.repair_edges` between looks; past
 // it, a side the chunk come would open is left as its packet hid it (D2490).
 const ARRIVED_MOST: usize = 65536
+// The most `CF_FLAT_AROUND` flips a level keeps for split weather between looks; past it, the
+// weather views are made again (CAL-2543).
+const FLAT_FLIPS_MOST: usize = 65536
 
 struct Columns {
     // Valid only until the next block, block entity, ticker or column change.
@@ -396,6 +399,13 @@ struct Columns {
     // since it last looked, for it to look at those beside them (D2490).
     track_arrivals: bool = false
     arrived: List<i64> = List<i64>()
+    // Once split weather keeps its chunks' revisions, the chunks whose `CF_FLAT_AROUND` flipped
+    // since the level last looked, for it to mark them, as a weather view gives a chunk among
+    // flat ones the flat world's light; past `FLAT_FLIPS_MOST`, only that some were lost
+    // (CAL-2543).
+    note_flat_flips: bool = false
+    flat_flips: List<i64> = List<i64>()
+    flat_flips_lost: bool = false
     // The listeners, packed, whose data didn't read as their block entity was last loaded, or
     // made of a `DUMMY`, which have a new one, `Data::new`, whose particle isn't sent again
     // (CAL-1017).
@@ -1103,7 +1113,7 @@ impl Columns {
         if not self.is_flat_template_k(k) {
             for x in cx - 1..cx + 2 {
                 for z in cz - 1..cz + 2 {
-                    cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, ChunkPos { x: x, z: z }.pack(), CF_FLAT_AROUND)
+                    self.set_flat_around(ChunkPos { x: x, z: z }.pack(), false)
                 }
             }
             return
@@ -1111,13 +1121,28 @@ impl Columns {
         for x in cx - 1..cx + 2 {
             for z in cz - 1..cz + 2 {
                 let np = ChunkPos { x: x, z: z }
-                let nk = np.pack()
-                if flat_columns(self, np) {
-                    cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, nk, CF_FLAT_AROUND)
-                } else {
-                    cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, nk, CF_FLAT_AROUND)
-                }
+                let around = flat_columns(self, np)
+                self.set_flat_around(np.pack(), around)
             }
+        }
+    }
+
+    /// Sets or clears `CF_FLAT_AROUND` at `k`, keeping the flip for split weather once it's noting.
+    fn set_flat_around(mut self, k: i64, around: bool) {
+        if ((self.cf_get(k) & CF_FLAT_AROUND) != 0u8) == around {
+            return
+        }
+        if self.note_flat_flips {
+            if self.flat_flips.len() < FLAT_FLIPS_MOST {
+                self.flat_flips.push(k)
+            } else {
+                self.flat_flips_lost = true
+            }
+        }
+        if around {
+            cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT_AROUND)
+        } else {
+            cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT_AROUND)
         }
     }
 
@@ -2270,9 +2295,9 @@ impl DeferredWeatherHit {
 // What a weather worker does with a random tick hit on a block, looked up once a wave
 // (`weather_hit_runs`): runs it, stops its chunk there for the level, or runs it only where
 // `RandomTicks.block_idle` finds it changes nothing (CAL-2580), and for a block whose check reads
-// the light, only where the worker has the chunk's light. Without it a worker reads the sky's 15
-// and no block light, where the level may read a flat world's layers, which a worker doesn't
-// have.
+// the light, only where the worker has the chunk's light, which a chunk among flat ones without
+// its own has as the flat world's (CAL-2543). Without it a worker reads the sky's 15 and no block
+// light.
 const WEATHER_HIT_UNKNOWN: u8 = 0u8
 const WEATHER_HIT_RUNS: u8 = 1u8
 const WEATHER_HIT_STOPS: u8 = 2u8
@@ -2351,6 +2376,101 @@ fn weather_loan_scans_saved_column_instead_of_flat_template() {
     var deferred: DeferredWeatherHit? = none
     _ = worker.tick_chunk_random_step(none, none, pos, k, speed, mut random, 0, 0, mut deferred)
     assert(random.value == expected)
+}
+
+@test
+fn weather_loan_gives_flat_light_where_the_level_reads_it() {
+    var level = Level.new(0, 0)
+    var worker = Level.new(0, 0)
+    level.track_weather_chunks()
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    let table = BlockStates.new([1], [1], 1)
+    var ground = Chunk.new(table, 0, 1, 0)
+    for state in 0u32..table.len() {
+        if (table.flags(state) & RANDOMLY_TICKING) != 0u32 {
+            _ = ground.set_block(table, 0, 0, 0, state)
+            break
+        }
+    }
+    level.ground(FlatChunk.of(ground))
+    assert(level.columns.flat_tick_mask == 1u64)
+    let config = level.weather_revisions().3
+    var sky: List<u8> = []
+    for _ in 0..2048 { sky.push(0x77u8) }
+    level.set_flat_light(LightData { sky_mask: [2u8], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [LightLayer { data: sky }], block: [] })
+    assert(level.weather_revisions().3 != config)
+    for x in -2..3 {
+        for z in -2..3 { level.accept(ChunkPos { x: x, z: z }.pack(), Loaded.Generate) }
+    }
+    let k = ChunkPos { x: 0, z: 0 }.pack()
+    assert((level.columns.cf_get(k) & CF_FLAT_AROUND) != 0u8 and not level.light_data.contains(k))
+    assert(level.light_at(true, 3, 5, 3) == 7)
+    var keys = OpenHashSet<i64>()
+    keys.insert(k)
+    level.track_weather_chunks()
+    level.refresh_weather_loan(mut worker, keys, true)
+    assert(worker.columns.flat_tick_mask == 1u64)
+    assert(worker.light_at(true, 3, 5, 3) == 7)
+    assert((worker.columns.cf_get(k) & CF_FLAT_AROUND) == 0u8)
+
+    // A chunk beside it made live, the level reads no flat light there, and has it again once
+    // that's let go; the view follows once the level marks it.
+    let beside = ChunkPos { x: 1, z: 0 }.pack()
+    var revision = level.weather_chunk_revision(k)
+    level.columns.put_live(beside, Chunk.new(table, 0, 1, 0))
+    assert((level.columns.cf_get(k) & CF_FLAT_AROUND) == 0u8)
+    assert(level.weather_chunk_revision(k) == revision)
+    level.track_weather_chunks()
+    assert(level.weather_chunk_revision(k) != revision)
+    level.refresh_weather_loan(mut worker, keys, false)
+    assert(level.light_at(true, 3, 5, 3) == 15 and worker.light_at(true, 3, 5, 3) == 15)
+    revision = level.weather_chunk_revision(k)
+    _ = level.columns.remove_live(beside)
+    // Out of split weather, the flips are marked all the same, and none are kept.
+    level.clear_weather_readiness_tracking()
+    assert(level.columns.flat_flips.is_empty() and level.weather_chunk_revision(k) != revision)
+    level.refresh_weather_loan(mut worker, keys, false)
+    assert(level.light_at(true, 3, 5, 3) == 7 and worker.light_at(true, 3, 5, 3) == 7)
+
+    // Nothing changed, nothing's marked.
+    let settled = level.weather_revisions()
+    level.track_weather_chunks()
+    assert(level.weather_revisions() == settled)
+
+    // A chunk that isn't kept isn't marked, or it would never come back to 0.
+    let gone = ChunkPos { x: 40, z: 0 }.pack()
+    level.columns.set_flat_around(gone, true)
+    assert(level.columns.flat_flips.len() == 1)
+    level.track_weather_chunks()
+    assert(level.weather_chunk_revision(gone) == 0u64)
+    let before = level.weather_revisions().3
+    for i in 0..FLAT_FLIPS_MOST { level.columns.set_flat_around(gone, i % 2 != 0) }
+    assert(level.columns.flat_flips.len() == FLAT_FLIPS_MOST and not level.columns.flat_flips_lost)
+    level.columns.set_flat_around(gone, false)
+    assert(level.columns.flat_flips.len() == FLAT_FLIPS_MOST and level.columns.flat_flips_lost)
+    level.track_weather_chunks()
+    assert(level.weather_revisions().3 != before)
+    assert(level.columns.flat_flips.is_empty() and not level.columns.flat_flips_lost)
+
+    // Another flat light has every view made again, with it.
+    let bright = level.weather_revisions().3
+    var other: List<u8> = []
+    for _ in 0..2048 { other.push(0x44u8) }
+    level.set_flat_light(LightData { sky_mask: [2u8], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [LightLayer { data: other }], block: [] })
+    assert(level.weather_revisions().3 != bright)
+    var remade = Level.new(0, 0)
+    level.refresh_weather_loan(mut remade, keys, true)
+    assert(level.light_at(true, 3, 5, 3) == 4 and remade.light_at(true, 3, 5, 3) == 4)
+
+    var whole = Level.new(0, 0)
+    whole.set_bounds(0, 16, 0)
+    whole.ground(FlatChunk.of(Chunk.new(table, 0, 1, 0)))
+    for x in -2..3 {
+        for z in -2..3 { whole.accept(ChunkPos { x: x, z: z }.pack(), Loaded.Generate) }
+    }
+    whole.columns.put_live(ChunkPos { x: 1, z: 0 }.pack(), Chunk.new(table, 0, 1, 0))
+    assert(whole.columns.flat_flips.is_empty())
 }
 
 @test
@@ -3695,6 +3815,8 @@ pub struct Level {
     block_ticking_dirty: bool = true
     block_ticking_gen: u64 = 1
     flat_light: LightData? = none
+    // `flat_light` as a chunk's own light, made as a weather view first needs it (CAL-2543).
+    weather_flat_light: Shared<CompactLight>? = none
     flat_light_uniform: bool = false
     flat_sky_layers: List<u8> = List<u8>()
     flat_block_layers: List<u8> = List<u8>()
@@ -4647,6 +4769,25 @@ impl Level {
                 revisions.insert(k, self.weather_sequence)
             }
             self.weather_chunk_revisions = some(revisions)
+            self.columns.note_flat_flips = true
+        }
+        self.mark_flat_flips()
+    }
+
+    // Marks the kept chunks whose `CF_FLAT_AROUND` flipped, as a weather view gives the flat
+    // world's light to a chunk among flat ones that has none of its own; past `FLAT_FLIPS_MOST`,
+    // every view is made again (CAL-2543).
+    fn mark_flat_flips(mut self) {
+        if self.columns.flat_flips_lost {
+            self.columns.flat_flips_lost = false
+            self.columns.flat_flips.clear()
+            self.weather_config_revision += 1
+            return
+        }
+        while let k = self.columns.flat_flips.pop() {
+            if self.weather_chunk_revision(k) != 0u64 {
+                self.mark_weather_chunk(k)
+            }
         }
     }
 
@@ -4680,9 +4821,11 @@ impl Level {
         self.weather_readiness_limit = limit
     }
 
-    /// Stops keeping readiness flips, when the level leaves split weather.
+    /// Stops keeping readiness flips, when the level leaves split weather. The flat flips are marked
+    /// each tick out of it too, so they don't build up until split weather next runs (CAL-2543).
     pub fn clear_weather_readiness_tracking(mut self) {
         self.weather_readiness = none
+        self.mark_flat_flips()
     }
 
     /// Whether readiness flips are kept, for tests.
@@ -4699,6 +4842,18 @@ impl Level {
         let k = pos.pack()
         if ready and not self.columns.slots.contains(k) { self.put_column_body(k, Body.Flat) }
         self.set_full_chunk(k, ready)
+    }
+
+    /// For tests: drops the chunk at `pos`'s light and stops watching it, as a pregenerated flat
+    /// world's chunks come to be full unwatched. A flat chunk among flat ones then has the flat
+    /// world's light (CAL-2543).
+    pub fn forget_light_for_test(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        _ = self.watching.remove(k)
+        if self.light_data.remove(k) != none {
+            self.clear_light_flag(k)
+            self.mark_terrain_dirty(k)
+        }
     }
 
     fn tracks_weather_readiness(self) -> bool {
@@ -4746,8 +4901,12 @@ impl Level {
         worker.columns.sections = self.columns.sections
         worker.columns.flat = self.columns.flat.copy()
         worker.columns.shared_flat = self.columns.shared_flat.copy()
+        // The flat chunk's ticking sections and bottom, which the random ticks of flat chunks and
+        // saved ones like them go by. Its layers and biome aren't copied, as reads without them
+        // go to the chunk itself (CAL-2543).
+        worker.columns.flat_tick_mask = self.columns.flat_tick_mask
+        worker.columns.flat_min_y = self.columns.flat_min_y
         worker.columns.has_saved_or_loading = self.columns.has_saved_or_loading
-        worker.flat_light = self.flat_light.copy()
         worker.table = self.table.copy()
         worker.has_sky = self.has_sky
         worker.zoom_seed = self.zoom_seed
@@ -4785,12 +4944,31 @@ impl Level {
             } else {
                 _ = worker.columns.remove_live(k)
             }
-            if let light = self.light_data.find(k) {
+            if let light = self.weather_light(k) {
                 worker.light_data.insert(k, light.copy())
             } else {
                 _ = worker.light_data.remove(k)
             }
         }
+    }
+
+    // The light a weather view has for the chunk at `k`: its own, or the flat world's for a chunk
+    // among flat ones without its own, where `light_at` finds it by `CF_FLAT_AROUND`. A view has
+    // it as the chunk's own, as `made_live` gives it, and none of the flat flags, which would have
+    // it read the flat blocks a view doesn't have (CAL-2543).
+    fn weather_light(mut self, k: i64) -> Shared<CompactLight>? {
+        if let light = self.light_data.find(k) {
+            return some(light.copy())
+        }
+        if (self.columns.cf_get(k) & CF_FLAT_AROUND) == 0u8 {
+            return none
+        }
+        if self.weather_flat_light == none {
+            if let f = self.flat_light.copy() {
+                self.weather_flat_light = some(Shared(CompactLight.of(f)))
+            }
+        }
+        return self.weather_flat_light.copy()
     }
 
     fn remove_weather_loan_column(mut self, k: i64) {
@@ -7401,6 +7579,9 @@ impl Level {
         self.flat_light = some(light)
         self.rebuild_flat_light_layers()
         self.mark_terrain_global()
+        // Weather views have it as the light of chunks among flat ones (CAL-2543).
+        self.weather_flat_light = none
+        self.weather_config_revision += 1
     }
 
     /// How many chunks the natural spawn counter counts, `getNaturalSpawnChunkCount`, which the
