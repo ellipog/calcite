@@ -1,20 +1,25 @@
-// The Store's link preview cards: the site's card, with a plugin's icon or a creator's avatar
+// The Store's link preview cards. A plugin's is the first image of its gallery, cropped as its
+// banner is. A plugin without one, and a creator, get the site's card, with the icon or the avatar
 // beside the name, and the summary or bio under it.
 
+import { ImageResponse } from 'next/og';
 import { openGraphLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { fill } from '@/lib/i18n/store-en';
 import { INK, PAPER } from '@/lib/dither/math';
-import { card } from '@/lib/og-card';
+import { CARD, card } from '@/lib/og-card';
 import { bitsToPNG } from '@/lib/png';
 import { findProject, findPublisher } from './api';
 import { iconBits } from './art';
+import type { Project } from './catalogue';
 import type { Tab } from './config';
 import { avatarOf, displayName, isAccount } from './creators';
-import type { Account } from './listing';
+import { objectPosition, type Account } from './listing';
 import { httpsUrl } from './safe';
 
 const ICON_MAX = 2 * 1024 * 1024;
+/** The most bytes a gallery image has, as the directory's `output_bytes`. */
+const SHOT_MAX = 8 * 1024 * 1024;
 const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const JPEG = [0xff, 0xd8, 0xff];
 const ART = 176;
@@ -23,25 +28,31 @@ const MISSING = { 'Cache-Control': 'no-store' };
 
 const starts = (b: Uint8Array, sig: number[]) => sig.every((v, i) => b[i] === v);
 
-/** A listing's icon as a data URL the card can draw, or null unless it's an https PNG or JPEG
- *  of at most 2 MiB that answers within 3 seconds. */
-export async function iconData(src: string | undefined, get: typeof fetch = fetch): Promise<string | null> {
+/** An image as a data URL a card can draw, or null unless it's an https PNG or JPEG of at most
+ *  `max` bytes that answers within 3 seconds. */
+async function imageData(src: string | undefined, max: number, get: typeof fetch): Promise<string | null> {
 	const url = httpsUrl(src);
 	if (!url) return null;
 	try {
 		const r = await get(url, { signal: AbortSignal.timeout(3000) });
-		if (!r.ok || Number(r.headers.get('content-length') ?? 0) > ICON_MAX) {
+		if (!r.ok || Number(r.headers.get('content-length') ?? 0) > max) {
 			await r.body?.cancel();
 			return null;
 		}
 		const bytes = new Uint8Array(await r.arrayBuffer());
 		const type = starts(bytes, PNG) ? 'image/png' : starts(bytes, JPEG) ? 'image/jpeg' : null;
-		if (!type || bytes.length > ICON_MAX) return null;
+		if (!type || bytes.length > max) return null;
 		return `data:${type};base64,${Buffer.from(bytes).toString('base64')}`;
 	} catch {
 		return null;
 	}
 }
+
+/** A listing's icon as a data URL, at most 2 MiB. */
+export const iconData = (src: string | undefined, get: typeof fetch = fetch) => imageData(src, ICON_MAX, get);
+
+/** A gallery image as a data URL, at most 8 MiB. */
+export const shotData = (src: string | undefined, get: typeof fetch = fetch) => imageData(src, SHOT_MAX, get);
 
 /** The creator page's identicon as an SVG data URL, in the same ink. */
 export function avatarData(a: Account): string {
@@ -64,11 +75,22 @@ export function storeCard(locale: string, page: Tab | 'creators', headers?: Head
 	return card({ title, line: d.meta.description, headers });
 }
 
+/** A plugin's picture: the first image of its gallery over the whole card, or the site's card with
+ *  its icon when it has no gallery or the image can't be read. */
+export async function projectImage(p: Project, get: typeof fetch = fetch) {
+	const shot = p.listing.gallery[0];
+	const src = await shotData(shot?.url, get);
+	if (src) {
+		// eslint-disable-next-line @next/next/no-img-element
+		return new ImageResponse(<img src={src} {...CARD} alt="" style={{ background: PAPER, objectFit: 'cover', objectPosition: objectPosition(shot.focus) }} />, { ...CARD, headers: FOUND });
+	}
+	const icon = (await iconData(p.listing.icon?.url, get)) ?? crystalData(p.listing.id);
+	return card({ title: p.name, line: p.listing.directory.summary, headers: FOUND, art: art(icon) });
+}
+
 export async function projectCard(locale: string, tab: Tab, id: string) {
 	const p = await findProject(tab, id, undefined, openGraphLocale(locale)).catch(() => undefined);
-	if (!p) return storeCard(locale, tab, MISSING);
-	const icon = (await iconData(p.listing.icon?.url)) ?? crystalData(p.listing.id);
-	return card({ title: p.name, line: p.listing.directory.summary, headers: FOUND, art: art(icon) });
+	return p ? projectImage(p) : storeCard(locale, tab, MISSING);
 }
 
 export async function creatorCard(locale: string, provider: string, account: string) {
