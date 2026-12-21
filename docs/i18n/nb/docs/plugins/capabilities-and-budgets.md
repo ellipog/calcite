@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-For å gi `raw_packets` uten å redigere en fil legger du `.calcite`-pakken rett i `plugins/+raw_packets/` og starter serveren på nytt. Bruk bare pakker du stoler på kan lese og endre nettverkstrafikken. Plasseringen gir bare denne tilgangen, og bare på forespørsel. En egen seksjon for tillegget i `plugins/capabilities.toml` har forrang. Oppdateringer beholder plasseringen. Flytt pakken tilbake til `plugins/` og start på nytt for å trekke tilbake tilgangen.
+For å gi `raw_packets` uten å redigere en fil legger du en `.calcite`-pakke som ber om den rett i `plugins/+raw_packets/` og starter serveren på nytt. Bruk bare pakker du stoler på kan lese og endre nettverkstrafikken. Plasseringen gir bare denne rettigheten, og bare på forespørsel. Eksplisitte `grant`- eller `deny`-oppføringer for pluginen i `plugins/capabilities.toml` har forrang over plasseringen, mens en seksjon som bare setter budsjetter, bevarer den. Oppdateringer beholder plasseringen. Flytt pakken tilbake til `plugins/` og start på nytt for å trekke tilbake rettigheten.
 
 En plugin med ID i `trusted-plugins` får alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` og `protect_mining`, som bare kan gis med `grant`. Automatisk innlasting av en native plugin som ikke står på listen, gir ingen ekstra rettigheter i host-API-et. Rettighetene fungerer likevel ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel.
 

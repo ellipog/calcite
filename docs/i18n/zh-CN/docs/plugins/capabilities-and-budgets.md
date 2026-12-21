@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-如需授予 `raw_packets` 而不编辑文件，请将 `.calcite` 包直接放入 `plugins/+raw_packets/` 并重启服务器。只应在此放置你信任其读取和修改网络流量的插件。此目录仅在插件请求时授予这一项权限。如果 `plugins/capabilities.toml` 中已有该插件的配置段，则以该配置为准。更新会保留安装位置。要撤销此目录授予的权限，请将包移回 `plugins/` 并重启。
+如需授予 `raw_packets` 而不编辑文件，请将申请了该能力的 `.calcite` 包直接放入 `plugins/+raw_packets/` 并重启服务器。只应在此放置你信任其读取和修改网络流量的插件。此目录仅在插件申请时授予这一项能力。如果在 `plugins/capabilities.toml` 中为该插件显式设置了 `grant` 或 `deny`，则这些设置优先于目录位置；仅设置预算的配置段会保留目录授予的能力。更新会保留安装位置。要撤销此目录授予的能力，请将包移回 `plugins/` 并重启。
 
 ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 除外，这些能力只能由 `grant` 授予。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
 

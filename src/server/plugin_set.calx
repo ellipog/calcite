@@ -23,13 +23,13 @@
 /// undone at the next boot from what the pending record says.
 module server.plugin_set
 
-import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, ReadError, discover, may_have_plugins, read_bundle_bytes}
+import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, ReadError, discover, id_from_file, may_have_plugins, read_bundle_bytes}
 import plugin.directory_index.{VerifiedFile}
 import plugin.directory_review.{submission}
 import plugin.manifest.{Manifest, id_problem}
 import server.i18n.{
     updater_plugin_already_installed,
-    Locale, plugin_set_bad_id, plugin_set_bad_name, plugin_set_bundle_unreadable, plugin_set_copy_failed,
+    Locale, plugin_set_ambiguous, plugin_set_bad_id, plugin_set_bad_name, plugin_set_bundle_unreadable, plugin_set_copy_failed,
     plugin_set_damaged, plugin_set_exists, plugin_set_from_folder, plugin_set_injected, plugin_set_mismatch,
     plugin_set_move_failed, plugin_set_remove_failed, plugin_set_twice, plugin_set_wrong_id, plugin_set_wrong_sha256,
     plugin_set_wrong_version, plugin_set_write_failed,
@@ -1014,6 +1014,8 @@ pub enum InstallProblem {
     /// The installed plugin is a folder or a loose library, which an install doesn't replace:
     /// the ID, and where it is.
     FromFolder(String, String)
+    /// More than one installed plugin has this ID: the ID, and their paths.
+    Ambiguous(String, List<String>)
     /// Backing up, writing or moving failed, and every change was put back.
     Set(SetProblem)
     /// It failed part way and couldn't put everything back: why, and the snapshot that holds
@@ -1033,6 +1035,7 @@ impl InstallProblem {
             InstallProblem.WrongId(id, got) => plugin_set_wrong_id(loc, id.copy(), got.copy()),
             InstallProblem.WrongVersion(id, want, got) => plugin_set_wrong_version(loc, id.copy(), want.copy(), got.copy()),
             InstallProblem.FromFolder(id, at) => plugin_set_from_folder(loc, id.copy(), at.copy()),
+            InstallProblem.Ambiguous(id, paths) => plugin_set_ambiguous(loc, id.copy(), paths.join(", ")),
             InstallProblem.Set(e) => e.describe(loc),
             InstallProblem.Stuck(e, _) => e.describe(loc),
         }
@@ -1082,10 +1085,12 @@ fn installed_at(dir: String) -> List<(String, String, bool, bool)> {
     var out = List<(String, String, bool, bool)>()
     let (found, _) = discover(dir, concurrent: false)
     for a in found {
-        let text = a.manifest.copy() else continue
-        let r = match submission_id(text) {
-            some(id) => id,
-            none => continue,
+        let r = match a.manifest.copy() {
+            some(text) => match submission_id(text) {
+                some(id) => id,
+                none => continue,
+            },
+            none => id_from_file(a.path.copy()),
         }
         out.push((r, a.path.copy(), a.kind == ArtifactKind.Bundle, a.packet_folder))
     }
@@ -1139,22 +1144,34 @@ fn install_checked(paths: PluginPaths, backups: String, releases: own List<(Stri
     for (id, _) in releases {
         var to = path.join(paths.plugins.copy(), "{id}{BUNDLE_EXT}")
         var place = Placed { id: id.copy(), to: to.copy() }
+        var matched = List<(String, bool, bool)>()
         for (installed_id, at, is_bundle, packet_folder) in found {
             if installed_id == id {
                 if new_only {
                     fail InstallProblem.AlreadyInstalled(id.copy())
                 }
-                if not is_bundle {
-                    fail InstallProblem.FromFolder(id.copy(), at.copy())
-                }
-                // Keep the operator's placement across updates.
-                if packet_folder {
-                    to = at.copy()
-                    place.to = at.copy()
-                }
-                place.old = some(at.copy())
-                place.old_existed_at_to = at == to
+                matched.push((at.copy(), is_bundle, packet_folder))
             }
+        }
+        if matched.len() > 1 {
+            var dup_paths = List<String>()
+            for (at, _, _) in matched {
+                dup_paths.push(at.copy())
+            }
+            fail InstallProblem.Ambiguous(id.copy(), dup_paths)
+        }
+        if matched.len() == 1 {
+            let (at, is_bundle, packet_folder) = matched[0].copy()
+            if not is_bundle {
+                fail InstallProblem.FromFolder(id.copy(), at.copy())
+            }
+            // Keep the operator's placement across updates.
+            if packet_folder {
+                to = at.copy()
+                place.to = at.copy()
+            }
+            place.old = some(at.copy())
+            place.old_existed_at_to = at == to
         }
         if verified_update and exists_at(to.copy()) and not place.old_existed_at_to {
             fail InstallProblem.Set(SetProblem.Exists(to.copy()))
@@ -1212,8 +1229,10 @@ fn put_point_back(point: String, before: String?) {
     }
 }
 
-fn part_of(paths: PluginPaths, id: String) -> String {
-    return path.join(paths.plugins.copy(), ".calcite-install-{id}.part")
+fn part_of(paths: PluginPaths, place: Placed) -> String {
+    let dir = path.parent_dir(place.to.copy()) ?? paths.plugins.copy()
+    let base = if dir.is_empty() { paths.plugins.copy() } else { dir }
+    return path.join(base, ".calcite-install-{place.id}.part")
 }
 
 fn move_install_file(from: own String, to: own String, swapped: mut bool, run: mut Run, sync_step: str) ! SetProblem {
@@ -1241,8 +1260,8 @@ fn put_all(paths: PluginPaths, releases: own List<(String, InstallInput)>, place
     var pending = releases
     pending.reverse()
     var i: usize = 0
-    while let (id, input) = pending.pop() {
-        let part = part_of(paths.copy(), id)
+    while let (_, input) = pending.pop() {
+        let part = part_of(paths.copy(), places[i].copy())
         try remove_part(part.copy())
         try run.hit("write")
         match input {
@@ -1353,7 +1372,7 @@ fn put_back(paths: PluginPaths, snap: String, places: List<Placed>) ! SetProblem
     while i > 0 {
         i -= 1
         let place = places[i].copy()
-        try remove_part(part_of(paths.copy(), place.id.copy()))
+        try remove_part(part_of(paths.copy(), place.copy()))
         if place.swapped {
             if place.old_existed_at_to {
                 try restore_file(paths.copy(), snap.copy(), place.to.copy(), mut run)

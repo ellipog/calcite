@@ -16,7 +16,7 @@ import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
 import server.config.{CalciteConfig}
 import server.build_info.{current_target}
-import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
+import server.i18n.{Locale, plugin_directory_rollback, plugin_set_ambiguous, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
 import server.log.{Level}
 import server.plugin_set.{PluginPaths, restore_at_boot, restore_pending, rollback_point}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, plugin_state_beside, prev_binary_path}
@@ -27,6 +27,7 @@ import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.json
 import std.json.{Json}
+import std.path.{join}
 import std.tar.{Writer as TarWriter}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
@@ -543,6 +544,41 @@ fn reports_withdrawn() {
     finish(h)
 }
 
+fn refuses_duplicate_bundle() {
+    var h = host()
+    let state = temp_dir()!
+    let real = unsafe { Timestamp.now() }.unix_ms / 1000
+    let (old, old_bytes) = release(1, "1.0.0", "first")
+    let (next, next_bytes) = release(2, "1.1.0", "second")
+    put(h, String("keys.json"), keys_text(real - DAY, real + 365 * DAY).to_bytes())
+    let index = signed(index_document(6, real - DAY, real + 6 * DAY, [old.copy(), next.copy()], []), key(2), "online-1", DocType.Index)
+    put(h, String("index.json"), "{index}".to_bytes())
+    put(h, "blobs/{next.sha256}.calcite", next_bytes)
+    var setup = updater_setup(state.copy(), Locale.En)
+    setup.plugin_source = h.base.copy()
+    setup.plugin_directory = some(directory())
+    setup.plugins_dir = join(state.copy(), "plugins")
+    let packets_dir = join(setup.plugins_dir.copy(), "+raw_packets")
+    make_dir(setup.plugins_dir.copy())!
+    make_dir(packets_dir.copy())!
+    let plain = join(setup.plugins_dir.copy(), "sample.calcite")
+    let placed = join(packets_dir, "sample.calcite")
+    write(plain.copy(), old_bytes.copy())!
+    write(placed.copy(), old_bytes.copy())!
+    var up = Updater.start_with(setup)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let said = lines(mut up, 2, 1000)
+    let want: List<String> = [
+        updater_plugins_checked(Locale.En, String(DIR), 6, 2),
+        updater_plugins_stopped(Locale.En, String(DIR), plugin_set_ambiguous(Locale.En, String("sample"), "{plain}, {placed}")),
+    ]
+    check(said == want, "duplicate bundle stops update before download: {said}")
+    up.stop()
+    check(read(plain)! == old_bytes and read(placed)! == old_bytes and asked(mut h) == [String("/keys.json"), String("/index.json")], "duplicate bundle leaves both copies untouched and downloads nothing")
+    remove_dir_all(state)!
+    finish(h)
+}
+
 fn binary_fixture(h: Host, target: String, tag: str) {
     let name = archive_name(target)!
     let base = "releases/download/{tag}"
@@ -905,6 +941,7 @@ pub fn main() {
     plugin_directory_commands()
     verify_all_before_install()
     reports_withdrawn()
+    refuses_duplicate_bundle()
     configured()
     words()
     println("ok")

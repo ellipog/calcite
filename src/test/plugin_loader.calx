@@ -62,7 +62,7 @@ import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSetPlayerTeam}
 import protocol.state.{Bound, State}
 import plugin.isolation.{Budget, Clocked, Fault, FaultKind, FaultWindow, Guard, NativeTiming, ReportQueue, write_report}
-import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
+import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, ReloadAsked, Runtime, Settings, TerrainSlot, order}
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
 import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor, run_call}
@@ -79,7 +79,7 @@ import server.quarantine.{Held, Quarantine, describe_in}
 import std.bytes.{hex}
 import std.c.{CLibrary}
 import std.env.{os, script, variable}
-import std.fs.{FsError, append_text, copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{FsError, append_text, copy, copy_dir_all, current_dir, is_dir, is_file, kind as file_kind, list, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, rename, set_mode, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.memory.{Global}
 import std.panic.{Context, Panic, context, pop_context}
@@ -246,8 +246,20 @@ fn capabilities() {
     check(policy.decide("bridge", ["raw_packets"]).granted == 0, "plain installation requires a grant")
     check(policy.decide("bridge", ["raw_packets", "auth", "sockets"], true).granted == raw, "folder adds only requested packet access")
     check(policy.decide("bridge", ["auth"], true).granted == 0, "folder cannot add an unrequested grant")
+    let empty_section = Policy.parse(String("[plugins.bridge]\n"), [], Budgets {})!
+    check(empty_section.decide("bridge", ["raw_packets"], true).granted == raw, "empty section preserves folder packet grant")
+    let budget_only = Policy.parse(String("[plugins.bridge]\ntick-budget-ms = 20\nworldgen-budget-ms = 1000\nheap-mb = 64\n"), [], Budgets {})!
+    check(budget_only.decide("bridge", ["raw_packets"], true).granted == raw, "budget-only section preserves folder packet grant")
+    let budget_only_b = budget_only.budgets(String("bridge"))
+    check(budget_only_b.tick_ms == 20 and budget_only_b.worldgen_ms == 1000 and budget_only_b.heap_mb == 64, "budget-only section keeps its budgets")
     let locked = Policy.parse(String("[plugins.bridge]\ndeny = [\"raw_packets\"]\n"), [], Budgets {})!
-    check(locked.decide("bridge", ["raw_packets"], true).granted == 0, "operator policy overrides placement")
+    check(locked.decide("bridge", ["raw_packets"], true).granted == 0, "operator deny overrides placement")
+    let deny_other = Policy.parse(String("[plugins.bridge]\ndeny = [\"files\"]\n"), [], Budgets {})!
+    check(deny_other.decide("bridge", ["raw_packets"], true).granted == 0, "explicit deny overrides placement")
+    let grant_other = Policy.parse(String("[plugins.bridge]\ngrant = [\"net_http\"]\n"), [], Budgets {})!
+    check(grant_other.decide("bridge", ["raw_packets", "net_http"], true).granted == (1u64 << u64(CAP_NET_HTTP)), "explicit grant overrides placement")
+    let grant_raw = Policy.parse(String("[plugins.bridge]\ngrant = [\"raw_packets\"]\n"), [], Budgets {})!
+    check(grant_raw.decide("bridge", ["raw_packets"], true).granted == raw, "explicit raw_packets grant succeeds")
     mining_grants()
     player_effects()
     inventory_effects()
@@ -565,11 +577,47 @@ fn bundles(scratch: String) {
     make_dir_all(packets.copy())!
     write(join(packets.copy(), "loose.wasm"), [0u8])!
     write(join(packets.copy(), ".hidden.calcite"), [0u8])!
-    check(not may_have_plugins(only.copy()), "packet folder ignores loose and hidden files")
+    make_dir_all(join(packets.copy(), "nested.calcite"))!
+    write_text(join(packets.copy(), "nested.calcite/plugin.toml"), String("id = \"nested\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    make_dir_all(join(packets.copy(), "sub"))!
+    write(join(packets.copy(), "sub/nested.calcite"), read(join(dir.copy(), "b.calcite"))!)!
+    check(not may_have_plugins(only.copy()), "packet folder ignores loose, hidden and subdirectory entries")
+    let (ignored_found, ignored_errors) = discover(only.copy())
+    check(ignored_found.is_empty() and ignored_errors.is_empty(), "packet folder discovery ignores subdirectories and non-bundle entries")
+    let linked_bundle = join(packets.copy(), "linked.calcite")
+    match make_link(join(dir.copy(), "b.calcite"), linked_bundle.copy()) {
+        ok => {
+            check(not may_have_plugins(only.copy()), "packet folder ignores symlinked bundles")
+            let (link_found, link_errors) = discover(only.copy())
+            check(link_found.is_empty() and link_errors.is_empty(), "packet folder discovery ignores symlinked bundles")
+            let sym_root = join(scratch.copy(), "packet-symlink-dir")
+            let sym_target = join(scratch.copy(), "packet-symlink-target")
+            make_dir_all(sym_root.copy())!
+            make_dir_all(sym_target.copy())!
+            write(join(sym_target.copy(), "b.calcite"), read(join(dir.copy(), "b.calcite"))!)!
+            make_link(sym_target, join(sym_root.copy(), "+raw_packets"))!
+            check(not may_have_plugins(sym_root.copy()), "symlinked +raw_packets directory is ignored")
+            let (sym_dir_found, sym_dir_errors) = discover(sym_root.copy())
+            check(sym_dir_found.is_empty() and sym_dir_errors.is_empty(), "discovery ignores symlinked +raw_packets directory")
+        },
+        err(e) => check(os() == "windows", "making packet folder symlink: {e}"),
+    }
     write(join(packets.copy(), "b.calcite"), read(join(dir.copy(), "b.calcite"))!)!
     check(may_have_plugins(only.copy()), "a packet bundle alone needs the loader")
     let (bridges, errors) = discover(only.copy())
     check(errors.is_empty() and bridges.len() == 1 and bridges[0].packet_folder and not found[0].packet_folder, "only the placed bundle has the grant")
+    if os() != "windows" {
+        let no_exec = join(scratch.copy(), "packet-no-exec")
+        let hidden_packets = join(no_exec.copy(), "+raw_packets")
+        make_dir_all(hidden_packets.copy())!
+        set_mode(no_exec.copy(), 0o444u32)!
+        if let err(_) = file_kind(hidden_packets.copy()) {
+            let (no_exec_found, no_exec_errors) = discover(no_exec.copy())
+            check(no_exec_found.is_empty() and no_exec_errors.len() == 1 and "{no_exec_errors[0]}".contains("+raw_packets"), "file_kind error on +raw_packets propagates: {no_exec_errors}")
+            check(may_have_plugins(no_exec.copy()), "file_kind error on +raw_packets does not skip the loader")
+        }
+        set_mode(no_exec, 0o755u32)!
+    }
     let (none_found, none_problems) = discover(join(scratch.copy(), "missing"))
     check(none_found.is_empty() and none_problems.is_empty(), "a missing folder holds nothing")
 }
@@ -3815,6 +3863,7 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     concurrent_slots(scratch.copy(), again.library_path())
     legacy_native_report(scratch.copy(), calx.copy(), demo_request.dir.copy())
     native_aliases(scratch.copy(), again.library_path())
+    packet_folder_end_to_end(scratch.copy(), again.library_path())
 
     // A bundle and a loose library made from demo's build load in parallel, in ID order.
     let second = join(scratch.copy(), "second/plugins")
@@ -3940,6 +3989,91 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     _ = host.take_notices()
     check(context().is_empty(), "opening and inspecting libraries leaves no crash frames")
     return again.library_path()
+}
+
+fn wait_reload(host: mut PluginHost, id: str) -> List<Notice> {
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String(id)]), false) else panic("expected reload readying for {id}")
+    var tries = 0
+    while host.reloading() {
+        _ = host.finish_reloads()
+        if host.reloading() {
+            unsafe { sleep(5000000) }
+            tries += 1
+            check(tries < 2000, "reload timed out for {id}")
+        }
+    }
+    return host.take_notices()
+}
+
+fn packet_folder_end_to_end(scratch: String, demo: String) {
+    let raw = 1u64 << u64(CAP_RAW_PACKETS)
+    let lib_bytes = read(demo)!
+    let bridge_bundle = zip_of([
+        (String("plugin.toml"), String("id = \"bridge\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"raw_packets\"]\n").to_bytes()),
+        ("native/{target()}.{native_ext()}", lib_bytes),
+    ])
+
+    // Duplicate ID across plugins/ and plugins/+raw_packets/: plugins/ wins without the grant,
+    // and the +raw_packets/ duplicate is refused as Problem.Duplicate.
+    let dup_dir = join(scratch.copy(), "packet_dup/plugins")
+    let dup_packets = join(dup_dir.copy(), "+raw_packets")
+    make_dir_all(dup_packets.copy())!
+    let plain_path = join(dup_dir.copy(), "bridge.calcite")
+    write(plain_path.copy(), bridge_bundle.copy())!
+    write(join(dup_packets, "bridge.calcite"), bridge_bundle.copy())!
+    var dup_host = PluginHost.start(Settings { dir: dup_dir, cache: join(scratch.copy(), "packet_dup/cache"), reports: join(scratch.copy(), "packet_dup/reports") }, [])
+    let dup_ns = dup_host.take_notices()
+    check(dup_host.load_order == [String("bridge")], "duplicate keeps one loaded bridge: {dup_host.load_order}")
+    check(dup_host.plugins[0].granted == 0, "duplicate keeps plugins/ copy without raw_packets grant")
+    check(refusal(dup_ns, "bridge") == some(Problem.Duplicate(plain_path)), "duplicate reports Problem.Duplicate")
+    dup_host.shutdown()
+    _ = dup_host.take_notices()
+
+    // Moving a running bundle into +raw_packets/ refuses live reload with ReloadCapabilities.
+    let in_dir = join(scratch.copy(), "packet_reload_in/plugins")
+    let in_packets = join(in_dir.copy(), "+raw_packets")
+    make_dir_all(in_packets.copy())!
+    write(join(in_dir.copy(), "bridge.calcite"), bridge_bundle.copy())!
+    var in_host = PluginHost.start(Settings { dir: in_dir.copy(), cache: join(scratch.copy(), "packet_reload_in/cache"), reports: join(scratch.copy(), "packet_reload_in/reports") }, [])
+    _ = in_host.take_notices()
+    check(in_host.load_order == [String("bridge")] and in_host.plugins[0].granted == 0, "plain bridge starts without raw_packets")
+    rename(join(in_dir.copy(), "bridge.calcite"), join(in_packets.copy(), "bridge.calcite"))!
+    let moved_in = wait_reload(mut in_host, "bridge")
+    check(moved_in.contains(Notice.NotReloaded(String("bridge"), String("1.0.0"), Problem.ReloadCapabilities)), "moving into +raw_packets refuses reload: {moved_in}")
+    check(in_host.plugins[0].granted == 0, "refused reload keeps previous capabilities")
+    in_host.shutdown()
+    _ = in_host.take_notices()
+
+    // Starting in +raw_packets/: moving out refuses reload, budget-only capabilities.toml keeps the
+    // grant and reloads, and explicit deny or grant in capabilities.toml refuses reload.
+    let out_dir = join(scratch.copy(), "packet_reload_out/plugins")
+    let out_packets = join(out_dir.copy(), "+raw_packets")
+    make_dir_all(out_packets.copy())!
+    write(join(out_packets.copy(), "bridge.calcite"), bridge_bundle)!
+    var out_host = PluginHost.start(Settings { dir: out_dir.copy(), cache: join(scratch.copy(), "packet_reload_out/cache"), reports: join(scratch.copy(), "packet_reload_out/reports") }, [])
+    _ = out_host.take_notices()
+    check(out_host.load_order == [String("bridge")] and out_host.plugins[0].granted == raw, "placed bridge starts with raw_packets")
+    rename(join(out_packets.copy(), "bridge.calcite"), join(out_dir.copy(), "bridge.calcite"))!
+    let moved_out = wait_reload(mut out_host, "bridge")
+    check(moved_out.contains(Notice.NotReloaded(String("bridge"), String("1.0.0"), Problem.ReloadCapabilities)), "moving out of +raw_packets refuses reload: {moved_out}")
+    rename(join(out_dir.copy(), "bridge.calcite"), join(out_packets.copy(), "bridge.calcite"))!
+    write_text(join(out_dir.copy(), "capabilities.toml"), String("[plugins.bridge]\ntick-budget-ms = 20\n"))!
+    let budget_reload = wait_reload(mut out_host, "bridge")
+    var reloaded = false
+    for n in budget_reload {
+        if let Notice.Reloaded(id, _, _, _, _) = n {
+            if id == "bridge" { reloaded = true }
+        }
+    }
+    check(reloaded and out_host.plugins[0].granted == raw and out_host.plugins[0].guard.budgets.tick_ms == 20, "budget-only capabilities.toml preserves raw_packets across reload: {budget_reload}")
+    write_text(join(out_dir.copy(), "capabilities.toml"), String("[plugins.bridge]\ndeny = [\"raw_packets\"]\n"))!
+    let denied_reload = wait_reload(mut out_host, "bridge")
+    check(denied_reload.contains(Notice.NotReloaded(String("bridge"), String("1.0.0"), Problem.ReloadCapabilities)), "explicit deny refuses reload: {denied_reload}")
+    write_text(join(out_dir.copy(), "capabilities.toml"), String("[plugins.bridge]\ngrant = [\"net_http\"]\n"))!
+    let granted_other = wait_reload(mut out_host, "bridge")
+    check(granted_other.contains(Notice.NotReloaded(String("bridge"), String("1.0.0"), Problem.ReloadCapabilities)), "explicit grant without raw_packets refuses reload: {granted_other}")
+    out_host.shutdown()
+    _ = out_host.take_notices()
 }
 
 const NATIVE_CASES: [str; 4] = ["worker-worldgen", "native-worldgen", "source-builds", "end-to-end"]

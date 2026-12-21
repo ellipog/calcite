@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Para conceder `raw_packets` sem editar arquivos, coloque o pacote `.calcite` diretamente em `plugins/+raw_packets/` e reinicie o servidor. Faça isso apenas se confiar no plugin para ler e alterar o tráfego de rede. A pasta concede somente essa permissão e apenas se ela for solicitada. Uma seção do plugin em `plugins/capabilities.toml` tem prioridade. As atualizações mantêm a localização. Para retirar essa permissão, mova o pacote de volta para `plugins/` e reinicie.
+Para conceder `raw_packets` sem editar arquivos, coloque um pacote `.calcite` que a peça diretamente em `plugins/+raw_packets/` e reinicie o servidor. Faça isso apenas se confiar no plugin para ler e alterar o tráfego de rede. A pasta concede somente essa capacidade e apenas se ela for solicitada. Entradas explícitas de `grant` ou `deny` para o plugin em `plugins/capabilities.toml` têm prioridade sobre a localização, enquanto uma seção que define apenas orçamentos a preserva. As atualizações mantêm a localização. Para retirar essa concessão, mova o pacote de volta para `plugins/` e reinicie.
 
 Um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` e `protect_mining`, que só `grant` dá. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
 

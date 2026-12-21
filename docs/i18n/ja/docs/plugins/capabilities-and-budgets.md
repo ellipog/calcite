@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-ファイルを編集せずに `raw_packets` を許可するには、`.calcite` パッケージを `plugins/+raw_packets/` 直下に置き、再起動します。通信内容の読み取りと変更を任せられるプラグインに限ってください。この配置で付与されるのは要求された場合のこの権限だけです。`plugins/capabilities.toml` にそのプラグインのセクションがあれば、そちらが優先されます。更新時も配置は維持されます。許可を取り消すにはパッケージを `plugins/` に戻して再起動します。
+ファイルを編集せずに `raw_packets` を許可するには、それを要求する `.calcite` パッケージを `plugins/+raw_packets/` 直下に置き、再起動します。通信内容の読み取りと変更を任せられるプラグインに限ってください。この配置で付与されるのは要求された場合のこの権限だけです。`plugins/capabilities.toml` にそのプラグインの明示的な `grant` または `deny` があれば配置より優先されますが、予算だけを設定するセクションでは配置による許可が維持されます。更新時も配置は維持されます。許可を取り消すにはパッケージを `plugins/` に戻して再起動します。
 
 ID が `trusted-plugins` にあるプラグインには、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` を与えるのは `grant` だけです。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
 

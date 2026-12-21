@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-To grant `raw_packets` without editing a file, place the requested `.calcite` bundle directly in `plugins/+raw_packets/` and restart. Only put bundles there if you trust them to read and change network traffic. Placement grants only this capability, only on request. An existing section for that plugin in `plugins/capabilities.toml` takes precedence. Updates preserve placement. Move the bundle back to `plugins/` and restart to withdraw this grant.
+To grant `raw_packets` without editing a file, place a `.calcite` bundle that requests it directly in `plugins/+raw_packets/` and restart. Only put bundles there if you trust them to read and change network traffic. Placement grants only this capability, only on request. Explicit `grant` or `deny` entries for that plugin in `plugins/capabilities.toml` take precedence over placement, while a section that only sets budgets preserves it. Updates preserve placement. Move the bundle back to `plugins/` and restart to withdraw this grant.
 
 A plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`, which require explicit grants. Auto-loading an unlisted native plugin grants no extra host capabilities, but these grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
 
