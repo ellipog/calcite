@@ -20489,7 +20489,7 @@ impl Network {
     fn refresh_listeners(mut self, d: usize) {
         let es_bx = self.take_entities_box(d)
         if let es = es_bx.value {
-            self.levels[d].listening = es.list.listeners()
+            self.levels[d].set_listening(es.list.listeners())
         }
         self.put_entities_box_inner(d, es_bx, false)
         self.debug_listeners_moved(d)
@@ -20554,49 +20554,19 @@ impl Network {
             }
         }
         var all = es
-        // Zero-copy fast path (Issue #32): borrow each listener in place via `peek_listener`
-        // without lending/copying 4 KB `Mob`s or allocating `ids`/`kept` when nothing changed.
-        var need_update = false
+        var joins = false
         if let t = ticking {
-            if not all.list.hidden(t) and all.list.has_listener(t) {
-                var known = false
+            if all.list.has_listener(t) and not all.list.hidden(t) {
+                joins = true
                 for l in self.levels[d].listening {
                     if l.id == t {
-                        known = true
+                        joins = false
                         break
                     }
                 }
-                if not known {
-                    need_update = true
-                }
             }
         }
-        if not need_update {
-            for l in self.levels[d].listening {
-                if all.list.hidden(l.id) {
-                    need_update = true
-                    break
-                }
-                let (peeked, moved_peek) = all.list.peek_listener(l.id)
-                if moved_peek and not all.list.remote_entity(l.id) {
-                    need_update = true
-                    break
-                }
-                match peeked {
-                    some(now) => {
-                        if now.x != l.x or now.y != l.y or now.z != l.z or now.busy != l.busy or now.deaf != l.deaf or now.liked != l.liked or now.warden != l.warden or now.section != l.section {
-                            need_update = true
-                            break
-                        }
-                    },
-                    none => {
-                        need_update = true
-                        break
-                    },
-                }
-            }
-        }
-        if not need_update {
+        if not joins and self.listeners_hold(d, mut all.list, true) {
             return all
         }
         var kept = List<EntityListener>()
@@ -20633,7 +20603,8 @@ impl Network {
             }
             all.list.give_back_mob(mob)
         }
-        self.levels[d].listening = kept
+        self.levels[d].set_listening(kept)
+        all.list.know_listeners(self.levels[d].listening, self.levels[d].listening_edits)
         if moved.is_empty() {
             return all
         }
@@ -20642,6 +20613,65 @@ impl Network {
             self.debug_listener_radii(d, id, radii)
         }
         return self.take_entities(d)
+    }
+
+    // Whether each listener the level `d` has is as its mob in `list` is: none of them hidden, gone
+    // or to be registered in another section, which takes `follow_listeners`' longer way. One that
+    // only changed otherwise, as where it hears from, is made as it is now where `follow`. Only
+    // those whose mobs' rows changed since the last time are looked at (CAL-2665).
+    fn listeners_hold(mut self, d: usize, list: mut Entities, follow: bool) -> bool {
+        let edits = self.levels[d].listening_edits
+        let touched = list.listeners_touched(edits)
+        let known = touched != none
+        var places = List<usize>()
+        if let some_touched = touched {
+            places = some_touched
+            for place in self.levels[d].listening_moved {
+                if not places.contains(place) {
+                    places.push(place)
+                }
+            }
+        } else {
+            for place in 0..self.levels[d].listening.len() {
+                places.push(place)
+            }
+        }
+        var changed = List<(usize, EntityListener)>()
+        for place in places {
+            let l = self.levels[d].listening[place]
+            if list.hidden(l.id) {
+                return false
+            }
+            let (peeked, moved) = list.peek_listener(l.id)
+            if moved and not list.remote_entity(l.id) {
+                return false
+            }
+            let now = peeked else return false
+            if now != l {
+                if not follow {
+                    return false
+                }
+                changed.push((place, now))
+            }
+        }
+        for (place, now) in changed {
+            self.levels[d].listening[place] = now
+        }
+        self.levels[d].listening_moved.clear()
+        if known {
+            list.listeners_followed()
+        } else {
+            list.know_listeners(self.levels[d].listening, edits)
+        }
+        if list.check_entities {
+            for l in self.levels[d].listening {
+                let (now, moved) = list.peek_listener(l.id)
+                if now != some(l) or list.hidden(l.id) or (moved and not list.remote_entity(l.id)) {
+                    panic("CALCITE_CHECK_ENTITIES (listeners_hold): {l.id} changed without `touch_listener`")
+                }
+            }
+        }
+        return true
     }
 
     /// For tests (CAL-2623): the listener of the mob `id` in the level `d` registered nowhere yet
@@ -20735,7 +20765,7 @@ impl Network {
             }
             all.list.give_back_mob(mob)
         }
-        self.levels[d].listening = kept
+        self.levels[d].set_listening(kept)
         self.put_entities(d, all)
         for (id, radii) in moved {
             self.debug_listener_radii_with(d, id, radii, mut con)
@@ -53270,33 +53300,7 @@ impl Network {
                 }
                 // A turn that asked for a plugin call isn't quiet: it ends here, for its calls (CAL-2160).
                 if ghast_sync == none and plain_sounds and is_quiet and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() {
-                    var listener_moved = false
-                    if not self.levels[d].listening.is_empty() {
-                        for l in self.levels[d].listening {
-                            if fast_es.list.hidden(l.id) {
-                                listener_moved = true
-                                break
-                            }
-                            let (peeked, moved_peek) = fast_es.list.peek_listener(l.id)
-                            if moved_peek {
-                                listener_moved = true
-                                break
-                            }
-                            match peeked {
-                                some(now) => {
-                                    if now.x != l.x or now.y != l.y or now.z != l.z or now.busy != l.busy or now.deaf != l.deaf or now.liked != l.liked or now.warden != l.warden or now.section != l.section {
-                                        listener_moved = true
-                                        break
-                                    }
-                                },
-                                none => {
-                                    listener_moved = true
-                                    break
-                                },
-                            }
-                        }
-                    }
-                    if not listener_moved {
+                    if self.levels[d].listening.is_empty() or self.listeners_hold(d, mut fast_es.list, false) {
                         if not pending_sounds.is_empty() {
                             _ = self.play_until(d, pending_sounds, 0, pending_sounds.len())
                             self.send_level_events(d)
@@ -86516,7 +86520,8 @@ impl Network {
         }
         self.put_entities(d, es)
         if not gone_listeners.is_empty() {
-            self.levels[d].listening = self.levels[d].listening.filter(|l| not gone_listeners.contains(l.id))
+            let left = self.levels[d].listening.filter(|l| not gone_listeners.contains(l.id))
+            self.levels[d].set_listening(left)
         }
         for (id, tr) in removed {
             self.bar_gone(tr.seen_by, tr.bar)
@@ -86551,7 +86556,8 @@ impl Network {
         }
         self.put_entities(d, es)
         if had_mob {
-            self.levels[d].listening = self.levels[d].listening.filter(|l| l.id != id)
+            let left = self.levels[d].listening.filter(|l| l.id != id)
+            self.levels[d].set_listening(left)
         }
         if let tr = dropped {
             self.bar_gone(tr.seen_by, tr.bar)
@@ -86778,7 +86784,7 @@ impl Network {
                 }
             }
             if not already {
-                self.levels[d].listening.push(l)
+                self.levels[d].add_listener(l)
             }
         }
         if let radii = listener_radii {
@@ -92255,7 +92261,7 @@ impl Network {
         // next looks at its entities' listeners after their ticks, `refresh_listeners` (CAL-955).
         if listens {
             if let l = mb.listener() {
-                self.levels[d].listening.push(l)
+                self.levels[d].add_listener(l)
             }
         }
         let radii = match mb.living.listening.copy() {
@@ -92351,7 +92357,7 @@ impl Network {
         // next looks at its entities' listeners after their ticks, `refresh_listeners` (CAL-955).
         if listens {
             if let l = mb.listener() {
-                self.levels[d].listening.push(l)
+                self.levels[d].add_listener(l)
             }
         }
         let radii = match mb.living.listening.copy() {
