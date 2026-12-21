@@ -423,3 +423,17 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
 | `order` | `i32` | Nollbaserat mål inom aktiviteten, eller -1 för att ta bort. |
 
 Returnerar 0 vid framgång.
+
+## storage_current_handle
+
+Returnerar det levande lagringshandtaget för det här lagringsanropet, samma som `open` fick. En leverantör kan använda det i stället för att spara handtaget mellan anrop.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.7 | storage | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+```
+
+Resultat: `u64`. Det levande lagringshandtaget.
