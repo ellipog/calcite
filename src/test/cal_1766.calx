@@ -16,6 +16,7 @@ import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import protocol.codec.{Codec}
+import protocol.common.{ClientboundKeepAlive, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundFinishConfiguration, ClientboundSelectKnownPacks, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
@@ -396,6 +397,7 @@ fn test_alloc_trim_gate_and_network() {
         now += 50000000
     }
     check("{server.alloc_trim_count()}", "1", "clean idle server does not repeat trims")
+    server.halt()
 }
 
 fn test_pause_transition_trim_gate() {
@@ -431,6 +433,7 @@ fn test_pause_transition_trim_gate() {
     check("{paused_with_conn}", "true", "pause transition fired with Login client")
     check("{s_conn.alloc_trim_count()}", "0", "pause transition must not trim while player is connecting")
     net1.close(cli)
+    s_conn.halt()
 
     // 3b. Pause transition during replay must NOT trim.
     let net_rec = Net.new()!
@@ -452,6 +455,7 @@ fn test_pause_transition_trim_gate() {
     }
     check("{rep_paused}", "true", "replay reached pause transition")
     check("{s_rep.alloc_trim_count()}", "0", "replay pause transition must not trim")
+    s_rep.halt()
 
     // 3c. Pause transition with busy async saving (`autosave()` dispatches `Save.Level`) must
     //     defer trimming until IO finishes and ALLOC_IDLE_TICKS quiet ticks pass.
@@ -538,6 +542,8 @@ fn test_pause_transition_trim_gate() {
         qnow += 50000000
     }
     check("{s_quiet.alloc_trim_count()}", "1", "quiet paused server does not repeat trim")
+    s_quiet.halt()
+    s_busy.halt()
 
     remove_dir_all(root)!
 }
@@ -655,10 +661,90 @@ fn test_codec_thread_idle_trim_and_shutdown() {
     await_worker_exits(mut exit_rx, 2, "CodecThread workers shutdown")
 }
 
+fn test_active_player_no_sync_trim_and_bg_trim_shutdown() {
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    var server = make_server(Link.live(net))
+
+    let client = net.connect("127.0.0.1", port)!
+    var enc = Codec.new()
+    var dec = Codec.new()
+    net.write(client, enc.encode(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))!)
+    net.write(client, enc.encode(packet_bytes(ServerboundHello { name: "Carol", profile_id: Uuid.new(3, 4) }, State.Login))!)
+
+    var now: u64 = 6000000000
+    var login_finished = false
+    for _ in 0..40 {
+        let pkts = pump_client_and_server(net, mut server, client, mut dec, mut now, 50)
+        for p in pkts {
+            if packet_id(p) == ClientboundLoginFinished.id(State.Login) {
+                login_finished = true
+            }
+        }
+        if login_finished {
+            break
+        }
+    }
+    check("{login_finished}", "true", "CAL-2598 client received LoginFinished")
+
+    net.write(client, enc.encode(packet_bytes(ServerboundLoginAcknowledged {}, State.Login))!)
+    var config_ready = false
+    for _ in 0..40 {
+        let pkts = pump_client_and_server(net, mut server, client, mut dec, mut now, 50)
+        for p in pkts {
+            let pid = packet_id(p)
+            if pid == ClientboundSelectKnownPacks.id(State.Configuration) {
+                net.write(client, enc.encode(packet_bytes(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))!)
+            } else if pid == ClientboundFinishConfiguration.id(State.Configuration) {
+                config_ready = true
+            }
+        }
+        if config_ready {
+            break
+        }
+    }
+    check("{config_ready}", "true", "CAL-2598 client reached Configuration finish")
+
+    net.write(client, enc.encode(packet_bytes(ServerboundFinishConfiguration {}, State.Configuration))!)
+    for _ in 0..40 {
+        _ = pump_client_and_server(net, mut server, client, mut dec, mut now, 50)
+        if server.players_online() == 1 {
+            break
+        }
+    }
+    check("{server.players_online()}", "1", "CAL-2598 client entered Play")
+
+    // Advance 700 ticks (35 simulated seconds), crossing ticks % 20 == 0 35 times
+    // and crossing BgTrim's 30-second PERIODIC_COOLDOWN_NS while keeping the player online.
+    let ka_id = ClientboundKeepAlive.id(State.Play)
+    for t in 0u32..700u32 {
+        let poll_ms: i64 = if t % 20u32 == 0u32 { 1 } else { 0 }
+        let pkts = pump_client_and_server(net, mut server, client, mut dec, mut now, poll_ms)
+        for p in pkts {
+            var r = Reader.new(p.copy())
+            let pid = match r.varint() {
+                ok(v) => v,
+                err(_) => continue,
+            }
+            if pid == ka_id {
+                if let ok(challenge) = r.i64() {
+                    net.write(client, enc.encode(packet_bytes(ServerboundKeepAlive { challenge: challenge }, State.Play))!)
+                }
+            }
+        }
+    }
+    check("{server.players_online()}", "1", "CAL-2598 client remained in Play across 700 ticks")
+    check("{server.alloc_trim_count()}", "0", "CAL-2598 zero synchronous main-thread trims while player is online")
+
+    net.close(client)
+    server.halt()
+}
+
 pub fn main() {
     test_saver_hot_flush_and_idle_trim()
     test_alloc_trim_gate_and_network()
     test_pause_transition_trim_gate()
     test_codec_thread_idle_trim_and_shutdown()
+    test_active_player_no_sync_trim_and_bg_trim_shutdown()
     println("ok")
 }
