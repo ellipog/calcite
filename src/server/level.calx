@@ -27720,7 +27720,10 @@ fn biome_lookup_when_loaded_column_is_missing() {
 
 pub struct SpawnInputs {
     nearby: OpenHashSet<i64>
+    // Inhabited time before the tick, as `Level` keeps it: the chunks outside the grid, and the
+    // grid as it stood, empty until the level first kept a time inside it (CAL-2573).
     inhabited: OpenHashMap<i64, i64>
+    grid_inhabited: List<i64>
     order: OpenHashMap<i64, usize>
     ticking: OpenHashSet<i64>
     index: Shared<SpawnIndexFacts>
@@ -27792,6 +27795,114 @@ fn spawn_snapshot_preserves_category_and_fortress_overrides() {
     level.spawn_view(mut view, terrain, updated, GLOBAL)
     assert(not view.value.spawn_override_absent(false, MONSTER, -1, 0))
     assert(view.value.spawn_override_absent(false, MONSTER + 1, -1, 0))
+}
+
+fn spawn_inhabited_test_level(chunks: List<ChunkPos>) -> Level {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    for pos in chunks {
+        let k = pos.pack()
+        level.accept(k, Loaded.Generate)
+        level.lit.insert(k)
+        level.sync_loaded(k)
+        level.confirm_at(k, FULL)
+    }
+    level.reconcile_read_owners(0, Shared(Owners.of_layout(Layout.new(), [])), [])
+    return level
+}
+
+// A worker reads each chunk's inhabited time as it was before the tick, plus the tick's own
+// `incrementInhabitedTime` for the chunks at or before its turn, inside the grid and out
+// (CAL-2573).
+@test
+fn spawn_inhabited_snapshot_keeps_pre_tick_values_and_ordinals() {
+    // The grid's four corners, its middle, a chunk never inhabited and one cleared before the
+    // snapshot; then chunks just past each side of the grid.
+    let low = ChunkPos { x: -32, z: -32 }
+    let edge = ChunkPos { x: 31, z: -32 }
+    let inside = ChunkPos { x: -32, z: 31 }
+    let high = ChunkPos { x: 31, z: 31 }
+    let idle = ChunkPos { x: 0, z: 0 }
+    let fresh = ChunkPos { x: 5, z: 5 }
+    let cleared = ChunkPos { x: -5, z: 6 }
+    let outside = ChunkPos { x: 32, z: 31 }
+    let north = ChunkPos { x: 0, z: -33 }
+    let south = ChunkPos { x: -32, z: 32 }
+    let far = ChunkPos { x: -33, z: -40 }
+    var level = spawn_inhabited_test_level([low, edge, inside, high, idle, fresh, cleared, outside, north, south, far])
+    level.inhabited_set_k(low.pack(), 3)
+    level.inhabited_set_k(edge.pack(), 5)
+    level.inhabited_set_k(inside.pack(), 11)
+    level.inhabited_set_k(high.pack(), 4)
+    level.inhabited_set_k(idle.pack(), 7)
+    level.inhabited_set_k(cleared.pack(), 9)
+    level.inhabited_set_k(cleared.pack(), 0)
+    level.inhabited_set_k(outside.pack(), 20)
+    level.inhabited_set_k(north.pack(), 13)
+    level.inhabited_set_k(south.pack(), 14)
+    let mobs = Mobs { by_biome: [], reduced_water: [], surface_slimes: [] }
+    let inputs = level.snapshot_spawn_inputs([outside, inside, edge, high], mobs)
+    assert(inputs.value.grid_inhabited.len() == 4096usize)
+    for pos in [low, edge, inside, high, idle] {
+        assert(not inputs.value.inhabited.contains(pos.pack()))
+    }
+    // Play after the snapshot never reaches it.
+    level.inhabited_set_k(inside.pack(), 40)
+    level.inhabited_set_k(outside.pack(), 60)
+    level.inhabited_set_k(edge.pack(), 0)
+    level.inhabited_set_k(cleared.pack(), 50)
+    level.inhabited_set_k(far.pack(), 9)
+    level.inhabit(idle)
+    level.inhabit(fresh)
+    assert(level.inhabited_time(inside) == 40)
+    assert(level.inhabited_time(fresh) == 1)
+    assert(level.inhabited_time(far) == 9)
+    let terrain = level.mob_terrain(none)
+    var view = Box(Level.new(0, 0))
+    level.spawn_view(mut view, terrain, inputs, GLOBAL)
+    view.value.set_spawn_ordinal(0)
+    assert(view.value.inhabited_at(outside.x, outside.z) == some(21))
+    assert(view.value.inhabited_at(inside.x, inside.z) == some(11))
+    assert(view.value.inhabited_at(edge.x, edge.z) == some(5))
+    assert(view.value.inhabited_at(low.x, low.z) == some(3))
+    assert(view.value.inhabited_at(high.x, high.z) == some(4))
+    assert(view.value.inhabited_at(idle.x, idle.z) == some(7))
+    assert(view.value.inhabited_at(fresh.x, fresh.z) == some(0))
+    assert(view.value.inhabited_at(cleared.x, cleared.z) == some(0))
+    assert(view.value.inhabited_at(north.x, north.z) == some(13))
+    assert(view.value.inhabited_at(south.x, south.z) == some(14))
+    assert(view.value.inhabited_at(far.x, far.z) == some(0))
+    assert(view.value.inhabited_at(1, 1) == none)
+    view.value.set_spawn_ordinal(1)
+    assert(view.value.inhabited_at(outside.x, outside.z) == some(21))
+    assert(view.value.inhabited_at(inside.x, inside.z) == some(12))
+    assert(view.value.inhabited_at(edge.x, edge.z) == some(5))
+    view.value.set_spawn_ordinal(3)
+    assert(view.value.inhabited_at(edge.x, edge.z) == some(6))
+    assert(view.value.inhabited_at(high.x, high.z) == some(5))
+    assert(view.value.inhabited_at(idle.x, idle.z) == some(7))
+}
+
+// Before the level keeps any time inside the grid, the snapshot keeps no grid, and a grid made
+// after it stays out of it (CAL-2573).
+@test
+fn spawn_inhabited_snapshot_without_grid_reads_zero_inside() {
+    let inside = ChunkPos { x: 3, z: -4 }
+    let outside = ChunkPos { x: -40, z: 2 }
+    var level = spawn_inhabited_test_level([inside, outside])
+    level.inhabited_set_k(outside.pack(), 30)
+    let mobs = Mobs { by_biome: [], reduced_water: [], surface_slimes: [] }
+    let inputs = level.snapshot_spawn_inputs([inside], mobs)
+    assert(inputs.value.grid_inhabited.is_empty())
+    level.inhabited_set_k(inside.pack(), 8)
+    level.inhabited_set_k(outside.pack(), 31)
+    let terrain = level.mob_terrain(none)
+    var view = Box(Level.new(0, 0))
+    level.spawn_view(mut view, terrain, inputs, GLOBAL)
+    view.value.set_spawn_ordinal(0)
+    assert(view.value.inhabited_at(inside.x, inside.z) == some(1))
+    assert(view.value.inhabited_at(outside.x, outside.z) == some(30))
 }
 
 // A rest whose `structures` hold the references and starts given.
@@ -28369,24 +28480,13 @@ impl Level {
         let nearby = self.dm.spawn_nearby_chunks()
         self.spawn_audit_ns[2] += spawn_lap(laps, mut mark)
         if laps { self.spawn_audit_n[3] += nearby.len() }
-        var inh_all = self.inhabited.copy()
-        if not self.grid_inhabited.is_empty() {
-            for gz in 0..64 {
-                let row = gz << 6
-                let cz = gz - 32
-                for gx in 0..64 {
-                    let v = self.grid_inhabited[usize.wrap(row | gx)]
-                    if v != 0 {
-                        inh_all.insert(ChunkPos { x: gx - 32, z: cz }.pack(), v)
-                    }
-                }
-            }
-        }
+        let inhabited = self.inhabited.copy()
+        let grid_inhabited = self.grid_inhabited.copy()
         self.spawn_audit_ns[3] += spawn_lap(laps, mut mark)
         let ticking = self.entity_listed.copy()
         self.spawn_audit_ns[4] += spawn_lap(laps, mut mark)
         let reads = self.region_reads else panic("missing region read owners")
-        return Shared(SpawnInputs { nearby: nearby, inhabited: inh_all, order: order, ticking: ticking, index: index, known: known, held: held, owners: reads.owners.copy(), dim: reads.dim })
+        return Shared(SpawnInputs { nearby: nearby, inhabited: inhabited, grid_inhabited: grid_inhabited, order: order, ticking: ticking, index: index, known: known, held: held, owners: reads.owners.copy(), dim: reads.dim })
     }
 
     // The index's facts for natural spawning, read from the entries that changed since it was
@@ -28898,7 +28998,12 @@ impl SpawnLevel for Level {
         }
         if let inputs = self.spawn_inputs {
             let k = pos.pack()
-            let before = inputs.value.inhabited.get(k) ?? 0
+            let slot = Level.inhabited_slot64(k)
+            let before = if slot < 4096usize {
+                if slot < inputs.value.grid_inhabited.len() { inputs.value.grid_inhabited[slot] } else { 0 }
+            } else {
+                inputs.value.inhabited.get(k) ?? 0
+            }
             if let i = inputs.value.order.get(k) {
                 if i <= self.spawn_ordinal {
                     return some(before + 1)
