@@ -1225,7 +1225,7 @@ impl TerrainProvider for TerrainChain {
     fn owns_stage(self, stage: u32) -> bool { return self.owner(stage) != 0 }
 
     fn claims_starts(self) -> bool {
-        if self.owns_stage(WORLDGEN_STAGE_STRUCTURE_STARTS) or self.claims_heights() { return true }
+        if self.owns_stage(WORLDGEN_STAGE_STRUCTURE_STARTS) { return true }
         for choice in self.starts {
             if not choice.pool.account.disabled() { return true }
         }
@@ -1242,16 +1242,13 @@ impl TerrainProvider for TerrainChain {
             let bytes = if answer.output.bytes.is_empty() { vanilla.copy() } else { answer.output.bytes.copy() }
             return some(StartOutput { id: answer.output.id.copy(), bytes: bytes, unavailable: answer.status < 0, asked: starts_asked(answer.chunk) })
         }
-        // Vanilla's own are kept too where they were fitted to a plugin's heights, as a replay
-        // has none of those to fit them to.
-        let fitted: StartOutput? = if self.claims_heights() { some(StartOutput { id: self.heights[0].slot.value.id.copy(), bytes: vanilla.copy() }) } else { none }
-        let answer = made else return fitted
+        let answer = made else return none
         if answer.status < 0 {
-            if answer.vanilla { return fitted }
+            if answer.vanilla { return none }
             return some(StartOutput { id: answer.output.id.copy(), bytes: [], rejected: some("provider returned status {answer.status}") })
         }
         let asked = starts_asked(answer.chunk)
-        if answer.output.bytes == vanilla and asked.is_empty() { return fitted }
+        if answer.output.bytes == vanilla and asked.is_empty() { return none }
         var bytes = answer.output.bytes.copy()
         if bytes.is_empty() and not asked.is_empty() {
             if let ok(empty) = encode_starts([]) { bytes = empty }
@@ -1259,22 +1256,26 @@ impl TerrainProvider for TerrainChain {
         return some(StartOutput { id: answer.output.id.copy(), bytes: bytes, asked: asked })
     }
 
-    fn claims_heights(self) -> bool { return self.heights.any(|choice| not choice.pool.account.disabled()) }
+    fn heights_by(self) -> String? {
+        if self.heights.is_empty() { return none }
+        // One that owns them is asked, and waited for, even while it can't run.
+        if self.heights[0].pool.account.disabled() and not self.owns_stage(WORLDGEN_BASE_HEIGHT) { return none }
+        return some(self.heights[0].slot.value.id.copy())
+    }
 
     fn base_height(self, x: i32, z: i32, kind: i32) -> i32? {
-        for choice in self.heights {
-            var permits = choice.pool.permits.value.share()
-            var back = permits.sender()
-            let active = permits.wait()!
-            if not active or choice.pool.account.disabled() {
-                back.send(active)
-                return none
-            }
-            let found = choice.slot.value.run_height(choice, x, z, kind)
-            back.send(true)
-            return found
+        if self.heights.is_empty() { return none }
+        let choice = self.heights[0].copy()
+        var permits = choice.pool.permits.value.share()
+        var back = permits.sender()
+        let active = permits.wait()!
+        if not active or choice.pool.account.disabled() {
+            back.send(active)
+            return none
         }
-        return none
+        let found = choice.slot.value.run_height(choice, x, z, kind)
+        back.send(true)
+        return found
     }
 
     fn claims_biomes(self) -> bool {
@@ -1369,6 +1370,7 @@ impl TerrainChain {
             let choices = match stage {
                 WORLDGEN_STAGE_STRUCTURE_STARTS => self.starts.copy(),
                 WORLDGEN_STAGE_BIOMES => self.biomes.copy(),
+                WORLDGEN_BASE_HEIGHT => self.heights.copy(),
                 _ => self.chunk_stage(stage),
             }
             if not choices.any(|c| c.slot.value.claim.raw == claim and not c.pool.account.disabled()) { return false }
@@ -1818,7 +1820,11 @@ impl TerrainSlot {
         } else if not answered and out.fault == none {
             out.fault = some(worker.guard.bad_answer(String("worldgen.base_height"), "returned {out.code()} ({status_name(out.code())})"))
         }
-        self.account.publish(out, StageReport { world: self.info.world, x: x >> 4, z: z >> 4, logs: logs, fault: out.fault.copy() }, heap: worker.guard.heap_peak())
+        var fault = out.fault.copy()
+        if not self.terrain_inputs {
+            if let f = out.fault { fault = some(choice.pool.account.count_worker_fault(f.copy())) }
+        }
+        self.account.publish(out, StageReport { world: self.info.world, x: x >> 4, z: z >> 4, logs: logs, fault: fault }, heap: worker.guard.heap_peak())
         if out.fault != none { return none }
         // One outside the world is its nearest end.
         let y = i32_le(out.output, 0)
@@ -5264,13 +5270,14 @@ impl PluginHost {
         return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, carvers: carvers, features: features, initial_mobs: initial_mobs, heights: heights, accounts: accounts, scratch: self.terrain_scratch!.copy(), owners: owners }))
     }
 
-    // Each chunk stage a whole generator owns in the dimension, and its claim. One that was
-    // disabled still owns its stages, so nothing else makes chunks in its place (CAL-2663).
+    // Each chunk stage a whole generator owns in the dimension, the base heights too, and its
+    // claim. One that was disabled still owns its stages, so nothing else makes chunks in its
+    // place (CAL-2663).
     fn stage_owners(self, world: usize) -> List<(u32, u64)> {
         var out = List<(u32, u64)>()
         if world >= self.dimensions.len() or self.dimensions[world].1.is_empty() { return out }
         for stage in 0u32..=WORLDGEN_STAGE_CARVERS {
-            if (WORLDGEN_CHUNK_STAGES >> stage) & 1 == 0 { continue }
+            if stage != WORLDGEN_BASE_HEIGHT and (WORLDGEN_CHUNK_STAGES >> stage) & 1 == 0 { continue }
             if let claim = self.stage_owner(self.dimensions[world].1, stage) { out.push((stage, claim.raw)) }
         }
         return out
@@ -5304,6 +5311,12 @@ impl PluginHost {
         var owned = 0u32
         for (stage, _) in self.stage_owners(world) { owned |= 1u32 << stage }
         return owned
+    }
+
+    /// Whether any plugin claims the dimension's carvers as a stage of their own (CAL-2663).
+    pub fn carvers_claimed(self, world: usize) -> bool {
+        if not self.has_explicit_stage(WORLDGEN_STAGE_CARVERS) or world >= self.dimensions.len() or self.dimensions[world].1.is_empty() { return false }
+        return not self.generation_policy.for_stage(WORLDGEN_STAGE_CARVERS, self.stage_claims).op_chain(self.dimensions[world].1, 0, self.worldgen_enabled()).is_empty()
     }
 
     /// Replaying, the IDs of the providers `terrain_hook` selects for the dimension, in order,

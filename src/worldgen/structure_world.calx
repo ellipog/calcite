@@ -8,7 +8,7 @@ import pack.data.{Data}
 import random.legacy.{LegacyRandom}
 import random.worldgen.{WorldgenRandom}
 import server.log.{Entry}
-import world.chunk.{AIR_STATE, BlockStates, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
 import worldgen.biome_manager.{SourceBiomes}
 import worldgen.density.{Functions}
 import worldgen.facts.{Facts}
@@ -19,6 +19,19 @@ import worldgen.secret.{Keyed}
 import worldgen.temperature.{Temperatures}
 import worldgen.template.{Templates}
 import worldgen.terrain.{Column, Shape, SurfaceLevels, base_column_program, base_height_program}
+
+/// The heights of a dimension's terrain as the plugin that makes it gives them (CAL-2663).
+pub interface HeightSource {
+    /// The base height of the column for heightmap `kind`, or none where it can't say now.
+    fn at(self, x: i32, z: i32, kind: i32) -> i32?
+}
+
+pub struct GivenHeights {
+    pub from: dyn HeightSource
+}
+
+// What makes one is called on every generation worker already.
+unsafe impl Send for GivenHeights {}
 
 /// A world's generator, as structures see it.
 pub struct StructureWorld {
@@ -50,6 +63,11 @@ pub struct StructureWorld {
     /// Whether its generator is the debug world's, `DebugLevelSource` (CAL-499): its base columns
     /// are empty and its base heights 0, its bottom 0, its depth 384 and its sea level 63.
     pub debug: bool = false
+    /// What gives the base heights in place of the generator, while a chunk's starts are made
+    /// (CAL-2663), whether any was asked for, and whether one couldn't be given.
+    pub given: Shared<GivenHeights>? = none
+    pub given_used: bool = false
+    pub given_missed: bool = false
     /// The lines vanilla logs as structures' pieces are made, in order, which the worker hands
     /// back with what it made, for the server to log.
     pub logged: List<Entry> = List<Entry>()
@@ -94,7 +112,19 @@ impl StructureWorld {
     }
 
     /// `getBaseColumn`.
-    pub fn column(self, x: i32, z: i32) -> Column? ! Thrown {
+    pub fn column(mut self, x: i32, z: i32) -> Column? ! Thrown {
+        if self.given != none {
+            // The generator's block up to the terrain it's told of, its fluid up to the surface.
+            if let floor = self.given_height(x, z, OCEAN_FLOOR_WG) {
+                if let surface = self.given_height(x, z, WORLD_SURFACE_WG) {
+                    var states = List<u32>()
+                    for y in self.level_min..self.level_min + self.level_height {
+                        states.push(if y < floor { self.shape.default_block } else if y < surface { self.shape.default_fluid } else { AIR_STATE })
+                    }
+                    return some(Column { min_y: self.level_min, states: states })
+                }
+            }
+        }
         if self.debug {
             return some(Column { min_y: 0, states: List<u32>() })
         }
@@ -205,8 +235,18 @@ impl StructureWorld {
         return passed
     }
 
+    // The height the world's plugin gives of the column, none without one or where it can't.
+    fn given_height(mut self, x: i32, z: i32, kind: i32) -> i32? {
+        var found: i32? = none
+        if let given = self.given { found = given.value.from.at(x, z, kind) } else { return none }
+        self.given_used = true
+        if found == none { self.given_missed = true }
+        return found
+    }
+
     /// `getBaseHeight` for heightmap `kind`.
     pub fn base_height(mut self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
+        if let y = self.given_height(x, z, kind) { return y }
         if self.debug {
             return 0
         }

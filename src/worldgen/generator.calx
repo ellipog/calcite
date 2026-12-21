@@ -39,7 +39,6 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import registry.songs.{Songs}
-import resources.identifier.{Identifier}
 import server.counters.{IdBlock, Seeds}
 import server.log.{Entry, invalid_provider_starts}
 import std.math.{PI, sin, cos}
@@ -60,12 +59,13 @@ import worldgen.beardifier.{Beardifier, beard_kernel}
 import worldgen.biome_manager.{CachedChunkBiomes, ChunkBiomes, SourceBiomes, Zoom, share_chunks, upscale_single_chunk}
 import worldgen.blending.{BlendTables, Blender, Border}
 import worldgen.biome_source.{BiomeSource, climate_of, holder_set, read_parameter, read_source}
-import worldgen.carver.{Carvers, Corners, generate_carving_mask_program, recycle_carving_mask, retrogen_terrain_program}
+import worldgen.carver.{Carvers, Corners, carve_chunk, generate_carving_mask_program, recycle_carving_mask, retrogen_terrain_program}
 import worldgen.climate.{Parameter, quantize}
-import worldgen.density.{DensitySource, Functions, StageAccess, data_json}
+import worldgen.density.{DensitySource, Functions, StageAccess, data_json, has_data}
 import worldgen.facts.{BlockSet, Facts}
 import worldgen.flat_gen.{FlatGen, flat_terrain, spawn_height}
-import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_TERRAIN}
+import plugin.abi_v1.{VANILLA_PART_CARVERS, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_CARVERS, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_TERRAIN}
+import plugin.worldgen_selection.{WORLDGEN_BASE_HEIGHT}
 import worldgen.provider_starts.{decode_starts, encode_starts}
 import worldgen.features.{Catalog, Decoration, Gen, place_feature, place_placed}
 import worldgen.interval.{Thrown}
@@ -81,13 +81,13 @@ import worldgen.references.{Refs, StartMap, chunk_key, registry_order}
 import worldgen.region.{Placing, PoiChange, Region, RegionChunk, RegionReads, RegionScratch, packed_heights}
 import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D, sample}
 import worldgen.secret.{Keyed}
-import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
+import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, GivenHeights, HeightSource, StructureWorld}
 import worldgen.debug_gen.{place_debug}
 import worldgen.stage_queries.{QueryWorld, WorldQueries}
 import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, prepare_block_spread, ring_search, start_tag_at}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
-import worldgen.terrain.{Filled, Shape, SharedSurfaceLevels, SurfaceLevels, air_filled, clamped, fill_noise_with_program, padded, precompile_shape, read_shape, replacement_aquifer_program, reprime_wg_heightmaps}
+import worldgen.terrain.{Aquifer, Filled, Shape, SharedSurfaceLevels, SurfaceLevels, air_filled, clamped, fill_noise_with_program, padded, precompile_shape, read_shape, replacement_aquifer_program, reprime_wg_heightmaps}
 
 unsafe fn pack_section_4bit_u16(
     sp: *const u16, lut: *u8,
@@ -439,9 +439,9 @@ pub interface TerrainProvider {
 
     fn claims_starts(self) -> bool { return false }
     fn claims_biomes(self) -> bool { return false }
-    /// Whether a plugin answers the base heights vanilla fits its structures to, each asked for
-    /// with `base_height`: none where it can't answer now (CAL-2663).
-    fn claims_heights(self) -> bool { return false }
+    /// The plugin that answers the base heights vanilla fits its structures to, if there's one,
+    /// each asked for with `base_height`: none where it can't answer now (CAL-2663).
+    fn heights_by(self) -> String? { return none }
     fn base_height(self, x: i32, z: i32, kind: i32) -> i32? {
         _ = x
         _ = z
@@ -506,6 +506,15 @@ pub interface TerrainProvider {
     }
 }
 
+// The base heights `hook`'s plugin gives.
+struct HookHeights {
+    hook: Shared<TerrainHook>
+}
+
+impl HeightSource for HookHeights {
+    fn at(self, x: i32, z: i32, kind: i32) -> i32? { return self.hook.value.base_height(x, z, kind) }
+}
+
 // The trait object erases Send. Only new can construct it, before erasure,
 // and the worker only borrows the immutable dispatch plan.
 pub struct TerrainHook {
@@ -520,7 +529,7 @@ impl TerrainHook {
 
     pub fn claims_biomes(self) -> bool { return self.provider.claims_biomes() }
 
-    pub fn claims_heights(self) -> bool { return self.provider.claims_heights() }
+    pub fn heights_by(self) -> String? { return self.provider.heights_by() }
 
     pub fn base_height(self, x: i32, z: i32, kind: i32) -> i32? { return self.provider.base_height(x, z, kind) }
 
@@ -1005,8 +1014,31 @@ impl Worker {
     // What a provider's stage samples and reads, the generator's own answers added to `given`.
     fn stage_source(self, given: own StageAccess) -> DensitySource {
         var access = given
-        if let world = self.query_world { access.queries = some(WorldQueries { world: world.copy(), flat: self.w.flat.copy(), sea: self.w.sea_level() }) }
+        if let queries = self.world_queries() { access.queries = some(queries) }
         return DensitySource { functions: self.w.functions.copy(), data: self.zip.copy(), access: some(Shared(access)) }
+    }
+
+    fn world_queries(self) -> WorldQueries? {
+        let world = self.query_world else return none
+        return some(WorldQueries { world: world.copy(), flat: self.w.flat.copy(), sea: self.w.sea_level() })
+    }
+
+    // A flat or debug level's terrain, `f`, through the stages providers claim of it, which make
+    // it over air and then its surface and carvers over it, as vanilla has none of either there
+    // (CAL-2663). Whether they changed it, or none where one can't make it now.
+    fn level_stages(self, job: TerrainJob, f: mut Filled, upscaled: mut List<BiomeContainer>) -> bool? {
+        var changed = false
+        let table = self.g.env.facts.table.copy()
+        for stage in [WORLDGEN_STAGE_TERRAIN, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_CARVERS] {
+            let hook = stage_claimed(job.hook, stage) else continue
+            if stage == WORLDGEN_STAGE_TERRAIN and hook.value.owns_stage(stage) { f = air_filled(self.w.level_min, self.w.level_height) }
+            let source = stage_chunk(table, if stage == WORLDGEN_STAGE_TERRAIN { air_filled(self.w.level_min, self.w.level_height) } else { f.copy() }, upscaled, job.biomes[4].value)
+            let density = self.stage_source(StageAccess { kept: kept_so_far(f) })
+            var vanilla = true
+            let ran = run_stage(hook, stage, job.x, job.z, table, source, mut f, mut upscaled, job.biomes[4].value, mut vanilla, self.setup.value.terrain_registries, density) else return none
+            if ran { changed = true }
+        }
+        return some(changed)
     }
 
     // Does one of the things a provider asked for as it decorated `r`'s middle chunk: what went
@@ -1204,14 +1236,16 @@ impl Terrain {
 
     /// The chunk's terrain: upscaled per-block 16 × 16 × 16 biomes, filled with its beardifier,
     /// carving mask generated + filtered by blender, then fused `ChunkTerrainBuilder`.
-    pub fn make(mut self, job: own TerrainJob, data: Shared<Data>) -> (Filled, List<BiomeContainer>, bool)? ! Thrown {
+    pub fn make(mut self, job: own TerrainJob, data: Shared<Data>, queries: WorldQueries?) -> (Filled, List<BiomeContainer>, bool)? ! Thrown {
         let x = job.x
         let z = job.z
         var upscaled = try CachedChunkBiomes.upscale_chunk_scratch(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count(), mut self.upscale_nb, mut self.upscale_vals)
         var unavailable = false
-        let density = DensitySource { functions: self.functions.copy(), data: data.copy() }
-        let replacement = if let hook = job.hook { hook.value.fill(job, self.table, self.min_y, mut upscaled, mut unavailable, self.registries, density) } else { none }
+        let replacement = if let hook = job.hook { hook.value.fill(job, self.table, self.min_y, mut upscaled, mut unavailable, self.registries, self.stage_source(data, queries, [])) } else { none }
         if unavailable { return none }
+        // What claims its stages, and the quarts of its biomes.
+        let hook = if job.biomes.len() == 9 { job.hook.copy() } else { none }
+        let quarts = if job.biomes.len() == 9 { job.biomes[4].copy() } else { Shared(List<i32>()) }
         self.ctx.reset()
         self.ctx.beard = job.beard
         // A chunk with a blender, `blendOffsetAndFactor` worked out for its volume as its
@@ -1244,7 +1278,7 @@ impl Terrain {
         }
         var custom_biomes = false
         // A generator that owns the terrain starts from air: no vanilla noise is made (CAL-2663).
-        let owns_terrain = if let hook = job.hook { job.biomes.len() == 9 and hook.value.owns_stage(WORLDGEN_STAGE_TERRAIN) } else { false }
+        let owns_terrain = if let given = hook { given.value.owns_stage(WORLDGEN_STAGE_TERRAIN) } else { false }
         let (made, noise_aquifer) = if let filled = replacement {
             custom_biomes = true
             (filled, try replacement_aquifer_program(self.functions.value.program, self.shape, mut self.ctx, x, z, self.min_y, self.height, levels))
@@ -1259,72 +1293,108 @@ impl Terrain {
         }
         var f = made
         var aquifer = noise_aquifer
-        if let hook = job.hook {
-            if job.biomes.len() == 9 and hook.value.claims_chunk_stage(WORLDGEN_STAGE_TERRAIN) {
-                let quarts = job.biomes[4].value.copy()
-                let source = stage_chunk(self.table, air_filled(self.min_y, self.height), upscaled, quarts)
-                var result = stage_chunk(self.table, f, upscaled, quarts)
-                var vanilla = true
-                match hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }, some(density.copy())) {
-                    TerrainResult.Vanilla => { if owns_terrain { return none } },
-                    TerrainResult.Unavailable => return none,
-                    TerrainResult.Replaced(_) => {
-                        custom_biomes = true
-                        apply_stage_chunk(mut f, self.table, result, quarts, mut upscaled)
-                        if not vanilla {
-                            f.provider_materials = true
-                            f.col_max_y.clear()
-                            f.fluid_marks.clear()
-                            for i in 0..f.marked.len() { f.marked[i].clear() }
-                        }
-                    },
-                }
+        var able = true
+        if let claimed = stage_claimed(hook, WORLDGEN_STAGE_TERRAIN) {
+            let source = stage_chunk(self.table, air_filled(self.min_y, self.height), upscaled, quarts.value)
+            let density = self.stage_source(data, queries, kept_so_far(f))
+            var vanilla = true
+            match run_stage(claimed, WORLDGEN_STAGE_TERRAIN, x, z, self.table, source, mut f, mut upscaled, quarts.value, mut vanilla, self.registries, density) {
+                some(changed) => { if changed { custom_biomes = true } },
+                none => able = false,
             }
         }
-        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
-        let surface = if let hook = job.hook {
-            if job.biomes.len() == 9 and hook.value.claims_chunk_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS) { some(hook.copy()) } else { none }
-        } else { none }
-        let before = if surface != none { some(stage_chunk(self.table, f, upscaled, job.biomes[4].value)) } else { none }
-        // Nor are vanilla's surface and carvers where a generator owns those (CAL-2663).
-        let owns_surface = if let hook = surface { hook.value.owns_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS) } else { false }
-        let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
-        if noise_height > 0 and not owns_surface {
-            let cd_opt: CarvingData? = some(try generate_carving_mask_program(self.functions.value.program, self.mat.value, self.ctx, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z, self.min_y, self.height, false))
-            var err_out: Thrown? = none
-            match build_surface_fused_program(mut f, self.functions.value.program, self.shape, self.mat.value, self.rules.value, self.table, mut self.ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z) {
-                ok => {},
-                err(t) => err_out = some(t),
-            }
-            if let cd = cd_opt {
-                recycle_carving_mask(mut self.corners, cd)
-            }
-            if let t = err_out {
-                fail t
-            }
-        }
+        if able { able = try self.make_surface(hook, x, z, quarts, data, queries, mut f, mut upscaled, mut custom_biomes, mut aquifer) }
         if blended {
             self.levels = kept_levels
         } else {
             self.levels = some(aquifer.give_back())
         }
-        if let hook = surface {
-            let source = before!
-            var result = stage_chunk(self.table, f, upscaled, job.biomes[4].value)
-            var vanilla = true
-            match hook.value.replace_chunk_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }, some(density.copy())) {
-                TerrainResult.Vanilla => { if owns_surface { return none } },
-                TerrainResult.Unavailable => return none,
-                TerrainResult.Replaced(_) => {
-                    custom_biomes = true
-                    if not vanilla {
-                        for i in 0..f.marked.len() { f.marked[i].clear() }
-                    }
-                    apply_stage_chunk(mut f, self.table, result, job.biomes[4].value, mut upscaled)
-                },
+        return if able { some((f, upscaled, custom_biomes)) } else { none }
+    }
+
+    // The chunk's surface and carvers over its terrain, as vanilla makes the two together, or
+    // each a stage of its own where a provider claims the carvers (CAL-2663). False where a
+    // provider that owns one can't make it now.
+    fn make_surface(mut self, given: Shared<TerrainHook>?, x: i32, z: i32, quarts: Shared<List<i32>>, data: Shared<Data>, queries: WorldQueries?, f: mut Filled, upscaled: mut List<BiomeContainer>, custom_biomes: mut bool, aquifer: mut Aquifer) -> bool ! Thrown {
+        let surface = stage_claimed(given, WORLDGEN_STAGE_SURFACE_AND_CARVERS)
+        let carvers = stage_claimed(given, WORLDGEN_STAGE_CARVERS)
+        let before = if surface != none { some(stage_chunk(self.table, f, upscaled, quarts.value)) } else { none }
+        // Nor are vanilla's surface and carvers where a generator owns those (CAL-2663).
+        let owns_surface = if let hook = surface { hook.value.owns_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS) } else { false }
+        let owns_carvers = if let hook = carvers { hook.value.owns_stage(WORLDGEN_STAGE_CARVERS) } else { false }
+        let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
+        // Vanilla's surface carved, which is what it makes of the carvers where nothing changes
+        // the surface between them.
+        var carved: Filled? = none
+        if noise_height > 0 and not owns_surface {
+            if carvers == none {
+                try self.build_surface(mut f, upscaled, mut aquifer, true, x, z)
+            } else {
+                if not owns_carvers {
+                    var both = f.copy()
+                    try self.build_surface(mut both, upscaled, mut aquifer, true, x, z)
+                    carved = some(both)
+                }
+                try self.build_surface(mut f, upscaled, mut aquifer, false, x, z)
             }
         }
-        return some((f, upscaled, custom_biomes))
+        if let hook = surface {
+            let density = self.stage_source(data, queries, kept_so_far(f))
+            var vanilla = true
+            let changed = run_stage(hook, WORLDGEN_STAGE_SURFACE_AND_CARVERS, x, z, self.table, before!, mut f, mut upscaled, quarts.value, mut vanilla, self.registries, density) else return false
+            if changed {
+                custom_biomes = true
+                carved = none
+                if carvers_asked(f) and carvers == none and noise_height > 0 { try self.carve(mut f, upscaled, mut aquifer, x, z) }
+            }
+        }
+        if let hook = carvers {
+            let source = stage_chunk(self.table, f, upscaled, quarts.value)
+            let marked = f.marked.copy()
+            if let both = carved.take() {
+                f = both
+            } else if not owns_carvers and noise_height > 0 {
+                try self.carve(mut f, upscaled, mut aquifer, x, z)
+            }
+            let density = self.stage_source(data, queries, kept_so_far(f))
+            var vanilla = true
+            let changed = run_stage(hook, WORLDGEN_STAGE_CARVERS, x, z, self.table, source, mut f, mut upscaled, quarts.value, mut vanilla, self.registries, density) else return false
+            if changed {
+                custom_biomes = true
+                if not vanilla { f.marked = marked }
+            }
+        }
+        return true
+    }
+
+    // Vanilla's surface over `f`, its carvers too where `carve`.
+    fn build_surface(mut self, f: mut Filled, upscaled: List<BiomeContainer>, aquifer: mut Aquifer, carve: bool, x: i32, z: i32) ! Thrown {
+        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
+        let cd_opt: CarvingData? = if carve { some(try generate_carving_mask_program(self.functions.value.program, self.mat.value, self.ctx, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z, self.min_y, self.height, false)) } else { none }
+        var err_out: Thrown? = none
+        match build_surface_fused_program(mut f, self.functions.value.program, self.shape, self.mat.value, self.rules.value, self.table, mut self.ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z) {
+            ok => {},
+            err(t) => err_out = some(t),
+        }
+        if let cd = cd_opt {
+            recycle_carving_mask(mut self.corners, cd)
+        }
+        if let t = err_out {
+            fail t
+        }
+    }
+
+    // Vanilla's carvers through `f` as it is, whatever made it (CAL-2663).
+    fn carve(mut self, f: mut Filled, upscaled: List<BiomeContainer>, aquifer: mut Aquifer, x: i32, z: i32) ! Thrown {
+        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
+        try carve_chunk(mut f, self.functions.value.program, self.shape, self.mat.value, self.rules.value, self.table, mut self.ctx, mut aquifer, mut chunk_biomes, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z)
+    }
+
+    // What a provider's stage samples and reads, with the entities made in the chunk so far.
+    fn stage_source(self, data: Shared<Data>, queries: WorldQueries?, kept: own List<Tag>) -> DensitySource {
+        var access = StageAccess { kept: kept }
+        if let given = queries { access.queries = some(given.copy()) }
+        return DensitySource { functions: self.functions.copy(), data: data.copy(), access: some(Shared(access)) }
     }
 
     /// The terrain of a chunk saved before the world grew down, `old` holding what was saved of
@@ -1353,6 +1423,45 @@ impl Terrain {
     }
 }
 
+// `given`, if it claims `stage`.
+fn stage_claimed(given: Shared<TerrainHook>?, stage: u32) -> Shared<TerrainHook>? {
+    let hook = given else return none
+    return if hook.value.claims_chunk_stage(stage) { some(hook.copy()) } else { none }
+}
+
+// What the providers of `stage` make of the chunk `f` holds as vanilla made it, over `source`,
+// what it was before: whether they changed it, and in `vanilla` whether what vanilla made was
+// asked for. None where one that owns the stage can't make it now.
+fn run_stage(hook: Shared<TerrainHook>, stage: u32, x: i32, z: i32, table: BlockStates, source: Chunk, f: mut Filled, upscaled: mut List<BiomeContainer>, quarts: List<i32>, vanilla: mut bool, registries: Shared<TerrainRegistries>?, density: DensitySource) -> bool? {
+    var result = stage_chunk(table, f, upscaled, quarts)
+    match hook.value.replace_chunk_stage(stage, x, z, table, source, mut result, mut vanilla, if let tables = registries { some(tables.value.copy()) } else { none }, some(density.copy())) {
+        TerrainResult.Vanilla => return if hook.value.owns_stage(stage) { none } else { some(false) },
+        TerrainResult.Unavailable => return none,
+        TerrainResult.Replaced(_) => {},
+    }
+    apply_stage_chunk(mut f, table, result, quarts, mut upscaled)
+    if not vanilla {
+        for i in 0..f.marked.len() { f.marked[i].clear() }
+        if stage == WORLDGEN_STAGE_TERRAIN {
+            f.provider_materials = true
+            f.col_max_y.clear()
+            f.fluid_marks.clear()
+        }
+    }
+    return some(true)
+}
+
+fn kept_so_far(f: Filled) -> List<Tag> {
+    let edits = f.terrain_edits else return []
+    return edits.value.entities.copy()
+}
+
+// Whether what a provider made of `f`'s surface asks for vanilla's carvers through it.
+fn carvers_asked(f: Filled) -> bool {
+    let edits = f.terrain_edits else return false
+    return edits.value.ops.any(|op| if let RegionEdit.Vanilla(parts) = op { parts & VANILLA_PART_CARVERS != 0 } else { false })
+}
+
 fn stage_chunk(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, quarts: List<i32>) -> Chunk {
     var lut = List<u8>()
     let chunk = to_chunk_view(table, f, [], upscaled, quarts, false, mut lut)
@@ -1364,12 +1473,6 @@ fn stage_chunk(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, qu
         sections.push(section)
     }
     return Chunk.of(f.min_y, sections)
-}
-
-// Whether the packs have the `kind` of worldgen data `id` names.
-fn has_data(zip: Data, kind: str, id: String) -> bool {
-    let ok(name) = Identifier.parse(id) else return false
-    return zip.find("data/{name.namespace}/worldgen/{kind}/{name.path}.json") != none
 }
 
 fn apply_stage_chunk(f: mut Filled, table: BlockStates, chunk: Chunk, quarts: List<i32>, upscaled: mut List<BiomeContainer>) {
@@ -1849,7 +1952,7 @@ impl Worker {
                         if hook.value.claims_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS) {
                             let source = chunk.copy()
                             var vanilla = true
-                            _ = hook.value.replace_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS, x, z, table, source, mut chunk, mut vanilla, self.stage_registries(), some(self.density_source()))
+                            _ = hook.value.replace_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS, x, z, table, source, mut chunk, mut vanilla, self.stage_registries(), some(self.stage_source(StageAccess { kept: rest.entities.copy() })))
                             chunk.skip_vanilla_mobs = not vanilla or hook.value.owns_stage(WORLDGEN_STAGE_INITIAL_MOBS)
                             if let edits = chunk.terrain_edits.take() {
                                 rest.entities.extend(edits.value.entities.copy())
@@ -2059,10 +2162,25 @@ impl Worker {
                 return starts
             }
         }
+        // Those made here are fitted to the heights a plugin gives, where one does (CAL-2663).
+        let fitter = if let hook = self.setup.value.terrain_hook { hook.value.heights_by() } else { none }
+        if fitter != none { self.w.given = some(Shared(GivenHeights { from: HookHeights { hook: self.setup.value.terrain_hook.copy()! } })) }
+        self.w.given_used = false
+        self.w.given_missed = false
+        let made = self.fitted_starts(x, z, fitter, block_cache, mut problems, mut unavailable)
+        self.w.given = none
+        return made
+    }
+
+    fn fitted_starts(mut self, x: i32, z: i32, fitter: String?, block_cache: BlockSpreadCache?, problems: mut List<Entry>, unavailable: mut bool) -> List<Start> {
         // None of vanilla's are made where a generator owns them (CAL-2663).
         let owned = if let hook = self.setup.value.terrain_hook { hook.value.owns_stage(WORLDGEN_STAGE_STRUCTURE_STARTS) } else { false }
         let out = if owned { List<Start>() } else { self.vanilla_starts_opt(x, z, block_cache, mut problems) }
         if let hook = self.setup.value.terrain_hook.copy() {
+            if self.unfitted(hook) {
+                unavailable = true
+                return List<Start>()
+            }
             if hook.value.claims_starts() {
                 let table = self.setup.value.table.copy()
                 let chunk = Chunk.new(table, self.w.level_min, self.w.level_height >> 4, 0)
@@ -2090,6 +2208,10 @@ impl Worker {
                             var recorded = result.copy()
                             if not result.asked.is_empty() {
                                 self.asked_starts(result.asked, x, z, mut starts, mut problems)
+                                if self.unfitted(hook) {
+                                    unavailable = true
+                                    return List<Start>()
+                                }
                                 if let ok(bytes) = encode_starts(starts) { recorded.bytes = bytes }
                             }
                             hook.value.record_starts(x, z, recorded)
@@ -2106,8 +2228,23 @@ impl Worker {
                     return starts
                 }
             }
+            // A replay has none of the heights these were fitted to, so it takes them as made.
+            if let id = fitter {
+                if self.w.given_used {
+                    match encode_starts(out) {
+                        ok(bytes) => hook.value.record_starts(x, z, StartOutput { id: id.copy(), bytes: bytes }),
+                        err(reason) => problems.push(Entry.warn("Couldn't encode the structure starts of chunk [{x}, {z}]: {reason}")),
+                    }
+                }
+            }
         }
         return out
+    }
+
+    // Whether a generator that owns the base heights couldn't give one the starts needed, so
+    // they're made again later (CAL-2663).
+    fn unfitted(self, hook: Shared<TerrainHook>) -> bool {
+        return self.w.given_missed and hook.value.owns_stage(WORLDGEN_BASE_HEIGHT)
     }
 
     fn vanilla_starts_opt(mut self, x: i32, z: i32, block_cache: BlockSpreadCache?, problems: mut List<Entry>) -> List<Start> {
@@ -2309,6 +2446,24 @@ impl Worker {
                 if unavailable { return Made.Unavailable(x, z) }
             }
         }
+        // A provider's stages of a flat or debug level's.
+        if (self.debug or self.flat_layers != none) and j.hook != none and j.biomes.len() == 9 {
+            if let ok(b) = CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
+                var upscaled = b
+                var f = air_filled(self.w.level_min, self.w.level_height)
+                if let full = self.flat_layers {
+                    let layers = if j.adjusted { self.flat_adjusted.copy() ?? full.copy() } else { full.copy() }
+                    f = flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height)
+                }
+                let changed = self.level_stages(j, mut f, mut upscaled) else return Made.Unavailable(x, z)
+                if changed {
+                    var rc = RegionChunk.of(self.g.env.facts, f)
+                    rc.upscaled_biomes = upscaled
+                    rc.custom_upscaled_biomes = true
+                    return Made.Terrain(x, z, rc, List<Entry>())
+                }
+            }
+        }
         // The debug world's is air (CAL-499).
         if self.debug {
             var rc = RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height))
@@ -2359,7 +2514,7 @@ impl Worker {
                 err(t) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, none, old, missing, upgrade, upgrading), [Entry.warn("Couldn't make the terrain of chunk [{x}, {z}] below zero, so it's air there: {t.exception}: {t.message}")]),
             }
         }
-        return match self.terrain.make(j, self.zip) {
+        return match self.terrain.make(j, self.zip, self.world_queries()) {
             ok(res) => {
                 let (f, upscaled, custom_biomes) = res else return Made.Unavailable(x, z)
                 var rc = RegionChunk.of(self.g.env.facts, f)
