@@ -54,6 +54,7 @@ import std.c.{CLibrary}
 import std.env.{os}
 import std.net.{Waker}
 import std.fs.{make_dir_all, read_text, separator, write}
+import std.memory.{Global}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -2136,6 +2137,34 @@ fn parse_cpu_list(text: String) -> List<u64> {
     return mask
 }
 
+// libc, which `libc_symbol` opens once for the process and never closes (CAL-2542, CAL-2578).
+// Closing a library has the runtime write out every live panic trace with frames in it, nearly
+// every trace for libc, under the lock a native plugin call takes as it leaves its heap with a
+// reset, as a storage callback does. Closed as each worker started, after a plugin's panic it held
+// plugin calls up for seconds: past a storage callback's 2 s backstop on a slow CPU.
+struct ThreadLibc {
+    lib: CLibrary
+}
+
+// The address of what libc exports as `name` on Linux, null where libc or `name` isn't there. It
+// stays good, as libc stays open. Two threads first asking at once may each open libc: the cell
+// drops one of them, which leaves libc loaded as a drop does. As a `Global` panics inside a
+// `parallel for` or a plugin call, the helpers below are for a thread to call as it starts.
+unsafe fn libc_symbol(name: String) -> *u8 {
+    unsafe {
+        let libc = match Global<ThreadLibc>.take() {
+            some(held) => held,
+            none => match CLibrary.open(String("libc.so.6")) {
+                ok(lib) => ThreadLibc { lib: lib },
+                err(_) => return null_ptr<u8>(),
+            },
+        }
+        let sym = libc.lib.symbol(name)
+        Global<ThreadLibc>.put(libc)
+        return sym
+    }
+}
+
 /// Lowers the calling background worker thread's scheduling priority on Linux (`nice +level`) so
 /// coordinator, IO, light, and saver threads are not preempted by heavy background work. No-op elsewhere.
 pub fn set_bg_worker_priority(level: i32 = 5) {
@@ -2143,18 +2172,12 @@ pub fn set_bg_worker_priority(level: i32 = 5) {
         return
     }
     unsafe {
-        let libc = match CLibrary.open(String("libc.so.6")) {
-            ok(lib) => lib,
-            err(_) => return,
-        }
-        let sym = libc.symbol(String("setpriority"))
+        let sym = libc_symbol(String("setpriority"))
         if sym.is_null() {
-            libc.close()
             return
         }
         let setpriority = sym.to_fn<extern "C" fn(i32, u32, i32) -> i32>()
         _ = setpriority(0, 0u32, level)
-        libc.close()
     }
 }
 
@@ -2166,15 +2189,10 @@ pub fn restore_full_affinity() {
         return
     }
     unsafe {
-        let libc = match CLibrary.open(String("libc.so.6")) {
-            ok(lib) => lib,
-            err(_) => return,
-        }
-        let pid_sym = libc.symbol(String("getpid"))
-        let get_sym = libc.symbol(String("sched_getaffinity"))
-        let set_sym = libc.symbol(String("sched_setaffinity"))
+        let pid_sym = libc_symbol(String("getpid"))
+        let get_sym = libc_symbol(String("sched_getaffinity"))
+        let set_sym = libc_symbol(String("sched_setaffinity"))
         if pid_sym.is_null() or get_sym.is_null() or set_sym.is_null() {
-            libc.close()
             return
         }
         let getpid = pid_sym.to_fn<extern "C" fn() -> i32>()
@@ -2182,12 +2200,10 @@ pub fn restore_full_affinity() {
         let sched_setaffinity = set_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
         var full: List<u64> = [0u64; 16]
         if sched_getaffinity(getpid(), 128usize, full.as_mut_ptr().cast<u8>()) != 0 {
-            libc.close()
             return
         }
         var cur: List<u64> = [0u64; 16]
         if sched_getaffinity(0, 128usize, cur.as_mut_ptr().cast<u8>()) != 0 {
-            libc.close()
             return
         }
         var any_full = false
@@ -2203,7 +2219,6 @@ pub fn restore_full_affinity() {
         if any_full and changed {
             _ = sched_setaffinity(0, 128usize, full.as_mut_ptr().cast<u8>())
         }
-        libc.close()
     }
 }
 
@@ -2229,33 +2244,25 @@ pub fn pin_coordinator_pcore() {
         return
     }
     unsafe {
-        let libc = match CLibrary.open(String("libc.so.6")) {
-            ok(lib) => lib,
-            err(_) => return,
-        }
-        let pid_sym = libc.symbol(String("getpid"))
-        let tid_sym = libc.symbol(String("gettid"))
+        let pid_sym = libc_symbol(String("getpid"))
+        let tid_sym = libc_symbol(String("gettid"))
         if pid_sym.is_null() or tid_sym.is_null() {
-            libc.close()
             return
         }
         let getpid = pid_sym.to_fn<extern "C" fn() -> i32>()
         let gettid = tid_sym.to_fn<extern "C" fn() -> i32>()
         if gettid() == getpid() {
-            libc.close()
             return
         }
-        let get_sym = libc.symbol(String("sched_getaffinity"))
-        let set_sym = libc.symbol(String("sched_setaffinity"))
+        let get_sym = libc_symbol(String("sched_getaffinity"))
+        let set_sym = libc_symbol(String("sched_setaffinity"))
         if get_sym.is_null() or set_sym.is_null() {
-            libc.close()
             return
         }
         let sched_getaffinity = get_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
         let sched_setaffinity = set_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
         var cur: List<u64> = [0u64; 16]
         if sched_getaffinity(0, 128usize, cur.as_mut_ptr().cast<u8>()) != 0 {
-            libc.close()
             return
         }
         var target: List<u64> = [0u64; 16]
@@ -2274,7 +2281,6 @@ pub fn pin_coordinator_pcore() {
         if any_target and changed {
             _ = sched_setaffinity(0, 128usize, target.as_mut_ptr().cast<u8>())
         }
-        libc.close()
     }
 }
 
