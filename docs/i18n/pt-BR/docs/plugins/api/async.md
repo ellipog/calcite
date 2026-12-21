@@ -11,7 +11,7 @@ E/S fora do tick. As conclusões entram no tick como entradas registradas, entã
 
 ## async_http
 
-Inicia uma solicitação HTTP ou HTTPS fora do tick. No escopo net, somente o callback de login do provedor de autenticação e chamadas `frame` de login de um plugin tradutor (exceto `closed`) podem iniciá-la.
+Inicia uma solicitação HTTP ou HTTPS fora do tick. No escopo net, somente o callback de login do provedor de autenticação e chamadas `frame` de login de um plugin tradutor (exceto `closed` e `accepted`) podem iniciá-la.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultado: [`handle:async_op`](README.md#handles). A operação.
 
 ## async_sql
 
-Executa uma instrução no banco SQLite do plugin fora do tick. No escopo net, somente o callback de login do provedor de autenticação e chamadas `frame` de login de um plugin tradutor (exceto `closed`) podem iniciá-la.
+Executa uma instrução no banco SQLite do plugin fora do tick. No escopo net, somente o callback de login do provedor de autenticação e chamadas `frame` de login de um plugin tradutor (exceto `closed` e `accepted`) podem iniciá-la.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

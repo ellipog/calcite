@@ -178,7 +178,8 @@ pub enum LightAsk {
     ForwardChunks(List<i64>)
     /// The chunk at `k` came, for its holder: what it is, and the light it was saved with, a
     /// layer a section from the one below the world, the sky's and the blocks', `none` where
-    /// none was, and whether it was saved lit.
+    /// none was, and whether it was saved lit. Light handed over from another light engine,
+    /// `Export`'s, has no bytes for a layer that's empty (CAL-2583).
     Came { k: i64, body: LightBody, sky: List<List<u8>?>, block: List<List<u8>?>, lighted: bool }
     /// A 1-chunk halo ghost copy of chunk `k` owned by another bulk light shard.
     GhostCame { k: i64, body: LightBody, sky: List<List<u8>?>, block: List<List<u8>?>, lighted: bool }
@@ -191,7 +192,9 @@ pub enum LightAsk {
     /// The light the chunk at `k` has, wanted to save it with, as the server stops.
     Save(i64)
     /// Exports the chunk at `k`'s current light snapshot without touching the save queue, for
-    /// lossless handoff between the single light thread and the sharded bulk light pool.
+    /// lossless handoff between the single light thread and the sharded bulk light pool: as
+    /// `Save`'s, but an empty layer comes as a layer of no bytes, so it stays empty and isn't
+    /// saved (CAL-2583).
     Export(i64)
     /// The holder at `k` came to be full, or stopped being.
     Full { k: i64, full: bool }
@@ -265,7 +268,8 @@ pub struct LightDone {
     /// For each chunk whose light was asked for to save it with, in the order they were asked,
     /// the light the engine has for it and whether it was lit (CAL-855).
     pub saves: List<SavedLight> = List<SavedLight>()
-    /// Snapshot exports returned by `LightAsk.Export`, keyed by packed chunk position.
+    /// Snapshot exports returned by `LightAsk.Export`, keyed by packed chunk position, in
+    /// `Light.handoff_data`'s form: only for another light engine to take, not to send or save.
     pub exported: List<(i64, SavedLight)> = List<(i64, SavedLight)>()
     /// The sections of initialized chunks whose light may have changed, as vanilla's light tells
     /// `onLightUpdate` (D342): each chunk, the section's place from the one below the world, and
@@ -870,7 +874,7 @@ impl LightService {
                 if self.light.has_block_checks() {
                     self.run_batch(mut done)
                 }
-                done.exported.push((k, self.saved_light(k)))
+                done.exported.push((k, self.handed_light(k)))
             },
             LightAsk.Full { k, full } => {
                 if full {
@@ -976,13 +980,27 @@ impl LightService {
     // light changed as they were lit, was saved unlit (CAL-71).
     fn saved_light(self, k: i64) -> SavedLight {
         let pos = unpacked(k)
-        let on = self.lit.contains(k) or (self.lighted.contains(k) and self.initialized.contains(k))
-        return SavedLight { light: some(self.light.light_data(pos.x, pos.z)), on: on }
+        return SavedLight { light: some(self.light.light_data(pos.x, pos.z)), on: self.saved_on(k) }
+    }
+
+    // Whether the chunk at `k`'s light is on, to save it with, as `saved_light` has it.
+    fn saved_on(self, k: i64) -> bool {
+        return self.lit.contains(k) or (self.lighted.contains(k) and self.initialized.contains(k))
+    }
+
+    // The light of the chunk at `k` to hand to another light engine, `Export`'s: `saved_light`,
+    // with each empty layer as a layer of no bytes, which the engine it's handed to keeps empty
+    // as this one does, where the 2048 bytes of 0 a packet's empty mask gives would be saved
+    // (CAL-2583).
+    fn handed_light(self, k: i64) -> SavedLight {
+        let pos = unpacked(k)
+        return SavedLight { light: some(self.light.handoff_data(pos.x, pos.z)), on: self.saved_on(k) }
     }
 
     // The chunk at `k` came: its saved light goes to the engine, as `SerializableChunkData.read`
     // queues it, a section at a time from the lowest, the chunk's kept from the first section
-    // with any, each a task toward the run, `added` (CAL-821); it's to be initialized.
+    // with any, each a task toward the run, `added` (CAL-821); it's to be initialized. A layer of
+    // no bytes, handed over empty from another light engine, goes as an empty one (CAL-2583).
     fn came(mut self, k: i64, body: own LightBody, sky: own List<List<u8>?>, block: own List<List<u8>?>, lighted: bool, ghost: bool, done: mut LightDone) {
         let pos = unpacked(k)
         var skies = sky
@@ -999,11 +1017,11 @@ impl LightService {
             }
             let y = self.min_section - 1 + i32.wrap(i)
             if let b = blocks[i].take() {
-                self.light.queue_section_data(false, pos.x, y, pos.z, some(Layer.of(b)))
+                self.light.queue_section_data(false, pos.x, y, pos.z, some(Layer.handed(b)))
                 self.added(mut done)
             }
             if let l = skies[i].take() {
-                self.light.queue_section_data(true, pos.x, y, pos.z, some(Layer.of(l)))
+                self.light.queue_section_data(true, pos.x, y, pos.z, some(Layer.handed(l)))
                 self.added(mut done)
             }
         }

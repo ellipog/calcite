@@ -64,7 +64,8 @@ import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack
 import storage.section_delta.{SectionState, read_section_state}
 import storage.store.{RecordKind, RecordStore, StoreId, take_late}
 import world.biome_palette.{BiomeContainer}
-import world.block_entity_updates.{pos_from_tag}
+import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
+import world.vibrations.{Carried as VibCarried}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
 import world.light.{LightStates, SkySources}
@@ -892,6 +893,14 @@ pub fn lit_as_saved(loaded: own Loaded, mobs: bool, legacy: bool) -> Loaded {
 /// A chunk the server holds whole, as it's saved: the chunk, and the rest of what it saves
 /// (D258, D288), with the game time it's saved at, `LastUpdate`, its inhabited time (CAL-145),
 /// and whether its mobs are still to spawn, so it's saved before `minecraft:spawn` (CAL-161).
+/// Deferred vibration overlay carried on `Whole` so snapshot serialization happens off the main
+/// tick thread without copying or invalidating `columns.shared_block_entities`.
+pub struct VibrationPatch {
+    pub pos: BlockPos
+    pub listener: VibCarried? = none
+    pub last_freq: i32 = -1
+}
+
 pub struct Whole {
     pub chunk: Shared<Chunk>
     pub rest: PackedRest
@@ -908,12 +917,108 @@ pub struct Whole {
     pub part_way: Shared<ChunkData>? = none
     /// Whether this whole chunk is held at `minecraft:initialize_light` (lazy `part_way`).
     pub init_only: bool = false
+    /// Optional shared base block-entity map and lightweight per-tick patches materialized on the
+    /// saver/journal worker threads instead of blocking the main tick thread.
+    pub be_base: Shared<OpenHashMap<BlockPos, Tag>>? = none
+    pub be_vib_patches: List<VibrationPatch> = List<VibrationPatch>()
+    pub be_hopper_cd: List<(BlockPos, i32)> = List<(BlockPos, i32)>()
+    pub be_order: List<BlockPos>? = none
+}
+
+fn apply_whole_be_patches(pos: BlockPos, raw: Tag, vib_map: OpenHashMap<BlockPos, VibrationPatch>, cd_map: OpenHashMap<BlockPos, i32>) -> Tag? {
+    let Tag.Compound(found) = raw else return none
+    var tags = found.copy()
+    if not vib_map.is_empty() {
+        if let vp = vib_map.find(pos) {
+            if let l = vp.listener {
+                tags.insert(String("listener"), l.to_tag())
+            }
+            if vp.last_freq >= 0 {
+                tags.insert(String("last_vibration_frequency"), Tag.Int(vp.last_freq))
+            }
+        }
+    }
+    if not cd_map.is_empty() {
+        if let cd = cd_map.get(pos) {
+            tags.insert(String("TransferCooldown"), Tag.Int(cd))
+        }
+    }
+    tags.insert(String("keepPacked"), Tag.Byte(0))
+    return some(Tag.Compound(tags))
 }
 
 impl Whole {
+    fn resolved_block_entities(self) -> List<Tag> {
+        let base = self.be_base else return List<Tag>()
+        if self.be_vib_patches.is_empty() and self.be_hopper_cd.is_empty() {
+            if let o = self.be_order {
+                return saved_block_entities_in(base.value, o.copy())
+            }
+            return saved_block_entities(base.value)
+        }
+        var vib_map = OpenHashMap<BlockPos, VibrationPatch>()
+        for vp in self.be_vib_patches {
+            vib_map.insert(vp.pos, vp.copy())
+        }
+        var cd_map = OpenHashMap<BlockPos, i32>()
+        for (pos, cd) in self.be_hopper_cd {
+            cd_map.insert(pos, cd)
+        }
+        var out = List<Tag>()
+        out.reserve(base.value.len())
+        if let o = self.be_order {
+            var seen_pos = JavaHashSet<BlockPos>()
+            for pos in o {
+                if seen_pos.contains(pos) or not base.value.contains(pos) {
+                    continue
+                }
+                seen_pos.insert(pos)
+                if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                    out.push(tag)
+                }
+            }
+            var rest_pos = OpenHashMap<BlockPos, bool>()
+            for (pos, _) in base.value {
+                if not seen_pos.contains(pos) {
+                    rest_pos.insert(pos, true)
+                }
+            }
+            var places = JavaHashMap<BlockPos, bool>()
+            for (pos, _) in rest_pos {
+                places.insert(pos, true)
+            }
+            for (pos, _) in places {
+                if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                    out.push(tag)
+                }
+            }
+            return out
+        }
+        var places = JavaHashMap<BlockPos, bool>()
+        for (pos, _) in base.value {
+            places.insert(pos, true)
+        }
+        for (pos, _) in places {
+            if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                out.push(tag)
+            }
+        }
+        return out
+    }
+
+    fn resolved_rest(self) -> PackedRest {
+        if self.be_base == none {
+            return self.rest.copy()
+        }
+        return self.rest.with_block_entities(self.resolved_block_entities())
+    }
+
     /// Its rest unpacked, with what its upgrade has still to do, to be saved.
     fn unpacked_rest(self) -> ChunkRest {
         var r = self.rest.unpack()
+        if self.be_base != none {
+            r.block_entities = self.resolved_block_entities()
+        }
         r.upgrade = self.upgrade.copy()
         return r
     }
@@ -2687,7 +2792,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                             none => none,
                         }
                         let existed = s.recent.contains(key)
-                        s.recent.insert(key, RecentFull { chunk: whole.chunk.copy(), rest: whole.rest.copy(), inhabited: whole.inhabited, light_on: whole.light_on, light: shared_light.copy() })
+                        s.recent.insert(key, RecentFull { chunk: whole.chunk.copy(), rest: whole.resolved_rest(), inhabited: whole.inhabited, light_on: whole.light_on, light: shared_light.copy() })
                         if not existed {
                             s.recent_order.push_last(key)
                             while s.recent.len() > RECENT_FULL_MAX {
@@ -5121,7 +5226,7 @@ fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
     var cache = given
     encode_test(shared.value, pos)
     let data = if whole.part_way == none and not sections {
-        saved_data_packed(shared.value, pos, whole.chunk.value, whole.rest, whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only)
+        saved_data_packed(shared.value, pos, whole.chunk.value, whole.resolved_rest(), whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only)
     } else {
         saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only)
     }
