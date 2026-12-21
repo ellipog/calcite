@@ -304,6 +304,7 @@ Flaggor som skickas till `connection_translate` vid anspråk på en anslutning f
 | `own_login` | 1 | Pluginen äger inloggningsutbytet på tråden i stället för Calcites X25519-flöde för 26.4.1. Calcite skickar vidare alla inkommande inloggningsramar till `frame`-anrop och väntar på `connection_login_complete` eller `connection_disconnect`. |
 | `connection_heap` | 2 | Bara för native Calx SDK. Kör ramanrop i en privat heap per anslutning som det gjorts anspråk på, med en gräns på 256 aktiva anslutningsheapar över hela servern. Använd `calcite.abi.connection_frame` för beständigt tillstånd. Pluginens heapgräns gäller för varje anslutning. Stängning, fel eller urladdning frigör den. Andra körmiljöer returnerar `unsupported`. |
 | `notify_accepted` | 4 | Kräver `own_login`. Begär en `accepted`-ram efter alla åtkomstkontroller och eventuell väntan på dubbel inloggning. Inget besked vid nekande. |
+| `legacy_login` | 8 | Låt Calcite autentisera översatta utgåvor från 1.8 till och med 26.3 med deras protokolls nyckelutbyte. Kan inte kombineras med `own_login`. |
 
 ### BlockCallback
 
