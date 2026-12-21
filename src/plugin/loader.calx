@@ -71,6 +71,9 @@ import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, MineRequest, MineUpdate, WorldChange}
 import plugin.restore.{RestoreRequest}
+import plugin.host.{MAX_CALL_EDITS}
+import world.edits.{EditJob}
+import world.guards.{GuardSet, Guards}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.brain.{BrainEdit, BrainTable}
@@ -3700,6 +3703,16 @@ pub struct PluginHost {
     pub ready_restores: List<(usize, u64, RestoreRequest)> = []
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
     pub restores_in_hand: usize = 0
+    // Each world's guards and who watches its changes, by plugin and world: what of it, and the
+    // first change not read yet. `protection` counts how often either changed.
+    pub guards: Map<u64, Shared<Guards>> = Map<u64, Shared<Guards>>()
+    pub watches: Map<(String, u64), (u32, i64)> = Map<(String, u64), (u32, i64)>()
+    pub protection: u64 = 0
+    pub changes_read: bool = false
+    /// The edits queued since the last tick, and those to end.
+    pub edits: List<(u64, EditJob)> = []
+    pub edits_ended: List<(u64, String, i64)> = []
+    pub edit_serial: i64 = 1
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
@@ -5619,6 +5632,15 @@ impl PluginHost {
             let room = if waiting < 256 { 256usize - waiting } else { 0usize }
             self.bindings.restoring = some((id.copy(), room))
         }
+        self.bindings.edit_serial = 0
+        if self.plugins[i].granted & (1u64 << CAP_WORLD_WRITE) != 0 and (scope == SCOPE_REGION or scope == SCOPE_GLOBAL) and kind != CALL_KIND_PROVIDER {
+            self.bindings.edit_serial = self.edit_serial
+            self.edit_serial += i64.wrap(MAX_CALL_EDITS)
+        }
+        self.bindings.watching = []
+        if not self.watches.is_empty() {
+            for (key, _) in self.watches { if key.0 == id { self.bindings.watching.push(key.1) } }
+        }
         // A service or permission provider called by the owner cannot act on its views.
         if scope == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
             (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)) and
@@ -5678,6 +5700,7 @@ impl PluginHost {
                 if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
                 self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
             }
+            self.keep_protection(id, out.effects)
             for request in out.effects.restores {
                 self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
             }
@@ -5720,7 +5743,11 @@ impl PluginHost {
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
-        if not out.effects.blocks.is_empty() { self.block_writes.extend(out.effects.blocks) }
+        for placed in out.effects.blocks {
+            var owned = placed.copy()
+            owned.plugin = id.copy()
+            self.block_writes.push(owned)
+        }
         if out.fault == none and out.status != none and out.code() >= 0 and not out.effects.terrain_requests.is_empty() {
             self.terrain_requests.extend(out.effects.terrain_requests)
             self.terrain_held_cache = none
@@ -5914,6 +5941,8 @@ impl PluginHost {
         self.plugins[i].enabled = false
         let epoch = self.plugins[i].reload_epoch
         self.discard_mining(i, epoch)
+        let gone = self.plugins[i].manifest.id.copy()
+        self.stop_watching(gone)
         _ = self.update_batch(i, 0, MineUpdate.Clear)
         self.brew_policy_epoch += 1
         // Its lanes' heaps and stores go with it (CAL-1801).
@@ -6384,6 +6413,68 @@ impl PluginHost {
         if out.fault != none or out.status == none { return none }
         let data = self.output(usize(owner))
         return some(if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default })
+    }
+
+    // What a call that succeeded changed of its plugin's guards, watches and edits.
+    fn keep_protection(mut self, id: String, effects: Effects) {
+        for (world, kinds) in effects.watches {
+            if kinds == 0 {
+                _ = self.watches.remove((id.copy(), world))
+            } else {
+                let read = if let kept = self.watches.find((id.copy(), world)) { kept.1 } else { 0i64 }
+                self.watches.insert((id.copy(), world), (kinds, read))
+            }
+            self.protection += 1
+        }
+        for (world, from) in effects.changes_read {
+            if let kept = mut self.watches.find((id.copy(), world)) {
+                if from > kept.1 {
+                    kept.1 = from
+                    self.changes_read = true
+                }
+            }
+        }
+        for (world, boxes) in effects.guards { self.guard(id, world, boxes) }
+        for (world, job) in effects.edits { self.edits.push((world, job.copy())) }
+        for (world, edit) in effects.edits_ended { self.edits_ended.push((world, id.copy(), edit)) }
+    }
+
+    fn guard(mut self, id: String, world: u64, boxes: GuardSet) {
+        var all = if let held = self.guards.find(world) { held.value.copy() } else { Guards() }
+        all.set(id.copy(), boxes.copy())
+        if all.is_empty() { _ = self.guards.remove(world) } else { self.guards.insert(world, Shared(all)) }
+        self.protection += 1
+    }
+
+    // Stops keeping changes for the plugin `id`, disabled by a fault or its budget. It still
+    // guards, or a crash would open every region it kept. A reload lets go of neither.
+    fn stop_watching(mut self, id: String) {
+        var watched = List<u64>()
+        for (key, _) in self.watches { if key.0 == id { watched.push(key.1) } }
+        for world in watched { _ = self.watches.remove((id.copy(), world)) }
+        if not watched.is_empty() { self.protection += 1 }
+    }
+
+    /// Takes over what `old`'s plugins that are loaded here too guard and watch.
+    pub fn adopt_protection(mut self, old: PluginHost) {
+        self.protection = old.protection + 1
+        self.edit_serial = old.edit_serial
+        for p in self.plugins {
+            let id = p.manifest.id.copy()
+            if not p.enabled { continue }
+            for (key, watch) in old.watches {
+                if key.0 == id and not self.watches.contains(key) { self.watches.insert(key.copy(), watch) }
+            }
+        }
+        var kept = List<(String, u64, GuardSet)>()
+        for p in self.plugins {
+            let id = p.manifest.id.copy()
+            for (world, held) in old.guards {
+                let ours = if let own_boxes = self.guards.find(world) { own_boxes.value.owned(id) } else { false }
+                if held.value.owned(id) and not ours { kept.push((id.copy(), world, held.value.set_of(id))) }
+            }
+        }
+        for (id, world, boxes) in kept { self.guard(id, world, boxes) }
     }
 
     // Remove only the retiring instance. Failed reloads leave its queue untouched.

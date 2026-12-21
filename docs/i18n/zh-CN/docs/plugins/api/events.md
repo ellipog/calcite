@@ -478,6 +478,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `power` | `f32` | 是 | 爆炸威力。 |
 | `blocks` | `list:block_pos` | 是 | 爆炸破坏的方块。 |
 | `entities` | [`list:handle:entity`](README.md#handles) | 否 | 爆炸波及的实体。 |
+| `cause` | `i32` | 否 | 爆炸的种类，使用 `world_guards_set` 的原因编号：4 为 TNT，5 为苦力怕，6 为火球，7 为凋灵，8 为其他。1.8 起的宿主会发送。 可选。 |
+| `source` | `str` | 否 | 爆炸实体的类型，例如 `minecraft:tnt`；没有实体时为空，例如床。1.8 起的宿主会发送。 可选。 |
+| `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。1.8 起的宿主会发送。 可选。 |
 
 ## entity_target
 
@@ -1098,3 +1101,16 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `before` | `nbt` | 否 | 按槽位记录的上一套装备。全新快照中为空复合标签。 |
 | `after` | `nbt` | 否 | 使用以下槽位名记录当前物品堆（mainhand, offhand, feet, legs, chest, head, body, saddle）。 |
 | `unavailable` | `bool` | 否 | 当前装备超出事件容量时为 true，两个复合标签都为空。请丢弃之前的加成并等待全新快照。 可选。 |
+
+## player_attack_entity
+
+玩家即将亲手攻击触及范围内的实体：生物、其他玩家、物品展示框、画、盔甲架、载具或其他可被攻击的实体。横扫和突刺会对命中的每个实体各询问一次。取消后实体保持原样，不受伤害、击退或点燃。弹射物不会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |

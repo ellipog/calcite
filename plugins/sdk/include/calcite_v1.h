@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 7u
-#define CALCITE_V1_ABI_VERSION 0x10007u
-#define CALCITE_V1_FN_COUNT 249u
+#define CALCITE_V1_ABI_MINOR 8u
+#define CALCITE_V1_ABI_VERSION 0x10008u
+#define CALCITE_V1_FN_COUNT 256u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -487,6 +487,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_EFFECT_REMOVED 70u
 #define CALCITE_V1_EVENT_PLAYER_ITEM_WEAR 71u
 #define CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED 72u
+#define CALCITE_V1_EVENT_PLAYER_ATTACK_ENTITY 73u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1414,6 +1415,13 @@ typedef struct CalciteHostV1 {
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*storage_current_handle)(void* host, uint64_t ctx, uint64_t* out);
+    int32_t (*world_changes_watch)(void* host, uint64_t ctx, uint64_t world, uint32_t kinds);
+    int32_t (*world_changes_read)(void* host, uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_guards_set)(void* host, uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
+    int32_t (*world_edit)(void* host, uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
+    int32_t (*world_edit_read)(void* host, uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_edit_end)(void* host, uint64_t ctx, uint64_t world, int64_t edit);
+    int32_t (*world_copy)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2487,6 +2495,76 @@ CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipmen
  * can use it instead of keeping the handle between calls. (ID 248)
  */
 CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+/* Sets what this plugin watches of a world's changes. While any plugin watches, the server keeps
+ * every change of a block, and where asked of what containers and other block entities hold and of
+ * what becomes of each dropped item, whatever made it, in the order it happened. It starts with
+ * the next tick, replaces what the plugin watched there before, goes on through a reload, and ends
+ * when the plugin unloads or is disabled. Read the changes with `world_changes_read`. (ID 249)
+ */
+CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
+/* Reads a page of the changes kept for a watched world, oldest first, without using them up for
+ * another plugin. Asking for changes from a number on says this plugin is done with those before
+ * it, which the server forgets once every plugin watching the world is. It keeps at most 262,144
+ * changes or 32 MiB of data and drops the oldest past that, which the page counts as missed.
+ * Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
+ * can't read the world. (ID 250)
+ */
+CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+/* Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
+ * itself, without calling the plugin, on every thread that ticks the world, and goes on doing so
+ * if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until
+ * they're replaced or the plugin unloads; a reload keeps them. Among a plugin's boxes the highest
+ * priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can
+ * allow what another's refuses. The causes a box may name are 4 TNT, 5 creepers, 6 fireballs, 7
+ * the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting
+ * fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17
+ * falling blocks, 18 dispensers, 20 mobs, 21 growth, 22 grass, mushrooms and sculk spreading, 23
+ * leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26
+ * farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player
+ * hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34
+ * a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end
+ * crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which
+ * a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37
+ * placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening
+ * what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting
+ * animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, and 44 pressure plates
+ * and tripwires. An explosion a box refuses also leaves the item frames, paintings, stands,
+ * vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other cause.
+ * (ID 251)
+ */
+CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
+/* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
+ * the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks
+ * it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing,
+ * whatever they hold. A block that isn't the expected one is left as it is and counted as a
+ * conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes
+ * show the plugin and `actor` as their cause. An edit still running when the server stops isn't
+ * finished later. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held
+ * in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside
+ * the world. (ID 252)
+ */
+CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
+/* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
+ * last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
+ * to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
+ * kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued. (ID
+ * 253)
+ */
+CALCITE_V1_IMPORT("world_edit_read") int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+/* Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
+ * what it did, or forgets one that has ended. (ID 254)
+ */
+CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
+/* Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next
+ * tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them,
+ * one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the
+ * first copied first, and forget it with `world_edit_end`. What changes behind it while it runs
+ * isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
+ * hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
+ * than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
+ * or outside the world. (ID 255)
+ */
+CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

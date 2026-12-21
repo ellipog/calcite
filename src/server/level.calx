@@ -101,6 +101,10 @@ import world.level_queue.{LevelQueue, QueueEntry}
 import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
 import server.ray_work.{ColumnNow, ColumnWords}
 import world.anti_xray.{AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
+import world.change_log.{CHANGE_BLOCK, CHANGE_ITEM_GONE, Change, ChangeCause, ChangeLog, ItemNote, data_changes}
+import world.edits.{Edits}
+import world.guards.{GuardBox, GuardSet, Guards}
+import world.world_causes.{CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
@@ -160,7 +164,7 @@ import world.random_sequences.{SequenceRandom}
 import world.containers.{Opening, Part, chest_connected_pos, chest_parts, items_at, shulker_event, slots_of, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, waxed_state, weathers}
-import world.block_updates.{after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, falling_free, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
+import world.block_updates.{tick_cause, after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, falling_free, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
 import world.pistons.{PistonPlan, moving_pieces, piston_whole, tick_moving, trigger_event}
 import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
 import world.speleothem.{DripShapes}
@@ -208,7 +212,7 @@ import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, light_value as 
 import worldgen.pieces.{LateStarts, StartPatch}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
 import worldgen.shapes.{Shape, edge_faces, is_in_playlist_mode, update_from_neighbours, update_shape}
-import worldgen.survive.{Env, can_survive, collision_full_at}
+import worldgen.survive.{Env, can_survive, collision_full_at, facing_of}
 import worldgen.temperature.{Temperatures}
 import worldgen.template.{Bounds, EntityInfo, Template, TemplateAsk, empty_template, template_file_parts, template_from, template_of, tree_report}
 import worldgen.terrain.{Filled}
@@ -2547,6 +2551,22 @@ fn weather_loan_looks_up_blocks_again_each_wave() {
 }
 
 @test
+fn weather_loan_keeps_the_guards_as_they_are_each_wave() {
+    var level = Level.new(0, 0)
+    var worker = Level.new(0, 0)
+    var guards = Guards()
+    guards.set(String("wards"), GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 7, max_y: 7, max_z: 7, priority: 0, deny: cause_bit(CAUSE_SPREAD), allow: 0, outside: 0 }] })
+    level.set_guards(some(Shared(guards)))
+    level.start_weather_loan(mut worker, Shared(Owners.whole(1)), TerrainLoan.new(0, 1), TapedRandom.new(0))
+    let was = worker.begin_cause(ChangeCause { kind: CAUSE_SPREAD, from: some((9, 1, 1)) })
+    assert(worker.write_refused(7, 1, 1) and not worker.write_refused(8, 1, 1))
+    worker.end_cause(was)
+    level.set_guards(none)
+    level.start_weather_loan(mut worker, Shared(Owners.whole(1)), TerrainLoan.new(0, 1), TapedRandom.new(0))
+    assert(not worker.causing)
+}
+
+@test
 fn undone_weather_chunk_takes_back_its_idle_hits() {
     var worker = Level.new(0, 0)
     worker.weather_idle_hits = 2
@@ -4130,6 +4150,8 @@ pub struct Level {
     // How much of `events` each of `dropped` came after, which the network sends before it
     // (CAL-167).
     dropped_heard: List<usize> = List<usize>()
+    // What was behind what waits in `dropped`, each up to an index there, while items are watched.
+    drop_causes: List<(usize, ChangeCause)> = List<(usize, ChangeCause)>()
     // What a block's shape and its survival read, the block facts and the dimension's light,
     // once the network has them, shared, so each block set and update reads them where they are
     // and doesn't copy them (D336); the updates waiting, as `CollectingNeighborUpdater` keeps them,
@@ -4446,6 +4468,28 @@ pub struct Level {
     /// mob's turn has, panics, rather than answering vanilla and counting it. Tests set it; it's
     /// no setting of the server's.
     pub strict_rules: bool = false
+    /// What changed in it, kept while plugins watch, and what it's changing for now.
+    pub changes: ChangeLog = ChangeLog()
+    /// The changes plugins refuse here, which a worker's view shares; none without any.
+    pub guards: Shared<Guards>? = none
+    /// Which of the plugins' guards and watches these are, as the host counts them.
+    pub protected_as: u64 = 0
+    /// The edits plugins queued.
+    pub edits: Edits = Edits()
+    // Whether causes are kept track of, for either.
+    pub causing: bool = false
+    // The block entities changing now, by their packed places, each as it was, in the order they
+    // began to change.
+    data_was: Map<i64, DataWas> = Map<i64, DataWas>()
+    data_order: List<i64> = List<i64>()
+}
+
+// A block entity as it was before `cause` changed it.
+struct DataWas {
+    cause: ChangeCause
+    tick: i64
+    state: u32
+    was: Tag?
 }
 
 /// How many ticks a level may go without a ticket that keeps it ticking before its fight,
@@ -4664,6 +4708,7 @@ impl Level {
         // The claims, never their caller: an op of a claimed block stops the run, `dry_ruled`
         // (CAL-2203). The facts above have the claimed blocks hooked.
         v.set_rule_claims(self.rule_claims.copy())
+        v.set_guards(self.guards.copy())
         v.void_air_state = self.void_air_state
         v.place = self.place.copy()
         v.game_time = self.game_time
@@ -5063,6 +5108,7 @@ impl Level {
         worker.set_random(random)
         worker.terrain_trial_failed = false
         worker.terrain_trial = some((owners, loan))
+        worker.set_guards(self.guards.copy())
         // Plugins can change a block's callbacks between waves.
         worker.weather_hit_blocks.clear()
     }
@@ -5214,7 +5260,21 @@ impl Level {
 
     pub fn publish_terrain_change(mut self, edit: BlockChange) {
         let p = edit.pos
+        if not self.causing {
+            _ = self.set_block_limited(p.x, p.y, p.z, edit.state, edit.flags, edit.limit)
+            return
+        }
+        // A worker stages only grass and mycelium, spreading or dying to dirt, and its view asked
+        // the guards as it did.
+        var kind = CAUSE_SPREAD
+        if let env = self.env {
+            if env.value.facts.block(edit.state) == env.value.facts.ids.dirt { kind = CAUSE_DECAY }
+        }
+        let was = self.begin_cause(ChangeCause { kind: kind })
+        let guards = self.guards.take()
         _ = self.set_block_limited(p.x, p.y, p.z, edit.state, edit.flags, edit.limit)
+        self.guards = guards
+        self.end_cause(was)
     }
 
     fn stage_weather_change(mut self, pos: BlockPos, state: u32, flags: i32, limit: i32) -> bool {
@@ -6347,6 +6407,7 @@ impl Level {
             if let _ = v.value.rule_calls { panic("a worker's view of a level has a block_rules caller") }
         }
         v.value.strict_rules = self.strict_rules
+        v.value.set_guards(self.guards.copy())
         // A command between waves can move the border without editing terrain.
         v.value.place.border_min_x = self.place.border_min_x
         v.value.place.border_min_z = self.place.border_min_z
@@ -6408,6 +6469,172 @@ impl Level {
         }
         self.rule_claims = rules
         self.neighbour_hooks = self.rule_claims.on or self.physics_events
+    }
+
+    /// Puts `guards` in place of the level's own, none for none.
+    pub fn set_guards(mut self, guards: own Shared<Guards>?) {
+        self.guards = guards
+        self.causing = self.changes.on or self.guards != none
+    }
+
+    /// Starts or stops keeping what changes.
+    pub fn watch_changes(mut self, on: bool, data: bool, items: bool) {
+        self.settle_changes()
+        self.changes.watch(on)
+        self.changes.items = on and items
+        self.changes.data = on and data
+        self.causing = self.changes.on or self.guards != none
+    }
+
+    /// Lays what follows to `cause`. Gives back the one before, for `end_cause`; none where nobody
+    /// asks after causes.
+    pub fn begin_cause(mut self, cause: own ChangeCause) -> ChangeCause? {
+        if not self.causing { return none }
+        if self.changes.items { self.lay_drops() }
+        let was = self.changes.cause.copy()
+        self.changes.cause = cause
+        return some(was)
+    }
+
+    pub fn end_cause(mut self, was: own ChangeCause?) {
+        if let cause = was {
+            if self.changes.items { self.lay_drops() }
+            self.changes.cause = cause
+        }
+    }
+
+    // Lays what was dropped since the last cause to the one of now.
+    fn lay_drops(mut self) {
+        let end = self.dropped.len()
+        while not self.drop_causes.is_empty() and self.drop_causes[self.drop_causes.len() - 1].0 > end { _ = self.drop_causes.pop() }
+        let from = if self.drop_causes.is_empty() { 0usize } else { self.drop_causes[self.drop_causes.len() - 1].0 }
+        if end > from { self.drop_causes.push((end, self.changes.cause.copy())) }
+    }
+
+    /// What was behind each of what waits in `dropped`, for `drop_cause`; empty where nobody
+    /// watches items.
+    pub fn take_drop_causes(mut self) -> List<(usize, ChangeCause)> {
+        if not self.changes.items { return [] }
+        self.lay_drops()
+        let out = self.drop_causes.copy()
+        self.drop_causes.clear()
+        return out
+    }
+
+    /// Lays what follows to what dropped the `index`th.
+    pub fn drop_cause(mut self, causes: List<(usize, ChangeCause)>, index: usize) {
+        for (end, cause) in causes {
+            if index >= end { continue }
+            if not cause.same(self.changes.cause) { self.changes.cause = cause.copy() }
+            return
+        }
+    }
+
+    /// Records what happened to item entities, one lost with no cause of its own laid to what the
+    /// level is doing.
+    pub fn note_items(mut self, notes: List<ItemNote>) {
+        for n in notes {
+            var note = n.copy()
+            if note.what == CHANGE_ITEM_GONE and note.cause.kind == CAUSE_OTHER { note.cause = self.changes.cause.copy() }
+            self.changes.record_item(note, self.game_time)
+        }
+    }
+
+    /// Whether a guard refuses `cause` changing the block at `x`, `y`, `z`, coming from `from`.
+    pub fn guarded(self, cause: i32, x: i32, y: i32, z: i32, from: (i32, i32, i32)?) -> bool {
+        let guards = self.guards else return false
+        return guards.value.refuse(cause, x, y, z, from)
+    }
+
+    /// The message for the player `who`, empty for none, where a guard refuses them the act `act`
+    /// on the block at `x`, `y`, `z`.
+    pub fn refuse_player(self, act: i32, x: i32, y: i32, z: i32, who: (i64, i64)?) -> String? {
+        let guards = self.guards else return none
+        return guards.value.refuse_player(act, x, y, z, who)
+    }
+
+    /// Whether no guard here refuses `cause` anywhere.
+    pub fn guards_idle(self, cause: i32) -> bool {
+        let guards = self.guards else return true
+        return guards.value.idle(cause)
+    }
+
+    // `guarded` of what the level is doing now. A block's tick changing its own block was let
+    // through before it ran, but what spreads and finds it can't live there dies.
+    fn write_refused(self, x: i32, y: i32, z: i32) -> bool {
+        if self.guards == none { return false }
+        let kind = self.changes.cause.kind
+        if not refused_on_write(kind) { return false }
+        let from = self.changes.cause.from
+        // A bolt or a mob over the block isn't the block's own tick.
+        if from == some((x, y, z)) and kind != CAUSE_LIGHTNING and kind != CAUSE_MOB {
+            // Lava turning to stone asks as it turns, not as its tick starts.
+            if kind == CAUSE_FLUID_FORM { return self.guarded(kind, x, y, z, from) }
+            return kind == CAUSE_SPREAD and self.guarded(CAUSE_DECAY, x, y, z, from)
+        }
+        return self.guarded(kind, x, y, z, from)
+    }
+
+    // Whether the tick of a block at `x`, `y`, `z` for `cause` isn't to run at all: one that would
+    // change the block itself, with what it drops.
+    fn tick_refused(self, cause: i32, x: i32, y: i32, z: i32) -> bool {
+        if self.guards == none { return false }
+        if cause != CAUSE_GROWTH and cause != CAUSE_DECAY and cause != CAUSE_MELT and cause != CAUSE_SOIL and cause != CAUSE_WEATHERING and cause != CAUSE_FALLING { return false }
+        return self.guarded(cause, x, y, z, some((x, y, z)))
+    }
+
+    // Whether a dispenser's guarded from the block in front of it.
+    fn dispense_refused(self, e: Env, x: i32, y: i32, z: i32) -> bool {
+        if self.guards == none { return false }
+        let state = self.read_block(x, y, z) else return false
+        let ok(d) = facing_of(e.facts, state) else return false
+        return self.guarded(CAUSE_DISPENSER, x + step_x(d), y + step_y(d), z + step_z(d), some((x, y, z)))
+    }
+
+    // Keeps the block entity at the packed place `p` as it is, about to change, once for each
+    // cause that changes it.
+    fn note_data(mut self, p: i64) {
+        if let kept = self.data_was.find(p) {
+            if kept.cause.same(self.changes.cause) { return }
+        }
+        self.settle_data(p)
+        let at = BlockPos.unpack(p)
+        let state = self.state_here(at.x, at.y, at.z) else return
+        self.data_was.insert(p, DataWas { cause: self.changes.cause.copy(), tick: self.game_time, state: state, was: self.saved_block_entity(at.x, at.y, at.z) })
+        self.data_order.push(p)
+    }
+
+    // Records what changed of the block entity kept at `p`.
+    fn settle_data(mut self, p: i64) {
+        let kept = self.data_was.remove(p) else return
+        let at = BlockPos.unpack(p)
+        if not self.columns.slots.contains(at.chunk().pack()) { return }
+        for (what, slot, before, after) in data_changes(kept.was, self.saved_block_entity(at.x, at.y, at.z)) {
+            self.changes.record_as(Change { what: what, slot: slot, tick: kept.tick, x: at.x, y: at.y, z: at.z, old: kept.state, new: kept.state, before: before.copy(), after: after.copy() }, kept.cause)
+        }
+    }
+
+    /// Records what block entities changed so far, before their changes are read and as each tick
+    /// ends.
+    pub fn settle_changes(mut self) {
+        if self.data_order.is_empty() { return }
+        let order = self.data_order.copy()
+        self.data_order.clear()
+        for p in order { self.settle_data(p) }
+    }
+
+    // Keeps the block written at `x`, `y`, `z`, after what its block entity changed before.
+    fn note_block_change(mut self, x: i32, y: i32, z: i32, old: u32, new: u32) {
+        if not self.data_was.is_empty() { self.settle_data(BlockPos { x: x, y: y, z: z }.pack()) }
+        let made = Change { what: CHANGE_BLOCK, tick: self.game_time, x: x, y: y, z: z, old: old, new: new }
+        // What spreads and changes its own block died there, as the guards have it.
+        if self.changes.cause.kind == CAUSE_SPREAD and self.changes.cause.from == some((x, y, z)) {
+            var cause = self.changes.cause.copy()
+            cause.kind = CAUSE_DECAY
+            self.changes.record_as(made, cause)
+            return
+        }
+        self.changes.record(made)
     }
 
     pub fn set_physics_events(mut self, listening: bool) {
@@ -11558,7 +11785,14 @@ impl Level {
         return true
     }
 
+    // Whether the block's own tick ran, which a plugin's rule or a guard may keep from it.
     fn random_tick_hit_body(mut self, ticks: RandomTicks, env: Env, state: u32, flags: u32, x: i32, y: i32, z: i32) -> bool {
+        var was: ChangeCause? = none
+        if self.causing {
+            let cause = ticks.cause_of(env.facts.block(state))
+            if self.tick_refused(cause, x, y, z) { return false }
+            was = self.begin_cause(ChangeCause { kind: cause, from: some((x, y, z)) })
+        }
         var vanilla_block = true
         if self.rule_claims.on and flags & RANDOMLY_TICKING != 0 {
             let block = env.facts.block(state)
@@ -11578,6 +11812,7 @@ impl Level {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
+        self.end_cause(was)
         return vanilla_block
     }
 
@@ -11597,10 +11832,12 @@ impl Level {
         let some_climate = self.climate.copy()
         let climate = some_climate else return
         let max_snow = self.place.max_snow
+        let was = self.begin_cause(ChangeCause { kind: CAUSE_FREEZE })
         match p.tick(shared.value, mut self, climate.value, max_snow, x, z) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
+        self.end_cause(was)
     }
 
     /// Precipitation in `(x, z)` of chunk `(pos, k)` using caller-hoisted `env`/`climate`.
@@ -11668,19 +11905,23 @@ impl Level {
                         return false
                     }
                     let max_snow = self.place.max_snow
+                    let was = self.begin_cause(ChangeCause { kind: CAUSE_FREEZE })
                     match p.tick_at_surface(shared.value, mut self, clim.value, max_snow, x, z, top, biome) {
                         ok => {},
                         err(thrown) => self.report(thrown.message),
                     }
+                    self.end_cause(was)
                     return self.has_drops() or self.has_events()
                 }
             }
         }
         let max_snow = self.place.max_snow
+        let was = self.begin_cause(ChangeCause { kind: CAUSE_FREEZE })
         match p.tick(shared.value, mut self, clim.value, max_snow, x, z) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
+        self.end_cause(was)
         return self.has_drops() or self.has_events()
     }
 
@@ -12587,7 +12828,7 @@ impl Level {
     /// without per-tick `Shared<Env>` refcount bumps, `push_context_values` list allocations, or
     /// `Network` round-trips; falls back to `step_block_tick` for any other tick or stop condition.
     pub fn step_block_ticks_batch(mut self, can_defer: bool) -> (bool, TickStop?) {
-        if not can_defer or not self.quarantined.is_empty() or self.has_events() or self.queue.waiting() or self.has_finders_ahead() or not self.carts_unpacked.is_empty() or self.running_at >= self.running.len() {
+        if not can_defer or self.causing or not self.quarantined.is_empty() or self.has_events() or self.queue.waiting() or self.has_finders_ahead() or not self.carts_unpacked.is_empty() or self.running_at >= self.running.len() {
             return self.step_block_tick()
         }
         let some_env = self.env.copy()
@@ -12710,6 +12951,26 @@ impl Level {
         return self.step_block_tick()
     }
 
+    // `tick_block` of `t`, its changes laid to what its block does.
+    fn tick_caused(mut self, e: Env, t: ScheduledTick) ! Thrown {
+        if not self.causing {
+            try tick_block(e, mut self, t.kind, t.x, t.y, t.z)
+            return
+        }
+        let cause = tick_cause(e.facts, t.kind)
+        if cause == CAUSE_DISPENSER and self.dispense_refused(e, t.x, t.y, t.z) { return }
+        // Trampled or covered farmland turns whatever a guard says of its drying.
+        if cause != CAUSE_SOIL and self.tick_refused(cause, t.x, t.y, t.z) { return }
+        let was = self.begin_cause(ChangeCause { kind: cause, from: some((t.x, t.y, t.z)) })
+        match tick_block(e, mut self, t.kind, t.x, t.y, t.z) {
+            ok => self.end_cause(was),
+            err(thrown) => {
+                self.end_cause(was)
+                fail thrown
+            },
+        }
+    }
+
     /// Runs the next scheduled block tick taken by `start_block_ticks` (CAL-1421): returns
     /// `(true, stop)` when a tick ran, or `(false, none)` once all taken ticks have run.
     pub fn step_block_tick(mut self) -> (bool, TickStop?) {
@@ -12730,7 +12991,7 @@ impl Level {
                 self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
                 push_context_values("block_tick", [p])
                 self.prime_read_cache(t.x, t.z)
-                match tick_block(shared.value, mut self, t.kind, t.x, t.y, t.z) {
+                match self.tick_caused(shared.value, t) {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
@@ -12782,7 +13043,7 @@ impl Level {
                 self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
                 push_context_values("block_tick", [p])
                 self.prime_read_cache(t.x, t.z)
-                match tick_block(shared.value, mut self, t.kind, t.x, t.y, t.z) {
+                match self.tick_caused(shared.value, t) {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
@@ -12848,10 +13109,16 @@ impl Level {
         }
         self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
         push_context_values("fluid_tick", [p])
+        var was: ChangeCause? = none
+        if self.causing {
+            let lava = t.kind == LAVA_FLUID
+            was = self.begin_cause(ChangeCause { kind: if lava { CAUSE_LAVA_FLOW } else { CAUSE_WATER_FLOW }, from: some((t.x, t.y, t.z)) })
+        }
         match tick_fluid_with<Level, R, ROUTED>(shared.value, mut self, mut rules, t.kind, t.x, t.y, t.z) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
+        self.end_cause(was)
         pop_context()
         return true
     }
@@ -15880,13 +16147,25 @@ impl Level {
         if f.block(state) != e.block {
             return true
         }
-        let ran = match self.trigger(shared.value, state, e, listening, cancel_piston) {
+        // A piston moves all its plan or none, so one block guarded stops it.
+        let guards = if self.guards != none and not self.guards!.value.idle(CAUSE_PISTON) { self.guards.copy() } else { none }
+        let was = self.begin_cause(ChangeCause { kind: CAUSE_PISTON, from: some((e.x, e.y, e.z)) })
+        let ran = match self.trigger(shared.value, state, e, listening or guards != none, |pos: BlockPos, extending: bool, plan: PistonPlan| {
+            var stops = false
+            if let g = guards {
+                for p in plan.affected {
+                    if g.value.refuse(CAUSE_PISTON, p.x, p.y, p.z, some((pos.x, pos.y, pos.z))) { stops = true }
+                }
+            }
+            stops or (listening and cancel_piston(pos, extending, plan))
+        }) {
             ok(r) => r,
             err(thrown) => {
                 self.report(thrown.message)
                 false
             },
         }
+        self.end_cause(was)
         if ran {
             self.events.push(Heard.Block(e))
         }
@@ -16168,6 +16447,7 @@ impl Level {
     // Like `note_pos_mutated`, but preserves any virtual hopper cooldown on `p` (used when an
     // inventory mutation on a non-empty hopper does not change its `TransferCooldown`).
     fn note_inventory_mutated_keep_cooldown(mut self, p: i64) {
+        if self.changes.data { self.note_data(p) }
         self.wake_idle_ticker(p)
         if not self.furnace_cooking_valid.is_empty() {
             _ = self.furnace_cooking_valid.remove(p)
@@ -17510,7 +17790,21 @@ impl Level {
         self.stopped_for_drops = self.dropped.len() > had
     }
 
+    // The block entities' ticks, each laid to its block, a hopper's as moving items.
     fn resume_block_entities_in(mut self) -> (i32, i32, i32)? {
+        let was = self.begin_cause(ChangeCause {})
+        let stopped = self.resume_tickers()
+        self.end_cause(was)
+        return stopped
+    }
+
+    fn cause_of_ticker(mut self, ticker: i32, at: BlockPos) {
+        let kind = if ticker == HOPPER_TICKER { CAUSE_HOPPER } else if ticker == PISTON_TICKER { CAUSE_PISTON } else if ticker == CATALYST_TICKER { CAUSE_SPREAD } else { CAUSE_OTHER }
+        if self.changes.items { self.lay_drops() }
+        self.changes.cause = ChangeCause { kind: kind, from: some((at.x, at.y, at.z)) }
+    }
+
+    fn resume_tickers(mut self) -> (i32, i32, i32)? {
         self.stopped_for_push = false
         self.stopped_for_drops = false
         self.pushes_moved()
@@ -17525,6 +17819,7 @@ impl Level {
         if let (hx, hy, hz, hstate, hejected, _) = self.hopper_resume.take() {
             let hp = BlockPos { x: hx, y: hy, z: hz }.pack()
             push_context_values("block_entity", [hp])
+            if self.causing { self.cause_of_ticker(HOPPER_TICKER, BlockPos { x: hx, y: hy, z: hz }) }
             self.ticker_framed = true
             let had = self.dropped.len()
             let hoppers = self.hoppers.take() ?? Hoppers()
@@ -17664,6 +17959,7 @@ impl Level {
                 continue
             }
             let ticker = binding.ticker
+            if self.causing { self.cause_of_ticker(ticker, t.pos) }
             let was_first = t.first
             self.tickers[cur_idx].first = false
             self.tickers[cur_idx].logged_invalid = false
@@ -18065,7 +18361,7 @@ impl Level {
             }
             self.active_tickers = kept_active
         }
-        if runs and self.columns.hopper_batch == none and self.batch_ticked == none and self.can_batch_hoppers() {
+        if runs and not self.changes.data and self.columns.hopper_batch == none and self.batch_ticked == none and self.can_batch_hoppers() {
             if let pass = self.hopper_pass(f) {
                 self.columns.hopper_batch = some(pass)
                 self.mark_terrain_global()
@@ -18308,7 +18604,7 @@ impl Level {
     }
 
     // `areEntitiesLoaded` of the chunk at `k`: always in a level whose entities don't load (D595).
-    fn entities_are_in(self, k: i64) -> bool {
+    pub fn entities_are_in(self, k: i64) -> bool {
         return not self.entities_load or self.entities_in.contains(k)
     }
 
@@ -19708,6 +20004,7 @@ impl Level {
     }
 
     pub fn tick_unload_with<F: FnMut(u64, ChunkPos)>(mut self, budget: (Instant, u64)?, listening: bool, notice: F) {
+        self.settle_changes()
         self.columns.invalidate_rtick()
         var any = false
         // None while it's not to save, as `ChunkMap.tick` skips `processUnloads` (CAL-165).
@@ -27257,6 +27554,7 @@ impl Level {
         let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         let old = set else return false
+        if self.changes.on { self.note_block_change(x, y, z, old, state) }
         _ = self.columns.occludes_masks.remove(k)
         self.block_edits += 1
         self.mark_weather_chunk(k)
@@ -32394,7 +32692,7 @@ impl NavLevel for Level {
 impl LevelWriter for Level {
     fn set_block(mut self, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
         if self.terrain_trial != none {
-            if not self.in_height(y) or not in_valid_across(x, z) { return false }
+            if not self.in_height(y) or not in_valid_across(x, z) or (self.causing and self.write_refused(x, y, z)) { return false }
             return self.stage_weather_change(BlockPos { x: x, y: y, z: z }, state, flags, UPDATE_LIMIT)
         }
         return self.set_block_limited(x, y, z, state, flags, UPDATE_LIMIT)
@@ -35689,6 +35987,16 @@ impl BlockLevel for Level {
         return self.wire_power_events
     }
 
+    fn change_refused(self, x: i32, y: i32, z: i32) -> bool {
+        return self.causing and self.write_refused(x, y, z)
+    }
+
+    fn recause(mut self, kind: i32) -> i32 {
+        let was = self.changes.cause.kind
+        if self.causing { self.changes.cause.kind = kind }
+        return was
+    }
+
     fn edit_wire_power(mut self, x: i32, y: i32, z: i32, old: i32, proposed: i32) -> i32 {
         if let calls = self.rule_calls {
             let here = unsafe { u64(addr_of(self).addr()) }
@@ -36438,6 +36746,7 @@ impl Level {
         let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         let old = set else return false
+        if self.changes.on { self.note_block_change(x, y, z, old, state) }
         if f.occludes_vibration(old) or f.occludes_vibration(state) {
             _ = self.columns.occludes_masks.remove(k)
         }
@@ -36673,7 +36982,7 @@ impl Level {
         if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
             return false
         }
-        if not in_valid_across(x, z) {
+        if not in_valid_across(x, z) or (self.causing and self.write_refused(x, y, z)) {
             return false
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
@@ -36740,6 +37049,7 @@ impl Level {
         let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         let old = set else return false
+        if self.changes.on { self.note_block_change(x, y, z, old, state) }
         let bp = BlockPos { x: x, y: y, z: z }.pack()
         var keep_idle_vibration = false
         if not self.idle_tickers.is_empty() and self.idle_tickers.contains(bp) {

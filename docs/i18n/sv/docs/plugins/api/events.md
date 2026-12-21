@@ -478,6 +478,9 @@ En explosion ska just bryta block och skada entiteter.
 | `power` | `f32` | ja | Dess styrka. |
 | `blocks` | `list:block_pos` | ja | Blocken den bryter. |
 | `entities` | [`list:handle:entity`](README.md#handles) | nej | Entiteterna den når. |
+| `cause` | `i32` | nej | Vilken sorts explosion det är, med orsaksnumren i `world_guards_set`: 4 för TNT, 5 för creeper, 6 för eldklot, 7 för wither och 8 för alla andra. Skickas av värdar från 1.8. Valfritt. |
+| `source` | `str` | nej | Typen på entiteten som exploderade, till exempel `minecraft:tnt`, eller tom utan någon, som med en säng. Skickas av värdar från 1.8. Valfritt. |
+| `actor` | `nbt` | nej | Den som utlöste den, som en compound med `uuid` i fyra heltal, när servern vet det. Skickas av värdar från 1.8. Valfritt. |
 
 ## entity_target
 
@@ -1098,3 +1101,16 @@ En spelares slutliga utrustning vid pluginbarriären. Den första observationen,
 | `before` | `nbt` | nej | Tidigare utrustning per plats, eller ett tomt compound vid en ny ögonblicksbild. |
 | `after` | `nbt` | nej | Aktuella stackar med nycklarna mainhand, offhand, feet, legs, chest, head, body och saddle. |
 | `unavailable` | `bool` | nej | Sant om den aktuella utrustningen inte får plats i en händelse. Båda compounden är tomma. Kasta tidigare bonusar och vänta på en ny ögonblicksbild. Valfritt. |
+
+## player_attack_entity
+
+En spelare är på väg att slå en entitet inom räckhåll med egen hand: en mobb, en annan spelare, en ram, en tavla, ett rustningsställ, en farkost eller något annat som kan slås. Ett svep och en stöt frågar en gång för varje entitet de träffar. Avbryts det förblir entiteten som den är, utan skada, knuff eller eld. Projektiler frågar inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |

@@ -139,6 +139,82 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
+## Protect, log and edit a world {#protect-log-and-edit}
+
+API 1.8 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+
+`set_guards` replaces the boxes this plugin guards in a world. The server applies them itself, without calling the plugin, to explosions, fire, fluids, pistons, mobs, growth and the other causes in [`world_guards_set`](api/world.md#world_guards_set). Use `deny_from_outside` to stop water or a piston at the border while leaving those inside alone. Overlapping boxes use the highest priority that mentions the cause. The boxes survive a reload and a fault that disables the plugin, so set them again only when they change. They aren't saved: set them after each start.
+
+The same boxes keep players from breaking, building, opening containers, using doors, hurting animals and the rest of the acts there, `ACT_BREAK` to `ACT_STEP`, and `all_player_acts` names the usual ones. `members` picks which of the lists given to `set_guards` is let do them, `exempt` lists players no box refuses, `message` is shown to whoever is refused, and `corners` cuts a box down to a polygon.
+
+Boxes don't cover commands, other plugins, or players going in and out or dropping and picking up items. Cancel `"command_preprocess"`, `"player_move_block"`, `"item_drop"` and `"item_pickup"` for those. A tree grown by bone meal outside a box can still reach into it unless the box refuses growth. To decide a single act yourself, cancel `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` or [`"player_attack_entity"`](events.md).
+
+`watch_changes` keeps every later change of a block in the world, and of container slots and block entity data unless `data` is false. Each change names its cause and, where the server knows them, the player or entity, the plugin and the block it came from. World generation isn't recorded. With `items`, it also keeps each dropped item's way: dropped, taken, joined to another or lost, with its UUID from `ItemIds.of`. One that goes through a portal is lost in one world and made in the other.
+
+Read pages with `read_changes` and store each before you read on from its `next`, which lets the server forget the earlier ones. If `missed` isn't 0, the plugin read too slowly and that many changes are gone.
+
+`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. An edit doesn't survive a server stop. Guards don't stop edits. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back.
+
+`copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. A plugin's copies, edits and undo rows hold at most 64 MiB in a world. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
+
+```calx
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_PVP, Edit, Guard, all_explosions, all_fire, all_fluids, all_player_acts, mask_of, read_changes, set_guards, watch_changes}
+
+@plugin(id: "keeper")
+pub struct Keeper {
+    keep: Keep
+    floor: Floor
+    recent: Recent
+}
+
+@command("keep")
+pub fn keep(ctx: RegionCtx) ! Text {
+    match protect(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn protect(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    try watch_changes(ctx, world)
+    try set_guards(ctx, world, [Guard {
+        min: BlockPos { x: -64, y: -64, z: -64 },
+        max: BlockPos { x: 63, y: 319, z: 63 },
+        deny: all_player_acts() | all_explosions() | all_fire() | mask_of([ACT_PVP]),
+        deny_from_outside: all_fluids(),
+        message: "This is spawn",
+    }])
+}
+
+@command("floor")
+pub fn floor(ctx: RegionCtx) ! Text {
+    match lay(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:stone"))
+    var edit = Edit.new()
+    edit.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 63, y: 80, z: 63 }, stone)
+    _ = try edit.queue(ctx, world, rate: 2048)
+}
+
+@command("recent")
+pub fn recent(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let page = try read_changes(ctx, world, most: 256)
+    for change in page.changes {
+        let cause = page.causes[change.cause].copy()
+        try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
 ## Chunks
 
 | Call | Does | Fails with |

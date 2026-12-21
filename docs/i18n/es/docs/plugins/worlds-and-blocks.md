@@ -139,6 +139,82 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
+## Proteger, registrar y editar un mundo {#protect-log-and-edit}
+
+La API 1.8 da llamadas propias a la protección de regiones, el registro de cambios y las ediciones grandes. `calcite.world_tools` las ofrece con tipos. Pide `action_audit` para leer los cambios y `world_write` para lo demás. Las llamadas directas son `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+
+`set_guards` sustituye las cajas que este plugin protege en un mundo. El servidor las aplica por sí mismo, sin llamar al plugin, a explosiones, fuego, fluidos, pistones, criaturas, crecimiento y las demás causas de [`world_guards_set`](api/world.md#world_guards_set). Usa `deny_from_outside` para detener el agua o un pistón en el límite sin afectar a los de dentro. Si varias cajas se solapan, vale la de mayor prioridad que mencione la causa. Las cajas sobreviven a una recarga y a un fallo que desactive el plugin, así que vuelve a fijarlas solo cuando cambien. No se guardan: fíjalas tras cada arranque.
+
+Las mismas cajas impiden a los jugadores romper, construir, abrir contenedores, usar puertas, dañar animales y las demás acciones, de `ACT_BREAK` a `ACT_STEP`; `all_player_acts` reúne las habituales. `members` elige cuál de las listas dadas a `set_guards` puede hacerlas, `exempt` enumera jugadores a los que ninguna caja rechaza, `message` se muestra a quien es rechazado y `corners` recorta la caja a un polígono.
+
+Las cajas no cubren los comandos, otros plugins, ni que los jugadores entren, salgan, suelten o recojan objetos. Para eso cancela `"command_preprocess"`, `"player_move_block"`, `"item_drop"` e `"item_pickup"`. Un árbol que crece con polvo de hueso fuera de una caja puede entrar en ella si la caja no rechaza el crecimiento. Para decidir tú una acción concreta, cancela `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` o [`"player_attack_entity"`](events.md).
+
+`watch_changes` guarda cada cambio posterior de un bloque del mundo, y de las ranuras de contenedores y los datos de entidades de bloque salvo que `data` sea false. Cada cambio indica su causa y, si el servidor los conoce, el jugador o la entidad, el plugin y el bloque de origen. La generación del mundo no se registra. Con `items` guarda también el recorrido de cada objeto suelto: soltado, recogido, unido a otro o perdido, con su UUID en `ItemIds.of`. Uno que cruza un portal se pierde en un mundo y aparece en el otro.
+
+Lee las páginas con `read_changes` y guarda cada una antes de seguir desde su `next`, que permite al servidor olvidar las anteriores. Si `missed` no es 0, el plugin leyó demasiado despacio y se perdieron esos cambios.
+
+`Edit` reúne bloques para `queue`, que los reparte entre ticks y carga los chunks necesarios. Pon cada bloque una sola vez, pues las partes de una edición grande avanzan a la par. `read_edit` da el progreso y, al final, las filas que la deshacen. `queue_rows` las aplica y respeta los bloques que hayan cambiado después. Una edición no sobrevive a la parada del servidor. Las cajas no detienen las ediciones. `set_line` y `fill` ocupan lo mismo que un bloque por cada fila hacia el este, `set_biome` pone biomas, y `add_entity` y `remove_entity` añaden y quitan entidades; todo ello vuelve al deshacer.
+
+`copy_area` copia una caja de hasta 268.435.456 bloques, cerca o lejos, con los datos de sus entidades de bloque y, si se pide, sus biomas y entidades. Lee sus filas con `read_edit` cuando termine y pega cada página con `paste` a la distancia que quieras, o pásalas por `rows_in` para girarlas o filtrarlas antes. Las copias, ediciones y filas para deshacer de un plugin ocupan como máximo 64 MiB en un mundo. Consultar las cajas cuesta mucho menos de un microsegundo por muchas que haya, observar añade algo a cada cambio de bloque, y nada se registra en un mundo que ningún plugin observa.
+
+```calx
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_PVP, Edit, Guard, all_explosions, all_fire, all_fluids, all_player_acts, mask_of, read_changes, set_guards, watch_changes}
+
+@plugin(id: "keeper")
+pub struct Keeper {
+    keep: Keep
+    floor: Floor
+    recent: Recent
+}
+
+@command("keep")
+pub fn keep(ctx: RegionCtx) ! Text {
+    match protect(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn protect(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    try watch_changes(ctx, world)
+    try set_guards(ctx, world, [Guard {
+        min: BlockPos { x: -64, y: -64, z: -64 },
+        max: BlockPos { x: 63, y: 319, z: 63 },
+        deny: all_player_acts() | all_explosions() | all_fire() | mask_of([ACT_PVP]),
+        deny_from_outside: all_fluids(),
+        message: "This is spawn",
+    }])
+}
+
+@command("floor")
+pub fn floor(ctx: RegionCtx) ! Text {
+    match lay(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:stone"))
+    var edit = Edit.new()
+    edit.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 63, y: 80, z: 63 }, stone)
+    _ = try edit.queue(ctx, world, rate: 2048)
+}
+
+@command("recent")
+pub fn recent(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let page = try read_changes(ctx, world, most: 256)
+    for change in page.changes {
+        let cause = page.causes[change.cause].copy()
+        try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
 ## Chunks {#chunks}
 
 | Llamada | Hace | Falla con |

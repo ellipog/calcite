@@ -478,6 +478,9 @@ En eksplosjon skal ødelegge blokker og skade entiteter.
 | `power` | `f32` | ja | Styrken. |
 | `blocks` | `list:block_pos` | ja | Blokkene som ødelegges. |
 | `entities` | [`list:handle:entity`](README.md#handles) | nei | Entitetene som treffes. |
+| `cause` | `i32` | nei | Hva slags eksplosjon det er, med årsaksnumrene til `world_guards_set`: 4 for TNT, 5 for creeper, 6 for ildkule, 7 for wither og 8 for alle andre. Sendes av verter fra 1.8. Valgfritt. |
+| `source` | `str` | nei | Typen til enheten som eksploderte, for eksempel `minecraft:tnt`, eller tom uten noen, som med en seng. Sendes av verter fra 1.8. Valgfritt. |
+| `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Sendes av verter fra 1.8. Valgfritt. |
 
 ## entity_target
 
@@ -1098,3 +1101,16 @@ Spillerens endelige utstyr ved synkronisering av programtillegg. Første observa
 | `before` | `nbt` | nei | Forrige utstyr per plass eller en tom sammensatt tagg ved nytt øyeblikksbilde. |
 | `after` | `nbt` | nei | Gjeldende stabler etter plass (mainhand, offhand, feet, legs, chest, head, body, saddle). |
 | `unavailable` | `bool` | nei | Sann når utstyret ikke får plass i hendelsen. Begge taggene er tomme. Forkast tidligere bonuser og vent på et nytt øyeblikksbilde. Valgfritt. |
+
+## player_attack_entity
+
+En spiller er i ferd med å slå en enhet innen rekkevidde med egen hånd: en mob, en annen spiller, en ramme, et maleri, et rustningsstativ, et fartøy eller noe annet som kan slås. Et sveip og et stikk spør én gang for hver enhet de treffer. Avbrytes det, blir enheten som den er, uten skade, tilbakeslag eller ild. Prosjektiler spør ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Enheten, som også kan være en spiller. |

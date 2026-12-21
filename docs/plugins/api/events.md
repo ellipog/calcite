@@ -465,7 +465,7 @@ A projectile hit an entity or a block. Cancelling lets it pass.
 
 ## explosion
 
-An explosion is about to break blocks and hurt entities.
+An explosion is about to break blocks and hurt entities. Cancelling stops all of it, its sound included. A handler may take blocks out of `blocks`; any it adds are ignored. Changing `power` works out the blocks again, and `blocks` is ignored then. To keep explosions off a place, `world_guards_set` does it without a call.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -478,6 +478,9 @@ An explosion is about to break blocks and hurt entities.
 | `power` | `f32` | yes | Its power. |
 | `blocks` | `list:block_pos` | yes | The blocks it breaks. |
 | `entities` | [`list:handle:entity`](README.md#handles) | no | The entities it reaches. |
+| `cause` | `i32` | no | What kind of explosion it is, as `world_guards_set` numbers causes: 4 for TNT, 5 for a creeper, 6 for a fireball, 7 for the wither and 8 for any other. Hosts from 1.8 on send it. Optional. |
+| `source` | `str` | no | The type of the entity that exploded, such as `minecraft:tnt`, or empty for none, as with a bed. Hosts from 1.8 on send it. Optional. |
+| `actor` | `nbt` | no | Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Hosts from 1.8 on send it. Optional. |
 
 ## entity_target
 
@@ -1098,3 +1101,16 @@ A player's final equipment at the plugin barrier. The first observation, respawn
 | `before` | `nbt` | no | Previous equipment by slot, or an empty compound on a fresh snapshot. |
 | `after` | `nbt` | no | Current stacks keyed by mainhand, offhand, feet, legs, chest, head, body and saddle. |
 | `unavailable` | `bool` | no | True if the current equipment cannot fit an event. Both compounds are empty. Discard prior bonuses and wait for a fresh snapshot. Optional. |
+
+## player_attack_entity
+
+A player is about to hit an entity in reach with their own hand: a mob, another player, an item frame, a painting, an armor stand, a vehicle or anything else that can be hit. A sweep and a stab ask once for each entity they meet. Cancelling leaves the entity as it is, with no damage, knockback or fire. Projectiles don't ask.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |

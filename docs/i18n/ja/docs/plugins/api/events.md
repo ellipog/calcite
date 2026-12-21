@@ -478,6 +478,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `power` | `f32` | はい | 爆発の威力。 |
 | `blocks` | `list:block_pos` | はい | 爆発で壊れるブロック。 |
 | `entities` | [`list:handle:entity`](README.md#handles) | いいえ | 爆発が届くエンティティ。 |
+| `cause` | `i32` | いいえ | 爆発の種類。`world_guards_set` の原因番号で、4 は TNT、5 はクリーパー、6 は火の玉、7 はウィザー、8 はその他です。1.8 以降のホストが送ります。 省略できます。 |
+| `source` | `str` | いいえ | 爆発したエンティティの種類（`minecraft:tnt` など）。ベッドのようにエンティティがなければ空です。1.8 以降のホストが送ります。 省略できます。 |
+| `actor` | `nbt` | いいえ | 爆発を起こした者。サーバーが把握している場合に、`uuid` を4つの整数で持つコンパウンドです。1.8 以降のホストが送ります。 省略できます。 |
 
 ## entity_target
 
@@ -1098,3 +1101,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `before` | `nbt` | いいえ | スロット別の直前の装備。新規スナップショットでは空の複合タグです。 |
 | `after` | `nbt` | いいえ | 現在のスタックを次のスロット名で格納します（mainhand, offhand, feet, legs, chest, head, body, saddle）。 |
 | `unavailable` | `bool` | いいえ | 現在の装備がイベントに収まらない場合に true になり、両方の複合タグが空になります。以前のボーナスを破棄し、新規スナップショットを待ってください。 省略できます。 |
+
+## player_attack_entity
+
+プレイヤーが、届く範囲のエンティティを自分の手で攻撃しようとしています。モブ、ほかのプレイヤー、額縁、絵画、防具立て、乗り物など、攻撃できるものすべてが対象です。範囲攻撃と突きは、当たるエンティティごとに1回ずつ発火します。キャンセルすると、ダメージもノックバックも着火もなく、エンティティはそのままです。飛び道具では発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |

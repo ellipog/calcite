@@ -31,6 +31,8 @@ module world.entities
 import world.hopper_reach.{HopperWorld, ReachedBox, ReachedItem, Shearable, Wearer}
 import math.mth.{RAD_TO_DEG, floor, round_double, table_atan2, table_cos, table_sin, wrap_degrees}
 import nbt.tag.{MAX_DEPTH, Tag}
+import world.change_log.{CHANGE_ITEM_GONE, CHANGE_ITEM_JOINED, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
+import world.world_causes.{CAUSE_DESPAWN, CAUSE_HOPPER, CAUSE_MOB, CAUSE_OTHER, CAUSE_PORTAL}
 import resources.identifier.{Identifier}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
@@ -2297,6 +2299,11 @@ pub struct Entities {
     pub debug_skip_reach: bool = false
     /// Track entity moves and hopper transfers for the next rescue batch (CAL-1040).
     pub journaling: bool = false
+    /// Whether what happens to items is to be told, and what did since it was last taken.
+    pub noting: bool = false
+    pub item_notes: List<ItemNote> = List<ItemNote>()
+    /// The item last taken by something, whose going then isn't told again.
+    pub taken_whole: i32 = -1
     journal_moved: Set<i64> = Set<i64>()
     /// The chunks whose sections are accessible, `Visibility.isAccessible`, by `ChunkPos.pack`, as
     /// the network follows them, or none where it doesn't, as a test's level, which finds all.
@@ -5540,6 +5547,7 @@ impl Entities {
     /// minecart and chest boat alive, with where it comes among them, `order_of`.
     pub fn hopper_world(self) -> HopperWorld {
         var w = HopperWorld()
+        w.noting = self.noting
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
@@ -5606,6 +5614,7 @@ impl Entities {
 
     fn hopper_world_near_per_position(self, positions: List<BlockPos>) -> HopperWorld {
         var w = HopperWorld()
+        w.noting = self.noting
         if positions.is_empty() or self.len() == 0 {
             return w
         }
@@ -5657,6 +5666,7 @@ impl Entities {
 
     fn hopper_world_near_swept(self, positions: List<BlockPos>) -> HopperWorld {
         var w = HopperWorld()
+        w.noting = self.noting
         if positions.is_empty() or self.len() == 0 {
             return w
         }
@@ -6071,6 +6081,14 @@ impl Entities {
                 continue
             }
             var it = self.lend(i.id) else continue
+            if not i.took.is_empty() {
+                var had = count_of(some(it.stack.copy()))
+                for ((hx, hy, hz), rest) in i.took {
+                    let has = count_of(rest.copy())
+                    self.note_taken(it, had - has, ChangeCause { kind: CAUSE_HOPPER, by: String("minecraft:hopper"), from: some((hx, hy, hz)) })
+                    had = has
+                }
+            }
             match i.stack.copy() {
                 some(stack) => {
                     // A partial pickup changes the stack without moving or removing the entity.
@@ -9069,6 +9087,7 @@ impl Entities {
                 }
             }
         }
+        if self.noting and not self.unloading { self.note_gone(i) }
         let last = match self.stores[self.source(i)].rows[self.offset[i]] {
             some(eb) => match eb.value! {
                 Entity.Item(e) => some((item_near(id, e), e.is_empty())),
@@ -9168,6 +9187,33 @@ impl Entities {
         if let key = self.section_of.remove(id) {
             self.out_of_section(id, key)
         }
+    }
+
+    pub fn take_item_notes(mut self) -> List<ItemNote> {
+        let out = self.item_notes.copy()
+        self.item_notes.clear()
+        return out
+    }
+
+    // Tells of `count` of the item `e` taken by what `cause` says.
+    fn note_taken(mut self, e: ItemEntity, count: i32, cause: own ChangeCause) {
+        if count <= 0 { return }
+        self.item_notes.push(ItemNote { what: CHANGE_ITEM_TAKEN, at: (floor(e.body.x), floor(e.body.y), floor(e.body.z)), item: e.body.uuid, stack: counted(e.stack, count), cause: cause })
+        self.taken_whole = e.body.id
+    }
+
+    // Tells of the item at `i` gone with some of its stack left, none having taken it.
+    fn note_gone(mut self, i: usize) {
+        var note: ItemNote? = none
+        if let held = self.stores[self.source(i)].rows[self.offset[i]] {
+            if let Entity.Item(e) = held.value {
+                if not e.is_empty() and e.body.id != self.taken_whole {
+                    let kind = if e.body.moved_away { CAUSE_PORTAL } else if e.age >= 6000 { CAUSE_DESPAWN } else { CAUSE_OTHER }
+                    note = some(ItemNote { what: CHANGE_ITEM_GONE, at: (floor(e.body.x), floor(e.body.y), floor(e.body.z)), item: e.body.uuid, stack: e.stack.copy(), cause: ChangeCause { kind: kind } })
+                }
+            }
+        }
+        if let n = note { self.item_notes.push(n) }
     }
 
     fn item_went(mut self, n: own Near, emptied: bool) {
@@ -10282,6 +10328,13 @@ impl Entities {
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         let (x, _, z) = place_of(e.value!)
         return some((entity_type_index(type_of(e.value!)), i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4))
+    }
+
+    /// The type of the entity `id`, such as `minecraft:creeper`; empty where it isn't here.
+    pub fn type_named(self, id: i32) -> String {
+        let idx = self.at.get(id) else return String()
+        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return String()
+        return String(type_of(e.value!))
     }
 
     pub fn entity_chunk(self, id: i32) -> (i32, i32)? {
@@ -21882,7 +21935,14 @@ impl Entities {
                 },
             }
         }
+        let cart = c.body.uuid
         self.give_back_cart(c)
+        if self.noting {
+            if let it = self.lend(item) {
+                self.note_taken(it, count_of(some(stack.copy())) - count, ChangeCause { kind: CAUSE_HOPPER, actor: some(cart), by: String("minecraft:hopper_minecart") })
+                self.give_back(it)
+            }
+        }
         if count <= 0 {
             // Emptied as it goes, `setItem(ItemStack.EMPTY)` (CAL-1369).
             if let lent = self.lend(item) {
@@ -28242,6 +28302,7 @@ impl Entities {
         mob.living.show(Shown.Picked((item, taken)), sounds.len())
         let mob_id = mob.living.body.id
         let bred = self.keep_shown(mob_id, mut mob)
+        if self.noting { self.note_taken(e, taken, ChangeCause { kind: CAUSE_MOB, actor: some(mob.living.body.uuid), by: String(type_name(mob.species)) }) }
         let as_was = e.stack.copy()
         e.stack = counted(e.stack, e.count() - taken)
         let empty = e.is_empty()
@@ -28507,6 +28568,7 @@ impl Entities {
                 // dolphin's and a raider's leader banner hold the stack itself, `setItemSlot`
                 // (CAL-1381).
                 let whole = carries or panda or dolphin or banner_whole or (piglin and held_name(some(e.stack.copy())) == "minecraft:gold_nugget")
+                if self.noting { self.note_taken(e, taken, ChangeCause { kind: CAUSE_MOB, actor: some(mob.living.body.uuid), by: String(type_name(mob.species)) }) }
                 let as_was = e.stack.copy()
                 e.stack = counted(e.stack, e.count() - taken)
                 let empty = e.is_empty()
@@ -33542,6 +33604,9 @@ impl Entities {
         }
         if source.age < target.age {
             target.age = source.age
+        }
+        if self.noting and moving > 0 {
+            self.item_notes.push(ItemNote { what: CHANGE_ITEM_JOINED, at: (floor(target.body.x), floor(target.body.y), floor(target.body.z)), item: source.body.uuid, into: target.body.uuid, stack: counted(target.stack, moving) })
         }
         let empty = source.is_empty()
         if empty {

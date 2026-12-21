@@ -478,6 +478,9 @@ Una explosión está a punto de romper bloques y dañar entidades.
 | `power` | `f32` | sí | La potencia de la explosión. |
 | `blocks` | `list:block_pos` | sí | Los bloques que rompe la explosión. |
 | `entities` | [`list:handle:entity`](README.md#handles) | no | Las entidades que alcanza la explosión. |
+| `cause` | `i32` | no | Qué tipo de explosión es, con los números de causa de `world_guards_set`: 4 dinamita, 5 creeper, 6 bola de fuego, 7 wither y 8 cualquier otra. Lo envían los servidores desde la 1.8. Opcional. |
+| `source` | `str` | no | El tipo de la entidad que explotó, como `minecraft:tnt`, o vacío si no la hay, como con una cama. Lo envían los servidores desde la 1.8. Opcional. |
+| `actor` | `nbt` | no | Quien la provocó, como compuesto con el `uuid` en cuatro enteros, si el servidor lo sabe. Lo envían los servidores desde la 1.8. Opcional. |
 
 ## entity_target
 
@@ -1098,3 +1101,16 @@ Estado final del equipo en la barrera de plugins. La primera observación, la re
 | `before` | `nbt` | no | Equipo anterior por ranura o un compuesto vacío en una instantánea nueva. |
 | `after` | `nbt` | no | Objetos actuales por ranura (mainhand, offhand, feet, legs, chest, head, body, saddle). |
 | `unavailable` | `bool` | no | Si el equipo no cabe en el evento, ambos compuestos están vacíos. Descarta las bonificaciones anteriores y espera una instantánea nueva. Opcional. |
+
+## player_attack_entity
+
+Un jugador está a punto de golpear con su propia mano a una entidad a su alcance: una criatura, otro jugador, un marco, un cuadro, un soporte para armaduras, un vehículo o cualquier otra que se pueda golpear. Un barrido y una estocada preguntan una vez por cada entidad que alcanzan. Al cancelarlo la entidad queda como está, sin daño, empuje ni fuego. Los proyectiles no lo disparan.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |
