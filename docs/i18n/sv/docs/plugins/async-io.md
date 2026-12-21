@@ -1,0 +1,78 @@
+---
+title: Asynkron I/O
+description: HTTP-förfrågningar, filer, SQLite och sockets utanför ticken, med resultat inspelade för uppspelning.
+---
+
+# Asynkron I/O
+
+I början av varje speltick samlar servern in slutförda åtgärder och anropar `@io` i handtagsordning, före `tick_start`. Aktivera `record-inputs` för att spela upp resultaten.
+
+Begär `capabilities = ["files"]` i `plugin.toml`. ABI:t kräver `files` (`CAP_FILES`). Lägg `hello` i `plugins/notes/files/note.txt`. Sökvägar är relativa till `plugins/<id>/files/`. En läsning skickar inga bytes, därav `[]`.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN}
+import calcite.attrs.{every, io, plugin}
+import calcite.kit
+import calcite.kit.{FileOp, IoResult}
+
+@plugin(id: "notes", name: "Notes", version: "0.1.0")
+pub struct Notes {
+    refresh: Refresh
+    loaded: Loaded
+}
+
+@every(ticks: 1200)
+pub fn refresh(ctx: GlobalCtx) ! AbiError {
+    _ = try kit.file(ctx, FileOp.Read, String("note.txt"), [], Loaded.callback())
+}
+
+@io
+pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    if r.ok {
+        try kit.log(ctx, LOG_LEVEL_INFO, "Read {r.data.len()} bytes")
+    } else {
+        try kit.log(ctx, LOG_LEVEL_WARN, String("Read failed"))
+    }
+}
+```
+
+## Inskickning och slutförande {#submission-and-completion}
+
+Var 1 200:e tick begär `refresh` en läsning. `try` sprider ett omedelbart `AbiError` om behörigheten saknas eller sökvägen är ogiltig (till exempel `../note.txt`). Inget återanrop följer på en avvisad begäran.
+
+Framgång vid inskickningen ger dig en `AsyncOp`, inte bytena. `@io` genererar `Loaded.callback()` från `loaded`. Ta med båda delarna i `Notes`. Använd `GlobalCtx` för båda funktionerna här, eller para ihop en regionbegäran med en `RegionCtx`-hanterare. Regionbegäranden ställs i kö till barriären.
+
+Arbetaren läser utanför ticktråden. Vid slutförandet, kontrollera `r.ok` innan du använder `r.data`. En fil som saknas eller som är större än 16 MiB ger `r.ok == false` och en orsak i `r.error`. En tom fil kan lyckas.
+
+Ett regionalt återanrop följer den initierande spelarens session. Om spelaren lämnar får återanropet ändå resultatet men har ingen lokal åtkomst till spelaren.
+
+För att avbryta, behåll handtaget i stället för att kasta det och anropa `try kit.cancel_io(ctx, op)` från samma plugin. När avbrottet har trätt i kraft kastar värden sena resultat. Det kan inte ångra arbete som redan är gjort. En slutförd läsnings handtag går ut vid nästa insamling.
+
+## Anropen {#the-calls}
+
+Varje anrop som startar arbete tar ett återanropsnummer, som `Loaded.callback()`, och returnerar en `AsyncOp` direkt. Resultatet kommer tillbaka som ett anrop till den `@io`-hanteraren i början av en senare tick, som ett NBT-compound: `ok`, och sedan `status`, `headers` och `body` för HTTP, `data` för filer och socketmeddelanden, `rows` för SQL, eller `error` när `ok` är false. `IoResult` läser det, med kroppen i `data`. Tabellen namnger `kit`-funktionen som omsluter varje anrop.
+
+Alla fungerar i en region och i den globala instansen. Att starta ett misslyckas med `missing_capability` utan dess behörighet, och med `denied` medan pluginen har 256 pågående åtgärder. `files` och `sqlite` beviljas på begäran. `net_http` och `sockets` kräver operatörens beviljande i `plugins/capabilities.toml`.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `async_http(request, callback)` | Skickar en HTTP- eller HTTPS-förfrågan: ett NBT-compound med `method` (`GET` när den utelämnas), `url`, `headers`, var och en ett compound med `name` och `value`, och `body`. `kit.http` bygger den från en `Request`. Förfrågan har 30 sekunder, och en svarskropp över 16 MiB misslyckas. Kräver `net_http`. | `bad_argument` för en URL som inte är `http://` eller `https://` eller har ett mellanslag, en `CONNECT`, en kropp på en `GET` eller `HEAD`, eller ett `Host`-, `Content-Length`-, `Transfer-Encoding`- eller `Connection`-huvud, som värden sätter. |
+| `async_file(op, path, data, callback)` | Läser, skriver, lägger till i, tar bort eller listar (`FileOp`) en sökväg under `plugins/<id>/files/`. En skrivning ersätter hela filen. En skrivning eller ett tillägg skapar katalogerna som behövs. En listning ger namnen, sorterade, ett per rad. `kit.file` omsluter det. Kräver `files`. | `bad_argument` för en okänd åtgärd eller data över 16 MiB. `denied` för en sökväg som är tom, absolut eller över 512 byte, eller har en `.`- eller `..`-del, ett `\` eller ett `:`. En sökväg genom en symbolisk länk misslyckas i resultatet. |
+| `async_sql(sql, params, callback)` | Kör en sats med `?`-parametrar på pluginens egen databas, `plugins/<id>/plugin.sqlite`. `params` är en NBT-lista med compounds som håller en av `int`, `real`, `text` eller `blob`, eller ingenting för null. Tomma bytes eller en NBT-sluttagg betyder inga parametrar. `rows` håller samma compounds, och `last_insert_id` den senast infogade radens id. `kit.sql` tar `SqlValue`. Kräver `sqlite`. | `bad_argument` för en tom sats, en över 1 MiB, `params` över 16 MiB eller över 1 024 parametrar. `bad_layout` när `params` inte är tom, en NBT-lista eller en sluttagg. |
+| `async_socket(kind, address, callback)` | Öppnar en TCP-, UDP- eller WebSocket-anslutning (`kit.Socket`) till `host:port`, eller till en `ws://`- eller `wss://`-URL. Varje meddelande den tar emot slutför åtgärden igen: TCP-data i bitar på upp till 16 MiB, varje UDP-datagram från adressen den öppnades mot, och varje WebSocket-meddelande helt. Ett WebSocket-meddelande över 16 MiB avslutar socketen med ett fel. En TCP-socket slutförs också en gång, utan data, när den ansluter. När den stängs eller misslyckas har dess sista resultat `ok` false. `kit.socket` omsluter det. Kräver `sockets`. | `bad_argument` för en adress som inte går att tolka, eller en UDP-värd som inte är en IP-adress eller `localhost`. |
+| `async_send(op, data)` | Skickar bytes på en öppen socket. `kit.send_bytes` omsluter det. | `bad_handle` för en åtgärd som inte är en öppen socket. `stale_handle` när den är borta. `not_found` för en annan plugins åtgärd. |
+| `async_result(op)` | Resultatet som indataloggen spelade in. `@io` läser det åt dig. En engångsåtgärds varar till nästa insamling, en sockets till dess nästa meddelande. `kit.result` omsluter det. | `pending` innan den slutförs. `stale_handle` när den är borta. `not_found` för en annan plugins åtgärd. |
+| `async_cancel(op)` | Avbryter en åtgärd eller stänger en socket. Ett resultat som kommer efteråt kastas. `kit.cancel_io` omsluter det. | `stale_handle` när den är borta. `not_found` för en annan plugins åtgärd. |
+
+Från den globala instansen ger `async_send`, `async_result` och `async_cancel` de här felen direkt. I en region känner värden inte till åtgärderna som startats den ticken förrän vid barriären, så den kontrollerar senare:
+
+- `async_send` och `async_cancel` misslyckas direkt bara med `bad_handle` för ett handtag som inte är en åtgärd och `not_found` för en annan plugins åtgärd, och lyckas annars. Vid barriären skickar värden bytena eller avbryter om åtgärden är pluginens och, för en sändning, en öppen socket. Om inte, kastar den begäran utan resultat.
+- `async_result` ger `stale_handle`, inte `pending`, för en åtgärd som startats i den regionen den här ticken, fram till barriären.
+
+## Inspelning och uppspelning {#recording-and-replay}
+
+Vid varje insamling (`ServiceHost.cut`) med pågående åtgärder lagrar en inspelande `Link` en `PLUGIN_IO`-omgång, även om den är tom. Posterna innehåller åtgärdens handtag, kodat resultat och slutflagga, i handtagsordning. Uppspelning matchar samma åtgärder efter handtag och returnerar omgångarna vid samma punkter utan att läsa filen igen.
+
+Håll inspelningar privata. De kan innehålla hela filinnehåll och felmeddelanden, även om pluginen bara loggar ett antal byte.
+
+Referens: [async](api/async.md).
