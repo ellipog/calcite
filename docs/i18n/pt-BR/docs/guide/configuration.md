@@ -201,7 +201,21 @@ As [câmeras e bordas](../plugins/virtual-objects.md#camera-and-border) são por
 
 ### Pacotes de recursos de plugins {#plugin-resource-packs}
 
-Para servir os recursos dos plugins, configure `plugin-resource-pack-bind` (por exemplo, `127.0.0.1:8660`) e `plugin-resource-pack-url` (por exemplo, `https://packs.example.org/`) em `calcite.properties`. Ambos ficam vazios por padrão. O endereço de escuta é local ao servidor; a URL deve estar acessível aos jogadores. Se usar um proxy reverso, encaminhe o caminho da URL sem alterá-lo.
+Os plugins podem dar pacotes de recursos aos jogadores de duas formas.
+
+**Os pacotes que um plugin publica** com o servidor em execução são baixados pela própria porta do jogo, então não há nada para configurar. O Calcite guarda uma cópia de cada um em `cache/plugins/packs/` e a apaga quando o plugin retira o pacote ou para de rodar, por isso remover um plugin não deixa nenhuma para trás. Se você escreve plugins, veja [Pacotes de recursos](../plugins/resource-packs.md). Duas configurações em `calcite.properties` valem para esses pacotes:
+
+| Configuração | Padrão | O que define |
+| --- | --- | --- |
+| `plugin-resource-pack-url` | vazio | O começo do endereço de todos os pacotes publicados, para quando os jogadores não conseguem baixar do endereço que usam para entrar. A porta do jogo responde aos pedidos que começam com ela, e o endereço em `plugin-resource-pack-bind` também, se estiver configurado |
+| `plugin-resource-pack-downloads-per-address` | `16` | Quantos pacotes publicados um endereço IP pode baixar ao mesmo tempo pela porta do jogo. `0` significa sem limite |
+
+- **Velocity:** Os clientes se conectam ao proxy, que não consegue entregar pacotes, então os plugins não recebem endereço até você configurar `plugin-resource-pack-url`. Use um endereço que chegue diretamente a este servidor, como `http://203.0.113.5:25566/`, ou um servidor web que encaminhe os pedidos para ele.
+- **Túneis e outros proxies TCP:** Não é preciso configurar nada se eles repassam as conexões sem alterá-las. Se fizerem todos os jogadores parecerem vir de um mesmo endereço IP, aumente `plugin-resource-pack-downloads-per-address` ou use `0`.
+- **Largura de banda:** Os downloads dividem a conexão do servidor com o jogo. Somados, recebem no máximo 80 MiB por segundo, e até 256 podem ocorrer ao mesmo tempo. É esse o limite que protege o servidor. O limite por endereço só impede que um cliente ocupe todas as vagas.
+- **Reinícios:** Com `crash-keep-players` ativado, um download continua durante um reinício sem queda. Sem ele, o download é cortado e o jogador precisa começar de novo.
+
+**Os pacotes feitos das pastas `assets/` dos plugins** precisam de um endereço de escuta próprio. Para servir os recursos dos plugins, configure `plugin-resource-pack-bind` (por exemplo, `127.0.0.1:8660`) e `plugin-resource-pack-url` (por exemplo, `https://packs.example.org/`) em `calcite.properties`. Ambos ficam vazios por padrão. O endereço de escuta é local ao servidor; a URL deve estar acessível aos jogadores. Se usar um proxy reverso, encaminhe o caminho da URL sem alterá-lo.
 
 O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugins ativos. Se dois plugins fornecerem o mesmo caminho, prevalece o último a ser carregado e o Calcite registra o conflito. Os jogadores recebem o pacote gerado ao entrar, separadamente de `resource-pack`. Um recarregamento de plugins bem-sucedido substitui apenas o pacote gerado se o conteúdo mudar. Alterações em `data/` ainda exigem reinício para recarregar plugins; o comando original `/reload` não gera o pacote novamente.
 

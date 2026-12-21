@@ -29,6 +29,12 @@ Corazón de zombi añade un objeto comestible al botín de los zombis abatidos p
 
 Suministros aéreos coloca cofres con botín cerca de jugadores conectados y retira los que caducan sin abrirse. Desde `supplydrop/`, ejecuta `calx build --plugin supplydrop.calx` o `calx build --target wasm32 supplydrop.calx`. Empaqueta el binario con `supplydrop.toml` como `plugin.toml`. Incluye `data/` en un paquete nativo de confianza o cópialo a `plugins/supplydrop/data/` para cualquiera de las dos versiones. Concede `persistence` y `world_write`.
 
+## Pack links {#pack-links}
+
+Pack links publica paquetes de recursos y da a los jugadores enlaces para descargarlos. `/pack` muestra los paquetes, y al hacer clic en uno se descarga en el navegador. El comando usa `packlink.use`.
+
+Compila [`packlink.calx`](packlink/packlink.calx) desde `packlink/` con `calx build --plugin packlink.calx` o `calx build --target wasm32 packlink.calx`. Instala el binario junto a [`packlink.toml`](packlink/packlink.toml). Pon zips terminados, o carpetas con un `pack.mcmeta`, en `plugins/packlink/files/`, y escribe sus nombres en `plugins/packlink/config.toml`, por ejemplo `packs = ["blocks.zip", "sounds"]`. Los jugadores descargan desde el propio puerto del juego. Consulta [Paquetes de recursos](../../docs/plugins/resource-packs.md).
+
 ## Demostración para clientes con mods {#modded-client-showcase}
 
 Compila [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) desde `modded_showcase/` con `calx build --plugin modded_showcase.calx` o `calx build --target wasm32 modded_showcase.calx`. Instala el binario junto a [`modded_showcase.toml`](modded_showcase/modded_showcase.toml). Concede `registries` y `modded_clients` a `[plugins.modded_showcase]` en `plugins/capabilities.toml`.

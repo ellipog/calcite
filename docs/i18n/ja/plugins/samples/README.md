@@ -29,6 +29,12 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 
 救援物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。`supplydrop.toml` を `plugin.toml` としてバイナリと一緒にパッケージ化します。`data/` は信頼済みのネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`persistence` と `world_write` を許可してください。
 
+## Pack links {#pack-links}
+
+Pack links はリソースパックを公開し、プレイヤーにリンクを渡します。`/pack` でパックが一覧表示され、クリックするとブラウザーでダウンロードできます。コマンドには `packlink.use` を使います。
+
+`packlink/` で [`packlink.calx`](packlink/packlink.calx) を `calx build --plugin packlink.calx` または `calx build --target wasm32 packlink.calx` でビルドし、バイナリを [`packlink.toml`](packlink/packlink.toml) と同じ場所に置きます。完成済みの zip、または `pack.mcmeta` を含むフォルダーを `plugins/packlink/files/` に入れ、その名前を `plugins/packlink/config.toml` に書きます（例: `packs = ["blocks.zip", "sounds"]`）。プレイヤーはゲームのポートからダウンロードします。[リソースパック](../../docs/plugins/resource-packs.md)を参照してください。
+
 ## MOD クライアントの実例 {#modded-client-showcase}
 
 `modded_showcase/` で `calx build --plugin modded_showcase.calx` または `calx build --target wasm32 modded_showcase.calx` を実行し、[`modded_showcase.calx`](modded_showcase/modded_showcase.calx) をビルドします。バイナリを [`modded_showcase.toml`](modded_showcase/modded_showcase.toml) と同じ場所に置き、`plugins/capabilities.toml` の `[plugins.modded_showcase]` に `registries` と `modded_clients` を付与します。

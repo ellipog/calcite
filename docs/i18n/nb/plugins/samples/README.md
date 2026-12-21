@@ -29,6 +29,12 @@ Zombie heart gir zombier som drepes av spillere, en sjanse til å slippe et spis
 
 Supply drops plasserer kister med loot i nærheten av påloggede spillere og fjerner uåpnede kister når tiden går ut. Kjør `calx build --plugin supplydrop.calx` eller `calx build --target wasm32 supplydrop.calx` i `supplydrop/`. [Pakk pluginen](../../docs/plugins/packaging.md) med [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) som `plugin.toml`. Legg den medfølgende `data/`-mappen i en klarert native-pakke, eller kopier den til `plugins/supplydrop/data/` for begge kjøremiljøene. Gi rettighetene `persistence` og `world_write`. Sett `every` og `lifetime` i tick, `min_players`, `radius` i blokker og `loot` i `plugins/supplydrop/config.toml`. Hvis den valgte kolonnen er utilgjengelig, prøver pluginen kolonnen der spilleren står. En utløpt kiste blir stående til en spiller er i en region som kan endre den.
 
+## Pack links {#pack-links}
+
+Pack links publiserer resource packs og gir spillerne lenker til dem. `/pack` viser pakkene, og et klikk laster ned pakken i nettleseren. Kommandoen bruker `packlink.use`.
+
+Bygg [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) i `packlink/` med `calx build --plugin packlink.calx` eller `calx build --target wasm32 packlink.calx`. Legg programfilen ved siden av [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Legg ferdige zip-filer, eller mapper med en `pack.mcmeta`, i `plugins/packlink/files/`, og skriv navnene i `plugins/packlink/config.toml`, for eksempel `packs = ["blocks.zip", "sounds"]`. Spillerne laster ned fra porten spillet bruker. Se [Resource packs](../../docs/plugins/resource-packs.md).
+
 ## Eksempel med moddet klient {#modded-client-showcase}
 
 Gå til `modded_showcase/` og bygg [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) med `calx build --plugin modded_showcase.calx` eller `calx build --target wasm32 modded_showcase.calx`. Legg programfilen ved siden av [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Gi `[plugins.modded_showcase]` rettighetene `registries` og `modded_clients` i `plugins/capabilities.toml`.
