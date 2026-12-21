@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 5u
 #define CALCITE_V1_ABI_VERSION 0x10005u
-#define CALCITE_V1_FN_COUNT 230u
+#define CALCITE_V1_FN_COUNT 231u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -466,6 +466,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_BLOCK_BREAK_CHECK 62u
 #define CALCITE_V1_EVENT_BLOCK_BREAK_COMMITTED 63u
 #define CALCITE_V1_EVENT_ITEM_PICKUP_COMMITTED 64u
+#define CALCITE_V1_EVENT_WORLD_RESTORE_RESULT 65u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1363,6 +1364,7 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_raw_seed)(void* host, uint64_t ctx, int64_t* out);
     int32_t (*brain_sensor_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
     int32_t (*brain_behavior_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+    int32_t (*world_restore)(void* host, uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2328,6 +2330,15 @@ CALCITE_V1_IMPORT("brain_sensor_edit") int32_t calcite_v1_brain_sensor_edit(uint
  * destination has no effect on that Brain. Goal-driven types are unsupported. (ID 229)
  */
 CALCITE_V1_IMPORT("brain_behavior_edit") int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+/* Queues a conditional restore of related blocks, dropped items and player slots. Also needs
+ * `action_audit` and a `world_restore_result` subscription. As the next tick starts, the server
+ * compares every block, item and slot the plan expects with the world, then changes all of them or
+ * none. Returns `conflict` for a plan that would leave more of some item than it finds,
+ * `bad_argument` for a malformed plan or flags that would let a container spill, `out_of_region`
+ * for a block outside the calling region, `budget_exceeded` past 4,096 entries or 1 MiB in one
+ * call or with 256 restores waiting, and `wrong_phase` where `block_set` would. (ID 230)
+ */
+CALCITE_V1_IMPORT("world_restore") int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

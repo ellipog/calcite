@@ -66,6 +66,8 @@ import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
+import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
@@ -355,8 +357,8 @@ import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
 import worldgen.survive.{Env, can_survive, collision_empty_at, facing_of, scaffolding_distance, sturdy_at, suffocating_at}
 import worldgen.portal_shape.{find_any_shape}
 import world.block_use.{Handed, Used, User, douse_fire, douse_places, item_stack, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
-import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT}
-import world.pistons.{base_push, honey_carries, check_if_extend, push_area, push_by, push_step, stuck_area}
+import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT, UPDATE_NEIGHBORS}
+import world.pistons.{PistonPlan, base_push, honey_carries, check_if_extend, push_area, push_by, push_step, stuck_area}
 import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, component_of, placement_state, stack_has_enchantments, stack_is_item, stack_item}
 import world.anti_xray.{columns_near, look_ahead}
 import world.attributes.{AttributeAction, AttributeOutcome, Attributes, LUCK_ATTR_ID, Modifier, WAYPOINT_RECEIVE_RANGE_ID, WAYPOINT_TRANSMIT_RANGE_ID, attribute_command, Snapshot, attribute_id, attribute_id_str, broken, equip, operation_names, slot_names, sprint, stack_modifiers, unworn, update_player}
@@ -1287,6 +1289,97 @@ fn pickup_snapshot(con: Connection, uuid: (i64, i64), stack: Tag, before: List<T
     record.insert(String("gained"), Tag.Int(gained))
     record.insert(String("slots"), Tag.List(slots))
     return some(record)
+}
+
+// Positions as event fields read them, three ints each.
+fn pos_tags(positions: List<BlockPos>) -> List<Tag> {
+    var out = List<Tag>()
+    for p in positions { out.push(Tag.IntArray([p.x, p.y, p.z])) }
+    return out
+}
+
+// Why a restore changed nothing: what kind of entry, which of them in the plan, why, and what it
+// found instead, if it found anything (CAL-2537).
+fn restore_conflict(kind: str, index: usize, reason: str, found: Tag?) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("kind"), Tag.Str(String(kind)))
+    m.insert(String("index"), Tag.Int(i32.wrap(index)))
+    m.insert(String("reason"), Tag.Str(String(reason)))
+    if let tag = found { m.insert(String("found"), tag.copy()) }
+    return Tag.Compound(m)
+}
+
+// Whether a restore finds the data `want` where the world has `now`, in any order of their keys.
+fn restore_finds_data(now: Tag?, want: Tag?) -> bool {
+    let a = now else return want == none
+    let b = want else return false
+    return a.java_equals(b)
+}
+
+// Whether a restore finds the stack `want` where the world has `now`, the world's read as a plan's
+// stacks are, so that what Calcite marks on it of its own doesn't count (CAL-2537).
+fn restore_finds_stack(items: Shared<ItemCodecs>?, now: Tag?, want: Tag?) -> bool {
+    let live = now else return want == none
+    let codecs = items else return restore_finds_data(some(live.copy()), want)
+    return restore_finds_data(some(codecs.value.stack(live.copy(), false) ?? live.copy()), want)
+}
+
+// Whether a block set to `state` has a block entity a restore can give data to: not a moving
+// piston's, which the piston sets.
+fn takes_block_data(f: Facts, state: u32) -> bool {
+    let kind = f.block_entity_kind(f.block(state)) else return false
+    return kind != "minecraft:piston"
+}
+
+// Whether the block entity data `now` holds the stacks a plan gave it, `want`, with `given`, its
+// own read as a plan's are; not where it dropped some, as a chest does a stack past its slots, or
+// a block entity that keeps none does all of them. A vault's own `server_data`, kept where
+// `given` has none, isn't read (CAL-2537).
+fn restore_holds(items: Shared<ItemCodecs>?, want: List<Tag>, now: Tag, given: Tag) -> bool {
+    let found = match stacks_in(as_given(now, given), false) {
+        ok(v) => v,
+        err(_) => return false,
+    }
+    let codecs = items else return same_stacks(want, found)
+    var normal = List<Tag>()
+    for stack in found { normal.push(codecs.value.stack(stack.copy(), false) ?? stack.copy()) }
+    return same_stacks(want, normal)
+}
+
+// The `world_restore_result` event of the request `number` in the world `world`, with `record`;
+// where that passes the event size limit, its conflicts without what each found, and `trimmed`
+// (CAL-2537).
+fn restore_input(number: i64, world: u64, record: JavaHashMap<String, Tag>) -> List<u8>? {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("request"), Tag.Long(number))
+    fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    fields.insert(String("record"), Tag.Compound(record.copy()))
+    if let ok(input) = frame_event(fields.copy()) { return some(input) }
+    var trimmed = record.copy()
+    if let Tag.List(conflicts) = record.find("conflicts") {
+        var kept = List<Tag>()
+        for c in conflicts {
+            let Tag.Compound(row) = c else continue
+            var short = row.copy()
+            _ = short.remove("found")
+            kept.push(Tag.Compound(short))
+        }
+        trimmed.insert(String("conflicts"), Tag.List(kept))
+    }
+    trimmed.insert(String("trimmed"), Tag.Byte(1i8))
+    fields.insert(String("record"), Tag.Compound(trimmed))
+    return match frame_event(fields) {
+        ok(input) => some(input),
+        err(_) => none,
+    }
+}
+
+// The inventory slot the inventory menu's slot `n` shows, 9 to 45, the inverse of `menu_of`.
+fn inventory_index(n: i32) -> u32 {
+    if n >= 36 and n <= 44 { return u32.wrap(n - 36) }
+    if n >= 9 and n <= 35 { return u32.wrap(n) }
+    if n >= 5 and n <= 8 { return u32.wrap(44 - n) }
+    return 40
 }
 
 fn break_snapshot(f: Facts, pos: BlockPos, state: u32, before: own Tag?, op: i64, origin: i64) -> JavaHashMap<String, Tag> {
@@ -17824,6 +17917,8 @@ impl WholeTick for Network {
         self.kill_deferred()
         // New input can disconnect the player, switch tools or break the same block.
         self.requested_breaks()
+        // Restores plugins asked for, checked against the world as the tick starts (CAL-2537).
+        self.requested_restores()
         self.locates_in()
         self.profiler.add_phase_since(PHASE_SCHEDULED, p_sched_0)
         let going = self.advance_after_packets(now)
@@ -34198,7 +34293,7 @@ impl Network {
         let at = self.driver_at()
         self.bind_player_inventories(directory.value)
         let navigation = self.begin_block_navigation(d)
-        let ran = self.levels[d].step_block_event_with(true, |pos: BlockPos, extending: bool, moving_blocks: List<BlockPos>| {
+        let ran = self.levels[d].step_block_event_with(true, |pos: BlockPos, extending: bool, plan: PistonPlan| {
             var driver = unsafe { driver_at(at) }
             var cancelled = false
             if let dr = mut driver.value {
@@ -34207,11 +34302,11 @@ impl Network {
                 fields.insert(String("world"), Tag.Long(i64.wrap(world)))
                 fields.insert(String("pos"), Tag.IntArray([pos.x, pos.y, pos.z]))
                 fields.insert(String("extending"), Tag.Byte(if extending { 1i8 } else { 0i8 }))
-                var moved = List<Tag>()
-                for p in moving_blocks {
-                    moved.push(Tag.IntArray([p.x, p.y, p.z]))
-                }
-                fields.insert(String("blocks"), Tag.List(moved))
+                fields.insert(String("blocks"), Tag.List(pos_tags(plan.moved)))
+                // Everything the move would change, for a claim check across a boundary
+                // (CAL-2537).
+                fields.insert(String("destroyed"), Tag.List(pos_tags(plan.destroyed)))
+                fields.insert(String("affected"), Tag.List(pos_tags(plan.affected)))
                 if let ok(input) = frame_event(fields) {
                     dr.host.bindings.worlds = some(worlds.copy())
                     dr.host.bindings.levels = some(levels)
@@ -101980,6 +102075,256 @@ impl Network {
                 self.drain_between()
             }
         }
+    }
+
+    // The restores the plugins' calls queued, each run as the tick starts and told to its plugin
+    // alone, while it's still the same load of it (CAL-2537). A result a plugin's budget left no
+    // time for waits for the next tick, before the restores that one runs, so they're told in order.
+    // Each held here counts as waiting until it's done, so no call between them finds room for 256
+    // more.
+    fn requested_restores(mut self) {
+        var waiting = List<(usize, u64, List<u8>, u32?)>()
+        var pending = List<(usize, u64, RestoreRequest)>()
+        if let d = mut self.driver.value {
+            if d.host.ready_restores.is_empty() and d.host.restore_results.is_empty() { return }
+            waiting = d.host.restore_results.copy()
+            d.host.restore_results.clear()
+            pending = d.host.ready_restores.copy()
+            d.host.ready_restores.clear()
+            d.host.restores_in_hand = waiting.len() + pending.len()
+        } else { return }
+        var held = Set<usize>()
+        for (owner, epoch, input, retry) in waiting {
+            self.tell_restore(owner, epoch, input.copy(), retry, mut held)
+            self.restore_done()
+        }
+        for (owner, epoch, req) in pending {
+            if self.plugin_epoch(owner) == some(epoch) {
+                let record = self.restore(req)
+                if let input = restore_input(req.request, req.world, record) { self.tell_restore(owner, epoch, input, none, mut held) }
+            }
+            self.restore_done()
+        }
+    }
+
+    fn restore_done(mut self) {
+        if let d = mut self.driver.value {
+            if d.host.restores_in_hand > 0 { d.host.restores_in_hand -= 1 }
+        }
+    }
+
+    // Tells the plugin `owner` how a restore went, `input`, while it's still the load `epoch` of
+    // it, where `retry` only its handlers at those priorities; kept for the next tick for those
+    // its budget left no time, as is every result after one kept, so no handler has one twice.
+    fn tell_restore(mut self, owner: usize, epoch: u64, input: own List<u8>, retry: u32?, held: mut Set<usize>) {
+        if self.plugin_epoch(owner) != some(epoch) { return }
+        if held.contains(owner) {
+            if let d = mut self.driver.value { d.host.restore_results.push((owner, epoch, input, retry)) }
+            return
+        }
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, snapshot) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let conn_snaps = Shared(self.all_conn_snapshots())
+        var changes = List<(usize, PlayerChange)>()
+        if let d = mut self.driver.value {
+            let id = d.host.plugins[owner].manifest.id.copy()
+            let client = d.host.client
+            d.host.client = 0
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.levels = some(LentLevels.of(self.levels))
+            d.host.bindings.online = some(directory)
+            d.host.bindings.conn_snapshots = some(conn_snaps)
+            d.host.bindings.owners = snapshot
+            d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            let out = d.host.dispatch_owned_event(EVENT_WORLD_RESTORE_RESULT, SCOPE_GLOBAL, input.copy(), id, retry)
+            d.host.client = client
+            d.host.bindings.profiles = none
+            d.host.bindings.owners = none
+            d.host.bindings.online = none
+            d.host.bindings.conn_snapshots = none
+            d.host.bindings.levels = none
+            d.host.bindings.worlds = none
+            changes = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+            if out.skipped {
+                held.insert(owner)
+                d.host.restore_results.push((owner, epoch, input, some(out.skipped_priorities)))
+            }
+        }
+        self.queue_plugin_writes()
+        self.apply_player_changes(changes, slots)
+        self.apply_inventory_changes()
+        self.drain_between()
+    }
+
+    // Compares every block, dropped item and slot `req` expects with the world as it is now and,
+    // where all of them match, makes all its changes (CAL-2537): the items taken back and the
+    // slots set first, so that no block update the blocks set off moves what was compared, then
+    // the blocks in order, each with the data for its block entity, and then their neighbours
+    // told. The record says which, and why not.
+    fn restore(mut self, req: RestoreRequest) -> JavaHashMap<String, Tag> {
+        var record = JavaHashMap<String, Tag>()
+        record.insert(String("schema"), Tag.Int(1))
+        if let key = req.plan.key { record.insert(String("key"), Tag.Long(key)) }
+        record.insert(String("tick"), Tag.Long(i64(self.ticks)))
+        record.insert(String("time"), Tag.Long(self.clock.unix_ms))
+        var conflicts = List<Tag>()
+        let d = self.plugin_world_slot(req.world) ?? self.levels.len()
+        let env = if d < self.levels.len() { self.levels[d].shared_env() } else { none }
+        let shared = env else {
+            conflicts.push(restore_conflict("world", 0, "unloaded", none))
+            record.insert(String("outcome"), Tag.Str(String("conflict")))
+            record.insert(String("conflicts"), Tag.List(conflicts))
+            return record
+        }
+        let f = shared.value.facts.copy()
+        record.insert(String("world"), Tag.Str(self.world.dims[d].id.to_string()))
+        for (i, b) in req.plan.blocks.enumerate() {
+            let (x, y, z) = (b.pos.x, b.pos.y, b.pos.z)
+            let state = if self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { self.levels[d].state_here(x, y, z) } else { none }
+            let now = state else {
+                conflicts.push(restore_conflict("block", i, "unloaded", none))
+                continue
+            }
+            if now != b.expect {
+                conflicts.push(restore_conflict("block", i, "changed", some(Tag.Str(f.codec.command_text(now)))))
+                continue
+            }
+            let entity = self.levels[d].block_entity_tag(x, y, z)
+            if not restore_finds_data(entity.copy(), b.expect_entity.copy()) {
+                conflicts.push(restore_conflict("block", i, "changed", some(entity ?? Tag.Compound(JavaHashMap<String, Tag>()))))
+                continue
+            }
+            // Data for a block with no block entity would be lost, and what it holds with it.
+            if b.entity != none and not takes_block_data(f, b.state) {
+                conflicts.push(restore_conflict("block", i, "no_block_entity", none))
+            }
+        }
+        let items = self.shared_items()
+        var ids = List<i32>()
+        for (i, item) in req.plan.items.enumerate() {
+            let (id, stack) = self.restore_item(d, item.uuid) else {
+                conflicts.push(restore_conflict("item", i, "missing", none))
+                continue
+            }
+            if not restore_finds_stack(items.copy(), some(stack.copy()), some(item.expect.copy())) {
+                conflicts.push(restore_conflict("item", i, "changed", some(stack)))
+                continue
+            }
+            ids.push(id)
+        }
+        // Each player's slot by UUID, the first to join where two share one, as `player_with`
+        // finds them.
+        var players = Map<String, usize>()
+        for slot in self.by_joining() {
+            let held = self.connections[slot] else continue
+            let c = held.value else continue
+            let p = c.profile else continue
+            let key = "{p.id.most} {p.id.least}"
+            if players.get(key.copy()) == none { players.insert(key, slot) }
+        }
+        var sets = List<InventoryChange>()
+        for (i, s) in req.plan.slots.enumerate() {
+            let slot = players.get("{s.player.0} {s.player.1}") else {
+                conflicts.push(restore_conflict("slot", i, "offline", none))
+                continue
+            }
+            var found: (u64, Tag?)? = none
+            if let held = self.connections[slot] {
+                if let c = held.value {
+                    if not c.player.removed and not c.closing and not c.gone and in_world(c) {
+                        found = some((plugin_player(c), c.player.inventory.menu_slot(usize.wrap(s.slot))))
+                    }
+                }
+            }
+            let (player, now) = found else {
+                conflicts.push(restore_conflict("slot", i, "offline", none))
+                continue
+            }
+            if not restore_finds_stack(items.copy(), now.copy(), s.expect.copy()) {
+                conflicts.push(restore_conflict("slot", i, "changed", some(now ?? Tag.Compound(JavaHashMap<String, Tag>()))))
+                continue
+            }
+            sets.push(InventoryChange { player: player, slot: inventory_index(s.slot), stack: s.set.copy() })
+        }
+        if not conflicts.is_empty() {
+            record.insert(String("outcome"), Tag.Str(String("conflict")))
+            record.insert(String("conflicts"), Tag.List(conflicts))
+            return record
+        }
+        // What the checks passed but didn't take, which the record names.
+        var failed = List<Tag>()
+        for (k, item) in req.plan.items.enumerate() {
+            let id = ids[k]
+            let left = count_of(item.expect) - item.take
+            if left <= 0 {
+                let held = self.take_entities(d)
+                let all = self.gone_now(held, d, id)
+                self.put_entities(d, all)
+                continue
+            }
+            let at = Accessor.Entity(d, id)
+            var taken = false
+            if let Tag.Compound(data) = self.data_read(at) {
+                if let Tag.Compound(stack) = data.find("Item") {
+                    var kept = stack.copy()
+                    kept.insert(String("count"), Tag.Int(left))
+                    var whole = data.copy()
+                    whole.insert(String("Item"), Tag.Compound(kept))
+                    if let ok = self.entity_data_set(d, id, Tag.Compound(whole)) { taken = true }
+                }
+            }
+            if not taken { failed.push(restore_conflict("item", k, "failed", none)) }
+        }
+        if not req.plan.items.is_empty() { self.show_outside_tick(d) }
+        if not sets.is_empty() {
+            if let dr = mut self.driver.value { dr.host.inventory_changes.extend(sets) }
+            self.apply_inventory_changes()
+        }
+        // Every block set, with its data, before any of their neighbours is told, as `fill` tells
+        // them, so what one's going sets off finds the rest put back: a piston head's base already
+        // retracted, not broken with its drops. One that isn't what the plan gave once all are
+        // set, as TNT lit as it's placed, is named.
+        let generation = self.levels[d].queue.generation
+        var olds = List<u32>()
+        var held = List<bool>()
+        for b in req.plan.blocks {
+            let (x, y, z) = (b.pos.x, b.pos.y, b.pos.z)
+            olds.push(self.levels[d].state_here(x, y, z) ?? b.expect)
+            self.plugin_set(d, PluginBlock { x: x, y: y, z: z, state: b.state, flags: req.plan.flags & ~UPDATE_NEIGHBORS }, generation)
+            var loaded = true
+            if let entity = b.entity {
+                loaded = false
+                if let ok = self.data_write(Accessor.Block(d, x, y, z), entity.copy()) {
+                    if let now = self.levels[d].block_entity_tag(x, y, z) { loaded = restore_holds(items.copy(), b.holds, now, entity.copy()) }
+                }
+            }
+            held.push(loaded)
+        }
+        for (i, b) in req.plan.blocks.enumerate() {
+            if not held[i] or self.levels[d].state_here(b.pos.x, b.pos.y, b.pos.z) != some(b.state) { failed.push(restore_conflict("block", i, "failed", none)) }
+        }
+        if req.plan.flags & UPDATE_NEIGHBORS != 0 {
+            for (i, b) in req.plan.blocks.enumerate() { self.block_set(d, b.pos.x, b.pos.y, b.pos.z, olds[i]) }
+        }
+        record.insert(String("op"), Tag.Long(self.next_action()))
+        record.insert(String("outcome"), Tag.Str(String("applied")))
+        record.insert(String("conflicts"), Tag.List([]))
+        if not failed.is_empty() { record.insert(String("failed"), Tag.List(failed)) }
+        return record
+    }
+
+    // The live dropped item with the UUID `uuid` in the level `d`, and its stack.
+    fn restore_item(self, d: usize, uuid: (i64, i64)) -> (i32, Tag)? {
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        let id = es.list.id_with_uuid(uuid) else return none
+        if not es.list.is_item(id) { return none }
+        let item = es.list.item(id)
+        if item.body.id != id or item.body.removed { return none }
+        return some((id, item.stack.copy()))
     }
 
     // The player's current actor membership, not a region number from an earlier

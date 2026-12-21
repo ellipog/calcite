@@ -415,3 +415,22 @@ int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int3
 | `z` | `i32` | Z do bloco, dentro dos limites do mundo. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## world_restore
+
+Enfileira uma restauração condicional de blocos, itens no chão e slots de jogadores relacionados. Também requer `action_audit` e uma inscrição em `world_restore_result`. No início do próximo tick, o servidor compara com o mundo cada bloco, item e slot esperado pelo plano e então altera tudo ou nada. Retorna `conflict` para um plano que deixaria mais de algum item do que encontra, `bad_argument` para um plano malformado ou flags que deixariam um contêiner derrubar o conteúdo, `out_of_region` para um bloco fora da região que faz a chamada, `budget_exceeded` acima de 4.096 entradas ou 1 MiB em uma chamada ou com 256 restaurações já esperando, e `wrong_phase` onde `block_set` também retornaria.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.5 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo da região que faz a chamada. |
+| `plan` | `bytes` | O plano como um composto NBT. Veja o guia de mundos e blocos. |
+
+Resultado: `i64`. Um número de solicitação local ao plugin. Só `world_restore_result` informa se algo mudou.

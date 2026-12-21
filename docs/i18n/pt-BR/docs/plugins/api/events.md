@@ -558,6 +558,8 @@ Um pistão vai se estender ou retrair.
 | `pos` | `block_pos` | não | O pistão. |
 | `extending` | `bool` | não | Se o pistão se estende. |
 | `blocks` | `list:block_pos` | não | Os blocos que o pistão move. |
+| `destroyed` | `list:block_pos` | não | Os blocos que ele quebra. Desde a 1.5. |
+| `affected` | `list:block_pos` | não | Cada posição que o movimento alteraria, uma única vez: o pistão, a cabeça, as posições de origem e destino dos blocos movidos, os blocos quebrados e onde a retração de um pistão grudento para um bloco que ainda se move. Desde a 1.5. |
 
 ## weather_change
 
@@ -939,3 +941,17 @@ Após a coleta de um item do chão alterar o inventário do jogador, mesmo em co
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `record` | `nbt` | não | Registro imutável da ação. Veja os campos no guia de eventos. |
+
+## world_restore_result
+
+O resultado de `world_restore`. Apenas o plugin que fez a solicitação o recebe, desde que continue ativo. Requer `action_audit`. Um conflito não altera nada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número da solicitação. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `record` | `nbt` | não | O resultado, a `key` do plano e os conflitos, se houver. Veja os campos no guia de mundos e blocos. |
