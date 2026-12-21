@@ -22,5 +22,5 @@
 - [ ] Added or updated tests covering the change (or N/A for docs-only changes)
 - [ ] Ran the relevant tests and checks to verify nothing broke
 - [ ] `calx fmt --check` passes on changed Calx files (or N/A)
-- [ ] Updated all 6 languages (`en`, `zh`, `ja`, `es`, `pt`, `nb`) for any new/changed Calcite commands, messages, logs, settings, or translated docs (`calx tools/check_i18n.calx`)
+- [ ] Updated all 7 languages (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`) for any new/changed Calcite commands, messages, logs, settings, or translated docs (`calx tools/check_i18n.calx`)
 - [ ] No Mojang code or assets included
