@@ -478,7 +478,7 @@ Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte 
 
 ### VanillaPart
 
-Det et trinn i verdensgenereringen kan få Vanilla til å plassere rundt sitt eget arbeid. Et sett med bitflagg.
+Det et trinn i verdensgenereringen kan få vanilla til å plassere rundt sitt eget arbeid. Et sett med bitflagg.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
@@ -676,7 +676,7 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 
 ### ClimatePoint
 
-Verdiene Vanilla velger biom ut fra. 48 byte, justert til 8 byte.
+Verdiene vanilla velger biom ut fra. 48 byte, justert til 8 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |

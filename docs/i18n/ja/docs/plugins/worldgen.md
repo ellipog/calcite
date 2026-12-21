@@ -1,6 +1,6 @@
 ---
 title: ワールド生成
-description: ワールド生成プロバイダーで、ディメンションの地形をチャンクセクション単位で生成する方法。
+description: プラグインでディメンションを生成する方法。地形だけの置き換えから、ジェネレーター全体まで。
 ---
 
 # ワールド生成
@@ -44,13 +44,91 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `initial_mobs` のラッパーは、バニラのスポーンを維持または抑止し、`worldgen_add_entity` でエンティティを追加できますが、バニラのモブを調べたり書き換えたりすることはできません。バニラのスポーンは引き続き照明計算の後に行われ、プロバイダーのエンティティには通常の ID とシードが使われます。リプレイは記録されたスポーンの判断とエンティティを使います。
 
-明示的な登録関数 `worldgen_claim` にはステージのビットマスクを渡します。このマスクでは、サーフェスルールとカービングは単一の `surface_and_carvers` ステージです。バニラは両方の処理を織り交ぜるため、個別に宣言することはできません。バニラに処理を渡すだけのラッパーは、バニラと完全に同じチャンクを生成する必要があります。
+明示的な登録関数 `worldgen_claim` にはステージのビットマスクを渡します。サーフェスルールとカービングは単一の `surface_and_carvers` ステージですが、プラグインが `carvers` を宣言すると分かれます。その場合、`surface_and_carvers` はサーフェスルールだけを適用し、その後に `carvers` が実行されます。バニラに処理を渡すだけのラッパーは、バニラと完全に同じチャンクを生成する必要があります。
 
-現在、スポーン位置の選択と構造物の検索は置き換えのみ対応しています。ラップ用のマスクにいずれかを含めると `bad_argument` が返ります。
+スポーン位置、構造物とバイオームの検索、基礎の高さは置き換えのみ対応しています。ラップ用のマスクにいずれかを含めると `bad_argument` が返ります。
 
 `structure_starts` の置き換えは、保存形式の構造物の開始データを NBT リストにして `invocation_output` で返します。無効な開始データが一つでもあれば、結果全体を破棄して警告を出します。明示的に要求された場合に限りバニラに委ねます。リプレイはプロバイダーを呼び出さず記録済みの出力を使い、保存したワールドから開始データを変更せずに読み込みます。
 
 呼び出しは複数のワーカースレッドで同時に実行されるため、プロバイダーは呼び出し間で状態を保持してはいけません。チャンクに必要なものはすべて、ステージ、シード、チャンク自身のセクションから得られます。失敗またはフォールトした呼び出しはプラグインのフォールト上限に数えられ、プラグインが無効になると、以降のチャンクは次の取得またはバニラが生成します。
+
+## ジェネレーター全体 {#a-whole-generator}
+
+`@generator` は、プラグインをディメンションのジェネレーターにします。指定したステージでは、バニラは何も生成しません。ステージが失敗するとそのチャンクは生成されず、バニラが代わりに生成することもありません。
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}
+import calcite.attrs.{generator, plugin}
+
+@plugin(id: "plateau")
+pub struct Plateau {
+    generator: Generate
+}
+
+const STONE: u32 = 1
+
+// The height of the land, which a world keeps from the day it's made.
+pub fn settings(_ctx: GlobalCtx) -> List<u8> ! AbiError { return [80] }
+
+// Structure starts, terrain, surface and carvers, features, and the spawn position: 1 + 4 + 8 + 32 + 128.
+@generator(target: "minecraft:overworld", version: "1", stages: 173, settings: "settings")
+pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let top = i32((try ctx.worldgen_config())[0])
+    if op != PROVIDER_WORLDGEN_OP_STAGE { return BlockPos { x: 0, y: top, z: 0 }.encode() }
+    let info = try ctx.worldgen_stage()
+    if info.stage == WORLDGEN_STAGE_TERRAIN {
+        for y in info.min_y / 16..top / 16 {
+            var section = try ctx.worldgen_section_read(y)
+            for i in 0usize..4096 { section.states[i] = STONE }
+            try ctx.worldgen_section_write(y, section)
+        }
+    }
+    if info.stage == WORLDGEN_STAGE_FEATURES { try ctx.worldgen_place_vanilla(VANILLA_PART_FEATURES) }
+    return []
+}
+```
+
+`stages` は、各ステージの `1 << stage` と次の操作の値を足したものです。
+
+| ビット | 値 | 対象 |
+| --- | --- | --- |
+| 0 | 1 | `structure_starts` |
+| 1 | 2 | `biomes` |
+| 2 | 4 | `terrain` |
+| 3 | 8 | `surface_and_carvers` |
+| 5 | 32 | `features` |
+| 6 | 64 | `initial_mobs` |
+| 7 | 128 | スポーン位置 |
+| 8 | 256 | `/locate structure` |
+| 9 | 512 | `/locate biome` |
+| 10 | 1024 | 基礎の高さ |
+| 11 | 2048 | `carvers` |
+
+マスクに含まれないステージはバニラが生成します。`initial_mobs` が失敗した場合、チャンクは最初のモブなしで完成します。
+
+バニラは、配置する構造物を地面に合わせます。地形がバニラのものでない場合は、基礎の高さも宣言してください。宣言しないと、村はバニラの地形での高さに置かれます。`/place structure` と、宣言のない `/locate structure` は、引き続きバニラの高さを使います。
+
+### ワールドに保存される内容 {#what-a-world-remembers}
+
+ジェネレーターを使ってワールドを初めて開くと、ジェネレーターのプラグイン、`version`、ステージ、設定が、ディメンションのフォルダーの `data/calcite/generator.dat` に保存されます。既存のワールドにもこのファイルが作られ、以前のチャンクはそのまま残ります。
+
+プラグインがない場合や、`version` またはステージがファイルと異なる場合、新しいチャンクが以前のチャンクと合わなくなるため、サーバーは起動しません。ワールドを作ったときのバージョンをインストールするか、ファイルを削除して新しいものを受け入れてください。保存された設定はプラグインの設定より優先されます。`settings` が使われるのは設定のないワールドだけで、違いがあればログに記録されます。
+
+同じシードと設定から別のチャンクが生成されるようになるときは、必ず `version` を変更してください。
+
+### 多くのチャンクにまたがる処理 {#work-that-covers-many-chunks}
+
+チャンクは複数のワーカーで、任意の順序で生成されます。川や侵食された山のようにチャンクより大きいものは、どのチャンクが最初に必要としても同じ結果にならなければなりません。シードと領域の位置から決まった大きさの領域ごとに計算し、`worldgen_cache_put` で共有してください。キャッシュは速度のためだけのものです。値はいつでも消えることがあり、2 つのワーカーが同じ値を同時に計算することもあるため、同じキーからは必ず同じバイト列を作ってください。
+
+`features` では、周囲の 8 チャンクも読み書きできます。そこの地形と洞窟は必ず完成していますが、地物はまだのことがあります。ほかのステージでは、キャッシュを使うか、隣の部分をもう一度計算してください。
+
+[`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) モジュールには、パーリンノイズ、シンプレックスノイズ、セルノイズ、尾根や丸い丘を作るオクターブ、歪み、スプライン、シードとハッシュ、そしてキャッシュで共有できる高さの正方格子 `Grid` があります。結果はどのプラットフォームでも、WASM でも同じです。
+
+### チャンクに保存するデータ {#data-kept-with-a-chunk}
+
+`keep_with_chunk(ctx, record)` は、チャンクの生成中に `@save(per: Owner.Chunk)` のレコードを保存します。`terrain` 以降で使えます。以降のステージでは `kept_with_chunk<T>(ctx, chunk_x, chunk_z)` で読みます。チャンクがワールドに入ると、チャンクの保存レコードになり、`chunk_load` イベント以降は `T.of(ctx, chunk)` で読めます。どちらの関数も `calcite.kit` にあります。
+
+[Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md)（英語）は、これらをすべて使うオーバーワールド全体のジェネレーターです。
 
 ## ワーカーキャッシュ {#worker-cache}
 
@@ -73,6 +151,20 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 | `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。 |
 | `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。 |
 | `worldgen_density(function, x, y, z)` | ブロック位置での密度。 | ステージ内で `id_resolve` を使い、`REGISTRY_DENSITY_FUNCTION` から関数を解決します。サンプリングは生成中のディメンションのシードとデータパックを使い、ステージの乱数を消費しません。 |
+| `worldgen_config()` | このワールドでのジェネレーターの設定。 | `@generator` ではない宣言は `unsupported`。 |
+| `worldgen_cache_get(key)`、`worldgen_cache_put(key, value)` | このワールドで宣言のワーカーが共有するバイト列。キーは最大 64 バイト、値は最大 16 MiB です。 | ないキーは `not_found`。 |
+| `worldgen_block_get(pos)`、`worldgen_section_read_at(chunk_x, section_y, chunk_z)` | ブロックのステート、またはセクション。 | チャンクの外は `out_of_region`。`features` では周囲の 8 チャンクの外。 |
+| `worldgen_block_set(pos, state, flags)` | なし。 | `features` でのみ使えます。 |
+| `worldgen_schedule_tick(pos, target, priority)` | なし。チャンクが読み込まれると、ブロックまたは液体が tick を受けます。 | |
+| `worldgen_place_vanilla(parts)` | なし。バニラが、バイオームの地物、構造物のパーツ、またはカービングをステージの結果に加えます。 | すでに実行した部分は `conflict`。`surface_and_carvers` 以外でのカービングと、`features` 以外でのその他の部分は `wrong_phase`。 |
+| `worldgen_place_feature(id, pos, seed)` | なし。 | `features` でのみ使えます。地物がない場合は `not_found`。 |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | なし。 | `features` でのみ使えます。テンプレートがない場合はログに警告が出ます。 |
+| `worldgen_start_structure(structure, any_biome)` | なし。構造物はバニラが配置します。 | `structure_starts` でのみ使えます。 |
+| `worldgen_data_write(key, value)`、`worldgen_data_read(chunk_x, chunk_z, key)` | チャンクに保存したプラグインのデータ。それぞれ最大 64 KiB です。 | データがない場合は `not_found`。 |
+
+`worldgen_height_at`、`worldgen_column_read`、`worldgen_biome_at`、`worldgen_climate`、`worldgen_sea_level` は、プラグインがそこに何を生成したかにかかわらず、ディメンションのバニラのジェネレーターの値を、ワールドのどこについても返します。
+
+`features` の呼び出しで配置したものは、呼び出しが終わった後に、要求した順で反映されます。そのため、同じ呼び出しの中で読み戻すことはできません。セクション全体を書き込むと、それより前にそこへ置いたブロックは破棄されます。
 
 `worldgen_sections_read()` と `worldgen_sections_write(bytes)` でステージ全体を転送できます。バッファーには正確に `height / 16` 個のリトルエンディアンの `ChunkSection` が最下段から順に並びます。変換には `ChunkSection.decode_all` と `ChunkSection.encode_all` を使います。読み取りには保留中の書き込みが含まれ、一括書き込みが拒否されても保留中のセクションは変わりません。
 

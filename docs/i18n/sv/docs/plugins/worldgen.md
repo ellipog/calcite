@@ -1,6 +1,6 @@
 ---
 title: Världsgenerering
-description: Generera en dimensions terräng med en världsgenereringsleverantör, en chunksektion i taget.
+description: Generera en dimension med en plugin, från bara terrängen till en hel generator.
 ---
 
 # Världsgenerering
@@ -44,13 +44,91 @@ Ett äldre dimensionsanspråk ersätter bara vanillas `terrain`-steg, som fyller
 
 En omslutning av `initial_mobs` kan behålla eller undertrycka vanillas spawning och lägga till entiteter med `worldgen_add_entity`, men kan inte granska eller skriva om vanillas mobbar. Vanillas spawning körs fortfarande efter ljussättningen; leverantörens entiteter använder de vanliga entitets-id:na och seeds. Uppspelning använder det inspelade spawnbeslutet och entiteterna.
 
-Den uttryckliga registreringen `worldgen_claim` använder en stegmask. I den masken utgör ytregler och utgrävning ett steg, `surface_and_carvers`. Vanilla varvar dem, så de kan inte göras anspråk på separat. En omslutning som bara skickar vidare till vanilla måste lämna chunken oförändrad jämfört med vanilla.
+Den uttryckliga registreringen `worldgen_claim` använder en stegmask. Ytregler och utgrävning är ett steg, `surface_and_carvers`, så länge ingen plugin gör anspråk på `carvers`. Då tillämpar `surface_and_carvers` bara ytreglerna, och `carvers` körs efter det. En omslutning som bara skickar vidare till vanilla måste lämna chunken oförändrad jämfört med vanilla.
 
-Spawnposition och strukturuppslag går bara att ersätta än så länge. En omslutningsmask som innehåller någon av de åtgärderna returnerar `bad_argument`.
+Spawnposition, uppslag av strukturer och biom samt grundhöjder går bara att ersätta. En omslutningsmask som innehåller någon av dem returnerar `bad_argument`.
 
 För `structure_starts` returnerar en ersättning en NBT-lista med strukturstarter i sparat format via `invocation_output`. En ogiltig start avvisar hela resultatet med en varning. Vanilla används bara om det uttryckligen begärs. Uppspelning använder den inspelade utdatan utan att anropa leverantören, och starter läses in oförändrade från den sparade världen.
 
 Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte behålla tillstånd mellan dem. Allt som en chunk behöver kommer från steget, seeden och chunkens egna sektioner. Ett anrop som misslyckas eller kraschar räknas mot pluginens kraschgräns, och när den har inaktiverats genererar nästa anspråk eller vanilla senare chunkar.
+
+## En hel generator {#a-whole-generator}
+
+`@generator` gör pluginen till generatorn för en dimension. Vanilla gör inget i stegen den anger. Om ett steg misslyckas genereras chunken inte, och vanilla tar inte över.
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}
+import calcite.attrs.{generator, plugin}
+
+@plugin(id: "plateau")
+pub struct Plateau {
+    generator: Generate
+}
+
+const STONE: u32 = 1
+
+// The height of the land, which a world keeps from the day it's made.
+pub fn settings(_ctx: GlobalCtx) -> List<u8> ! AbiError { return [80] }
+
+// Structure starts, terrain, surface and carvers, features, and the spawn position: 1 + 4 + 8 + 32 + 128.
+@generator(target: "minecraft:overworld", version: "1", stages: 173, settings: "settings")
+pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let top = i32((try ctx.worldgen_config())[0])
+    if op != PROVIDER_WORLDGEN_OP_STAGE { return BlockPos { x: 0, y: top, z: 0 }.encode() }
+    let info = try ctx.worldgen_stage()
+    if info.stage == WORLDGEN_STAGE_TERRAIN {
+        for y in info.min_y / 16..top / 16 {
+            var section = try ctx.worldgen_section_read(y)
+            for i in 0usize..4096 { section.states[i] = STONE }
+            try ctx.worldgen_section_write(y, section)
+        }
+    }
+    if info.stage == WORLDGEN_STAGE_FEATURES { try ctx.worldgen_place_vanilla(VANILLA_PART_FEATURES) }
+    return []
+}
+```
+
+`stages` är summan av `1 << stage` för varje steg och de här åtgärderna:
+
+| Bit | Värde | Vad den täcker |
+| --- | --- | --- |
+| 0 | 1 | `structure_starts` |
+| 1 | 2 | `biomes` |
+| 2 | 4 | `terrain` |
+| 3 | 8 | `surface_and_carvers` |
+| 5 | 32 | `features` |
+| 6 | 64 | `initial_mobs` |
+| 7 | 128 | Spawnpositionen |
+| 8 | 256 | `/locate structure` |
+| 9 | 512 | `/locate biome` |
+| 10 | 1024 | Grundhöjder |
+| 11 | 2048 | `carvers` |
+
+Vanilla gör stegen som inte finns med i masken. Om `initial_mobs` misslyckas blir chunken klar utan sina första mobbar.
+
+Vanilla anpassar strukturerna den lägger ut till marken. Gör anspråk på grundhöjder när terrängen inte är vanillas, annars hamnar byar på höjden som vanillas egen terräng skulle ha haft. `/place structure`, och `/locate structure` utan anspråk, använder fortfarande vanillas höjder.
+
+### Vad en värld kommer ihåg {#what-a-world-remembers}
+
+Första gången en värld öppnas med en generator sparar den generatorns plugin, `version`, steg och inställningar i `data/calcite/generator.dat` i dimensionens mapp. En värld som redan finns får också filen, och dess gamla chunkar förblir som de är.
+
+Servern startar inte om pluginen saknas eller om dess `version` eller steg skiljer sig från filen, eftersom nya chunkar inte skulle passa ihop med de gamla. Installera versionen som världen gjordes med, eller ta bort filen för att godta den nya. De sparade inställningarna går före pluginens. `settings` ger bara inställningar till en värld som saknar dem, och en skillnad loggas.
+
+Ändra `version` varje gång samma seed och inställningar skulle ge andra chunkar.
+
+### Arbete som täcker många chunkar {#work-that-covers-many-chunks}
+
+Chunkar genereras i valfri ordning på flera arbetstrådar. Allt som är större än en chunk, som floder eller eroderade berg, måste bli likadant oavsett vilken chunk som frågar först. Räkna ut det för ett fast område från seeden och områdets position, och dela det med `worldgen_cache_put`. Cachen finns bara för hastigheten. Ett värde kan försvinna när som helst, och två arbetstrådar kan räkna ut samma värde samtidigt, så lika nycklar måste alltid ge lika byte.
+
+`features` kan också läsa och ändra de åtta chunkarna runt sin egen. Terrängen och grottorna där är alltid klara, men kanske inte deras egna features. I de andra stegen använder du cachen eller räknar ut grannens del igen.
+
+Modulen [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) har Perlin-, simplex- och cellbrus, oktaver med åsar och rundade kullar, förvrängning, splines, seeds och hashar samt `Grid`, en kvadrat med höjder som kan delas genom cachen. Resultaten är desamma på alla plattformar och i WASM.
+
+### Data som sparas med en chunk {#data-kept-with-a-chunk}
+
+`keep_with_chunk(ctx, record)` sparar en `@save(per: Owner.Chunk)`-post medan chunken genereras, från och med `terrain`, och `kept_with_chunk<T>(ctx, chunk_x, chunk_z)` läser den i ett senare steg. När chunken är i världen är den chunkens sparade post, och `T.of(ctx, chunk)` läser den från och med händelsen `chunk_load`. Båda funktionerna finns i `calcite.kit`.
+
+[Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (på engelska) är en generator för hela Overworld som använder allt det här.
 
 ## Arbetarcache {#worker-cache}
 
@@ -73,6 +151,20 @@ Bara en `WorldgenCtx` har dessa. Anropade genom ABI:t från ett annat omfång mi
 | `worldgen_add_entity(kind, at, nbt)` | Ingenting. | Positionen måste ligga inne i chunken. Extra NBT är tomt eller ett namnlöst compound utan passagerare. Värden sätter typen och positionen. |
 | `worldgen_add_block_entity(pos, nbt)` | Ingenting. | Ett namnlöst compound med ett känt blockentitets-`id`. Värden använder den angivna positionen och behåller resultatet bara om den färdiga terrängen har ett matchande block där. |
 | `worldgen_density(function, x, y, z)` | Densiteten vid ett block. | Slå upp funktionen i `REGISTRY_DENSITY_FUNCTION` med `id_resolve` under steget. Samplingen använder den genererande dimensionens seed och datapaket, utan att förbruka stegets slumpdragningar. |
+| `worldgen_config()` | Generatorns inställningar i den här världen. | `unsupported` för ett anspråk som inte är en `@generator`. |
+| `worldgen_cache_get(key)`, `worldgen_cache_put(key, value)` | Byte som delas av anspråkets arbetstrådar i den här världen. En nyckel är upp till 64 byte och ett värde upp till 16 MiB. | `not_found` för en nyckel som inte finns. |
+| `worldgen_block_get(pos)`, `worldgen_section_read_at(chunk_x, section_y, chunk_z)` | Ett blocks tillstånd, eller en sektion. | `out_of_region` utanför chunken, eller i `features` utanför de åtta runt den. |
+| `worldgen_block_set(pos, state, flags)` | Ingenting. | Fungerar bara i `features`. |
+| `worldgen_schedule_tick(pos, target, priority)` | Ingenting. Blocket eller vätskan tickar när chunken är laddad. | |
+| `worldgen_place_vanilla(parts)` | Ingenting. Vanilla placerar biomens features, strukturernas delar eller sina carvers ovanpå stegets resultat. | `conflict` för en del som redan har körts. `wrong_phase` för carvers utanför `surface_and_carvers`, och för de andra utanför `features`. |
+| `worldgen_place_feature(id, pos, seed)` | Ingenting. | Fungerar bara i `features`. `not_found` om featuren inte finns. |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | Ingenting. | Fungerar bara i `features`. En mall som saknas ger en varning i loggen. |
+| `worldgen_start_structure(structure, any_biome)` | Ingenting. Vanilla lägger ut strukturen. | Fungerar bara i `structure_starts`. |
+| `worldgen_data_write(key, value)`, `worldgen_data_read(chunk_x, chunk_z, key)` | Pluginens data som sparats med en chunk, upp till 64 KiB var. | `not_found` när det inte finns några. |
+
+De här svarar för vanillas egen generator i dimensionen, var som helst i världen, oavsett vad en plugin har genererat där: `worldgen_height_at`, `worldgen_column_read`, `worldgen_biome_at`, `worldgen_climate` och `worldgen_sea_level`.
+
+Det som ett anrop i `features` placerar kommer på plats efter att anropet är klart, i den ordning det begärdes, så samma anrop kan inte läsa tillbaka det. Att skriva en hel sektion kastar block som har satts i den tidigare.
 
 Läs eller skriv hela steget med `worldgen_sections_read()` och `worldgen_sections_write(bytes)`. Bufferten håller exakt `height / 16` på varandra följande `ChunkSection`-poster i little-endian-ordning, nedersta först. Använd `ChunkSection.decode_all` och `ChunkSection.encode_all` för att konvertera den. Läsningar inkluderar väntande skrivningar; en avvisad bulkskrivning ersätter inga väntande sektioner.
 

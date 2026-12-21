@@ -38,6 +38,7 @@ Använd en testserver: klienter som inte annonserar `modded_showcase:version` i 
 ## Exempel på världsgenerering och mob-AI/strid {#world-generation-and-mob-aicombat-showcases}
 
 - [Världsgenerering](../../../../../plugins/samples/worldgen_showcase/README.md) (på engelska): Ersätt Overworlds terräng med granitåsar och seedade dioritådror.
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (på engelska): Generera hela Overworld med eroderade berg, grottor, biom och byar.
 - [Mob-AI och strid](../../../../../plugins/samples/mob_ai_showcase/README.md) (på engelska): Få zombier att jaga grisar och ta halv skada.
 
 ## Hur en plugin är uppbyggd {#how-a-plugin-is-laid-out}

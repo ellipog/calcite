@@ -38,6 +38,7 @@ Bruk en testserver. Klienter må melde fra om `modded_showcase:version` i `minec
 ## Eksempler på verdensgenerering, mob-AI og kamp {#world-generation-and-mob-aicombat-showcases}
 
 - [Verdensgenerering](../../../../../plugins/samples/worldgen_showcase/README.md) – Bytt ut terrenget i Oververdenen med granittrygger og årer av dioritt som følger seedet.
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) – Generer hele Oververdenen med eroderte fjell, huler, biomer og landsbyer.
 - [Mob-AI og kamp](../../../../../plugins/samples/mob_ai_showcase/README.md) – Få zombier til å jakte på griser og ta halv skade.
 
 ## Slik er en plugin bygd opp {#how-a-plugin-is-laid-out}

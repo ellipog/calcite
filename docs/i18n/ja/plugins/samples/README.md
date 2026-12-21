@@ -38,6 +38,7 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 ## ワールド生成と Mob AI・戦闘の実例 {#world-generation-and-mob-aicombat-showcases}
 
 - [ワールド生成](../../../../../plugins/samples/worldgen_showcase/README.md)：オーバーワールドの地形を、花崗岩の尾根とシードで決まる閃緑岩の筋に置き換えます。
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md)：侵食された山、洞窟、バイオーム、村のあるオーバーワールド全体を生成します。
 - [Mob AI・戦闘](../../../../../plugins/samples/mob_ai_showcase/README.md)：ゾンビがブタを狩るようにし、ゾンビが受けるダメージを半分にします。
 
 ## プラグインの構造 {#how-a-plugin-is-laid-out}

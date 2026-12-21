@@ -1,6 +1,6 @@
 ---
 title: Geração de mundo
-description: Como gerar o terreno de uma dimensão com um provedor de worldgen, uma seção de chunk por vez.
+description: Como gerar uma dimensão com um plugin, de apenas o terreno até um gerador completo.
 ---
 
 # Geração de mundo
@@ -44,13 +44,91 @@ Uma reivindicação de dimensão antiga substitui apenas o estágio `terrain` do
 
 Um wrapper de `initial_mobs` pode manter ou suprimir a geração de mobs do vanilla e adicionar entidades com `worldgen_add_entity`, mas não pode inspecionar nem alterar os mobs do vanilla. O vanilla ainda gera seus mobs depois da iluminação. As entidades do provedor usam os IDs e as seeds normais. A reprodução usa a decisão e as entidades gravadas.
 
-O registro explícito com `worldgen_claim` usa uma máscara de estágios. Nessa máscara, as regras de superfície e a escavação formam um único estágio, `surface_and_carvers`. O vanilla intercala as duas operações, então elas não podem ser reivindicadas separadamente. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
+O registro explícito com `worldgen_claim` usa uma máscara de estágios. As regras de superfície e a escavação formam um único estágio, `surface_and_carvers`, a menos que um plugin reivindique `carvers`. Nesse caso, `surface_and_carvers` aplica apenas as regras de superfície e `carvers` roda depois. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
 
-Por enquanto, a escolha do ponto de nascimento e a busca de estruturas só aceitam substituições. Uma máscara de wrapper que inclua qualquer uma dessas operações retorna `bad_argument`.
+O ponto de nascimento, a busca de estruturas e de biomas e as alturas base só aceitam substituições. Uma máscara de wrapper que inclua qualquer uma dessas operações retorna `bad_argument`.
 
 Para `structure_starts`, uma substituição retorna por `invocation_output` uma lista NBT de inícios de estruturas no formato de salvamento. Um início inválido descarta todo o resultado e gera um aviso. O vanilla só é usado se for solicitado explicitamente. A reprodução usa o resultado gravado sem chamar o provedor, e os inícios são recarregados sem alterações do mundo salvo.
 
 As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin e, depois que ele é desativado, a próxima reivindicação ou o vanilla gera os chunks seguintes.
+
+## Um gerador completo {#a-whole-generator}
+
+`@generator` faz do plugin o gerador de uma dimensão. O vanilla não faz nada nos estágios que ele indica. Se um estágio falha, o chunk não é gerado, e o vanilla não assume o lugar dele.
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}
+import calcite.attrs.{generator, plugin}
+
+@plugin(id: "plateau")
+pub struct Plateau {
+    generator: Generate
+}
+
+const STONE: u32 = 1
+
+// The height of the land, which a world keeps from the day it's made.
+pub fn settings(_ctx: GlobalCtx) -> List<u8> ! AbiError { return [80] }
+
+// Structure starts, terrain, surface and carvers, features, and the spawn position: 1 + 4 + 8 + 32 + 128.
+@generator(target: "minecraft:overworld", version: "1", stages: 173, settings: "settings")
+pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let top = i32((try ctx.worldgen_config())[0])
+    if op != PROVIDER_WORLDGEN_OP_STAGE { return BlockPos { x: 0, y: top, z: 0 }.encode() }
+    let info = try ctx.worldgen_stage()
+    if info.stage == WORLDGEN_STAGE_TERRAIN {
+        for y in info.min_y / 16..top / 16 {
+            var section = try ctx.worldgen_section_read(y)
+            for i in 0usize..4096 { section.states[i] = STONE }
+            try ctx.worldgen_section_write(y, section)
+        }
+    }
+    if info.stage == WORLDGEN_STAGE_FEATURES { try ctx.worldgen_place_vanilla(VANILLA_PART_FEATURES) }
+    return []
+}
+```
+
+`stages` é a soma de `1 << stage` para cada estágio e destas operações:
+
+| Bit | Valor | O que abrange |
+| --- | --- | --- |
+| 0 | 1 | `structure_starts` |
+| 1 | 2 | `biomes` |
+| 2 | 4 | `terrain` |
+| 3 | 8 | `surface_and_carvers` |
+| 5 | 32 | `features` |
+| 6 | 64 | `initial_mobs` |
+| 7 | 128 | O ponto de nascimento |
+| 8 | 256 | `/locate structure` |
+| 9 | 512 | `/locate biome` |
+| 10 | 1024 | As alturas base |
+| 11 | 2048 | `carvers` |
+
+O vanilla faz os estágios que ficam fora da máscara. Se `initial_mobs` falha, o chunk é concluído sem seus primeiros mobs.
+
+O vanilla ajusta ao chão as estruturas que distribui. Reivindique as alturas base quando o terreno não for o do vanilla; caso contrário, as vilas ficam na altura que o terreno do vanilla teria. `/place structure`, e `/locate structure` sem uma reivindicação, continuam usando as alturas do vanilla.
+
+### O que um mundo lembra {#what-a-world-remembers}
+
+Na primeira vez que um mundo abre com um gerador, ele salva o plugin do gerador, a `version`, os estágios e as configurações em `data/calcite/generator.dat`, na pasta da dimensão. Um mundo que já existia também recebe o arquivo, e os chunks antigos ficam como estão.
+
+O servidor não inicia se o plugin faltar ou se a `version` ou os estágios forem diferentes dos do arquivo, porque os chunks novos não combinariam com os antigos. Instale a versão com que o mundo foi criado ou apague o arquivo para aceitar a nova. As configurações salvas têm prioridade sobre as do plugin. `settings` só dá configurações a um mundo que não tenha nenhuma, e uma diferença é registrada no log.
+
+Mude `version` sempre que a mesma seed e as mesmas configurações forem gerar outros chunks.
+
+### Trabalho que abrange muitos chunks {#work-that-covers-many-chunks}
+
+Os chunks são gerados em qualquer ordem e em várias threads. Tudo que for maior que um chunk, como rios ou montanhas erodidas, precisa sair igual, seja qual for o chunk que peça primeiro. Calcule para uma área fixa a partir da seed e da posição da área e compartilhe com `worldgen_cache_put`. O cache serve só para ganhar velocidade: um valor pode sumir a qualquer momento, e duas threads podem calcular o mesmo valor ao mesmo tempo, então chaves iguais devem dar sempre bytes iguais.
+
+`features` também pode ler e alterar os oito chunks ao redor do seu. O terreno e as cavernas ali estão sempre prontos, mas talvez não os próprios elementos deles. Nos outros estágios, use o cache ou calcule de novo a parte do vizinho.
+
+O módulo [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) tem ruído Perlin, simplex e celular, oitavas com cristas e colinas arredondadas, distorção, splines, seeds e hashes, e `Grid`, um quadrado de alturas que pode ser compartilhado pelo cache. Os resultados são iguais em todas as plataformas e no WASM.
+
+### Dados guardados com um chunk {#data-kept-with-a-chunk}
+
+`keep_with_chunk(ctx, record)` guarda um registro `@save(per: Owner.Chunk)` enquanto o chunk é gerado, a partir de `terrain`, e `kept_with_chunk<T>(ctx, chunk_x, chunk_z)` o lê em um estágio posterior. Quando o chunk está no mundo, ele é o registro salvo do chunk, e `T.of(ctx, chunk)` o lê a partir do evento `chunk_load`. As duas funções estão em `calcite.kit`.
+
+[Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (em inglês) é um gerador de todo o mundo normal que usa tudo isso.
 
 ## Cache do worker {#worker-cache}
 
@@ -73,6 +151,20 @@ Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham 
 | `worldgen_add_entity(kind, at, nbt)` | Nada. | A posição deve ficar dentro do chunk. O NBT adicional é vazio ou um composto sem nome e sem passageiros. O host define o tipo e a posição. |
 | `worldgen_add_block_entity(pos, nbt)` | Nada. | Um composto sem nome com um `id` conhecido de entidade de bloco. O host usa a posição indicada e só mantém o resultado se o terreno final contiver ali um bloco compatível. |
 | `worldgen_density(function, x, y, z)` | A densidade em um bloco. | Resolva a função em `REGISTRY_DENSITY_FUNCTION` com `id_resolve` durante a etapa. A amostragem usa a semente e os datapacks da dimensão em geração, sem consumir números aleatórios da etapa. |
+| `worldgen_config()` | As configurações do gerador neste mundo. | `unsupported` para uma reivindicação que não é um `@generator`. |
+| `worldgen_cache_get(key)`, `worldgen_cache_put(key, value)` | Bytes compartilhados pelas threads da reivindicação neste mundo. Uma chave tem até 64 bytes e um valor até 16 MiB. | `not_found` para uma chave que não existe. |
+| `worldgen_block_get(pos)`, `worldgen_section_read_at(chunk_x, section_y, chunk_z)` | O estado de um bloco, ou uma seção. | `out_of_region` fora do chunk ou, em `features`, fora dos oito ao redor dele. |
+| `worldgen_block_set(pos, state, flags)` | Nada. | Só funciona em `features`. |
+| `worldgen_schedule_tick(pos, target, priority)` | Nada. O bloco ou fluido recebe o tick quando o chunk está carregado. | |
+| `worldgen_place_vanilla(parts)` | Nada. O vanilla coloca os elementos dos biomas, as peças das estruturas ou a sua escavação sobre o resultado do estágio. | `conflict` para uma parte que já rodou. `wrong_phase` para a escavação fora de `surface_and_carvers` e para o restante fora de `features`. |
+| `worldgen_place_feature(id, pos, seed)` | Nada. | Só funciona em `features`. `not_found` se não existir. |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | Nada. | Só funciona em `features`. Um modelo que falta gera um aviso no log. |
+| `worldgen_start_structure(structure, any_biome)` | Nada. O vanilla distribui a estrutura. | Só funciona em `structure_starts`. |
+| `worldgen_data_write(key, value)`, `worldgen_data_read(chunk_x, chunk_z, key)` | Os dados do plugin guardados com um chunk, até 64 KiB cada. | `not_found` quando não há nenhum. |
+
+Estas respondem pelo gerador do próprio vanilla na dimensão, em qualquer lugar do mundo, seja o que for que um plugin tenha gerado ali: `worldgen_height_at`, `worldgen_column_read`, `worldgen_biome_at`, `worldgen_climate` e `worldgen_sea_level`.
+
+O que uma chamada coloca em `features` é aplicado depois que ela termina, na ordem em que foi pedido, então a mesma chamada não consegue ler de volta. Gravar uma seção inteira descarta os blocos colocados nela antes.
 
 `worldgen_sections_read()` e `worldgen_sections_write(bytes)` transferem o estágio inteiro. O buffer contém exatamente `height / 16` registros `ChunkSection` consecutivos em ordem little-endian, de baixo para cima. Use `ChunkSection.decode_all` e `ChunkSection.encode_all` para convertê-lo. A leitura inclui as escritas pendentes; uma escrita em lote rejeitada não substitui nenhuma seção pendente.
 

@@ -258,7 +258,7 @@ Resultat: `bytes`. Innstillingene.
 
 ## worldgen_block_get
 
-En blokk i chunken som genereres, med kallets egne endringer av seksjoner og blokker. I `features` kan også de åtte chunkene rundt leses, slik de er når kallet starter. Terrenget og hulene deres er alltid på plass, men kanskje ikke deres egne features. Etter `provider_call_vanilla` leses resultatet fra Vanilla.
+En blokk i chunken som genereres, med kallets egne endringer av seksjoner og blokker. I `features` kan også de åtte chunkene rundt leses, slik de er når kallet starter. Terrenget og hulene deres er alltid på plass, men kanskje ikke deres egne features. Etter `provider_call_vanilla` leses resultatet fra vanilla.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -380,7 +380,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_place_vanilla
 
-Kjører deler av Vanillas eget arbeid over resultatet av kallet. `structures` og `features` virker i `features`, i rekkefølge med blokkene som settes. `carvers` virker i `surface_and_carvers` og gjør ingenting der en plugin har reservert trinnet `carvers`. Andre kombinasjoner gir `wrong_phase`. En del som allerede er bestilt i kallet, eller som kjørte med `provider_call_vanilla`, gir `conflict`.
+Kjører deler av vanillas eget arbeid over resultatet av kallet. `structures` og `features` virker i `features`, i rekkefølge med blokkene som settes. `carvers` virker i `surface_and_carvers` og gjør ingenting der en plugin har reservert trinnet `carvers`. Andre kombinasjoner gir `wrong_phase`. En del som allerede er bestilt i kallet, eller som kjørte med `provider_call_vanilla`, gir `conflict`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -417,7 +417,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_biome_at
 
-Biomet Vanillas generator for dimensjonen har ved en blokk, hvor som helst i verdenen. Egendefinerte biomer er ikke med. Dimensjonens egne innstillinger fra datapakker brukes.
+Biomet vanillas generator for dimensjonen har ved en blokk, hvor som helst i verdenen. Egendefinerte biomer er ikke med. Dimensjonens egne innstillinger fra datapakker brukes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -435,7 +435,7 @@ Resultat: `u32`. Biomets kjøretids-ID, som i `ChunkSection`.
 
 ## worldgen_climate
 
-Klimaet Vanillas generator for dimensjonen har ved en blokk, hvor som helst i verdenen.
+Klimaet vanillas generator for dimensjonen har ved en blokk, hvor som helst i verdenen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -453,7 +453,7 @@ Resultat: [`layout:ClimatePoint`](types.md#climatepoint). Klimaet.
 
 ## worldgen_height_at
 
-Høyden på Vanillas grunnterreng i en kolonne, hvor som helst i verdenen, før overflateregler, huler og features.
+Høyden på vanillas grunnterreng i en kolonne, hvor som helst i verdenen, før overflateregler, huler og features.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -473,7 +473,7 @@ Resultat: `i32`. Y-en over den høyeste blokken som teller.
 
 ## worldgen_column_read
 
-Blokkene i Vanillas grunnterreng i en kolonne, hvor som helst i verdenen, før overflateregler, huler og features.
+Blokkene i vanillas grunnterreng i en kolonne, hvor som helst i verdenen, før overflateregler, huler og features.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -492,7 +492,7 @@ Resultat: `bytes`. Én blokktilstands-ID per blokk som `u32` i little-endian-for
 
 ## worldgen_sea_level
 
-Havnivået i Vanillas generator for dimensjonen.
+Havnivået i vanillas generator for dimensjonen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
