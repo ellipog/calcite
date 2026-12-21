@@ -369,19 +369,78 @@ impl Component {
     }
 
     /// The component as text, as vanilla's `getString` gives it: its contents, with a
-    /// translation's text from `lang` and its arguments put in, then its siblings'.
+    /// translation's text from `lang` and its arguments put in, then its siblings'. It ends at
+    /// 1,048,576 UTF-16 units or 65,536 pieces, as vanilla's does.
     pub fn get_string(self, lang: Language) -> String {
-        var out = String()
-        self.append_string(lang, mut out)
-        return out
+        var out = Shown()
+        _ = self.append_string(lang, mut out)
+        return out.text
     }
 
-    fn append_string(self, lang: Language, out: mut String) {
-        self.contents.append_string(lang, mut out)
-        for e in self.extra {
-            e.append_string(lang, mut out)
+    // False once `out` is full, which ends the visit, as each `append_string` does.
+    fn append_string(self, lang: Language, out: mut Shown) -> bool {
+        out.visits += 1
+        if out.visits > MAX_SHOWN_VISITS or not self.contents.append_string(lang, mut out) {
+            return false
         }
+        for e in self.extra {
+            if not e.append_string(lang, mut out) {
+                return false
+            }
+        }
+        return true
     }
+}
+
+// `Component.STRING_SIZE_LIMIT`, the most UTF-16 units `getString` gives.
+const MAX_SHOWN_UNITS: usize = 1048576
+// `FormattedText.DEFAULT_MAX_ITERATION`, the most pieces `visit` hands its consumer.
+const MAX_SHOWN_PIECES: usize = 65536
+// The most components one text visits, a bound of Calcite's own.
+const MAX_SHOWN_VISITS: usize = 262144
+
+// A component's text as `getString` gathers it, with how much of its limits it has used.
+struct Shown {
+    text: String = String()
+    units: usize = 0
+    pieces: usize = 0
+    visits: usize = 0
+}
+
+impl Shown {
+    // Adds a piece of text, cut where the limit is, or false where there's no more room, as
+    // vanilla's bounded consumer stops. Half of a surrogate pair at the cut is left out, since a
+    // `String` holds only Unicode.
+    fn put(mut self, piece: String) -> bool {
+        self.pieces += 1
+        if self.pieces > MAX_SHOWN_PIECES or self.units >= MAX_SHOWN_UNITS {
+            return false
+        }
+        let n = piece.utf16_len()
+        let left = MAX_SHOWN_UNITS - self.units
+        if n <= left {
+            self.text.push_str(piece)
+            self.units += n
+            return true
+        }
+        var used: usize = 0
+        for r in piece.runes() {
+            used += if u32(r) > 0xFFFF { 2 } else { 1 }
+            if used > left {
+                break
+            }
+            self.text.push(r)
+        }
+        self.units = MAX_SHOWN_UNITS
+        return true
+    }
+}
+
+// A piece of a translation's format, as vanilla's `decomposeTemplate` takes it apart: text, or
+// the argument at an index.
+enum Piece {
+    Text(String)
+    Arg(usize)
 }
 
 fn either_error(first: String, second: String) -> String {
@@ -840,19 +899,18 @@ impl Contents {
     // The contents as `visit` gives them to a `ContentConsumer`, as `getString` reads them: a key
     // binding's name, as the server's default `KeybindResolver` gives it, a selector as written,
     // an object's fallback, and nothing for a score or NBT, which only a command fills in.
-    fn append_string(self, lang: Language, out: mut String) {
-        match self {
-            Contents.Text(t) => out.push_str(t),
+    fn append_string(self, lang: Language, out: mut Shown) -> bool {
+        return match self {
+            // Empty text gives no piece.
+            Contents.Text(t) => t.is_empty() or out.put(t),
             Contents.Translatable(t) => t.append_string(lang, mut out),
-            Contents.Keybind(name) => out.push_str(name),
-            Contents.Score(_) => {},
-            Contents.Selector(s) => out.push_str(s.pattern),
-            Contents.Nbt(_) => {},
-            Contents.Object(o) => {
-                match o.fallback {
-                    some(f) => f.value.append_string(lang, mut out),
-                    none => out.push_str(o.info.default_fallback()),
-                }
+            Contents.Keybind(name) => out.put(name),
+            Contents.Score(_) => true,
+            Contents.Selector(s) => out.put(s.pattern),
+            Contents.Nbt(_) => true,
+            Contents.Object(o) => match o.fallback {
+                some(f) => f.value.append_string(lang, mut out),
+                none => out.put(o.info.default_fallback()),
             },
         }
     }
@@ -964,24 +1022,24 @@ fn short_name(id: Identifier) -> String {
 impl Argument {
     /// The argument as text: a component's `getString`, or a number's or boolean's `toString`.
     pub fn get_string(self, lang: Language) -> String {
-        var out = String()
-        self.append_string(lang, mut out)
-        return out
+        var out = Shown()
+        _ = self.append_string(lang, mut out)
+        return out.text
     }
 
-    fn append_string(self, lang: Language, out: mut String) {
-        match self {
+    fn append_string(self, lang: Language, out: mut Shown) -> bool {
+        return match self {
             Argument.Text(c) => c.append_string(lang, mut out),
             Argument.Number(t) => match t {
-                Tag.Byte(v) => out.push_str("{v}"),
-                Tag.Short(v) => out.push_str("{v}"),
-                Tag.Int(v) => out.push_str("{v}"),
-                Tag.Long(v) => out.push_str("{v}"),
-                Tag.Float(v) => out.push_str("{v}"),
-                Tag.Double(v) => out.push_str("{v}"),
-                _ => out.push_str(t.to_snbt()),
+                Tag.Byte(v) => out.put("{v}"),
+                Tag.Short(v) => out.put("{v}"),
+                Tag.Int(v) => out.put("{v}"),
+                Tag.Long(v) => out.put("{v}"),
+                Tag.Float(v) => out.put("{v}"),
+                Tag.Double(v) => out.put("{v}"),
+                _ => out.put(t.to_snbt()),
             },
-            Argument.Bool(b) => out.push_str("{b}"),
+            Argument.Bool(b) => out.put("{b}"),
         }
     }
 
@@ -1017,43 +1075,53 @@ impl Translation {
     // The translation as text, as vanilla's `TranslatableContents.decompose` makes it: the key's
     // text in `lang`, or the fallback, or the key, with the arguments put in. Text that isn't a
     // format vanilla reads is shown as it is.
-    fn append_string(self, lang: Language, out: mut String) {
+    fn append_string(self, lang: Language, out: mut Shown) -> bool {
         let format = match self.fallback {
             some(f) => lang.get_or_default(self.key, f),
             none => lang.get_or_default(self.key, self.key),
         }
-        var filled = String()
-        if self.fill(format, lang, mut filled) {
-            out.push_str(filled)
-        } else {
-            out.push_str(format)
+        let pieces = self.pieces(format) else return out.put(format)
+        for p in pieces {
+            let more = match p {
+                Piece.Text(t) => out.put(t),
+                Piece.Arg(i) => self.args[i].append_string(lang, mut out),
+            }
+            if not more {
+                return false
+            }
         }
+        return true
     }
 
-    // The format with each `%s` the next argument, each `%n$s` the nth, and each `%%` a `%`, as
-    // vanilla's `decomposeTemplate` reads it with its pattern: a `%`, digits and a `$` if it's
-    // positional, then a letter, a `%` or the end. False where vanilla throws: another letter,
+    // The format's pieces: each `%s` the next argument, each `%n$s` the nth, and each `%%` a `%`,
+    // as vanilla's `decomposeTemplate` reads it with its pattern: a `%`, digits and a `$` if it's
+    // positional, then a letter, a `%` or the end. None where vanilla throws: another letter,
     // a `%` the pattern doesn't match, or an argument that isn't there.
-    fn fill(self, format: String, lang: Language, out: mut String) -> bool {
+    fn pieces(self, format: String) -> List<Piece>? {
         let n = format.len()
+        var out = List<Piece>()
         var next: usize = 0
         var i: usize = 0
         loop {
             let at = match format[i..].find("%") {
                 some(a) => i + a,
                 none => {
-                    out.push_str(format[i..])
-                    return true
+                    if i < n {
+                        out.push(Piece.Text(format[i..].copy()))
+                    }
+                    return some(out)
                 },
             }
-            out.push_str(format[i..at])
+            if at > i {
+                out.push(Piece.Text(format[i..at].copy()))
+            }
             var digits = at + 1
             var position: i64 = 0
             while digits < n and is_digit(format.byte_at(digits)) {
                 position = position * 10 + i64(format.byte_at(digits) - 48)
                 if position > 2147483647 {
                     // Integer.parseInt fails.
-                    return false
+                    return none
                 }
                 digits += 1
             }
@@ -1065,30 +1133,30 @@ impl Translation {
             }
             if kind == n {
                 // The pattern takes a `%` at the end as a format with no letter.
-                return false
+                return none
             }
             let letter = format.byte_at(kind)
             if letter == 37 and kind == at + 1 {
-                out.push('%')
+                out.push(Piece.Text(String("%")))
                 i = kind + 1
                 continue
             }
             if letter != 115 {
-                return false
+                return none
             }
             var index = next
             if positional {
                 if position == 0 {
-                    return false
+                    return none
                 }
                 index = usize.wrap(position - 1)
             } else {
                 next += 1
             }
             if index >= self.args.len() {
-                return false
+                return none
             }
-            self.args[index].append_string(lang, mut out)
+            out.push(Piece.Arg(index))
             i = kind + 1
         }
     }
