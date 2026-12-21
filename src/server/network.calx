@@ -205,7 +205,7 @@ import server.terrain_loan.{BlockChange, TerrainDestination, TerrainLoan, barrie
 import std.mail.{Mail}
 import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
-import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
+import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, gate_hello, phase_byte}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
 import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
@@ -38535,13 +38535,15 @@ impl Network {
         }
     }
 
+    // A frame a plugin's translator sends the client, in the client's protocol. No gate records
+    // follow it: `con.last_sent` names the server's packet sent before it, whose records were
+    // queued then (CAL-1874).
     fn write_wire_frame(mut self, con: mut Connection, raw: own List<u8>) {
         if self.dry != none or con.gone or con.closing { return }
         self.drain_fast_send(mut con)
         self.link.sent(con.conn, raw)
         if self.sending.contain_test or not con.out.push_plain(raw) {
             con.out.packet(raw)
-            Network.gate_records(mut con)
         }
         self.list(mut con)
     }
@@ -79967,8 +79969,8 @@ impl Network {
                         con.last_sent = (con.outbound, fan.pid)
                         if self.sending.contain_test or not con.out.push_plain(outgoing) {
                             con.out.packet(outgoing)
-                            Network.gate_records(mut con)
                         }
+                        Network.gate_records(mut con)
                         if not con.listed {
                             con.listed = true
                             list_conn = some(con.conn)
@@ -80125,8 +80127,8 @@ impl Network {
                 con.last_sent = (con.outbound, pid)
                 if self.sending.contain_test or not con.out.push_plain(outgoing) {
                     con.out.packet(outgoing)
-                    Network.gate_records(mut con)
                 }
+                Network.gate_records(mut con)
                 if not con.listed {
                     con.listed = true
                     list_conn = some(con.conn)
@@ -153387,8 +153389,8 @@ impl Network {
             con.last_sent = sent_now
             if self.sending.contain_test or not con.out.push_plain(wire_out) {
                 con.out.packet(wire_out)
-                Network.gate_records(mut con)
             }
+            Network.gate_records(mut con)
             self.list(mut con)
         }
         if ran_translator or not con.hooks.frame_ops.is_empty() {
@@ -156928,6 +156930,94 @@ fn oversized_plugin_suggestions_leave_connection_open() {
     assert(server.sending.wire_bytes > 0, "no suggestion reply was written")
     let logs = server.take_logs()
     assert(logs.len() == 1 and logs[0].level == LogLevel.Warn and logs[0].message.contains("oversized"), "expected one warning naming the plugin")
+}
+
+// What the client of a gated, unencrypted connection is sent, till the connection ends, as it
+// logs in, finishes configuration, gets a translator's frame and is asked back to configuration,
+// through `send`, `write_wire_frame` and `send_bytes_slot`: through `Outbox.push_plain`, or with
+// each packet encoded as a batch where `encoded`, as `--contain-test codec` has it (CAL-1874).
+fn gated_transitions_wire(encoded: bool) -> List<u8> {
+    let net = Net.new()!
+    let (network, conn, client) = connected_server(net)
+    var server = network
+    server.sending.contain_test = encoded
+    let slot = conn.slot()
+    var con = server.take_conn(slot)!
+    con.out.set_gated(true)
+    let profile = GameProfile { id: Uuid.new(1, 2), name: "Alex", properties: [] }
+    con.profile = some(profile.copy())
+    con.phase = Phase.Login
+    con.outbound = State.Login
+    server.send(mut con, ClientboundLoginFinished { profile: profile, session_id: Uuid.new(3, 4) }, State.Login)
+    con.phase = Phase.Configuration
+    con.outbound = State.Configuration
+    server.send(mut con, ClientboundFinishConfiguration {}, State.Configuration)
+    con.phase = Phase.Play
+    con.outbound = State.Play
+    server.write_wire_frame(mut con, [9u8, 1u8, 2u8, 3u8])
+    server.put_conn(slot, con)
+    server.send_bytes_slot(slot, encode_play_with(ClientboundStartConfiguration {}, none))
+    var back = server.take_conn(slot)!
+    back.out.end()
+    back.out.flush_now()
+    server.put_conn(slot, back)
+    server.flush()
+    var wire = List<u8>()
+    var events = List<Event>()
+    var closed = false
+    var polls = 0
+    while not closed and polls < 100 {
+        polls += 1
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) if c == client => _ = net.read(c, mut wire),
+                Event.Closed(c) if c == client => closed = true,
+                _ => _ = server.handle(e, 0),
+            }
+        }
+    }
+    assert(closed, "the connection never ended")
+    return wire
+}
+
+// The gate's records in `wire`, each its kind and body.
+fn gate_records_of(wire: List<u8>) -> List<(u8, List<u8>)> {
+    var recs = Records.new()
+    recs.push(wire)
+    var out = List<(u8, List<u8>)>()
+    while let rec = recs.next()! {
+        out.push(rec)
+    }
+    assert(recs.waiting() == 0, "bytes left after the last record")
+    return out
+}
+
+// A gated, unencrypted connection's small packets that change the client's state go through
+// `Outbox.push_plain`, and the gate is still told the state each leaves the client in, with the
+// profile at the login's end, once each, in the same bytes as where every packet's encoded
+// (CAL-1874).
+@test
+fn gated_plain_packets_keep_gate_records() {
+    let fast = gated_transitions_wire(false)
+    let encoded = gated_transitions_wire(true)
+    var kinds = List<u8>()
+    var said = List<String>()
+    for (kind, body) in gate_records_of(fast) {
+        kinds.push(kind)
+        if kind == PHASE or kind == CLOSE {
+            said.push("{kind} {body}")
+        } else if kind == PROFILE {
+            var r = Reader.new(body.copy())
+            said.push("profile {GameProfile.read(mut r)!.name}")
+        }
+    }
+    // The translator's frame and the request back to configuration share a `Data` record.
+    assert(kinds == [DATA, PROFILE, PHASE, DATA, PHASE, DATA, PHASE, CLOSE], "records {kinds}")
+    let config = phase_byte(State.Configuration)
+    let play = phase_byte(State.Play)
+    assert(said == [String("profile Alex"), "{PHASE} [{config}]", "{PHASE} [{play}]", "{PHASE} [{config}]", "{CLOSE} [0]"], "said {said}")
+    assert(fast == encoded, "push_plain's bytes differ from the batch's: {fast.len()} against {encoded.len()}")
 }
 
 pub fn encode_play_with<T: Wire + Packet>(p: T, registries: Shared<Registries>?) -> List<u8> {
