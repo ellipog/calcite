@@ -57,7 +57,7 @@ import worldgen.generator.{BLOCK_SHIFT, CenterEvent, DecorateJob, FinishJob, Gen
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{Start, piece_changed, start_of_tag}
+import worldgen.pieces.{LateStarts, Start, StartPatch, piece_changed, start_of_tag, with_late_pieces}
 import nbt.tag.{Tag}
 import worldgen.references.{Refs, StartMap, beardifier_for, chunk_key, create_references, read_back, references_read}
 import worldgen.region.{BlockEntity, PoiChange, RegionChunk}
@@ -354,6 +354,9 @@ pub struct Scheduler {
     // CAL-593), with a reverse index from each watched undecorated chunk to its start origins.
     changed: Map<i64, ChangedWatch> = Map<i64, ChangedWatch>()
     changed_by_chunk: Map<i64, List<i64>> = Map<i64, List<i64>>()
+    // The pieces decorations changed of starts, to be put in each copy of them taken out of
+    // here, `take_late_starts` (CAL-2554).
+    late_out: Deque<LateStarts> = Deque<LateStarts>()
     // The chunks read at `STRUCTURE_STARTS` (`starts_tag(..., true)`) not yet past starts, to be
     // saved at `minecraft:structure_starts` by `parked_starts` if parked before terrain (CAL-526).
     starts_to_park: Set<i64> = Set<i64>()
@@ -1987,7 +1990,7 @@ impl Scheduler {
     /// put in and taken out of its maps back as its terrain's read again, so its block entities go
     /// in the order they would have, `carried` (CAL-1322).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, late_out: late_out, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, watch) in changed {
@@ -2032,6 +2035,8 @@ impl Scheduler {
         // (CAL-1334).
         fresh.refs_read = refs_read
         fresh.refs_saved_read = refs_saved_read
+        // What's still to go to the saves (CAL-2554).
+        fresh.late_out = late_out
         return fresh
     }
 
@@ -3715,6 +3720,13 @@ impl Scheduler {
             }
             var updated = cur.value.copy()
             var targets = List<i64>()
+            let sx = i32.wrap(k)
+            let sz = i32.wrap(k >> 32)
+            // What changed reaches each copy of its starts taken out of here as a late piece: its
+            // finishing's, its save, and what the server holds of it, finished or held part-way
+            // (CAL-2554).
+            let finishing = self.finish_out(sx, sz)
+            var late = List<StartPatch>()
             for s in 0..sh.value.len() {
                 for i in 0..sh.value[s].pieces.len() {
                     let b = updated[s].pieces[i].bb
@@ -3735,14 +3747,19 @@ impl Scheduler {
                                     }
                                 }
                             }
+                            let now = sh.value[s].pieces[i].tag()
+                            if not now.java_equals(updated[s].pieces[i].tag()) {
+                                late.push(StartPatch { id: updated[s].id.copy(), piece: i, tag: now })
+                            }
                             updated[s].pieces[i] = sh.value[s].pieces[i].copy()
                         }
                     }
                 }
             }
             self.starts.put(self.structures, k, Shared(updated))
-            let sx = i32.wrap(k)
-            let sz = i32.wrap(k >> 32)
+            if not late.is_empty() {
+                self.late_out.push_last(LateStarts { x: sx, z: sz, finishing: finishing, pieces: late })
+            }
             let need_fin = not self.is_finished_or_full(sx, sz)
             if need_fin or not targets.is_empty() {
                 self.watch_changed(k, need_fin, targets)
@@ -3767,6 +3784,20 @@ impl Scheduler {
         }
         let f = node(FINISH, x, z)
         return self.nodes.contains(f) and self.nodes[f].state == DONE
+    }
+
+    // Whether the chunk's finishing is out: it took its copy of the chunk's starts, and what it
+    // made isn't back.
+    fn finish_out(self, x: i32, z: i32) -> bool {
+        let f = node(FINISH, x, z)
+        return self.nodes.contains(f) and self.nodes[f].state == RUNNING
+    }
+
+    /// The next chunk whose starts a decoration changed, with the pieces it changed, oldest first
+    /// (CAL-2554), to be put in each copy of them taken out of here: what its finishing makes,
+    /// where it's out, and its save, wherever it's held or written, finished or part-way.
+    pub fn take_late_starts(mut self) -> LateStarts? {
+        return self.late_out.pop_first()
     }
 
     fn watch_changed(mut self, start_key: i64, need_finish: bool, targets: List<i64>) {
@@ -3897,6 +3928,8 @@ pub struct Generator {
     // In a replay, the decorations the recording's generator did, in its order, not yet done
     // here (CAL-903).
     scripted: Deque<(i32, i32)> = Deque<(i32, i32)>()
+    // The chunks whose starts decorations changed, for `take_late_starts` (CAL-2554).
+    late: Deque<LateStarts> = Deque<LateStarts>()
     /// What went wrong making chunks, to be logged, oldest first.
     pub problems: List<Entry>
 }
@@ -4135,6 +4168,7 @@ impl Generator {
             }
             let job = self.s.next() else return none
             self.s.take(self.worker.run(job))
+            self.take_late()
         }
     }
 
@@ -4210,6 +4244,7 @@ impl Generator {
         while let (fx, fz, chunk, rest) = self.s.take_finished() {
             self.finished.insert(chunk_key(fx, fz), (chunk, rest))
         }
+        self.take_late()
         for p in self.s.problems {
             self.problems.push(p.copy())
         }
@@ -4252,11 +4287,32 @@ impl Generator {
             while let (fx, fz, chunk, rest) = self.s.take_finished() {
                 self.finished.insert(chunk_key(fx, fz), (chunk, rest))
             }
+            self.take_late()
             for p in self.s.problems {
                 self.problems.push(p.copy())
             }
             self.s.problems.clear()
         }
         return self.finished[key].copy()
+    }
+
+    /// The next chunk whose starts a decoration changed, with the pieces it changed, oldest first,
+    /// for what holds or saves it, finished or part-way, to put them in (CAL-2554). What it keeps
+    /// of a finished chunk has them already.
+    pub fn take_late_starts(mut self) -> LateStarts? {
+        return self.late.pop_first()
+    }
+
+    // Puts the pieces decorations changed of each finished chunk's starts in what's kept of it,
+    // and keeps them for `take_late_starts`.
+    fn take_late(mut self) {
+        while let l = self.s.take_late_starts() {
+            if let (chunk, rest) = self.finished.remove(chunk_key(l.x, l.z)) {
+                var r = rest
+                r.structures = with_late_pieces(r.structures, l.pieces)
+                self.finished.insert(chunk_key(l.x, l.z), (chunk, r))
+            }
+            self.late.push_last(l)
+        }
     }
 }

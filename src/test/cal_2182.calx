@@ -1,0 +1,309 @@
+/// Regression tests for CAL-2182: a bulk pregeneration whose area is no bigger than the
+/// generator's admission window had every want let in at once, so at most one waited, and the
+/// generator started one worker for it however much work was out. Covered:
+/// - in play, one chunk asked starts one worker, as before;
+/// - in bulk, an area under the window starts more than one worker where the processors allow
+///   it, and no more than `chunk-workers`;
+/// - every chunk asked arrives, and the jobs close with one `Done.Drained` and one `Done.Closed`.
+module test.cal_2182
+
+import json.tree.{parse}
+import pack.data.{Data, Place}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag as RegTag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done}
+import server.play.{block_states}
+import server.threads.{here}
+import std.fs.{is_dir, list, make_dir_all, read_text, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat}
+import world.pos.{ChunkPos}
+import worldgen.flat_gen.{FlatGen}
+import worldgen.generator.{GenSetup, Worker}
+
+const DEADLINE_NS: u64 = 60000000000
+// How long a count of workers is watched for one more to name itself.
+const SETTLE_NS: u64 = 1000000000
+const WORKERS: i32 = 4
+// The bulk area's side: 81 chunks, under the bulk window of 128 wants for four workers.
+const SIDE: i32 = 9
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// A flat generator with nothing to decorate, as CAL-1798's tests make it.
+fn make_fast_setup() -> (ChunkContext, GenSetup) {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    var b_idx: usize = 0
+    var f_idx: usize = 0
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        if names[i] == "block" {
+            b_idx = i
+        }
+        if names[i] == "fluid" {
+            f_idx = i
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    biomes.tags.push(RegTag { name: Identifier { namespace: "minecraft", path: "mineshaft_blocking" }, values: [] })
+    let regs = Registries { synced: [biomes.copy()], builtin: builtin.copy(), world: [] }
+    let table = block_states(regs)!
+    let fmt = ChunkFormat.new(regs)!
+    let ctx = ChunkContext { format: fmt, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+
+    let noise_json = String(#"{"base_octave":-1}"#)
+    let noise_names: List<str> = [
+        "clay_bands_offset",
+        "surface",
+        "surface_secondary",
+        "badlands_pillar",
+        "badlands_pillar_roof",
+        "badlands_surface",
+        "iceberg_pillar",
+        "iceberg_pillar_roof",
+        "iceberg_surface",
+    ]
+    var files = List<(String, Place)>()
+    for n in noise_names {
+        files.push(("data/minecraft/worldgen/noise/{n}.json", Place.Bytes(noise_json.to_bytes())))
+    }
+    let biome_json = String(#"{"has_precipitation":false,"temperature":0.8,"downfall":0.4,"carvers":[],"features":[]}"#)
+    files.push((String("data/minecraft/worldgen/biome/plains.json"), Place.Bytes(biome_json.to_bytes())))
+    let empty_tag = String(#"{"values":[]}"#)
+    files.push((String("data/minecraft/tags/worldgen/feature/can_spawn_from_bone_meal.json"), Place.Bytes(empty_tag.to_bytes())))
+    let data = Shared(Data.new([], files))
+
+    let inline_json = parse(String(#"{"legacy_random_source":false,"disable_mob_generation":true,"sea_level":63,"default_fluid":"minecraft:water","noise":{"min_y":-64,"height":384},"noise_router":{"temperature":0.0,"vegetation":0.0,"continents":0.0,"erosion":0.0,"depth":0.0,"ridges":0.0,"final_density":0.0,"chunk_surface_level":0.0},"material_rule":{"type":"minecraft:sequence","sequence":[]}}"#))!
+    let source_json = parse(String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#))!
+    let setup = GenSetup {
+        settings: String("minecraft:overworld"),
+        inline_settings: some(inline_json),
+        blocks: builtin[b_idx].copy(),
+        fluids: builtin[f_idx].copy(),
+        biomes: biomes,
+        table: table,
+        uncarvable: [],
+        seed: 2182,
+        source: some(source_json),
+        data: some(data.copy()),
+        flat: some(FlatGen { layers: [1] }),
+        structures: false,
+    }
+    match Worker.new(data.value.copy(), setup.copy()) {
+        ok(_) => {},
+        err(e) => panic("Worker.new failed: {e}"),
+    }
+    return (ctx, setup)
+}
+
+fn fresh_dir(root: String, name: str) -> String {
+    let dir = join(root, name)
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    make_dir_all(dir.copy())!
+    return dir
+}
+
+// How many of this process's threads are generator workers, by their name, where the system says
+// (Linux). One that ends as it's looked at isn't counted.
+fn worldgen_threads() -> usize? {
+    let tasks = String("/proc/self/task")
+    if not is_dir(tasks.copy()) {
+        return none
+    }
+    let ids = match list(tasks.copy()) {
+        ok(l) => l,
+        err(_) => return none,
+    }
+    var n = 0usize
+    for id in ids {
+        let comm = match read_text(join(tasks.copy(), "{id}/comm")) {
+            ok(t) => t ?? String(),
+            err(_) => String(),
+        }
+        if comm.trim() == "Worldgen" {
+            n += 1
+        }
+    }
+    return some(n)
+}
+
+struct Counts {
+    drained: usize = 0
+    closed: usize = 0
+}
+
+fn record(d: Done, counts: mut Counts, arrived: mut List<ChunkPos>) {
+    match d {
+        Done.Drained => counts.drained += 1,
+        Done.Closed(_, _) => counts.closed += 1,
+        Done.Chunk(pos, _, _, _, _) => {
+            if not arrived.contains(pos) {
+                arrived.push(pos)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn drain_now(jobs: mut ChunkJobs, counts: mut Counts, arrived: mut List<ChunkPos>) {
+    var pending = jobs.take_done()
+    while let d = pending.pop_first() {
+        record(d, mut counts, mut arrived)
+    }
+}
+
+// Polls till every chunk in `wanted` has come back.
+fn wait_for_chunks(net: Net, jobs: mut ChunkJobs, wanted: List<ChunkPos>, counts: mut Counts, label: str) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var arrived = List<ChunkPos>()
+    loop {
+        drain_now(mut jobs, mut counts, mut arrived)
+        var all = true
+        for p in wanted {
+            if not arrived.contains(p) {
+                all = false
+            }
+        }
+        if all {
+            return
+        }
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "{label}: {arrived.len()} of {wanted.len()} chunks came back")
+        net.poll(20, mut events)
+    }
+}
+
+fn close_jobs(net: Net, jobs: mut ChunkJobs, counts: mut Counts, label: str) {
+    var events = List<Event>()
+    var arrived = List<ChunkPos>()
+    let start = unsafe { Instant.now() }
+    jobs.close()
+    drain_now(mut jobs, mut counts, mut arrived)
+    while counts.drained == 0 {
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "{label}: timed out waiting for Done.Drained")
+        net.poll(20, mut events)
+        drain_now(mut jobs, mut counts, mut arrived)
+    }
+    jobs.close_io()
+    while counts.closed == 0 {
+        check(unsafe { Instant.now() }.nanos_since(start) < DEADLINE_NS, "{label}: timed out waiting for Done.Closed")
+        net.poll(20, mut events)
+        drain_now(mut jobs, mut counts, mut arrived)
+    }
+    drain_now(mut jobs, mut counts, mut arrived)
+    check(counts.drained == 1, "{label}: expected 1 Done.Drained, got {counts.drained}")
+    check(counts.closed == 1, "{label}: expected 1 Done.Closed, got {counts.closed}")
+    check(jobs.closing() == 0, "{label}: closing should reach 0, got {jobs.closing()}")
+}
+
+fn opened(dir: String, ctx: ChunkContext, setup: own GenSetup, net: Net) -> ChunkJobs {
+    var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup), net.waker()!, WORKERS, false)
+    jobs.close_permanently_on_stop()
+    return jobs
+}
+
+// Polls the generator workers' count, where the system says, till it reaches `enough` or `wait_ns`
+// passes, and gives the most seen. A worker names itself as it starts, a moment after it's spawned.
+fn most_workers(net: Net, wait_ns: u64, enough: usize) -> usize? {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var most = 0usize
+    loop {
+        let n = worldgen_threads() else return none
+        most = most.max(n)
+        if most >= enough or unsafe { Instant.now() }.nanos_since(start) >= wait_ns {
+            return some(most)
+        }
+        net.poll(20, mut events)
+    }
+}
+
+// 1. In play, one chunk asked: one worker, the memory #427 saves. First, so no worker runs before
+// it. The worker that made the chunk named itself first.
+fn test_play_one_worker(root: String, ctx: ChunkContext, setup: GenSetup) {
+    let net = Net.new()!
+    let before = worldgen_threads() ?? 0
+    check(before == 0, "play: {before} worker threads ran before any jobs")
+    var jobs = opened(fresh_dir(root, "play"), ctx, setup.copy(), net)
+    var counts = Counts {}
+    let p = ChunkPos { x: 0, z: 0 }
+    jobs.ask_chunk(p)
+    wait_for_chunks(net, mut jobs, [p], mut counts, "play")
+    if let n = most_workers(net, SETTLE_NS, 2) {
+        check(n == 1, "play: one chunk asked started {n} workers, wanted 1")
+    }
+    close_jobs(net, mut jobs, mut counts, "play")
+    println("ok play_one_worker")
+}
+
+// 2. In bulk, an area under the window: as many workers as the tasks out, up to the generator's
+// cap, which is more than one with four processors or more. The play case's worker stays parked
+// till the process ends, so this counts what it adds.
+fn test_bulk_small_area(root: String, ctx: ChunkContext, setup: GenSetup) {
+    let net = Net.new()!
+    let before = worldgen_threads() ?? 0
+    var jobs = opened(fresh_dir(root, "bulk"), ctx, setup.copy(), net)
+    jobs.set_gen_bulk(true)
+    var counts = Counts {}
+    var wanted = List<ChunkPos>()
+    let half = SIDE / 2
+    for z in -half..half + 1 {
+        for x in -half..half + 1 {
+            let p = ChunkPos { x: x, z: z }
+            jobs.ask_chunk(p)
+            wanted.push(p)
+        }
+    }
+    wait_for_chunks(net, mut jobs, wanted, mut counts, "bulk")
+    let cpus = here(WORKERS).cpus
+    let enough = if cpus >= 4 { before + 2 } else { before + usize.wrap(WORKERS) + 1 }
+    let wait_ns = if cpus >= 4 { DEADLINE_NS / 6 } else { SETTLE_NS }
+    if let n = most_workers(net, wait_ns, enough) {
+        let added = n.saturating_sub(before)
+        check(added <= usize.wrap(WORKERS), "bulk: {added} workers started, more than the {WORKERS} asked for")
+        if cpus >= 4 {
+            check(added >= 2, "bulk: {wanted.len()} chunks under the window started {added} workers on {cpus} processors, wanted 2 or more")
+        } else {
+            println("bulk: {cpus} processors leave the generator one worker; worker count not checked")
+        }
+    }
+    jobs.set_gen_bulk(false)
+    close_jobs(net, mut jobs, mut counts, "bulk")
+    println("ok bulk_small_area")
+}
+
+pub fn main() {
+    let root = join(temp_dir()!, "calcite-test-cal-2182")
+    if is_dir(root.copy()) {
+        remove_dir_all(root.copy())!
+    }
+    make_dir_all(root.copy())!
+    let (ctx, setup) = make_fast_setup()
+    test_play_one_worker(root.copy(), ctx.copy(), setup.copy())
+    test_bulk_small_area(root.copy(), ctx, setup)
+    remove_dir_all(root)!
+    println("ok")
+}

@@ -74,7 +74,7 @@ import registry.registries.{Registries}
 import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{Start, read_structures, start_ids_read}
+import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, start_ids_read, with_late_pieces}
 import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
@@ -162,6 +162,11 @@ pub fn writes_first_due(gated: bool, read_waiting: bool, ready: usize, waited: u
 /// Sentinel save generation sent in `GenIn.Written` when `Ask.Hold` drops a quarantined chunk so
 /// `GenState` unconditionally clears pending park/unwritten state without marking `presence`.
 pub const HELD_GEN: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// The save generation of a write that puts the pieces decorations changed of a chunk's starts in
+/// its save as the disk has it (CAL-2554): none of the generator's saves has it, so what the
+/// generator's told of it changes nothing it keeps.
+pub const PATCH_GEN: u64 = 0xFFFFFFFFFFFFFFFEu64
 
 // Initial backoff delay for retrying a failed partial save (2 s, doubling per retry) and maximum
 // retries per key before giving up and logging one localized warning (CAL-1879).
@@ -979,6 +984,10 @@ pub enum Done {
     /// The chunk the server holds decorated and no further as a decoration beside it changed it,
     /// which takes the place of what it holds (CAL-901).
     Redecorated(ChunkPos, SavedChunk)
+    /// The pieces of a chunk's starts that a decoration changed, for the server to put in what it
+    /// holds and saves of the chunk, finished or part-way, and have the IO thread put in what's
+    /// written of it (CAL-2554).
+    LateStarts(ChunkPos, Shared<List<StartPatch>>)
     /// The generator, told the server's stopping, has no chunk out and has handed back every
     /// `Redecorated`: the server saves what it held decorated and no further, then has the IO
     /// thread close, as vanilla's holder saves its `ProtoChunk` once the generation tasks writing
@@ -1204,6 +1213,14 @@ fn decorated_saved_with_lut(context: ChunkContext, light: LightStates, p: own Pa
     var saved = generated(chunk, rest, light, context.sections)
     saved.init_only = true
     return saved
+}
+
+/// `rest` with `pieces` put in its starts, the pieces decorations changed after its finishing
+/// copied them (CAL-2554).
+pub fn with_late_rest(rest: PackedRest, pieces: List<StartPatch>) -> PackedRest {
+    var open = rest.unpack()
+    open.structures = with_late_pieces(open.structures, pieces)
+    return PackedRest.of(open)
 }
 
 /// `saved`, the chunk at `pos` decorated and no further, with the light its read, `read`, found
@@ -1885,6 +1902,10 @@ pub enum Ask {
     ParkStarts(ChunkPos, u64, Shared<Tag>)
     // A chunk the generator lets go of with only its biomes and structures (CAL-901).
     ParkBiomes(ChunkPos, u64, Shared<List<i32>>, Shared<Tag>)
+    // The pieces decorations changed of a chunk's starts, to put in what's written of it, full or
+    // part-way, and the game time they're of, plus one, which their write waits for the rescue
+    // journal to have, as a save's does (CAL-2554).
+    PatchStarts(ChunkPos, Shared<List<StartPatch>>, u64)
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
     Saved(ChunkPos, u64, u64, List<u8>?)
@@ -1973,6 +1994,8 @@ pub enum Work {
     Park(ChunkPos, u64, u64, Shared<Parked>)
     ParkStarts(ChunkPos, u64, u64, Shared<Tag>)
     ParkBiomes(ChunkPos, u64, u64, Shared<List<i32>>, Shared<Tag>)
+    // A chunk's save, read, to put changed pieces of its starts in (CAL-2554).
+    PatchStarts(ChunkPos, u64, ChunkRead, Shared<List<StartPatch>>)
     Proto(ChunkPos, List<Entry>, ChunkRead, bool)
     ProtoNow(ChunkPos, ChunkRead, Sender<Proto>)
     Fence(u64, WorkerFence)
@@ -2359,6 +2382,14 @@ pub struct IoState {
     sync_failed: bool = false
     // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
     kept: Set<i64> = Set<i64>()
+    // The changed pieces of starts waiting for a save of their chunk being encoded, in the order
+    // they came, with the latest game time they're of (CAL-2554).
+    late_waiting: Map<i64, (List<Shared<List<StartPatch>>>, u64)> = Map<i64, (List<Shared<List<StartPatch>>>, u64)>()
+    // The encodes out that put such pieces in a save, by their place among saves, each with the
+    // write it was read from, its `write_gens`, 0 where it was read from the disk: what they make
+    // takes that write's place as it was, or is written as `PATCH_GEN`, and isn't a save, nor its
+    // failure a save's.
+    patch_seqs: Map<u64, u64> = Map<u64, u64>()
     // Whether the files are sealed, for a hot restart's new process, and what's been asked
     // since, which waits, in order, till they aren't (CAL-1054).
     pub sealed: bool = false
@@ -2719,12 +2750,35 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
             }
         },
+        Ask.PatchStarts(pos, pieces, need) => {
+            let key = chunk_key(pos.x, pos.z)
+            if not s.closed and not s.kept.contains(key) {
+                if s.encoding.contains(key) {
+                    if let (waiting, was) = s.late_waiting.remove(key) {
+                        var more = waiting
+                        more.push(pieces)
+                        s.late_waiting.insert(key, (more, if need > was { need } else { was }))
+                    } else {
+                        s.late_waiting.insert(key, ([pieces], need))
+                    }
+                } else {
+                    s.patch_starts(pos, pieces, need)
+                }
+            }
+        },
         Ask.Saved(pos, n, gen, bytes) => {
             let key = chunk_key(pos.x, pos.z)
             let save = s.save_seq.remove(n)
+            // A save its starts' pieces were put in isn't a save of its own, nor its failure a
+            // save's: one they couldn't be put in is still as it was (CAL-2554).
+            let patched = s.patch_seqs.remove(n)
             // One older than a save of the chunk written already isn't written over it (CAL-1049).
             let hi = s.written.get(key) ?? 0
-            if let b = bytes {
+            if let from = patched {
+                if let b = bytes {
+                    s.write_patched(pos, n, from, save, b)
+                }
+            } else if let b = bytes {
                 if n > hi {
                     let ig = if let (saved_gen, need) = save {
                         if not s.kept.contains(key) {
@@ -2780,7 +2834,22 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 _ = s.written.remove(key)
                 _ = s.written_gen.remove(key)
                 s.update_save_pressure()
-                s.read_held(key)
+                // The pieces that waited for it go in what's to be written of it now, which reads
+                // wait for (CAL-2554).
+                if let (waiting, need) = s.late_waiting.remove(key) {
+                    var all = List<StartPatch>()
+                    for w in waiting {
+                        for p in w.value {
+                            all.push(p.copy())
+                        }
+                    }
+                    if not s.closed and not s.kept.contains(key) {
+                        s.patch_starts(pos, Shared(all), need)
+                    }
+                }
+                if not s.encoding.contains(key) {
+                    s.read_held(key)
+                }
             } else {
                 s.encoding.insert(key, left)
             }
@@ -3281,7 +3350,7 @@ impl IoState {
         let prev_gen = self.writes.gen_of(key)
         _ = self.writes.put_gen(pos, bytes, gen, self.now_ns())
         self.write_gens.insert(key, io_gen)
-        if gen == 0 and prev_gen > 0 {
+        if gen == 0 and prev_gen > 0 and prev_gen != PATCH_GEN {
             if let (_, pgen) = self.latest_park.get(key) {
                 if pgen == prev_gen {
                     _ = self.latest_park.remove(key)
@@ -3837,6 +3906,74 @@ impl IoState {
             ChunkRead.Failed(e) if e.from_provider() => self.gen.send(GenIn.ProviderLookFailed(pos, false, e)),
             _ => self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none, none, 0)),
         }
+    }
+
+    // Has a saver put `pieces` in the starts of the chunk at `pos` as it's to be written, its
+    // write held or its save, full or part-way, as one of its saves being encoded, which reads of
+    // it wait for (CAL-2554); what's written of it waits for the rescue journal to have game time
+    // `need`, as a save does. One with neither is left as it is, and so is one whose save failed:
+    // the copy that's saved again has the pieces already, and the older save written with them
+    // would pass for it. A look at one read from the disk waits for it and reads what it makes, as
+    // at one parked: the save it's of may be part-way.
+    fn patch_starts(mut self, pos: ChunkPos, pieces: own Shared<List<StartPatch>>, need: u64) {
+        let key = chunk_key(pos.x, pos.z)
+        if self.failed_writes.contains(key) {
+            return
+        }
+        var read = ChunkRead.Absent
+        var from = 0u64
+        if let mem = self.pending_stored(pos) {
+            read = mem
+            from = self.write_gens.get(key) ?? 0
+        } else {
+            var logged = List<Entry>()
+            read = self.storage.read_chunk(pos, mut logged)
+            self.tell_late(mut logged)
+        }
+        match read {
+            ChunkRead.Stored(_) => {},
+            _ => return,
+        }
+        _ = self.recent.remove(key)
+        _ = self.recent_proto.remove(key)
+        self.recent_full_keys.remove(key)
+        if from == 0 {
+            self.parking.insert(key)
+        }
+        self.encoding.insert(key, (self.encoding.get(key) ?? 0) + 1)
+        self.update_save_pressure()
+        let n = self.next_save(key, need)
+        self.patch_seqs.insert(n, from)
+        self.saves.send(Work.PatchStarts(pos, n, read, pieces))
+    }
+
+    // Holds what the encode out `n` made of the chunk at `pos`, its starts with the pieces
+    // decorations changed in them, read from the write held as `from` in `write_gens`, 0 from the
+    // disk (CAL-2554). It takes that write's place, as its save, where it's still held; else, where
+    // that write's on the disk now or it was read from there, it's held as `PATCH_GEN`, which the
+    // generator takes no note of. One where another's held, or written since, or a write failed, is
+    // dropped: what's saved there has the pieces, or is saved again with them.
+    fn write_patched(mut self, pos: ChunkPos, n: u64, from: u64, save: (u64, u64)?, bytes: own List<u8>) {
+        let key = chunk_key(pos.x, pos.z)
+        if self.closed or self.kept.contains(key) or self.failed_writes.contains(key) or n <= (self.written.get(key) ?? 0) {
+            return
+        }
+        let (io_gen, need) = save ?? (self.next_gen(), 0u64)
+        if self.writes.has(key) {
+            if from == 0 or (self.write_gens.get(key) ?? 0) != from {
+                return
+            }
+            let gen = self.writes.gen_of(key)
+            let now = self.now_ns()
+            self.writes.need_at_least(key, need)
+            _ = self.writes.put_gen(pos, some(bytes), gen, now)
+        } else {
+            let now = self.now_ns()
+            self.writes.need_at_least(key, need)
+            _ = self.writes.put_gen(pos, some(bytes), PATCH_GEN, now)
+            self.write_gens.insert(key, io_gen)
+        }
+        self.written.insert(key, n)
     }
 
     // Reads the save of the full chunk at `pos` whole for the generator's thread (CAL-1185), as
@@ -4429,6 +4566,13 @@ impl Task for ChunkWorker {
                     }
                     to_io.send(Ask.Saved(pos, n, gen, bytes))
                 },
+                Work.PatchStarts(pos, n, read, pieces) => {
+                    let bytes = match isolate_owned(PatchStartsJob { context: shared.copy(), pos: pos, read: read, pieces: pieces, section_saves: self.section_saves }, patch_starts_job) {
+                        ok(b) => b,
+                        err(_) => none,
+                    }
+                    to_io.send(Ask.Saved(pos, n, 0, bytes))
+                },
                 Work.ParkBiomes(pos, n, gen, biomes, structures) => {
                     let bytes = match isolate_owned(ParkBiomesJob { context: shared.copy(), pos: pos, biomes: biomes, structures: structures, cache: save_cache, section_saves: self.section_saves }, park_biomes_job) {
                         ok((b, returned)) => {
@@ -4914,6 +5058,94 @@ fn park_starts_job(job: own ParkStartsJob) -> (List<u8>?, SaveCache) {
     var cache = given
     let bytes = encode_save(shared.value, started_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, structures.value), mut cache, sections)
     return (bytes, cache)
+}
+
+struct PatchStartsJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    read: ChunkRead
+    pieces: Shared<List<StartPatch>>
+    section_saves: bool = false
+}
+
+// The save `read`, full or part-way, with `pieces` put in its starts, encoded as it's written;
+// none where it can't be read, or they change nothing of it, as it's then left as it is
+// (CAL-2554). An instance's sections are its own sections' compounds and its other fields in a
+// snapshot, as a save's are, each in its slot by its `Y`: one with no `Y`, or below the lowest
+// slot, has none, so the save's left as it is.
+fn patch_starts_job(job: own PatchStartsJob) -> List<u8>? {
+    let PatchStartsJob { context: shared, pos: pos, read: read, pieces: pieces, section_saves: sections } = job
+    let ChunkRead.Stored(stored) = read else return none
+    var ignored = List<Entry>()
+    let found = match unpack_root(pos, stored, mut ignored) {
+        ok(t) => t,
+        err(_) => none,
+    }
+    let held = found else return none
+    let Tag.Compound(root) = held else return none
+    if not root.contains("structures") {
+        return none
+    }
+    let patched = with_late_pieces(root["structures"], pieces.value)
+    if patched.java_equals(root["structures"]) {
+        return none
+    }
+    var out = root
+    out.insert(String("structures"), patched)
+    if not sections {
+        var payload = List<u8>()
+        Tag.Compound(out).write_unnamed(mut payload)
+        var scratch = List<u8>()
+        return some(encode_cached_level(payload, shared.value.compression, shared.value.deflate_level, mut scratch))
+    }
+    var state = SectionState()
+    for (name, tag) in out {
+        if name == "sections" {
+            if let Tag.List(list) = tag {
+                // Each in the slot its save had it in, as `write_sections_cached` numbers them: up
+                // from the lowest it could save, the one below the world where it has light.
+                var lowest = shared.value.min_section
+                for t in list {
+                    if saved_section_y(t) == some(shared.value.min_section - 1) {
+                        lowest = shared.value.min_section - 1
+                    }
+                }
+                for t in list {
+                    let y = saved_section_y(t) else return none
+                    if y < lowest {
+                        return none
+                    }
+                    var bytes = List<u8>()
+                    t.write_payload(mut bytes)
+                    state.sections.insert(u32.wrap(y - lowest), bytes)
+                }
+            }
+            continue
+        }
+        // The field as a compound holding it alone writes it, without the compound's end.
+        var alone = JavaHashMap<String, Tag>()
+        alone.insert(name.copy(), tag.copy())
+        var entry = List<u8>()
+        Tag.Compound(alone).write_payload(mut entry)
+        _ = entry.pop()
+        state.metadata.insert(name.copy(), entry)
+    }
+    return match state.encode_snapshot() {
+        ok(b) => some(b),
+        err(_) => none,
+    }
+}
+
+// A saved section's `Y`.
+fn saved_section_y(t: Tag) -> i32? {
+    let Tag.Compound(m) = t else return none
+    if not m.contains("Y") {
+        return none
+    }
+    return match m["Y"] {
+        Tag.Byte(y) => some(i32(y)),
+        _ => none,
+    }
 }
 
 struct ParkBiomesJob {
@@ -5903,6 +6135,19 @@ fn send_parked(to_io: mut Sender<Ask>, gen: u64, save: ParkedSave) {
     }
 }
 
+// `save` with `pieces`, the pieces decorations changed of its chunk's starts, in them (CAL-2554).
+fn with_late_park(save: ParkedSave, pieces: List<StartPatch>) -> ParkedSave {
+    match save {
+        ParkedSave.Starts(pos, structures) => return ParkedSave.Starts(pos, Shared(with_late_pieces(structures.value, pieces))),
+        ParkedSave.Biomes(pos, biomes, structures) => return ParkedSave.Biomes(pos, biomes.copy(), Shared(with_late_pieces(structures.value, pieces))),
+        ParkedSave.Chunk(pos, parked) => {
+            var c = parked.value.copy()
+            c.structures = with_late_pieces(c.structures, pieces)
+            return ParkedSave.Chunk(pos, Shared(c))
+        },
+    }
+}
+
 fn give_up_park(s: mut GenState, out: mut GenOut, key: i64, on_close: bool) {
     let pending = s.parked_pending.remove(key)!
     let attempts = u32(pending.retries) + 1
@@ -6153,6 +6398,10 @@ struct GenState {
     ticket_levels: Map<i64, i32> = Map<i64, i32>()
     finished: Map<i64, SavedChunk> = Map<i64, SavedChunk>()
     held: List<i64> = List<i64>()
+    // The pieces decorations changed of the starts of chunks whose finishing took its copy of
+    // them and isn't back, to put in what it makes as it comes, whatever scheduler it was out for
+    // (CAL-2554).
+    late_finishing: Map<i64, (u32, List<StartPatch>)> = Map<i64, (u32, List<StartPatch>)>()
     // Which chunks each region's file has, by `chunk_key` of the region, as the IO thread found
     // them and has written since, and the chunks to look at that wait for their region's (D334).
     presence: Map<i64, List<u64>> = Map<i64, List<u64>>()
@@ -6537,8 +6786,59 @@ impl Task for GenThread {
 }
 
 impl GenOut {
-    // Takes in what came to the generator's thread: all but a note of what was written is work.
+    // Takes in what came to the generator's thread, then hands on what the decorations it took
+    // in changed of starts (CAL-2554).
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
+        self.take_in_one(mut s, m)
+        var late = List<LateStarts>()
+        if let sched = mut s.sched {
+            while let l = sched.take_late_starts() {
+                late.push(l)
+            }
+        }
+        self.late_starts_out(mut s, late)
+    }
+
+    // The pieces decorations changed of starts (CAL-2554): those of a chunk being finished wait
+    // for what it makes, of this epoch's scheduler; those of one finished go into the copy kept
+    // of it here. All go to the server, to put in what it holds and saves of the chunk, finished
+    // or part-way, and have the IO thread put in what's written of it.
+    fn late_starts_out(mut self, s: mut GenState, late: own List<LateStarts>) {
+        var items = late
+        items.reverse()
+        while let l = items.pop() {
+            let key = chunk_key(l.x, l.z)
+            if l.finishing {
+                var pieces = List<StartPatch>()
+                if let (epoch, held) = s.late_finishing.remove(key) {
+                    if epoch == s.epoch {
+                        pieces = held
+                    }
+                }
+                for p in l.pieces {
+                    pieces.push(p.copy())
+                }
+                s.late_finishing.insert(key, (s.epoch, pieces))
+            }
+            if s.finished.contains(key) {
+                let patched = if let rest = s.finished[key].rest { some(with_late_rest(rest, l.pieces)) } else { none }
+                if let r = patched {
+                    s.finished[key].rest = some(r)
+                }
+            }
+            // A part-way save not yet written is sent again from the copy kept of it, so the
+            // copy has them too.
+            if s.parked_pending.contains(key) {
+                let save = with_late_park(s.parked_pending[key].save, l.pieces)
+                s.parked_pending[key].save = save
+            }
+            self.done.send(Done.LateStarts(ChunkPos { x: l.x, z: l.z }, Shared(l.pieces)))
+            self.mark_wake(mut s)
+        }
+    }
+
+    // Takes in what came to the generator's thread: all but a note of what was written is work.
+    fn take_in_one(mut self, s: mut GenState, m: own GenIn) {
         let control = match m {
             GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => true,
             _ => false,
@@ -7674,7 +7974,11 @@ impl GenOut {
                 }
                 tasks.send(s.given(GenTask.Jobs(s.epoch, jobs)))
                 s.tasks_out += 1
-                let need_workers = if not s.live_terrain and not s.join_urgent and s.want_queue.len() <= 1 and s.waiting_peeks.is_empty() { 1usize } else { s.tasks_out }
+                // In play, little waiting to be let in means little asked, and one worker saves
+                // the others' copies. A bulk pregeneration's window takes in at once every want of
+                // an area up to its size, so one want waits at most however much is out: there,
+                // the tasks out say how many workers there's work for (CAL-2182).
+                let need_workers = if not bulk and not s.live_terrain and not s.join_urgent and s.want_queue.len() <= 1 and s.waiting_peeks.is_empty() { 1usize } else { s.tasks_out }
                 ensure_gen_workers(mut s, need_workers.min(gen_cap))
                 progressed = true
             }
@@ -7766,8 +8070,22 @@ impl GenOut {
     // One nothing asked for or tries is saved here, as the scheduler has it finished and a read
     // would look for it, and kept until it's written; one made again after it was handed back, by
     // a scheduler that started again, goes.
-    fn finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, saved: own SavedChunk) {
+    fn finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, made: own SavedChunk) {
         let fkey = chunk_key(x, z)
+        // What decorations changed of its starts as it was finished goes into what it made, as it
+        // went to the server's copies and saves of it already (CAL-2554); what's waiting for one
+        // of a later epoch's waits on.
+        var saved = made
+        if let (e, pieces) = s.late_finishing.remove(fkey) {
+            if e == epoch {
+                let patched = if let rest = saved.rest { some(with_late_rest(rest, pieces)) } else { none }
+                if let r = patched {
+                    saved.rest = some(r)
+                }
+            } else if e > epoch {
+                s.late_finishing.insert(fkey, (e, pieces))
+            }
+        }
         if epoch == s.epoch {
             if let retry = mut s.spawn_retry {
                 for i in retry.at..retry.offsets.len() {
@@ -8379,6 +8697,12 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     for p in parting.problems {
         s.lines.push(p.copy().on(gen_thread()))
     }
+    // What its decorations changed of starts already copied goes on of its own epoch (CAL-2554).
+    var late = List<LateStarts>()
+    while let l = parting.take_late_starts() {
+        late.push(l)
+    }
+    out.late_starts_out(mut s, late)
     s.epoch += 1
     if let retry = mut s.spawn_retry { retry.retain_unwritten(s.full_unwritten) }
     if let find = mut s.spawn { find.retain_unwritten(s.full_unwritten) }
@@ -10080,6 +10404,19 @@ impl ChunkJobs {
         self.to_asks.send(Ask.Save(pos, whole, light))
     }
 
+    /// Has the IO thread put `pieces`, the pieces decorations changed of the starts of the chunk at
+    /// `pos`, in what's written of it, full or part-way, written once the rescue journal has game
+    /// time `need`, as a save at `need - 1` is (CAL-2554).
+    pub fn patch_starts(mut self, pos: ChunkPos, pieces: own Shared<List<StartPatch>>, need: u64) {
+        self.start()
+        if self.savers == 0 {
+            let tables = self.ensure_save_tables()
+            self.add_saver(tables)
+            self.notify_gen_saver_count()
+        }
+        self.to_asks.send(Ask.PatchStarts(pos, pieces, need))
+    }
+
     pub fn enable_deterministic_saves(mut self) {
         let enabled = if let store = self.storage { store.is_anvil() } else { false }
         self.deterministic_saves = enabled
@@ -10263,6 +10600,7 @@ impl ChunkJobs {
                 Done.Look(_, _, _) | Done.ProviderLookFailed(_, _) => {},
                 Done.Decorated(_, _, _, _, _) => {},
                 Done.Redecorated(_, _) => {},
+                Done.LateStarts(_, _) => {},
                 Done.Drained => {},
                 Done.RefsSaved(_, _) => {},
                 Done.RefsDropped(_) => {},
@@ -12029,4 +12367,366 @@ fn read_village_refs(store: mut RecordStore, pos: ChunkPos, lines: mut List<Entr
     let refs_tag = village.find("references") else panic("missing references")
     let Tag.Int(refs) = refs_tag else panic("references was not int")
     return refs
+}
+
+// A chunk's save at `status`, with a mineshaft start of two corridors with no spawner placed, and a
+// section, for `check_late_starts_patch` (CAL-2554).
+fn late_root(pos: ChunkPos, status: str) -> Tag {
+    var corridor = JavaHashMap<String, Tag>()
+    corridor.insert(String("id"), Tag.Str(String("minecraft:mineshaft_corridor")))
+    corridor.insert(String("hps"), Tag.Byte(0))
+    corridor.insert(String("BB"), Tag.IntArray([pos.x * 16, -20, pos.z * 16, pos.x * 16 + 2, -18, pos.z * 16 + 9]))
+    var start = JavaHashMap<String, Tag>()
+    start.insert(String("id"), Tag.Str(String("minecraft:mineshaft")))
+    start.insert(String("ChunkX"), Tag.Int(pos.x))
+    start.insert(String("ChunkZ"), Tag.Int(pos.z))
+    start.insert(String("references"), Tag.Int(0))
+    start.insert(String("Children"), Tag.List([Tag.Compound(corridor.copy()), Tag.Compound(corridor)]))
+    var starts = JavaHashMap<String, Tag>()
+    starts.insert(String("minecraft:mineshaft"), Tag.Compound(start))
+    var structures = JavaHashMap<String, Tag>()
+    structures.insert(String("starts"), Tag.Compound(starts))
+    structures.insert(String("References"), Tag.Compound(JavaHashMap<String, Tag>()))
+    var section = JavaHashMap<String, Tag>()
+    section.insert(String("Y"), Tag.Byte(-4))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("DataVersion"), Tag.Int(4671))
+    root.insert(String("xPos"), Tag.Int(pos.x))
+    root.insert(String("zPos"), Tag.Int(pos.z))
+    root.insert(String("yPos"), Tag.Int(-4))
+    root.insert(String("status"), Tag.Str(String(status)))
+    root.insert(String("LastUpdate"), Tag.Long(5))
+    root.insert(String("sections"), Tag.List([Tag.Compound(section)]))
+    root.insert(String("structures"), Tag.Compound(structures))
+    return Tag.Compound(root)
+}
+
+// The corridor `i` of `late_root` with its spawner placed, as a late piece.
+fn late_corridor(i: usize, pos: ChunkPos) -> StartPatch {
+    let Tag.Compound(root) = late_root(pos, "minecraft:full") else panic("late root isn't a compound")
+    let Tag.Compound(structures) = root["structures"] else panic("no structures")
+    let Tag.Compound(starts) = structures["starts"] else panic("no starts")
+    let Tag.Compound(start) = starts["minecraft:mineshaft"] else panic("no mineshaft")
+    let Tag.List(children) = start["Children"] else panic("no children")
+    let Tag.Compound(piece) = children[i].copy() else panic("corridor isn't a compound")
+    var placed = piece
+    placed.insert(String("hps"), Tag.Byte(1))
+    return StartPatch { id: String("minecraft:mineshaft"), piece: i, tag: Tag.Compound(placed) }
+}
+
+// Whether each corridor of the save `root` has its spawner placed.
+fn late_spawners(root: Tag) -> List<bool> {
+    let Tag.Compound(m) = root else panic("root isn't a compound")
+    let Tag.Compound(structures) = m["structures"] else panic("no structures")
+    let Tag.Compound(starts) = structures["starts"] else panic("no starts")
+    let Tag.Compound(start) = starts["minecraft:mineshaft"] else panic("no mineshaft")
+    let Tag.List(children) = start["Children"] else panic("no children")
+    var out = List<bool>()
+    for c in children {
+        let Tag.Compound(piece) = c else panic("corridor isn't a compound")
+        out.push(piece["hps"].number_bool() == some(true))
+    }
+    return out
+}
+
+// `root` with only its corridors' spawners as `late_spawners` gives them changed to `placed`.
+fn late_root_with(pos: ChunkPos, status: str, placed: List<usize>) -> Tag {
+    let root = late_root(pos, status)
+    var pieces = List<StartPatch>()
+    for i in placed {
+        pieces.push(late_corridor(i, pos))
+    }
+    let Tag.Compound(m) = root else panic("root isn't a compound")
+    var out = m.copy()
+    out.insert(String("structures"), with_late_pieces(m["structures"], pieces))
+    return Tag.Compound(out)
+}
+
+// What a patch makes, as an instance's section snapshot, of a save of `late_root` with sections
+// at `ys`, a section with no `Y` where one's none.
+fn late_section_patch(pos: ChunkPos, ys: List<i8?>, context: ChunkContext) -> List<u8>? {
+    let Tag.Compound(m) = late_root(pos, "minecraft:full") else panic("late root isn't a compound")
+    var root = m.copy()
+    var sections = List<Tag>()
+    for y in ys {
+        var section = JavaHashMap<String, Tag>()
+        if let given = y {
+            section.insert(String("Y"), Tag.Byte(given))
+        }
+        sections.push(Tag.Compound(section))
+    }
+    root.insert(String("sections"), Tag.List(sections))
+    var payload = List<u8>()
+    Tag.Compound(root).write_unnamed(mut payload)
+    return patch_starts_job(PatchStartsJob { context: Shared(context.copy()), pos: pos, read: ChunkRead.Stored(pending_read(encode(payload, Compression.Stored))), pieces: Shared([late_corridor(1, pos)]), section_saves: true })
+}
+
+// The slots a patch puts the sections of a save of `late_root` with sections at `ys` in, as an
+// instance's section snapshot.
+fn late_slots(pos: ChunkPos, ys: List<i8>, context: ChunkContext) -> List<u32> {
+    var given = List<i8?>()
+    for y in ys {
+        given.push(some(y))
+    }
+    let snapshot = late_section_patch(pos, given, context) else panic("the section snapshot wasn't patched")
+    let state = read_section_state(snapshot)!
+    var out = List<u32>()
+    for (slot, _) in state.sections {
+        out.push(slot)
+    }
+    out.sort()
+    return out
+}
+
+// What the IO thread would read of the chunk at `pos`: its held write, or its save.
+fn late_read(io: mut IoState, pos: ChunkPos) -> Tag {
+    var lines = List<Entry>()
+    let read = io.pending_stored(pos) ?? io.storage.read_chunk(pos, mut lines)
+    let ChunkRead.Stored(stored) = read else panic("chunk {pos.x},{pos.z} has no save")
+    let ok(some(root)) = unpack_root(pos, stored, mut lines) else panic("chunk {pos.x},{pos.z} doesn't unpack")
+    return root
+}
+
+// Runs each patch the IO thread handed its savers, as a saver does, and hands back what each made.
+fn late_run_patches(io: mut IoState, asks: mut Receiver<Ask>, saves: mut Receiver<Work>, to_io: mut Sender<Ask>, context: ChunkContext) -> usize {
+    while step_io(mut io, mut asks, false) {}
+    var ran = 0usize
+    while let w = saves.next() {
+        let Work.PatchStarts(pos, n, read, pieces) = w else panic("expected Work.PatchStarts")
+        let bytes = patch_starts_job(PatchStartsJob { context: Shared(context.copy()), pos: pos, read: read, pieces: pieces })
+        to_io.send(Ask.Saved(pos, n, 0, bytes))
+        ran += 1
+    }
+    while step_io(mut io, mut asks, false) {}
+    return ran
+}
+
+// The `structures` compound of the save `root`.
+fn late_structures(root: Tag) -> Tag {
+    let Tag.Compound(m) = root else panic("root isn't a compound")
+    return m["structures"].copy()
+}
+
+// The structures of the part-way save `save` kept to send again.
+fn late_park_structures(save: ParkedSave) -> Tag {
+    return match save {
+        ParkedSave.Starts(_, structures) => structures.value.copy(),
+        ParkedSave.Biomes(_, _, structures) => structures.value.copy(),
+        ParkedSave.Chunk(_, p) => p.value.structures.copy(),
+    }
+}
+
+/// For a test: the IO thread puts late pieces in what's to be written of a chunk (CAL-2554): its
+/// save on the disk, full or part-way, held again as `PATCH_GEN`, which a look waits for and
+/// reads; its held write, the level's or a park's, in its place as it; one held whose write went
+/// out as its patch was encoded, as `PATCH_GEN`; a second chunk's after the patch out, in one
+/// encode; and nothing of a chunk with no save, nor over another write held since, nor where a
+/// write failed. The generator's told of no failure and no save superseded, and each write waits
+/// for the rescue journal to have the patch's game time. On the generator's thread, a part-way
+/// save kept to send again has the pieces, and a write as `PATCH_GEN` changes nothing it keeps. A
+/// patch of a section snapshot keeps all but the pieces as they were, and leaves one with a
+/// section it can't place as it is.
+pub fn check_late_starts_patch(region_dir: String, context: ChunkContext, waker: Waker) {
+    let on_disk = ChunkPos { x: 3, z: 5 }
+    let held = ChunkPos { x: 4, z: 5 }
+    let proto = ChunkPos { x: 5, z: 5 }
+    let unsaved = ChunkPos { x: 6, z: 5 }
+    let parked = ChunkPos { x: 7, z: 5 }
+    let mid = ChunkPos { x: 8, z: 5 }
+    let disk_key = chunk_key(on_disk.x, on_disk.z)
+    let held_key = chunk_key(held.x, held.z)
+    let proto_key = chunk_key(proto.x, proto.z)
+    let parked_key = chunk_key(parked.x, parked.z)
+    let mid_key = chunk_key(mid.x, mid.z)
+    let storage = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var io_asks = Receiver<Ask>()
+    var to_io = io_asks.sender()
+    var work_rx = Receiver<Work>()
+    var saves_rx = Receiver<Work>()
+    let done_rx = Receiver<Done>()
+    var gen_rx = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work_rx.sender(), saves: saves_rx.sender(), done: done_rx.sender(), gen: gen_rx.sender(), waker: waker, began: unsafe { Instant.now() } }
+
+    // Two saves on the disk, one full and one part-way.
+    io.write(on_disk, some(encode_tag(late_root(on_disk, "minecraft:light"), context.compression)))
+    io.write(proto, some(encode_tag(late_root(proto, "minecraft:initialize_light"), context.compression)))
+    var flushed = Receiver<bool>()
+    to_io.send(Ask.Flush(flushed.sender()))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(flushed.next() == some(true), "the saves weren't written")
+    assert(io.pending_stored(on_disk) == none, "the full save is still held")
+
+    // From here what's held waits for the rescue journal, so stays held.
+    io.writes.gate(0)
+
+    // One held whose write goes out as its patch is encoded: what the patch makes is held again,
+    // as `PATCH_GEN`, and written as it.
+    io.write(mid, some(encode_tag(late_root(mid, "minecraft:full"), context.compression)))
+    io.writes.need_at_least(mid_key, 10)
+    to_io.send(Ask.PatchStarts(mid, Shared([late_corridor(1, mid)]), 6))
+    while step_io(mut io, mut io_asks, false) {}
+    let (going, going_gens) = io.writes.take_all_with_gens()
+    io.flush_batch(going, going_gens)
+    assert(io.pending_stored(mid) == none, "the held write didn't go out")
+    assert(late_run_patches(mut io, mut io_asks, mut saves_rx, mut to_io, context) == 1, "expected the patch of the write gone out")
+    assert(io.writes.gen_of(mid_key) == PATCH_GEN, "the patch of a write gone out isn't held as PATCH_GEN")
+    assert(late_read(mut io, mid).java_equals(late_root_with(mid, "minecraft:full", [1])), "the patch of a write gone out hasn't its late piece, or changed more")
+    let (patched_out, patched_gens) = io.writes.take_all_with_gens()
+    io.flush_batch(patched_out, patched_gens)
+    var wrote_patch = false
+    while let m = gen_rx.next() {
+        if let GenIn.Written(keys, failed, _) = m {
+            assert(failed.is_empty(), "a write failed")
+            for (k, g) in keys {
+                if k == mid_key and g == PATCH_GEN {
+                    wrote_patch = true
+                }
+            }
+        }
+    }
+    assert(wrote_patch, "the patched save wasn't written as PATCH_GEN")
+    assert(late_read(mut io, mid).java_equals(late_root_with(mid, "minecraft:full", [1])), "the patched save on the disk hasn't its late piece, or changed more")
+
+    // Held to be written as the rescue journal has them: one the level saved, full, and one the
+    // generator parked.
+    io.write(held, some(encode_tag(late_root(held, "minecraft:full"), context.compression)))
+    io.writes.need_at_least(held_key, 10)
+    io.write_gen(parked, some(encode_tag(late_root(parked, "minecraft:features"), context.compression)), 5)
+    io.writes.need_at_least(parked_key, 10)
+    let held_io = io.write_gens.get(held_key) ?? 0
+    let parked_io = io.write_gens.get(parked_key) ?? 0
+
+    // Each saved one patched, and a look at the part-way one on the disk waits for its patch; a
+    // second patch of the held one waits for the first's encode.
+    to_io.send(Ask.PatchStarts(on_disk, Shared([late_corridor(1, on_disk)]), 6))
+    to_io.send(Ask.PatchStarts(proto, Shared([late_corridor(1, proto)]), 6))
+    to_io.send(Ask.PatchStarts(unsaved, Shared([late_corridor(1, unsaved)]), 6))
+    to_io.send(Ask.PatchStarts(held, Shared([late_corridor(1, held)]), 6))
+    to_io.send(Ask.PatchStarts(parked, Shared([late_corridor(1, parked)]), 6))
+    to_io.send(Ask.Peek(proto))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(io.held_peeks.len() == 1, "the look at the part-way save didn't wait for its patch")
+    to_io.send(Ask.PatchStarts(held, Shared([late_corridor(0, held)]), 12))
+    to_io.send(Ask.PatchStarts(held, Shared([late_corridor(1, held)]), 6))
+    assert(late_run_patches(mut io, mut io_asks, mut saves_rx, mut to_io, context) == 4, "expected a patch of each saved one first, and none of the one with no save")
+    assert(io.late_waiting.is_empty(), "the patches waiting for the held chunk's encode weren't sent")
+    assert(late_run_patches(mut io, mut io_asks, mut saves_rx, mut to_io, context) == 1, "the waiting patches weren't one encode")
+    assert(io.encoding.is_empty() and io.patch_seqs.is_empty(), "a patch is still out")
+    var looked_at = false
+    while let w = work_rx.next() {
+        if let Work.Peek(looked, _, read_gen) = w {
+            assert(looked.x == proto.x and looked.z == proto.z and read_gen == PATCH_GEN, "the look didn't read the patched save")
+            looked_at = true
+        }
+    }
+    assert(looked_at, "the look at the part-way save wasn't answered from its patch")
+    while let m = gen_rx.next() {
+        match m {
+            GenIn.Written(_, failed, _) => {
+                assert(failed.is_empty(), "a patch that changed nothing was told as a failed save")
+            },
+            GenIn.Superseded(_, _, _) => panic("a patch was told as superseding a save"),
+            GenIn.Peeked(_, _, _, _, _, _, _, _) => panic("a look was answered before its patch was read"),
+            _ => {},
+        }
+    }
+    assert(io.writes.gen_of(disk_key) == PATCH_GEN and io.writes.gen_of(proto_key) == PATCH_GEN, "a patch of a save on the disk isn't held as PATCH_GEN")
+    assert(io.writes.gen_of(held_key) == 0 and io.write_gens.get(held_key) == some(held_io), "the held save's patch didn't take its place as it")
+    assert(io.writes.gen_of(parked_key) == 5 and io.write_gens.get(parked_key) == some(parked_io), "the parked save's patch didn't take its place as it")
+    assert(not io.writes.may_go(disk_key) and not io.writes.may_go(proto_key), "a patch may be written before the rescue journal has its time")
+    assert(io.writes.need.get(held_key) == some(12u64), "the held save doesn't wait for its latest patch's time")
+
+    assert(late_read(mut io, on_disk).java_equals(late_root_with(on_disk, "minecraft:light", [1])), "the full save on the disk, its mobs still to spawn, hasn't its late piece, or changed more")
+    assert(late_read(mut io, held).java_equals(late_root_with(held, "minecraft:full", [1, 0])), "the held save hasn't its late pieces, or changed more")
+    assert(late_read(mut io, proto).java_equals(late_root_with(proto, "minecraft:initialize_light", [1])), "the part-way save on the disk hasn't its late piece, or changed more")
+    assert(late_read(mut io, parked).java_equals(late_root_with(parked, "minecraft:features", [1])), "the parked save hasn't its late piece, or changed more")
+    var unsaved_lines = List<Entry>()
+    let unsaved_read = io.pending_stored(unsaved) ?? io.storage.read_chunk(unsaved, mut unsaved_lines)
+    assert(match unsaved_read { ChunkRead.Absent => true, _ => false }, "a chunk with no save got one")
+    assert(late_spawners(late_read(mut io, held)) == [true, true], "the held save's corridors haven't both their spawners")
+
+    // Another write held as the patch was encoded stays as it is.
+    to_io.send(Ask.PatchStarts(parked, Shared([late_corridor(0, parked)]), 6))
+    while step_io(mut io, mut io_asks, false) {}
+    io.write_gen(parked, some(encode_tag(late_root(parked, "minecraft:features"), context.compression)), 7)
+    assert(late_run_patches(mut io, mut io_asks, mut saves_rx, mut to_io, context) == 1, "expected the parked save's patch")
+    assert(late_read(mut io, parked).java_equals(late_root(parked, "minecraft:features")) and io.writes.gen_of(parked_key) == 7, "a patch went over a write held since")
+
+    // A save held over a patch's write supersedes none of the generator's saves.
+    io.write(proto, some(encode_tag(late_root_with(proto, "minecraft:initialize_light", [1]), context.compression)))
+    while let m = gen_rx.next() {
+        if let GenIn.Superseded(_, _, _) = m {
+            panic("a save over a patch's write was told as superseding one")
+        }
+    }
+
+    // One whose write failed as its patch was encoded: what the patch made isn't held.
+    to_io.send(Ask.PatchStarts(on_disk, Shared([late_corridor(0, on_disk)]), 6))
+    while step_io(mut io, mut io_asks, false) {}
+    io.failed_writes.insert(disk_key, 98)
+    assert(late_run_patches(mut io, mut io_asks, mut saves_rx, mut to_io, context) == 1, "expected the patch out before the failure")
+    assert(late_read(mut io, on_disk).java_equals(late_root_with(on_disk, "minecraft:light", [1])), "a patch was held over a failed write")
+    _ = io.failed_writes.remove(disk_key)
+
+    // One whose save failed: the copy saved again has the pieces, and the older save written with
+    // them doesn't pass for it.
+    io.failed_writes.insert(disk_key, 99)
+    to_io.send(Ask.PatchStarts(on_disk, Shared([late_corridor(0, on_disk)]), 6))
+    assert(late_run_patches(mut io, mut io_asks, mut saves_rx, mut to_io, context) == 0, "a chunk whose save failed was patched")
+    assert(io.failed_writes.get(disk_key) == some(99u64), "a patch passed for a failed save")
+    _ = io.failed_writes.remove(disk_key)
+
+    // An instance's section snapshot: patched, and joined again, it's the chunk with the piece.
+    var payload = List<u8>()
+    late_root(on_disk, "minecraft:full").write_unnamed(mut payload)
+    let snapshot = patch_starts_job(PatchStartsJob { context: Shared(context.copy()), pos: on_disk, read: ChunkRead.Stored(pending_read(encode(payload, Compression.Stored))), pieces: Shared([late_corridor(1, on_disk)]), section_saves: true }) else panic("the section snapshot wasn't patched")
+    let state = read_section_state(snapshot)!
+    var lines = List<Entry>()
+    let ok(some(joined)) = unpack_root(on_disk, pending_read(encode(join_chunk_sections(state), Compression.Stored)), mut lines) else panic("the patched snapshot doesn't join")
+    assert(joined.java_equals(late_root_with(on_disk, "minecraft:full", [1])), "the patched snapshot isn't the chunk with its late piece")
+    var unchanged = List<u8>()
+    late_root_with(on_disk, "minecraft:full", [1]).write_unnamed(mut unchanged)
+    assert(patch_starts_job(PatchStartsJob { context: Shared(context.copy()), pos: on_disk, read: ChunkRead.Stored(pending_read(encode(unchanged, Compression.Stored))), pieces: Shared([late_corridor(1, on_disk)]) }) == none, "a patch that changes nothing was encoded")
+    // Each section in the slot its save had it in: past a gap, and counted from the one below the
+    // world where it has light, as `write_sections_cached` numbers them; one with no slot leaves
+    // the save as it is.
+    assert(context.min_section == -4, "the slots below are for a world from section -4")
+    assert(late_slots(on_disk, [-4, -2], context) == [0u32, 2u32], "a section past a gap moved slot")
+    assert(late_slots(on_disk, [-5, -4, -3], context) == [0u32, 1u32, 2u32], "the sections over one below the world moved slot")
+    assert(late_slots(on_disk, [-4, -3, 20], context) == [0u32, 1u32, 24u32], "the section above the world moved slot")
+    assert(late_section_patch(on_disk, [some(-6i8), some(-4i8)], context) == none, "a section below the lowest slot was put in one")
+    assert(late_section_patch(on_disk, [none, some(-4i8)], context) == none, "a section with no Y was put in a slot")
+
+    to_io.send(Ask.Close)
+    while step_io(mut io, mut io_asks, false) {}
+    assert(io.closed, "IO did not close")
+
+    // The generator's thread: what it keeps of a part-way save to send again has the pieces, as
+    // the server's told of them; and a write as `PATCH_GEN`, done or failed, changes nothing it
+    // keeps of a chunk.
+    let gen_io = Receiver<Ask>()
+    var gen_done = Receiver<Done>()
+    var out = GenOut { done: gen_done.sender(), waker: waker }
+    var s = GenState { sched: none, to_tasks: none, to_io: gen_io.sender(), workers: 1, began: unsafe { Instant.now() } }
+    let starts_pos = ChunkPos { x: 9, z: 5 }
+    let biomes_pos = ChunkPos { x: 10, z: 5 }
+    let starts_key = chunk_key(starts_pos.x, starts_pos.z)
+    let biomes_key = chunk_key(biomes_pos.x, biomes_pos.z)
+    s.parked_pending.insert(starts_key, PendingPark { gen: 3, save: ParkedSave.Starts(starts_pos, Shared(late_structures(late_root(starts_pos, "minecraft:structure_starts")))) })
+    s.parked_pending.insert(biomes_key, PendingPark { gen: 4, save: ParkedSave.Biomes(biomes_pos, Shared([1, 2]), Shared(late_structures(late_root(biomes_pos, "minecraft:biomes")))) })
+    out.late_starts_out(mut s, [LateStarts { x: starts_pos.x, z: starts_pos.z, finishing: false, pieces: [late_corridor(1, starts_pos)] }, LateStarts { x: biomes_pos.x, z: biomes_pos.z, finishing: false, pieces: [late_corridor(0, biomes_pos)] }])
+    assert(s.parked_pending[starts_key].gen == 3 and late_park_structures(s.parked_pending[starts_key].save).java_equals(late_structures(late_root_with(starts_pos, "minecraft:structure_starts", [1]))), "the parked starts kept to send again haven't their late piece")
+    assert(s.parked_pending[biomes_key].gen == 4 and late_park_structures(s.parked_pending[biomes_key].save).java_equals(late_structures(late_root_with(biomes_pos, "minecraft:biomes", [0]))), "the parked biomes kept to send again haven't their late piece")
+    var told = 0
+    while let d = gen_done.next() {
+        if let Done.LateStarts(_, _) = d {
+            told += 1
+        }
+    }
+    assert(told == 2, "the server wasn't told of each chunk's late pieces")
+    let saved_key = chunk_key(11, 5)
+    s.full_unwritten.insert(saved_key, true)
+    s.parking.insert(saved_key, true)
+    out.take_in(mut s, GenIn.Written([(saved_key, PATCH_GEN)], [(saved_key, PATCH_GEN, ParkFailure.Encode)], []))
+    assert(s.full_unwritten.contains(saved_key) and s.parking.contains(saved_key) and not s.failed_full_saves.contains(saved_key), "a write as PATCH_GEN changed what the generator keeps of a chunk")
 }

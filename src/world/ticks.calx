@@ -452,6 +452,13 @@ impl LevelTicks {
         self.due_heap = rebuilt
     }
 
+    // Whether the chunk at `chunk` has a container with a first tick, as `peek` sees it: its saved
+    // ticks count only once they're unpacked.
+    fn has_queued(self, chunk: i64) -> bool {
+        let slot = self.ct_slot(chunk) else return false
+        return self.ct_list[slot].peek() != none
+    }
+
     fn put_raw(mut self, chunk: i64, ticks: own ChunkTicks) {
         if let existing = self.ct_slot(chunk) {
             self.ct_list[existing] = ticks
@@ -836,24 +843,26 @@ impl LevelTicks {
     /// `collectTicks` takes them, from the chunks of `ticking`, as vanilla's `tickCheck` has them
     /// tick. The rest wait.
     pub fn collect(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<ScheduledTick> {
-        return self.collect_with(time, max, ticking, false, |_k, tick| tick)
+        return self.collect_with(time, max, ticking, false, |_k| false, |_k, tick| tick)
     }
 
     /// Like `collect`, avoiding full `next_tick` scans when no due ticking chunks tie on
     /// `(priority, sub)`.
     pub fn collect_fast(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<ScheduledTick> {
-        return self.collect_with(time, max, ticking, true, |_k, tick| tick)
+        return self.collect_with(time, max, ticking, true, |_k| false, |_k, tick| tick)
     }
 
     /// Like `collect_fast`, each tick with the key of the chunk whose container held it. A saved
     /// tick's position can be in another chunk than its container (D1930).
     pub fn collect_fast_with_owner(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(i64, ScheduledTick)> {
-        return self.collect_with(time, max, ticking, true, |k, tick| (k, tick))
+        return self.collect_with(time, max, ticking, true, |_k| false, |k, tick| (k, tick))
     }
 
-    fn collect_with<T>(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>, fast: bool, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
+    // `held` says whether a chunk with no container here has one elsewhere with a first tick: a
+    // `TickOrder`'s drain has only the containers lent to it, and the rest are their owners'.
+    fn collect_with<T>(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>, fast: bool, held: Fn(i64) -> bool, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
         var queue = PriorityQueue<Due>()
-        self.sort_due(time, ticking, mut queue, fast)
+        self.sort_due(time, ticking, mut queue, fast, held)
         var run = List<T>()
         if queue.is_empty() {
             return run
@@ -903,8 +912,8 @@ impl LevelTicks {
     // `sortContainersToTick`: each chunk whose first tick was due by `time` as last told is
     // taken out of the table if it has none, or if it's due and its chunk ticks, which puts it
     // in `queue`, in the order fastutil's iterator meets them as it takes them out; one whose
-    // first tick is later now is told so.
-    fn sort_due(mut self, time: i64, ticking: OpenHashSet<i64>, queue: mut PriorityQueue<Due>, fast: bool) {
+    // first tick is later now is told so. One `held` elsewhere doesn't tick now, so it stays.
+    fn sort_due(mut self, time: i64, ticking: OpenHashSet<i64>, queue: mut PriorityQueue<Due>, fast: bool, held: Fn(i64) -> bool) {
         if self.next_tick.is_empty() {
             return
         }
@@ -979,11 +988,11 @@ impl LevelTicks {
                         mark = true
                         any_marked = true
                     }
-                } else {
+                } else if not held(k) {
                     mark = true
                     any_marked = true
                 }
-            } else if self.ct_slot(k) == none {
+            } else if self.ct_slot(k) == none and not held(k) {
                 dead_remains = true
             }
             self.sort_marks.push(mark)
@@ -1130,16 +1139,18 @@ impl TickOrder {
         return TickOrder { drain: ticks }
     }
 
-    pub fn collect(mut self, shards: mut List<TickShard>, chunks: Map<i64, u32>, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(u32, ScheduledTick)> {
-        return self.collect_into(mut shards, time, max, ticking, |k, tick| (chunks[k], tick))
+    /// `chunks` has the owner of every chunk with a container, and `slots` each owner's place in
+    /// `shards`.
+    pub fn collect(mut self, shards: mut List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(u32, ScheduledTick)> {
+        return self.collect_into(mut shards, chunks, slots, time, max, ticking, |k, tick| (chunks[k], tick))
     }
 
     /// Like `collect`, returning each due tick with the key of the chunk whose container held it.
-    pub fn collect_with_owner(mut self, shards: mut List<TickShard>, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(i64, ScheduledTick)> {
-        return self.collect_into(mut shards, time, max, ticking, |k, tick| (k, tick))
+    pub fn collect_with_owner(mut self, shards: mut List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(i64, ScheduledTick)> {
+        return self.collect_into(mut shards, chunks, slots, time, max, ticking, |k, tick| (k, tick))
     }
 
-    fn collect_into<T>(mut self, shards: mut List<TickShard>, time: i64, max: usize, ticking: OpenHashSet<i64>, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
+    fn collect_into<T>(mut self, shards: mut List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, time: i64, max: usize, ticking: OpenHashSet<i64>, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
         var active = OpenHashSet<i64>()
         for i in 0..shards.len() {
             for j in 0..shards[i].due.len() {
@@ -1156,8 +1167,9 @@ impl TickOrder {
         if active.is_empty() {
             return List<T>()
         }
-        // A relocated save's tick position need not be in its container (D1930).
-        let run = self.drain.collect_with(time, max, active, true, emit)
+        // A relocated save's tick position need not be in its container (D1930). A chunk not lent
+        // keeps its place in the table, due or not, while its owner holds a tick in its queue.
+        let run = self.drain.collect_with(time, max, active, true, |k| holds_queued(shards, chunks, slots, k), emit)
         // Only the owners use due_fast. Their heaps get the new heads on return.
         self.drain.due_heap = PriorityQueue<DueChunk>()
         for i in 0..shards.len() {
@@ -1170,5 +1182,138 @@ impl TickOrder {
             }
         }
         return run
+    }
+}
+
+// Whether the owner of the chunk at `chunk` holds it with a first tick.
+fn holds_queued(shards: List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, chunk: i64) -> bool {
+    let id = chunks.get(chunk) else return false
+    return shards[slots[id]].ticks.has_queued(chunk)
+}
+
+// A chunk due while it doesn't tick keeps its key in the drain's table through slow drains of
+// others while its owner holds its tick, and that tick runs once it ticks (CAL-2558).
+@test
+fn drain_keeps_held_chunks() {
+    var order = TickOrder.new()
+    var shards = List<TickShard>()
+    shards.push(TickShard.new(0))
+    var chunks = Map<i64, u32>()
+    var slots = Map<u32, usize>()
+    slots.insert(0, 0)
+    var ticking = OpenHashSet<i64>()
+    for cx in 0..4 {
+        let k = ChunkPos { x: cx, z: 0 }.pack()
+        var saved = List<SavedTick>()
+        if cx < 2 {
+            saved.push(SavedTick { kind: 1, x: cx * 16, y: 64, z: 0, delay: 5, priority: 0 })
+        }
+        shards[0].ticks.add_container(k, ChunkTicks.saved(saved))
+        shards[0].ticks.unpack(k, 0)
+        order.track(k, shards[0].ticks)
+        chunks.insert(k, 0)
+        if cx != 2 {
+            ticking.insert(k)
+        }
+    }
+    let stalled = ChunkPos { x: 2, z: 0 }.pack()
+    let water = ScheduledTick { kind: 2, x: 32, y: 64, z: 0, trigger: 5, priority: 0, sub: 1 }
+    for t in [water, ScheduledTick { kind: 2, x: 48, y: 64, z: 0, trigger: 50, priority: 0, sub: 2 }] {
+        assert(shards[0].ticks.schedule(t))
+        order.track(ChunkPos { x: t.x >> 4, z: 0 }.pack(), shards[0].ticks)
+    }
+    // Tied saved ticks take the slow path with the later chunk's container at its owner.
+    shards[0].prepare(5, false)
+    assert(order.collect(mut shards, chunks, slots, 5, 10, ticking).len() == 2)
+    assert(not order.drain.next_tick_stale, "an owner's container counted as gone")
+    let next = ScheduledTick { kind: 1, x: 0, y: 65, z: 0, trigger: 6, priority: 0, sub: 3 }
+    assert(shards[0].ticks.schedule(next))
+    order.track(ChunkPos { x: 0, z: 0 }.pack(), shards[0].ticks)
+    shards[0].prepare(6, false)
+    assert(order.collect(mut shards, chunks, slots, 6, 10, ticking) == [(0u32, next)])
+    assert(order.drain.next_tick.get(stalled) == some(5i64), "dropped the stalled chunk's key")
+    ticking.insert(stalled)
+    shards[0].ticks.wake_stalled(stalled)
+    shards[0].prepare(7, false)
+    assert(order.collect(mut shards, chunks, slots, 7, 10, ticking) == [(0u32, water)], "stalled water did not run")
+}
+
+// A due key of a chunk its owner holds with no first tick, empty or with its saved ticks still
+// packed, leaves the drain's table, as `sortContainersToTick` takes out a container that `peek`s
+// nothing. One whose owner holds its tick stays (CAL-2558).
+@test
+fn drain_drops_held_chunks_with_no_tick() {
+    var order = TickOrder.new()
+    var shards = List<TickShard>()
+    shards.push(TickShard.new(0))
+    var chunks = Map<i64, u32>()
+    var slots = Map<u32, usize>()
+    slots.insert(0, 0)
+    var ticking = OpenHashSet<i64>()
+    // Chunk 0 ticks, 1 holds water but doesn't tick, 2 is empty and 3 has a saved tick.
+    let saved = SavedTick { kind: 1, x: 48, y: 64, z: 0, delay: 5, priority: 0 }
+    for cx in 0..4 {
+        let k = ChunkPos { x: cx, z: 0 }.pack()
+        let ticks = if cx == 3 { ChunkTicks.saved([saved]) } else { ChunkTicks.new() }
+        shards[0].ticks.add_container(k, ticks)
+        chunks.insert(k, 0)
+    }
+    let tick = ScheduledTick { kind: 1, x: 0, y: 64, z: 0, trigger: 5, priority: 0, sub: 1 }
+    let water = ScheduledTick { kind: 2, x: 16, y: 64, z: 0, trigger: 5, priority: 0, sub: 2 }
+    for t in [tick, water] {
+        assert(shards[0].ticks.schedule(t))
+        order.track(ChunkPos { x: t.x >> 4, z: 0 }.pack(), shards[0].ticks)
+    }
+    ticking.insert(ChunkPos { x: 0, z: 0 }.pack())
+    // As relocated ticks leave them (D1930): due keys of chunks with no first tick, the table stale.
+    for cx in [2, 3] {
+        order.drain.next_tick.insert(ChunkPos { x: cx, z: 0 }.pack(), 4)
+    }
+    order.drain.next_tick_stale = true
+    shards[0].prepare(5, false)
+    assert(order.collect(mut shards, chunks, slots, 5, 10, ticking) == [(0u32, tick)])
+    assert(order.drain.next_tick.get(ChunkPos { x: 1, z: 0 }.pack()) == some(5i64), "dropped the stalled chunk's key")
+    for cx in [2, 3] {
+        assert(order.drain.next_tick.get(ChunkPos { x: cx, z: 0 }.pack()) == none, "kept a key with no first tick")
+    }
+    assert(not order.drain.next_tick_stale, "stale with no dead key left")
+}
+
+// A stalled chunk's heap entry, left out when the heap is compacted and when it moves to another
+// owner, comes back when it wakes or is rechecked, still due (CAL-2558).
+@test
+fn stalled_chunk_survives_compaction_and_moves() {
+    for recheck in [false, true] {
+        var from = TickShard.new(1)
+        var to = TickShard.new(2)
+        let k = ChunkPos { x: 0, z: 0 }.pack()
+        from.ticks.add_container(k, ChunkTicks.new())
+        from.ticks.add_container(ChunkPos { x: 1, z: 0 }.pack(), ChunkTicks.new())
+        assert(from.ticks.schedule(ScheduledTick { kind: 2, x: 0, y: 64, z: 0, trigger: 5, priority: 0, sub: 1 }))
+        from.ticks.defer_stalled(k)
+        // Each tick here is the other chunk's new first, so the heap grows until it's compacted.
+        for i in 0..100 {
+            assert(from.ticks.schedule(ScheduledTick { kind: 1, x: 16, y: i, z: 0, trigger: i64(1000 - i), priority: 0, sub: i64(10 + i) }))
+        }
+        assert(from.ticks.due_heap.len() < 100, "never compacted")
+        for e in from.ticks.due_heap {
+            assert(e.chunk != k, "compacted heap kept the stalled chunk")
+        }
+        from.prepare(5, false)
+        assert(from.candidates().is_empty(), "ran while stalled")
+        let item = from.release(k)
+        assert(item.stalled, "lost the stall in transfer")
+        to.adopt(item)
+        to.ticks.compact_heap()
+        for e in to.ticks.due_heap {
+            assert(e.chunk != k, "compacted heap kept the stalled chunk")
+        }
+        to.prepare(6, false)
+        assert(to.candidates().is_empty(), "ran while stalled")
+        if not recheck {
+            to.ticks.wake_stalled(k)
+        }
+        to.prepare(7, recheck)
+        assert(to.candidates() == [k], "lost the stalled chunk")
     }
 }
