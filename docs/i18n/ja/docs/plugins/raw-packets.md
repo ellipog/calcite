@@ -228,6 +228,7 @@ Mod がレジストリエントリを追加するクライアントは、サー�
 - `packet_read()` で本体を読み取り、`packet_cancel()` で破棄し、`packet_replace(data)` で同じ ID のまま本体を置き換え、`frame_replace(packet, data)` で ID と本体の両方を置き換え、`frame_emit(connection, direction, packet, data)` で任意の方向にフレームを追加送信できます（グローバルスコープからも可能）。
 - オンラインモードの X25519 セッション鍵導出は、クライアントの元のハンドシェイクプロトコル（または `connection_translate` / `connection_protocol_set` で設定された値）を使うため、ハンドシェイク書き換え後も 26.4 (778) クライアントがオンラインモードで参加できます。
 - ログイン中の `CALL_KIND_FRAME` 呼び出し（`closed` を除く）では、変換プラグインが `async_http` と `async_sql` を開始できます。`TRANSLATE_FLAG_OWN_LOGIN` を渡すとログインのワイヤ処理全体をプラグインに委ね、Calcite はログインフレームを `CALL_KIND_FRAME` に渡して `connection_set_encryption`、`connection_set_compression`（`frame_emit` と呼び出し順通りに適用）、`connection_login_complete` をプラグインから制御できるようにします。
+- 26.2 と 26.3 では、変換プラグインはログイン時のハンドシェイクで `TRANSLATE_FLAG_LEGACY_LOGIN` を指定できます。プロトコル番号はクライアントが最初に送った値と一致する必要があります。オンラインモードでは Calcite が鍵交換、暗号化、セッションの確認を行います。双方向の `key` パケットは変更せずに通してください。圧縮の切り替えとログイン成功応答の変換は引き続きプラグインが担当します。`own_login` とは併用できません。
 - `connection_state_read` と `connection_state_write` は接続ごとに最大 256 KiB のプラグイン専用状態を保持し（切断時に解放）、`connection_info` は接続とサーバーのプロトコルメタデータ（接続のライブハンドルを含む）を返し、`connection_disconnect` は状態に応じた切断パケット（ハンドシェイク時の独自拒否を含む）を送り、`config_read` は net スコープで動作し、`status_ping` は `protocol` フィールドを書き換えられます。
 
 リファレンス（英語）：[ネットワーク](../../../../../docs/plugins/api/net.md)。

@@ -301,6 +301,7 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
 | `own_login` | 1 | Pluginen styrer innloggingsutvekslingen i stedet for Calcites 26.4.1 X25519-flyt. Calcite sender alle innkommende login-rammer til `frame`-kall og venter på `connection_login_complete` eller `connection_disconnect`. |
+| `legacy_login` | 8 | La Calcite autentisere oversatte klienter på protokoll 776 og 777 med nøkkelutvekslingen fra 26.3. Kan ikke kombineres med `own_login`. |
 
 ### BlockCallback
 

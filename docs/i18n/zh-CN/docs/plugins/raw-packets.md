@@ -228,6 +228,7 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 - `packet_read()` 读取数据包正文；`packet_cancel()` 丢弃该帧；`packet_replace(data)` 在保持 ID 不变的情况下替换正文；`frame_replace(packet, data)` 同时替换 ID 与正文；`frame_emit(connection, direction, packet, data)` 可沿任一方向发送额外帧（也可从全局作用域调用）。
 - 在线模式的 X25519 会话密钥派生使用客户端原始握手协议号（或通过 `connection_translate` / `connection_protocol_set` 设置的值），因此重写握手后的 26.4 (778) 客户端也能以在线模式加入。
 - 在登录阶段的 `CALL_KIND_FRAME` 调用（不含 `closed`）中，协议转换插件可以发起 `async_http` 和 `async_sql` 操作。传入 `TRANSLATE_FLAG_OWN_LOGIN` 会把整个登录交互交给插件：Calcite 将登录帧转发给 `CALL_KIND_FRAME`，并由插件控制 `connection_set_encryption`、`connection_set_compression`（按与 `frame_emit` 的准确调用顺序生效）以及 `connection_login_complete`。
+- 对于 26.2 和 26.3，协议转换插件可以在登录握手时指定 `TRANSLATE_FLAG_LEGACY_LOGIN`。协议号必须与客户端最初发送的握手一致。在线模式下，Calcite 负责密钥交换、加密和会话验证。请原样传递双向的 `key` 数据包。插件仍需处理压缩切换和登录成功响应的格式转换。此选项不能与 `own_login` 同时使用。
 - `connection_state_read` 与 `connection_state_write` 可跨调用为每个连接保存最多 256 KiB 的插件私有状态（断开连接时释放）；`connection_info` 返回连接与服务器协议元数据（含连接的实时句柄）；`connection_disconnect` 发送与当前状态匹配的断开数据包（包括握手阶段的自定义拒绝）；`config_read` 可在 net 作用域使用；`status_ping` 可修改其 `protocol` 字段。
 
 参考文档（英文）：[net](../../../../../docs/plugins/api/net.md)。

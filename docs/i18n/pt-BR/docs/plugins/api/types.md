@@ -301,6 +301,7 @@ Opções passadas para `connection_translate` ao reivindicar uma conexão para t
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `own_login` | 1 | O plugin assume a troca de login na rede no lugar do fluxo X25519 26.4.1 do Calcite. O Calcite encaminha todos os quadros de login recebidos para chamadas `frame` e aguarda `connection_login_complete` ou `connection_disconnect`. |
+| `legacy_login` | 8 | O Calcite autentica os clientes traduzidos dos protocolos 776 e 777 com a troca de chaves da versão 26.3. Incompatível com `own_login`. |
 
 ### BlockCallback
 
