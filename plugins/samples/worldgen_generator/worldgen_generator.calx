@@ -1,0 +1,554 @@
+import calcite.{
+    AbiError, BlockPos, Chunk, ChunkSection, GlobalCtx, HEIGHTMAP_OCEAN_FLOOR, HEIGHTMAP_OCEAN_FLOOR_WG, LOG_LEVEL_INFO,
+    LOG_LEVEL_WARN, PROVIDER_WORLDGEN_OP_BASE_HEIGHT, PROVIDER_WORLDGEN_OP_LOCATE_BIOME, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE,
+    PROVIDER_WORLDGEN_OP_SPAWN_POSITION, PROVIDER_WORLDGEN_OP_STAGE, REGISTRY_BIOME, REGISTRY_FLUID, REGISTRY_STRUCTURE,
+    RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, StageInfo, VANILLA_PART_FEATURES, VANILLA_PART_STRUCTURES, WORLDGEN_STAGE_BIOMES,
+    WORLDGEN_STAGE_CARVERS, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_SURFACE_AND_CARVERS,
+    WORLDGEN_STAGE_TERRAIN, WorldgenCtx,
+}
+import calcite.attrs.{Owner, config, generator, on, plugin, save}
+import calcite.kit.{Event, from_bytes, keep_with_chunk, kept_with_chunk}
+import calcite.noise.{Fractal, Grid, Simplex, Spline, derive, hash2, lerp, mix, remap, smooth, unit, warp2}
+import std.bytes.{i32_le, put_i32_le, u32_le}
+import std.nbt.{Tag}
+
+@plugin(id: "worldgen_generator", name: "Eroded highlands", version: "0.1.0")
+pub struct Highlands {
+    // Before the generator, which reads it while loading.
+    settings: Settings
+    generator: Generate
+    record: ChunkRecord
+    loaded: Loaded
+}
+
+@config
+pub struct Settings {
+    /// performance, balanced, realistic or extreme: how much rain wears the mountains down. A world
+    /// keeps the preset it was made with.
+    pub preset: String = "balanced"
+}
+
+const PRESETS: [str; 4] = ["performance", "balanced", "realistic", "extreme"]
+// Raindrops for each tile of eroded land.
+const DROPS: [i32; 4] = [0, 12000, 40000, 150000]
+
+/// What the terrain stage keeps with each chunk.
+@save(per: Owner.Chunk)
+pub struct ChunkRecord {
+    /// The Y of its highest ground, and where that is.
+    pub top: i32 = 0
+    pub x: i32 = 0
+    pub z: i32 = 0
+}
+
+const SEA: i32 = 63
+// Eroded land is worked out a tile at a time, a point every `CELL` blocks. Tiles are twice as wide
+// as they are far apart, and each fades into the next, so they leave no seams.
+const CELL: i32 = 8
+const STEP: i32 = 64
+
+/// The settings of a world that has none yet, as the generator reads them back.
+pub fn world_settings(ctx: GlobalCtx) -> List<u8> ! AbiError {
+    let settings = try Settings.get(ctx)
+    for i in 0..4u8 {
+        if settings.preset == PRESETS[usize(i)] { return [i] }
+    }
+    try ctx.log(LOG_LEVEL_WARN, "preset: there is no `{settings.preset}`; using balanced")
+    return [1]
+}
+
+// The chunk stages but initial mobs (2095), the spawn position (128), structure and biome lookup
+// (256 and 512) and base heights (1024).
+@generator(target: "minecraft:overworld", version: "1", stages: 4015, settings: "world_settings")
+pub fn generate(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let seed = u64.wrap(try ctx.worldgen_raw_seed())
+    match op {
+        PROVIDER_WORLDGEN_OP_STAGE => {
+            let info = try ctx.worldgen_stage()
+            match info.stage {
+                WORLDGEN_STAGE_STRUCTURE_STARTS => try structures(ctx, info, seed),
+                WORLDGEN_STAGE_BIOMES => try biomes(ctx, info, seed),
+                WORLDGEN_STAGE_TERRAIN => try terrain(ctx, info, seed),
+                WORLDGEN_STAGE_SURFACE_AND_CARVERS => try surface(ctx, info, seed),
+                WORLDGEN_STAGE_CARVERS => try caves(ctx, info, seed),
+                WORLDGEN_STAGE_FEATURES => try features(ctx, info, seed),
+                _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+            }
+        },
+        PROVIDER_WORLDGEN_OP_SPAWN_POSITION => return (try spawn(ctx, seed)).encode(),
+        PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE => return found(try locate_village(input, seed)),
+        PROVIDER_WORLDGEN_OP_LOCATE_BIOME => return found(try locate_biome(input, seed)),
+        PROVIDER_WORLDGEN_OP_BASE_HEIGHT => {
+            let x = i32_le(input, 8)
+            let z = i32_le(input, 12)
+            let map = u32_le(input, 16)
+            let ground = (try heights(ctx, seed, x >> 4, z >> 4))[usize.wrap((z & 15) * 16 + (x & 15))]
+            let floor = map == HEIGHTMAP_OCEAN_FLOOR_WG or map == HEIGHTMAP_OCEAN_FLOOR
+            var out = List<u8>()
+            put_i32_le(mut out, if floor { ground } else { ground.max(SEA) })
+            return out
+        },
+        _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+    return []
+}
+
+fn found(at: BlockPos?) -> List<u8> { return if let pos = at { pos.encode() } else { [] } }
+
+// --- the lay of the land -------------------------------------------------------------------------
+
+// Everything about the land that a seed alone decides, before erosion.
+struct Land {
+    continent: Fractal
+    level: Spline
+    mountains: Fractal
+    ranges: Fractal
+    bend: Fractal
+    warmth: Fractal
+    rain: Fractal
+}
+
+impl Land {
+    fn new(seed: u64) -> Land {
+        return Land {
+            continent: Fractal.new(derive(seed, "continent"), 5, 1600.0),
+            level: Spline.through([(-0.6, 22.0), (-0.2, 40.0), (-0.06, 58.0), (0.0, 66.0), (0.2, 78.0), (0.6, 104.0)]),
+            mountains: Fractal.new(derive(seed, "mountains"), 5, 620.0),
+            ranges: Fractal.new(derive(seed, "ranges"), 2, 1300.0),
+            bend: Fractal.new(derive(seed, "bend"), 2, 400.0),
+            warmth: Fractal.new(derive(seed, "warmth"), 2, 1800.0),
+            rain: Fractal.new(derive(seed, "rain"), 2, 1100.0),
+        }
+    }
+
+    // The ground's Y, before erosion.
+    fn height(self, x: f64, z: f64) -> f64 {
+        let (wx, wz) = warp2(self.bend, x, z, 70.0)
+        let base = self.level.at(self.continent.at2(wx, wz))
+        let inland = smooth(remap(base, 62.0, 84.0, 0.0, 1.0))
+        let range = smooth(remap(self.ranges.at2(x, z), -0.1, 0.35, 0.0, 1.0))
+        return base + self.mountains.ridged2(wx, wz) * inland * range * 170.0
+    }
+
+    // The place in `BIOMES` of the biome at a block, from the land before erosion so that looking
+    // for one is quick.
+    fn biome(self, x: f64, z: f64) -> usize {
+        let ground = self.height(x, z)
+        if ground < 40.0 { return 0 }
+        if ground < 61.0 { return 1 }
+        if ground < 65.0 { return 2 }
+        if ground > 165.0 { return 3 }
+        let warm = self.warmth.at2(x, z) - (ground - 64.0) / 260.0
+        if warm < -0.3 { return 4 }
+        if warm < -0.12 { return 5 }
+        if warm > 0.22 and self.rain.at2(x, z) < 0.05 { return 6 }
+        return if self.rain.at2(x, z) > 0.0 { 7 } else { 8 }
+    }
+}
+
+const BIOMES: [str; 9] = [
+    "minecraft:deep_ocean", "minecraft:ocean", "minecraft:beach", "minecraft:jagged_peaks", "minecraft:snowy_plains", "minecraft:taiga",
+    "minecraft:desert", "minecraft:forest", "minecraft:plains",
+]
+
+// Runs `drops` raindrops down the tile, each wearing the slope away where it's fast and leaving
+// what it carries where it slows.
+fn erode(grid: mut Grid, seed: u64, drops: i32) {
+    for n in 0..drops {
+        let roll = mix(seed, u64.wrap(n))
+        var x = 1.0 + unit(mix(roll, 1)) * f64(grid.side - 3)
+        var z = 1.0 + unit(mix(roll, 2)) * f64(grid.side - 3)
+        var dx = 0.0
+        var dz = 0.0
+        var speed = 1.0
+        var water = 1.0
+        var carried = 0.0
+        for _ in 0..40 {
+            let cx = i32.wrap(i64.saturate(x))
+            let cz = i32.wrap(i64.saturate(z))
+            let fx = x - f64(cx)
+            let fz = z - f64(cz)
+            let a = grid.get(cx, cz)
+            let b = grid.get(cx + 1, cz)
+            let c = grid.get(cx, cz + 1)
+            let d = grid.get(cx + 1, cz + 1)
+            let here = lerp(fz, lerp(fx, a, b), lerp(fx, c, d))
+            // It runs out in the sea.
+            if here < f64(SEA - 12) / f64(CELL) { break }
+            dx = dx * 0.1 - lerp(fz, b - a, d - c) * 0.9
+            dz = dz * 0.1 - lerp(fx, c - a, d - b) * 0.9
+            let length = (dx * dx + dz * dz).sqrt()
+            if length < 0.0001 { break }
+            dx /= length
+            dz /= length
+            x += dx
+            z += dz
+            if x < 1.0 or z < 1.0 or x >= f64(grid.side - 2) or z >= f64(grid.side - 2) { break }
+            let fall = here - grid.at(x, z)
+            let room = fall.max(0.01) * speed * water * 6.0
+            if fall < 0.0 or carried > room {
+                let left = if fall < 0.0 { carried.min(-fall) } else { (carried - room) * 0.3 }
+                carried -= left
+                spread(mut grid, cx, cz, fx, fz, left)
+            } else {
+                let taken = ((room - carried) * 0.3).min(fall)
+                carried += taken
+                spread(mut grid, cx, cz, fx, fz, -taken)
+            }
+            speed = (speed * speed + fall * 4.0).max(0.0).sqrt()
+            water *= 0.97
+        }
+    }
+}
+
+// Adds `amount` to the points around one, most to the nearest.
+fn spread(grid: mut Grid, cx: i32, cz: i32, fx: f64, fz: f64, amount: f64) {
+    for z in 0..2 {
+        for x in 0..2 {
+            let share = (if x == 0 { 1.0 - fx } else { fx }) * (if z == 0 { 1.0 - fz } else { fz })
+            grid.add(cx + x, cz + z, amount * share)
+        }
+    }
+}
+
+fn named(kind: u8, x: i32, z: i32) -> List<u8> {
+    var out: List<u8> = [kind]
+    put_i32_le(mut out, x)
+    put_i32_le(mut out, z)
+    return out
+}
+
+// The eroded tile around cell `tx` * `STEP`, `tz` * `STEP`, its heights in cells. Any worker's
+// serves them all.
+fn tile(ctx: WorldgenCtx, land: Land, seed: u64, drops: i32, tx: i32, tz: i32) -> Grid ! AbiError {
+    let name = named(b't', tx, tz)
+    if let ok(held) = ctx.worldgen_cache_get(name) {
+        if let grid = Grid.decode(held) { return grid }
+    }
+    var grid = Grid.new(STEP * 2 + 1)
+    for z in 0..grid.side {
+        for x in 0..grid.side {
+            let height = land.height(f64(((tx - 1) * STEP + x) * CELL), f64(((tz - 1) * STEP + z) * CELL))
+            grid.set(x, z, height / f64(CELL))
+        }
+    }
+    erode(mut grid, hash2(derive(seed, "erosion"), tx, tz), drops)
+    try ctx.worldgen_cache_put(name, grid.encode())
+    return grid
+}
+
+// The Y above the ground in each column of a chunk, at `z * 16 + x`.
+fn heights(ctx: WorldgenCtx, seed: u64, cx: i32, cz: i32) -> List<i32> ! AbiError {
+    let name = named(b'h', cx, cz)
+    var out = List<i32>()
+    if let ok(held) = ctx.worldgen_cache_get(name) {
+        for i in 0usize..256 { out.push(i32_le(held, i * 4)) }
+        return out
+    }
+    let land = Land.new(seed)
+    let detail = Fractal.new(derive(seed, "detail"), 3, 36.0)
+    let settings = try ctx.worldgen_config()
+    let drops = DROPS[usize(settings[0])]
+    let tx = (cx * 16 / CELL) >> 6
+    let tz = (cz * 16 / CELL) >> 6
+    let near = [try tile(ctx, land, seed, drops, tx, tz), try tile(ctx, land, seed, drops, tx + 1, tz), try tile(ctx, land, seed, drops, tx, tz + 1), try tile(ctx, land, seed, drops, tx + 1, tz + 1)]
+    var kept = List<u8>()
+    for z in 0..16 {
+        for x in 0..16 {
+            // How far past the first tile's middle, in cells.
+            let dx = f64(cx * 16 + x) / f64(CELL) - f64(tx * STEP)
+            let dz = f64(cz * 16 + z) / f64(CELL) - f64(tz * STEP)
+            let step = f64(STEP)
+            let north = lerp(dx / step, near[0].smooth_at(dx + step, dz + step), near[1].smooth_at(dx, dz + step))
+            let south = lerp(dx / step, near[2].smooth_at(dx + step, dz), near[3].smooth_at(dx, dz))
+            let ground = lerp(dz / step, north, south) * f64(CELL) + detail.at2(f64(cx * 16 + x), f64(cz * 16 + z)) * 2.0
+            let top = i32.wrap(i64.saturate(ground.floor())).max(-40).min(300)
+            out.push(top)
+            put_i32_le(mut kept, top)
+        }
+    }
+    try ctx.worldgen_cache_put(name, kept)
+    return out
+}
+
+// --- stages --------------------------------------------------------------------------------------
+
+fn sections_of(ctx: WorldgenCtx) -> List<ChunkSection> ! AbiError {
+    let all = try ctx.worldgen_sections_read()
+    return match ChunkSection.decode_all(all) {
+        some(s) => s,
+        none => fail AbiError { code: STATUS_BAD_LAYOUT },
+    }
+}
+
+fn slot(x: i32, y: i32, z: i32) -> usize { return usize.wrap(((y & 15) * 16 + z) * 16 + x) }
+
+fn biomes(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
+    let land = Land.new(seed)
+    var ids = List<u32>()
+    for z in 0..4 {
+        for x in 0..4 {
+            let biome = land.biome(f64(info.chunk_x * 16 + x * 4 + 2), f64(info.chunk_z * 16 + z * 4 + 2))
+            ids.push(u32.wrap((try ctx.id_resolve(REGISTRY_BIOME, String(BIOMES[biome]))).raw))
+        }
+    }
+    var sections = try sections_of(ctx)
+    for s in 0usize..sections.len() {
+        for i in 0usize..64 { sections[s].biomes[i] = ids[i % 16] }
+    }
+    try ctx.worldgen_sections_write(ChunkSection.encode_all(sections))
+}
+
+fn terrain(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
+    let tops = try heights(ctx, seed, info.chunk_x, info.chunk_z)
+    let stone = try ctx.block_state_resolve("minecraft:stone")
+    let deepslate = try ctx.block_state_resolve("minecraft:deepslate")
+    let bedrock = try ctx.block_state_resolve("minecraft:bedrock")
+    let water = try ctx.block_state_resolve("minecraft:water")
+    var sections = try sections_of(ctx)
+    var record = ChunkRecord { top: info.min_y }
+    for z in 0..16 {
+        for x in 0..16 {
+            let top = tops[usize.wrap(z * 16 + x)]
+            if top - 1 > record.top { record = ChunkRecord { top: top - 1, x: info.chunk_x * 16 + x, z: info.chunk_z * 16 + z } }
+            let floor = info.min_y + 1 + i32.wrap(hash2(seed, info.chunk_x * 16 + x, info.chunk_z * 16 + z) % 4)
+            for y in info.min_y..top.max(SEA) {
+                let state = if y < floor { bedrock } else if y >= top { water } else if y < 0 { deepslate } else { stone }
+                sections[usize.wrap((y - info.min_y) >> 4)].states[slot(x, y, z)] = state
+            }
+        }
+    }
+    try ctx.worldgen_sections_write(ChunkSection.encode_all(sections))
+    try keep_with_chunk(ctx, record)
+}
+
+fn surface(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
+    let here = try heights(ctx, seed, info.chunk_x, info.chunk_z)
+    let east = try heights(ctx, seed, info.chunk_x + 1, info.chunk_z)
+    let south = try heights(ctx, seed, info.chunk_x, info.chunk_z + 1)
+    let land = Land.new(seed)
+    let grass = try ctx.block_state_resolve("minecraft:grass_block")
+    let dirt = try ctx.block_state_resolve("minecraft:dirt")
+    let sand = try ctx.block_state_resolve("minecraft:sand")
+    let sandstone = try ctx.block_state_resolve("minecraft:sandstone")
+    let gravel = try ctx.block_state_resolve("minecraft:gravel")
+    let snow = try ctx.block_state_resolve("minecraft:snow_block")
+    var sections = try sections_of(ctx)
+    for z in 0..16 {
+        for x in 0..16 {
+            let top = here[usize.wrap(z * 16 + x)]
+            let beside = if x < 15 { here[usize.wrap(z * 16 + x + 1)] } else { east[usize.wrap(z * 16)] }
+            let below = if z < 15 { here[usize.wrap((z + 1) * 16 + x)] } else { south[usize.wrap(x)] }
+            let steep = (beside - top).abs().max((below - top).abs())
+            // Bare rock where it's too steep to hold soil.
+            if steep > 2 { continue }
+            let biome = land.biome(f64(info.chunk_x * 16 + x), f64(info.chunk_z * 16 + z))
+            let (cover, under) = if top < SEA - 6 {
+                (gravel, gravel)
+            } else if top <= SEA + 1 {
+                (sand, sand)
+            } else if biome == 6 {
+                (sand, sandstone)
+            } else if biome == 3 {
+                (snow, snow)
+            } else {
+                (grass, dirt)
+            }
+            for depth in 1..5 {
+                let y = top - depth
+                sections[usize.wrap((y - info.min_y) >> 4)].states[slot(x, y, z)] = if depth == 1 { cover } else { under }
+            }
+        }
+    }
+    try ctx.worldgen_sections_write(ChunkSection.encode_all(sections))
+}
+
+// Winding tunnels where two noises are both near 0, worked out every 4 blocks across and 8 up.
+fn caves(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
+    let one = Simplex.new(derive(seed, "caves one"))
+    let two = Simplex.new(derive(seed, "caves two"))
+    let layers = info.height / 8 + 1
+    var points = List<(f64, f64)>()
+    for ly in 0..layers {
+        for lz in 0..5 {
+            for lx in 0..5 {
+                let x = f64(info.chunk_x * 16 + lx * 4) / 90.0
+                let y = f64(info.min_y + ly * 8) / 60.0
+                let z = f64(info.chunk_z * 16 + lz * 4) / 90.0
+                points.push((one.at3(x, y, z), two.at3(x, y, z)))
+            }
+        }
+    }
+    let tops = try heights(ctx, seed, info.chunk_x, info.chunk_z)
+    let lava = try ctx.block_state_resolve("minecraft:lava")
+    var sections = try sections_of(ctx)
+    for z in 0..16 {
+        for x in 0..16 {
+            let top = tops[usize.wrap(z * 16 + x)]
+            // The sea stays above its floor.
+            let roof = if top <= SEA + 3 { top - 10 } else { top }
+            for y in info.min_y + 6..roof {
+                let up = y - info.min_y
+                let corner = usize.wrap(((up >> 3) * 5 + (z >> 2)) * 5 + (x >> 2))
+                let (fx, fy, fz) = (f64(x & 3) / 4.0, f64(up & 7) / 8.0, f64(z & 3) / 4.0)
+                var a: [f64; 2] = [0.0; 2]
+                var b: [f64; 2] = [0.0; 2]
+                for layer in 0usize..2 {
+                    let i = corner + layer * 25
+                    a[layer] = lerp(fz, lerp(fx, points[i].0, points[i + 1].0), lerp(fx, points[i + 5].0, points[i + 6].0))
+                    b[layer] = lerp(fz, lerp(fx, points[i].1, points[i + 1].1), lerp(fx, points[i + 5].1, points[i + 6].1))
+                }
+                let p = lerp(fy, a[0], a[1])
+                let q = lerp(fy, b[0], b[1])
+                if p * p + q * q < 0.009 {
+                    sections[usize.wrap(up >> 4)].states[slot(x, y, z)] = if y < info.min_y + 11 { lava } else { 0 }
+                }
+            }
+        }
+    }
+    try ctx.worldgen_sections_write(ChunkSection.encode_all(sections))
+}
+
+fn features(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
+    // The pieces of the villages, then each biome's ores, trees and plants.
+    try ctx.worldgen_place_vanilla(VANILLA_PART_STRUCTURES)
+    try ctx.worldgen_place_vanilla(VANILLA_PART_FEATURES)
+    let x0 = info.chunk_x * 16
+    let z0 = info.chunk_z * 16
+    let roll = hash2(derive(seed, "features"), info.chunk_x, info.chunk_z)
+    // A boulder in one chunk of six, which may reach into the chunks around it.
+    if roll % 6 == 0 {
+        let x = x0 + i32.wrap((roll >> 8) & 15)
+        let z = z0 + i32.wrap((roll >> 16) & 15)
+        let ground = try ctx.worldgen_height_at(x, z, HEIGHTMAP_OCEAN_FLOOR_WG)
+        if ground > SEA {
+            let rock = try ctx.block_state_resolve("minecraft:mossy_cobblestone")
+            let size = 2 + i32.wrap((roll >> 24) & 1)
+            for dy in -size..size + 1 {
+                for dz in -size..size + 1 {
+                    for dx in -size..size + 1 {
+                        if dx * dx + dy * dy + dz * dz > size * size + 1 { continue }
+                        try ctx.worldgen_block_set(BlockPos { x: x + dx, y: ground + dy, z: z + dz }, rock, 2)
+                    }
+                }
+            }
+        }
+    }
+    // A stream from the highest ground of some mountain chunks, with cherry trees by it.
+    let record = (try kept_with_chunk<ChunkRecord>(ctx, info.chunk_x, info.chunk_z)) ?? ChunkRecord()
+    if record.top > 110 and record.top < 160 and (roll >> 32) % 5 == 0 {
+        let from = BlockPos { x: record.x, y: record.top, z: record.z }
+        try ctx.worldgen_block_set(from, try ctx.block_state_resolve("minecraft:water"), 2)
+        // Without it the water would stand still until something beside it changed.
+        try ctx.worldgen_schedule_tick(from, try ctx.id_resolve(REGISTRY_FLUID, "minecraft:water"), 0)
+        for n in 0..3u64 {
+            let x = x0 + i32.wrap(mix(roll, n) & 15)
+            let z = z0 + i32.wrap((mix(roll, n) >> 8) & 15)
+            let y = try ctx.worldgen_height_at(x, z, HEIGHTMAP_OCEAN_FLOOR_WG)
+            try ctx.worldgen_place_feature("minecraft:cherry_checked", BlockPos { x: x, y: y, z: z }, i64.wrap(mix(roll, n)))
+        }
+    }
+}
+
+// --- villages, spawn and lookups -----------------------------------------------------------------
+
+// The chunk and kind of the village in a square of 32 chunks, if the land there suits one.
+fn village(land: Land, seed: u64, gx: i32, gz: i32) -> (i32, i32, str)? {
+    let roll = hash2(derive(seed, "villages"), gx, gz)
+    let cx = gx * 32 + i32.wrap(roll % 24)
+    let cz = gz * 32 + i32.wrap((roll >> 32) % 24)
+    let kind = match land.biome(f64(cx * 16 + 8), f64(cz * 16 + 8)) {
+        4 => "minecraft:village_snowy",
+        5 => "minecraft:village_taiga",
+        6 => "minecraft:village_desert",
+        8 => "minecraft:village_plains",
+        _ => return none,
+    }
+    return some((cx, cz, kind))
+}
+
+fn structures(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
+    let there = village(Land.new(seed), seed, info.chunk_x >> 5, info.chunk_z >> 5) else return
+    let (cx, cz, kind) = there
+    if cx != info.chunk_x or cz != info.chunk_z { return }
+    try ctx.worldgen_start_structure(try ctx.id_resolve(REGISTRY_STRUCTURE, String(kind)), true)
+}
+
+// Where a lookup looks from, and the IDs it's after.
+fn question(input: List<u8>, name: str) -> (i32, i32, List<String>) ! AbiError {
+    var from: (i32, i32) = (0, 0)
+    var ids = List<String>()
+    if let Tag.Compound(fields) = try from_bytes(input) {
+        if let Tag.IntArray(at) = fields.find("from") { from = (at[0], at[2]) }
+        if let Tag.String(id) = fields.find(String(name)) { ids.push(id.copy()) }
+        if let Tag.List(all) = fields.find(String(name)) {
+            for tag in all {
+                if let Tag.String(id) = tag { ids.push(id.copy()) }
+            }
+        }
+    }
+    return (from.0, from.1, ids)
+}
+
+fn locate_village(input: List<u8>, seed: u64) -> BlockPos? ! AbiError {
+    let (x, z, ids) = try question(input, "structure")
+    let land = Land.new(seed)
+    for ring in 0..24 {
+        var best: BlockPos? = none
+        var nearest = i64.MAX
+        for gz in (z >> 9) - ring..(z >> 9) + ring + 1 {
+            for gx in (x >> 9) - ring..(x >> 9) + ring + 1 {
+                if (gx - (x >> 9)).abs().max((gz - (z >> 9)).abs()) != ring { continue }
+                let there = village(land, seed, gx, gz) else continue
+                if not ids.contains(String(there.2)) { continue }
+                let away = square(there.0 * 16 - x) + square(there.1 * 16 - z)
+                if away < nearest {
+                    nearest = away
+                    best = some(BlockPos { x: there.0 * 16, y: 0, z: there.1 * 16 })
+                }
+            }
+        }
+        if best != none { return best }
+    }
+    return none
+}
+
+fn square(v: i32) -> i64 { return i64(v) * i64(v) }
+
+// The nearest place in rings 32 blocks apart where `fits`, up to 6400 blocks away.
+fn nearest_place<F: Fn(i32, i32) -> bool>(x: i32, z: i32, fits: F) -> (i32, i32)? {
+    for ring in 0..200 {
+        for i in -ring..ring + 1 {
+            for (dx, dz) in [(i, -ring), (i, ring), (-ring, i), (ring, i)] {
+                if fits(x + dx * 32, z + dz * 32) { return some((x + dx * 32, z + dz * 32)) }
+            }
+        }
+    }
+    return none
+}
+
+fn locate_biome(input: List<u8>, seed: u64) -> BlockPos? ! AbiError {
+    let (x, z, ids) = try question(input, "biomes")
+    let land = Land.new(seed)
+    // The corner of the 4 block square, as the biomes stage has it.
+    let there = nearest_place(x & -4, z & -4, |px, pz| ids.contains(String(BIOMES[land.biome(f64(px + 2), f64(pz + 2))]))) else return none
+    return some(BlockPos { x: there.0, y: i32.wrap(i64.saturate(land.height(f64(there.0), f64(there.1)))).max(SEA), z: there.1 })
+}
+
+// The nearest plains or forest to the middle of the world.
+fn spawn(ctx: WorldgenCtx, seed: u64) -> BlockPos ! AbiError {
+    let land = Land.new(seed)
+    let (x, z) = nearest_place(8, 8, |px, pz| land.biome(f64(px), f64(pz)) >= 7) ?? (8, 8)
+    let ground = (try heights(ctx, seed, x >> 4, z >> 4))[usize.wrap((z & 15) * 16 + (x & 15))]
+    return BlockPos { x: x, y: ground.max(SEA), z: z }
+}
+
+// --- in the world --------------------------------------------------------------------------------
+
+// What the terrain stage kept is the chunk's record from here on.
+@on("chunk_load")
+pub fn loaded(ctx: RegionCtx, event: Event) ! AbiError {
+    let generated: bool = event.get("generated") ?? false
+    let record = try ChunkRecord.of(ctx, Chunk { raw: event.get("chunk") ?? 0u64 })
+    if generated and record.top >= 200 { try ctx.log(LOG_LEVEL_INFO, "new summit at {record.x} {record.top} {record.z}") }
+}
