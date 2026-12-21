@@ -1,0 +1,425 @@
+module test.cal_2544
+
+// CAL-2544: during a split tick, a lend of a non-mob row takes only the running owner's rows.
+// One owner's turn asking for another owner's item, orb, armor stand, arrow, thrown item, cloud,
+// crystal, eye, fireball, boat, falling block, TNT, minecart, bolt, omen spawner, prop, custom
+// entity, fangs, knot or hanging entity gets none and leaves that row and its cut copy alone, of
+// the right kind or not; its own rows and the barrier still lend them. A blast in one owner's turn
+// mails another owner's knot, hanging entity, boat and item instead of reaching their rows. A
+// leash leaving another owner's knot sends that knot's check for what else it holds to the
+// barrier, mailed to the knot itself, so the knot is still gone that tick, as one in the mob's
+// own owner is, even where the mob is gone by then; a dragon's breath's cloud in another owner,
+// ended, goes to the barrier the same way. In the rig, a pig in the East region whose saved lead
+// names a knot on a West fence 716 blocks away snaps it on its first tick: the knot is gone that
+// tick and its lead dropped, as for a pig and knot both in West, and the run sends the same raw
+// play bytes and keeps the same state with cut copies skipped on 1 and 4 workers (the West owner
+// sealed that tick, CAL-2305), every cut copy kept, and the eager cut.
+
+import nbt.tag.{Tag}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.arrow.{Arrow}
+import world.boat.{Boat}
+import world.chunk.{BlockStates}
+import world.cloud.{EffectCloud}
+import world.collision.{Aabb}
+import world.crystal.{EndCrystal}
+import world.custom_entity.{CustomEntity, CustomFacts}
+import world.display.{MARKER, Prop}
+import world.entities.{AreaEffect, Entities, EntityMail, Reached}
+import world.experience_orb.{ExperienceOrb}
+import world.eye_of_ender.{EyeOfEnder, eye_item}
+import world.falling_block.{FallingBlock}
+import world.fangs.{EvokerFangs}
+import world.fireball.{Fireball, SMALL_FIREBALL}
+import world.hanging.{Hanging}
+import world.item_entity.{ItemEntity}
+import world.knot.{LeashKnot}
+import world.lightning.{LightningBolt}
+import world.living.{ArmorStand, LivingFacts, Shown}
+import world.minecart.{Minecart}
+import world.omen_spawner.{OminousItemSpawner}
+import world.thrown.{ThrownItem}
+import world.tnt.{PrimedTnt}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The kinds a non-mob lend takes, in the order `add_kind` and `lends` number them.
+const KINDS: usize = 20
+const NAMES: [str; 20] = ["item", "orb", "armor stand", "arrow", "thrown item", "cloud", "crystal", "eye", "fireball", "boat", "falling block", "tnt", "minecart", "bolt", "omen spawner", "prop", "custom entity", "fangs", "knot", "hanging"]
+
+fn stack(id: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(id)))
+    m.insert(String("count"), Tag.Int(1))
+    return Tag.Compound(m)
+}
+
+// One of the kind `kind`, of the ID and seed `id`, at `x`, 64, 0.
+fn add_kind(list: mut Entities, lf: LivingFacts, kind: usize, id: i32, x: f64) {
+    let seed = i64(id)
+    let (y, z) = (64.0, 0.5)
+    let at = (i32.saturate(x.floor()), 64, 0)
+    if kind == 0 {
+        list.add(ItemEntity.moving(id, seed, x, y, z, stack("minecraft:stone"), 0.0, 0.0, 0.0))
+    } else if kind == 1 {
+        list.add_orb(ExperienceOrb.new(id, seed, x, y, z, 3))
+    } else if kind == 2 {
+        list.add_stand(ArmorStand.new(lf, 0u32, id, seed, x, y, z))
+    } else if kind == 3 {
+        list.add_arrow(Arrow.dispensed(id, seed, x, y, z, stack("minecraft:arrow"), false))
+    } else if kind == 4 {
+        list.add_thrown(ThrownItem.thrown(id, seed, x, y, z, (1i64, 1i64), stack("minecraft:snowball")))
+    } else if kind == 5 {
+        list.add_cloud(EffectCloud.lingered(id, seed, x, y, z, none, none, none, none, none))
+    } else if kind == 6 {
+        list.add_crystal(EndCrystal.placed(id, seed, x, y, z))
+    } else if kind == 7 {
+        list.add_eye(EyeOfEnder.thrown(id, seed, x, y, z, eye_item()))
+    } else if kind == 8 {
+        list.add_fireball(Fireball.dispensed(SMALL_FIREBALL, id, seed, x, y, z, 0.0, 0.0, 0.0))
+    } else if kind == 9 {
+        list.add_boat(Boat.placed(id, seed, x, y, z, 0.0f32, String("minecraft:oak_boat")))
+    } else if kind == 10 {
+        list.add_falling(FallingBlock.fall(id, seed, at.0, at.1, at.2, 1u32, Tag.End))
+    } else if kind == 11 {
+        list.add_tnt(PrimedTnt.primed(id, seed, x, y, z, 0.0, none, 1u32, Tag.End))
+    } else if kind == 12 {
+        list.add_cart(Minecart.placed(id, seed, x, y, z, String("minecraft:minecart")))
+    } else if kind == 13 {
+        list.add_bolt(LightningBolt.made(id, seed, x, y, z))
+    } else if kind == 14 {
+        list.add_omen(OminousItemSpawner.made(id, seed, stack("minecraft:stone"), List<u8>(), 60i64, x, y, z))
+    } else if kind == 15 {
+        list.add_prop(Prop.new(MARKER, id, seed, 0u32))
+    } else if kind == 16 {
+        let facts = CustomFacts { width: 0.5f32, height: 0.5f32, eyes: 0.25f32, fire_immune: false, summonable: true, range: 0, interval: 1 }
+        list.add_custom(CustomEntity.new(200, String("test:wisp"), facts, id, seed))
+    } else if kind == 17 {
+        list.add_fangs(EvokerFangs.made(id, seed, x, y, z, 0.0f32, 0, none))
+    } else if kind == 18 {
+        list.add_knot(LeashKnot.made(id, seed, at))
+    } else {
+        list.add_hanging(Hanging.frame(id, seed, 0, at, 2))
+    }
+}
+
+// Whether the lend of the kind `kind` took `id` out; given back where it did.
+fn lends(list: mut Entities, kind: usize, id: i32) -> bool {
+    if kind == 0 {
+        let e = list.lend(id) else return false
+        list.give_back(e)
+    } else if kind == 1 {
+        let e = list.lend_orb(id) else return false
+        list.give_back_orb(e)
+    } else if kind == 2 {
+        let e = list.lend_stand(id) else return false
+        list.give_back_stand(e)
+    } else if kind == 3 {
+        let e = list.lend_arrow(id) else return false
+        list.give_back_arrow(e)
+    } else if kind == 4 {
+        let e = list.lend_thrown(id) else return false
+        list.give_back_thrown(e)
+    } else if kind == 5 {
+        let e = list.lend_cloud(id) else return false
+        list.give_back_cloud(e)
+    } else if kind == 6 {
+        let e = list.lend_crystal(id) else return false
+        list.give_back_crystal(e)
+    } else if kind == 7 {
+        let e = list.lend_eye(id) else return false
+        list.give_back_eye(e)
+    } else if kind == 8 {
+        let e = list.lend_fireball(id) else return false
+        list.give_back_fireball(e)
+    } else if kind == 9 {
+        let e = list.lend_boat(id) else return false
+        list.give_back_boat(e)
+    } else if kind == 10 {
+        let e = list.lend_falling(id) else return false
+        list.give_back_falling(e)
+    } else if kind == 11 {
+        let e = list.lend_tnt(id) else return false
+        list.give_back_tnt(e)
+    } else if kind == 12 {
+        let e = list.lend_cart(id) else return false
+        list.give_back_cart(e)
+    } else if kind == 13 {
+        let e = list.lend_bolt(id) else return false
+        list.give_back_bolt(e)
+    } else if kind == 14 {
+        let e = list.lend_omen(id) else return false
+        list.give_back_omen(e)
+    } else if kind == 15 {
+        let e = list.lend_prop(id) else return false
+        list.give_back_prop(e)
+    } else if kind == 16 {
+        let e = list.lend_custom(id) else return false
+        list.give_back_custom(e)
+    } else if kind == 17 {
+        let e = list.lend_fangs(id) else return false
+        list.give_back_fangs(e)
+    } else if kind == 18 {
+        let e = list.lend_knot(id) else return false
+        list.give_back_knot(e)
+    } else {
+        let e = list.lend_hanging(id) else return false
+        list.give_back_hanging(e)
+    }
+    return true
+}
+
+// Owner `k`'s row of the kind `kind`: owner 0's IDs from 1, owner 1's from 101.
+fn row_id(k: usize, kind: usize) -> i32 {
+    return i32.wrap(k * 100 + kind + 1)
+}
+
+// Each owner's turn asks for every row of the other owner, by the lend of its own kind and of the
+// next kind, and gets none, freezing nothing; then lends its own. Between turns, as the barrier
+// runs, every row lends.
+fn foreign_lends(lf: LivingFacts) {
+    var list = Entities.new()
+    var homes = Map<i32, usize>()
+    for k in 0usize..2 {
+        for kind in 0..KINDS {
+            let id = row_id(k, kind)
+            add_kind(mut list, lf, kind, id, f64.nearest(k) * 1024.0 + f64.nearest(kind) * 2.0 + 0.5)
+            homes.insert(id, k)
+        }
+    }
+    list.migrate(homes, 2)
+    list.begin_tick()
+    for k in 0usize..2 {
+        let other = 1usize - k
+        list.begin_owner(k)
+        let frozen = list.dirty_cut_count()
+        for kind in 0..KINDS {
+            let id = row_id(other, kind)
+            check(not lends(mut list, kind, id), "owner {k}'s turn lent owner {other}'s {NAMES[kind]}")
+            check(not lends(mut list, (kind + 1) % KINDS, id), "owner {k}'s turn lent owner {other}'s {NAMES[kind]} as a {NAMES[(kind + 1) % KINDS]}")
+            check(list.dirty_cut_count() == frozen, "owner {k}'s turn froze owner {other}'s {NAMES[kind]}")
+            check(list.contains(id), "owner {k}'s turn lost owner {other}'s {NAMES[kind]}")
+        }
+        for kind in 0..KINDS {
+            check(lends(mut list, kind, row_id(k, kind)), "owner {k}'s turn didn't lend its own {NAMES[kind]}")
+        }
+        check(list.dirty_cut_count() > frozen, "owner {k}'s turn froze none of its own rows it lent")
+        list.end_owner()
+    }
+    for k in 0usize..2 {
+        for kind in 0..KINDS {
+            check(lends(mut list, kind, row_id(k, kind)), "the barrier didn't lend owner {k}'s {NAMES[kind]}")
+        }
+    }
+    list.end_tick()
+}
+
+// A blast in owner 0's turn over owner 0's item and owner 1's knot, hanging entity, boat and
+// item: its own item a target there, the others mailed with their UUIDs, no row frozen.
+fn foreign_blast(lf: LivingFacts) {
+    var list = Entities.new()
+    var homes = Map<i32, usize>()
+    add_kind(mut list, lf, 0, 1, 1020.5)
+    homes.insert(1, 0)
+    let theirs: List<(usize, i32)> = [(18usize, 2), (19usize, 3), (9usize, 4), (0usize, 5)]
+    for (kind, id) in theirs {
+        add_kind(mut list, lf, kind, id, 1022.5 + f64(id))
+        homes.insert(id, 1)
+    }
+    list.migrate(homes, 2)
+    list.begin_tick()
+    list.begin_owner(0)
+    let area = Aabb { min_x: 1010.0, min_y: 54.0, min_z: -10.0, max_x: 1040.0, max_y: 74.0, max_z: 10.0 }
+    var remote = Map<i32, ((i64, i64), Reached)>()
+    let hit = list.blast_targets(area, -1, 0u32, mut remote)
+    check(hit.contains(1) and not remote.contains(1), "owner 0's blast missed its own item or mailed it: {hit}")
+    for (kind, id) in theirs {
+        check(hit.contains(id), "owner 0's blast missed owner 1's {NAMES[kind]}: {hit}")
+        let (uuid, _) = remote.get(id) else panic("owner 0's blast reached owner 1's {NAMES[kind]} in place of mailing it")
+        check(list.uuid_of(id) == some(uuid), "owner 0's blast mailed owner 1's {NAMES[kind]} by another UUID")
+        check(not lends(mut list, kind, id), "owner 0's turn lent owner 1's blasted {NAMES[kind]}")
+    }
+    check(list.dirty_cut_count() == 0, "owner 0's blast froze an owner 1 row")
+    list.end_owner()
+    list.end_tick()
+}
+
+// A knot a leash left and a breath's cloud that ended, `KnotLeft` and `Quenched`, in owner 0 and
+// in owner 1: owner 0's turn deals with its own then and there, and mails owner 1's to the
+// barrier, to the row by its UUID, to show as the row's own, so nothing about what left it is
+// needed there; the barrier deals with them then and there.
+fn deferred_rows(lf: LivingFacts) {
+    var list = Entities.new()
+    list.add_knot(LeashKnot.made(2, 2, (1, 64, 0)))
+    list.add_knot(LeashKnot.made(3, 3, (1024, 64, 0)))
+    add_kind(mut list, lf, 5, 4, 2.5)
+    add_kind(mut list, lf, 5, 5, 1026.5)
+    var homes = Map<i32, usize>()
+    homes.insert(2, 0)
+    homes.insert(3, 1)
+    homes.insert(4, 0)
+    homes.insert(5, 1)
+    list.migrate(homes, 2)
+    list.begin_tick()
+    list.begin_owner(0)
+    check(not list.defer_own(2, Shown.KnotLeft(2)), "owner 0's turn deferred its own knot")
+    check(not list.defer_own(4, Shown.Quenched(4)), "owner 0's turn deferred its own cloud")
+    check(not list.has_mail(0), "owner 0's turn mailed its own knot or cloud")
+    check(list.defer_own(3, Shown.KnotLeft(3)), "owner 0's turn dealt with owner 1's knot then and there")
+    check(list.defer_own(5, Shown.Quenched(5)), "owner 0's turn dealt with owner 1's cloud then and there")
+    let mail = list.take_mail(0)
+    check(mail.len() == 2, "owner 0's turn sent {mail.len()} letters for owner 1's knot and cloud")
+    var knot_mailed = false
+    var cloud_mailed = false
+    for (letter, _) in mail {
+        let EntityMail.Area(to, uuid, effect) = letter else panic("owner 0's turn sent owner 1's row no area letter")
+        check(some(uuid) == list.uuid_of(to), "owner 0's turn sent the letter for {to} to another UUID")
+        let AreaEffect.Callback(source, by, what) = effect.value else panic("owner 0's turn sent owner 1's row {to} no callback")
+        check(source == to and by == uuid, "owner 0's turn sent row {to}'s callback as {source}'s, not its own")
+        match what.value {
+            Shown.KnotLeft(knot) => {
+                check(to == 3 and knot == 3 and not knot_mailed, "owner 0's turn sent KnotLeft({knot}) to {to}")
+                knot_mailed = true
+            },
+            Shown.Quenched(cloud) => {
+                check(to == 5 and cloud == 5 and not cloud_mailed, "owner 0's turn sent Quenched({cloud}) to {to}")
+                cloud_mailed = true
+            },
+            _ => panic("owner 0's turn sent owner 1's row {to} another callback"),
+        }
+    }
+    check(knot_mailed and cloud_mailed, "owner 0's turn mailed owner 1's knot {knot_mailed}, cloud {cloud_mailed}")
+    check(list.dirty_cut_count() == 0, "owner 0's turn froze owner 1's knot or cloud")
+    // A command in owner 0's turn isn't the turn: it deals with owner 1's knot then and there.
+    list.commanding = true
+    check(not list.defer_own(3, Shown.KnotLeft(3)), "a command in owner 0's turn deferred owner 1's knot")
+    check(lends(mut list, 18, 3), "a command in owner 0's turn couldn't lend owner 1's knot")
+    check(not list.has_mail(0), "a command in owner 0's turn mailed owner 1's knot")
+    list.commanding = false
+    list.end_owner()
+    check(not list.defer_own(3, Shown.KnotLeft(3)), "the barrier deferred owner 1's knot")
+    check(not list.defer_own(5, Shown.Quenched(5)), "the barrier deferred owner 1's cloud")
+    list.end_tick()
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    // Whether the West player's owner was sealed on the tick the East pig snapped West's knot.
+    sealed: bool
+}
+
+fn passed(rig: mut Rig, command: str) -> bool {
+    return answer(mut rig, String(command)).contains("Test passed")
+}
+
+// Two creative players 720 blocks apart, quiet mobs by each, and two knots on West fences; then a
+// pig in East whose saved lead names one, and a pig in West 26 blocks from the other. Both snap
+// their first tick.
+fn run_snap(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2544-{mode}-{threads}", "West", true, some(100))
+    var rig = made
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.tick_n(3)
+    let west = rig.clients[west_at].id
+    rig.server.set_eager_cut(mode == "eager")
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    for c in ["summon pig 2 -60 2", "summon cow 6 -60 -4", "summon pig 722 -60 2", "summon cow 716 -60 -4", "setblock 14 -60 14 minecraft:oak_fence", "setblock 30 -60 -14 minecraft:oak_fence"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(3)
+    rig.console(String("summon leash_knot 14 -60 14 \{Tags:[\"k_cross\"]\}"))
+    rig.tick_n(2)
+    let cross_knot = rig.clients[west_at].seen[rig.clients[west_at].seen.len() - 1]
+    rig.console(String("summon leash_knot 30 -60 -14 \{Tags:[\"k_local\"]\}"))
+    rig.tick_n(2)
+    check(passed(mut rig, "execute if entity @e[tag=k_cross]") and passed(mut rig, "execute if entity @e[tag=k_local]"), "{mode} {threads}: a knot was gone before its pig came")
+    let west_region = rig.server.entity_region(0, west)
+    let east_region = rig.server.entity_region(0, rig.clients[east_at].id)
+    check(west_region != none and west_region != east_region, "{mode} {threads}: the players didn't split: {west_region} and {east_region}")
+    check(rig.server.entity_region(0, cross_knot) == west_region, "{mode} {threads}: the West knot {cross_knot} wasn't in the West region")
+    let mobs = rig.server.mob_ids_for_test(0)
+    rig.console(String("summon pig 730 -60 14 \{NoAI:1b,leash:[I;14,-60,14],Tags:[\"p_cross\"]\}"))
+    var cross_pig = -1
+    for id in rig.server.mob_ids_for_test(0) {
+        if not mobs.contains(id) {
+            cross_pig = id
+        }
+    }
+    rig.console(String("summon pig 4 -60 -14 \{NoAI:1b,leash:[I;30,-60,-14],Tags:[\"p_local\"]\}"))
+    rig.tick_n(1)
+    check(rig.server.entity_region(0, cross_pig) == east_region, "{mode} {threads}: the East pig {cross_pig} wasn't in the East region")
+    let sealed = rig.server.mob_home_sealed(0, west)
+    let cross_kept = passed(mut rig, "execute if entity @e[tag=k_cross]")
+    let local_kept = passed(mut rig, "execute if entity @e[tag=k_local]")
+    let cross_lead = passed(mut rig, "execute if entity @e[type=minecraft:item,x=730,y=-60,z=14,distance=..3]")
+    let local_lead = passed(mut rig, "execute if entity @e[type=minecraft:item,x=4,y=-60,z=-14,distance=..3]")
+    check(not local_kept, "{mode} {threads}: a West pig snapping its lead off a West knot left the knot")
+    check(not cross_kept, "{mode} {threads}: an East pig snapping its lead off a West knot left the knot")
+    check(local_lead and cross_lead, "{mode} {threads}: a snapped lead wasn't dropped: West {local_lead}, East {cross_lead}")
+    rig.tick_n(20)
+    let state = "{answer(mut rig, "data get entity @e[tag=p_cross,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=p_local,limit=1] Pos")}\n{answer(mut rig, "execute if entity @e[type=minecraft:leash_knot]")}\n{answer(mut rig, "execute if entity @e[type=minecraft:item]")}"
+    check(mode != "eager" or rig.server.mob_turn_width(0) == 2, "{mode} {threads}: the players never split into two mob waves")
+    let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { west: w_bytes, east: e_bytes, state: state, sealed: sealed }
+}
+
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    let left = if i < a.len() { "ID {a[i].0}, {a[i].1.len()} bytes" } else { String("none") }
+    let right = if i < b.len() { "ID {b[i].0}, {b[i].1.len()} bytes" } else { String("none") }
+    return "first at packet {i} ({left} vs {right})"
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west)}")
+    check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east)}")
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    let f = Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    foreign_lends(lf)
+    foreign_blast(lf)
+    deferred_rows(lf)
+
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let skip1 = run_snap(v, rsa, 1usize, "skip")
+    let skip4 = run_snap(v, rsa, 4usize, "skip")
+    let full1 = run_snap(v, rsa, 1usize, "freeze_all")
+    let eager = run_snap(v, rsa, 1usize, "eager")
+    set_workers(original)
+    check(not skip1.west.is_empty() and not skip1.east.is_empty(), String("clients received no play packets"))
+    check(skip1.sealed and skip4.sealed and not full1.sealed and not eager.sealed, "the West owner wasn't sealed on the snap tick with cut copies skipped, or was without: skip {skip1.sealed}, 4 workers {skip4.sealed}, freeze all {full1.sealed}, eager {eager.sealed}")
+    check_same(skip1, full1, "skip vs CALCITE_FREEZE_ALL (1 worker)")
+    check_same(skip1, eager, "skip vs eager reference (1 worker)")
+    check_same(skip1, skip4, "skip 1 worker vs 4 workers")
+    println("cal_2544: {KINDS} non-mob lends refused another owner's rows; blast mailed 4 foreign rows; foreign knot and cloud mailed to themselves at the barrier; West sealed on the snap tick {skip1.sealed}; West {skip1.west.len()} and East {skip1.east.len()} packets identical (skip 1w vs 4w vs freeze-all vs eager)")
+    println("ok")
+}
