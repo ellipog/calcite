@@ -4,8 +4,9 @@
 // catalogue's projects.
 
 import Link from 'next/link';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
+import { ApiError, session, setVerified } from '@/lib/store/admin';
 import type { Project } from '@/lib/store/catalogue';
 import { STUDIO, type Tab } from '@/lib/store/config';
 import { CREATORS, creatorPath, displayName, type Creator, type Publisher } from '@/lib/store/creators';
@@ -70,6 +71,37 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 	const of: Record<Kind, Project[]> = { all: projects, plugins: projects.filter((p) => p.tab === 'plugins'), ports: projects.filter((p) => p.tab === 'ports') };
 	const downloads = projects.reduce((n, p) => n + p.downloads, 0);
 	const kinds: Kind[] = of.plugins.length && of.ports.length ? ['all', 'plugins', 'ports'] : [];
+	const [verified, setShown] = useState(publisher.verified);
+	const [adminToken, setAdminToken] = useState<string | null>(null);
+	const [busy, setBusy] = useState(false);
+	const [problem, setProblem] = useState<string | null>(null);
+
+	// Only an admin sees the button, and the service checks again on every write.
+	useEffect(() => {
+		let live = true;
+		session().then(
+			(s) => live && setAdminToken(s?.admin ? s.form_token : null),
+			() => {},
+		);
+		return () => {
+			live = false;
+		};
+	}, []);
+
+	async function toggle() {
+		if (!adminToken || busy) return;
+		setBusy(true);
+		setProblem(null);
+		try {
+			const r = await setVerified(adminToken, account, !verified);
+			setShown(r.verified);
+		} catch (e) {
+			setProblem(e instanceof ApiError ? e.message || d.admin.failed : d.admin.offline);
+		} finally {
+			setBusy(false);
+		}
+	}
+
 	return (
 		<div className="creator-profile">
 			<div className="project-nav">
@@ -86,9 +118,20 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 						{profile.website && <Out href={profile.website}>{hostOf(profile.website) ?? d.creators.website}</Out>}
 						{profile.discord && <Out href={profile.discord}>{d.creators.discord}</Out>}
 						{profile.x && <Out href={`https://x.com/${profile.x}`}>{`${d.creators.x} @${profile.x}`}</Out>}
+						{verified && (
+							<span className="verified">
+								<Icon name="shield" size={16} /> {d.creators.verified}
+							</span>
+						)}
 						<span>{fill(d.page.downloads, { n: count(intl, downloads) })}</span>
+						{adminToken && (
+							<button type="button" className="link" disabled={busy} onClick={toggle}>
+								{verified ? d.creators.unverify : d.creators.verify}
+							</button>
+						)}
 					</div>
 					{profile.bio && <p>{profile.bio}</p>}
+					{problem && <p role="status">{problem}</p>}
 				</div>
 			</header>
 			{kinds.length > 0 && (

@@ -355,3 +355,47 @@ export function problemLines(d: StoreDict, shelves: Shelf[], problems: ShelfProb
 		}
 	});
 }
+
+/** One of the signed-in admin's MCP keys. The token itself is only in the answer that issued it. */
+export interface AdminKey {
+	id: string;
+	created: number;
+	expires: number;
+}
+
+/** The most admin keys an account can hold. Each lasts 30 days. */
+export const ADMIN_KEYS_MAX = 3;
+
+export const adminKeys = () => api<{ keys: AdminKey[] }>('GET', '/admin/mcp-keys').then((r) => r.keys);
+export const issueAdminKey = (token: string) => api<{ key: AdminKey; token: string }>('POST', '/admin/mcp-keys', token);
+export const revokeAdminKey = (token: string, id: string) => api<null>('DELETE', `/admin/mcp-keys/${encodeURIComponent(id)}`, token);
+
+/** The admin MCP tools and the arguments each requires. */
+export const ADMIN_MCP_TOOLS: readonly { name: string; required: readonly string[] }[] = [
+	{ name: 'list_pending', required: [] },
+	{ name: 'list_decisions', required: [] },
+	{ name: 'approve_release', required: ['sha256'] },
+	{ name: 'reject_release', required: ['sha256'] },
+	{ name: 'publish_release', required: ['sha256'] },
+	{ name: 'revoke_release', required: ['sha256'] },
+	{ name: 'take_down_release', required: ['sha256', 'reason'] },
+	{ name: 'list_pending_media', required: [] },
+	{ name: 'approve_media', required: ['project', 'sha256'] },
+	{ name: 'reject_media', required: ['project', 'sha256', 'reason'] },
+	{ name: 'take_down_media', required: ['sha256', 'reason'] },
+	{ name: 'list_verified', required: [] },
+	{ name: 'verify_creator', required: ['account'] },
+	{ name: 'unverify_creator', required: ['account'] },
+];
+
+/** A creator whose releases and media skip review. */
+export interface VerifiedCreator {
+	account: Account;
+	login: string | null;
+	verified_by: Account;
+	verified_at: number;
+}
+
+export const verifiedCreators = () => api<{ verified: VerifiedCreator[] }>('GET', '/admin/verified').then((r) => r.verified);
+export const setVerified = (token: string, a: { provider: string; account_id: string }, verified: boolean) =>
+	api<{ verified: boolean; changed: boolean }>(verified ? 'PUT' : 'DELETE', `/admin/verified/${encodeURIComponent(a.provider)}/${encodeURIComponent(a.account_id)}`, token);
