@@ -290,6 +290,18 @@ Send the request from the direct event, a region command or a scheduled task for
 
 Keep the returned request number. Only the requesting plugin receives the result. Count a harvest only when `reason` is `mined`. A requested break carries its own `op` and the same `origin`. Ignore events with `secondary = true` when starting a series. Discard outstanding IDs on reload or disable. If you run out of callback budget, you can miss a result. Never assume a missing result means the block is still there.
 
+**Ordered batches (API 1.6).** Declare `events` and `mine_as_player` with the same explicit grant. Subscribe to `player_mined` in the region. Batches do not send `player_break_result`. After a direct harvest, use `queue_breaks(ctx, player, world, origin, targets, reserve)` from `calcite.kit` or the raw `break_blocks_as_player` call. Save the returned ticket.
+
+Submit 1 to 1024 distinct `BreakTarget` entries with a position `pos` and exact runtime state `expected`. Set `parent` to zero for an independent target or to the one-based index of an earlier neighbor touching by face, edge or corner. If that neighbor fails, the child gets `blocked`. Use `reserve` to keep a minimum amount of tool durability. Zero allows normal wear. A break refused to protect that minimum gets `tool_reserve`.
+
+The server can queue 4096 batch targets in total. An invalid list queues nothing. A valid list can take several ticks and succeed only in part. The original 200-tick window, loaded chunks, region, reach, tool and protection checks still apply to each target.
+
+Batch slots are shared across plugins. Each player can queue up to 2048 targets at once. The server rotates through players one block at a time and keeps each player's tickets in order. Multiple tickets give no extra turns. If the queue is full, wait before submitting a smaller list. A rejected submission returns `budget_exceeded` without a ticket. Waiting does not extend the original deadline.
+
+The server handles up to 32 requested breaks per tick across all players, including up to 16 single requests. Split larger jobs across tickets. Parent indices are local to a ticket, so wait for a confirmed `mined` result before continuing a branch on another ticket. Submitting more work does not restart the 200-tick window. Plugins choose which neighbors to include.
+
+Starting next tick, call `poll_breaks(ctx, ticket, offset)` in a region or globally, or read `break_batch_result` directly. Start `offset` at zero. Each page has up to 64 settled `results` in submission order. Count only `mined` as success, but advance by `results.len()` including failures. On an empty page, keep the same offset and wait until the next tick. Stop when `complete()` is true, meaning the page ends at `count`, the total number submitted. Tickets belong to the plugin instance and expire 200 ticks after completion. A reload or an expired ticket can give `not_found`. Never retry a break just because its result is missing.
+
 These interactions run on the client’s budget. Cancelling a block or entity interaction skips its normal action. For `"player_interact_entity"`, the entity handle is supplied for mobs and other non-player targets, but `entity_snapshot` does not read them from this callback. Cancelling `"inventory_click"` resends the menu and cursor without applying the click. Its inventory is a read-only snapshot in menu slot order, valid only in that handler.
 
 API 1.4 can update buttons without reopening the screen. Subscribe to `"virtual_menu"` with `events` and `virtual`. In the callback that calls `inventory_open_virtual`, call `inventory_track_virtual(inventory, key)` once. Save the returned `view` with the player's UUID. Different players may use the same `key`.
