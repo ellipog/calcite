@@ -163,7 +163,9 @@ Attributtene utfører disse kallene. En plugin uten SDK-et må gjøre dem selv.
 
 `"player_swing"` ser klientens forespørsel om å svinge armen før serveren behandler den. Hendelsen oppgir hovedhånden, eventuelt item i hånden og om spilleren sniker ifølge serveren. `"player_slot_change"` kan avvise bytte til en annen plass på hurtiglinjen. Serveren sender den gamle plassen på nytt og lar eventuell bruk av et item fortsette.
 
-`"player_item_wear"` melder fra i spillerens neste tikk om faktisk slitasje etter at fortryllelser er tatt med. Listen `changes` beholder bare siste resultat per `slot`. Bruk `item` for å se stabelen før endringen, og sammenlign `left` med `max` for å varsle spilleren når et verktøy snart ryker.
+`"player_item_wear"` melder fra i spillerens neste tikk om netto tap av holdbarhet etter fortryllelser og reparasjoner i samme tikk, som Mending. Listen `changes` beholder én oppføring per slitt `slot` (plass 0-45 i spillerens meny, eller 46 for markøren i åpen meny) og utelater plasser uten netto tap. Bruk `item` for å se stabelen før itemets første holdbarhetsendring i tikket, og sammenlign `left` med `max` for å varsle spilleren når et verktøy snart ryker.
+
+`"player_break_check"`, `"block_break"` og `"player_mined"` har det valgfrie feltet `input_flags` med de siste bevegelsesvalgene klienten meldte i tikket da blokkbruddet kjøres (også for sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles.
 
 `"falling_block_land"` melder om plassering eller et sluppet item ved landing. Les den fallende entiteten mens håndtereren kjører. `"resource_pack_status"` oppgir pakkens UUID og handlingen klienten meldte om. Under konfigurering får du en tilkobling i nettverkets virkeområde, og under spill en spiller i regionens virkeområde. En plugin som håndterer begge, kan bruke en rå kontekstverdi av typen `u64` og velge handling ut fra hvilket felt som finnes.
 
@@ -233,9 +235,9 @@ Det valgfrie feltet `filter_mask` er en sammensatt verdi med `type` satt til `pa
 
 | Hendelse | Kan avbrytes | Felt |
 | --- | --- | --- |
-| `"player_break_check"` | ja | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
-| `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`* |
-| `"player_mined"` | nei | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`* |
+| `"player_break_check"` | ja | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags` |
+| `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags` |
+| `"player_mined"` | nei | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags` |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | ja | `player`, `item`* |
 | `"item_pickup"` | ja | `player`, `entity`, `item` |

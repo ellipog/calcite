@@ -163,7 +163,9 @@ Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria
 
 `"player_swing"` observa a solicitação antes de o servidor processá-la. Informa a mão principal, seu item quando houver e se o jogador está agachado segundo o servidor. `"player_slot_change"` pode rejeitar outro espaço da barra rápida: o servidor reenvia o anterior sem interromper o uso do item.
 
-`"player_item_wear"` informa no próximo tick do jogador o desgaste real após a aplicação dos encantamentos. A lista `changes` mantém apenas o último resultado de cada `slot`. Consulte `item` para ver a pilha antes da alteração e compare `left` com `max` para avisar o jogador quando a ferramenta estiver prestes a quebrar.
+`"player_item_wear"` informa no próximo tick do jogador a perda líquida de durabilidade após encantamentos e reparos no mesmo tick, como Remendo. A lista `changes` mantém uma entrada por `slot` desgastado (índice 0-45 do menu do jogador, ou 46 para o cursor do menu aberto) e omite espaços sem perda líquida. Consulte `item` para ver a pilha antes da primeira mudança de durabilidade desse item no tick e compare `left` com `max` para avisar o jogador quando a ferramenta estiver prestes a quebrar.
+
+`"player_break_check"`, `"block_break"` e `"player_mined"` incluem o campo opcional `input_flags` com os últimos controles de movimento informados pelo cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados.
 
 `"falling_block_land"` informa a colocação ou a queda de um item ao pousar. A entidade pode ser consultada durante o evento. `"resource_pack_status"` informa o UUID do pacote e a ação enviada pelo cliente. Na configuração, fornece uma conexão no escopo de rede; no jogo, um jogador no escopo de região. Para tratar ambos, use um token `u64` e verifique qual campo está presente.
 
@@ -233,9 +235,9 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"player_break_check"` | sim | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
-| `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`* |
-| `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`* |
+| `"player_break_check"` | sim | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags` |
+| `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags` |
+| `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags` |
 | `"block_place"` | sim | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | sim | `player`, `item`* |
 | `"item_pickup"` | sim | `player`, `entity`, `item` |

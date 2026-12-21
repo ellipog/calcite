@@ -804,6 +804,15 @@ struct Wear {
     delta: i32
 }
 
+struct PendingWear {
+    slot: usize
+    stack: Tag
+    after: Tag?
+    max: i32
+    left: i32
+    delta: i32
+}
+
 struct Mining {
     used: String? = none
     wear: Wear? = none
@@ -814,7 +823,7 @@ struct PluginPackUpdate {
 }
 
 struct Connection {
-    pending_wear: List<Wear> = []
+    pending_wear: List<PendingWear> = []
     // Outlives a respawn, which resets the player's window counter.
     virtual_state: i32 = 0
     // Local only. A plugin callback can open enough menus to reuse the wire ID.
@@ -34318,7 +34327,7 @@ impl Network {
                 fields.insert(String("player"), Tag.Long(i64.wrap(p.info.player)))
                 fields.insert(String("pos"), Tag.IntArray([x, y, z]))
                 fields.insert(String("state"), Tag.Int(i32.wrap(state)))
-                fields.insert(String("input_flags"), Tag.Int(i32(con.player.input_flags)))
+                fields.insert(String("input_flags"), Tag.Int(i32(con.player.input_flags & 0x7fu8)))
                 if event == EVENT_BLOCK_BREAK {
                     fields.insert(String("drops"), Tag.List(rewards.items.copy()))
                     fields.insert(String("xp"), Tag.Int(rewards.xp))
@@ -47425,28 +47434,51 @@ impl Network {
         }
     }
 
-    // Keep the actual rolled damage with its original item even if the player changes
-    // hands before the tick. A whole vein overwrites one slot rather than firing N events.
-    fn record_wear(self, con: mut Connection, wear: Wear) {
-        if not self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { return }
+    // Coalesce per-slot durability changes within a tick, keeping the pre-first-change stack
+    // for the current item in that slot and accumulating net durability delta (negative for
+    // wear, positive for repair). If the item broke or was replaced, reset to the new item's
+    // state so `item`, `max` and `left` stay consistent.
+    fn record_wear(self, con: mut Connection, wear: Wear, after: own Tag?) {
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { return }
+        let most = wear.damage + wear.left
+        if most <= 0 { return }
+        let before_left = (most - (wear.damage + wear.delta)).max(0).min(most)
+        let left = wear.left.max(0).min(most)
+        let step_delta = if after == none and left == before_left { wear.delta } else { left - before_left }
+        if step_delta == 0 { return }
         for i in 0..con.pending_wear.len() {
             if con.pending_wear[i].slot == wear.slot {
-                con.pending_wear[i] = wear.copy()
+                let same = match con.pending_wear[i].after {
+                    some(expected) => expected.java_equals(wear.stack),
+                    none => false,
+                }
+                if same {
+                    con.pending_wear[i].after = after
+                    con.pending_wear[i].max = most
+                    con.pending_wear[i].left = left
+                    con.pending_wear[i].delta += step_delta
+                } else if step_delta < 0 or con.pending_wear[i].delta >= 0 {
+                    con.pending_wear[i] = PendingWear { slot: wear.slot, stack: wear.stack.copy(), after: after, max: most, left: left, delta: step_delta }
+                }
                 return
             }
         }
-        if wear.delta < 0 { con.pending_wear.push(wear.copy()) }
+        con.pending_wear.push(PendingWear { slot: wear.slot, stack: wear.stack.copy(), after: after, max: most, left: left, delta: step_delta })
     }
 
     fn flush_wear(mut self, con: mut Connection) {
+        if not self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) {
+            con.pending_wear.clear()
+            return
+        }
         var changes = List<Tag>()
         for w in con.pending_wear {
             if w.delta >= 0 { continue }
             var entry = JavaHashMap<String, Tag>()
             entry.insert(String("slot"), Tag.Int(i32.wrap(w.slot)))
             entry.insert(String("item"), w.stack.copy())
-            entry.insert(String("max"), Tag.Int(w.damage + w.left))
-            entry.insert(String("left"), Tag.Int(if w.left < 0 { 0 } else { w.left }))
+            entry.insert(String("max"), Tag.Int(w.max))
+            entry.insert(String("left"), Tag.Int(w.left))
             changes.push(Tag.Compound(entry))
         }
         con.pending_wear.clear()
@@ -90823,8 +90855,13 @@ impl Network {
             some(t) => t.number_int() ?? 0,
             none => 0,
         }
+        let most = match items.component(stack, String("minecraft:max_damage")) {
+            some(t) => t.number_int() ?? 0,
+            none => 0,
+        }
         let repair = if to_repair < damage { to_repair } else { damage }
         let mended = with_damage(stack, damage - repair, items)
+        let after_mended = if repair > 0 and at <= 5 and self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { some(mended.copy()) } else { none }
         if at == 0 {
             // Mending changes the watched stack in place. Preserve its original
             // authority only if every pre-repair component and the hand still match.
@@ -90844,6 +90881,11 @@ impl Network {
             set_worn(mut con, at, mended)
         }
         self.items = some(items)
+        if let repaired = after_mended {
+            let menu_slot = if at == 0 { usize.wrap(36 + con.player.selected) } else if at == 1 { 45usize } else { 10usize - at }
+            let after_damage = damage - repair
+            self.record_wear(mut con, Wear { slot: menu_slot, stack: stack, damage: after_damage, left: most - after_damage, delta: repair }, some(repaired))
+        }
         if repair > 0 and to_repair > 0 {
             let remaining = amount - repair.wrapping_mul(amount) / to_repair
             if remaining > 0 {
@@ -103367,10 +103409,11 @@ impl Network {
     }
 
     fn apply_wear(mut self, con: mut Connection, wear: Wear, worn: usize, notify: bool) {
-        self.record_wear(mut con, wear)
         let Wear { slot: slot, stack: stack, damage: damage, .. } = wear
         let items = self.items.take() else return
         let damaged = with_damage(stack, damage, items)
+        let track = self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR)
+        var after: Tag? = none
         if broken(damaged, items) {
             set_live_stack(mut con, slot, shrunk(damaged, 1))
             // What they use is their hand's stack itself, `useItem`, so broken in the hand they
@@ -103392,11 +103435,14 @@ impl Network {
             // `ServerPlayer.onEquippedItemBroken`'s `ITEM_BROKEN` (CAL-164).
             con.player.stats.award(String("minecraft:broken"), stack_item(some(stack.copy())), 1)
         } else if slot == usize.wrap(36 + con.player.selected) {
+            if track { after = some(damaged.copy()) }
             set_slot_keeping_pick(mut con, slot, some(damaged), false)
         } else {
+            if track { after = some(damaged.copy()) }
             set_live_stack(mut con, slot, some(damaged))
         }
         self.items = some(items)
+        if track { self.record_wear(mut con, wear, after) }
     }
 
     // Has the level `d` save its chunks as the server stops, `close_chunks`, keeping those held

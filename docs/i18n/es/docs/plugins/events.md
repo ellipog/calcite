@@ -163,7 +163,9 @@ Los atributos hacen estas llamadas; un plugin sin el SDK las hace por su cuenta.
 
 `"player_swing"` observa la petición antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. `"player_slot_change"` puede rechazar otra ranura: el servidor reenvía la anterior sin interrumpir el uso del objeto.
 
-`"player_item_wear"` informa en el siguiente tick del jugador del desgaste real tras aplicar los encantamientos. La lista `changes` conserva solo el último resultado de cada `slot`. Consulta `item` para ver la pila antes del cambio y compara `left` con `max` para avisar al jugador si la herramienta está a punto de romperse.
+`"player_item_wear"` informa en el siguiente tick del jugador de la pérdida neta de durabilidad tras aplicar los encantamientos y las reparaciones del mismo tick como Reparación. La lista `changes` conserva una entrada por cada `slot` desgastado (índice del menú del jugador 0-45, o 46 para el cursor del menú abierto) y omite las ranuras sin pérdida neta. Consulta `item` para ver la pila antes del primer cambio de durabilidad de ese objeto en el tick y compara `left` con `max` para avisar al jugador si la herramienta está a punto de romperse.
+
+`"player_break_check"`, `"block_break"` y `"player_mined"` incluyen el campo opcional `input_flags` con los últimos controles de movimiento comunicados por el cliente en el tick de ejecución de la rotura (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero.
 
 `"falling_block_land"` informa de la colocación o la caída de un objeto al aterrizar. La entidad se puede consultar durante el evento. `"resource_pack_status"` informa del UUID del paquete y de la acción del cliente. En configuración entrega una conexión en el ámbito de red; en juego, un jugador en el ámbito de región. Para manejar ambos, usa un token `u64` y comprueba qué campo está presente.
 
@@ -233,9 +235,9 @@ El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pas
 
 | Evento | Cancelable | Campos |
 | --- | --- | --- |
-| `"player_break_check"` | sí | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
-| `"block_break"` | sí | `player`, `pos`, `state`, `drops`*, `xp`* |
-| `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`* |
+| `"player_break_check"` | sí | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags` |
+| `"block_break"` | sí | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags` |
+| `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags` |
 | `"block_place"` | sí | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | sí | `player`, `item`* |
 | `"item_pickup"` | sí | `player`, `entity`, `item` |

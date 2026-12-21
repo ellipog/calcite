@@ -163,7 +163,9 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 
 `"player_swing"` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. `"player_slot_change"` can reject a different hotbar slot; the server resends the old slot and keeps any item use running.
 
-`"player_item_wear"` reports durability lost after enchantments on the player’s next play tick. The `changes` list keeps only the last result per `slot`. Use `item` for the stack before that change and compare `left` with `max` to warn the player when a tool is close to breaking.
+`"player_item_wear"` reports net durability lost after enchantments and same-tick repairs such as Mending on the player's next play tick. The `changes` list keeps one entry per worn `slot` (player menu index 0-45, or 46 for the open menu cursor) and omits slots with no net loss. Use `item` for the stack before that item's first durability change in the tick and compare `left` with `max` to warn the player when a tool is close to breaking.
+
+`"player_break_check"`, `"block_break"` and `"player_mined"` include optional `input_flags` with the client's last reported movement controls on the break's execution tick (including secondary breaks): forward 1, backward 2, left 4, right 8, jump 16, sneak 32, sprint 64. Undefined higher bits are cleared.
 
 `"falling_block_land"` reports placement or an item drop at landing. Read the falling entity during the handler. `"resource_pack_status"` reports the pack UUID and the client-reported action. In configuration it supplies a connection in net scope; in play it supplies a player in region scope. A plugin that handles both can use a raw `u64` context token and branch on the field present.
 
@@ -233,9 +235,9 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 
 | Event | Cancellable | Fields |
 | --- | --- | --- |
-| `"player_break_check"` | yes | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
-| `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`* |
-| `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`* |
+| `"player_break_check"` | yes | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags` |
+| `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags` |
+| `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags` |
 | `"block_place"` | yes | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | yes | `player`, `item`* |
 | `"item_pickup"` | yes | `player`, `entity`, `item` |

@@ -163,7 +163,9 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_swing"` はサーバーが処理する前のスイング要求を通知します。メインハンド、空でなければそのアイテム、サーバー上のスニーク状態を示します。`"player_slot_change"` で変更を拒否すると、アイテム使用を中断せずに元のスロットを再送します。
 
-`"player_item_wear"` は、エンチャントの効果を反映した実際の耐久値の減少を、プレイヤーの次のティックで通知します。`changes` には各 `slot` の最後の結果だけが残ります。`item` で変更前のスタックを確認し、`left` と `max` を比較すると、道具が壊れそうなときにプレイヤーに警告できます。
+`"player_item_wear"` は、エンチャントや修繕などの同ティック内の回復を反映した正味の耐久値減少を、プレイヤーの次のティックで通知します。`changes` には消耗した各 `slot`（プレイヤーメニューの 0-45、または開いているメニューのカーソルを表す 46）につき 1 件だけが入り、正味の減少がないスロットは省かれます。`item` でそのティックの最初の耐久値変化前のスタックを確認し、`left` と `max` を比較すると、道具が壊れそうなときにプレイヤーに警告できます。
+
+`"player_break_check"`、`"block_break"`、`"player_mined"` には、破壊が実行されたティック（二次破壊を含む）にクライアントから最後に受信した移動入力を表す省略可能な `input_flags` が含まれます: 前進 1、後退 2、左 4、右 8、ジャンプ 16、スニーク 32、ダッシュ 64。未定義の上位ビットは 0 になります。
 
 `"falling_block_land"` は着地時の設置またはアイテムのドロップを通知します。ハンドラーの実行中に落下ブロックを参照できます。`"resource_pack_status"` はパックの UUID とクライアントが報告した状態を通知します。設定中はネットワークスコープの接続、プレイ中はリージョンスコープのプレイヤーを渡します。両方を扱うには `u64` トークンを受け取り、存在するフィールドで分岐します。
 
@@ -233,9 +235,9 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"player_break_check"` | はい | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
-| `"block_break"` | はい | `player`, `pos`, `state`, `drops`*, `xp`* |
-| `"player_mined"` | いいえ | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`* |
+| `"player_break_check"` | はい | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags` |
+| `"block_break"` | はい | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags` |
+| `"player_mined"` | いいえ | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags` |
 | `"block_place"` | はい | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | はい | `player`, `item`* |
 | `"item_pickup"` | はい | `player`, `entity`, `item` |

@@ -229,7 +229,7 @@ Um jogador quebrou um bloco. Cancelar o restaura. Não é possível cancelar se 
 | `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
 | `drops` | `list:item` | sim | Os itens que caem. |
 | `xp` | `i32` | sim | A experiência que é liberada. |
-| `input_flags` | `i32` | não | Últimos controles de movimento do cliente ao quebrar o bloco. Pular 16, agachar 32, correr 64. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
+| `input_flags` | `i32` | não | Últimos controles de movimento do cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
 
 ## block_place
 
@@ -843,7 +843,7 @@ Um jogador está prestes a minerar um bloco. Cancelar impede a quebra antes de q
 | `op` | `i64` | não | O número da operação nesta sessão do servidor. |
 | `origin` | `i64` | não | O número da operação da quebra direta. É igual a `op` nas quebras diretas. |
 | `secondary` | `bool` | não | Indica se um plugin solicitou esta quebra. |
-| `input_flags` | `i32` | não | Últimos controles de movimento do cliente ao quebrar o bloco. Pular 16, agachar 32, correr 64. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
+| `input_flags` | `i32` | não | Últimos controles de movimento do cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
 
 ## player_mined
 
@@ -864,7 +864,7 @@ Um jogador no modo sobrevivência conseguiu minerar um bloco. Só uma quebra dir
 | `secondary` | `bool` | não | Indica se um plugin solicitou esta quebra. |
 | `xp` | `i32` | não | Experiência direta que permanece na fila após a edição das recompensas. Zero quando indisponível. |
 | `instant_xp` | `bool` | sim | Defina como true para solicitar a coleta imediata desta recompensa. O padrão é false. O servidor repara os equipamentos elegíveis e entrega o restante ao jogador. |
-| `input_flags` | `i32` | não | Últimos controles de movimento do cliente ao quebrar o bloco. Pular 16, agachar 32, correr 64. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
+| `input_flags` | `i32` | não | Últimos controles de movimento do cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
 
 ## player_break_result
 
@@ -945,7 +945,7 @@ Após a coleta de um item do chão alterar o inventário do jogador, mesmo em co
 
 ## player_item_wear
 
-Desgaste real após os encantamentos, agrupado por jogador no próximo tick. Mantém o último resultado por espaço.
+Perda líquida de durabilidade após encantamentos e reparos no mesmo tick, como Remendo, agrupada por jogador no próximo tick com uma entrada por espaço desgastado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -954,4 +954,4 @@ Desgaste real após os encantamentos, agrupado por jogador no próximo tick. Man
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
-| `changes` | `nbt` | não | Lista de compostos com slot (índice do menu), item (pilha antes da última mudança), max e left (durabilidade restante). |
+| `changes` | `nbt` | não | Lista de compostos com slot (índice 0-45 do menu do jogador, ou 46 para o cursor do menu aberto), item (pilha antes da primeira mudança de durabilidade desse item no tick), max e left (durabilidade restante, 0 quando quebrado). |
