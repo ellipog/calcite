@@ -91,7 +91,7 @@ import world.mob.{ALLAY, AXOLOTL, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, 
 import world.mob.{SimpleMobSnap, WakeBedWriter, WakeCtx, despawn_distance}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
-import world.navigation.{MoveControl, NavLevel}
+import world.navigation.{MoveControl, NavLevel, SentBlock}
 import world.path_ahead.{PathAhead, PathAsk}
 import world.paths.{PathTable, PathTypeCache, state_at}
 import world.poi.{Pois}
@@ -2625,6 +2625,16 @@ pub struct Entities {
     // after each, while nothing changes it (CAL-2060).
     pub path_types: PathTypeCache? = some(PathTypeCache())
     sent_seen: u64 = 0
+    // In a split tick, a turn tells only its own owner's mobs' navigations of the blocks sent
+    // again (CAL-2628). Each owner, by its place, the count of the first block another owner's
+    // turn read that its mobs are still to be told of, none where they're told of all; and those
+    // blocks, by count, from the first any owner is still to be told of, kept here as the level
+    // lets its own go after each owner's run.
+    nav_behind: List<u64?> = List<u64?>()
+    nav_owed: List<(u64, SentBlock)> = List<(u64, SentBlock)>()
+    // The happy ghasts another owner's mob or boat told it holds by four points while that
+    // owner's turn ran, told once the turns are done, `end_tick` (CAL-2628).
+    holders_told: List<i32> = List<i32>()
     pub nav_probe_for_test: BlockPos? = none
     pub nav_probe_states_for_test: List<u32> = List<u32>()
     // How many times plugins have changed the path types of block states, after which every path
@@ -3552,11 +3562,31 @@ impl Entities {
         for _ in 0..size {
             next.push(EntityStore())
         }
+        // An owner whose mobs are still to be told of blocks another owner's turn read leaves each
+        // owner its navigating mobs go to as far behind, which may tell that owner's others twice
+        // but leaves none untold (CAL-2628).
+        let owing = self.owes_nav(none)
+        var behind = List<u64?>()
+        if owing {
+            for _ in 0..size {
+                behind.push(none)
+            }
+        }
         var w = 0usize
         for i in 0..self.home.len() {
             let row = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
             let id = id_of(row.value!)
             let k = homes.get(id) ?? 0
+            if owing {
+                if let c = self.nav_behind_of(self.home[i]) {
+                    if let Entity.Mob(__mb_nav) = row.value {
+                        let mob = __mb_nav.value else panic("empty mob")
+                        if mob.navigating() and (behind[k] == none or c < behind[k]!) {
+                            behind[k] = some(c)
+                        }
+                    }
+                }
+            }
             self.home[w] = k
             self.offset[w] = next[k].rows.len()
             if w < self.hot.len() and i < self.hot.len() {
@@ -3574,6 +3604,10 @@ impl Entities {
         self.empty = 0
         self.stores = next
         self.width = size
+        if owing {
+            self.nav_behind = behind
+            self.prune_nav_owed()
+        }
         self.refresh_non_player_section_indices()
     }
 
@@ -12578,8 +12612,16 @@ impl Entities {
     }
 
     // `notifyLeashHolder` of the mob `id` holding a leash of what supports a quad leash, a happy
-    // ghast's 5 ticks more of holding one (CAL-488).
+    // ghast's 5 ticks more of holding one (CAL-488). Another owner's holder, while an owner's
+    // turn runs, which no other turn may change, is told once the turns are done, `end_tick`,
+    // as though it had ticked before what it holds (CAL-2628).
     fn notify_leash_holder(mut self, id: i32) {
+        if let i = self.at.get(id) {
+            if self.nonlocal(i) {
+                self.holders_told.push(id)
+                return
+            }
+        }
         let lent = self.lend_mob(id) else return
         var g = lent
         g.notify_leash_holder()
@@ -24799,7 +24841,93 @@ impl Entities {
     /// nothing (CAL-735).
     pub fn told_of_sent<B: NavLevel>(self, blocks: B) -> bool {
         let total = blocks.sent_total()
-        return self.sent_seen >= total or blocks.sent_first() >= total
+        return (self.sent_seen >= total or blocks.sent_first() >= total) and not self.owes_nav(self.nav_teller())
+    }
+
+    // The owner whose turn runs in a split tick, whose own mobs' navigations alone a block sent
+    // again tells as it's read; none where it tells them all: between turns, in a command, or with
+    // one owner (CAL-2628).
+    fn nav_teller(self) -> usize? {
+        if self.width <= 1 or self.commanding {
+            return none
+        }
+        return self.running
+    }
+
+    // The count of the first block sent again owner `k`'s mobs' navigations are still to be told
+    // of, none where they're told of all (CAL-2628).
+    fn nav_behind_of(self, k: usize) -> u64? {
+        if k < self.nav_behind.len() {
+            return self.nav_behind[k]
+        }
+        return none
+    }
+
+    // Whether an owner `teller` tells, it or, for none, any, is still to be told of a block
+    // another owner's turn read (CAL-2628).
+    fn owes_nav(self, teller: usize?) -> bool {
+        if let t = teller {
+            return self.nav_behind_of(t) != none
+        }
+        for b in self.nav_behind {
+            if b != none {
+                return true
+            }
+        }
+        return false
+    }
+
+    // The block `b`, counted `count`, which `teller`'s turn read, kept for every other owner,
+    // each still to be told of it, or of one before it (CAL-2628).
+    fn owe_nav(mut self, teller: usize, b: SentBlock, count: u64) {
+        while self.nav_behind.len() < self.width {
+            self.nav_behind.push(none)
+        }
+        for k in 0..self.width {
+            if k != teller and self.nav_behind[k] == none {
+                self.nav_behind[k] = some(count)
+            }
+        }
+        self.nav_owed.push((count, b))
+    }
+
+    // The owners `teller` tells told of every block kept, it or, for none, all of them, and the
+    // blocks no owner's still to be told of let go (CAL-2628).
+    fn nav_caught_up(mut self, teller: usize?) {
+        if let t = teller {
+            if t < self.nav_behind.len() {
+                self.nav_behind[t] = none
+            }
+        } else {
+            self.nav_behind.clear()
+        }
+        self.prune_nav_owed()
+    }
+
+    // The blocks kept that no owner's still to be told of let go (CAL-2628).
+    fn prune_nav_owed(mut self) {
+        if self.nav_owed.is_empty() {
+            return
+        }
+        var first: u64? = none
+        for b in self.nav_behind {
+            if let c = b {
+                if first == none or c < first! {
+                    first = some(c)
+                }
+            }
+        }
+        if let from = first {
+            var kept = List<(u64, SentBlock)>()
+            for (count, b) in self.nav_owed {
+                if count >= from {
+                    kept.push((count, b))
+                }
+            }
+            self.nav_owed = kept
+        } else {
+            self.nav_owed.clear()
+        }
     }
 
     /// Current navigation `sent_seen` cursor for scanning pending block updates.
@@ -24891,13 +25019,23 @@ impl Entities {
         if self.sent_seen > i {
             i = self.sent_seen
         }
-        if i >= total {
+        // In a split tick, a turn tells only its own owner's mobs, and reads only their rows; an
+        // owner another owner's turn left behind is told as it's next read (CAL-2628).
+        let teller = self.nav_teller()
+        if i >= total and not self.owes_nav(teller) {
             self.sent_seen = total
             return false
         }
+        var others = false
         if not self.mob_ids.is_empty() {
             for id in self.mob_ids {
                 if let idx = self.at.get(id) {
+                    if let t = teller {
+                        if self.home[idx] != t {
+                            others = true
+                            continue
+                        }
+                    }
                     if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
                         if let Entity.Mob(__mb336) = slot.value {
                             let mob = __mb336.value else panic("empty mob")
@@ -24910,15 +25048,22 @@ impl Entities {
             }
         }
         self.sent_seen = total
-        if not self.path_types!.is_empty() {
+        // None it tells is navigating, so it's told of all; the other owners' mobs are still to be
+        // told of what's sent since.
+        let owing = teller != none and others
+        if owing or not self.path_types!.is_empty() {
             while i < total {
                 let b = blocks.sent_at(i)
+                if owing {
+                    self.owe_nav(teller!, b, i)
+                }
                 i += 1
                 if let cache = mut self.path_types {
                     cache.invalidate(b.x, b.y, b.z)
                 }
             }
         }
+        self.nav_caught_up(teller)
         return false
     }
 
@@ -24938,6 +25083,12 @@ impl Entities {
             i = self.sent_seen
         }
         self.sent_seen = total
+        // In a split tick, a turn tells only its own owner's mobs, the only ones it may change,
+        // and keeps what it read for the other owners, each told of it, before what's sent
+        // since, as its own turn or the coordinator next reads blocks sent again, finding their
+        // paths again in the blocks as they are by then (CAL-2628).
+        let teller = self.nav_teller()
+        let owed = self.owes_nav(teller)
         // Every change invalidates the cached path type. Only a change in
         // collision shape can tell a mob to recompute its path.
         while i < total {
@@ -24948,14 +25099,21 @@ impl Entities {
             cache.invalidate(b.x, b.y, b.z)
             i += 1
         }
-        if i >= total {
+        if i >= total and not owed {
             return false
         }
         // Each mob's navigation, `getNavigation`, a steering rider's what it rides', which so is
         // told twice, as each of them has it (CAL-1129).
         var going = List<i32>()
+        var others = false
         for id in self.mob_ids {
             let idx = self.at.get(id) else continue
+            if let t = teller {
+                if self.home[idx] != t {
+                    others = true
+                    continue
+                }
+            }
             // A mob on foot owns its navigation. The active mob may be lent out,
             // and riders still follow the full chain of steering passengers.
             if active_id != some(id) {
@@ -24974,6 +25132,12 @@ impl Entities {
                 }
                 continue
             }
+            if let t = teller {
+                if self.home[self.at[owner]] != t {
+                    others = true
+                    continue
+                }
+            }
             let slot = self.stores[self.source(self.at[owner])].rows[self.offset[self.at[owner]]] else continue
             let Entity.Mob(__mb338) = slot.value else continue
             let mob = __mb338.value else panic("empty mob")
@@ -24982,54 +25146,95 @@ impl Entities {
             }
         }
         var recomputed = false
+        if owed and not going.is_empty() {
+            let kept = self.nav_owed.copy()
+            for (count, b) in kept {
+                if m.same_shape(f, b.old, b.now, b.x, b.z) {
+                    continue
+                }
+                if self.tell_navigations(going, some(count), b, lf, f, m, blocks, min_y, mut cache, mut active) {
+                    recomputed = true
+                }
+            }
+        }
         while i < total {
             let b = blocks.sent_at(i)
+            let count = i
             i += 1
             cache.invalidate(b.x, b.y, b.z)
-            if going.is_empty() or m.same_shape(f, b.old, b.now, b.x, b.z) {
+            if going.is_empty() and not others {
                 continue
             }
-            // Those near enough found first, `shouldRecomputePath`, then each found again,
-            // `recomputePath`: a navigation in the list twice finds its path the first time and
-            // waits the second, its time since it last did not past 20 (CAL-1129).
-            var told = List<i32>()
-            for id in going {
-                if active_id == some(id) {
-                    if active.navigation_near(lf, b.x, b.y, b.z) {
-                        told.push(id)
-                    }
-                    continue
-                }
-                let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
-                let Entity.Mob(__mb339) = slot.value else continue
-                let mob = __mb339.value else panic("empty mob")
-                if mob.block_near_path(lf, b.x, b.y, b.z) {
-                    told.push(id)
+            if m.same_shape(f, b.old, b.now, b.x, b.z) {
+                continue
+            }
+            if let t = teller {
+                if others {
+                    self.owe_nav(t, b, count)
                 }
             }
-            if not told.is_empty() {
+            if going.is_empty() {
+                continue
+            }
+            if self.tell_navigations(going, none, b, lf, f, m, blocks, min_y, mut cache, mut active) {
                 recomputed = true
             }
-            for id in told {
-                if active_id == some(id) {
-                    if let at = self.nav_probe_for_test {
-                        self.nav_probe_states_for_test.push(blocks.collision_state(at.x, at.y, at.z) ?? u32.MAX)
-                    }
-                    active.navigation_recompute(lf, f, m, blocks, mut cache, min_y)
+        }
+        self.nav_caught_up(teller)
+        return recomputed
+    }
+
+    // The block `b` sent again told to those of the navigations `going` near enough,
+    // `shouldRecomputePath`, each then found again, `recomputePath`: a navigation in the list
+    // twice finds its path the first time and waits the second, its time since it last did not
+    // past 20 (CAL-1129). One another owner's turn read, counted `kept`, tells only those whose
+    // owner's still to be told of it (CAL-2628). Whether it told any.
+    fn tell_navigations<B: CollisionBlocks + NavLevel, A: ActiveNavigation>(mut self, going: List<i32>, kept: u64?, b: SentBlock, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, cache: mut PathTypeCache, active: mut A) -> bool {
+        let active_id = active.navigation_id()
+        var told = List<i32>()
+        for id in going {
+            if let count = kept {
+                let idx = self.at.get(id) else continue
+                let from = self.nav_behind_of(self.home[idx]) else continue
+                if count < from {
                     continue
                 }
-                var mob_bx = self.lend_mob_box(id) else continue
+            }
+            if active_id == some(id) {
+                if active.navigation_near(lf, b.x, b.y, b.z) {
+                    told.push(id)
+                }
+                continue
+            }
+            let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
+            let Entity.Mob(__mb339) = slot.value else continue
+            let mob = __mb339.value else panic("empty mob")
+            if mob.block_near_path(lf, b.x, b.y, b.z) {
+                told.push(id)
+            }
+        }
+        if told.is_empty() {
+            return false
+        }
+        for id in told {
+            if active_id == some(id) {
                 if let at = self.nav_probe_for_test {
                     self.nav_probe_states_for_test.push(blocks.collision_state(at.x, at.y, at.z) ?? u32.MAX)
                 }
-                if let Entity.Mob(__mb340) = mut mob_bx.value {
-                    let mob = mut __mb340.value else panic("empty mob")
-                    mob.path_again(lf, f, m, blocks, mut cache, min_y)
-                }
-                self.give_back_mob_box(mob_bx)
+                active.navigation_recompute(lf, f, m, blocks, mut cache, min_y)
+                continue
             }
+            var mob_bx = self.lend_mob_box(id) else continue
+            if let at = self.nav_probe_for_test {
+                self.nav_probe_states_for_test.push(blocks.collision_state(at.x, at.y, at.z) ?? u32.MAX)
+            }
+            if let Entity.Mob(__mb340) = mut mob_bx.value {
+                let mob = mut __mb340.value else panic("empty mob")
+                mob.path_again(lf, f, m, blocks, mut cache, min_y)
+            }
+            self.give_back_mob_box(mob_bx)
         }
-        return recomputed
+        return true
     }
 
     // What holds the leash `l` as its mob's tick finds it (CAL-179): a player among `players` that
@@ -32092,6 +32297,15 @@ impl Entities {
                 if self.stores[self.width + k].rows.len() > live_len {
                     self.stores[self.width + k].rows.truncate(live_len)
                 }
+            }
+        }
+        // The happy ghasts another owner's turn told, each now, once every turn's done, where
+        // it's still here (CAL-2628).
+        if not self.holders_told.is_empty() {
+            let told = self.holders_told.copy()
+            self.holders_told.clear()
+            for id in told {
+                self.notify_leash_holder(id)
             }
         }
         self.merge_boxes.clear()
