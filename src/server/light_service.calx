@@ -586,6 +586,47 @@ impl LightService {
         return false
     }
 
+    // Whether a chunk about `k`, but it, that this thread lights is full and unlit, and ready to
+    // light or has a chunk about it that came and isn't initialized yet, which may make it ready
+    // (CAL-2646).
+    fn has_due_near(self, k: i64) -> bool {
+        if self.full.is_empty() {
+            return false
+        }
+        let pos = unpacked(k)
+        for dx in -1..2 {
+            for dz in -1..2 {
+                let n = ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()
+                if n != k and self.full.contains(n) and not self.lit.contains(n) and (self.to_light.contains(n) or self.has_arrived_near(n)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Lights the chunks about `k`, but it, ready to be, in one run (CAL-2646).
+    fn light_due_near(mut self, k: i64, done: mut LightDone) {
+        let pos = unpacked(k)
+        var now = List<i64>()
+        for dx in -1..2 {
+            for dz in -1..2 {
+                let n = ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()
+                if n != k and self.to_light.contains(n) {
+                    now.push(n)
+                }
+            }
+        }
+        if now.is_empty() {
+            return
+        }
+        for n in now {
+            self.to_light.remove(n)
+        }
+        self.forget_moved()
+        self.light_now(now, List<i64>(), mut done)
+    }
+
     // Whether a copy about `k`, full and not yet lit or ready to be, has a chunk about it that
     // came and isn't initialized yet, which may make it ready (CAL-2604).
     fn has_ghost_waiting_near(self, k: i64) -> bool {
@@ -864,9 +905,20 @@ impl LightService {
             LightAsk.Went { k, save } => {
                 if self.shards > 1 {
                     let pos = unpacked(k)
-                    if (self.arrived.contains(k) and not self.ghosts.contains(k)) or (self.ghosts.contains(k) and self.initialized.contains(k) and self.has_arrived_near(k)) or (self.ghosts.contains(k) and self.ghost_full.contains(k) and self.arrived.contains(k) and self.around_ghost_came(pos.x, pos.z)) or self.has_ghost_waiting_near(k) {
+                    let due = self.has_due_near(k)
+                    if due or (self.arrived.contains(k) and not self.ghosts.contains(k)) or (self.ghosts.contains(k) and self.initialized.contains(k) and self.has_arrived_near(k)) or (self.ghosts.contains(k) and self.ghost_full.contains(k) and self.arrived.contains(k) and self.around_ghost_came(pos.x, pos.z)) or self.has_ghost_waiting_near(k) {
                         self.forget_moved()
                         _ = self.initialize(mut done)
+                    }
+                    // A chunk about it this thread lights, made full and due to be lit, is lit
+                    // before it goes, while its 3 by 3 is all here, as one thread lights it in the
+                    // step it's made full, before it takes the chunk going (CAL-2646). One thread
+                    // that takes both in one step lights neither, but this thread can't tell the
+                    // level's steps apart in its own. Not the chunk going: the router stopped
+                    // waiting on its copies as it went, so its lit couldn't wait for the chunks
+                    // they mark.
+                    if due {
+                        self.light_due_near(k, mut done)
                     }
                     // A copy ready to light about it is lit before it goes, while the copy's 3 by
                     // 3 is all here, so the chunks here its light reaches are marked before the
@@ -1451,6 +1503,12 @@ impl LightService {
         if now.is_empty() and ghost_now.is_empty() {
             return false
         }
+        self.light_now(now, ghost_now, mut done)
+        return true
+    }
+
+    // Lights `now`, as `lightChunk` does, and the copies of `ghost_now` that can be, in one run.
+    fn light_now(mut self, now: List<i64>, ghost_now: List<i64>, done: mut LightDone) {
         for k in now {
             let pos = unpacked(k)
             // `--contain-test light` panics here, part way through the step (CAL-1050).
@@ -1485,7 +1543,6 @@ impl LightService {
             }
         }
         self.note(mut done)
-        return true
     }
 
     // Takes the chunks whose light a run changed, or that were queued or taken back, and the
@@ -1979,11 +2036,8 @@ pub struct LightRouter {
     pub watching: OpenHashMap<i64, u64>
     ghost_shards: OpenHashMap<i64, u64>
     full_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
-    owned_unlit: List<OpenHashMap<i64, u8>>
-    owner_active_unlit: OpenHashSet<i64>
-    deferred_went: List<OpenHashSet<i64>>
-    released_deferred: List<i64> = List<i64>()
-    lost_deferred: List<i64> = List<i64>()
+    // The chunks that came to their own threads, whose lit those threads haven't handed back.
+    owner_active_unlit: OpenHashSet<i64> = OpenHashSet<i64>()
     pending_ghost_lit: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
     held_lit: OpenHashMap<i64, (usize, u64)> = OpenHashMap<i64, (usize, u64)>()
     // Per shard, each chunk whose copy there is waited on, with the asks the shard had been sent
@@ -2012,8 +2066,6 @@ impl LightRouter {
         var shard_handed = List<u64>()
         var shard_covered = List<u64>()
         var shard_more = List<bool>()
-        var owned_unlit = List<OpenHashMap<i64, u8>>()
-        var deferred_went = List<OpenHashSet<i64>>()
         var ghost_armed = List<OpenHashMap<i64, u64>>()
         var ghost_waits = List<OpenHashMap<i64, u64>>()
         for s in 0..shards {
@@ -2025,8 +2077,6 @@ impl LightRouter {
             shard_handed.push(0u64)
             shard_covered.push(0u64)
             shard_more.push(false)
-            owned_unlit.push(OpenHashMap<i64, u8>())
-            deferred_went.push(OpenHashSet<i64>())
             ghost_armed.push(OpenHashMap<i64, u64>())
             ghost_waits.push(OpenHashMap<i64, u64>())
         }
@@ -2043,9 +2093,6 @@ impl LightRouter {
             came_at: OpenHashMap<i64, u64>(),
             watching: OpenHashMap<i64, u64>(),
             ghost_shards: OpenHashMap<i64, u64>(),
-            owned_unlit: owned_unlit,
-            owner_active_unlit: OpenHashSet<i64>(),
-            deferred_went: deferred_went,
             ghost_armed: ghost_armed,
             ghost_waits: ghost_waits,
         }
@@ -2132,131 +2179,16 @@ impl LightRouter {
         return self.ghost_shards.len()
     }
 
-    pub fn deferred_went_len(self) -> usize {
-        var total: usize = 0
-        for s in 0..self.shards {
-            total += self.deferred_went[s].len()
-        }
-        return total
-    }
-
-    pub fn owned_unlit_len(self) -> usize {
-        var total: usize = 0
-        for s in 0..self.shards {
-            total += self.owned_unlit[s].len()
-        }
-        return total
-    }
-
-    pub fn is_deferred_ghost(self, shard: usize, k: i64) -> bool {
-        return self.deferred_went[shard].contains(k)
-    }
-
-    pub fn is_deferred_anywhere(self, k: i64) -> bool {
-        for s in 0..self.shards {
-            if self.deferred_went[s].contains(k) {
-                return true
-            }
-        }
-        return false
-    }
-
-    pub fn would_defer_went(self, k: i64) -> bool {
-        let mask = self.ghost_shards.get(k) ?? 0u64
-        if mask == 0u64 {
-            return false
-        }
-        for s in 0..self.shards {
-            if (mask & (1u64 << u64(s))) != 0u64 and (self.owned_unlit[s].get(k) ?? 0u8) > 0u8 {
-                return true
-            }
-        }
-        return false
-    }
-
-    pub fn take_released_deferred(mut self) -> List<i64> {
-        if self.released_deferred.is_empty() {
-            return List<i64>()
-        }
-        let out = self.released_deferred.copy()
-        self.released_deferred.clear()
-        return out
-    }
-
-    pub fn take_lost_deferred(mut self) -> List<i64> {
-        if self.lost_deferred.is_empty() {
-            return List<i64>()
-        }
-        let out = self.lost_deferred.copy()
-        self.lost_deferred.clear()
-        return out
-    }
-
     fn push_ask(mut self, shard: usize, ask: own LightAsk) {
         self.pending_asks[shard].push_last(ask)
         self.shard_sent[shard] += 1u64
     }
 
-    fn add_owner_unlit_neighbors(mut self, owner: usize, k: i64) {
-        let pos = unpacked(k)
-        for dx in -1..2 {
-            for dz in -1..2 {
-                if dx == 0 and dz == 0 {
-                    continue
-                }
-                let nx = pos.x + dx
-                let nz = pos.z + dz
-                if light_shard_of(nx, nz, self.shards) != owner {
-                    let n = ChunkPos { x: nx, z: nz }.pack()
-                    let c = (self.owned_unlit[owner].get(n) ?? 0u8) + 1u8
-                    self.owned_unlit[owner].insert(n, c)
-                }
-            }
-        }
-    }
-
-    fn release_owner_unlit(mut self, owner: usize, k: i64) {
-        if not self.owner_active_unlit.contains(k) {
-            return
-        }
-        self.owner_active_unlit.remove(k)
-        let pos = unpacked(k)
-        for dx in -1..2 {
-            for dz in -1..2 {
-                if dx == 0 and dz == 0 {
-                    continue
-                }
-                let nx = pos.x + dx
-                let nz = pos.z + dz
-                if light_shard_of(nx, nz, self.shards) != owner {
-                    let n = ChunkPos { x: nx, z: nz }.pack()
-                    if let c = self.owned_unlit[owner].get(n) {
-                        if c <= 1u8 {
-                            _ = self.owned_unlit[owner].remove(n)
-                            if self.deferred_went[owner].contains(n) {
-                                self.deferred_went[owner].remove(n)
-                                self.push_ask(owner, LightAsk.Went { k: n, save: false })
-                                if not self.is_deferred_anywhere(n) {
-                                    self.released_deferred.push(n)
-                                }
-                                self.await_near(owner, n)
-                            }
-                        } else {
-                            self.owned_unlit[owner].insert(n, c - 1u8)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // The chunk at `g`'s lit, held till each shard with a copy of it lit that, goes to the level,
-    // and its owner lets go of the copies it kept, of chunks about it that went, for it.
+    // The chunk at `g`'s lit, held till each shard with a copy of it lit that, goes to the level.
     fn release_held(mut self, g: i64) {
         if let (ho, hcov) = self.held_lit.remove(g) {
-            let at = self.came_at.get(g) ?? u64.MAX
-            if at <= hcov and self.owner_active_unlit.contains(g) {
-                self.release_owner_unlit(ho, g)
+            if (self.came_at.get(g) ?? u64.MAX) <= hcov {
+                self.owner_active_unlit.remove(g)
             }
             self.extra_done.push_last(ShardDone { shard: ho, done: LightDone { covered: hcov, lit: [g], more: self.shard_more[ho] } })
         }
@@ -2408,7 +2340,7 @@ impl LightRouter {
                     let o = light_shard_of(nx, nz, self.shards)
                     if o == s or (light_halo_shards(nx, nz, self.shards, o) & bit) != 0u64 {
                         let nk = ChunkPos { x: nx, z: nz }.pack()
-                        if nk != k and not self.came_at.contains(nk) and not self.deferred_went[s].contains(nk) {
+                        if nk != k and not self.came_at.contains(nk) {
                             all_present = false
                             break
                         }
@@ -2434,7 +2366,7 @@ impl LightRouter {
         let k_halo = light_halo_shards(pos.x, pos.z, self.shards, k_owner)
         let affected_shards = (1u64 << u64(k_owner)) | k_halo
         for s in 0..self.shards {
-            if (affected_shards & (1u64 << u64(s))) != 0u64 and not self.deferred_went[s].contains(k) {
+            if (affected_shards & (1u64 << u64(s))) != 0u64 {
                 self.await_near(s, k)
             }
         }
@@ -2446,12 +2378,7 @@ impl LightRouter {
                 let pos = unpacked(k)
                 let owner = light_shard_of(pos.x, pos.z, self.shards)
                 let halo = light_halo_shards(pos.x, pos.z, self.shards, owner)
-                if not self.owner_active_unlit.contains(k) {
-                    self.owner_active_unlit.insert(k)
-                    if halo != 0u64 {
-                        self.add_owner_unlit_neighbors(owner, k)
-                    }
-                }
+                self.owner_active_unlit.insert(k)
                 if halo != 0u64 {
                     _ = self.held_lit.remove(k)
                     var mask: u64 = 0u64
@@ -2464,10 +2391,7 @@ impl LightRouter {
                             }
                             continue
                         }
-                        if self.deferred_went[s].contains(k) {
-                            self.deferred_went[s].remove(k)
-                            self.push_ask(s, LightAsk.Went { k: k, save: false })
-                        } else if (prev & bit) != 0u64 {
+                        if (prev & bit) != 0u64 {
                             self.push_ask(s, LightAsk.Went { k: k, save: false })
                         }
                         let sky_copy: List<List<u8>?> = if sky.is_empty() { [] } else { sky.copy() }
@@ -2509,18 +2433,13 @@ impl LightRouter {
                 self.full_chunks.remove(k)
                 self.drop_pending(k)
                 _ = self.held_lit.remove(k)
-                if self.owner_active_unlit.contains(k) {
-                    self.release_owner_unlit(owner, k)
-                }
+                self.owner_active_unlit.remove(k)
+                // Each thread with a copy lets it go now, so none lights a chunk about it with a
+                // copy kept while it's gone (CAL-2646).
                 if let mask = self.ghost_shards.remove(k) {
                     for s in 0..self.shards {
-                        if (mask & (1u64 << u64(s))) == 0u64 {
-                            continue
-                        }
-                        if (self.owned_unlit[s].get(k) ?? 0u8) == 0u8 {
+                        if (mask & (1u64 << u64(s))) != 0u64 {
                             self.push_ask(s, LightAsk.Went { k: k, save: false })
-                        } else {
-                            self.deferred_went[s].insert(k)
                         }
                     }
                 }
@@ -2671,30 +2590,8 @@ impl LightRouter {
         self.expect_ghost(k, 1u64 << u64(shard), false)
     }
 
-    pub fn reseed_deferred_ghost(mut self, shard: usize, k: i64, body: own LightBody, sky: own List<List<u8>?>, block: own List<List<u8>?>, lighted: bool, was_full: bool) {
-        if (self.owned_unlit[shard].get(k) ?? 0u8) == 0u8 {
-            if not self.is_deferred_anywhere(k) {
-                self.released_deferred.push(k)
-            }
-            return
-        }
-        self.push_ask(shard, LightAsk.GhostCame { k: k, body: body, sky: sky, block: block, lighted: lighted })
-        if was_full {
-            self.push_ask(shard, LightAsk.GhostFull { k: k, full: true })
-        }
-        self.deferred_went[shard].insert(k)
-        self.expect_ghosts_near(k, 1u64 << u64(shard))
-    }
-
     pub fn reseed_owned(mut self, shard: usize, k: i64, body: own LightBody, sky: own List<List<u8>?>, block: own List<List<u8>?>, lighted: bool) {
-        let pos = unpacked(k)
-        let halo = light_halo_shards(pos.x, pos.z, self.shards, shard)
-        if not self.owner_active_unlit.contains(k) {
-            self.owner_active_unlit.insert(k)
-            if halo != 0u64 {
-                self.add_owner_unlit_neighbors(shard, k)
-            }
-        }
+        self.owner_active_unlit.insert(k)
         self.push_ask(shard, LightAsk.Came { k: k, body: body, sky: sky, block: block, lighted: lighted })
         self.came_at.insert(k, self.shard_sent[shard])
     }
@@ -2767,6 +2664,11 @@ impl LightRouter {
         return total
     }
 
+    /// How many chunks came to their own threads whose lit isn't handed back yet, for a test.
+    pub fn unlit_for_test(self) -> usize {
+        return self.owner_active_unlit.len()
+    }
+
     /// The next step a shard sent back, not noted here yet, for a test.
     pub fn wait_unnoted_for_test(mut self) -> ShardDone? {
         return self.back.wait()
@@ -2811,28 +2713,14 @@ impl LightRouter {
         self.shard_covered[shard] = covered
         self.shard_more[shard] = done.more
         if done.reset {
-            for dk in self.deferred_went[shard] {
-                self.lost_deferred.push(dk)
-            }
-            self.deferred_went[shard].clear()
-            self.owned_unlit[shard].clear()
             var stale_owners = List<i64>()
-            var keep_owners = List<i64>()
             for k in self.owner_active_unlit {
-                if self.owner_of(k) == shard {
-                    let at = self.came_at.get(k) ?? 0u64
-                    if at <= covered {
-                        stale_owners.push(k)
-                    } else {
-                        keep_owners.push(k)
-                    }
+                if self.owner_of(k) == shard and (self.came_at.get(k) ?? 0u64) <= covered {
+                    stale_owners.push(k)
                 }
             }
             for k in stale_owners {
                 self.owner_active_unlit.remove(k)
-            }
-            for k in keep_owners {
-                self.add_owner_unlit_neighbors(shard, k)
             }
             let bit = 1u64 << u64(shard)
             var drop_ghost_keys = List<i64>()
@@ -2904,9 +2792,8 @@ impl LightRouter {
                         if next == 0u64 {
                             _ = self.pending_ghost_lit.remove(g)
                             if let (ho, hcov) = self.held_lit.remove(g) {
-                                let at = self.came_at.get(g) ?? u64.MAX
-                                if at <= hcov and self.owner_active_unlit.contains(g) {
-                                    self.release_owner_unlit(ho, g)
+                                if (self.came_at.get(g) ?? u64.MAX) <= hcov {
+                                    self.owner_active_unlit.remove(g)
                                 }
                                 if released_by_owner.is_empty() {
                                     for _ in 0..self.shards {
@@ -2951,9 +2838,8 @@ impl LightRouter {
         }
         if self.pending_ghost_lit.is_empty() {
             for k in done.lit {
-                let at = self.came_at.get(k) ?? u64.MAX
-                if at <= covered and self.owner_active_unlit.contains(k) {
-                    self.release_owner_unlit(shard, k)
+                if (self.came_at.get(k) ?? u64.MAX) <= covered {
+                    self.owner_active_unlit.remove(k)
                 }
             }
         } else {
@@ -2964,8 +2850,8 @@ impl LightRouter {
                     self.held_lit.insert(k, (shard, covered))
                 } else {
                     keep_lit.push(k)
-                    if at <= covered and self.owner_active_unlit.contains(k) {
-                        self.release_owner_unlit(shard, k)
+                    if at <= covered {
+                        self.owner_active_unlit.remove(k)
                     }
                 }
             }
