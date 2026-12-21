@@ -308,7 +308,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## frame_emit
 
-Emite una trama en bruto en una conexión reclamada por este plugin con `connection_translate`. Las tramas `clientbound` van directo al cliente en orden de llamada con `connection_set_encryption` y `connection_set_compression`; las `serverbound` entran directo al manejador de paquetes de Calcite sin volver a llamar a `frame`. Desde el ámbito `global`, la trama se aplica en el hilo de red. Devuelve `denied` si este plugin no reclamó la conexión o en `PRIORITY_OBSERVE`, `wrong_phase` en `closed` o llamadas de proveedor de autenticación, `bad_argument` si la dirección, el ID o el cuerpo superan los límites, `stale_handle` si la conexión se cerró y `budget_exceeded` al superar 8 MiB.
+Emite una trama en bruto en una conexión reclamada por este plugin con `connection_translate`. Las tramas `clientbound` van directo al cliente en orden de llamada con `connection_set_encryption` y `connection_set_compression`; las `serverbound` entran directo al manejador de paquetes de Calcite sin volver a llamar a `frame`. Desde el ámbito `global`, la trama se aplica en el hilo de red. Devuelve `denied` si este plugin no reclamó la conexión o en `PRIORITY_OBSERVE`, `wrong_phase` en `closed`, llamadas de proveedor de autenticación o `serverbound` en `accepted`, `bad_argument` si la dirección, el ID o el cuerpo superan los límites, `stale_handle` si la conexión se cerró y `budget_exceeded` al superar 8 MiB.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_protocol_set
 
-Establece la versión de protocolo del cliente registrada en la conexión actual, usada por `connection_info` y por la derivación de claves X25519 en modo online. Devuelve `denied` en `PRIORITY_OBSERVE` o si otro plugin reclamó la conexión con `connection_translate`, `bad_argument` si el protocolo no es positivo, `wrong_phase` en `closed`, llamadas de proveedor de autenticación, tras iniciar cifrado o en configuration/play, y `stale_handle` para otra conexión.
+Establece la versión de protocolo del cliente registrada en la conexión actual, usada por `connection_info` y por la derivación de claves X25519 en modo online. Devuelve `denied` en `PRIORITY_OBSERVE` o si otro plugin reclamó la conexión con `connection_translate`, `bad_argument` si el protocolo no es positivo, `wrong_phase` en `closed`, `accepted`, llamadas de proveedor de autenticación, tras iniciar cifrado o en configuration/play, y `stale_handle` para otra conexión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## registry_remap_fallback
 
-Define un mapeo saliente de respaldo varios-a-uno para un registro en la conexión actual, permitiendo que varios IDs del servidor apunten al mismo ID del cliente (por ejemplo bloques nuevos a piedra). Reemplaza cualquier mapeo biyectivo o de respaldo previo en ese registro. Para `block`, los pares son `(server_block_state_id, client_block_state_id)`; para los demás registros, `(server_id, client_id)`. Un mapeo vacío borra un respaldo activo sin tocar un `registry_remap` biyectivo. Devuelve `denied` en `PRIORITY_OBSERVE`, `wrong_phase` en hooks de paquete fuera del handshake, `closed` o proveedor de autenticación, `bad_argument` si los datos no son válidos y `stale_handle` para otra conexión.
+Define un mapeo saliente de respaldo varios-a-uno para un registro en la conexión actual, permitiendo que varios IDs del servidor apunten al mismo ID del cliente (por ejemplo bloques nuevos a piedra). Reemplaza cualquier mapeo biyectivo o de respaldo previo en ese registro. Para `block`, los pares son `(server_block_state_id, client_block_state_id)`; para los demás registros, `(server_id, client_id)`. Un mapeo vacío borra un respaldo activo sin tocar un `registry_remap` biyectivo. Devuelve `denied` en `PRIORITY_OBSERVE`, `wrong_phase` en hooks de paquete fuera del handshake, `closed`, `accepted` o proveedor de autenticación, `bad_argument` si los datos no son válidos y `stale_handle` para otra conexión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
