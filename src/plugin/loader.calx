@@ -69,8 +69,8 @@ import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
-import plugin.clocks.{ClockTape, call_begin, call_end, gate}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
+import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -602,24 +602,24 @@ impl AheadLane {
     fn run(mut self) {
         for j in 0..self.jobs.len() {
             if clock_past(self.jobs[j].until) { break }
-            let r = run_ahead(mut self.guard, mut self.host, mut self.store, self.table, self.setter, self.entry, self.jobs[j])
+            let r = run_ahead(mut self.guard, mut self.host, mut self.store, self.table, self.setter, self.entry, self.jobs[j], AHEAD_MS)
             self.jobs[j].run = r
         }
     }
 }
 
 // Runs `job`, a `sense` call, ahead on a worker, as `invoke_backend` would run it in its turn,
-// though on `AHEAD_MS` of fuel and no clock, so it ends where it would on every machine: what it
-// came to, none where it faulted, failed, or asked for what only its turn has (CAL-1801). The
-// host's work burns no fuel, so a call that keeps calling it is stopped at the job's time too,
-// as its turn's clock would stop it, and runs again in its turn.
-fn run_ahead(guard: mut Guard, host: mut HostBox, store: mut WasmInstance?, table: List<u64>, setter: u64, entry: u64, job: AheadJob) -> AheadRun? {
+// though on `ms` of fuel and no clock, so it ends where it would on every machine: what it came
+// to, none where it faulted, failed, or asked for what only its turn has (CAL-1801). The host's
+// work burns no fuel, so a call that keeps calling it is stopped at the job's time too, as its
+// turn's clock would stop it, and runs again in its turn.
+fn run_ahead(guard: mut Guard, host: mut HostBox, store: mut WasmInstance?, table: List<u64>, setter: u64, entry: u64, job: AheadJob, ms: i64) -> AheadRun? {
     let handler = String("mob_ai.sense")
     let state = host.attach(job.bindings.copy())
     let len = u32.wrap(job.input.len())
     let token = host.begin(SCOPE_REGION, false, job.input.copy()).raw
     let claim = job.claim
-    guard.force_clock(some(Clocked { ms: AHEAD_MS }))
+    guard.force_clock(some(Clocked { ms: ms }))
     let timer = CallClock {}
     let cpu = timer.cpu_now()
     let out = if let s = mut store {
@@ -645,6 +645,60 @@ fn run_ahead(guard: mut Guard, host: mut HostBox, store: mut WasmInstance?, tabl
     let poisoned = if let s = store { s.poisoned } else { false }
     if poisoned { store = none }
     return if clean { ran } else { none }
+}
+
+// `b`, a `sense` call's bindings, as it has them running ahead on a worker (CAL-1801): the
+// services' clock as `clock` read it, and nothing of the host's thread, no services, router,
+// voter, event or clocks.
+fn ahead_bindings(b: own Bindings, clock: AheadCall) -> Bindings {
+    var out = b
+    out.ahead = some(clock)
+    out.services = 0
+    out.service_ctx = 0
+    out.router = none
+    out.voter = none
+    out.event = none
+    out.service_clock = 0
+    out.nest = 0
+    out.clocks = 0
+    out.load_clocks = 0
+    return out
+}
+
+// Runs WASM plugin `p`'s `sense` call for `claim`, bound as `bindings` has it in its turn and
+// given `input`, as a lane runs one ahead, though in a store made for it alone and dropped after:
+// what a replay's turn takes where the recording's took a run ahead and the replay's lanes have
+// none for it, as they're off, short of slots, or didn't finish it (CAL-2551). On `ms` of fuel,
+// what the recording's turn was given, at least `AHEAD_MS`, as a call's first run in a new store
+// can burn more than a lane's later runs in its own. None where its turn takes no run ahead, the
+// store can't be made or the call didn't finish in it, and for a library, whose sandboxed heap
+// each call begins empty, so it runs in its turn as on a lane.
+fn ahead_in_turn(p: Plugin, bindings: Bindings, input: List<u8>, claim: u64, ms: i64) -> AheadRun? {
+    if bindings.services == 0 or not p.guard.takes_ahead() { return none }
+    var store: WasmInstance? = none
+    var features = 0u64
+    var targets = List<u8>()
+    match p.backend {
+        Backend.Wasm(wasm, main) => {
+            // As `take_ahead` would refuse it, and as `ready_ahead` counts a lane store's slot.
+            if not wasm.healthy() or not TerrainScratch.room_for(1) { return none }
+            if let ok(s) = wasm.new_instance() { store = some(s) } else { return none }
+            features = main.features()
+            targets = main.load_targets()
+        },
+        _ => return none,
+    }
+    let made = Guard.new(p.manifest.id.copy(), p.guard.budgets, 1, 1, native: false) else return none
+    var guard = made
+    guard.as_worker()
+    guard.ahead()
+    var host = HostBox.new(p.manifest.id.copy(), p.granted, features)
+    host.restore_targets(targets)
+    let services = unsafe { services_at(bindings.services) }
+    let clock = AheadCall { tick: services.value.clock.tick, now_ms: services.value.clock.now_ms }
+    unsafe { _ = services.into_ptr() }
+    let job = AheadJob { at: 0, bindings: ahead_bindings(bindings.copy(), clock), input: input.copy(), claim: claim, until: 0 }
+    return run_ahead(mut guard, mut host, mut store, List<u64>(), 0, 0, job, ms)
 }
 
 const MAX_TERRAIN_WORKERS: usize = 16
@@ -3218,6 +3272,10 @@ pub struct PluginHost {
     /// Whether `sense_ahead` runs `sense` calls ahead on the workers, which a test turns off to
     /// have each run in its turn (CAL-1801).
     pub runs_ahead: bool = true
+    /// Live, the clock reading its `sense` calls running ahead stop at in place of their plugin's
+    /// time, which a test sets in the past to stop each before it starts (CAL-2551); 0 for their
+    /// plugin's. A replay's stop by their fuel alone either way.
+    pub ahead_until_for_test: u64 = 0
     runtimes: List<dyn Runtime> = List<dyn Runtime>()
     notices: List<Notice> = List<Notice>()
     deferred: List<Work> = List<Work>()
@@ -4569,6 +4627,13 @@ impl PluginHost {
         return t.value.unmatched()
     }
 
+    /// Replaying, the calls whose turns took a run ahead in the recording that the replay's
+    /// couldn't take (CAL-2551).
+    pub fn clocks_unfollowed(self) -> u64 {
+        let t = self.clocks else return 0
+        return t.value.unfollowed()
+    }
+
     pub fn clocks_damaged(self) -> bool {
         if let t = self.load_clocks { if t.value.damaged() { return true } }
         if let t = self.clocks { return t.value.damaged() }
@@ -4973,7 +5038,7 @@ impl PluginHost {
             var until = 0u64
             if not self.settings.replays {
                 let left = self.plugins[p].guard.ahead_until_ns(Budget.Tick) else continue
-                until = left
+                until = if self.ahead_until_for_test != 0 { self.ahead_until_for_test } else { left }
             }
             let n = calls.len().min(AHEAD_LANES)
             if not self.plugins[p].ready_ahead(n) { continue }
@@ -4989,18 +5054,7 @@ impl PluginHost {
                 b.plugin = u32.wrap(p)
                 b.region = asks[k].region
                 b.mob = some(asks[k].call.copy())
-                b.ahead = some(clock)
-                // Nothing of this thread's: no services, router, voter, event or clocks.
-                b.services = 0
-                b.service_ctx = 0
-                b.router = none
-                b.voter = none
-                b.event = none
-                b.service_clock = 0
-                b.nest = 0
-                b.clocks = 0
-                b.load_clocks = 0
-                work[base + j % n].jobs.push(AheadJob { at: k, bindings: b, input: asks[k].input.copy(), claim: asks[k].call.claim, until: until })
+                work[base + j % n].jobs.push(AheadJob { at: k, bindings: ahead_bindings(b, clock), input: asks[k].input.copy(), claim: asks[k].call.claim, until: until })
             }
         }
         if work.is_empty() { return runs }
@@ -7246,13 +7300,14 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
 
 // Takes `run`, what plugin `p`'s `sense` call came to running ahead on a worker, as that call in
 // its turn (CAL-1801): its host takes the call as its own, and its clock decides of the time it
-// took there as of a call that took it here. None where it has to run here instead: a replay's
-// clock stopped it in the recording, a test stops it, or a fault since, an earlier call's in its
-// turn, left a WASM plugin's own store unusable, which faults it.
+// took there as of a call that took it here, and notes that it took it, for a replay to take one
+// too (CAL-2551). None where it has to run here instead: a replay's turn ran it here in the
+// recording, a test stops it, or a fault since, an earlier call's in its turn, left a WASM
+// plugin's own store unusable, which faults it.
 fn take_ahead(p: mut Plugin, bindings: Bindings, handler: String, scope: u32, budget: Budget, input: List<u8>, status_faults: bool, run: AheadRun) -> Outcome? {
     if not p.guard.takes_ahead() { return none }
     if let f = p.guard.forced_clock() {
-        if f.fault != CLOCK_NONE and not (f.fault == CLOCK_OVER and f.fuel == -1) { return none }
+        if not f.lane { return none }
     }
     // As in its turn, a library's host begins the call before its budget is asked, a WASM
     // store's after.
@@ -7295,6 +7350,7 @@ fn take_ahead(p: mut Plugin, bindings: Bindings, handler: String, scope: u32, bu
         o.wall = run.ns
         o
     }
+    p.guard.mark_lane()
     pop_context()
     match mut p.backend {
         Backend.Native(lib) => lib.end(false),
@@ -7307,12 +7363,32 @@ fn take_ahead(p: mut Plugin, bindings: Bindings, handler: String, scope: u32, bu
 }
 
 fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, replay_cap: bool = false) -> Outcome {
-    // A `sense` call that ran ahead on a worker takes what it came to there (CAL-1801).
+    // A `sense` call that ran ahead on a worker takes what it came to there (CAL-1801). A replay's
+    // takes a run ahead where the recording's turn took one, and only there: its lanes, which only
+    // their fuel stops, can finish a call the recording's ran in its turn, as their time stopped
+    // them or they had no slots, and a WASM plugin's own instance can fail a call a new store
+    // finishes. Where the replay's lanes have none for it, a WASM plugin's runs as one in a store
+    // of its own; a library's, whose sandboxed heap each call begins empty, runs here as it
+    // would on a lane (CAL-2551).
     if entry == Entry.Call and not load and kind == CALL_KIND_PROVIDER and handler == "mob_ai.sense" {
         if let m = bindings.mob {
-            if let run = m.ahead {
-                if not m.acting and m.claim == subject {
-                    if let out = take_ahead(mut p, bindings, handler, scope, budget, input, statuses_fault, run.value) { return out }
+            if not m.acting and m.claim == subject {
+                let forced = p.guard.forced_clock()
+                let lane = if let f = forced { f.lane } else { m.ahead != none }
+                if lane {
+                    if let run = m.ahead {
+                        if let out = take_ahead(mut p, bindings, handler, scope, budget, input, statuses_fault, run.value) { return out }
+                    } else if let f = forced {
+                        if m.chain == none {
+                            if let run = ahead_in_turn(p, bindings, input, subject, f.ms.max(AHEAD_MS)) {
+                                if let out = take_ahead(mut p, bindings, handler, scope, budget, input, statuses_fault, run) { return out }
+                            }
+                        }
+                    }
+                    // The recording's turn took a run ahead that this one can neither take nor make
+                    // again, so on Wasmtime, where its own instance can come to another result, the
+                    // replay differs.
+                    if forced != none and (if let Backend.Wasm(_, _) = p.backend { true } else { false }) { unfollowed_at(bindings.clocks) }
                 }
             }
         }
