@@ -1,0 +1,366 @@
+module test.plugin_seal_events
+
+// CAL-2599: Group A / Group B entity-seal classification, dynamic player_teleport unseal guards,
+// and regional-weather plugin blocking checks.
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.host.{BlockWrite, EntityAction, EntityOrder}
+import plugin.loader.{Notice}
+import plugin.registries.{PluginRegistries}
+import protocol.chat.{LastSeenUpdate, ServerboundChat}
+import protocol.state.{State}
+import registry.registries.{Registries, builtin_registries}
+import server.regions.{Owners}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, new_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, plugin_host, run_child}
+import world.blocks.{STATE_COUNT}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+const PLACE: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "sealplace")
+pub struct SealPlace { placed: Placed }
+
+@on("block_place")
+pub fn placed(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "placed")
+}
+"#
+
+const TELEPORT: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "sealteleport")
+pub struct SealTeleport { teleported: Teleported }
+
+@on("player_teleport")
+pub fn teleported(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "teleported")
+}
+"#
+
+const CALCENTIALS_LIKE: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, str_field}
+
+@plugin(id: "sealcalcentials")
+pub struct SealCalcentials {
+    heard: Heard
+    command: Command
+    teleported: Teleported
+    placed: Placed
+}
+
+@on("player_chat")
+pub fn heard(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let ok(some(message)) = str_field(e.fields, ["message"]) else return
+    _ = try ctx.player_entity(p)
+    try ctx.log(LOG_LEVEL_INFO, "heard {message}")
+}
+
+@on("command_preprocess")
+pub fn command(_ctx: u64, _e: Event) ! AbiError {}
+
+@on("player_teleport")
+pub fn teleported(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "teleported")
+}
+
+@on("block_place")
+pub fn placed(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "placed")
+}
+"#
+
+const BREAK: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "sealbreak")
+pub struct SealBreak { broken: Broken }
+
+@on("block_break")
+pub fn broken(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "broken")
+}
+"#
+
+const PHYSICS: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "sealphysics")
+pub struct SealPhysics { physics: Physics }
+
+@on("block_physics")
+pub fn physics(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "physics")
+}
+"#
+
+fn build_fixtures(fx: String) {
+    let events = "\"events\""
+    check(build_plugin(join(fx.copy(), "place"), "sealplace", String(PLACE), events), String("the CAL-2599 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "teleport"), "sealteleport", String(TELEPORT), events), String("the CAL-2599 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "calcentials_like"), "sealcalcentials", String(CALCENTIALS_LIKE), events), String("the CAL-2599 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "break"), "sealbreak", String(BREAK), events), String("the CAL-2599 fixtures need calx"))
+    check(build_plugin(join(fx.copy(), "physics"), "sealphysics", String(PHYSICS), events), String("the CAL-2599 fixtures need calx"))
+}
+
+fn def(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    parse(snbt)!.write_any(mut out)!
+    return out
+}
+
+fn registered(r: mut PluginRegistries, plugin: u32, registry: u32, name: String, snbt: String) {
+    let (status, _) = r.register(plugin, "sealevents", registry, name.copy(), def(snbt))
+    check(status == 0, "registering {name}: {r.last_error}")
+}
+
+fn custom_registries() -> PluginRegistries {
+    return PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, STATE_COUNT)
+}
+
+fn check_hosts(fx: String) {
+    var place = plugin_host(join(fx.copy(), "place"), [])
+    check(not place.blocks_entity_seal(false), String("block_place plugin blocked entity seal"))
+    check(not place.blocks_regional_weather(), String("block_place plugin blocked regional weather"))
+
+    let teleport = plugin_host(join(fx.copy(), "teleport"), [])
+    check(teleport.blocks_entity_seal(false), String("player_teleport plugin did not block unguarded entity seal"))
+    check(not teleport.blocks_entity_seal(true), String("player_teleport plugin blocked guarded entity seal"))
+    check(not teleport.blocks_regional_weather(), String("player_teleport plugin blocked regional weather"))
+
+    let calcentials = plugin_host(join(fx.copy(), "calcentials_like"), [])
+    check(calcentials.blocks_entity_seal(false), String("calcentials_like plugin did not block unguarded entity seal"))
+    check(not calcentials.blocks_entity_seal(true), String("calcentials_like plugin blocked guarded entity seal"))
+    check(not calcentials.blocks_regional_weather(), String("calcentials_like plugin blocked regional weather"))
+
+    let brk = plugin_host(join(fx.copy(), "break"), [])
+    check(brk.blocks_entity_seal(false), String("block_break plugin did not block unguarded entity seal"))
+    check(brk.blocks_entity_seal(true), String("block_break plugin did not block guarded entity seal"))
+
+    let physics = plugin_host(join(fx.copy(), "physics"), [])
+    check(physics.blocks_entity_seal(false), String("block_physics plugin did not block entity seal"))
+    check(physics.blocks_regional_weather(), String("block_physics plugin did not block regional weather"))
+
+    var plain = custom_registries()
+    registered(mut plain, 1, REGISTRY_BLOCK, String("plain"), String("\{\}"))
+    check(not plain.has_weather_block_callbacks(), String("plain custom block reported weather callbacks"))
+    place.bindings.custom = Shared(plain.copy())
+    check(not place.blocks_regional_weather(), String("plain custom block blocked regional weather"))
+
+    for cb in ["neighbor", "random_tick", "place"] {
+        var reg = plain.copy()
+        registered(mut reg, 1, REGISTRY_BLOCK, "weather_{cb}", "\{callbacks: [\"{cb}\"]\}")
+        check(reg.has_weather_block_callbacks(), "custom block with {cb} callback did not report weather callbacks")
+        place.bindings.custom = Shared(reg)
+        check(place.blocks_regional_weather(), "custom block with {cb} callback did not block regional weather")
+    }
+
+    place.bindings.custom = Shared(plain)
+    check(not place.blocks_regional_weather(), String("regional weather stayed blocked after restoring plain custom block"))
+
+    place.block_writes.push(BlockWrite { world: 0, x: 0, y: -60, z: 0, state: 1, flags: 3 })
+    check(place.blocks_regional_weather(), String("pending block write did not block regional weather"))
+    place.block_writes.clear()
+    check(not place.blocks_regional_weather(), String("regional weather stayed blocked after clearing block writes"))
+
+    place.entity_orders.push(EntityOrder { world: 0, region: 0, owners: Shared(Owners()), target: 1, action: EntityAction.Remove })
+    check(place.blocks_regional_weather(), String("pending entity order did not block regional weather"))
+    place.entity_orders.clear()
+    check(not place.blocks_regional_weather(), String("regional weather stayed blocked after clearing entity orders"))
+}
+
+fn case_of(fx: String, name: str, from: List<str>) -> String {
+    let dir = join(fx.copy(), String(name))
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for f in from {
+        copy_dir_all(join(join(fx.copy(), String(f)), "plugins"), plugins.copy())!
+    }
+    return dir
+}
+
+struct Ids {
+    west_at: usize
+    east_at: usize
+    west: i32
+    east: i32
+}
+
+fn split(v: Vanilla, rsa: RsaKey, dir: String, name: str, freeze_all: bool) -> (Rig, Ids) {
+    let host = plugin_host(dir, [], fault_limit: 1)
+    let net = Net.new()!
+    var server = new_server(v, net, rsa, "{WORLDS}/seal-events-{name}")
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    let west_at = rig.join("West", some(100))
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    let ids = Ids { west_at: west_at, east_at: east_at, west: rig.clients[west_at].id, east: rig.clients[east_at].id }
+    rig.server.set_mob_skips(freeze_all, false, false)
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    for c in ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6", "summon sheep 726 -60 2"] {
+        rig.console(String(c))
+    }
+    return (rig, ids)
+}
+
+fn marks(rig: mut Rig, ids: Ids, n: i32) -> List<String> {
+    var out = List<String>()
+    for _ in 0..n {
+        rig.tick_n(1)
+        let w = if rig.server.mob_home_sealed(0, ids.west) { "W" } else { "-" }
+        let e = if rig.server.mob_home_sealed(0, ids.east) { "E" } else { "-" }
+        out.push("{w}{e}")
+    }
+    return out
+}
+
+fn every(got: List<String>, want: str, what: str) {
+    for m in got {
+        check(m == want, "{what}: {got}, want {want} each tick")
+    }
+}
+
+fn say(rig: mut Rig, client: usize, message: str) {
+    rig.send(client, packet(ServerboundChat { message: String(message), time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+}
+
+fn logged(rig: mut Rig, line: str) -> bool {
+    var found = false
+    if let d = mut rig.server.driver.value {
+        for notice in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = notice {
+                if text.contains(line) { found = true }
+            }
+        }
+    }
+    return found
+}
+
+struct Quiet {
+    marks: List<String>
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+}
+
+fn quiet(v: Vanilla, rsa: RsaKey, dir: String, freeze_all: bool) -> Quiet {
+    let (made, ids) = split(v, rsa, dir, if freeze_all { "quiet-freeze" } else { "quiet" }, freeze_all)
+    var rig = made
+    say(mut rig, ids.west_at, "hello")
+    let got = marks(mut rig, ids, 8)
+    check(logged(mut rig, "heard hello"), String("calcentials_like plugin never heard West"))
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2599 test never split into two mob waves"))
+    let state = "{answer(mut rig, String("data get entity @e[tag=w_pig,limit=1] Pos"))}\n{answer(mut rig, String("data get entity @e[tag=e_pig,limit=1] Pos"))}"
+    let skips = rig.server.mob_skips(0).0
+    let west = rig.clients[ids.west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let east = rig.clients[ids.east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Quiet { marks: got, west: west, east: east, state: state, skips: skips }
+}
+
+fn teleport_guards(v: Vanilla, rsa: RsaKey, dir: String) {
+    let (made, ids) = split(v, rsa, dir, "teleport-guards", false)
+    var rig = made
+    every(marks(mut rig, ids, 4), "WE", "teleport plugin on quiet split server")
+    check(rig.server.mob_turn_width(0) == 2, String("teleport guard test never split into two mob waves"))
+
+    rig.console(String("give West minecraft:stick[minecraft:death_protection=\{death_effects:[\{type:\"minecraft:teleport_randomly\"\}]\}] 1"))
+    every(marks(mut rig, ids, 4), "--", "teleport plugin while West holds teleport_randomly death_protection")
+
+    rig.console(String("clear West"))
+    every(marks(mut rig, ids, 4), "WE", "teleport plugin after clearing West's teleport_randomly item")
+
+    rig.console(String("summon ender_pearl 2 -55 2 \{NoGravity:1b,Owner:[I;0,5,0,6],Tags:[\"seal_pearl\"]\}"))
+    every(marks(mut rig, ids, 4), "--", "teleport plugin while owned ender pearl is in flight")
+
+    rig.console(String("kill @e[tag=seal_pearl]"))
+    every(marks(mut rig, ids, 4), "WE", "teleport plugin after owned ender pearl is gone")
+    stopped(mut rig)
+}
+
+fn break_control(v: Vanilla, rsa: RsaKey, dir: String) {
+    let (made, ids) = split(v, rsa, dir, "break-control", false)
+    var rig = made
+    every(marks(mut rig, ids, 4), "--", "block_break plugin control")
+    stopped(mut rig)
+}
+
+fn suite(fx: String) {
+    check_hosts(fx.copy())
+    let v = load_vanilla_data()
+    let original = unsafe { workers() }
+    set_workers(1)
+    let rsa = RsaKey.generate(1024)
+    // A library maps once a path, so each server loads its own copy.
+    let sealed = quiet(v, rsa, case_of(fx.copy(), "calcentials_quiet_case", ["calcentials_like"]), false)
+    let frozen = quiet(v, rsa, case_of(fx.copy(), "calcentials_frozen_case", ["calcentials_like"]), true)
+    every(sealed.marks.copy(), "WE", "calcentials_like plugin")
+    every(frozen.marks.copy(), "--", "CALCITE_FREEZE_ALL")
+    check(sealed.skips > 0u64 and frozen.skips == 0u64, "lent mobs keeping no cut copy: {sealed.skips} sealed, {frozen.skips} with CALCITE_FREEZE_ALL")
+    check(not sealed.west.is_empty() and not sealed.east.is_empty(), String("clients received no play packets"))
+    check(sealed.west == frozen.west, "the sealed run differed from CALCITE_FREEZE_ALL on West raw play packet bytes ({sealed.west.len()} vs {frozen.west.len()} packets)")
+    check(sealed.east == frozen.east, "the sealed run differed from CALCITE_FREEZE_ALL on East raw play packet bytes ({sealed.east.len()} vs {frozen.east.len()} packets)")
+    check(sealed.state == frozen.state, "the sealed run differed from CALCITE_FREEZE_ALL on entity state:\n{sealed.state}\n----\n{frozen.state}")
+    teleport_guards(v, rsa, case_of(fx.copy(), "teleport_case", ["teleport"]))
+    break_control(v, rsa, case_of(fx, "break_case", ["break"]))
+    set_workers(original)
+    println("plugin_seal_events: calcentials_like kept both owners sealed ({sealed.skips} lent mobs kept no cut copy), West {sealed.west.len()} and East {sealed.east.len()} packets identical to CALCITE_FREEZE_ALL; teleport guards dropped and restored seal for death_protection and owned ender pearl; block_break stayed unsealed; weather checks passed")
+}
+
+pub fn main() {
+    if let fx = variable("CALCITE_SEAL_EVENTS_DIR") {
+        suite(fx)
+        return
+    }
+    let dir = temp_dir()!
+    if let root = variable("CALCITE_SEAL_EVENTS_FIXTURES") {
+        copy_dir_all(root, join(dir.copy(), "fx"))!
+    } else {
+        build_fixtures(join(dir.copy(), "fx"))
+        if let root = variable("CALCITE_BUILD_SEAL_EVENTS_FIXTURES") {
+            copy_dir_all(join(dir.copy(), "fx"), root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    run_child("plugin_seal_events", "CALCITE_SEAL_EVENTS_DIR", join(dir.copy(), "fx"), keep: true)
+    remove_dir_all(dir)!
+    println("ok")
+}

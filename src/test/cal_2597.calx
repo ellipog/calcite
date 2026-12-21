@@ -1,0 +1,538 @@
+/// Regression tests for CAL-2597:
+/// 1. Lazy `LentRegionEntities` semantics through `CoreHost` (`HostV1` via `HostBox`) backed by
+///    live `Entities` slots across Overworld, Nether, and an empty (`none`) dimension slot:
+///    - `entity_snapshot` finds Overworld mobs, returns `STATUS_OUT_OF_REGION` for Nether mobs
+///      when queried from an Overworld region, and returns `STATUS_STALE_HANDLE` for missing or
+///      removed handles.
+///    - `entity_nbt_read` encodes live mob NBT on demand without an `id` key, returns
+///      `STATUS_OUT_OF_REGION` across dimensions, `STATUS_STALE_HANDLE` for missing/removed
+///      handles, and `STATUS_UNSUPPORTED` for `EntityNbtRead.Empty`.
+///    - `entities_in_box` covers normal boxes, wide `-64..320` Y spans, oversized boxes (> 64
+///      chunks), inverted boxes, player-first ordering, ascending non-player ID sorting, and
+///      exclusion of removed entities.
+///    - Calling `LentRegionEntities` methods against a `none` dimension slot does not panic.
+/// 2. Indexed `Entities` and `NoAI` parity:
+///    - `listeners()` returns exact warden + allay listeners and excludes pigs.
+///    - `shooter_ids_hint()` includes arrow + primed TNT and excludes pig + falling block.
+///    - `living_alive(uuid)` returns `some(true)` for a live mob, `some(false)` when dead, and
+///      `none` after removal.
+///    - `any_asks_plugins()` is `false` when no mob asks plugins for goals.
+///    - Live `Rig` server with Overworld + Nether mobs and `NoAI:1b` villager, zombie, and
+///      skeleton ticked 5 ticks, toggled to `NoAI:0b`, and ticked 5 more ticks.
+module test.cal_2597
+
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{AbiHandle, BlockBox, EntitySnapshot, FEATURES_ALL, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
+import plugin.host.{Bindings, EntityNbtRead, EventEntity, HostBox, LentRegionEntities, MOB_HANDLE_GENERATION, OnlinePlayer, mob_handle}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import server.regions.{Owners}
+import std.net.{Net}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, stopped}
+import world.arrow.{Arrow}
+import world.chunk.{BlockStates}
+import world.entities.{Entities}
+import world.falling_block.{FallingBlock}
+import world.living.{LivingFacts}
+import world.mob.{ALLAY, COW, Mob, PIG, SKELETON, VILLAGER, WARDEN, ZOMBIE}
+import world.pos.{ChunkPos}
+import world.tnt.{PrimedTnt}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn make_facts() -> (Facts, LivingFacts, MobFacts) {
+    var blocks = Registry.new(full_id(String("block")), false)
+    for e in builtin_entries(5) {
+        blocks.add(full_id(e), none)
+    }
+    var fluids = Registry.new(full_id(String("fluid")), false)
+    for e in builtin_entries(2) {
+        fluids.add(full_id(e), none)
+    }
+    let f = Facts.new(blocks, fluids, BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    return (f, lf, mf)
+}
+
+unsafe fn slot_at(base: u64, dim: usize) -> Box<Box<Entities?>?> {
+    let cell: [u64; 1] = [base]
+    return unsafe { cell.as_ptr().cast<*(Box<Entities?>?)>().read().add(dim).to_box() }
+}
+
+fn entity_world_floor(x: f64, y: f64, z: f64, box: BlockBox) -> bool {
+    let bx = i32.saturate(x.floor())
+    let by = i32.saturate(y.floor())
+    let bz = i32.saturate(z.floor())
+    return bx >= box.min_x and bx <= box.max_x and by >= box.min_y and by <= box.max_y and bz >= box.min_z and bz <= box.max_z
+}
+
+// Mirrors `server.network.LentEntities` (private to `server.network`) against live `Entities`
+// dimension slots, including cross-dimension lookup when `world_filter == 0` and safe handling of
+// `none` dimension slots.
+struct TestLentEntities {
+    slots_at: u64
+    slot_count: usize
+    worlds: Shared<List<(u64, String)>>
+    region_by_dim: List<u32>
+    world_filter: u64 = 0
+    empty_id: i32 = -1
+}
+
+impl TestLentEntities {
+    fn snapshot_in_dim(self, dim: usize, world: u64, id: i32) -> EventEntity? {
+        if dim >= self.slot_count {
+            return none
+        }
+        let slot = unsafe { slot_at(self.slots_at, dim) }
+        var found: EventEntity? = none
+        if let bx = slot.value {
+            if let es = bx.value {
+                if let (body, _, health, on_fire, shared) = es.interaction_entity(id) {
+                    var flags: u32 = 0
+                    if body.on_ground { flags |= 1 }
+                    if on_fire { flags |= 8 }
+                    if (shared & 0x20) != 0 { flags |= 16 }
+                    if (shared & 0x40) != 0 { flags |= 32 }
+                    if health != none { flags |= 64 }
+                    let region = if dim < self.region_by_dim.len() { self.region_by_dim[dim] } else { 0 }
+                    found = some(EventEntity {
+                        snapshot: EntitySnapshot {
+                            entity: mob_handle(id),
+                            kind: 1,
+                            uuid_most: u64.wrap(body.uuid.0),
+                            uuid_least: u64.wrap(body.uuid.1),
+                            x: body.x,
+                            y: body.y,
+                            z: body.z,
+                            vx: body.vx,
+                            vy: body.vy,
+                            vz: body.vz,
+                            yaw: body.y_rot,
+                            pitch: body.x_rot,
+                            health: health ?? 0.0f32,
+                            flags: flags,
+                        },
+                        region: region,
+                        world: world,
+                        owned: false,
+                    })
+                }
+            }
+        }
+        unsafe { _ = slot.into_ptr() }
+        return found
+    }
+
+    fn nbt_in_dim(self, dim: usize, id: i32) -> EntityNbtRead {
+        if dim >= self.slot_count {
+            return EntityNbtRead.Missing
+        }
+        var slot = unsafe { slot_at(self.slots_at, dim) }
+        var found = EntityNbtRead.Missing
+        if let bx = mut slot.value {
+            if let es = mut bx.value {
+                if es.interaction_entity(id) != none {
+                    if id == self.empty_id {
+                        found = EntityNbtRead.Empty
+                    } else {
+                        found = match es.saved_without_id(id) {
+                            some(tag) => EntityNbtRead.Value(tag),
+                            none => EntityNbtRead.Empty,
+                        }
+                    }
+                }
+            }
+        }
+        unsafe { _ = slot.into_ptr() }
+        return found
+    }
+}
+
+impl LentRegionEntities for TestLentEntities {
+    fn entity(self, raw: u64, region_world: u64) -> EventEntity? {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION {
+            return none
+        }
+        let id = i32.wrap(handle.index())
+        let limit = self.slot_count.min(self.worlds.value.len())
+        if region_world != 0 and (self.world_filter == 0 or self.world_filter == region_world) {
+            for dim in 0..limit {
+                if self.worlds.value[dim].0 == region_world {
+                    if let ev = self.snapshot_in_dim(dim, region_world, id) {
+                        return some(ev)
+                    }
+                    break
+                }
+            }
+        }
+        if self.world_filter != 0 {
+            return none
+        }
+        for dim in 0..limit {
+            let w = self.worlds.value[dim].0
+            if w == 0 or w == region_world {
+                continue
+            }
+            if let ev = self.snapshot_in_dim(dim, w, id) {
+                return some(ev)
+            }
+        }
+        return none
+    }
+
+    fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION {
+            return EntityNbtRead.Missing
+        }
+        let id = i32.wrap(handle.index())
+        let limit = self.slot_count.min(self.worlds.value.len())
+        if region_world != 0 and (self.world_filter == 0 or self.world_filter == region_world) {
+            for dim in 0..limit {
+                if self.worlds.value[dim].0 == region_world {
+                    let res = self.nbt_in_dim(dim, id)
+                    match res {
+                        EntityNbtRead.Missing => {},
+                        _ => return res,
+                    }
+                    break
+                }
+            }
+        }
+        if self.world_filter != 0 {
+            return EntityNbtRead.Missing
+        }
+        for dim in 0..limit {
+            let w = self.worlds.value[dim].0
+            if w == 0 or w == region_world {
+                continue
+            }
+            let res = self.nbt_in_dim(dim, id)
+            match res {
+                EntityNbtRead.Missing => {},
+                _ => return res,
+            }
+        }
+        return EntityNbtRead.Missing
+    }
+
+    fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {
+        if self.world_filter != 0 and self.world_filter != region_world {
+            return
+        }
+        if dim >= self.slot_count or dim >= self.worlds.value.len() {
+            return
+        }
+        let world = self.worlds.value[dim].0
+        if world == 0 or world != region_world {
+            return
+        }
+        let slot = unsafe { slot_at(self.slots_at, dim) }
+        if let bx = slot.value {
+            if let es = bx.value {
+                let ids = es.box_ids(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z)
+                for id in ids {
+                    let (body, _, health, on_fire, shared) = es.interaction_entity(id) else continue
+                    var flags: u32 = 0
+                    if body.on_ground { flags |= 1 }
+                    if on_fire { flags |= 8 }
+                    if (shared & 0x20) != 0 { flags |= 16 }
+                    if (shared & 0x40) != 0 { flags |= 32 }
+                    if health != none { flags |= 64 }
+                    let r = if dim < self.region_by_dim.len() { self.region_by_dim[dim] } else { 0 }
+                    if r == region and entity_world_floor(body.x, body.y, body.z, box) {
+                        out.push(EntitySnapshot {
+                            entity: mob_handle(id),
+                            kind: 1,
+                            uuid_most: u64.wrap(body.uuid.0),
+                            uuid_least: u64.wrap(body.uuid.1),
+                            x: body.x,
+                            y: body.y,
+                            z: body.z,
+                            vx: body.vx,
+                            vy: body.vy,
+                            vz: body.vz,
+                            yaw: body.y_rot,
+                            pitch: body.x_rot,
+                            health: health ?? 0.0f32,
+                            flags: flags,
+                        })
+                    }
+                }
+            }
+        }
+        unsafe { _ = slot.into_ptr() }
+    }
+}
+
+fn test_core_host_lent_entities() {
+    let (_, lf, mf) = make_facts()
+    let ow_handle = AbiHandle.make(HANDLE_WORLD, 0, 1)
+    let nether_handle = AbiHandle.make(HANDLE_WORLD, 1, 1)
+    let empty_handle = AbiHandle.make(HANDLE_WORLD, 2, 1)
+    let ow_region: u32 = 1
+    let nether_region: u32 = 2
+    let empty_region: u32 = 3
+
+    var ow = Entities.new()
+    ow.set_accessible(ChunkPos { x: 0, z: 0 }.pack(), true)
+    // Insert out of ID order so box_ids sorting is verified.
+    ow.add_mob(Mob.made(lf, mf, COW, 1, 30, 300, 4.5, 64.0, 4.5))
+    ow.add_mob(Mob.made(lf, mf, PIG, 2, 10, 100, 4.5, -60.0, 4.5))
+    ow.add_mob(Mob.made(lf, mf, VILLAGER, 17, 20, 200, 4.5, 310.0, 4.5))
+    ow.add_mob(Mob.made(lf, mf, ZOMBIE, 8, 25, 250, 4.5, 64.0, 4.5))
+    ow.add_mob(Mob.made(lf, mf, SKELETON, 9, 40, 400, 200.5, 64.0, 4.5))
+    ow.remove(25)
+
+    var nether = Entities.new()
+    nether.set_accessible(ChunkPos { x: 0, z: 0 }.pack(), true)
+    nether.add_mob(Mob.made(lf, mf, PIG, 2, 50, 500, 8.5, 70.0, 8.5))
+
+    // Wide Y span, oversized (> 64 chunks), and inverted checks directly on Entities.box_ids.
+    let wide_ids = ow.box_ids(0, -64, 0, 15, 320, 15)
+    check(wide_ids == [10, 20, 30], "box_ids wide Y span mismatch: {wide_ids}")
+    let normal_ids = ow.box_ids(0, 60, 0, 15, 70, 15)
+    check(normal_ids == [30], "box_ids normal box excluded removed mob 25 failed: {normal_ids}")
+    let big_ids = ow.box_ids(-64, -64, -64, 1024, 320, 64)
+    check(big_ids == [10, 20, 30, 40], "box_ids oversized > 64 chunk scan failed: {big_ids}")
+    check(ow.box_ids(10, 0, 0, 5, 10, 10).is_empty(), "box_ids inverted X must be empty")
+    check(ow.box_ids(0, 10, 0, 10, 5, 10).is_empty(), "box_ids inverted Y must be empty")
+    check(ow.box_ids(0, 0, 10, 10, 10, 5).is_empty(), "box_ids inverted Z must be empty")
+
+    // Keep dimension slots owned on stack past HostBox cleanup.
+    var slots: List<Box<Entities?>?> = [some(Box(some(ow))), some(Box(some(nether))), none]
+    let slots_ptr = unsafe { u64(slots.as_ptr().addr()) }
+    let worlds_list: List<(u64, String)> = [(ow_handle.raw, String("minecraft:overworld")), (nether_handle.raw, String("minecraft:the_nether")), (empty_handle.raw, String("minecraft:the_end"))]
+    let worlds = Shared(worlds_list)
+    let owners = Shared(Owners.whole(ow_region))
+
+    let player_handle = AbiHandle.make(HANDLE_PLAYER, 1, 1).raw
+    let player_entity_handle = AbiHandle.make(HANDLE_ENTITY, 99, 1).raw
+    let online_list: List<OnlinePlayer> = [
+        OnlinePlayer {
+            region: ow_region,
+            snapshot: EntitySnapshot { entity: player_entity_handle, kind: 0, x: 4.5, y: 64.0, z: 4.5, health: 20.0f32, flags: 128 | 64 },
+            info: PlayerInfo { player: player_handle, world: ow_handle.raw, x: 4.5, y: 64.0, z: 4.5 },
+            name: String("Alice"),
+        },
+    ]
+    let online = Shared(online_list)
+
+    let lent = TestLentEntities {
+        slots_at: slots_ptr,
+        slot_count: slots.len(),
+        worlds: worlds.copy(),
+        region_by_dim: [ow_region, nether_region, empty_region],
+        world_filter: 0,
+        empty_id: 20,
+    }
+
+    // Calling LentRegionEntities methods on a `none` dimension slot must not panic.
+    check(lent.entity(mob_handle(999), empty_handle.raw) == none, "empty dim entity lookup must return none")
+    let empty_nbt = lent.entity_nbt(mob_handle(999), empty_handle.raw)
+    check(match empty_nbt { EntityNbtRead.Missing => true, _ => false }, "empty dim entity_nbt must return Missing")
+    var empty_out = List<EntitySnapshot>()
+    lent.in_box(2, empty_region, empty_handle.raw, BlockBox { min_x: 0, min_y: 0, min_z: 0, max_x: 15, max_y: 128, max_z: 15 }, mut empty_out)
+    check(empty_out.is_empty(), "empty dim in_box must yield zero entities")
+
+    {
+        var host_box = HostBox.new(String("cal2597"), 0, FEATURES_ALL)
+        var bindings = Bindings.empty(none)
+        bindings.region = ow_region
+        bindings.region_world = ow_handle.raw
+        bindings.worlds = some(worlds.copy())
+        bindings.owners = some(owners.copy())
+        bindings.online = some(online.copy())
+        bindings.region_entities = some(lent)
+        _ = host_box.attach(bindings)
+        var api = host_box.wasm_host()
+        let ctx = host_box.begin(SCOPE_REGION, false, [])
+
+        // Overworld entity snapshot succeeds.
+        var snap = EntitySnapshot {}
+        let st_ow = api.entity_snapshot(ctx, AbiHandle { raw: mob_handle(30) }, mut snap)
+        check(st_ow == STATUS_OK, "Overworld entity_snapshot expected STATUS_OK, got {st_ow}")
+        check(snap.entity == mob_handle(30) and snap.x == 4.5 and snap.y == 64.0 and snap.z == 4.5, "Overworld snapshot fields mismatch")
+
+        // Cross-dimension Nether entity returns STATUS_OUT_OF_REGION (NOT STATUS_STALE_HANDLE).
+        var nether_snap = EntitySnapshot {}
+        let st_nether = api.entity_snapshot(ctx, AbiHandle { raw: mob_handle(50) }, mut nether_snap)
+        check(st_nether == STATUS_OUT_OF_REGION, "Nether entity_snapshot from Overworld expected STATUS_OUT_OF_REGION, got {st_nether}")
+
+        // Missing and removed handles return STATUS_STALE_HANDLE.
+        var miss_snap = EntitySnapshot {}
+        let st_miss = api.entity_snapshot(ctx, AbiHandle { raw: mob_handle(999) }, mut miss_snap)
+        check(st_miss == STATUS_STALE_HANDLE, "missing entity_snapshot expected STATUS_STALE_HANDLE, got {st_miss}")
+        let st_rem = api.entity_snapshot(ctx, AbiHandle { raw: mob_handle(25) }, mut miss_snap)
+        check(st_rem == STATUS_STALE_HANDLE, "removed entity_snapshot expected STATUS_STALE_HANDLE, got {st_rem}")
+
+        // entity_nbt_read returns valid compound bytes without `id` key for live mob.
+        var nbt_bytes = List<u8>()
+        let st_nbt = api.entity_nbt_read(ctx, AbiHandle { raw: mob_handle(30) }, mut nbt_bytes)
+        check(st_nbt == STATUS_OK and not nbt_bytes.is_empty(), "entity_nbt_read live mob failed: {st_nbt}")
+        var at: usize = 0
+        var acc = Accounter.unlimited()
+        let parsed = read_any(nbt_bytes, mut at, mut acc)!
+        match parsed {
+            Tag.Compound(m) => {
+                check(not m.contains(String("id")), "entity_nbt_read must omit id key")
+                check(m.contains(String("Pos")) or m.contains(String("UUID")), "entity_nbt_read missing entity compound fields")
+            },
+            _ => panic("entity_nbt_read did not return compound tag"),
+        }
+
+        // Cross-dimension entity_nbt_read returns STATUS_OUT_OF_REGION.
+        var nbt_nether = List<u8>()
+        let st_nbt_nether = api.entity_nbt_read(ctx, AbiHandle { raw: mob_handle(50) }, mut nbt_nether)
+        check(st_nbt_nether == STATUS_OUT_OF_REGION, "Nether entity_nbt_read expected STATUS_OUT_OF_REGION, got {st_nbt_nether}")
+
+        // Missing, removed, and Empty NBT handles.
+        var nbt_miss = List<u8>()
+        check(api.entity_nbt_read(ctx, AbiHandle { raw: mob_handle(999) }, mut nbt_miss) == STATUS_STALE_HANDLE, "missing entity_nbt_read expected STATUS_STALE_HANDLE")
+        check(api.entity_nbt_read(ctx, AbiHandle { raw: mob_handle(25) }, mut nbt_miss) == STATUS_STALE_HANDLE, "removed entity_nbt_read expected STATUS_STALE_HANDLE")
+        check(api.entity_nbt_read(ctx, AbiHandle { raw: mob_handle(20) }, mut nbt_miss) == STATUS_UNSUPPORTED, "EntityNbtRead.Empty expected STATUS_UNSUPPORTED")
+
+        // entities_in_box: normal box, player first, non-players sorted ascending, removed excluded.
+        var box_out = List<EntitySnapshot>()
+        let st_box = api.entities_in_box(ctx, ow_handle, BlockBox { min_x: 0, min_y: 60, min_z: 0, max_x: 15, max_y: 70, max_z: 15 }, mut box_out)
+        check(st_box == STATUS_OK, "entities_in_box normal failed: {st_box}")
+        check(box_out.len() == 2, "entities_in_box normal expected player + cow, got {box_out.len()}")
+        check(box_out[0].entity == player_entity_handle and (box_out[0].flags & 128) != 0, "player must come first in entities_in_box")
+        check(box_out[1].entity == mob_handle(30), "cow 30 must follow player")
+
+        // entities_in_box: wide negative-to-positive Y span (-64..320).
+        let st_wide = api.entities_in_box(ctx, ow_handle, BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: 320, max_z: 15 }, mut box_out)
+        check(st_wide == STATUS_OK, "entities_in_box wide Y failed: {st_wide}")
+        check(box_out.len() == 4, "entities_in_box wide Y expected 1 player + 3 mobs, got {box_out.len()}")
+        check(box_out[0].entity == player_entity_handle, "player must come first in wide Y box")
+        check(box_out[1].entity == mob_handle(10) and box_out[2].entity == mob_handle(20) and box_out[3].entity == mob_handle(30), "non-players must be sorted ascending by ID")
+
+        // entities_in_box: oversized box (> 64 chunks) and inverted box return STATUS_BAD_ARGUMENT.
+        let st_big = api.entities_in_box(ctx, ow_handle, BlockBox { min_x: 0, min_y: 0, min_z: 0, max_x: 2048, max_y: 64, max_z: 2048 }, mut box_out)
+        check(st_big == STATUS_BAD_ARGUMENT, "oversized entities_in_box expected STATUS_BAD_ARGUMENT, got {st_big}")
+        let st_inv = api.entities_in_box(ctx, ow_handle, BlockBox { min_x: 10, min_y: 0, min_z: 0, max_x: 5, max_y: 10, max_z: 10 }, mut box_out)
+        check(st_inv == STATUS_BAD_ARGUMENT, "inverted entities_in_box expected STATUS_BAD_ARGUMENT, got {st_inv}")
+
+        // entities_in_box for Nether from Overworld region returns STATUS_OUT_OF_REGION.
+        let st_other = api.entities_in_box(ctx, nether_handle, BlockBox { min_x: 0, min_y: 60, min_z: 0, max_x: 15, max_y: 80, max_z: 15 }, mut box_out)
+        check(st_other == STATUS_OUT_OF_REGION, "cross-dim entities_in_box expected STATUS_OUT_OF_REGION, got {st_other}")
+
+        host_box.end()
+    }
+    slots.clear()
+}
+
+fn test_indexed_entities() {
+    let (_, lf, mf) = make_facts()
+    var es = Entities.new()
+    es.set_accessible(ChunkPos { x: 0, z: 0 }.pack(), true)
+
+    // listeners(): warden + allay included, pig excluded.
+    let warden = Mob.made(lf, mf, WARDEN, 1, 10, 100, 4.0, 64.0, 4.0)
+    let allay = Mob.made(lf, mf, ALLAY, 2, 11, 101, 5.0, 64.0, 4.0)
+    let pig = Mob.made(lf, mf, PIG, 3, 12, 102, 6.0, 64.0, 4.0)
+    let pig_uuid = pig.living.body.uuid
+    es.add_mob(warden)
+    es.add_mob(allay)
+    es.add_mob(pig)
+
+    let active_listeners = es.listeners()
+    check(active_listeners.len() == 2, "expected 2 listeners (warden + allay), got {active_listeners.len()}")
+    check(active_listeners[0].id == 10 and active_listeners[1].id == 11, "listeners() returned wrong IDs")
+    check(not es.any_asks_plugins(), "any_asks_plugins() must be false without plugin goal mobs")
+
+    // shooter_ids_hint(): arrow + tnt included, pig + falling_block excluded.
+    let arrow_item = parse(String("\{id:\"minecraft:arrow\",count:1\}"))!
+    let weapon_item = parse(String("\{id:\"minecraft:bow\",count:1\}"))!
+    let block_tag = parse(String("\{Name:\"minecraft:sand\"\}"))!
+    let tnt_tag = parse(String("\{Name:\"minecraft:tnt\"\}"))!
+    let arrow = Arrow.fired(20, 200, 4.0, 65.0, 4.0, (1, 1), arrow_item, weapon_item)
+    let tnt = PrimedTnt.primed(21, 201, 5.0, 65.0, 5.0, 0.0, some((1, 1)), 1, tnt_tag)
+    let falling = FallingBlock.fall(22, 202, 6, 65, 6, 1, block_tag)
+    es.add_arrow(arrow)
+    es.add_tnt(tnt)
+    es.add_falling(falling)
+
+    let hints = es.shooter_ids_hint()
+    check(hints.contains(20), "shooter_ids_hint() must include arrow 20")
+    check(hints.contains(21), "shooter_ids_hint() must include primed tnt 21")
+    check(not hints.contains(12), "shooter_ids_hint() must exclude pig 12")
+    check(not hints.contains(22), "shooter_ids_hint() must exclude falling_block 22")
+
+    // living_alive(uuid): some(true) while live, some(false) when dead, none after removal.
+    check(es.living_alive(pig_uuid) == some(true), "live pig living_alive must be some(true)")
+    var dead_mob = Mob.made(lf, mf, COW, 4, 30, 300, 7.0, 64.0, 7.0)
+    let dead_uuid = dead_mob.living.body.uuid
+    dead_mob.living.set_health(lf, 0.0f32)
+    es.add_mob(dead_mob)
+    check(es.living_alive(dead_uuid) == some(false), "dead cow living_alive must be some(false)")
+    es.remove(12)
+    check(es.living_alive(pig_uuid) == none, "removed pig living_alive must be none")
+}
+
+fn test_live_rig_nether_and_no_ai_toggle() {
+    var v = load_vanilla_data()
+    v.world.settings.sync_chunk_writes = false
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), String("build/test_cal_2597"), true, false)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    _ = rig.join(String("Tester"))
+
+    // Summon Overworld + Nether mobs.
+    _ = answer(mut rig, String("execute in minecraft:the_nether run summon minecraft:pig 0.5 70 0.5 \{NoAI:1b,Tags:[\"nether_pig\"]\}"))
+    _ = answer(mut rig, String("summon minecraft:cow 2.5 -60 0.5 \{NoAI:1b,Tags:[\"ow_cow\"]\}"))
+    _ = answer(mut rig, String("summon minecraft:villager 2.5 -60 2.5 \{NoAI:1b,Tags:[\"ai_villager\"]\}"))
+    _ = answer(mut rig, String("summon minecraft:zombie 4.5 -60 2.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"ai_zombie\"]\}"))
+    _ = answer(mut rig, String("summon minecraft:skeleton 6.5 -60 2.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"ai_skeleton\"]\}"))
+
+    rig.tick_n(5)
+    check(answer(mut rig, String("data get entity @e[tag=ai_villager,limit=1] NoAI")).contains("1b"), "villager should remain NoAI:1b")
+    check(answer(mut rig, String("data get entity @e[tag=ai_zombie,limit=1] NoAI")).contains("1b"), "zombie should remain NoAI:1b")
+    check(answer(mut rig, String("data get entity @e[tag=ai_skeleton,limit=1] NoAI")).contains("1b"), "skeleton should remain NoAI:1b")
+    check(answer(mut rig, String("execute if entity @e[tag=ow_cow]")).contains("passed"), "Overworld cow should be alive")
+
+    // Toggle NoAI off and verify normal AI resumes cleanly without panics or stale empty state.
+    _ = answer(mut rig, String("data modify entity @e[tag=ai_villager,limit=1] NoAI set value 0b"))
+    _ = answer(mut rig, String("data modify entity @e[tag=ai_zombie,limit=1] NoAI set value 0b"))
+    _ = answer(mut rig, String("data modify entity @e[tag=ai_skeleton,limit=1] NoAI set value 0b"))
+    rig.tick_n(5)
+
+    let v_noai = answer(mut rig, String("data get entity @e[tag=ai_villager,limit=1] NoAI"))
+    let z_noai = answer(mut rig, String("data get entity @e[tag=ai_zombie,limit=1] NoAI"))
+    let s_noai = answer(mut rig, String("data get entity @e[tag=ai_skeleton,limit=1] NoAI"))
+    check(not v_noai.contains("1b"), "villager NoAI should be cleared, got: {v_noai}")
+    check(not z_noai.contains("1b"), "zombie NoAI should be cleared, got: {z_noai}")
+    check(not s_noai.contains("1b"), "skeleton NoAI should be cleared, got: {s_noai}")
+    check(answer(mut rig, String("execute if entity @e[tag=ai_villager]")).contains("passed"), "villager alive after NoAI toggle")
+    check(answer(mut rig, String("execute if entity @e[tag=ai_zombie]")).contains("passed"), "zombie alive after NoAI toggle")
+    check(answer(mut rig, String("execute if entity @e[tag=ai_skeleton]")).contains("passed"), "skeleton alive after NoAI toggle")
+
+    stopped(mut rig)
+}
+
+pub fn main() {
+    test_core_host_lent_entities()
+    test_indexed_entities()
+    test_live_rig_nether_and_no_ai_toggle()
+    println("ok")
+}

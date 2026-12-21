@@ -136,7 +136,6 @@ export function Player({ name, src, poster, onClose }: { name: string; src: stri
 			<div className="player" ref={box}>
 				<header>
 					<b>{name}</b>
-					<i />
 					<button type="button" title={p.close} aria-label={p.close} onClick={() => dialog.current?.close()}>
 						<Icon name="close" size={20} />
 					</button>

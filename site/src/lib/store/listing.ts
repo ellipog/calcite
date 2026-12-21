@@ -34,13 +34,6 @@ export interface DirectoryTable {
 	issues?: string;
 }
 
-/** The built-in banner art a listing without screenshots shows. */
-export const BANNER_ART = ['Summit', 'Mesa', 'Pines', 'Moonrise', 'Orchard', 'Aurora', 'Seabreeze', 'Dunes', 'Embers', 'Cobalt'] as const;
-export type BannerArt = (typeof BANNER_ART)[number];
-
-/** The built-in art for an ID, the same on every page. */
-export const bannerOf = (id: string): BannerArt => BANNER_ART[[...id].reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % BANNER_ART.length];
-
 /** A publishing account. Profiles with display names come later (CAL-1930). */
 export interface Account {
 	provider: string;
@@ -97,7 +90,6 @@ export interface Listing {
 	icon?: Image;
 	gallery: Image[];
 	video?: Image;
-	banner: BannerArt;
 	/** The plugin's own license as an SPDX expression. A port's is in its port table. */
 	license?: string;
 	description?: string;
@@ -291,7 +283,6 @@ export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 		...(l.icon ? { icon: l.icon } : {}),
 		gallery: l.gallery,
 		...(l.video ? { video: l.video } : {}),
-		banner: bannerOf(l.id),
 		...(e.license ? { license: e.license } : {}),
 		...(description ? { description } : {}),
 		...(l.commands.length ? { commands: l.commands } : {}),

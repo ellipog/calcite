@@ -4,8 +4,11 @@
 import { openGraphLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { fill } from '@/lib/i18n/store-en';
+import { INK, PAPER } from '@/lib/dither/math';
 import { card } from '@/lib/og-card';
+import { bitsToPNG } from '@/lib/png';
 import { findProject, findPublisher } from './api';
+import { iconBits } from './art';
 import type { Tab } from './config';
 import { avatarOf, displayName, isAccount } from './creators';
 import type { Account } from './listing';
@@ -40,27 +43,19 @@ export async function iconData(src: string | undefined, get: typeof fetch = fetc
 	}
 }
 
-const hex = (h: number, s: number, l: number) => {
-	const a = s * Math.min(l, 1 - l);
-	const f = (n: number) => {
-		const k = (n + h / 30) % 12;
-		return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1))))
-			.toString(16)
-			.padStart(2, '0');
-	};
-	return `#${f(0)}${f(8)}${f(4)}`;
-};
-
-/** The creator page's pixel avatar as an SVG data URL, in the same colours. */
+/** The creator page's identicon as an SVG data URL, in the same ink. */
 export function avatarData(a: Account): string {
-	const { hue, cells } = avatarOf(a);
+	const cells = avatarOf(a);
 	const d = cells.map(([x, y]) => `M${x} ${y}h1v1h-1zM${6 - x} ${y}h1v1h-1z`).join('');
-	const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7" shape-rendering="crispEdges"><rect width="7" height="7" fill="${hex(hue, 0.51, 0.93)}"/><path fill="${hex(hue, 0.52, 0.44)}" d="${d}"/></svg>`;
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7" shape-rendering="crispEdges"><rect width="7" height="7" fill="#dde1f1"/><path fill="${INK.toLowerCase()}" d="${d}"/></svg>`;
 	return `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
 }
 
+/** The crystal icon of a listing without one, as a PNG data URL. */
+const crystalData = (id: string) => `data:image/png;base64,${bitsToPNG(iconBits(id, ART / 2), ART / 2, ART / 2, 2, INK, PAPER).toString('base64')}`;
+
 // eslint-disable-next-line @next/next/no-img-element
-const art = (src: string) => <img src={src} width={ART} height={ART} alt="" style={{ borderRadius: 24, objectFit: 'cover' }} />;
+const art = (src: string) => <img src={src} width={ART} height={ART} alt="" style={{ objectFit: 'cover' }} />;
 
 /** The card for a browse page or the creator index, and for a page whose plugin or creator is gone. */
 export function storeCard(locale: string, page: Tab | 'creators', headers?: HeadersInit) {
@@ -72,8 +67,8 @@ export function storeCard(locale: string, page: Tab | 'creators', headers?: Head
 export async function projectCard(locale: string, tab: Tab, id: string) {
 	const p = await findProject(tab, id, undefined, openGraphLocale(locale)).catch(() => undefined);
 	if (!p) return storeCard(locale, tab, MISSING);
-	const icon = await iconData(p.listing.icon?.url);
-	return card({ title: p.name, line: p.listing.directory.summary, headers: FOUND, ...(icon ? { art: art(icon) } : {}) });
+	const icon = (await iconData(p.listing.icon?.url)) ?? crystalData(p.listing.id);
+	return card({ title: p.name, line: p.listing.directory.summary, headers: FOUND, art: art(icon) });
 }
 
 export async function creatorCard(locale: string, provider: string, account: string) {

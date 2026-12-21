@@ -10,8 +10,8 @@ export interface StoreDict {
 	meta: { title: string; description: string };
 	tabs: { plugins: string; ports: string; label: string };
 	creators: { empty: string; noProjects: string; title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string; verified: string; verify: string; unverify: string };
-	search: { label: string; plugins: string; ports: string; one: string; many: string };
-	featured: { plugins: string; ports: string; previous: string; next: string; viewPlugin: string; viewPort: string; preview: string };
+	search: { label: string; plugins: string; ports: string; pluginsOf: string; portsOf: string; one: string; many: string };
+	featured: { plugins: string; ports: string };
 	event: { browse: string; browseOne: string };
 	browse: {
 		heading: string;
@@ -23,7 +23,7 @@ export interface StoreDict {
 		sortLabel: string;
 		sort: { trending: string; best: string; popular: string; updated: string; name: string };
 		layout: string;
-		density: { list: string; large: string; normal: string; compact: string };
+		layouts: { list: string; grid: string };
 		all: string;
 		facets: { category: string; tag: string; mc: string; trust: string; target: string };
 		remove: string;
@@ -43,6 +43,7 @@ export interface StoreDict {
 	byline: string;
 	badges: Record<Badge | 'Verified CI Build', string>;
 	page: {
+		download: string;
 		downloads: string;
 		trailer: string;
 		play: string;
@@ -129,7 +130,6 @@ export interface AdminDict {
 	notAdmin: string;
 	offline: string;
 	failed: string;
-	required: string;
 	optional: string;
 	yes: string;
 	no: string;
@@ -273,7 +273,6 @@ export interface StudioDict {
 	all: string;
 	filter: string;
 	newProject: string;
-	noProjects: string;
 	noProject: string;
 	projectNav: string;
 	tabs: { overview: string; releases: string; media: string; preview: string; listing: string };
@@ -377,15 +376,10 @@ export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.' },
 	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
 	creators: { empty: 'No published creators yet', noProjects: 'No published plugins yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator', verified: 'Verified', verify: 'Verify', unverify: 'Remove verification' },
-	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', one: '{n} match', many: '{n} matches' },
+	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', pluginsOf: 'Search {n} plugins', portsOf: 'Search {n} mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
 		plugins: 'Featured plugins',
 		ports: 'Featured mod ports',
-		previous: 'Previous feature',
-		next: 'Next feature',
-		viewPlugin: 'View plugin',
-		viewPort: 'View port',
-		preview: 'Preview {n}',
 	},
 	event: {
 		browse: 'Browse {n} entries',
@@ -401,7 +395,7 @@ export const STORE_EN: StoreDict = {
 		sortLabel: 'Sort by',
 		sort: { trending: 'Trending', best: 'Best match', popular: 'Most downloaded', updated: 'Recently updated', name: 'Name (A-Z)' },
 		layout: 'Layout',
-		density: { list: 'List', large: 'Large grid', normal: 'Standard grid', compact: 'Compact grid' },
+		layouts: { list: 'List', grid: 'Grid' },
 		all: 'All',
 		facets: { category: 'Category', tag: 'Tags', mc: 'Minecraft version', trust: 'Trust', target: 'Platform' },
 		remove: 'Remove {label}: {value}',
@@ -421,6 +415,7 @@ export const STORE_EN: StoreDict = {
 	badges: { 'WASM Sandboxed': 'WASM Sandboxed', 'Safe Native Calx': 'Safe Native Calx', 'Trusted Native': 'Trusted Native', 'Verified CI Build': 'Verified CI Build' },
 	page: {
 		source: 'Source',
+		download: '1 download',
 		downloads: '{n} downloads',
 		trailer: 'Video',
 		play: 'Play video',
@@ -552,7 +547,6 @@ export const STORE_EN: StoreDict = {
 		notAdmin: 'This account isn’t an admin.',
 		offline: 'Can’t reach the directory service.',
 		failed: 'Request failed.',
-		required: 'Required',
 		optional: 'Optional',
 		yes: 'Yes',
 		no: 'No',
@@ -703,7 +697,6 @@ export const STORE_EN: StoreDict = {
 		all: 'All',
 		filter: 'Filter by state',
 		newProject: 'New project',
-		noProjects: 'No projects',
 		noProject: 'No project with this ID',
 		projectNav: '{name} pages',
 		tabs: { overview: 'Overview', releases: 'Releases', media: 'Media', preview: 'Preview', listing: 'Listing' },

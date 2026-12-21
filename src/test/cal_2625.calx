@@ -1,0 +1,338 @@
+module test.cal_2625
+
+// CAL-2625: an end crystal broken in one owner's turn, while the East owner holds its level's
+// ender dragon, still has the dragon hear of it as a single owner's run has it, once no owner's
+// turn runs: a TNT the West owner holds blows up the crystal the dragon's healed by, and the
+// dragon's head takes 10 and it turns from holding its pattern to strafing the nearest player.
+// It's the same where the West owner's turn breaks the crystal before the East owner's turn ticks
+// the dragon, though the dragon's turn still reads the crystal as the tick began there, so it
+// forgets it a tick later (CAL-2653). Each split run gives the same, with 1 and 4 workers, and with
+// or without the cut copies CAL-2305 skips. Crystals broken in another owner's turn are heard in
+// the order they broke, each with whether the dragon was healed by it and the player to blame as
+// it broke; one whose 10 kills the dragon as it's heard credits that player, and one heard after
+// its dragon's gone is let be.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import java.uuid.{Uuid}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundDamageEvent}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import test.cal_1580.{before_delivery, split_players}
+import test.support.hostile.{Rig, Vanilla, answer, chunks_received, load_vanilla_data, one_player, stopped}
+import world.dragon_fight.{DragonFight}
+import world.entities.{Picking}
+
+const END: usize = 2
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The West player, and in a split run the East player, in the End on obsidian at x `west` and
+// `east`, survival, in normal difficulty, with a dragon fight whose dragon has the UUID 1, 2, 3, 4.
+fn made(v: Vanilla, rsa: RsaKey, folder: String, split: bool, mode: str, west: i32, east: i32) -> Rig {
+    var fought = v.copy()
+    fought.world.dims[END].fight = some(DragonFight { scanning: false, killed: false, previously_killed: false, dragon: some(Uuid { most: (1i64 << 32) | 2i64, least: (3i64 << 32) | 4i64 }) })
+    var rig = if split { split_players(fought, rsa, folder).0 } else { one_player(fought, rsa, folder, "West", true).0 }
+    rig.console("difficulty normal")
+    rig.console("gamemode survival @a")
+    let names: List<(str, i32)> = if split { [("West", west), ("East", east)] } else { [("West", west)] }
+    for (_, x) in names {
+        rig.console("execute in minecraft:the_end run forceload add {x - 40} -40 {x + 40} 40")
+    }
+    rig.tick()
+    for w in 0..names.len() {
+        let (name, x) = names[w]
+        rig.console("execute in minecraft:the_end run fill {x - 3} 63 -3 {x + 3} 63 3 minecraft:obsidian")
+        rig.console("execute in minecraft:the_end run tp {name} {x}.5 64 0.5 0 0")
+        rig.accept_pending(w)
+    }
+    // Each client takes the End's chunks as they come, the rig having said it took a batch only
+    // as it joined, and the East player's moves using up the ten batches it may be sent unsaid.
+    for _ in 0..20 {
+        for w in 0..names.len() {
+            rig.send(w, chunks_received())
+        }
+        rig.tick()
+    }
+    rig.console("execute in minecraft:the_end run forceload remove all")
+    rig.tick()
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    return rig
+}
+
+// The raw ID of the sound event `name`.
+fn sound_id(v: Vanilla, name: str) -> i32 {
+    let si = v.registries.value.find_builtin(String("sound_event")) ?? panic("no sound_event registry")
+    return v.registries.value.builtin[si].id(Identifier { namespace: "minecraft", path: String(name) }) ?? panic("missing sound {name}")
+}
+
+// The entity of the End tagged `tag`.
+fn tagged(rig: Rig, tag: str) -> Picking {
+    for (p, _, _, _, _) in rig.server.entity_turns(END) {
+        if p.tags.contains(String(tag)) {
+            return p.copy()
+        }
+    }
+    panic("missing {tag}")
+}
+
+// The ender dragon of the fight at x, 70, 0.5, facing south, without AI, holding its pattern.
+fn dragon(rig: mut Rig, x: i32) {
+    rig.console("execute in minecraft:the_end run summon minecraft:ender_dragon {x}.5 70 0.5 \{UUID:[I;1,2,3,4],NoAI:1b,DragonPhase:0,Rotation:[0f,0f],Tags:[\"dr\"]\}")
+}
+
+// An end crystal tagged `tag` at x, 70, z in a light block, which keeps its fire off it.
+fn crystal(rig: mut Rig, x: i32, z: i32, tag: str) {
+    rig.console("execute in minecraft:the_end run setblock {x} 70 {z} minecraft:light[level=0]")
+    rig.console("execute in minecraft:the_end run summon minecraft:end_crystal {x}.5 70 {z}.5 \{ShowBottom:0b,Tags:[\"{tag}\"]\}")
+}
+
+// Two cows that give a worker at x, around z 0.
+fn cows(rig: mut Rig, x: i32) {
+    for z in [-2, 2] {
+        rig.console("execute in minecraft:the_end run summon minecraft:cow {x + 2}.5 64 {z}.5 \{NoAI:1b\}")
+    }
+}
+
+// The crystal and the TNT that blows it up, at x, where the West player is.
+fn breakers(rig: mut Rig, x: i32) {
+    crystal(mut rig, x - 8, 12, "c")
+    rig.console("execute in minecraft:the_end run summon minecraft:tnt {x - 8}.5 70 16.5 \{fuse:2s,NoGravity:1b,Tags:[\"t\"]\}")
+}
+
+fn health(rig: Rig, id: i32) -> String {
+    let turn = rig.server.living_turn(END, id) else return String("gone")
+    return "{turn.1}"
+}
+
+// The dragon `id`'s health, phase and whether it strafes the player `near`, as text.
+fn state(rig: Rig, id: i32, near: i32) -> String {
+    let (phase, target, _) = rig.server.dragon_crystal_state(END, id) ?? panic("no dragon {id}")
+    let strafes = if let t = target { if t == near { String("near player") } else { "{t}" } } else { String("none") }
+    return "health {health(rig, id)}, phase {phase}, strafes {strafes}"
+}
+
+// Whether the dragon `id` is healed by the crystal `by`, by another, or by none, as text.
+fn healed_by(rig: Rig, id: i32, by: i32) -> String {
+    let (_, _, nearest) = rig.server.dragon_crystal_state(END, id) ?? panic("no dragon {id}")
+    let c = nearest else return String("healed by none")
+    return if c == by { String("healed by the crystal") } else { "healed by {c}" }
+}
+
+// What the dragon did as the crystal blew up, as text a single owner's run gives too, and as text
+// with what its random gives, which only split runs share. Where `reverse`, the crystal breaks
+// before the dragon ticks.
+fn blasted(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str, reverse: bool) -> (String, String) {
+    set_workers(threads)
+    // The dragon is where the East player is, at `b`; the crystal and the TNT start where the West
+    // player is, at `s`, then cross beside the dragon, where their turns still run on the West
+    // owner. Made first, the dragon ticks first in a single owner's run, and heads the East owner's
+    // queue, which runs before the West owner's, whose own starts with two cows to give a worker.
+    // Where `reverse`, the crystal and the TNT are made first and head the West owner's queue,
+    // which runs before the East owner's, whose own starts with the cows.
+    let b = 512
+    let s = if split { -512 } else { 512 }
+    var rig = made(v, rsa, "cal2625-{threads}-{split}-{mode}-{reverse}", split, mode, s, b)
+    if reverse {
+        breakers(mut rig, s)
+        cows(mut rig, b)
+    }
+    dragon(mut rig, b)
+    if not reverse {
+        cows(mut rig, s)
+        breakers(mut rig, s)
+    }
+    rig.tick()
+    rig.console("execute in minecraft:the_end run setblock {b + 24} 70 0 minecraft:light[level=0]")
+    rig.console("execute in minecraft:the_end run tp @e[tag=c] {b + 24}.5 70 0.5")
+    rig.console("execute in minecraft:the_end run tp @e[tag=t] {b + 24}.5 70 2.5")
+    let dr = tagged(rig, "dr").id
+    let c = tagged(rig, "c").id
+    let tnt = tagged(rig, "t").id
+    for by in [c, tnt] {
+        check((rig.server.entity_region(END, by) != rig.server.entity_region(END, dr)) == split, "split={split} reverse={reverse}: wrong owners for {by} and the dragon")
+    }
+    rig.server.heal_dragon_by(END, dr, some(c))
+    let w = if split { 1usize } else { 0usize }
+    let near = rig.clients[w].id
+    check(rig.clients[w].seen.contains(dr), "{threads} {mode} split={split} reverse={reverse}: the near player doesn't see the dragon")
+    rig.clients[w].heard = List<String>()
+    rig.clients[w].sounds = []
+    rig.clients[w].entity_events = []
+    rig.clients[w].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[w].listening = true
+    before_delivery(mut rig)
+    var said = List<String>()
+    let gone = not answer(mut rig, "execute if entity @e[tag=c]").contains("Test passed")
+    check(gone, "{threads} {mode} split={split} reverse={reverse}: the crystal is still there")
+    // Before the barrier, the dragon's heard of it: its head took 10, and it strafes the player
+    // nearest the crystal.
+    let now = state(rig, dr, near)
+    check(now == "health {190.0f32}, phase 1, strafes near player", "{threads} {mode} split={split} reverse={reverse} before the barrier: {now}")
+    said.push(now)
+    rig.server.barrier()
+    rig.tick()
+    rig.clients[w].listening = false
+    let after = "{state(rig, dr, near)}, {healed_by(rig, dr, c)}"
+    check(after == "health {190.0f32}, phase 1, strafes near player, healed by none", "{threads} {mode} split={split} reverse={reverse} a tick on: {after}")
+    said.push(after)
+    let seed = (rig.server.living_turn(END, dr) ?? panic("{threads} {mode} split={split} reverse={reverse}: the dragon's gone")).0
+    let (shape, sounds) = told(v, rig, w, b, dr, c)
+    stopped(mut rig)
+    for line in shape {
+        said.push(line.copy())
+    }
+    var exact = sounds
+    exact.push("dragon random {seed}")
+    return (said.join("\n"), exact.join("\n"))
+}
+
+// What the player `w` was told of the dragon `dr`, in order: its entity events, its hurt sounds, x
+// less `b`, and its damage events, by their type, whether the crystal `c` made them and whether
+// the player caused them; and how many explosions it was sent; and each hurt sound's pitch and
+// seed.
+fn told(v: Vanilla, rig: Rig, w: usize, b: i32, dr: i32, c: i32) -> (List<String>, List<String>) {
+    let near = rig.clients[w].id
+    var shape = List<String>()
+    var exact = List<String>()
+    for (id, event) in rig.clients[w].entity_events {
+        if id == dr {
+            let what = if let e = event { "event {e}" } else { "removed" }
+            shape.push("dragon {what}")
+        }
+    }
+    let hurt = sound_id(v, "entity.ender_dragon.hurt")
+    for sound in rig.clients[w].sounds {
+        if sound.sound.id - 1 == hurt {
+            let x = sound.x - b * 8
+            shape.push("hurt at {x} {sound.y} {sound.z} volume {sound.volume}")
+            exact.push("hurt pitch {sound.pitch} seed {sound.seed}")
+        }
+    }
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var explodes = 0
+    for (id, body) in rig.clients[w].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+        let name = names[usize.wrap(id)].copy()
+        if name == "explode" {
+            explodes += 1
+        } else if name == "damage_event" {
+            var r = Reader.new(body.copy())
+            let e = ClientboundDamageEvent.read(mut r)!
+            let who = if e.entity_id == dr { String("dragon") } else { "entity {e.entity_id}" }
+            shape.push("damage_event to {who}, type {e.source_type}, from the crystal {e.source_direct == c + 1}, caused by the player {e.source_cause == near + 1}")
+        }
+    }
+    shape.push("explode {explodes}")
+    return (shape, exact)
+}
+
+// Crystals broken with the dragon the East owner holds: `c0`, the East owner's, in its turn, heard
+// at once; `c1`, broken by the West player, and `c2`, the one the dragon's healed by, broken by the
+// East player, both the West owner's, in its turn, heard in that order once no owner's turn runs,
+// so the dragon strafes the West player and takes 10, though it's healed by none by then; `c3`,
+// broken by nothing, nearest the West player, who's no enemy by the time the dragon hears, which
+// still strafes them, as it picked them as it broke; `c4`, broken by the West player, which takes
+// the dragon's last 10 health as it hears, so it's dying and the West player's credited; then
+// `c5`, heard after its dragon's killed, which is let be.
+fn queued(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
+    set_workers(threads)
+    var rig = made(v, rsa, "cal2625-queued-{threads}-{mode}", true, mode, -512, 512)
+    rig.console("scoreboard objectives add kills minecraft.killed:minecraft.ender_dragon")
+    dragon(mut rig, 512)
+    crystal(mut rig, 530, 6, "c0")
+    for (z, tag) in [(6, "c1"), (9, "c2"), (12, "c3"), (15, "c4"), (18, "c5")] {
+        crystal(mut rig, -530, z, tag)
+    }
+    rig.console("execute in minecraft:the_end run summon minecraft:cow -509.5 64 2.5 \{NoAI:1b,Tags:[\"w\"]\}")
+    rig.tick()
+    let dr = tagged(rig, "dr").id
+    let west = tagged(rig, "w").id
+    let (wp, ep) = (rig.clients[0].id, rig.clients[1].id)
+    var cs = List<i32>()
+    for tag in ["c0", "c1", "c2", "c3", "c4", "c5"] {
+        cs.push(tagged(rig, tag).id)
+    }
+    check(rig.server.entity_region(END, dr) != rig.server.entity_region(END, west), "{threads} {mode}: the dragon is the West owner's")
+    check(rig.server.entity_region(END, cs[0]) == rig.server.entity_region(END, dr), "{threads} {mode}: c0 isn't the East owner's")
+    for i in 1..cs.len() {
+        check(rig.server.entity_region(END, cs[i]) == rig.server.entity_region(END, west), "{threads} {mode}: c{i} isn't the West owner's")
+    }
+    // The East owner's own crystal is heard at once.
+    rig.server.heal_dragon_by(END, dr, some(cs[0]))
+    rig.server.crystal_gone_in_turn(END, cs[0], none, dr)
+    let local = state(rig, dr, ep)
+    check(local == "health {190.0f32}, phase 1, strafes near player", "{threads} {mode}: c0 in the East owner's turn: {local}")
+    rig.console("data merge entity @e[tag=dr,limit=1] \{DragonPhase:0,Health:200f\}")
+    rig.tick_n(20)
+    // Holding its pattern again, the East player still its strafe's target, as `setPhase` leaves it.
+    let reset = state(rig, dr, ep)
+    check(reset == "health {200.0f32}, phase 0, strafes near player", "{threads} {mode}: not reset: {reset}")
+    rig.server.heal_dragon_by(END, dr, some(cs[2]))
+    rig.server.crystal_gone_in_turn(END, cs[1], some(wp), west)
+    rig.server.crystal_gone_in_turn(END, cs[2], some(ep), west)
+    let waiting = state(rig, dr, wp)
+    check(waiting == "health {200.0f32}, phase 0, strafes {ep}", "{threads} {mode}: changed in the West owner's turn: {waiting}")
+    // Its owner's turn has it forget `c2` before it hears of it, which it still was healed by as it
+    // broke.
+    rig.server.heal_dragon_by(END, dr, none)
+    rig.tick()
+    let heard = state(rig, dr, wp)
+    check(heard == "health {190.0f32}, phase 1, strafes near player", "{threads} {mode}: c1 then c2: {heard}")
+    rig.console("data merge entity @e[tag=dr,limit=1] \{DragonPhase:0,Health:200f\}")
+    rig.tick_n(20)
+    rig.server.heal_dragon_by(END, dr, some(cs[3]))
+    rig.server.crystal_gone_in_turn(END, cs[3], none, west)
+    rig.console("gamemode creative West")
+    rig.tick()
+    rig.console("gamemode survival West")
+    let picked = state(rig, dr, wp)
+    check(picked == "health {190.0f32}, phase 1, strafes near player", "{threads} {mode}: c3 not blamed on the player nearest as it broke: {picked}")
+    // Past the time it's hurt, which takes no 10 twice.
+    rig.console("data merge entity @e[tag=dr,limit=1] \{DragonPhase:0,Health:10f\}")
+    rig.tick_n(20)
+    rig.server.heal_dragon_by(END, dr, some(cs[4]))
+    rig.server.crystal_gone_in_turn(END, cs[4], some(wp), west)
+    rig.tick()
+    let dying = state(rig, dr, wp)
+    let kills = answer(mut rig, "scoreboard players get West kills")
+    check(dying == "health {1.0f32}, phase 9, strafes near player" and kills.contains("has 1 "), "{threads} {mode}: c4 didn't kill the dragon: {dying}, {kills}")
+    rig.server.heal_dragon_by(END, dr, some(cs[5]))
+    rig.server.crystal_gone_in_turn(END, cs[5], none, west)
+    rig.console("kill @e[tag=dr]")
+    rig.tick()
+    check(rig.server.dragon_crystal_state(END, dr) == none, "{threads} {mode}: the dragon outlived its kill")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    for reverse in [false, true] {
+        let (whole, _) = blasted(v, rsa, 1usize, false, "skip", reverse)
+        var exacts = List<String>()
+        for threads in [1usize, 4usize] {
+            for mode in ["skip", "freeze_all"] {
+                let (split, exact) = blasted(v, rsa, threads, true, mode, reverse)
+                check(split == whole, "{threads} {mode} reverse={reverse} split:\n{split}\nvs single owner:\n{whole}")
+                exacts.push(exact)
+            }
+        }
+        for exact in exacts {
+            check(exact == exacts[0], "reverse={reverse} split runs differ:\n{exact}\nvs\n{exacts[0]}")
+        }
+    }
+    for threads in [1usize, 4usize] {
+        for mode in ["skip", "freeze_all"] {
+            queued(v, rsa, threads, mode)
+        }
+    }
+    set_workers(original)
+    println("ok")
+}

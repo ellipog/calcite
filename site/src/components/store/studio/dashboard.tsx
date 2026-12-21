@@ -7,10 +7,9 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { utc } from '@/lib/store/admin';
 import { STUDIO, studioPath } from '@/lib/store/config';
-import { directoryText } from '@/lib/store/safe';
-import { STATUSES, type ProjectStatus } from '@/lib/store/studio';
+import { labelOf, STATUSES, type ProjectStatus } from '@/lib/store/studio';
 import { useStore } from '../context';
-import { Icon } from '../icons';
+import { Gate, WorkHead } from '../workspace';
 import { Mark, StatusMark } from './parts';
 import { useStudio } from './shell';
 
@@ -18,52 +17,64 @@ export function Dashboard() {
 	const { d, intl, href } = useStore();
 	const s = d.studio;
 	const { projects, uploads } = useStudio();
-	const [filter, setFilter] = useState<ProjectStatus | 'all'>('all');
+	const [picked, setFilter] = useState<ProjectStatus | 'all'>('all');
 	const counts = Object.fromEntries(STATUSES.map((st) => [st, projects.filter((p) => p.status === st).length])) as Record<ProjectStatus, number>;
+	// A refresh can leave no project in the picked state.
+	const filter = picked !== 'all' && counts[picked] ? picked : 'all';
 	const shown = filter === 'all' ? projects : projects.filter((p) => p.status === filter);
 	const filters: [ProjectStatus | 'all', string, number][] = [
 		['all', s.all, projects.length],
 		...STATUSES.filter((st) => counts[st]).map((st): [ProjectStatus, string, number] => [st, s.statuses[st], counts[st]]),
 	];
+	const create = (
+		<Link className="action" href={href(`${STUDIO}/new`)}>
+			{s.newProject}
+		</Link>
+	);
+	if (uploads === null && !projects.length) return <WorkHead title={s.projects} />;
+	if (!projects.length) {
+		return (
+			<>
+				<WorkHead title={s.projects} />
+				<Gate as="h2" title={s.publishFirst}>
+					{create}
+				</Gate>
+			</>
+		);
+	}
 	return (
-		<section className="studio-projects">
-			<div className="section-head">
+		<>
+			<WorkHead title={s.projects}>{create}</WorkHead>
+			{filters.length > 2 && (
 				<div className="filter-row" role="group" aria-label={s.filter}>
 					{filters.map(([key, label, n]) => (
-						<button key={key} type="button" className="btn" aria-pressed={filter === key} onClick={() => setFilter(key)}>
-							{label} <small>{n}</small>
+						<button key={key} type="button" className="toggle" aria-pressed={filter === key} onClick={() => setFilter(key)}>
+							{label} <span className="n">{n}</span>
 						</button>
 					))}
 				</div>
-				<Link className="action" href={href(`${STUDIO}/new`)}>
-					{s.newProject} <Icon name="arrow" />
-				</Link>
-			</div>
-			{uploads === null && !projects.length ? null : !shown.length ? (
-				<p className="empty">{s.noProjects}</p>
-			) : (
-				<ul className="project-list">
-					{shown.map((p) => {
-						const latest = p.releases[0];
-						return (
-							<li key={p.id}>
-								<Link href={href(studioPath(p.id))}>
-									<Mark id={p.id} />
-									<span>
-										<b>{directoryText(p.name)}</b>
-										<small>
-											{p.port ? d.tabs.ports : d.tabs.plugins} · <code>{p.id}</code>
-										</small>
-									</span>
-									<span className="project-version">{p.live ? `v${p.live.version}` : latest ? `v${latest.version}` : ''}</span>
-									<StatusMark status={p.status} />
-									<small className="when">{utc(intl, p.touched)}</small>
-								</Link>
-							</li>
-						);
-					})}
-				</ul>
 			)}
-		</section>
+			<ul className="project-list">
+				{shown.map((p) => {
+					const version = (p.live ?? p.releases[0])?.version;
+					return (
+						<li key={p.id}>
+							<Link href={href(studioPath(p.id))}>
+								<Mark id={p.id} owned={p.releases.some((u) => u.state === 'approved')} />
+								<span className="what">
+									<b>{labelOf(p.id, projects)}</b>
+									<small>
+										{version && `v${version} `}
+										{p.port && d.tabs.ports}
+									</small>
+								</span>
+								<StatusMark status={p.status} />
+								<small className="when">{utc(intl, p.touched)}</small>
+							</Link>
+						</li>
+					);
+				})}
+			</ul>
+		</>
 	);
 }

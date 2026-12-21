@@ -9,10 +9,11 @@ import { useCallback, useSyncExternalStore } from 'react';
 import { countSave } from '@/lib/store/visits';
 
 const SAVED = 'calcite.store.saved';
-const DENSITY = 'calcite.store.density';
+// Named for the four grid sizes it once held; any of them but the list is the grid now.
+const LAYOUT = 'calcite.store.density';
 
-export const DENSITIES = ['list', 'large', 'normal', 'compact'] as const;
-export type Density = (typeof DENSITIES)[number];
+export const LAYOUTS = ['grid', 'list'] as const;
+export type Layout = (typeof LAYOUTS)[number];
 
 const memory = new Map<string, string>();
 // Keys whose last write did not reach storage: storage may still hold an older value for them.
@@ -48,7 +49,7 @@ export const browseUrl = (path: string): string | undefined => browse.get(path);
 function subscribe(listener: () => void) {
 	listeners.add(listener);
 	const onStorage = (e: StorageEvent) => {
-		if (e.key === SAVED || e.key === DENSITY) listener();
+		if (e.key === SAVED || e.key === LAYOUT) listener();
 	};
 	window.addEventListener('storage', onStorage);
 	return () => {
@@ -76,13 +77,10 @@ export function useSaved(): [ReadonlySet<string>, (id: string) => void] {
 	return [set, toggle];
 }
 
-const densityRaw = (): Density => {
-	const v = read(DENSITY);
-	return (DENSITIES as readonly string[]).includes(v ?? '') ? (v as Density) : 'normal';
-};
-const defaultDensity = (): Density => 'normal';
+const layoutNow = (): Layout => (read(LAYOUT) === 'list' ? 'list' : 'grid');
+const layoutFirst = (): Layout => 'grid';
 
-export function useDensity(): [Density, (d: Density) => void] {
-	const density = useSyncExternalStore(subscribe, densityRaw, defaultDensity);
-	return [density, useCallback((d: Density) => write(DENSITY, d), [])];
+export function useLayout(): [Layout, (layout: Layout) => void] {
+	const layout = useSyncExternalStore(subscribe, layoutNow, layoutFirst);
+	return [layout, useCallback((next: Layout) => write(LAYOUT, next), [])];
 }
