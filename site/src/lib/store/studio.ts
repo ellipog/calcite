@@ -313,6 +313,8 @@ export const emptyDraft = (): Draft => ({
 
 /** A plugin ID: 1 to 64 lowercase letters, digits, `_` and `-`, from a letter. */
 export const PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
+/** Plugin IDs reserved by the server or the store's routes under /plugins/<id>. */
+export const RESERVED_IDS = new Set(['minecraft', 'calcite', 'admin', 'creators', 'opengraph-image', 'plugins', 'ports', 'studio']);
 /** The longest text plugin.toml gives a listing, and the longest name and link. */
 export const TEXT_MAX = 256;
 export const NAME_MAX = 100;
@@ -374,7 +376,7 @@ const chars = (s: string) => [...s].length;
 export function draftProblems(d: Draft, categories: string[], taken: string[] = []): DraftProblem[] {
 	const out: DraftProblem[] = [];
 	if (!d.id) out.push({ field: 'id', kind: 'required' });
-	else if (!PLUGIN_ID.test(d.id)) out.push({ field: 'id', kind: 'format' });
+	else if (!PLUGIN_ID.test(d.id) || RESERVED_IDS.has(d.id)) out.push({ field: 'id', kind: 'format' });
 	else if (taken.includes(d.id)) out.push({ field: 'id', kind: 'taken' });
 	if (!d.name.trim()) out.push({ field: 'name', kind: 'required' });
 	else if (chars(d.name) > NAME_MAX) out.push({ field: 'name', kind: 'long', max: NAME_MAX });

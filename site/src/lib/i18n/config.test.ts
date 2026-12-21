@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { getRewrittenUrl, unstable_getResponseFromNextConfig } from 'next/experimental/testing/server';
+import { getRedirectUrl, getRewrittenUrl, unstable_getResponseFromNextConfig } from 'next/experimental/testing/server';
 import config from '../../../next.config';
 import { getClientDict } from './client';
 import { getServerDict } from './server';
@@ -27,12 +27,49 @@ test('the English fallback rewrite leaves all explicit locale prefixes intact', 
 		return getRewrittenUrl(response);
 	}
 	for (const locale of LOCALES) {
-		for (const suffix of ['', '/profile/abcd', '/store/plugins/red']) {
+		for (const suffix of ['', '/profile/abcd', '/plugins', '/plugins/red', '/plugins/ports/via']) {
 			const path = `/${locale}${suffix}`;
 			assert.equal(await rewrite(path), null, path);
 		}
 	}
 	assert.equal(await rewrite('/profile/abcd'), 'https://calcitemc.com/en/profile/abcd');
+	assert.equal(await rewrite('/plugins'), 'https://calcitemc.com/en/plugins');
+	assert.equal(await rewrite('/plugins/red'), 'https://calcitemc.com/en/plugins/red');
+});
+
+test('legacy /store URLs redirect permanently to /plugins while preserving subpaths and query strings', async () => {
+	const nextConfig = config('phase-production-build');
+	async function redirect(path: string) {
+		const response = await unstable_getResponseFromNextConfig({ url: `https://calcitemc.com${path}`, nextConfig });
+		return { status: response.status, to: getRedirectUrl(response) };
+	}
+	for (const [from, to] of [
+		['/store', 'https://calcitemc.com/plugins'],
+		['/store?q=ferry&tag=world', 'https://calcitemc.com/plugins?q=ferry&tag=world'],
+		['/store/plugins', 'https://calcitemc.com/plugins'],
+		['/store/plugins/red', 'https://calcitemc.com/plugins/red'],
+		['/store/ports', 'https://calcitemc.com/plugins/ports'],
+		['/store/ports/via', 'https://calcitemc.com/plugins/ports/via'],
+		['/store/creators/github/42', 'https://calcitemc.com/plugins/creators/github/42'],
+		['/store/studio/project?id=teacup&tab=media', 'https://calcitemc.com/plugins/studio/project?id=teacup&tab=media'],
+		['/store/admin/webhooks', 'https://calcitemc.com/plugins/admin/webhooks'],
+		['/en/store', 'https://calcitemc.com/plugins'],
+		['/en/store/plugins/red', 'https://calcitemc.com/plugins/red'],
+		['/en/store/studio', 'https://calcitemc.com/plugins/studio'],
+		['/ja/store', 'https://calcitemc.com/ja/plugins'],
+		['/ja/store/plugins', 'https://calcitemc.com/ja/plugins'],
+		['/ja/store/plugins/red?q=1', 'https://calcitemc.com/ja/plugins/red?q=1'],
+		['/nb/store/ports/via', 'https://calcitemc.com/nb/plugins/ports/via'],
+		['/plugins/plugins', 'https://calcitemc.com/plugins'],
+		['/plugins/plugins/red', 'https://calcitemc.com/plugins/red'],
+		['/ja/plugins/plugins', 'https://calcitemc.com/ja/plugins'],
+		['/ja/plugins/plugins/red', 'https://calcitemc.com/ja/plugins/red'],
+		['/en/plugins/plugins', 'https://calcitemc.com/plugins'],
+		['/en/plugins/plugins/red', 'https://calcitemc.com/plugins/red'],
+	] as const) {
+		assert.deepEqual(await redirect(from), { status: 308, to }, from);
+	}
+	assert.equal(getRedirectUrl(await unstable_getResponseFromNextConfig({ url: 'https://calcitemc.com/store-fixtures/x.png', nextConfig })), null);
 });
 
 test('Bokmål preserves the placeholders in every English string', () => {

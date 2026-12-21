@@ -354,6 +354,9 @@ test('a draft is checked as the directory checks its table', () => {
 		['id', 'name', 'category', 'summary', 'calcite'],
 	);
 	assert.deepEqual(draftProblems(draft({ id: '1teacup' }), cats), [{ field: 'id', kind: 'format' }]);
+	for (const id of ['minecraft', 'calcite', 'admin', 'creators', 'opengraph-image', 'plugins', 'ports', 'studio']) {
+		assert.deepEqual(draftProblems(draft({ id }), cats), [{ field: 'id', kind: 'format' }], id);
+	}
 	assert.deepEqual(draftProblems(draft(), cats, ['teacup']), [{ field: 'id', kind: 'taken' }]);
 	assert.deepEqual(draftProblems(draft({ summary: 'x'.repeat(257) }), cats), [{ field: 'summary', kind: 'long', max: 256 }]);
 	assert.deepEqual(draftProblems(draft({ summary: '字'.repeat(256) }), cats), [], 'characters, not bytes');
@@ -448,8 +451,8 @@ test('CSV cells are quoted and never formulas', () => {
 });
 
 test('a project page keeps its ID in the query', () => {
-	assert.equal(studioPath('tea cup'), '/store/studio/project?id=tea%20cup');
-	assert.equal(studioPath('teacup', 'media'), '/store/studio/project?id=teacup&tab=media');
+	assert.equal(studioPath('tea cup'), '/plugins/studio/project?id=tea%20cup');
+	assert.equal(studioPath('teacup', 'media'), '/plugins/studio/project?id=teacup&tab=media');
 });
 
 test('every dictionary has the creator pages in full', () => {

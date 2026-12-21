@@ -1,5 +1,5 @@
 // What the store's routes share: their metadata, and the browse and project pages built from the
-// directory's listings. The routes themselves are thin, internal-only files under app/[locale]/store.
+// directory's listings. The routes themselves are thin, internal-only files under app/[locale]/plugins.
 
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';

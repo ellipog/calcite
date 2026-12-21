@@ -31,16 +31,18 @@ test('the sitemap lists every Store page, and leaves the Store out while it is n
 	const projects = catalogueOf(NEWEST);
 	const pages = storePages(projects);
 	const paths = pages.map(([p]) => p);
-	assert.deepEqual(paths.slice(0, 2), ['/store', '/store/ports']);
-	for (const p of [...projects.plugins, ...projects.ports]) assert.ok(paths.includes(`/store/${p.tab}/${p.id}`), p.id);
-	assert.ok(paths.includes('/store/creators'));
-	assert.ok(paths.some((p) => /^\/store\/creators\/github\/[1-9][0-9]*$/.test(p)));
+	assert.deepEqual(paths.slice(0, 2), ['/plugins', '/plugins/ports']);
+	for (const p of projects.plugins) assert.ok(paths.includes(`/plugins/${p.id}`), p.id);
+	for (const p of projects.ports) assert.ok(paths.includes(`/plugins/ports/${p.id}`), p.id);
+	assert.ok(paths.includes('/plugins/creators'));
+	assert.ok(paths.some((p) => /^\/plugins\/creators\/github\/[1-9][0-9]*$/.test(p)));
 	assert.equal(new Set(paths).size, paths.length);
 	for (const [, at] of pages) if (at) assert.match(at, /^\d{4}-\d{2}-\d{2}$/);
-	assert.deepEqual(storePages({ plugins: [], ports: [] }), [['/store', undefined], ['/store/ports', undefined], ['/store/creators', undefined]]);
+	assert.deepEqual(storePages({ plugins: [], ports: [] }), [['/plugins', undefined], ['/plugins/ports', undefined], ['/plugins/creators', undefined]]);
 
 	const urls = (await sitemap()).map((e) => e.url);
-	assert.equal(urls.some((u) => u.includes('/store')), STORE_INDEXED);
+	assert.equal(urls.some((u) => /^https:\/\/calcitemc\.com(?:\/[a-z]{2})?\/plugins(?:\/|$)/.test(u)), STORE_INDEXED);
+	assert.ok(urls.includes('https://calcitemc.com/docs/plugins'));
 	assert.ok(urls.includes('https://calcitemc.com') && urls.includes('https://calcitemc.com/zh') && urls.includes('https://calcitemc.com/pt/download'));
 	for (const e of await sitemap()) assert.equal(Object.keys(e.alternates?.languages ?? {}).length, LOCALES.length, e.url);
 });
@@ -50,8 +52,8 @@ test('a plugin is a free SoftwareApplication at its canonical, localized address
 	const publisher = publisherOf({ ...RECORD, publisher: p.listing.publisher });
 	const ld = projectLd(getStoreDict('es'), 'es', p, publisher);
 	assert.equal(ld['@type'], 'SoftwareApplication');
-	assert.equal(ld['@id'], `https://calcitemc.com/store/plugins/${p.id}#software`);
-	assert.equal(ld.url, `https://calcitemc.com/es/store/plugins/${p.id}`);
+	assert.equal(ld['@id'], `https://calcitemc.com/plugins/${p.id}#software`);
+	assert.equal(ld.url, `https://calcitemc.com/es/plugins/${p.id}`);
 	assert.equal(ld.name, p.name);
 	assert.equal(ld.description, p.listing.directory.summary);
 	assert.equal(ld.inLanguage, 'es');
@@ -76,24 +78,24 @@ test("a creator's page is a ProfilePage about them, with their projects", () => 
 	const publisher = publisherOf(RECORD)!;
 	const ld = creatorLd(STORE_EN, 'ja', publisher, plugins.slice(0, 2));
 	assert.equal(ld['@type'], 'ProfilePage');
-	assert.equal(ld.url, 'https://calcitemc.com/ja/store/creators/github/4242');
+	assert.equal(ld.url, 'https://calcitemc.com/ja/plugins/creators/github/4242');
 	const who = ld.mainEntity as Record<string, unknown>;
 	assert.equal(who['@type'], 'Person');
 	assert.equal(who.name, 'Thimble Tram');
 	assert.equal(who.description, 'Ferries');
-	assert.deepEqual(ld.hasPart, plugins.slice(0, 2).map((p) => ({ '@id': `https://calcitemc.com/store/plugins/${p.id}#software` })));
+	assert.deepEqual(ld.hasPart, plugins.slice(0, 2).map((p) => ({ '@id': `https://calcitemc.com/plugins/${p.id}#software` })));
 	assert.equal(creatorLd(STORE_EN, 'en', publisher, []).hasPart, undefined);
 });
 
 test('a browse page lists its items in order', () => {
-	const ld = collectionLd('zh', 'Plugin store', '/store', [
-		['A', '/store/plugins/a'],
-		[undefined, '/store/creators/github/1'],
+	const ld = collectionLd('zh', 'Plugin store', '/plugins', [
+		['A', '/plugins/a'],
+		[undefined, '/plugins/creators/github/1'],
 	]);
-	assert.equal(ld.url, 'https://calcitemc.com/zh/store');
+	assert.equal(ld.url, 'https://calcitemc.com/zh/plugins');
 	assert.deepEqual((ld.mainEntity as Record<string, unknown>).itemListElement, [
-		{ '@type': 'ListItem', position: 1, url: 'https://calcitemc.com/zh/store/plugins/a', name: 'A' },
-		{ '@type': 'ListItem', position: 2, url: 'https://calcitemc.com/zh/store/creators/github/1' },
+		{ '@type': 'ListItem', position: 1, url: 'https://calcitemc.com/zh/plugins/a', name: 'A' },
+		{ '@type': 'ListItem', position: 2, url: 'https://calcitemc.com/zh/plugins/creators/github/1' },
 	]);
 });
 

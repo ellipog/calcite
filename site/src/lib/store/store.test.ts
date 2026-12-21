@@ -584,7 +584,7 @@ test('plugins, mod ports and creators have the same browse tabs without counts',
 		const html = render(tab === 'creators' ? createElement(CreatorList, { creators: [] }) :
 			createElement(Shop, { tab, projects: [], shelves: [], event: null }));
 		const nav = html.match(/<nav class="tabs"[^>]*>.*?<\/nav>/)?.[0] ?? '';
-		const active = tab === 'plugins' ? '/store' : `/store/${tab}`;
+		const active = tab === 'plugins' ? '/plugins' : `/plugins/${tab}`;
 		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="page")(?=[^>]*href="${active}")[^>]*>`));
 		assert.match(nav, />Plugins<\/a>.*>Mod Ports<\/a>.*>Creators<\/a>/);
 		assert.doesNotMatch(nav, /<small|target="_blank"/);
@@ -597,10 +597,10 @@ test('the Store account menu and Studio link to Admin only for an admin session'
 	for (const admin of [false, true]) {
 		const current = { account: { provider: 'github' as const, account_id: '4242' }, admin, form_token: '', expires: 0 };
 		const account = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StoreAccountActions, { current })));
-		const studio = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StudioNav, { current: '/store/studio', admin })));
-		assert.ok(account.includes('href="/store/studio"'));
+		const studio = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StudioNav, { current: '/plugins/studio', admin })));
+		assert.ok(account.includes('href="/plugins/studio"'));
 		assert.equal(account.includes('<details'), admin);
-		for (const html of [account, studio]) assert.equal(html.includes('href="/store/admin"'), admin);
+		for (const html of [account, studio]) assert.equal(html.includes('href="/plugins/admin"'), admin);
 	}
 });
 

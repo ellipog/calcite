@@ -7,16 +7,32 @@ import { Markdown, resolve } from '@/components/markdown';
 import { docHref, routes } from '@/lib/docs';
 import { DOCS_DIR, localePath, LOCALES } from '@/lib/i18n/config';
 import { docs, ROOT } from '@/lib/repo';
-import { PLUGIN_DOCS } from '@/lib/site';
+import { PLUGIN_DOCS, PLUGIN_STORE } from '@/lib/site';
+import { STORE_BASE } from '@/lib/store/config';
 import nextConfig from '../../next.config';
 
-test('old plugin overview URLs permanently redirect within their locale', async () => {
+test('old store URLs permanently redirect to /plugins within their locale, and /plugins is no longer redirected to docs', async () => {
+	assert.equal(PLUGIN_STORE, STORE_BASE);
+	assert.equal(STORE_BASE, '/plugins');
 	const redirects = await nextConfig('phase-production-build').redirects?.();
+	assert.equal(redirects?.find((r) => r.source === '/en/plugins'), undefined);
 	for (const locale of LOCALES) {
-		const source = localePath(locale, '/plugins');
-		assert.deepEqual(redirects?.find((r) => r.source === source), { source, destination: localePath(locale, PLUGIN_DOCS), permanent: true });
+		const pluginsBase = localePath(locale, '/plugins');
+		const storeBase = localePath(locale, '/store');
+		assert.equal(redirects?.find((r) => r.source === pluginsBase), undefined, pluginsBase);
+		assert.deepEqual(redirects?.find((r) => r.source === storeBase), { source: storeBase, destination: pluginsBase, permanent: true });
+		assert.deepEqual(redirects?.find((r) => r.source === `${storeBase}/plugins`), { source: `${storeBase}/plugins`, destination: pluginsBase, permanent: true });
+		assert.deepEqual(redirects?.find((r) => r.source === `${storeBase}/plugins/:path+`), { source: `${storeBase}/plugins/:path+`, destination: `${pluginsBase}/:path+`, permanent: true });
+		assert.deepEqual(redirects?.find((r) => r.source === `${storeBase}/:path+`), { source: `${storeBase}/:path+`, destination: `${pluginsBase}/:path+`, permanent: true });
+		assert.deepEqual(redirects?.find((r) => r.source === `${pluginsBase}/plugins`), { source: `${pluginsBase}/plugins`, destination: pluginsBase, permanent: true });
+		assert.deepEqual(redirects?.find((r) => r.source === `${pluginsBase}/plugins/:path+`), { source: `${pluginsBase}/plugins/:path+`, destination: `${pluginsBase}/:path+`, permanent: true });
 	}
-	assert.deepEqual(redirects?.find((r) => r.source === '/en/plugins'), { source: '/en/plugins', destination: PLUGIN_DOCS, permanent: true });
+	assert.deepEqual(redirects?.find((r) => r.source === '/en/store'), { source: '/en/store', destination: '/plugins', permanent: true });
+	assert.deepEqual(redirects?.find((r) => r.source === '/en/store/plugins'), { source: '/en/store/plugins', destination: '/plugins', permanent: true });
+	assert.deepEqual(redirects?.find((r) => r.source === '/en/store/plugins/:path+'), { source: '/en/store/plugins/:path+', destination: '/plugins/:path+', permanent: true });
+	assert.deepEqual(redirects?.find((r) => r.source === '/en/store/:path+'), { source: '/en/store/:path+', destination: '/plugins/:path+', permanent: true });
+	assert.deepEqual(redirects?.find((r) => r.source === '/en/plugins/plugins'), { source: '/en/plugins/plugins', destination: '/plugins', permanent: true });
+	assert.deepEqual(redirects?.find((r) => r.source === '/en/plugins/plugins/:path+'), { source: '/en/plugins/plugins/:path+', destination: '/plugins/:path+', permanent: true });
 });
 
 // Use the generated files, not the index table that drives discovery.
