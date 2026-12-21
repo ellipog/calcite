@@ -57,7 +57,7 @@ Calcites egne kommandoer kommer etter vanillas:
 | `pregen ...` | Genererer et område på forhånd ([Forhåndsgenerering av chunker](../pregen.md)) |
 | `calcite flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
 | `calcite dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
+| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
 
 ## Logger {#logs}
 
