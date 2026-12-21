@@ -27,7 +27,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | `source` | [`enum:PackSource`](types.md#packsource) | 用什么制作。 |
 | `data` | `bytes` | `file` 和 `folder` 为相对于 `plugins/<id>/files/` 的 UTF-8 路径，`zip` 为 zip 本身，`entries` 为复合标签。 |
 | `file_name` | `str` | 浏览器保存资源包时使用的名称，留空则为 `<name>.zip`。除 ASCII 字母、数字、空格和 `._-()+` 以外的字符会变成 `_`。 |
-| `callback` | `u32` | 完成时传给插件 `on_call` 的回调编号。此时 `async_result` 给出一个无名 NBT 复合标签：`ok`，然后是 `sha1`（String，小写十六进制）、`size`（Long）和 `path`（String，`/<sha1>.zip`），或者 `error`。 |
+| `callback` | `u32` | 完成时传给插件 `on_call` 的回调编号。此时 `async_result` 给出一个无名 NBT 复合标签：`ok` 和 `name`，然后是 `sha1`（String，小写十六进制）、`size`（Long）和 `path`（String，`/<sha1>.zip`），或者 `error`。 |
 
 结果： [`handle:async_op`](README.md#handles). 操作。完成之前可用 `async_cancel` 停止。
 

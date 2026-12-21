@@ -27,7 +27,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | `source` | [`enum:PackSource`](types.md#packsource) | A partir do que criá-lo. |
 | `data` | `bytes` | Para `file` e `folder`, o caminho em UTF-8 relativo a `plugins/<id>/files/`. Para `zip`, o zip. Para `entries`, o composto. |
 | `file_name` | `str` | O nome com que um navegador salva o pacote, ou vazio para `<name>.zip`. Caracteres que não sejam letras ASCII, dígitos, espaços e `._-()+` viram `_`. |
-| `callback` | `u32` | O número do callback que o `on_call` do plugin recebe ao terminar. `async_result` então dá um composto NBT sem nome: `ok` e depois `sha1` (String, hexadecimal em minúsculas), `size` (Long) e `path` (String, `/<sha1>.zip`), ou `error`. |
+| `callback` | `u32` | O número do callback que o `on_call` do plugin recebe ao terminar. `async_result` então dá um composto NBT sem nome: `ok` e `name`, e depois `sha1` (String, hexadecimal em minúsculas), `size` (Long) e `path` (String, `/<sha1>.zip`), ou `error`. |
 
 Resultado: [`handle:async_op`](README.md#handles). A operação. `async_cancel` a interrompe antes de terminar.
 
