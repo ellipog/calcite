@@ -1,11 +1,11 @@
 ---
 title: Laste inn på nytt
-description: Bytt til en ny versjon av en plugin mens serveren kjører, med /calcite plugin reload. Se hva som beholdes og når serveren avviser byttet.
+description: Bytt til en ny versjon av en plugin mens serveren kjører, med /plugin reload. Se hva som beholdes og når serveren avviser byttet.
 ---
 
 # Laste inn på nytt
 
-`/calcite plugin reload <id>` erstatter den kjørende versjonen av en plugin med versjonen som nå ligger i `plugins/`, mens spillerne er pålogget. `/calcite plugin reload <id> --cascade` laster deretter inn alle plugins som er avhengige av den, på nytt. Se [tjenester](#services). `/calcite plugin reload all` gjør det samme for alle plugins som kjører, i innlastingsrekkefølge. Servereiere (tillatelsesnivå 4) og konsollen kan kjøre kommandoen.
+`/plugin reload <id>` erstatter den kjørende versjonen av en plugin med versjonen som nå ligger i `plugins/`, mens spillerne er pålogget. `/plugin reload <id> --cascade` laster deretter inn alle plugins som er avhengige av den, på nytt. Se [tjenester](#services). `/plugin reload all` gjør det samme for alle plugins som kjører, i innlastingsrekkefølge. Servereiere (tillatelsesnivå 4) og konsollen kan kjøre kommandoen.
 
 ## Slik foregår det
 
@@ -49,7 +49,7 @@ En plugin som eksporterer [tjenester](services.md), kan lastes inn på nytt mens
 
 Hvis den nye versjonen utelater en tjeneste eller eksporterer en versjon som en av pluginene som kaller den, ikke godtar, vil handlet bli ugyldig og kallene gi `stale_handle`. Serveren avviser da byttet og oppgir hvilken plugin og tjeneste det gjelder. Unntaket er hvis pluginen som kaller tjenesten, skal lastes inn på nytt senere i samme operasjon, slik at den nye versjonen slår opp tjenesten på nytt i `on_load`. Unntaket gjelder ikke hvis denne pluginens nye versjon uansett blir avvist, for eksempel på grunn av endrede rettigheter.
 
-Med `--cascade` laster serveren etterpå inn alle kjørende plugins som angir pluginen i `[dependencies]` eller har slått opp en av tjenestene dens, og deretter alle som er avhengige av disse. Alt skjer i innlastingsrekkefølge. Hver plugin byttes ut for seg. For hver avhengig plugin kontrolleres `[dependencies]` i den nye versjonen, slik at en plugin og alle som trenger den, kan gå over til en ny hovedversjon sammen. Hvis den nye versjonen av en avhengig plugin ikke kan lastes inn, fortsetter den gamle å kjøre. Kall til en tjeneste som ikke lenger er kompatibel, gir da `stale_handle`. `/calcite plugin reload all` laster uansett inn alle plugins på nytt, så en plugin senere i innlastingsrekkefølgen som kaller tjenesten, hindrer ikke byttet.
+Med `--cascade` laster serveren etterpå inn alle kjørende plugins som angir pluginen i `[dependencies]` eller har slått opp en av tjenestene dens, og deretter alle som er avhengige av disse. Alt skjer i innlastingsrekkefølge. Hver plugin byttes ut for seg. For hver avhengig plugin kontrolleres `[dependencies]` i den nye versjonen, slik at en plugin og alle som trenger den, kan gå over til en ny hovedversjon sammen. Hvis den nye versjonen av en avhengig plugin ikke kan lastes inn, fortsetter den gamle å kjøre. Kall til en tjeneste som ikke lenger er kompatibel, gir da `stale_handle`. `/plugin reload all` laster uansett inn alle plugins på nytt, så en plugin senere i innlastingsrekkefølgen som kaller tjenesten, hindrer ikke byttet.
 
 Hvis en plugin har slått opp en tjeneste og innlastingen deretter mislykkes, gjenoppretter hosten pluginens gamle versjonskrav. Disse gjelder fortsatt neste gang leverandøren lastes inn på nytt.
 

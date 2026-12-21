@@ -109,7 +109,7 @@ Por defecto `calcite.properties` usa `language=auto`:
 - En el juego, cada jugador recibe los mensajes de Calcite en el idioma de su cliente de Minecraft (con respaldo en inglés para idiomas aún no traducidos).
 - Las terminales interactivas detectan la configuración regional del sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); las tuberías, los paneles de alojamiento y `logs/latest.log` conservan la compatibilidad con vanilla.
 - Configurar `language=es`, `zh`, `ja`, `pt`, `nb`, `sv` o `en` (o etiquetas como `es-ES`, `pt-BR`, `nb-NO` y `sv-SE`) fija el idioma del servidor.
-- Los operadores y la consola pueden cambiar de idioma en vivo con `/calcite language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Los operadores y la consola pueden cambiar de idioma en vivo con `/language [auto|en|zh|ja|es|pt|nb|sv]`.
 - Cualquier mensaje de reinicio o fallo personalizado en `calcite.properties` se respeta tal cual sin traducirse.
 
 ## Heartbeat {#heartbeat}

@@ -64,7 +64,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 関数は何も返さないか、`Text` を返します。`Text` は送信者に応答として表示されます。関数は `Text` で失敗でき、送信者にはそれが赤字で表示されます。関数内でホストの呼び出しが失敗し、`try` でそのまま返された場合は、ステータス名とともに「the server refused it」と表示されます。
 
-各コマンドは `/<plugin>:<name>` で使えます。バニラにその名前がなく、プラグイン ID 順で先のプラグインがその名前を取っていなければ、`/<name>` でも使えます。
+各コマンドは `/<plugin>:<name>` で使えます。バニラにも Calcite にもその名前がなく、プラグイン ID 順で先のプラグインがその名前を取っていなければ、`/<name>` でも使えます。
 
 ## 引数 {#arguments}
 

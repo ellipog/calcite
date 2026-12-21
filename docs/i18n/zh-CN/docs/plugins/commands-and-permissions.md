@@ -64,7 +64,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 函数不返回任何内容，或返回一个 `Text`，发送者会看到它作为回复。函数以 `Text` 失败时，发送者会看到红色的该文本。函数内部用 `try` 向上传递的宿主调用失败，会显示为“the server refused it”，并附上状态的名称。
 
-每条命令都可以用 `/<plugin>:<name>` 调用；除非原版已有该名称，或插件 ID 排序在前的插件已占用它，否则也可以用 `/<name>` 调用。
+每条命令都可以用 `/<plugin>:<name>` 调用；除非原版或 Calcite 已有该名称，或插件 ID 排序在前的插件已占用它，否则也可以用 `/<name>` 调用。
 
 ## 参数 {#arguments}
 

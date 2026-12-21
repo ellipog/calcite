@@ -44,6 +44,7 @@ Her skiller Calcite seg fra vanilla:
 - **`locate`** finner nærmeste struktur, biom eller interessepunkt hvor som helst, og i dimensjonen der det finnes, mens vanillas versjon stopper ved det første den kommer til ([locate structure](../../../../../rig/differences/locate-nearest.md), [locate biome](../../../../../rig/differences/locate-biome-nearest.md), [locate poi](../../../../../rig/differences/locate-poi-anywhere.md)). Et langt søk svarer når det er ferdig, uten å holde igjen ticken.
 - **`jfr`** gir samme feil som på en JVM uten Flight Recorder, siden Calcite ikke er en JVM ([jfr](../../../../../rig/differences/no-flight-recorder.md)). `perf` og `debug` tar opp det Calcite kan.
 - **`test`** kjører funksjonstester. Blokkbaserte tester består ikke, og merkes som tester Calcite ikke kjører ennå (CAL-376).
+- **`version`** avslutter med en linje om Calcite: hvilken utgivelse det er eller at det er en utviklerversjon, commiten og plattformen.
 
 Calcites egne kommandoer kommer etter vanillas:
 
@@ -52,12 +53,12 @@ Calcites egne kommandoer kommer etter vanillas:
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Kortform for `gamemode creative`, `survival`, `adventure` og `spectator` |
 | `tps` | TPS akkurat nå (5 s, 10 s, 1 min, 5 min og 15 min), MSPT over 10 s, CPU og RAM |
 | `mspt` | Persentiler for tick-tid (snitt, p50, p95, p99 og maks) over 10 s, 1 min og 5 min, pluss tick-fasene som tar mest tid |
-| `health` (eller `calcite health`) | Øyeblikksbilde av helsen til serveren: TPS, MSPT, CPU, RAM, antall per dimensjon, arbeidskøer og lag spikes |
-| `profile ...` (eller `calcite profile ...`) | Innebygd profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profilering](profiling.md)) |
+| `health` | Øyeblikksbilde av helsen til serveren: TPS, MSPT, CPU, RAM, antall per dimensjon, arbeidskøer og lag spikes |
+| `profile ...` | Innebygd profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profilering](profiling.md)) |
 | `pregen ...` | Genererer et område på forhånd ([Forhåndsgenerering av chunker](../pregen.md)) |
-| `calcite flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
-| `calcite dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
+| `flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
+| `dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
 
 ## Logger {#logs}
 

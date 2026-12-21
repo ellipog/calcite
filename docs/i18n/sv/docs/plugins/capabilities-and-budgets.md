@@ -85,7 +85,7 @@ Ett anrop kraschar när:
 
 Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, uppställd som vanillas kraschrapporter. Efter en panik, en trap eller ett anrop som stoppats över sin budget nekar en WebAssembly-plugins instans varje senare anrop, som kraschar, tills pluginen laddas om, men dess världsgenereringssteg får en ny instans. En native plugins nästa anrop körs som vanligt.
 
-Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/calcite plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig.
+Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig.
 
 ## Karantän {#quarantine}
 

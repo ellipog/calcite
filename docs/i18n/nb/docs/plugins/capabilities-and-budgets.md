@@ -85,7 +85,7 @@ Et kall gir feil i disse tilfellene.
 
 Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<id>.txt` med samme oppsett som krasjrapportene i vanilla. Etter panikk, en felle eller et kall som er stoppet fordi det gikk over budsjettet, avviser WebAssembly-instansen alle senere kall. De gir feil til pluginen lastes inn på nytt, men trinnene i verdensgenereringen får en ny instans. I en native plugin kjører neste kall som vanlig.
 
-Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/calcite plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig.
+Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig.
 
 ## Karantene {#quarantine}
 

@@ -109,7 +109,7 @@ Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、
 - 游戏内每位玩家会自动按其 Minecraft 客户端语言接收 Calcite 提示，暂未覆盖的语言回退至英语。
 - 交互式终端会自动识别系统语言环境变量（`LC_ALL`、`LC_MESSAGES`、`LANG`）；输出至管道、托管面板和 `logs/latest.log` 时继续保持原版格式兼容。
 - 显式设为 `language=zh`、`ja`、`es`、`pt`、`nb`、`sv` 或 `en`（也支持 `zh-CN`、`pt-BR`、`nb-NO`、`sv-SE` 等标准标签）即可固定服务端语言。
-- 管理员与控制台可通过 `/calcite language [auto|en|zh|ja|es|pt|nb|sv]` 实时查看或切换语言。
+- 管理员与控制台可通过 `/language [auto|en|zh|ja|es|pt|nb|sv]` 实时查看或切换语言。
 - 若在 `calcite.properties` 中自定义修改了重启或崩溃提示文案，服务端会原样保留自定义文本而不会覆盖。
 
 ## 心跳检测 {#heartbeat}

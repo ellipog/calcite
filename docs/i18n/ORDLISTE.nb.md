@@ -46,7 +46,7 @@ Vi unngår særskriving. Står et kodenavn, en forkortelse eller et tall i ordet
 | server språk | serverspråk |
 
 ### 5. Rør aldri plassholdere og kode
-Disse skal stå nøyaktig som i originalen: `{name}`, `{ms}`, kommandoer (`/pregen`, `/calcite language`), innstillingsnøkler (`hot-restart`, `eula=true`), filnavn, stier og flagg (`--no-backup`). Plassholderne kan flyttes dit de passer i den norske setningen.
+Disse skal stå nøyaktig som i originalen: `{name}`, `{ms}`, kommandoer (`/pregen`, `/language`), innstillingsnøkler (`hot-restart`, `eula=true`), filnavn, stier og flagg (`--no-backup`). Plassholderne kan flyttes dit de passer i den norske setningen.
 
 | Engelsk | ✓ |
 |---|---|

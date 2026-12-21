@@ -60,6 +60,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`management-server-tls.md`](management-server-tls.md) | platform | Management server TLS is TLS 1.3-only (P-256, RSA 2048-4096, Ed25519) and rejects certificate-only keystores at startup |
 | [`no-flight-recorder.md`](no-flight-recorder.md) | platform | `jfr` and `--jfrProfile` fail as on a JVM without the Flight Recorder |
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
+| [`own-version.md`](own-version.md) | identity | `/version` ends with a line for Calcite's build, after vanilla's lines |
 | [`pack-overlay-parent-dir.md`](pack-overlay-parent-dir.md) | exploit | Pack overlays reject `".."` as a directory name so folder packs cannot read outside their directory |
 | [`properties-on-windows.md`](properties-on-windows.md) | platform | server.properties ends its lines with `\n` on Windows, and its date names the zone by its offset there |
 | [`properties-range-percentage.md`](properties-range-percentage.md) | bug | A server.properties `entity-broadcast-range-percentage` that isn't a number is the default, instead of stopping the server |

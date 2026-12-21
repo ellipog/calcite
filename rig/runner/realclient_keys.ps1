@@ -1,6 +1,6 @@
 # Plays a real client a little, for realclient.calx: F3, a screenshot, a walk and a jump, another
 # screenshot, a chat message, and a last screenshot. With -Shot, only a screenshot with the debug
-# screen on. With -Fly, a flight instead: `/calcite flyspeed` typed in the chat, a double jump to
+# screen on. With -Fly, a flight instead: `/flyspeed` typed in the chat, a double jump to
 # fly, a climb, then forward for -Seconds; it says "flying" as it starts forward and "stopped" as
 # it lets go. Keys go only to the client's own window: before each, that window must be in front,
 # or this stops without sending another.
@@ -91,7 +91,7 @@ if ($Fly) {
     Start-Sleep -Milliseconds 1000
     Key 0x54 0x14 80          # T: chat
     Start-Sleep -Milliseconds 600
-    TypeText "/calcite flyspeed $Speed"
+    TypeText "/flyspeed $Speed"
     Start-Sleep -Milliseconds 200
     Key 0x0D 0x1C 80          # Enter: run it
     Start-Sleep -Milliseconds 1000

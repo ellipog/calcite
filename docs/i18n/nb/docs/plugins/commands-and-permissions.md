@@ -64,7 +64,7 @@ Sett `@command("name")` på en funksjon for å registrere den som `/name` når p
 
 Funksjonen returnerer ingenting eller en `Text` som avsenderen får som svar. Ved feil gir den en `Text` som avsenderen ser i rødt. Sender du en feil fra et host-kall videre med `try`, vises «the server refused it» sammen med navnet på statusen.
 
-Du kan alltid bruke `/<plugin>:<name>`. Den korte formen `/<name>` virker også hvis navnet er ledig i vanilla og ingen plugin med en ID som kommer tidligere i sorteringsrekkefølgen, har tatt det.
+Du kan alltid bruke `/<plugin>:<name>`. Den korte formen `/<name>` virker også hvis navnet er ledig i vanilla og Calcite og ingen plugin med en ID som kommer tidligere i sorteringsrekkefølgen, har tatt det.
 
 ## Argumenter {#arguments}
 

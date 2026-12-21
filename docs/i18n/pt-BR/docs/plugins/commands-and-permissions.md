@@ -64,7 +64,7 @@ O plugin solicita a capacidade `commands` em `plugin.toml`, que é concedida med
 
 A função não retorna nada ou retorna um `Text`, que quem enviou o comando vê como resposta. Ela falha com um `Text`, que quem enviou vê em vermelho. Uma chamada ao host que falha dentro dela, repassada com `try`, aparece como "the server refused it" com o nome do status.
 
-Cada comando pode ser chamado como `/<plugin>:<name>`, e como `/<name>` a menos que o vanilla tenha esse nome ou um plugin anterior na ordem de ID de plugin o tenha pegado.
+Cada comando pode ser chamado como `/<plugin>:<name>`, e como `/<name>` a menos que o vanilla ou o Calcite tenha esse nome ou um plugin anterior na ordem de ID de plugin o tenha pegado.
 
 ## Argumentos {#arguments}
 
