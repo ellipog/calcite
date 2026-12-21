@@ -1005,6 +1005,9 @@ pub struct TerrainEdits {
 /// owns, so a copy of it holds each section once, and a block set in a shared section gives the
 /// chunk its own copy of that section alone (D331).
 pub struct Chunk {
+    // Sections with non-air blocks. Taller chunks check sections above bit 63 directly.
+    non_empty_mask: u64 = 0u64
+    bottom_section: i64
     bottom: i32
     pub terrain_edits: Shared<TerrainEdits>? = none
     pub skip_vanilla_mobs: bool = false
@@ -1274,12 +1277,16 @@ impl Chunk {
         }
         var place = List<u8>()
         var kept = List<Shared<Section>?>()
+        var non_empty_mask = 0u64
         var tick_mask = 0u64
         var sbiome = -1
         var sbiome_ok = true
         for i in 0..sections.len() {
             place.push(u8.wrap(i))
             kept.push(none)
+            if i < 64usize and not sections[i].only_air() {
+                non_empty_mask |= 1u64 << u64(i)
+            }
             if i < 64usize and (sections[i].ticking() > 0 or sections[i].ticking_fluids() > 0) {
                 tick_mask |= 1u64 << u64(i)
             }
@@ -1298,7 +1305,7 @@ impl Chunk {
                 }
             }
         }
-        return Chunk { bottom: min_y, place: place, mine: sections, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask, single_biome_cached: sbiome }
+        return Chunk { bottom: min_y, bottom_section: i64(min_y >> 4), non_empty_mask: non_empty_mask, place: place, mine: sections, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask, single_biome_cached: sbiome }
     }
 
     /// A chunk constructed from owned sections (`some`) and canonical shared all-air single-biome
@@ -1350,12 +1357,16 @@ impl Chunk {
             let lazy = k == WORLD_SURFACE_WG or k == OCEAN_FLOOR_WG
             heightmaps.push(BitStorage.new(if lazy { 0 } else { bits }, 256))
         }
+        var non_empty_mask = 0u64
         var tick_mask = 0u64
         var sbiome = -1
         var sbiome_ok = true
         for i in 0..place.len() {
             let p = place[i]
             if p != SHARED {
+                if i < 64usize and not mine[usize(p)].only_air() {
+                    non_empty_mask |= 1u64 << u64(i)
+                }
                 if i < 64usize and (mine[usize(p)].ticking() > 0 or mine[usize(p)].ticking_fluids() > 0) {
                     tick_mask |= 1u64 << u64(i)
                 }
@@ -1376,6 +1387,9 @@ impl Chunk {
             } else {
                 match kept[i] {
                     some(s) => {
+                        if i < 64usize and not s.value.only_air() {
+                            non_empty_mask |= 1u64 << u64(i)
+                        }
                         if i < 64usize and (s.value.ticking() > 0 or s.value.ticking_fluids() > 0) {
                             tick_mask |= 1u64 << u64(i)
                         }
@@ -1401,7 +1415,7 @@ impl Chunk {
                 }
             }
         }
-        return Chunk { bottom: min_y, place: place, mine: mine, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask, single_biome_cached: sbiome }
+        return Chunk { bottom: min_y, bottom_section: i64(min_y >> 4), non_empty_mask: non_empty_mask, place: place, mine: mine, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask, single_biome_cached: sbiome }
     }
 
     /// Shares every section the chunk owns, so its copies, and theirs, hold each section once
@@ -1683,7 +1697,7 @@ impl Chunk {
 
     /// Shallow copy of this chunk (ref-bumping all shared sections and heightmaps) with `packed` cleared.
     pub fn without_packed(self) -> Chunk {
-        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), uniform_heights: self.uniform_heights, held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask, single_biome_cached: self.single_biome_cached }
+        return Chunk { bottom: self.bottom, bottom_section: self.bottom_section, non_empty_mask: self.non_empty_mask, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), uniform_heights: self.uniform_heights, held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask, single_biome_cached: self.single_biome_cached }
     }
 
     pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
@@ -1924,6 +1938,9 @@ impl Chunk {
     /// the copy `section` makes.
     @track_caller
     pub fn section_only_air(self, index: usize) -> bool {
+        if index < 64usize and index < self.place.len() {
+            return (self.non_empty_mask & (1u64 << u64(index))) == 0
+        }
         let p = self.place[index]
         if p != SHARED {
             return self.mine[usize(p)].only_air()
@@ -2172,28 +2189,11 @@ impl Chunk {
     /// The state at `x`, `y`, `z`, as `LevelChunk.getBlockState`: air outside the chunk, and in
     /// a section of only air, where cave and void air read as air too.
     pub fn block(self, x: i32, y: i32, z: i32) -> u32 {
-        let i = (y >> 4) - (self.bottom >> 4)
-        if i < 0 or usize.wrap(i) >= self.place.len() {
+        let i = i64(y >> 4) - self.bottom_section
+        if i < 0 or usize.wrap(i) >= self.place.len() or self.section_only_air(usize.wrap(i)) {
             return AIR_STATE
         }
-        let section = usize.wrap(i)
-        let p = self.place[section]
-        if p != SHARED {
-            let o = usize(p)
-            if self.mine[o].only_air() {
-                return AIR_STATE
-            }
-            return self.mine[o].block(x, y & 15, z)
-        }
-        match self.kept[section] {
-            some(s) => {
-                if not s.value.only_air() {
-                    return s.value.block(x, y & 15, z)
-                }
-            },
-            none => panic("section {section} is neither a chunk's own nor shared"),
-        }
-        return AIR_STATE
+        return self.section_block(usize.wrap(i), x, y & 15, z)
     }
 
     /// Sets the state at `x`, `y`, `z`, and the heightmaps a chunk in the world keeps, as
@@ -2218,6 +2218,11 @@ impl Chunk {
         self.changed = true
         if i < 64usize {
             let bit = 1u64 << u64(i)
+            if self.mine[o].only_air() {
+                self.non_empty_mask &= ~bit
+            } else {
+                self.non_empty_mask |= bit
+            }
             if self.mine[o].ticking() > 0 or self.mine[o].ticking_fluids() > 0 {
                 self.tick_mask |= bit
             } else {
@@ -2485,9 +2490,13 @@ impl Chunk {
     pub fn recount(mut self, table: BlockStates) {
         self.changed = true
         var mask = 0u64
+        self.non_empty_mask = 0u64
         for i in 0..self.place.len() {
             let o = self.owned(i)
             self.mine[o].recount(table)
+            if i < 64usize and not self.mine[o].only_air() {
+                self.non_empty_mask |= 1u64 << u64(i)
+            }
             if i < 64usize and (self.mine[o].ticking() > 0 or self.mine[o].ticking_fluids() > 0) {
                 mask |= 1u64 << u64(i)
             }
