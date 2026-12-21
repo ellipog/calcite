@@ -54,7 +54,7 @@ Registra una receta durante la carga. Usa el prefijo `minecraft:` con `crafting_
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global, solo durante la carga | `registries` | `custom_registries` | independiente de la versión del protocolo |
+| 233 | 1.6 | global, solo durante la carga | `registries` | `custom_registries` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);

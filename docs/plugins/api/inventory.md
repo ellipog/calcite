@@ -188,7 +188,7 @@ Stage a new title on a tracked virtual chest edit. Title and slots apply togethe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.6 | region | `virtual` | `virtual` | version-resilient |
+| 231 | 1.6 | region | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Read this plugin's last committed grant number for the sender of a region comman
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 236 | 1.6 | region | `world_write` | `core` | version-resilient |
+| 237 | 1.6 | region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Stage one all-or-nothing addition to the sender's 36 hotbar and inventory slots.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | version-resilient |
+| 238 | 1.6 | region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);

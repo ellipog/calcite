@@ -54,7 +54,7 @@ Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global, load phase only | `registries` | `custom_registries` | version-resilient |
+| 233 | 1.6 | global, load phase only | `registries` | `custom_registries` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);

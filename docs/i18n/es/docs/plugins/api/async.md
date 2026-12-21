@@ -150,7 +150,7 @@ Escucha fuera del tick. El primer resultado correcto confirma la apertura. Las l
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | global | `udp_listen` | `async_io` | independiente de la versión del protocolo |
+| 232 | 1.6 | global | `udp_listen` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

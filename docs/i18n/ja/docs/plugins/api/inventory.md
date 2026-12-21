@@ -188,7 +188,7 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.6 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 231 | 1.6 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory,
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 236 | 1.6 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 237 | 1.6 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 238 | 1.6 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);

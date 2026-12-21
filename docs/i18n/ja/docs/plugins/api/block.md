@@ -278,7 +278,7 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 239 | 1.6 | region | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);

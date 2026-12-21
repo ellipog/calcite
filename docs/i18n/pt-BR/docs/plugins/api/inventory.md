@@ -188,7 +188,7 @@ Define um novo título ao editar um baú virtual rastreado. O título e os espa�
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.6 | region | `virtual` | `virtual` | independente da versão do protocolo |
+| 231 | 1.6 | region | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Lê o último número de entrega confirmado para este plugin e o remetente de um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 236 | 1.6 | region | `world_write` | `core` | independente da versão do protocolo |
+| 237 | 1.6 | region | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Prepara uma entrega integral nos 36 espaços da barra rápida e do inventário d
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | independente da versão do protocolo |
+| 238 | 1.6 | region | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);

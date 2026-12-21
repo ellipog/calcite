@@ -503,7 +503,7 @@ Identifies the channel of the current custom payload. The numeric target and pay
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | net | `modded_clients` | `modded_clients` | version-resilient |
+| 240 | 1.6 | net | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

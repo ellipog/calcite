@@ -828,7 +828,7 @@ Reads the visible textures property of an online player at the last snapshot. Qu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 233 | 1.6 | global, region | none | `core` | version-resilient |
+| 234 | 1.6 | global, region | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ Queues a temporary texture layer for this plugin. New layers go first. Updates k
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 234 | 1.6 | global, region | `virtual` | `virtual` | version-resilient |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
@@ -865,7 +865,7 @@ Removes only this plugin's texture layer. Layers also expire on disconnect, unlo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 235 | 1.6 | global, region | `virtual` | `virtual` | version-resilient |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);

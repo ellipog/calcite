@@ -243,6 +243,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"block_break_check"` | 是 | `player`、`record` |
 | `"block_break_committed"` | 否 | `player`、`record` |
 | `"item_pickup_committed"` | 否 | `player`、`record` |
+| `"world_restore_result"` | 否 | `request`、`world`、`record` |
 | `"item_consumed"` | 是 | `player`、`item` |
 | `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action` |
 | `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`、`slot`、`button`、`action`、`carried`、`inventory` |
@@ -266,6 +267,8 @@ API 1.4 新增三个带操作记录的事件。请申请 `events` 和 `action_au
 * 每条记录包含 `schema`（Int 1）、当前会话的 `op`（Long）、`actor`（UUID 字符串）、`name`、`world`（维度 ID）、`tick` 和 `time`（Unix 毫秒）。只有已确认的操作才带有 `sequence`，它是会话内方块移除与拾取共用的序号。跳过或过大的通知可能造成缺号。仅凭序号无法证明历史完整。
 * 方块破坏记录与普通检查共用 `op`、`origin` 和 `secondary`，包含 `pos`（三个整数）、`before`（方块状态）和可选的 `before_entity`。检查先于战利品生成。`"block_break_committed"` 以 `after` 和可选的 `after_entity` 描述移除时的状态。`spills` 将容器的 `slot` 与生成物品的 `uuid` 和 `stack` 关联。`complete` 只针对生成时已追踪的容器内容，不包括方块自身的掉落物、相邻方块或之后发生的合并。
 * 只有物品栏中物品数量增加时才触发 `"item_pickup_committed"`。字段包括 `uuid`、原物品堆 `stack`、实际拾取数量 `gained`、地上剩余数量 `remaining` 和变化的槽位 `slots`。每项都包含玩家菜单中的 `slot`、可选的 `before` 和 `after`。创造模式下，即使物品栏没有增加物品，掉落物也可能消失。
+
+API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。它只在发起调用的插件的全局实例中触发，带有该调用的 `request` 编号、`world` 句柄和 NBT 复合标签 `record`。订阅它需要 `action_audit`。[恢复更改](worlds-and-blocks.md#restoring-changes)介绍了计划和记录。
 
 要在移除前保护方块，请使用 `"player_break_check"`。它也适用于插件请求的破坏。最初的敲击可能已经触发了方块效果。处理器可以查询、记录日志或取消。后续处理器不能撤销已有的否决。
 
@@ -337,7 +340,7 @@ API 1.4 新增三个带操作记录的事件。请申请 `events` 和 `action_au
 | `"brew"` | 是 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`results`*、`ticks` |
 | `"block_physics"` | 是 | `world`、`pos`、`state`、`source` |
 | `"redstone_change"` | 否 | `world`、`pos`、`old_power`、`new_power`* |
-| `"piston_move"` | 是 | `world`、`pos`、`extending`、`blocks` |
+| `"piston_move"` | 是 | `world`、`pos`、`extending`、`blocks`、`destroyed`、`affected` |
 | `"weather_change"` | 是 | `world`、`raining`*、`thundering`* |
 
 `"brew_start"` 在酿造台消耗燃料开始新一批酿造时触发一次。`ticks` 的初始值考虑了燃料速度。设置 1 到 32767 的整数可同时更新酿造时间和进度条。载入已保存的进度后会继续酿造，无需重新开始。在 `"brew"` 触发前，酿造台会再次检查配方。
@@ -370,7 +373,7 @@ API 1.4 新增三个带操作记录的事件。请申请 `events` 和 `action_au
 
 `/weather` 修改共享天气，事件中的世界为主世界。取消后命令失败，不发送成功消息，且 `execute store success` 存储 `0`。如果处理器将定时晴天改为降雨或雷暴，新天气沿用请求的持续时间。
 
-`"piston_move"` 事件在活塞伸出或收回前于活塞所在区域触发。`blocks` 列出活塞将要推动或拉动的方块的原始位置，不包括会被破坏的方块。取消事件会阻止活塞移动。
+`"piston_move"` 事件在活塞伸出或收回前于活塞所在区域触发。`blocks` 列出活塞将要推动或拉动的方块的原始位置，不包括会被破坏的方块。API 1.5 新增 `destroyed`，即这次移动会破坏的方块，以及 `affected`，即这次移动会改变的每个位置：活塞本身、活塞头、每个被移动方块的起点和终点，以及每个被破坏的方块，每个位置只列一次。粘性活塞收回时，如果前方第二格的方块仍在沿同一方向被推出（不论是被它还是被其他活塞推动），`affected` 还包含该位置，即该方块停下的位置。如果活塞要拉动的东西在事件和移动之间发生变化，使移动会改变 `affected` 未列出的位置，则只有活塞头缩回。移动之后由方块更新改变的方块（例如失去支撑的火把）不会列出。保护插件检查 `affected`，这样领地外的活塞就无法把方块推进领地。取消事件会阻止活塞移动。
 
 ### 服务器 {#server}
 
@@ -403,6 +406,6 @@ API 1.4 新增三个带操作记录的事件。请申请 `events` 和 `action_au
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_use_item"`、`"player_teleport"`、`"player_transfer"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
 
 `"container_open"` 在战利品表生成物品后、菜单打开前触发。`inventory` 句柄仅在当前处理函数中有效，可用 `inventory_size` 和 `inventory_get` 读取。对于方块容器、末影箱和带物品栏的载具，如果玩家不是旁观者，非观察型处理函数也可以使用 `inventory_set`。后续处理函数可以看到暂存的写入，但只有菜单成功打开时才会应用这些写入。取消会重新同步玩家的物品栏，但不会撤销战利品生成。

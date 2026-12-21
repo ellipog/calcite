@@ -278,7 +278,7 @@ Refleja una caja de estados de bloque y luego la gira. Las posiciones y los esta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 239 | 1.6 | region | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);

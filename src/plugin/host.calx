@@ -22,7 +22,7 @@ import world.implicit_components.{op_only}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
@@ -62,6 +62,7 @@ import protocol.wire.{Reader as WireReader}
 import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
+import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.chunk.{Chunk}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
@@ -1154,6 +1155,8 @@ pub struct Effects {
     pub blocks: List<BlockWrite> = List<BlockWrite>()
     pub terrain_requests: List<TerrainRequest> = []
     pub mines: List<MineRequest> = []
+    /// The restores the call queued, in call order (CAL-2537).
+    pub restores: List<RestoreRequest> = []
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -1517,6 +1520,9 @@ pub struct Bindings {
     pub pending_views: Set<i64> = Set<i64>()
     // Only the plugin owning this top-level call can spend its queue budget.
     pub mining: (String, usize)? = none
+    // How many more restores the plugin owning this top-level call may queue, none where it may
+    // queue none (CAL-2537).
+    pub restoring: (String, usize)? = none
     pub secondary_break: bool = false
     pub bans: BanFrame? = none
     pub world_borders: Shared<Map<u64, WorldBorderState>>? = none
@@ -1812,6 +1818,7 @@ impl Bindings {
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
     last_mine_request: i64 = 0
+    last_restore_request: i64 = 0
     id: String = String()
     bindings: Bindings? = none
     storage: (u64, StorageFiles)? = none
@@ -3784,6 +3791,24 @@ fn clipboard_facts(b: Bindings) -> Facts? {
     return levels.state_facts(dim)
 }
 
+// The state `text` names as `block_state_resolve` reads it, all of it, none where it doesn't read
+// (CAL-2537).
+fn state_of(codec: StateCodec, text: String) -> u32? {
+    var r = Reader.new(text)
+    if r.can_read() and r.peek() == '#' { return none }
+    let ok(parsed) = parse_for_block(mut r, codec, false) else return none
+    if r.can_read() { return none }
+    return some(parsed.state)
+}
+
+// A restore plan's stack as `ItemStack.CODEC` writes it back, none where it doesn't read whole or
+// wouldn't fit in a dropped item (CAL-2537).
+fn plan_stack(codecs: ItemCodecs, stack: Tag) -> Tag? {
+    let normal = codecs.stack(stack, false) else return none
+    if not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
+    return some(normal)
+}
+
 fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if b.subject != none { return STATUS_WRONG_PHASE }
     if b.blocks == none and b.levels == none { return STATUS_UNSUPPORTED }
@@ -5245,6 +5270,64 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    // A region call's plan to put blocks, dropped items and player slots back (CAL-2537), read and
+    // checked here, kept until the call returns and queued then if it succeeded. Its blocks must
+    // be ones the call could set. The network compares the plan with the world as the next tick
+    // starts and tells only this plugin how it went.
+    fn world_restore(mut self, ctx: CtxToken, world: AbiHandle, plan: List<u8>, out: mut i64) -> i32 {
+        if self.has_capability(ctx, CAP_ACTION_AUDIT) == 0 { return STATUS_MISSING_CAPABILITY }
+        if plan.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let fields = match generation_nbt(plan.copy()) {
+            ok(v) => v,
+            err(status) => return status,
+        }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        var st = unsafe { state_at(self.state) }
+        let (states, _) = st.value.block_states(ctx)
+        unsafe { _ = st.into_ptr() }
+        let parsed = match read_plan(fields, |text: String| state_of(states, text), |stack: Tag| plan_stack(codecs.value, stack)) {
+            ok(p) => p,
+            err(status) => return status,
+        }
+        if creates_items(parsed) { return STATUS_CONFLICT }
+        var s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_UNSUPPORTED
+        }
+        var status = STATUS_OK
+        if b.mob != none or b.subject != none { status = STATUS_WRONG_PHASE }
+        else if let worlds = b.worlds {
+            if world_slot(worlds.value, world) == none { status = STATUS_STALE_HANDLE }
+            else if b.region == 0 or world.raw != b.region_world { status = STATUS_OUT_OF_REGION }
+        } else { status = STATUS_WRONG_PHASE }
+        for block in parsed.blocks {
+            if status != STATUS_OK { break }
+            let at = BlockBox { min_x: block.pos.x, min_y: block.pos.y, min_z: block.pos.z, max_x: block.pos.x, max_y: block.pos.y, max_z: block.pos.z }
+            // A chunk that isn't full now may be by the time it runs, which then finds it or not.
+            let found = write_status(b, world, at, [block.expect, block.state])
+            if found != STATUS_NOT_FOUND { status = found }
+        }
+        // Only the plugin whose top-level call this is spends its queue.
+        var left = 0usize
+        if let (owner, room) = b.restoring {
+            if owner == s.value.id and not b.lent and not b.serving { left = room }
+            else if status == STATUS_OK { status = STATUS_WRONG_PHASE }
+        } else if status == STATUS_OK { status = STATUS_WRONG_PHASE }
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        var e = s.value.changes()
+        if e.value.restores.len() >= left or s.value.last_restore_request == 9223372036854775807 or not s.value.reserve(plan.len() + 64) {
+            return leave(s, e, STATUS_BUDGET_EXCEEDED)
+        }
+        s.value.last_restore_request += 1
+        out = s.value.last_restore_request
+        e.value.restores.push(RestoreRequest { world: world.raw, request: out, plan: parsed })
+        return leave(s, e, STATUS_OK)
+    }
+
     // Region calls read blocks in their own region, from the level as it is while the call runs:
     // a `mob_ai` call its mob's, another its world's (CAL-1832, CAL-2200). Not what the call set,
     // which waits until it returns. A chunk that isn't full reads as `not_found`.
@@ -6057,7 +6140,8 @@ impl HostV1 for CoreHost {
         if event == EVENT_PLAYER_BREAK_CHECK and priority < PRIORITY_OBSERVE and self.has_capability(ctx, CAP_PROTECT_MINING) == 0 {
             return STATUS_MISSING_CAPABILITY
         }
-        if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED {
+        if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED or
+            event == EVENT_WORLD_RESTORE_RESULT {
             // Observers also receive the full record.
             if self.has_capability(ctx, CAP_ACTION_AUDIT) == 0 { return STATUS_MISSING_CAPABILITY }
         }

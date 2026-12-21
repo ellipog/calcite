@@ -188,7 +188,7 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.6 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 231 | 1.6 | region | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory,
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 236 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
+| 237 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
+| 238 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);

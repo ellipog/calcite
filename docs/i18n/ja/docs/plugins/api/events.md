@@ -576,6 +576,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | ピストン。 |
 | `extending` | `bool` | いいえ | ピストンが伸びるかどうか。 |
 | `blocks` | `list:block_pos` | いいえ | ピストンが動かすブロック。 |
+| `destroyed` | `list:block_pos` | いいえ | ピストンが壊すブロック。1.5 以降。 |
+| `affected` | `list:block_pos` | いいえ | この移動で変化するすべての位置。各位置は一度だけ含まれ、ピストン、ピストンヘッド、動かすブロックの元の位置と移動先、壊れるブロック、粘着ピストンが縮むときにまだ動いているブロックを止める位置が入ります。1.5 以降。 |
 
 ## weather_change
 
@@ -963,13 +965,27 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `record` | `nbt` | いいえ | 変更できない操作記録。各フィールドについてはイベントガイドを参照してください。 |
 
+## world_restore_result
+
+`world_restore` の結果。要求元のプラグインが有効な場合に限り、そのプラグインだけに届きます。`action_audit` が必要です。競合した場合は何も変更されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | いいえ | 要求番号。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `record` | `nbt` | いいえ | 結果、プランの `key`、競合の一覧。各フィールドについてはワールドとブロックのガイドを参照してください。 |
+
 ## brew
 
 醸造が成立する最後のティックで、材料を消費する前に発火します。キャンセルすると材料と瓶を残して醸造を一時停止します。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 65 | 1.6 | region | はい | `core` |
+| 66 | 1.6 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -987,7 +1003,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 66 | 1.6 | region | いいえ | `core` |
+| 67 | 1.6 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1004,7 +1020,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 67 | 1.6 | region | はい | `core` |
+| 68 | 1.6 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1021,7 +1037,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 68 | 1.6 | region | いいえ | `core` |
+| 69 | 1.6 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1041,7 +1057,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 69 | 1.6 | region | いいえ | `core` |
+| 70 | 1.6 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |

@@ -150,7 +150,7 @@ Listens off the tick. The first success confirms the bind. Later callbacks carry
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | global | `udp_listen` | `async_io` | version-resilient |
+| 232 | 1.6 | global | `udp_listen` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

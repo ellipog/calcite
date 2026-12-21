@@ -278,7 +278,7 @@ Speilvender et område med blokktilstander og roterer det deretter. Posisjoner o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+| 239 | 1.6 | region | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);

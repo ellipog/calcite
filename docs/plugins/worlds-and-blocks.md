@@ -87,6 +87,58 @@ The `tick_end` handlers form a separate step after the worlds and connections ha
 
 So neither the call nor the handlers after it in the same step read its writes: `block_get` right after `block_set` gives the old state. The host can't show a write before it's set, because what `setBlock` leaves can differ from the state asked for. Sand set in the air falls, a torch with nothing under it pops, and a block's `onPlace` can change it. Setting blocks only after the call succeeds also means a call that fails partway leaves the world as it was.
 
+## Restoring changes {#restoring-changes}
+
+API 1.5 adds `world_restore(world, plan)`, which undoes a group of related changes, such as a broken chest, the items it spilled and what players picked up of them. It changes them only if the blocks, items and slots still hold what the plan expects. Otherwise it reports a conflict and changes nothing.
+
+The call needs `world_write` and `action_audit`, which the operator grants in `plugins/capabilities.toml`, and a `"world_restore_result"` handler, the only place the outcome arrives. Make it from a region call, such as a command or a task. The handlers of the [action record events](events.md#blocks-items-and-inventories) can't make it, so store their records with `data_write` and build the plan from them later.
+
+The plan is an NBT compound:
+
+| Key | Holds |
+| --- | --- |
+| `key` | An optional Long, given back in the result. |
+| `flags` | Optional `BlockUpdate` flags for the blocks, an Int. They must include `BLOCK_UPDATE_SUPPRESS_DROPS` and `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`, so a container the plan replaces spills nothing. The default adds `BLOCK_UPDATE_NEIGHBORS \| BLOCK_UPDATE_CLIENTS`. |
+| `blocks` | The blocks to set. Each has `pos` (three integers), `expect` (the state that must be there, as a break record's `after` writes it), `state` (the state to set, as its `before` writes it), an optional `expect_entity` (the block entity that must be there, none for none) and an optional `entity` (the new block entity's data, in place of what it had, so a container holds only the `Items` it gives; a vault keeps its `server_data` where this has none). Without `entity`, the block entity is as setting the block leaves it. |
+| `items` | Dropped items to take back. Each has `uuid` (the item entity's UUID string, as `spills` and pickup records give it), `expect` (the stack it must hold, count included) and an optional `take` (how many, 1 to the stack's count; the default is all of them). |
+| `slots` | Player slots to set. Each has `player` (a UUID string), `slot` (a menu slot from 9 to 45, numbered as pickup records number them), an optional `expect` (the stack that must be there; leave it out for an empty slot) and an optional `set` (the stack to put there; leave it out to empty it). |
+
+A plan names at most 4,096 entries, and none twice. The host checks the plan as the call is made:
+
+* `bad_argument` for an empty or malformed plan, a state that doesn't parse, a stack that isn't one, a `take` out of range, a slot whose `set` is its `expect`, or `flags` without `BLOCK_UPDATE_SUPPRESS_DROPS` and `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`. Also for an `entity` whose `Items` aren't each a stack with a `Slot` of its own and a count of 1 or more, or that would fill itself: one with a `LootTable` or an `ejecting_loot_table`, or a `container` or `container_loot` component, with or without `minecraft:`.
+* `conflict` for a plan that would leave more of some item than it finds. For each kind of item (its ID and components), what the plan's `entity` tags hold above their `expect_entity`, plus what its `set` stacks hold above their `expect`, may not pass what its `items` take. An `entity` holds the stacks in its `Items`, `Book`, `RecordItem` and `item`, and a vault's in its `server_data.items_to_eject`; a block without one counts for nothing, and so does an `expect_entity`'s `server_data` where the `entity` has none, as the vault keeps it. The blocks themselves don't count, nor what they're made of, such as a decorated pot's `sherds`, nor items inside other items, such as a shulker box's contents. So take back a broken container's own drop as well as its contents. The check keeps an undo from copying items; it doesn't limit what `world_write` can make otherwise.
+* `out_of_region` for a block outside the calling region, and `wrong_phase` and `stale_handle` where `block_set` would give them. Items can be anywhere in the world, and slots can belong to any online player. A plugin without a `"world_restore_result"` subscription, or a call that can't make one, also gets `wrong_phase`.
+* `budget_exceeded` for a plan of more than 4,096 entries or 1 MiB, or with 256 restores waiting already.
+
+The plan runs as the next tick starts, at most 16 a tick in the order they were made, and at most 256 wait across all plugins, counting those due this tick and results not yet delivered. Then the server compares every entry with the world:
+
+* A block conflicts if its chunk isn't fully loaded (`unloaded`), if its state or block entity isn't what the plan expects (`changed`), or if it has an `entity` and its `state` has no block entity to take it (`no_block_entity`).
+* An item conflicts if no dropped item with its UUID is in that world (`missing`), or if its stack isn't `expect` (`changed`). An item that merged into another, went into a hopper or despawned is missing.
+* A slot conflicts if its player isn't online (`offline`), or if the slot doesn't hold `expect` (`changed`).
+
+If anything conflicts, the server changes nothing. Otherwise it takes the items, sets the slots, then sets the blocks in order, each with its `entity`. Only once all are set, and where the flags have `BLOCK_UPDATE_NEIGHBORS`, are their neighbours told, in the same order, so one block's going can't break another the plan sets, such as a piston's base after its head. Shape updates still run as each block is set, so where a plan removes a block and what stands on it, list what stands on it first. In both cases each of the plugin's `"world_restore_result"` handlers gets a `record` once, a tick later for a handler the plugin's budget had no time left for, with:
+
+| Key | Holds |
+| --- | --- |
+| `schema` | Int 1. |
+| `key` | The plan's `key`, if it had one. |
+| `tick`, `time` | The server tick and the Unix time in milliseconds. |
+| `world` | The dimension ID. Left out if the world was unloaded. |
+| `outcome` | `"applied"` or `"conflict"`. |
+| `conflicts` | One compound per conflict: `kind` (`"block"`, `"item"`, `"slot"` or `"world"`), `index` (its place in the plan's list), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"` or `"no_block_entity"`) and, for `changed`, `found`: the state as text, or the block entity, stack or slot found, an empty compound for none. Empty when applied. |
+| `op` | When applied, the session-local action number, from the same counter as the records' `op`. |
+| `failed` | When applied, one compound per entry that didn't take, with `kind`, `index` and `reason` `"failed"`: an item whose count couldn't be set, or a block that wasn't its `state` once all were set, such as TNT lit as it's placed, or whose `entity` didn't load or lost a stack it gave, such as one in a slot the container doesn't have. Left out when every entry took. |
+| `trimmed` | Byte 1 when the record would pass the 1 MiB event limit, so each conflict's `found` is left out. |
+
+```calx
+@on("world_restore_result")
+pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.Compound(record) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.String(outcome) = record["outcome"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "restore {outcome}")
+}
+```
+
 ## Chunks
 
 | Call | Does | Fails with |

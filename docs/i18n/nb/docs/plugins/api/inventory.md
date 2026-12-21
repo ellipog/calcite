@@ -188,7 +188,7 @@ Angi en ny tittel ved redigering av en sporet virtuell kiste. Tittelen og plasse
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.6 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 231 | 1.6 | region | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Les det siste bekreftede tildelingsnummeret for dette programtillegget og spille
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 236 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
+| 237 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Klargjør én samlet tildeling til avsenderens 36 plasser i hurtiglinjen og inve
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
+| 238 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);

@@ -828,7 +828,7 @@ Lee la propiedad de texturas visible de un jugador conectado en la última insta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 233 | 1.6 | global, region | ninguna | `core` | independiente de la versión del protocolo |
+| 234 | 1.6 | global, region | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ Solicita una capa de textura temporal para este complemento. Las capas nuevas va
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 234 | 1.6 | global, region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
@@ -865,7 +865,7 @@ Quita solo la capa de textura de este complemento. Las capas también caducan al
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 235 | 1.6 | global, region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);

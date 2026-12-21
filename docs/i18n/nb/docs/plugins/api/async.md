@@ -150,7 +150,7 @@ Lytter utenfor tikket. Første vellykkede svar bekrefter at porten er åpnet. Se
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | global | `udp_listen` | `async_io` | versjonsuavhengig |
+| 232 | 1.6 | global | `udp_listen` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

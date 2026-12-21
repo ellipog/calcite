@@ -54,7 +54,7 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global, 仅加载阶段 | `registries` | `custom_registries` | 不绑定协议版本 |
+| 233 | 1.6 | global, 仅加载阶段 | `registries` | `custom_registries` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);

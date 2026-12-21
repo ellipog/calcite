@@ -278,7 +278,7 @@ Espelha uma caixa de estados de bloco e depois a gira. As posições e os estado
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | nenhuma | `core` | independente da versão do protocolo |
+| 239 | 1.6 | region | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);

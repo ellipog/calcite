@@ -828,7 +828,7 @@ Lê a propriedade de texturas visível de um jogador conectado no último instan
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 233 | 1.6 | global, region | nenhuma | `core` | independente da versão do protocolo |
+| 234 | 1.6 | global, region | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ Enfileira uma camada de textura temporária para este plugin. Novas camadas têm
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 234 | 1.6 | global, region | `virtual` | `virtual` | independente da versão do protocolo |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
@@ -865,7 +865,7 @@ Remove apenas a camada de textura deste plugin. As camadas também expiram ao de
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 235 | 1.6 | global, region | `virtual` | `virtual` | independente da versão do protocolo |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);

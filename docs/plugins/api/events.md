@@ -576,6 +576,8 @@ A piston is about to extend or retract.
 | `pos` | `block_pos` | no | The piston. |
 | `extending` | `bool` | no | Whether it extends. |
 | `blocks` | `list:block_pos` | no | The blocks it moves. |
+| `destroyed` | `list:block_pos` | no | The blocks it breaks. Since 1.5. |
+| `affected` | `list:block_pos` | no | Every position the move would change, once each: the piston, its head, the moved blocks' old and new positions, the broken blocks and where a sticky piston's retraction stops a block still moving. Since 1.5. |
 
 ## weather_change
 
@@ -963,13 +965,27 @@ After a dropped item changes a player's inventory, including a partial pickup. R
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `record` | `nbt` | no | The immutable action record. See the events guide for its fields. |
 
+## world_restore_result
+
+The result of `world_restore`, delivered only to the requesting plugin while it remains enabled. Requires `action_audit`. A conflict changes nothing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The request number. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `record` | `nbt` | no | The outcome, the plan's `key` and any conflicts. See the worlds and blocks guide for its fields. |
+
 ## brew
 
 On the last tick of a valid brew, before consuming the ingredient. Cancelling keeps the inputs and pauses the batch.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 65 | 1.6 | region | yes | `core` |
+| 66 | 1.6 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -987,7 +1003,7 @@ After the brewing stand spends one fuel charge to start a new batch. A saved coo
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 66 | 1.6 | region | no | `core` |
+| 67 | 1.6 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1004,7 +1020,7 @@ Before a player uses a held stack outside a targeted block or entity interaction
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 67 | 1.6 | region | yes | `core` |
+| 68 | 1.6 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1021,7 +1037,7 @@ One batch of a player craft, reported in order after the entire click commits. A
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 68 | 1.6 | region | no | `core` |
+| 69 | 1.6 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1041,7 +1057,7 @@ An effect left a connected player's active list. Delivered in removal order at t
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 69 | 1.6 | region | no | `core` |
+| 70 | 1.6 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

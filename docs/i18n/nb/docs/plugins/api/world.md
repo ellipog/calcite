@@ -415,3 +415,22 @@ int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int3
 | `z` | `i32` | Blokkens Z-koordinat innenfor verdensgrensene. |
 
 Returnerer 0 når kallet lykkes.
+
+## world_restore
+
+Setter i kø en betinget gjenoppretting av relaterte blokker, gjenstander på bakken og spillerplasser. Krever også `action_audit` og et abonnement på `world_restore_result`. Når neste tick starter, sammenligner serveren hver blokk, gjenstand og plass planen forventer med verdenen, og endrer så alt eller ingenting. Returnerer `conflict` for en plan som ville etterlate mer av en gjenstand enn den finner, `bad_argument` for en ugyldig plan eller flagg som ville latt en beholder miste innholdet, `out_of_region` for en blokk utenfor regionen til kallet, `budget_exceeded` over 4 096 oppføringer eller 1 MiB i ett kall eller med 256 gjenopprettinger som venter, og `wrong_phase` der `block_set` ville gjort det.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.5 | region | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen til regionen som kaller. |
+| `plan` | `bytes` | Planen som en NBT-compound. Se veiledningen for verdener og blokker. |
+
+Resultat: `i64`. Et forespørselsnummer som gjelder for denne pluginen. Bare `world_restore_result` forteller om noe ble endret.

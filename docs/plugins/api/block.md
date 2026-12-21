@@ -278,7 +278,7 @@ Mirror a box of block states, then turn it. Positions and states follow vanilla 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | none | `core` | version-resilient |
+| 239 | 1.6 | region | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);

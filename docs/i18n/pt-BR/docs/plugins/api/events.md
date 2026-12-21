@@ -576,6 +576,8 @@ Um pistão vai se estender ou retrair.
 | `pos` | `block_pos` | não | O pistão. |
 | `extending` | `bool` | não | Se o pistão se estende. |
 | `blocks` | `list:block_pos` | não | Os blocos que o pistão move. |
+| `destroyed` | `list:block_pos` | não | Os blocos que ele quebra. Desde a 1.5. |
+| `affected` | `list:block_pos` | não | Cada posição que o movimento alteraria, uma única vez: o pistão, a cabeça, as posições de origem e destino dos blocos movidos, os blocos quebrados e onde a retração de um pistão grudento para um bloco que ainda se move. Desde a 1.5. |
 
 ## weather_change
 
@@ -963,13 +965,27 @@ Após a coleta de um item do chão alterar o inventário do jogador, mesmo em co
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `record` | `nbt` | não | Registro imutável da ação. Veja os campos no guia de eventos. |
 
+## world_restore_result
+
+O resultado de `world_restore`. Apenas o plugin que fez a solicitação o recebe, desde que continue ativo. Requer `action_audit`. Um conflito não altera nada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número da solicitação. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `record` | `nbt` | não | O resultado, a `key` do plano e os conflitos, se houver. Veja os campos no guia de mundos e blocos. |
+
 ## brew
 
 No último tick de uma preparação válida, antes de consumir o ingrediente. Cancelar preserva os itens e pausa o preparo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 65 | 1.6 | region | sim | `core` |
+| 66 | 1.6 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -987,7 +1003,7 @@ Depois que o suporte gasta uma carga de combustível para iniciar um novo prepar
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 66 | 1.6 | region | não | `core` |
+| 67 | 1.6 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1004,7 +1020,7 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 67 | 1.6 | region | sim | `core` |
+| 68 | 1.6 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1021,7 +1037,7 @@ Um lote de fabricação, na ordem de conclusão, após a confirmação do clique
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 68 | 1.6 | region | não | `core` |
+| 69 | 1.6 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1041,7 +1057,7 @@ Um efeito saiu da lista ativa de um jogador conectado. A notificação chega em 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 69 | 1.6 | region | não | `core` |
+| 70 | 1.6 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

@@ -576,6 +576,8 @@ Un pistón va a extenderse o retraerse.
 | `pos` | `block_pos` | no | El pistón. |
 | `extending` | `bool` | no | Si el pistón se extiende. |
 | `blocks` | `list:block_pos` | no | Los bloques que mueve el pistón. |
+| `destroyed` | `list:block_pos` | no | Los bloques que rompe. Desde 1.5. |
+| `affected` | `list:block_pos` | no | Cada posición que cambiaría el movimiento, una sola vez: el pistón, su cabeza, las posiciones de origen y destino de los bloques movidos, los bloques rotos y dónde la retracción de un pistón pegajoso detiene un bloque que aún se mueve. Desde 1.5. |
 
 ## weather_change
 
@@ -963,13 +965,27 @@ Cuando la recogida de un objeto del suelo cambia el inventario del jugador, aunq
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `record` | `nbt` | no | Registro inmutable de la acción. La guía de eventos describe sus campos. |
 
+## world_restore_result
+
+El resultado de `world_restore`. Solo lo recibe el plugin que lo solicitó si sigue activo. Requiere `action_audit`. Un conflicto no cambia nada.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número de solicitud. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `record` | `nbt` | no | El resultado, la `key` del plan y los conflictos, si los hay. La guía de mundos y bloques describe sus campos. |
+
 ## brew
 
 En el último tick de una preparación válida, antes de consumir el ingrediente. Cancelar conserva los objetos y pausa la preparación.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 65 | 1.6 | region | sí | `core` |
+| 66 | 1.6 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -987,7 +1003,7 @@ Cuando el soporte gasta una carga de combustible para comenzar una preparación.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 66 | 1.6 | region | no | `core` |
+| 67 | 1.6 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1004,7 +1020,7 @@ Antes de usar un objeto sin dirigir la acción a un bloque o entidad. El cliente
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 67 | 1.6 | region | sí | `core` |
+| 68 | 1.6 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1021,7 +1037,7 @@ Una tanda de fabricación, en orden tras confirmarse todo el clic. Un clic recha
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 68 | 1.6 | region | no | `core` |
+| 69 | 1.6 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1041,7 +1057,7 @@ Se ha quitado un efecto de la lista activa de un jugador conectado. El aviso se 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 69 | 1.6 | region | no | `core` |
+| 70 | 1.6 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

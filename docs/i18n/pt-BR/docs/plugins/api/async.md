@@ -150,7 +150,7 @@ Escuta fora do tick. O primeiro sucesso confirma a abertura da porta. Os próxim
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | global | `udp_listen` | `async_io` | independente da versão do protocolo |
+| 232 | 1.6 | global | `udp_listen` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

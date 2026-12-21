@@ -54,7 +54,7 @@ Registra uma receita durante o carregamento. Use o prefixo `minecraft:` com `cra
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global, somente durante o carregamento | `registries` | `custom_registries` | independente da versão do protocolo |
+| 233 | 1.6 | global, somente durante o carregamento | `registries` | `custom_registries` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);

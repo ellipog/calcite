@@ -503,7 +503,7 @@ Identifica o canal da carga útil personalizada atual. O destino numérico e os 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+| 240 | 1.6 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

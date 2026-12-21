@@ -54,7 +54,7 @@ Registrer en oppskrift ved lasting. Bruk prefikset `minecraft:` med `crafting_sh
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global, bare i innlastingsfasen | `registries` | `custom_registries` | versjonsuavhengig |
+| 233 | 1.6 | global, bare i innlastingsfasen | `registries` | `custom_registries` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);

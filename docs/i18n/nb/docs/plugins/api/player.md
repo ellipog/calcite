@@ -828,7 +828,7 @@ Leser den synlige teksturegenskapen til en tilkoblet spiller fra det siste øyeb
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 233 | 1.6 | global, region | ingen | `core` | versjonsuavhengig |
+| 234 | 1.6 | global, region | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ Legger et midlertidig teksturlag for dette programtillegget i kø. Nye lag komme
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 234 | 1.6 | global, region | `virtual` | `virtual` | versjonsuavhengig |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
@@ -865,7 +865,7 @@ Fjerner bare teksturlaget til dette programtillegget. Lag utløper også ved fra
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 235 | 1.6 | global, region | `virtual` | `virtual` | versjonsuavhengig |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);

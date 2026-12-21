@@ -415,3 +415,22 @@ int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int3
 | `z` | `i32` | ワールドの範囲内のブロック Z 座標。 |
 
 成功時は 0 を返します。
+
+## world_restore
+
+関連するブロック、ドロップアイテム、プレイヤーのスロットの条件付き復元をキューに入れます。`action_audit` と `world_restore_result` の購読も必要です。次のティックの開始時に、サーバーはプランが期待するすべてのブロック、アイテム、スロットをワールドと照合し、すべてを変更するか、何も変更しません。見つかった量より多くのアイテムを残すプランには `conflict`、形式が不正なプランやコンテナの中身がこぼれるフラグには `bad_argument`、呼び出し元のリージョン外のブロックには `out_of_region`、1 回の呼び出しで 4,096 件または 1 MiB を超える場合や、すでに 256 個の復元が待機している場合は `budget_exceeded` を返します。`block_set` が `wrong_phase` を返す場面では、同じく `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.5 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 呼び出し元リージョンのワールド。 |
+| `plan` | `bytes` | NBT コンパウンドで表したプラン。ワールドとブロックのガイドを参照してください。 |
+
+結果: `i64`. プラグイン内の要求番号。何かが変更されたかどうかは `world_restore_result` でのみ確認できます。

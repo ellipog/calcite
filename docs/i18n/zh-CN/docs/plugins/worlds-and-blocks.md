@@ -87,6 +87,58 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 因此，调用本身和同一步骤中在它之后运行的处理函数都读不到它的写入：紧接在 `block_set` 之后的 `block_get` 返回旧状态。宿主无法在写入设置之前展示它，因为 `setBlock` 留下的结果可能与请求的状态不同。在空中设置的沙子会落下，下方没有东西的火把会掉落，方块的 `onPlace` 也可能改变它。只在调用成功之后才设置方块，也意味着中途失败的调用会让世界保持原样。
 
+## 恢复更改 {#restoring-changes}
+
+API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改，例如被破坏的箱子、它散落的物品以及玩家从中捡起的物品。只有当方块、物品和槽位仍然是计划所预期的内容时，它才会更改它们。否则它会报告冲突，什么都不更改。
+
+该调用需要 `world_write` 和 `action_audit`（由运营者在 `plugins/capabilities.toml` 中授予），还需要一个 `"world_restore_result"` 处理函数，结果只会送到那里。请从区域调用中发起它，例如命令或任务。[操作记录事件](events.md#blocks-items-and-inventories)的处理函数无法发起它，因此请用 `data_write` 保存它们的记录，之后再据此构建计划。
+
+计划是一个 NBT 复合标签：
+
+| 键 | 内容 |
+| --- | --- |
+| `key` | 可选的 Long，会在结果中返回。 |
+| `flags` | 可选的方块 `BlockUpdate` 标志，为 Int。必须包含 `BLOCK_UPDATE_SUPPRESS_DROPS` 和 `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`，因此计划替换的容器不会散落任何东西。默认值另加 `BLOCK_UPDATE_NEIGHBORS \| BLOCK_UPDATE_CLIENTS`。 |
+| `blocks` | 要设置的方块。每项包含 `pos`（三个整数）、`expect`（那里必须存在的状态，写法与破坏记录的 `after` 相同）、`state`（要设置的状态，写法与其 `before` 相同）、可选的 `expect_entity`（那里必须存在的方块实体，省略表示没有方块实体）和可选的 `entity`（新方块实体的数据，取代它原有的数据，因此容器只装有它给出的 `Items`；它没有 `server_data` 时，`minecraft:vault` 保留自己的 `server_data`）。没有 `entity` 时，方块实体保持设置方块后的样子。 |
+| `items` | 要收回的掉落物。每项包含 `uuid`（物品实体的 UUID 字符串，与 `spills` 和拾取记录给出的相同）、`expect`（它必须持有的物品堆，包括数量）和可选的 `take`（收回多少，从 1 到该物品堆的数量；默认全部收回）。 |
+| `slots` | 要设置的玩家槽位。每项包含 `player`（UUID 字符串）、`slot`（9 到 45 的菜单槽位，编号方式与拾取记录相同）、可选的 `expect`（那里必须存在的物品堆；槽位为空时省略）和可选的 `set`（要放入的物品堆；省略则清空槽位）。 |
+
+一个计划最多包含 4,096 项，且同一项不能出现两次。宿主在调用时检查计划：
+
+* 计划为空或格式错误、状态无法解析、物品堆无效、`take` 超出范围、槽位的 `set` 与其 `expect` 相同，或 `flags` 不含 `BLOCK_UPDATE_SUPPRESS_DROPS` 和 `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` 时返回 `bad_argument`。`entity` 的 `Items` 不全是各有独立 `Slot` 且数量至少为 1 的物品堆，或 `entity` 会自行填充（带有 `LootTable` 或 `ejecting_loot_table`，或带有 `container` 或 `container_loot` 组件，不论是否带 `minecraft:`）时，也返回 `bad_argument`。
+* 计划会使某种物品比找到的更多时返回 `conflict`。对每种物品（按其 ID 和组件区分），计划的 `entity` 标签超出 `expect_entity` 的数量，加上 `set` 物品堆超出 `expect` 的数量，不能超过 `items` 收回的数量。`entity` 所含的物品堆是其 `Items`、`Book`、`RecordItem` 和 `item` 中的物品堆，以及 `minecraft:vault` 的 `server_data.items_to_eject` 中的物品堆；没有 `entity` 的方块不计入；`entity` 没有 `server_data` 时，`expect_entity` 的 `server_data` 也不计入，因为 `minecraft:vault` 会保留它。方块本身不计入，构成方块的东西（例如饰纹陶罐的 `sherds`）也不计入，物品内部的物品（例如潜影盒的内容物）也不计入。因此，除了容器的内容物，也要收回被破坏容器自身的掉落物。这项检查防止撤销复制物品，并不限制 `world_write` 在其他情况下能创建的东西。
+* 方块在调用区域之外时返回 `out_of_region`。在 `block_set` 会返回 `wrong_phase` 和 `stale_handle` 的情况下，也返回这些状态。物品可以在世界中的任何位置，槽位可以属于任何在线玩家。插件没有订阅 `"world_restore_result"`，或调用不能发起恢复时，也返回 `wrong_phase`。
+* 计划超过 4,096 项或 1 MiB，或已有 256 个恢复在等待时，返回 `budget_exceeded`。
+
+计划在下一个游戏刻开始时运行，每个游戏刻最多 16 个，按发起顺序执行，所有插件合计最多 256 个等待，本游戏刻要运行的计划和尚未送达的结果也计入。然后服务器将每一项与世界进行比较：
+
+* 方块所在区块未完全加载（`unloaded`），其状态或方块实体不是计划所预期的（`changed`），或者它带有 `entity` 但其 `state` 没有可接收数据的方块实体（`no_block_entity`）时，该方块冲突。
+* 该世界中没有该 UUID 的掉落物（`missing`），或其物品堆不是 `expect`（`changed`）时，该物品冲突。已合并到其他物品中、进入漏斗或已消失的物品视为缺失。
+* 玩家不在线（`offline`），或槽位中不是 `expect`（`changed`）时，该槽位冲突。
+
+如果有冲突，服务器什么都不更改。否则它会收回物品、设置槽位，然后按顺序设置方块，每个方块都带上其 `entity`。所有方块都设置完毕后，若 `flags` 含 `BLOCK_UPDATE_NEIGHBORS`，才按同样的顺序通知它们的相邻方块，因此一个方块的消失不会破坏计划要设置的另一个方块，例如活塞头之后的活塞底座。形状更新仍在每个方块设置时进行，因此计划同时移除一个方块和立在它上面的东西时，应先列出上面的东西。无论哪种情况，插件的每个 `"world_restore_result"` 处理函数都会收到一次 `record`（插件的预算已没有剩余时间的处理函数晚一个游戏刻收到），包含：
+
+| 键 | 内容 |
+| --- | --- |
+| `schema` | Int 1。 |
+| `key` | 计划的 `key`（如果有）。 |
+| `tick`、`time` | 服务器游戏刻和以毫秒为单位的 Unix 时间。 |
+| `world` | 维度 ID。世界已卸载时省略。 |
+| `outcome` | `"applied"` 或 `"conflict"`。 |
+| `conflicts` | 每个冲突一个复合标签：`kind`（`"block"`、`"item"`、`"slot"` 或 `"world"`）、`index`（它在计划列表中的位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"` 或 `"no_block_entity"`），对于 `changed` 还有 `found`：以文本表示的状态，或找到的方块实体、物品堆或槽位，没有时为空复合标签。成功应用时为空。 |
+| `op` | 成功应用时为会话内的操作编号，与记录的 `op` 来自同一个计数器。 |
+| `failed` | 成功应用时，每个未生效的条目一个复合标签，包含 `kind`、`index` 和值为 `"failed"` 的 `reason`：无法设置数量的物品，或所有方块设置完毕时不是其 `state` 的方块（例如放置时就被点燃的 TNT），或 `entity` 未能载入、或丢失了它给出的物品堆（例如放在容器没有的槽位中）的方块。所有条目都生效时省略。 |
+| `trimmed` | 记录会超过 1 MiB 的事件上限时为 Byte 1，此时每个冲突的 `found` 都被省略。 |
+
+```calx
+@on("world_restore_result")
+pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.Compound(record) = e.fields["record"] else fail AbiError { code: -1 }
+    let Tag.String(outcome) = record["outcome"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "restore {outcome}")
+}
+```
+
 ## 区块 {#chunks}
 
 | 调用 | 作用 | 失败情况 |
