@@ -3711,6 +3711,77 @@ impl WaveAudit {
     }
 }
 
+// Where natural spawning's time went in one tick, with `CALCITE_WEATHER_LOAN_AUDIT` (CAL-2533):
+// before the chunks are walked, then walking them, and in split worker turns, each step of
+// setting them up, running them and taking back what they made, in nanoseconds.
+struct SpawnPhases {
+    pre: u64 = 0
+    pre_state: u64 = 0
+    pre_chunks: u64 = 0
+    pre_eligible: u64 = 0
+    pre_place: u64 = 0
+    spawn: u64 = 0
+    chunks: usize = 0
+    attempted: usize = 0
+    made: usize = 0
+    split: bool = false
+    mobs: u64 = 0
+    inputs: u64 = 0
+    terrain: u64 = 0
+    group: u64 = 0
+    facts: u64 = 0
+    views: u64 = 0
+    waves: u64 = 0
+    wave_count: usize = 0
+    publish: u64 = 0
+    resolve: u64 = 0
+    asks: usize = 0
+    restore: u64 = 0
+    add: u64 = 0
+    grouped: usize = 0
+    // The asks by kind: overrides where the chunk has a structure's override for the category,
+    // a fortress, or isn't full in the view; context; biome.
+    ask_kinds: [usize; 5] = [0; 5]
+    single_waves: usize = 0
+    first_wave: u64 = 0
+    slot_cpu_max: u64 = 0
+    slot_cpu_sum: u64 = 0
+    slot_chunks_max: usize = 0
+    terrain_plan: usize = 0
+    terrain_dirty: usize = 0
+    // Chunks newly marked changed in the overworld, from the mob waves' terrain to the block
+    // ticks, to after the tickets, to the spawn, to the mob waves' terrain; the spawn inputs'
+    // and terrain's parts in nanoseconds, with their counts.
+    dirty_by: [u64; 4] = [0u64; 4]
+    level_ns: [u64; 8] = [0u64; 8]
+    level_n: [usize; 12] = [0usize; 12]
+    // The read cuts published, the staged reads taken, and the time replaying answers' reads.
+    cuts: usize = 0
+    staged: usize = 0
+    replay: u64 = 0
+}
+
+impl Network {
+    // For the spawn audit (CAL-2533): the overworld's chunks newly marked changed since the last
+    // point, counted at the point `at`.
+    fn note_marks(mut self, d: usize, at: usize) {
+        if not self.weather_loan_audit or d != 0 { return }
+        self.levels[d].spawn_audit = true
+        let marks = self.levels[d].terrain_marks
+        self.spawn_phases.dirty_by[at] += marks - self.spawn_marks_last
+        self.spawn_marks_last = marks
+    }
+}
+
+// The nanoseconds since `at` when `on`, moving `at` to now.
+fn lap(on: bool, at: mut Instant) -> u64 {
+    if not on { return 0 }
+    let now = unsafe { Instant.now() }
+    let ns = now.nanos_since(at)
+    at = now
+    return ns
+}
+
 struct MobTurn {
     at: usize = 0
     list: Box<Entities> = Box(Entities())
@@ -4031,7 +4102,7 @@ struct SpawnTurn {
     ask: SpawnRead? = none
     reads: List<(i64, i32)> = []
     read_cursor: usize = 0
-    read_cuts: Deque<(usize, i32, i32)> = Deque<(usize, i32, i32)>()
+    read_cuts: Deque<(usize, i32, i32, List<i64>)> = Deque<(usize, i32, i32, List<i64>)>()
     categories: List<i32>
     state: SpawnState
     blocks: Box<Level>
@@ -4040,10 +4111,14 @@ struct SpawnTurn {
     errors: List<String> = []
     attempted: usize = 0
     audit: WaveTiming? = none
+    // For the spawn audit (CAL-2533): the asks it sent by kind, as `SpawnPhases.ask_kinds`, and
+    // its time on workers over every wave.
+    ask_kinds: [usize; 5] = [0; 5]
+    cpu: u64 = 0
 }
 
 impl SpawnTurn {
-    fn run(mut self, natural: Natural, mobs: Mobs, place: SpawnPlace) {
+    fn run(mut self, natural: Natural, mobs: Mobs, place: SpawnPlace, audit: bool) {
         while self.next < self.chunks.len() {
             let (i, pos) = self.chunks[self.next]
             if self.chunk == none {
@@ -4064,13 +4139,27 @@ impl SpawnTurn {
                 }
             }
             if let ask = self.ask.take() {
-                if let SpawnRead.Overrides(bricks, category, x, _, z) = ask {
+                if let SpawnRead.Overrides(bricks, category, x, y, z) = ask {
                     if self.blocks.value.spawn_override_absent(bricks, category, x, z) {
                         self.blocks.value.stage_spawn_reads(mut self.reads)
-                        self.read_cuts.push_last((self.reads.len(), x, z))
+                        self.read_cuts.push_last((self.reads.len(), x, z, []))
                         if let chunk = mut self.chunk { chunk.resume(SpawnReadResult.Overrides(none)) }
                         continue
                     }
+                    if let (found, keys) = self.blocks.value.spawn_override_known(mobs, bricks, category, x, y, z) {
+                        self.blocks.value.stage_spawn_reads(mut self.reads)
+                        self.read_cuts.push_last((self.reads.len(), x, z, keys))
+                        if let chunk = mut self.chunk { chunk.resume(SpawnReadResult.Overrides(found)) }
+                        continue
+                    }
+                }
+                if audit {
+                    let kind = match ask {
+                        SpawnRead.Overrides(bricks, category, x, _, z) => self.blocks.value.spawn_override_reason(bricks, category, x, z),
+                        SpawnRead.Context(_, _, _) => 3usize,
+                        SpawnRead.Biome(_, _, _) => 4usize,
+                    }
+                    self.ask_kinds[kind] += 1
                 }
                 self.ask = some(ask)
                 break
@@ -8609,6 +8698,8 @@ pub struct Network {
     weather_redone: (u64, u64) = (0, 0)
     spawn_wave_audit: WaveAudit = WaveAudit {}
     mob_wave_audit: WaveAudit = WaveAudit {}
+    spawn_phases: SpawnPhases = SpawnPhases {}
+    spawn_marks_last: u64 = 0
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
     // has it until it's set, and the ticks there have been no players, as `emptyTicks` counts
     // them; and the ticks since everyone was last told everyone's latency, as
@@ -16610,8 +16701,11 @@ impl Network {
             if mob.waves > 0 {
                 println("audit-wave tick={self.ticks} kind=mob waves={mob.waves} turns={mob.turns} dispatch={mob.dispatch} ready={mob.start} latest={mob.latest_start} cpu={mob.cpu} wall={mob.wall} join={mob.join}")
             }
+            let s = self.spawn_phases
+            println("audit-spawn tick={self.ticks} split={s.split} pre={s.pre} pre_state={s.pre_state} pre_chunks={s.pre_chunks} pre_eligible={s.pre_eligible} pre_place={s.pre_place} spawn={s.spawn} chunks={s.chunks} grouped={s.grouped} attempted={s.attempted} made={s.made} mobs={s.mobs} inputs={s.inputs} terrain={s.terrain} group={s.group} facts={s.facts} views={s.views} waves={s.waves} wave_count={s.wave_count} publish={s.publish} resolve={s.resolve} asks={s.asks} restore={s.restore} add={s.add} ask_structure={s.ask_kinds[0]} ask_fortress={s.ask_kinds[1]} ask_unfull={s.ask_kinds[2]} ask_context={s.ask_kinds[3]} ask_biome={s.ask_kinds[4]} single_waves={s.single_waves} first_wave={s.first_wave} slot_cpu_max={s.slot_cpu_max} slot_cpu_sum={s.slot_cpu_sum} slot_chunks_max={s.slot_chunks_max} terrain_plan={s.terrain_plan} terrain_dirty={s.terrain_dirty} dirty_ent={s.dirty_by[1]} dirty_bt={s.dirty_by[2]} dirty_pre={s.dirty_by[3]} dirty_post={s.dirty_by[0]} in_order={s.level_ns[0]} in_index={s.level_ns[1]} in_nearby={s.level_ns[2]} in_inhabited={s.level_ns[3]} in_ticking={s.level_ns[4]} tr_copy={s.level_ns[5]} tr_build={s.level_ns[6]} tr_buckets={s.level_n[0]} tr_entries={s.level_n[1]} override_chunks={s.level_n[2]} nearby_len={s.level_n[3]} cuts={s.cuts} staged={s.staged} replay={s.replay} tr_live={s.level_n[4]} tr_be={s.level_n[5]} tr_be_entries={s.level_n[6]} tr_pending={s.level_n[7]} mark_level={s.level_n[8]} mark_touched={s.level_n[9]} mark_light={s.level_n[10]} tr_none={s.level_n[11]}")
             self.spawn_wave_audit = WaveAudit {}
             self.mob_wave_audit = WaveAudit {}
+            self.spawn_phases = SpawnPhases {}
         }
         self.perf_took(took)
         self.last_tick_took = took
@@ -18838,6 +18932,7 @@ impl Network {
         // lava flow (D328).
         // The item codecs lent for what a crafter crafts (CAL-338).
         // What an exploration map rolled in the level's tick draws as water (CAL-899).
+        self.note_marks(d, 1)
         let p_bt_0 = self.profiler.clock_ns()
         if runs {
             self.levels[d].items = self.items.take()
@@ -19021,6 +19116,7 @@ impl Network {
         // the blocks set as the chunks ticked broadcast after (D321), then what unloads.
         let p_chk_0 = self.profiler.clock_ns()
         self.levels[d].tick_tickets_with(runs)
+        self.note_marks(d, 2)
         let p_chk_1 = self.profiler.clock_ns()
         self.profiler.add_chunk_sub(d, CHUNK_SUB_TICKETS, p_chk_1 - p_chk_0)
         // What stopped being full in that run stops being tracked there and then, before the
@@ -25041,6 +25137,9 @@ impl Network {
     }
 
     fn tick_chunks_with<const ROUTED: usize>(mut self, d: usize, caller: mut SpawningCaller?) {
+        let audit_at = if self.weather_loan_audit { some(unsafe { Instant.now() }) } else { none }
+        let ph = audit_at != none
+        var pre_mark = unsafe { Instant.now() }
         let players = self.level_players(d)
         var near = List<(f64, f64)>()
         for p in players {
@@ -25089,6 +25188,7 @@ impl Network {
         } else if self.world.natural_ready() {
             _ = self.spawn_state_of(d, 0, players.copy())
         }
+        self.spawn_phases.pre_state += lap(ph, mut pre_mark)
         var chunks = self.levels[d].spawning_chunks(near)
         if self.levels[d].taping() {
             self.levels[d].set_random_site(String("shuffle"))
@@ -25097,6 +25197,7 @@ impl Network {
         if self.levels[d].taping() {
             self.levels[d].set_random_site(String("spawning"))
         }
+        self.spawn_phases.pre_chunks += lap(ph, mut pre_mark)
         var place: SpawnPlace? = none
         let ready = self.world.natural_ready()
         // The chunks whose blocks tick, whose light random ticks may read too (D318).
@@ -25157,9 +25258,11 @@ impl Network {
                         eligible.push(false)
                     }
                 }
+                self.spawn_phases.pre_eligible += lap(ph, mut pre_mark)
                 if eligible_count > 0usize {
                     place = some(self.spawn_place(d, players.copy(), spawning))
                     self.making = some(self.level_making(d))
+                    self.spawn_phases.pre_place += lap(ph, mut pre_mark)
                 } else {
                     extra.clear()
                 }
@@ -25177,6 +25280,12 @@ impl Network {
         }
         self.levels[d].keep_tick_light(keep_ticking, extra)
         let p_sp_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+        let audit_spawn_at = if let at = audit_at {
+            let now = unsafe { Instant.now() }
+            self.spawn_phases.pre += now.nanos_since(at)
+            self.spawn_phases.chunks += chunks.len()
+            some(now)
+        } else { none }
         let can_thunder = self.world.dims[d].weathered and self.world.dims[d].weather.raining() and self.world.dims[d].weather.thundering()
         if self.record_spawn_state_for_test {
             self.saved_spawn_chunks_attempted_for_test = 0
@@ -25234,6 +25343,9 @@ impl Network {
                                 if (cats_bits & chunk_local) != 0u32 {
                                     if self.record_spawn_state_for_test {
                                         self.saved_spawn_chunks_attempted_for_test += 1
+                                    }
+                                    if self.weather_loan_audit {
+                                        self.spawn_phases.attempted += 1
                                     }
                                     self.levels[d].cache_chunk_for_reads(pos.pack())
                                     var thrown: String? = none
@@ -25293,6 +25405,9 @@ impl Network {
                                         let made = maker.made
                                         maker.made = List<Mob>()
                                         self.seat_boarded(d, mut maker)
+                                        if self.weather_loan_audit {
+                                            self.spawn_phases.made += made.len()
+                                        }
                                         for m in made {
                                             self.add_mob(d, m.copy())
                                         }
@@ -25354,6 +25469,9 @@ impl Network {
         }
         if self.profiler.active {
             self.profiler.add_chunk_sub_since(d, CHUNK_SUB_SPAWNING, p_sp_0)
+        }
+        if let at = audit_spawn_at {
+            self.spawn_phases.spawn += unsafe { Instant.now() }.nanos_since(at)
         }
         if self.record_spawn_state_for_test and self.spawn_state != none {
             self.saved_spawn_state_for_test = self.spawn_state.take()
@@ -26078,9 +26196,29 @@ impl Network {
     }
 
     fn run_spawn_turns(mut self, d: usize, chunks: List<ChunkPos>, eligible: List<bool>, masks: List<List<i32>>, place: SpawnPlace) {
+        let ph = self.weather_loan_audit
+        var mark = unsafe { Instant.now() }
+        if ph { self.spawn_phases.split = true }
+        self.note_marks(d, 3)
         let mobs = self.world.mobs[d].copy()
+        self.spawn_phases.mobs += lap(ph, mut mark)
+        self.levels[d].spawn_audit_laps = ph
         let inputs = self.levels[d].snapshot_spawn_inputs(chunks, mobs)
+        self.spawn_phases.inputs += lap(ph, mut mark)
+        if ph {
+            let (plan, dirty) = self.levels[d].spawn_terrain_plan()
+            self.spawn_phases.terrain_plan = plan
+            self.spawn_phases.terrain_dirty = dirty
+        }
         let terrain = self.levels[d].spawn_terrain_snapshot()
+        self.spawn_phases.terrain += lap(ph, mut mark)
+        if ph {
+            self.levels[d].spawn_audit_laps = false
+            for i in 0usize..8 { self.spawn_phases.level_ns[i] += self.levels[d].spawn_audit_ns[i] }
+            for i in 0usize..12 { self.spawn_phases.level_n[i] += self.levels[d].spawn_audit_n[i] }
+            self.levels[d].spawn_audit_ns = [0u64; 8]
+            self.levels[d].spawn_audit_n = [0usize; 12]
+        }
         let state = self.spawn_state.take()!
         var maker = self.making.take()!
         _ = self.mob_facts_ready()
@@ -26097,12 +26235,15 @@ impl Network {
                 let slot = regions.value.slot(self.regions.entity_owners.of(d, pos.x, pos.z))
                 if not masks[slot].is_empty() {
                     groups[slot].push((i, pos))
+                    if ph { self.spawn_phases.grouped += 1 }
                 }
             }
         }
+        self.spawn_phases.group += lap(ph, mut mark)
         maker.blocking.extend(es.list.blocking())
         let facts = Shared(SpawnMakingFacts { living: self.living_facts.take(), mobs: self.mob_facts.take(), blocking: maker.blocking, hard: es.list.hard_boxes() })
         maker.chickens = es.list.free_chickens()
+        self.spawn_phases.facts += lap(ph, mut mark)
         var turns = List<SpawnTurn>()
         let seed_base = self.lend_seeds()
         let last = self.lend_ids().last()!
@@ -26120,9 +26261,10 @@ impl Network {
         }
         es.regions = some(regions)
         self.put_entities(d, es)
+        self.spawn_phases.views += lap(ph, mut mark)
         let natural = self.world.natural.take()!
         let audit = self.profiler.active and variable("CALCITE_SPAWN_WAVE_AUDIT") != none
-        let audit_wave = self.weather_loan_audit and self.profiler.active
+        let audit_wave = self.weather_loan_audit
         var waves = 0usize
         var requests = [0usize; 3]
         var submitted = 0usize
@@ -26132,17 +26274,30 @@ impl Network {
         var completed = List<SpawnTurn>()
         while not ready.is_empty() or not parked.is_empty() {
             if not ready.is_empty() {
+                // Those with the most chunks left first, so the workers that steal the rest finish
+                // together; staged reads are published in slot order all the same (CAL-2533).
+                ready.sort_by(|a, b| (b.chunks.len() - b.next, a.slot).cmp((a.chunks.len() - a.next, b.slot)))
                 waves += 1
                 submitted += ready.len()
+                self.spawn_phases.publish += lap(ph, mut mark)
                 let dispatched = if audit_wave { some(unsafe { Instant.now() }) } else { none }
                 parallel for turn in mut ready {
                     let start = if audit_wave { some(unsafe { Instant.now() }) } else { none }
                     let cpu = if audit_wave { some(unsafe { ThreadClock.now() }) } else { none }
-                    turn.run(natural, mobs, place)
+                    turn.run(natural, mobs, place, audit_wave)
                     if let at = start {
                         let end = unsafe { Instant.now() }
-                        turn.audit = some(WaveTiming { start: at.nanos_since(dispatched!), end: end.nanos_since(dispatched!), cpu: unsafe { ThreadClock.now() }.nanos_since(cpu!) })
+                        let used = unsafe { ThreadClock.now() }.nanos_since(cpu!)
+                        turn.audit = some(WaveTiming { start: at.nanos_since(dispatched!), end: end.nanos_since(dispatched!), cpu: used })
+                        turn.cpu += used
                     }
+                }
+                let wave_ns = lap(ph, mut mark)
+                self.spawn_phases.waves += wave_ns
+                if ph {
+                    if self.spawn_phases.wave_count == 0 { self.spawn_phases.first_wave = wave_ns }
+                    if ready.len() == 1 { self.spawn_phases.single_waves += 1 }
+                    self.spawn_phases.wave_count += 1
                 }
                 if let at = dispatched {
                     let elapsed = unsafe { Instant.now() }.nanos_since(at)
@@ -26157,14 +26312,21 @@ impl Network {
             var next = List<SpawnTurn>()
             while let pending = parked.pop() {
                 var turn = pending
-                if let (end, x, z) = turn.read_cuts.pop_first() {
+                if let (end, x, z, keys) = turn.read_cuts.pop_first() {
+                    if ph {
+                        self.spawn_phases.cuts += 1
+                        self.spawn_phases.staged += end - turn.read_cursor
+                    }
                     self.levels[d].accept_spawn_reads(turn.reads, turn.read_cursor, end)
-                    self.levels[d].read_references(x, z)
+                    self.spawn_phases.publish += lap(ph, mut mark)
+                    self.levels[d].replay_override_reads(x, z, keys)
+                    self.spawn_phases.replay += lap(ph, mut mark)
                     turn.read_cursor = end
                     local += 1
                     next.push(turn)
                     continue
                 }
+                if ph { self.spawn_phases.staged += turn.reads.len() - turn.read_cursor }
                 self.levels[d].accept_spawn_reads(turn.reads, turn.read_cursor, turn.reads.len())
                 turn.reads.clear()
                 turn.read_cursor = 0
@@ -26176,7 +26338,10 @@ impl Network {
                             SpawnRead.Biome(_, _, _) => requests[2] += 1,
                         }
                     }
+                    self.spawn_phases.publish += lap(ph, mut mark)
                     let answer = ask.resolve(mobs, mut self.levels[d])
+                    self.spawn_phases.resolve += lap(ph, mut mark)
+                    if ph { self.spawn_phases.asks += 1 }
                     if let chunk = mut turn.chunk {
                         chunk.resume(answer)
                     }
@@ -26188,6 +26353,7 @@ impl Network {
             next.reverse()
             parked = next
         }
+        self.spawn_phases.publish += lap(ph, mut mark)
         if audit {
             println("audit-spawn-cuts tick={self.ticks} dim={d} waves={waves} submitted={submitted} overrides={requests[0]} context={requests[1]} biome={requests[2]} local_overrides={local}")
         }
@@ -26209,6 +26375,7 @@ impl Network {
         self.give_back_ids(IdBlock.alone(highest))
         self.put_entities(d, finished)
         self.levels[d].give_back_random(base)
+        self.spawn_phases.restore += lap(ph, mut mark)
         for turn in mut turns {
             for message in turn.errors {
                 self.logs.push(Entry.error(message.copy()))
@@ -26216,11 +26383,20 @@ impl Network {
             if self.record_spawn_state_for_test {
                 self.saved_spawn_chunks_attempted_for_test += turn.attempted
             }
+            if ph {
+                self.spawn_phases.attempted += turn.attempted
+                self.spawn_phases.made += turn.maker.value.made.len()
+                for k in 0usize..5 { self.spawn_phases.ask_kinds[k] += turn.ask_kinds[k] }
+                self.spawn_phases.slot_cpu_max = self.spawn_phases.slot_cpu_max.max(turn.cpu)
+                self.spawn_phases.slot_cpu_sum += turn.cpu
+                self.spawn_phases.slot_chunks_max = self.spawn_phases.slot_chunks_max.max(turn.chunks.len())
+            }
             self.seat_boarded(d, mut turn.maker.value)
             for m in turn.maker.value.made {
                 self.add_mob(d, m.copy())
             }
         }
+        self.spawn_phases.add += lap(ph, mut mark)
     }
 
     fn tick_spawning_chunk_with(mut self, d: usize, pos: ChunkPos, spawning: List<i32>, place: SpawnPlace?, caller: mut SpawningCaller?, owner: usize?, caps: List<SpawnCaps>) {
@@ -50263,6 +50439,7 @@ impl Network {
         let now = self.level_followers(d, f)
         let lf = self.living_facts.take() else panic("missing mob facts")
         let terrain = self.levels[d].mob_terrain(views.terrain.take())
+        self.note_marks(d, 0)
         let min_y = self.world.dims[d].min_y
         var base = self.levels[d].lend_random()
         var es = self.take_entities(d)

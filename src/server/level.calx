@@ -172,7 +172,7 @@ import world.paths.{PathTypeCache}
 import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, PowerAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
-import world.entity_facts.{MONSTER}
+import world.entity_facts.{AMBIENT, CREATURE, MONSTER}
 import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, StructureSpawns, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import server.listeners.{Listeners}
@@ -185,6 +185,7 @@ import world.ticks.{ChunkTicks, ScheduledTick}
 import server.region_ticks.{TickQueues}
 import server.regions.{GLOBAL, Owners}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
+import worldgen.providers.{IntProvider}
 import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
@@ -393,6 +394,15 @@ struct Columns {
 }
 
 const TERRAIN_BUCKETS: usize = 256
+
+// The nanoseconds since `at` when `on`, moving `at` to now (CAL-2533).
+fn spawn_lap(on: bool, at: mut Instant) -> u64 {
+    if not on { return 0 }
+    let now = unsafe { Instant.now() }
+    let ns = now.nanos_since(at)
+    at = now
+    return ns
+}
 
 fn terrain_bucket_of(k: i64) -> usize {
     let u = u64.wrap(k)
@@ -2815,6 +2825,7 @@ pub struct Level {
     weather_sequence: u64 = 0
     region_reads: RegionReadCaches? = none
     spawn_inputs: Shared<SpawnInputs>? = none
+    spawn_index: SpawnIndexCache? = none
     spawn_ordinal: usize = 0
     spawn_biome: (i32, i32, i32, i32)? = none
     spawn_actor: u32 = GLOBAL
@@ -2831,6 +2842,13 @@ pub struct Level {
     spawn_terrain: Shared<MobTerrain>? = none
     terrain_revision: u64 = 0
     last_terrain_revision: u64 = 0
+    // For the spawn audit (CAL-2533): on while the spawn inputs and terrain are made, the
+    // nanoseconds of their parts, their counts, and the chunks ever marked changed.
+    pub spawn_audit: bool = false
+    pub spawn_audit_laps: bool = false
+    pub spawn_audit_ns: [u64; 8] = [0u64; 8]
+    pub spawn_audit_n: [usize; 12] = [0usize; 12]
+    pub terrain_marks: u64 = 0
     shared_flat_light: Shared<LightData>? = none
     // The pass that last found paths ahead of the mobs' turns here, 0 for none, and the revision
     // of the shapes its moving pistons and open lids give their blocks, which a path's search
@@ -4696,6 +4714,7 @@ impl Level {
             if self.columns.terrain_dirty_last_ok and self.columns.terrain_dirty_last_k == k {
                 return
             }
+            if self.spawn_audit and not self.columns.terrain_dirty.contains(k) { self.terrain_marks += 1 }
             self.columns.terrain_dirty.insert(k)
             self.columns.terrain_dirty_last_k = k
             self.columns.terrain_dirty_last_ok = true
@@ -4887,6 +4906,7 @@ impl Level {
         if let i = self.columns.live_idx.get(k) {
             let changed = self.columns.live_chunks[i].take_changed()
             if changed or not self.columns.shared_live.contains(k) {
+                if self.spawn_audit_laps { self.spawn_audit_n[4] += 1 }
                 self.columns.live_chunks[i].share_own()
                 let shared = Shared(self.columns.live_chunks[i].copy())
                 self.columns.shared_live.insert(k, shared.copy())
@@ -4935,6 +4955,13 @@ impl Level {
         if let list = self.columns.orders.find(k) {
             orders = some(Shared(list.copy()))
         }
+        if self.spawn_audit_laps {
+            if let b = block_entities {
+                self.spawn_audit_n[5] += 1
+                self.spawn_audit_n[6] += b.value.len()
+            }
+            if pending != none or orders != none { self.spawn_audit_n[7] += 1 }
+        }
         var listeners_fresh: Shared<List<BlockPos>>? = none
         if let list = self.columns.listeners.fresh(k) {
             listeners_fresh = some(Shared(list))
@@ -4947,6 +4974,7 @@ impl Level {
             light = some(ld.copy())
         }
         if not has_slot and live == none and rest_be == none and block_entities == none and pending == none and orders == none and listeners_fresh == none and not is_full and not is_biomes and light == none {
+            if self.spawn_audit_laps { self.spawn_audit_n[11] += 1 }
             return none
         }
         return some(Shared(ChunkTerrain {
@@ -4992,8 +5020,16 @@ impl Level {
             }
             self.columns.terrain_dirty.clear()
             self.columns.terrain_dirty_last_ok = false
+            let laps = self.spawn_audit_laps
+            if laps { self.spawn_audit_n[0] += touched.len() }
             for (bi, keys) in touched {
+                let at = if laps { some(unsafe { Instant.now() }) } else { none }
                 var next = buckets[bi].value.chunks.copy()
+                if let t = at {
+                    self.spawn_audit_ns[5] += unsafe { Instant.now() }.nanos_since(t)
+                    self.spawn_audit_n[1] += next.len()
+                }
+                let built = if laps { some(unsafe { Instant.now() }) } else { none }
                 for k in keys {
                     if let ct = self.build_chunk_terrain(k) {
                         next.insert(k, ct)
@@ -5001,6 +5037,7 @@ impl Level {
                         _ = next.remove(k)
                     }
                 }
+                if let t = built { self.spawn_audit_ns[6] += unsafe { Instant.now() }.nanos_since(t) }
                 buckets[bi] = Shared(TerrainBucket { chunks: next })
             }
         }
@@ -22907,6 +22944,7 @@ impl Level {
     // or stopped being, as one that's full may be lit; and one whose entities are to tick waits
     // for the chunks around it.
     fn changed(mut self, k: i64) {
+        if self.spawn_audit and not self.columns.terrain_dirty.contains(k) { self.spawn_audit_n[8] += 1 }
         self.mark_terrain_dirty(k)
         self.columns.invalidate_rtick_at(k)
         let level = self.dm.chunk_level(k, false)
@@ -24046,6 +24084,7 @@ impl Level {
     // unsaved, as `markUnsaved` marks it, and to be saved soon, as its `UnsavedListener` has
     // `saveChunksEagerly` save it (CAL-145).
     fn touched(mut self, k: i64) {
+        if self.spawn_audit and not self.columns.terrain_dirty.contains(k) { self.spawn_audit_n[9] += 1 }
         if not self.journaling and self.touched_tick == self.game_time {
             if self.touched_last_k == k {
                 self.mark_terrain_dirty(k)
@@ -25980,6 +26019,7 @@ impl Level {
             }
             if let l = self.light_data.remove(k) {
                 self.clear_light_flag(k)
+                if self.spawn_audit and not self.columns.terrain_dirty.contains(k) { self.spawn_audit_n[10] += 1 }
                 self.mark_terrain_dirty(k)
                 return l.value.to_wire()
             }
@@ -27121,11 +27161,40 @@ pub struct SpawnInputs {
     inhabited: OpenHashMap<i64, i64>
     order: OpenHashMap<i64, usize>
     ticking: OpenHashSet<i64>
-    referenced: OpenHashSet<i64>
-    override_masks: OpenHashMap<i64, u32>
-    fortresses: OpenHashSet<i64>
+    index: Shared<SpawnIndexFacts>
+    // The full chunks with an override whose answer a worker reads, `spawn_override_known`, and
+    // of the start chunks their references name, those held, with the starts each holds, as
+    // `start_held` reads them (CAL-2533).
+    known: OpenHashSet<i64> = OpenHashSet<i64>()
+    held: OpenHashMap<i64, Shared<List<HeldStart>>?> = OpenHashMap<i64, Shared<List<HeldStart>>?>()
     owners: Shared<Owners>
     dim: usize
+}
+
+// What natural spawning reads of the rest index (CAL-2533): the chunks with references, the
+// categories structures override in each, those in a fortress, and of each chunk with an override
+// its references to structures with overrides, in order.
+struct SpawnIndexFacts {
+    referenced: OpenHashSet<i64> = OpenHashSet<i64>()
+    override_masks: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
+    fortresses: OpenHashSet<i64> = OpenHashSet<i64>()
+    refs: OpenHashMap<i64, Shared<List<OverrideRef>>> = OpenHashMap<i64, Shared<List<OverrideRef>>>()
+}
+
+// The index's facts kept from its changes, `sync_spawn_index`, with the starts of the start
+// chunks the references name and how many name each.
+struct SpawnIndexCache {
+    facts: SpawnIndexFacts = SpawnIndexFacts {}
+    shared: Shared<SpawnIndexFacts>? = none
+    starts: OpenHashMap<i64, Shared<List<HeldStart>>> = OpenHashMap<i64, Shared<List<HeldStart>>>()
+    users: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+}
+
+// A chunk's reference to a structure with overrides, as `structure_mobs_for` reads it: the
+// structure and its start chunks.
+struct OverrideRef {
+    id: String
+    keys: List<i64>
 }
 
 @test
@@ -27154,11 +27223,244 @@ fn spawn_snapshot_preserves_category_and_fortress_overrides() {
     assert(view.value.spawn_override_absent(false, MONSTER, -1, 0))
     assert(not view.value.spawn_override_absent(true, MONSTER, -1, 0))
     assert(not view.value.spawn_override_absent(false, MONSTER, 0, 0))
+    // Changed in place, as play never changes it, so the facts kept of it are let go of.
     level.columns.rests.index[key].references[0].1.push(key)
+    level.spawn_index = none
     let updated = level.snapshot_spawn_inputs([pos], mobs)
     level.spawn_view(mut view, terrain, updated, GLOBAL)
     assert(not view.value.spawn_override_absent(false, MONSTER, -1, 0))
     assert(view.value.spawn_override_absent(false, MONSTER + 1, -1, 0))
+}
+
+// A rest whose `structures` hold the references and starts given.
+fn override_test_rest(refs: own JavaHashMap<String, Tag>, starts: own JavaHashMap<String, Tag>) -> ChunkRest {
+    var rest = ChunkRest.empty(1)
+    var structures = JavaHashMap<String, Tag>()
+    structures.insert("starts", Tag.Compound(starts))
+    structures.insert("References", Tag.Compound(refs))
+    rest.structures = Tag.Compound(structures)
+    return rest
+}
+
+// A saved start of one piece in the box `bb`.
+fn override_test_start(bb: List<i32>) -> Tag {
+    var piece = JavaHashMap<String, Tag>()
+    piece.insert("BB", Tag.IntArray(bb.copy()))
+    var start = JavaHashMap<String, Tag>()
+    start.insert("references", Tag.Int(0))
+    start.insert("Children", Tag.List([Tag.Compound(piece)]))
+    return Tag.Compound(start)
+}
+
+// A level whose full chunk (0, 0) refers to a swamp hut started in (1, 0), a pillager outpost
+// in (2, 0) and a mineshaft in (3, 0), the outpost's start held and the hut's where `hut_held`.
+// Where `far_outpost`, the outpost's reference names a second start chunk, (5, 0), not held.
+fn override_test_level(hut_held: bool, far_outpost: bool) -> Level {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    level.reconcile_read_owners(0, Shared(Owners.of_layout(Layout.new(), [])), [])
+    let wing = ChunkPos { x: 0, z: 0 }.pack()
+    level.accept(wing, Loaded.Generate)
+    level.lit.insert(wing)
+    level.sync_loaded(wing)
+    level.confirm_at(wing, FULL)
+    let hut = ChunkPos { x: 1, z: 0 }.pack()
+    let outpost = ChunkPos { x: 2, z: 0 }.pack()
+    var refs = JavaHashMap<String, Tag>()
+    refs.insert("minecraft:swamp_hut", Tag.LongArray([hut]))
+    var outposts = List<i64>()
+    outposts.push(outpost)
+    if far_outpost {
+        outposts.push(ChunkPos { x: 5, z: 0 }.pack())
+    }
+    refs.insert("minecraft:pillager_outpost", Tag.LongArray(outposts))
+    refs.insert("minecraft:mineshaft", Tag.LongArray([ChunkPos { x: 3, z: 0 }.pack()]))
+    level.columns.rests.put(wing, PackedRest.of(override_test_rest(refs, JavaHashMap<String, Tag>())))
+    if hut_held {
+        var starts = JavaHashMap<String, Tag>()
+        starts.insert("minecraft:swamp_hut", override_test_start([0, 60, 0, 10, 68, 10]))
+        level.columns.rests.put(hut, PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), starts)))
+    }
+    var starts = JavaHashMap<String, Tag>()
+    starts.insert("minecraft:pillager_outpost", override_test_start([16, 60, 0, 40, 80, 20]))
+    level.columns.rests.put(outpost, PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), starts)))
+    return level
+}
+
+// The swamp hut's witches by pieces and cats, the outpost's pillagers in its grown box, a
+// fortress's blazes, and a mineshaft with no overrides.
+fn override_test_mobs() -> Mobs {
+    var mobs = Mobs { by_biome: [], reduced_water: [], surface_slimes: [] }
+    let hut = String("minecraft:swamp_hut")
+    let outpost = String("minecraft:pillager_outpost")
+    let fortress = String("minecraft:fortress")
+    let mine = String("minecraft:mineshaft")
+    let witch = Spawner { type_id: 1, count: IntProvider.Constant(1), weight: 1 }
+    let cat = Spawner { type_id: 2, count: IntProvider.Constant(1), weight: 1 }
+    let pillager = Spawner { type_id: 3, count: IntProvider.Constant(1), weight: 1 }
+    let blaze = Spawner { type_id: 4, count: IntProvider.Constant(1), weight: 1 }
+    mobs.structures.insert(hut.copy(), StructureSpawns { id: hut, adapted: false, cats: true, overrides: [some((true, [witch])), some((true, [cat]))] })
+    mobs.structures.insert(outpost.copy(), StructureSpawns { id: outpost, adapted: true, cats: false, overrides: [some((false, [pillager]))] })
+    mobs.structures.insert(fortress.copy(), StructureSpawns { id: fortress, adapted: false, cats: false, overrides: [some((false, [blaze]))] })
+    mobs.structures.insert(mine.copy(), StructureSpawns { id: mine, adapted: false, cats: false, overrides: [] })
+    return mobs
+}
+
+fn override_test_types(found: List<Spawner>?) -> List<i32> {
+    let list = found else return [-1]
+    var out = List<i32>()
+    for s in list {
+        out.push(s.type_id)
+    }
+    return out
+}
+
+// A worker's answer to an override ask from the spawn inputs is the server's, and the reads it
+// replays on the server are the server's, in order; where a start chunk a reference names isn't
+// held, or for a monster on nether bricks, it leaves the ask to the server (CAL-2533).
+@test
+fn spawn_override_known_matches_server_answer_and_reads() {
+    let mobs = override_test_mobs()
+    for (hut_held, far_outpost) in [(true, false), (false, false), (true, true)] {
+        var server = override_test_level(hut_held, far_outpost)
+        var replayed = override_test_level(hut_held, far_outpost)
+        let pos = ChunkPos { x: 0, z: 0 }
+        let inputs = replayed.snapshot_spawn_inputs([pos], mobs)
+        let terrain = replayed.mob_terrain(none)
+        var view = Box(Level.new(0, 0))
+        replayed.spawn_view(mut view, terrain, inputs, GLOBAL)
+        var known = 0
+        for (category, y, bricks) in [(MONSTER, 64, false), (MONSTER, 72, false), (MONSTER, 100, false), (CREATURE, 64, false), (CREATURE, 72, false), (AMBIENT, 64, false), (CREATURE, 64, true), (MONSTER, 64, false)] {
+            let want = server.structure_mobs_for(mobs, bricks, category, 4, y, 4)
+            if let (got, keys) = view.value.spawn_override_known(mobs, bricks, category, 4, y, 4) {
+                known += 1
+                assert(override_test_types(got) == override_test_types(want))
+                replayed.replay_override_reads(4, 4, keys)
+            } else {
+                let asked = replayed.structure_mobs_for(mobs, bricks, category, 4, y, 4)
+                assert(override_test_types(asked) == override_test_types(want))
+            }
+            assert(replayed.asked_chunks_snapshot() == server.asked_chunks_snapshot())
+        }
+        if hut_held and not far_outpost {
+            assert(known == 8)
+        } else {
+            assert(known >= 1 and known < 8)
+        }
+        assert(view.value.spawn_override_known(mobs, true, MONSTER, 4, 64, 4) == none)
+        assert(view.value.spawn_override_known(mobs, false, MONSTER, 40, 64, 4) == none)
+    }
+}
+
+// What the spawn inputs and the facts kept of the index hold, in an order of their own.
+fn spawn_index_test_facts(level: Level, inputs: Shared<SpawnInputs>) -> List<String> {
+    var out = List<String>()
+    for k in inputs.value.index.value.referenced {
+        out.push("referenced {k}")
+    }
+    for (k, m) in inputs.value.index.value.override_masks {
+        out.push("mask {k} {m}")
+    }
+    for k in inputs.value.index.value.fortresses {
+        out.push("fortress {k}")
+    }
+    for (k, refs) in inputs.value.index.value.refs {
+        for (i, r) in refs.value.enumerate() {
+            out.push("ref {k} {i} {r.id} {r.keys.len()}")
+            for (j, key) in r.keys.enumerate() {
+                out.push("ref {k} {i} {j} {key}")
+            }
+        }
+    }
+    for k in inputs.value.known {
+        out.push("known {k}")
+    }
+    for (k, starts) in inputs.value.held {
+        if let list = starts {
+            for s in list.value {
+                out.push("held {k} {s.structure} {s.references} {s.pieces} {s.whole}")
+            }
+        } else {
+            out.push("held {k} none")
+        }
+    }
+    if let cache = level.spawn_index {
+        for (k, n) in cache.users {
+            out.push("users {k} {n}")
+        }
+        for (k, list) in cache.starts {
+            for s in list.value {
+                out.push("starts {k} {s.structure} {s.references} {s.pieces} {s.whole}")
+            }
+        }
+    }
+    out.sort()
+    return out
+}
+
+// The facts kept of the index now are those read from all of it.
+fn spawn_index_test_same(level: mut Level, pos: ChunkPos, mobs: Mobs) -> Shared<SpawnInputs> {
+    let kept = level.snapshot_spawn_inputs([pos], mobs)
+    let kept_facts = spawn_index_test_facts(level, kept)
+    level.spawn_index = none
+    let fresh = level.snapshot_spawn_inputs([pos], mobs)
+    assert(kept_facts == spawn_index_test_facts(level, fresh))
+    return kept
+}
+
+// The index's facts kept from its changes are those read from all of it, as rests with
+// references and starts come, go and are put again in place, and after the rests are let go of
+// (CAL-2533).
+@test
+fn spawn_index_facts_follow_rest_changes() {
+    let mobs = override_test_mobs()
+    var level = override_test_level(false, false)
+    let pos = ChunkPos { x: 0, z: 0 }
+    let wing = pos.pack()
+    let first = level.snapshot_spawn_inputs([pos], mobs)
+    assert(first.value.known.contains(wing))
+    let hut = ChunkPos { x: 1, z: 0 }.pack()
+    let outpost = ChunkPos { x: 2, z: 0 }.pack()
+    assert(not first.value.held.contains(hut) and first.value.held.contains(outpost))
+    var starts = JavaHashMap<String, Tag>()
+    starts.insert("minecraft:swamp_hut", override_test_start([0, 60, 0, 10, 68, 10]))
+    level.columns.rests.put(hut, PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), starts)))
+    _ = level.columns.rests.take(outpost)
+    // A fortress started in the chunk that refers to it, and a second reference to the hut.
+    let other = ChunkPos { x: 0, z: 1 }.pack()
+    var refs = JavaHashMap<String, Tag>()
+    refs.insert("minecraft:swamp_hut", Tag.LongArray([hut]))
+    refs.insert("minecraft:fortress", Tag.LongArray([other]))
+    level.columns.rests.put(other, PackedRest.of(override_test_rest(refs, JavaHashMap<String, Tag>())))
+    let kept = spawn_index_test_same(mut level, pos, mobs)
+    assert(kept.value.held.contains(hut) and not kept.value.held.contains(outpost))
+    assert(kept.value.index.value.refs.contains(other) and kept.value.index.value.fortresses.contains(other))
+    assert(kept.value.held.contains(other))
+    // Put again in place: the wing names the hut and the outpost as one structure's starts, the
+    // hut's start moves, and the outpost's chunk is held with no structures.
+    var wing_refs = JavaHashMap<String, Tag>()
+    wing_refs.insert("minecraft:swamp_hut", Tag.LongArray([hut, outpost]))
+    level.columns.rests.put(wing, PackedRest.of(override_test_rest(wing_refs.copy(), JavaHashMap<String, Tag>())))
+    var moved = JavaHashMap<String, Tag>()
+    moved.insert("minecraft:swamp_hut", override_test_start([2, 62, 2, 12, 70, 12]))
+    level.columns.rests.put(hut, PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), moved)))
+    level.columns.rests.put(outpost, PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), JavaHashMap<String, Tag>())))
+    let again = spawn_index_test_same(mut level, pos, mobs)
+    assert(again.value.held.contains(outpost) and again.value.held[outpost] == none)
+    _ = level.columns.rests.take(other)
+    _ = level.columns.rests.take(hut)
+    let after = spawn_index_test_same(mut level, pos, mobs)
+    assert(not after.value.index.value.refs.contains(other))
+    // Every rest let go of and the store shrunk, then the wing put back.
+    _ = level.columns.rests.take(wing)
+    _ = level.columns.rests.take(outpost)
+    level.columns.rests.shrink_idle()
+    let empty = spawn_index_test_same(mut level, pos, mobs)
+    assert(empty.value.index.value.refs.is_empty())
+    level.columns.rests.put(wing, PackedRest.of(override_test_rest(wing_refs, JavaHashMap<String, Tag>())))
+    let back = spawn_index_test_same(mut level, pos, mobs)
+    assert(back.value.index.value.refs.contains(wing))
 }
 
 @test
@@ -27264,29 +27566,38 @@ impl Level {
     }
 
     pub fn snapshot_spawn_inputs(mut self, chunks: List<ChunkPos>, mobs: Mobs) -> Shared<SpawnInputs> {
+        let laps = self.spawn_audit_laps
+        var mark = unsafe { Instant.now() }
         var order = OpenHashMap<i64, usize>()
         for (i, pos) in chunks.enumerate() {
             order.insert(pos.pack(), i)
         }
-        var referenced = OpenHashSet<i64>()
-        var override_masks = OpenHashMap<i64, u32>()
-        var fortresses = OpenHashSet<i64>()
-        for (key, index) in self.columns.rests.index {
-            if not index.references.is_empty() {
-                referenced.insert(key)
-            }
-            var mask = 0u32
-            for (id, keys) in index.references {
-                if keys.is_empty() or not mobs.structures.contains(id) { continue }
-                if id == "minecraft:fortress" { fortresses.insert(key) }
-                for (c, entry) in mobs.structures[id].overrides.enumerate() {
-                    if c < 32 and entry != none { mask = mask | (1u32 << u32.wrap(c)) }
+        self.spawn_audit_ns[0] += spawn_lap(laps, mut mark)
+        let index = self.sync_spawn_index(mobs)
+        var known = OpenHashSet<i64>()
+        var held = OpenHashMap<i64, Shared<List<HeldStart>>?>()
+        if let cache = self.spawn_index {
+            let shortcut = self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_no_refs
+            for (key, _) in cache.facts.refs {
+                if self.full_k(key) and not (shortcut and self.columns.rtick_key == key) {
+                    known.insert(key)
                 }
             }
-            if mask != 0u32 { override_masks.insert(key, mask) }
+            for (key, _) in cache.users {
+                if self.columns.rests.has(key) or (self.mining_view and self.columns.rests.index.contains(key)) {
+                    if let starts = cache.starts.find(key) {
+                        held.insert(key, some(starts.copy()))
+                    } else {
+                        held.insert(key, none)
+                    }
+                }
+            }
         }
+        self.spawn_audit_ns[1] += spawn_lap(laps, mut mark)
+        if laps { self.spawn_audit_n[2] += known.len() }
         let nearby = self.dm.spawn_nearby_chunks()
-        let reads = self.region_reads else panic("missing region read owners")
+        self.spawn_audit_ns[2] += spawn_lap(laps, mut mark)
+        if laps { self.spawn_audit_n[3] += nearby.len() }
         var inh_all = self.inhabited.copy()
         if not self.grid_inhabited.is_empty() {
             for gz in 0..64 {
@@ -27300,7 +27611,103 @@ impl Level {
                 }
             }
         }
-        return Shared(SpawnInputs { nearby: nearby, inhabited: inh_all, order: order, ticking: self.entity_listed.copy(), referenced: referenced, override_masks: override_masks, fortresses: fortresses, owners: reads.owners.copy(), dim: reads.dim })
+        self.spawn_audit_ns[3] += spawn_lap(laps, mut mark)
+        let ticking = self.entity_listed.copy()
+        self.spawn_audit_ns[4] += spawn_lap(laps, mut mark)
+        let reads = self.region_reads else panic("missing region read owners")
+        return Shared(SpawnInputs { nearby: nearby, inhabited: inh_all, order: order, ticking: ticking, index: index, known: known, held: held, owners: reads.owners.copy(), dim: reads.dim })
+    }
+
+    // The index's facts for natural spawning, read from the entries that changed since it was
+    // last asked, or from all of it the first time (CAL-2533). A structure's overrides don't
+    // change while the server runs, as the worldgen registries don't.
+    fn sync_spawn_index(mut self, mobs: Mobs) -> Shared<SpawnIndexFacts> {
+        let (changes, reset) = self.columns.rests.take_index_changes()
+        var cache = self.spawn_index.take() ?? SpawnIndexCache {}
+        if reset or cache.shared == none {
+            cache = SpawnIndexCache {}
+            for (key, _) in self.columns.rests.index {
+                self.note_spawn_index(mut cache, key, mobs)
+            }
+        } else if not changes.is_empty() {
+            var seen = OpenHashSet<i64>()
+            for key in changes {
+                if seen.contains(key) { continue }
+                seen.insert(key)
+                Level.drop_spawn_index(mut cache, key)
+                self.note_spawn_index(mut cache, key, mobs)
+            }
+            for key in seen {
+                if cache.users.contains(key) {
+                    if let i = self.columns.rests.index.find(key) {
+                        cache.starts.insert(key, Shared(i.starts.copy()))
+                    } else {
+                        _ = cache.starts.remove(key)
+                    }
+                }
+            }
+            cache.shared = none
+        }
+        if cache.shared == none {
+            cache.shared = some(Shared(cache.facts.copy()))
+        }
+        let out = cache.shared!.copy()
+        self.spawn_index = some(cache)
+        return out
+    }
+
+    // Adds what the index entry at `key` holds for spawning to `cache`, as the walk over the
+    // whole index read it.
+    fn note_spawn_index(self, cache: mut SpawnIndexCache, key: i64, mobs: Mobs) {
+        let index = self.columns.rests.index.find(key) else return
+        if not index.references.is_empty() {
+            cache.facts.referenced.insert(key)
+        }
+        var mask = 0u32
+        for (id, keys) in index.references {
+            if keys.is_empty() or not mobs.structures.contains(id) { continue }
+            if id == "minecraft:fortress" { cache.facts.fortresses.insert(key) }
+            for (c, entry) in mobs.structures[id].overrides.enumerate() {
+                if c < 32 and entry != none { mask = mask | (1u32 << u32.wrap(c)) }
+            }
+        }
+        if mask == 0u32 { return }
+        cache.facts.override_masks.insert(key, mask)
+        var refs = List<OverrideRef>()
+        for (id, keys) in index.references {
+            let spawns = mobs.structures.find(id) else continue
+            if not spawns.overrides.any(|entry| entry != none) { continue }
+            for k in keys {
+                if cache.users.contains(k) {
+                    cache.users[k] += 1
+                } else {
+                    cache.users.insert(k, 1)
+                    if let i = self.columns.rests.index.find(k) {
+                        cache.starts.insert(k, Shared(i.starts.copy()))
+                    }
+                }
+            }
+            refs.push(OverrideRef { id: id.copy(), keys: keys.copy() })
+        }
+        cache.facts.refs.insert(key, Shared(refs))
+    }
+
+    // Takes out of `cache` what `note_spawn_index` added for the entry at `key`.
+    fn drop_spawn_index(cache: mut SpawnIndexCache, key: i64) {
+        cache.facts.referenced.remove(key)
+        _ = cache.facts.override_masks.remove(key)
+        cache.facts.fortresses.remove(key)
+        let refs = cache.facts.refs.remove(key) else return
+        for r in refs.value {
+            for k in r.keys {
+                if cache.users[k] > 1 {
+                    cache.users[k] -= 1
+                } else {
+                    _ = cache.users.remove(k)
+                    _ = cache.starts.remove(k)
+                }
+            }
+        }
     }
 
     pub fn spawn_view(self, view: mut Box<Level>, terrain: Shared<MobTerrain>, inputs: Shared<SpawnInputs>, actor: u32) {
@@ -27318,9 +27725,94 @@ impl Level {
         let inputs = self.spawn_inputs else return false
         if category < 0 or category >= 32 { return false }
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-        if (inputs.value.override_masks.get(k) ?? 0u32) & (1u32 << u32.wrap(category)) != 0u32 { return false }
-        if bricks and category == MONSTER and inputs.value.fortresses.contains(k) { return false }
+        if (inputs.value.index.value.override_masks.get(k) ?? 0u32) & (1u32 << u32.wrap(category)) != 0u32 { return false }
+        if bricks and category == MONSTER and inputs.value.index.value.fortresses.contains(k) { return false }
         return self.full_k(k)
+    }
+
+    /// What `structure_mobs_for` would give on the server, from the spawn inputs, for a full chunk
+    /// with an override whose start chunks are all held (CAL-2533): the override, and the start
+    /// chunks it reads in order after the block's chunk, which `replay_override_reads` asks for.
+    /// None where the server answers, as for a fortress's bricks.
+    pub fn spawn_override_known(self, mobs: Mobs, bricks: bool, category: i32, x: i32, y: i32, z: i32) -> (List<Spawner>?, List<i64>)? {
+        let inputs = self.spawn_inputs else return none
+        if category < 0 or category >= 32 or (bricks and category == MONSTER) { return none }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if not inputs.value.known.contains(k) or not self.full_k(k) { return none }
+        let refs = inputs.value.index.value.refs.find(k) else return none
+        let cat = usize.wrap(category)
+        var keys = List<i64>()
+        for r in refs.value {
+            let spawns = mobs.structures.find(r.id) else continue
+            if cat >= spawns.overrides.len() { continue }
+            let piece = match spawns.overrides[cat] {
+                some((p, _)) => p,
+                none => continue,
+            }
+            let by = if spawns.adapted { 12 } else { 0 }
+            var matched = false
+            for key in r.keys {
+                // A start chunk that isn't held is read on the server.
+                if not inputs.value.held.contains(key) { return none }
+                keys.push(key)
+                if matched { continue }
+                let starts = inputs.value.held[key] else continue
+                for s in starts.value {
+                    if s.structure != r.id { continue }
+                    if let b = s.whole {
+                        let holds = if piece {
+                            s.piece_at(x, y, z)
+                        } else {
+                            x >= b[0] - by and x <= b[3] + by and y >= b[1] - by and y <= b[4] + by and z >= b[2] - by and z <= b[5] + by
+                        }
+                        if holds {
+                            matched = true
+                        }
+                    }
+                    break
+                }
+            }
+            if matched {
+                if let (_, list) = spawns.overrides[cat] {
+                    return some((some(list.copy()), keys))
+                }
+            }
+        }
+        return some((none, keys))
+    }
+
+    /// The reads `structure_mobs_for` makes on the server for an answer `spawn_override_known`
+    /// gave a worker, in its order: the block's chunk, then each start chunk (CAL-2533).
+    pub fn replay_override_reads(mut self, x: i32, z: i32, keys: List<i64>) {
+        self.read_references(x, z)
+        for key in keys {
+            if self.region == none and not self.read_cache_hit(key, READ_STARTS, true) {
+                self.read_cache_miss(key, READ_STARTS, true, true)
+            }
+            self.drain_fetched_starts()
+        }
+    }
+
+    /// For the spawn audit (CAL-2533): why `spawn_override_absent` sent an ask on to the server,
+    /// 0 where the chunk has a structure's override of the category, 1 a fortress, 2 where the
+    /// chunk isn't full here.
+    pub fn spawn_override_reason(self, bricks: bool, category: i32, x: i32, z: i32) -> usize {
+        let inputs = self.spawn_inputs else return 2
+        if category < 0 or category >= 32 { return 2 }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if (inputs.value.index.value.override_masks.get(k) ?? 0u32) & (1u32 << u32.wrap(category)) != 0u32 { return 0 }
+        if bricks and category == MONSTER and inputs.value.index.value.fortresses.contains(k) { return 1 }
+        return 2
+    }
+
+    /// For the spawn audit (CAL-2533): how `spawn_terrain_snapshot` makes its terrain, 0 kept,
+    /// 1 updated or 2 built whole, and how many chunks are marked changed since.
+    pub fn spawn_terrain_plan(self) -> (usize, usize) {
+        let dirty = self.columns.terrain_dirty.len()
+        let old = self.spawn_terrain else return (2, dirty)
+        if old.value.revision == self.terrain_revision { return (0, dirty) }
+        if not self.columns.terrain_dirty_all and old.value.revision == self.last_terrain_revision and old.value.columns.buckets.len() == TERRAIN_BUCKETS { return (1, dirty) }
+        return (2, dirty)
     }
 
     pub fn stage_spawn_reads(self, tickets: mut List<(i64, i32)>) {
@@ -27529,7 +28021,7 @@ impl SpawnLevel for Level {
 
     fn spawn_structure_local(self, x: i32, z: i32) -> bool {
         if let inputs = self.spawn_inputs {
-            return self.spawn_owner(x, z) == self.spawn_actor and not inputs.value.referenced.contains(ChunkPos.containing(f64(x), f64(z)).pack())
+            return self.spawn_owner(x, z) == self.spawn_actor and not inputs.value.index.value.referenced.contains(ChunkPos.containing(f64(x), f64(z)).pack())
         }
         return false
     }
