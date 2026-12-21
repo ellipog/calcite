@@ -1,0 +1,270 @@
+/// `entity_heal` as players heal (D514, D519, D527): the amount and the reason offered for each
+/// way the game heals them, each decision taken once, the rest of a cancelled drink or meal still
+/// spent, writes made while a cloud ticks kept till it's done, and a plugin's own healing not
+/// offered. On native and wasm guests, replayed on 1 and 4 workers.
+module test.plugin_player_heal
+
+import plugin.loader.{Notice}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped, use_item}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+
+const NURSE: str = #"
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "nurse", api: "1.8")
+pub struct Nurse {
+    decide: Decide
+    observe: Observe
+    mend: Mend
+}
+
+fn patient(ctx: RegionCtx, e: Event) -> (Player, String, f32) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    let seen = try ctx.entity_snapshot(Entity { raw: raw })
+    let who = (try ctx.server_players()).find(|p| p.uuid_most == seen.uuid_most and p.uuid_least == seen.uuid_least) else fail AbiError { code: -1 }
+    let player = Player { raw: who.player }
+    assert((try ctx.player_entity(player)).raw == raw)
+    return (player, try ctx.player_name(player), seen.health)
+}
+
+@on("entity_heal", priority: Priority.Early)
+pub fn decide(ctx: RegionCtx, e: Event) ! AbiError {
+    let (player, name, health) = try patient(ctx, e)
+    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -1 }
+    for key in ["entity", "reason"] {
+        let err(fixed) = ctx.event_set_field(key, to_bytes(e.fields[key])) else fail AbiError { code: -1 }
+        assert(fixed.code == STATUS_DENIED)
+    }
+    if reason == "eating" or reason == "peaceful" {
+        try Event.cancel(ctx, true)
+    } else if reason == "regen" and health == 12.0f32 {
+        try ctx.event_set_field("amount", to_bytes(Tag.Float(2.5f32)))
+    } else if reason == "magic" and name == "Steve" and health == 12.0f32 {
+        try Event.cancel(ctx, true)
+    } else if reason == "magic" and name == "Steve" and health == 14.5f32 {
+        try ctx.event_set_field("amount", to_bytes(Tag.Float(0.0f32)))
+    } else if reason == "magic" and name == "Alex" and health == 16.0f32 {
+        try ctx.event_set_field("amount", to_bytes(Tag.Float(1000.0f32)))
+    } else if reason == "magic" and name == "Alex" {
+        // Asked for while a cloud ticks. The player heals from a plugin without being offered again.
+        try ctx.player_give_experience(player, 5)
+        try ctx.entity_heal(Entity { raw: e.get<u64>("entity")! }, 1.0f32)
+    }
+    // A refused value leaves the ones before it.
+    for bad in [Tag.Float(-0.5f32), Tag.Float(f32.NAN), Tag.Float(f32.INFINITY), Tag.Int(1)] {
+        let err(problem) = ctx.event_set_field("amount", to_bytes(bad)) else fail AbiError { code: -1 }
+        assert(problem.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@on("entity_heal", priority: Priority.Observe)
+pub fn observe(ctx: RegionCtx, e: Event) ! AbiError {
+    let (_, name, health) = try patient(ctx, e)
+    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -1 }
+    let amount = e.get<f32>("amount") else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "{name} {reason} {health} {amount} {try ctx.event_cancelled()}")
+}
+
+@command("mend")
+pub fn mend(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    let body = ctx.player_entity(p)!
+    ctx.entity_heal(body, 1.0f32)!
+    return Text.plain("mended")
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
+    let got = heard(mut rig)
+    assert(got.join(", ") == row, "expected {row}, got {got}")
+    trace.extend(got)
+}
+
+fn health(rig: mut Rig, name: str, want: str) {
+    let got = answer(mut rig, "data get entity {name} Health")
+    assert(got.contains("{want}f"), "{name}: expected {want}, got {got}")
+}
+
+// A drink of instant health, its bottle left whatever becomes of its healing.
+fn drink(rig: mut Rig, at: usize, sequence: i32) {
+    rig.console(#"item replace entity Steve hotbar.0 with minecraft:potion[minecraft:consumable={consume_seconds:0.0f},minecraft:potion_contents={custom_effects:[{id:"minecraft:instant_health",duration:1}]}]"#)
+    rig.send(at, use_item(sequence, 0.0f32, 0.0f32))
+    rig.tick()
+    let left = answer(mut rig, "data get entity Steve Inventory[\{Slot:0b\}]")
+    assert(left.contains("minecraft:glass_bottle"), "the drink wasn't spent: {left}")
+}
+
+fn pulse(rig: mut Rig, name: str) {
+    rig.console("effect give {name} minecraft:regeneration 1 5 true")
+    rig.tick()
+    rig.console("effect clear {name} minecraft:regeneration")
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("difficulty normal")
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    for (at, x) in [(steve, 0), (alex, 8)] {
+        let name = rig.clients[at].name.copy()
+        rig.console("gamemode survival {name}")
+        rig.console("tp {name} {x} -60 0")
+        rig.accept_pending(at)
+    }
+    rig.tick_n(64)
+    rig.console("effect give Alex minecraft:instant_health 1 0 true")
+    rig.tick()
+    expect(mut rig, mut trace, "")
+    rig.console("damage Steve 8 minecraft:generic")
+    rig.console("damage Alex 5 minecraft:generic")
+
+    drink(mut rig, steve, 1)
+    expect(mut rig, mut trace, "Steve magic 12.0 4.0 true")
+    health(mut rig, "Steve", "12.0")
+    pulse(mut rig, "Steve")
+    expect(mut rig, mut trace, "Steve regen 12.0 2.5 false")
+    health(mut rig, "Steve", "14.5")
+    drink(mut rig, steve, 2)
+    expect(mut rig, mut trace, "Steve magic 14.5 0.0 false")
+    health(mut rig, "Steve", "14.5")
+
+    // A cloud heals half of a dose, 2, and what its handler asked for comes after it.
+    rig.console(#"summon minecraft:area_effect_cloud 8 -60 0 {Radius:1.0f,Duration:20,WaitTime:0,ReapplicationDelay:200,potion_contents:{custom_effects:[{id:"minecraft:instant_health",duration:1}]}}"#)
+    rig.tick_n(8)
+    expect(mut rig, mut trace, "Alex magic 15.0 2.0 false")
+    health(mut rig, "Alex", "18.0")
+    assert(answer(mut rig, "experience query Alex points").contains(" 5 "), "the cloud's handler gave no experience")
+    rig.console("damage Alex 2 minecraft:generic")
+    // Too much is still kept to their most.
+    rig.console("effect give Alex minecraft:instant_health 1 1 true")
+    rig.tick()
+    expect(mut rig, mut trace, "Alex magic 16.0 1000.0 false")
+    health(mut rig, "Alex", "20.0")
+
+    // A wither skull's kill heals the player who shot it.
+    let ids = answer(mut rig, "data get entity Steve UUID")
+    let start = ids.find("[I;") else panic("no UUID in {ids}")
+    let end = ids.find("]") else panic("no UUID in {ids}")
+    let owner = ids[start..end + 1].copy()
+    rig.console("summon minecraft:chicken 0.5 -60 12.5 \{NoAI:1b\}")
+    rig.console("summon minecraft:wither_skull 0.5 -58 12.5 \{Owner:{owner},Motion:[0.0,-0.8,0.0]\}")
+    rig.tick_n(6)
+    expect(mut rig, mut trace, "Steve wither 14.5 5.0 false")
+    health(mut rig, "Steve", "19.5")
+    rig.console("damage Steve 3.5 minecraft:generic")
+
+    // Natural healing cancelled still waits its 10 ticks and spends saturation.
+    rig.console("gamerule natural_health_regeneration true")
+    rig.tick_n(9)
+    expect(mut rig, mut trace, "")
+    rig.tick()
+    let fed = heard(mut rig)
+    assert(fed.len() == 1 and fed[0].starts_with("Steve eating 16.0 ") and fed[0].ends_with(" true"), "natural healing: {fed}")
+    trace.extend(fed)
+    health(mut rig, "Steve", "16.0")
+    rig.console("difficulty peaceful")
+    rig.tick_n(20)
+    let calm = heard(mut rig)
+    var peaceful = 0
+    for line in calm {
+        if line == "Steve peaceful 16.0 1.0 true" { peaceful += 1 }
+        else { assert(line.starts_with("Steve eating 16.0 ") and line.ends_with(" true"), "peaceful: {calm}") }
+    }
+    assert(peaceful == 1, "peaceful: {calm}")
+    trace.extend(calm)
+    health(mut rig, "Steve", "16.0")
+
+    // What a plugin heals isn't offered.
+    rig.console("gamerule natural_health_regeneration false")
+    rig.send(steve, packet(ServerboundChatCommand { command: "nurse:mend" }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "")
+    health(mut rig, "Steve", "17.0")
+    return trace
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/nurse.wasm")
+}
+
+fn record(dir: String) {
+    var rig = recorded_server(dir.copy(), ["nurse"], load_vanilla_data(), join(dir.copy(), "world"), wasm_built(dir))
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "heals"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let host = plugin_host(dir.copy(), ["nurse"], replays: true, wasm: wasm_built(dir))
+    var server = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "heals"))!!, "heals on {workers} workers: {got}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HEAL_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HEAL_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_HEAL_FIXTURES")
+    let publish = "CALCITE_BUILD_HEAL_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["nurse"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "nurse", String(NURSE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.8"), "building nurse needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_player_heal", "CALCITE_HEAL_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_player_heal", "CALCITE_HEAL_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} player healing, 1 and 4 worker replay")
+    }
+    println("ok")
+}

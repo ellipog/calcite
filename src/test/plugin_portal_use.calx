@@ -1,0 +1,283 @@
+/// `portal_use` as players go through portals (D577, D586, D593, CAL-734): asked once for a trip,
+/// before anything's built at the other end, by a nether portal, an end portal both ways, an end
+/// gateway and a spectator's click; a trip cancelled, or whose handler moves the player, doesn't
+/// happen. On native and wasm guests, replayed on 1 and 4 workers.
+module test.plugin_portal_use
+
+import plugin.loader.{Notice}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server_on, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.pos.{BlockPos}
+
+const ARCHWAY: str = #"
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, Location, Player, RegionCtx, STATUS_UNSUPPORTED, World}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "archway", api: "1.8")
+pub struct Archway {
+    enter: Enter
+    seen: Seen
+    arrived: Arrived
+}
+
+fn name_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
+    return (try ctx.world_name(World { raw: raw })).replace("minecraft:", "")
+}
+
+@on("portal_use")
+pub fn enter(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    let from = e.get<u64>("from") else fail AbiError { code: -1 }
+    let to = e.get<u64>("to") else fail AbiError { code: -1 }
+    let at = try ctx.entity_snapshot(Entity { raw: raw })
+    let who = (try ctx.server_players()).find(|p| p.uuid_most == at.uuid_most and p.uuid_least == at.uuid_least) else fail AbiError { code: -1 }
+    let player = Player { raw: who.player }
+    assert((try ctx.player_location(player)).world == from)
+    var edited = e.copy()
+    if at.x == 0.75 {
+        // The way out was read for this world, so no other can take its place.
+        let end = try ctx.world_by_name("minecraft:the_end")
+        for other in [from, end.raw, 0u64] {
+            let err(problem) = edited.set(ctx, "to", other) else fail AbiError { code: -1 }
+            assert(problem.code == STATUS_UNSUPPORTED)
+        }
+    }
+    if at.x == 0.5 or at.x == 0.75 {
+        try Event.cancel(ctx, true)
+    } else if at.x == 1.25 {
+        try ctx.player_teleport(player, Location { world: from, x: 5.5, y: 64.0, z: 2.5 })
+    } else {
+        try edited.set(ctx, "to", to)
+    }
+}
+
+@on("portal_use", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let from = try name_of(ctx, e.get<u64>("from")!)
+    let to = try name_of(ctx, e.get<u64>("to")!)
+    try ctx.log(LOG_LEVEL_INFO, "{from} to {to} {try ctx.event_cancelled()}")
+}
+
+@on("player_change_world")
+pub fn arrived(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "in {try name_of(ctx, e.get<u64>("to")!)}")
+}
+"#
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
+    let got = heard(mut rig)
+    assert(got.join(", ") == row, "expected {row}, got {got}")
+    trace.extend(got)
+}
+
+fn passes(rig: mut Rig, test: str) {
+    let got = answer(mut rig, "execute {test}")
+    assert(got.contains("Test passed"), "{test}: {got}")
+}
+
+// Steve put at `at` in `dim`, and `ticks` run.
+fn put(rig: mut Rig, steve: usize, dim: str, at: String, ticks: i32) {
+    rig.console("execute in minecraft:{dim} run tp Steve {at}")
+    rig.accept_pending(steve)
+    rig.send(steve, named("player_loaded", Writer.new()))
+    rig.tick_n(ticks)
+    rig.accept_pending(steve)
+    rig.send(steve, named("player_loaded", Writer.new()))
+}
+
+// Out of any portal till their cooldown's done, and what that told taken.
+fn aside(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    put(mut rig, steve, "overworld", "4.5 64 4.5", 12)
+    trace.extend(heard(mut rig))
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    let steve = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamerule fall_damage false")
+    rig.console("gamerule players_nether_portal_default_delay 0")
+    rig.console("gamemode survival Steve")
+    rig.console("execute in minecraft:the_nether run forceload add -16 -16 16 16")
+    rig.console("execute in minecraft:the_end run forceload add 80 -16 112 16")
+    rig.tick()
+    rig.console("execute in minecraft:the_nether run fill -1 63 -1 2 63 1 minecraft:gold_block")
+    rig.console("execute in minecraft:the_nether run fill -1 64 -1 2 68 1 minecraft:air")
+    rig.console("fill -1 63 -1 14 63 5 minecraft:stone")
+    rig.console("fill -1 63 0 2 67 0 minecraft:obsidian")
+    rig.console("fill 0 64 0 1 66 0 minecraft:nether_portal[axis=x]")
+    rig.console("setblock 10 64 0 minecraft:end_portal")
+    rig.tick()
+    aside(mut rig, mut trace, steve)
+
+    // Cancelled, and with a world refused first: they stay, and nothing's built.
+    for x in ["0.5", "0.75"] {
+        put(mut rig, steve, "overworld", "{x} 64 0.5", 3)
+        expect(mut rig, mut trace, "overworld to the_nether true")
+        passes(mut rig, "in minecraft:overworld if entity @a[name=Steve,x=0,y=64,z=0,distance=..3]")
+        passes(mut rig, "in minecraft:the_nether if block 0 64 0 minecraft:air")
+        aside(mut rig, mut trace, steve)
+    }
+    // Moved by the handler, which ends the trip as well.
+    put(mut rig, steve, "overworld", "1.25 64 0.5", 3)
+    expect(mut rig, mut trace, "overworld to the_nether false")
+    assert(rig.clients[steve].at == (5.5, 64.0, 2.5), "moved to {rig.clients[steve].at}")
+    passes(mut rig, "in minecraft:the_nether if block 0 64 0 minecraft:air")
+    aside(mut rig, mut trace, steve)
+    // Not offered where the world's rules don't let them go.
+    rig.console("gamerule allow_entering_nether_using_portals false")
+    put(mut rig, steve, "overworld", "1.5 64 0.5", 3)
+    expect(mut rig, mut trace, "")
+    rig.console("gamerule allow_entering_nether_using_portals true")
+    aside(mut rig, mut trace, steve)
+    put(mut rig, steve, "overworld", "1.5 64 0.5", 3)
+    expect(mut rig, mut trace, "overworld to the_nether false, in the_nether")
+    passes(mut rig, "in minecraft:the_nether if block 0 64 0 minecraft:nether_portal")
+    aside(mut rig, mut trace, steve)
+
+    // A spectator's click on the portal.
+    rig.console("gamemode spectator Steve")
+    put(mut rig, steve, "overworld", "0.5 64 2.5", 1)
+    rig.send(steve, use_on(BlockPos { x: 0, y: 64, z: 0 }, 1))
+    rig.tick()
+    expect(mut rig, mut trace, "overworld to the_nether true")
+    put(mut rig, steve, "overworld", "1.5 64 2.5", 1)
+    rig.send(steve, use_on(BlockPos { x: 0, y: 64, z: 0 }, 2))
+    rig.tick()
+    expect(mut rig, mut trace, "overworld to the_nether false, in the_nether")
+    rig.console("gamemode survival Steve")
+    aside(mut rig, mut trace, steve)
+
+    // Into the End, its platform made only by the trip that's made.
+    rig.console("execute in minecraft:the_end run setblock 100 48 0 minecraft:gold_block")
+    rig.console("setblock 0 64 3 minecraft:end_portal")
+    put(mut rig, steve, "overworld", "0.5 64 3.5", 3)
+    expect(mut rig, mut trace, "overworld to the_end true")
+    passes(mut rig, "in minecraft:the_end if block 100 48 0 minecraft:gold_block")
+    aside(mut rig, mut trace, steve)
+    put(mut rig, steve, "overworld", "10.5 64 0.5", 3)
+    expect(mut rig, mut trace, "overworld to the_end false, in the_end")
+    passes(mut rig, "in minecraft:the_end if block 100 48 0 minecraft:obsidian")
+
+    // A gateway goes from the End to the End.
+    rig.console("execute in minecraft:the_end run fill 88 59 -2 98 59 2 minecraft:stone")
+    rig.console("execute in minecraft:the_end run setblock 90 60 0 minecraft:end_gateway\{exit_portal:[I;96,60,0],ExactTeleport:1b,Age:1000L\}")
+    put(mut rig, steve, "the_end", "93.5 60 0.5", 45)
+    expect(mut rig, mut trace, "")
+    put(mut rig, steve, "the_end", "90.5 60 0.5", 3)
+    expect(mut rig, mut trace, "the_end to the_end false")
+    passes(mut rig, "in minecraft:the_end positioned 96.5 60 0.5 if entity @a[name=Steve,distance=..1]")
+
+    // One with no exit makes it only for a trip that's made, a spectator's click too.
+    rig.console("gamemode spectator Steve")
+    put(mut rig, steve, "the_end", "0.5 200 2.5", 5)
+    rig.console("execute in minecraft:the_end run setblock 0 200 0 minecraft:end_gateway")
+    rig.send(steve, use_on(BlockPos { x: 0, y: 200, z: 0 }, 3))
+    rig.tick()
+    expect(mut rig, mut trace, "the_end to the_end true")
+    let made = answer(mut rig, "execute in minecraft:the_end run data get block 0 200 0 exit_portal")
+    assert(made.contains("Found no elements"), "a cancelled trip made an exit: {made}")
+    rig.console("gamemode survival Steve")
+
+    // The first way out of the End shows the credits, which isn't a trip. The next is one.
+    rig.console("execute in minecraft:the_end run setblock 92 60 0 minecraft:end_portal")
+    put(mut rig, steve, "the_end", "95.5 60 0.5", 12)
+    put(mut rig, steve, "the_end", "92.5 60 0.5", 3)
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.send(steve, named("player_loaded", Writer.new()))
+    rig.tick()
+    let credits = heard(mut rig)
+    assert(not credits.any(|l| l.contains(" to ")), "the credits were offered: {credits}")
+    trace.extend(credits)
+    put(mut rig, steve, "the_end", "95.5 60 0.5", 12)
+    expect(mut rig, mut trace, "in the_end")
+    put(mut rig, steve, "the_end", "92.5 60 0.5", 3)
+    expect(mut rig, mut trace, "the_end to overworld false, in overworld")
+    return trace
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/archway.wasm")
+}
+
+fn record(dir: String) {
+    var rig = recorded_server(dir.copy(), ["archway"], load_vanilla_data(), join(dir.copy(), "world"), wasm_built(dir))
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "trips"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let host = plugin_host(dir.copy(), ["archway"], replays: true, wasm: wasm_built(dir))
+    var server = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "trips"))!!, "trips on {workers} workers: {got}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PORTAL_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_PORTAL_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_PORTAL_FIXTURES")
+    let publish = "CALCITE_BUILD_PORTAL_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["archway"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "archway", String(ARCHWAY), "\"events\", \"world_write\"", runtime == "wasm", "1.8"), "building archway needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_portal_use", "CALCITE_PORTAL_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_portal_use", "CALCITE_PORTAL_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} portal trips, 1 and 4 worker replay")
+    }
+    println("ok")
+}

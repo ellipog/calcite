@@ -54,15 +54,18 @@ import world.pos.{BlockPos}
 import world.states.{StateCodec}
 
 const GLOW: str = #"
+import calcite.{EVENT_BLOCK_PLACED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE}
+import calcite.block_instances.{Blocks}
 import calcite.{AbiError, BlockPos, GlobalCtx, HEIGHTMAP_WORLD_SURFACE, LOG_LEVEL_INFO, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, RegionCtx, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
-@plugin(id: "glow")
+@plugin(id: "glow", api: "1.8")
 pub struct Glow {
     content: Content
     piston: Piston
+    movement: Movement
     physics: Physics
     protect: Protect
 }
@@ -96,6 +99,70 @@ fn along(list: List<Tag>, x: i32) -> String ! AbiError {
         out.push("{q[2]}")
     }
     return out.join(",")
+}
+
+@on("piston_committed")
+pub fn movement(ctx: RegionCtx, e: Event) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let Tag.IntArray(p) = e.fields["pos"] else fail bad
+    if p[1] != 200 or p[2] != 8 { return }
+    let Tag.IntArray(states) = e.fields["states"] else fail bad
+    let Tag.List(blocks) = e.fields["blocks"] else fail bad
+    let Tag.List(destinations) = e.fields["destinations"] else fail bad
+    let Tag.List(broken) = e.fields["destroyed"] else fail bad
+    if states.len() != 1 or states[0] <= 0 { fail bad }
+    let raw = e.get<u64>("world") else fail bad
+    var table = Blocks.new(World { raw: raw })
+    var place = LinkedMap<String, Tag>()
+    place.insert(String("world"), Tag.Long(i64.wrap(raw)))
+    place.insert(String("state"), Tag.Int(states[0]))
+    place.insert(String("pos"), blocks[0].copy())
+    let first = Event { id: EVENT_BLOCK_PLACED, fields: place.copy() }
+    let old = try table.placed(first, 1) else fail bad
+    place.insert(String("pos"), destinations[0].copy())
+    let next = Event { id: EVENT_BLOCK_PLACED, fields: place }
+    let replaced = try table.placed(next, 2) else fail bad
+    let moved = try table.piston(e)
+    assert(moved.len() == 1 and moved[0].serial == 1 and moved[0].moving)
+    assert(not table.current(old) and not table.retire(replaced) and table.current(moved[0]))
+    assert(table.at(old.pos) == none)
+    let fresh = try table.placed(next, 3) else fail bad
+    assert((try table.settle(ctx, moved[0])) == none and table.current(fresh))
+    _ = try table.placed(next, 0)
+    assert(table.at(fresh.pos) == none)
+    if p[0] == 5 { try block_chain() }
+    let from_z = try along(blocks, p[0])
+    let to_z = try along(destinations, p[0])
+    let gone = try along(broken, p[0])
+    try ctx.log(LOG_LEVEL_INFO, "moved {p[0]} [{from_z}] to [{to_z}] destroyed [{gone}]")
+}
+
+// Move two adjacent entries across a negative chunk boundary. One
+// destination is itself a source. A preflight never advances either.
+fn block_chain() ! AbiError {
+    let bad = AbiError { code: -1 }
+    var table = Blocks.new(World { raw: 1 })
+    let Tag.Compound(a) = parse_snbt("\{world:1L,pos:[I;-2,0,0],state:12\}")! else fail bad
+    let Tag.Compound(b) = parse_snbt("\{world:1L,pos:[I;-1,0,0],state:12\}")! else fail bad
+    let first = try table.placed(Event { id: EVENT_BLOCK_PLACED, fields: a }, 5) else fail bad
+    let second = try table.placed(Event { id: EVENT_BLOCK_PLACED, fields: b }, 6) else fail bad
+    let Tag.Compound(data) = parse_snbt("\{world:1L,blocks:[[I;-2,0,0],[I;-1,0,0]],destinations:[[I;-1,0,0],[I;0,0,0]],states:[I;12,12],destroyed:[]\}")! else fail bad
+    if let ok(_) = table.piston(Event { id: EVENT_PISTON_MOVE, fields: data.copy() }) { fail bad }
+    var wrong = data.copy()
+    wrong.insert(String("world"), Tag.Long(2))
+    if let ok(_) = table.piston(Event { id: EVENT_PISTON_COMMITTED, fields: wrong }) { fail bad }
+    var partial = data.copy()
+    partial.insert(String("states"), Tag.IntArray([12]))
+    if let ok(_) = table.piston(Event { id: EVENT_PISTON_COMMITTED, fields: partial }) { fail bad }
+    assert(table.current(first) and table.current(second))
+    let moved = try table.piston(Event { id: EVENT_PISTON_COMMITTED, fields: data })
+    assert(moved.len() == 2 and moved[0].serial == 5 and moved[1].serial == 6)
+    assert(moved[0].pos.x == -1 and moved[1].pos.x == 0)
+    assert(not table.retire(second) and table.current(moved[0]))
+    table.unload(-1, 0)
+    assert(not table.current(moved[0]) and table.current(moved[1]))
+    table.clear()
+    assert(not table.current(moved[1]))
 }
 
 @on("block_physics")
@@ -1130,7 +1197,7 @@ fn piston_checks(rig: mut Rig, codec: StateCodec, runtime: String) {
     let glow = d.host.find("glow")!
     assert(d.host.plugins[glow].guard.client == 0 and d.host.client == 0, "{runtime}: piston event used the client budget")
     let notices = texts(d.host.take_notices())
-    let want: List<String> = ["piston 2 1 1 2 200 9 destroyed [] affected [8,9,10]", "piston 5 1 1 5 200 9 destroyed [10] affected [8,9,10]", "piston 5 0 1 5 200 10 destroyed [] affected [8,9,10]"]
+    let want: List<String> = ["piston 2 1 1 2 200 9 destroyed [] affected [8,9,10]", "piston 5 1 1 5 200 9 destroyed [10] affected [8,9,10]", "moved 5 [9] to [10] destroyed [10]", "piston 5 0 1 5 200 10 destroyed [] affected [8,9,10]"]
     assert(notices == want, "{runtime}: {notices}")
 }
 
@@ -1147,7 +1214,7 @@ fn quick_retraction(rig: mut Rig, runtime: String) {
     for _ in 0..3 { rig.tick() }
     let d = mut rig.server.driver.value else panic("no plugin driver")
     let notices = texts(d.host.take_notices())
-    let want: List<String> = ["piston 8 1 1 8 200 9 destroyed [] affected [8,9,10]", "piston 8 0 0 - destroyed [] affected [8,9,10]", "piston 8 0 1 8 200 10 destroyed [] affected [8,9,10]"]
+    let want: List<String> = ["piston 8 1 1 8 200 9 destroyed [] affected [8,9,10]", "moved 8 [9] to [10] destroyed []", "piston 8 0 0 - destroyed [] affected [8,9,10]", "piston 8 0 1 8 200 10 destroyed [] affected [8,9,10]"]
     assert(notices == want, "{runtime}: quick retraction: {notices}")
 }
 
@@ -1165,7 +1232,7 @@ fn sticky_pull(rig: mut Rig, codec: StateCodec, runtime: String) {
     assert(rig.server.block_state_for_test(0, 11, 200, 10) == vanilla(codec, "minecraft:air", ""), "{runtime}: retraction left stone out")
     let d = mut rig.server.driver.value else panic("no plugin driver")
     let notices = texts(d.host.take_notices())
-    let want: List<String> = ["piston 11 1 1 11 200 9 destroyed [] affected [8,9,10]", "piston 11 0 1 11 200 10 destroyed [] affected [8,9,10]"]
+    let want: List<String> = ["piston 11 1 1 11 200 9 destroyed [] affected [8,9,10]", "moved 11 [9] to [10] destroyed []", "piston 11 0 1 11 200 10 destroyed [] affected [8,9,10]", "moved 11 [10] to [9] destroyed []"]
     assert(notices == want, "{runtime}: sticky pull: {notices}")
 }
 
@@ -1332,7 +1399,7 @@ fn block_suggestions(rig: mut Rig, at: usize, command: String) -> List<String> {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir.copy(), "glow", String(GLOW), "\"registries\", \"events\"", wasm), "glow: building the fixture needs calx")
+    assert(build_plugin(dir.copy(), "glow", String(GLOW), "\"registries\", \"events\"", wasm, "1.8"), "glow: building the fixture needs calx")
     assert(build_plugin(dir.copy(), "dust", String(DUST), "\"events\"", wasm), "dust: building the fixture needs calx")
     assert(build_plugin(dir, "bright", String(BRIGHT), "\"registries\", \"modded_clients\", \"raw_packets\"", wasm), "bright: building the fixture needs calx")
 }

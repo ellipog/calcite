@@ -412,7 +412,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_heal
 
-生き物のエンティティが回復する直前です。サーバーはまだこのイベントを発火しません。
+プレイヤーが回復する直前です。その他のエンティティではまだ発火しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -421,8 +421,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
-| `amount` | `f32` | はい | 体力のポイント数。 |
-| `reason` | `str` | いいえ | 回復の理由。`regen`、`eating`、`magic` など。 |
+| `amount` | `f32` | はい | 体力のポイント数。0 以上の有限の値。 |
+| `reason` | `str` | いいえ | 回復の理由。`eating`、`peaceful`、`regen`、`magic`、`wither` のいずれか。 |
 
 ## effect_apply
 
@@ -494,7 +494,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## portal_use
 
-エンティティがポータルを通る直前です。サーバーはまだこのイベントを発火しません。
+プレイヤーがポータルを通る直前で、出口はまだ作られていません。その他のエンティティではまだ発火しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -504,7 +504,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `from` | [`handle:world`](README.md#handles) | いいえ | エンティティの移動元のワールド。 |
-| `to` | [`handle:world`](README.md#handles) | はい | エンティティの移動先のワールド。 |
+| `to` | [`handle:world`](README.md#handles) | はい | 移動先のワールド。別のワールドを設定すると `unsupported` が返ります。 |
 
 ## chunk_load
 
@@ -1098,3 +1098,66 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `before` | `nbt` | いいえ | スロット別の直前の装備。新規スナップショットでは空の複合タグです。 |
 | `after` | `nbt` | いいえ | 現在のスタックを次のスロット名で格納します（mainhand, offhand, feet, legs, chest, head, body, saddle）。 |
 | `unavailable` | `bool` | いいえ | 現在の装備がイベントに収まらない場合に true になり、両方の複合タグが空になります。以前のボーナスを破棄し、新規スナップショットを待ってください。 省略できます。 |
+
+## player_action
+
+確定したプレイヤーの行動。キャンセルはできません。省略可能な情報はこの行動にのみ対応します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 行動したプレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 行動したワールド。 |
+| `action` | `str` | いいえ | 行動のキー。イベントガイドを参照。 |
+| `tick` | `i64` | いいえ | 行動時のサーバーティック。 |
+| `x` | `f64` | いいえ | プレイヤーの x 座標。 |
+| `y` | `f64` | いいえ | プレイヤーの y 座標。 |
+| `z` | `f64` | いいえ | プレイヤーの z 座標。 |
+| `target` | `i32` | いいえ | そのワールドでの一時的なエンティティ ID。永続的なハンドルではありません。 省略できます。 |
+| `item` | `str` | いいえ | 関連アイテムの登録キー。 省略できます。 |
+| `weapon` | `str` | いいえ | 発射に使用した弓またはクロスボウの登録キー（取得できた場合）。 省略できます。 |
+| `slot` | `str` | いいえ | 修理した装備のスロット。 省略できます。 |
+| `amount` | `i32` | いいえ | 今回回復した耐久値。 省略できます。 |
+| `block_x` | `i32` | いいえ | 対象ブロックがある場合の x 座標。 省略できます。 |
+| `block_y` | `i32` | いいえ | 対象ブロックがある場合の y 座標。 省略できます。 |
+| `block_z` | `i32` | いいえ | 対象ブロックがある場合の z 座標。 省略できます。 |
+
+## block_placed
+
+主ブロックの設置と更新が完了しました。設置前にキャンセルするには block_place を使います。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 行動したプレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 行動したワールド。 |
+| `pos` | `block_pos` | いいえ | 主ブロックの位置。 |
+| `state` | `u32` | いいえ | 設置後の状態 ID。 |
+| `against` | `block_pos` | いいえ | クリックしたブロック。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使用した手。 |
+| `item` | `str` | いいえ | 元のアイテムの登録キー。 |
+| `tick` | `i64` | いいえ | 行動時のサーバーティック。 |
+
+## piston_committed
+
+ピストンが動き始めました。装置を有効にする前に移動先の最終状態を確認してください。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 75 | 1.8 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 行動したワールド。 |
+| `pos` | `block_pos` | いいえ | ピストンの位置。 |
+| `extending` | `bool` | いいえ | 伸びる場合は真。 |
+| `blocks` | `list:block_pos` | いいえ | 移動順の移動元。 |
+| `destinations` | `list:block_pos` | いいえ | 各移動元に対応する移動先。 |
+| `states` | `nbt` | いいえ | 同じ順序で移動元の状態 ID を格納した整数配列。 |
+| `destroyed` | `list:block_pos` | いいえ | 破壊された位置。 |

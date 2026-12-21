@@ -412,7 +412,7 @@ Uma criatura morreu.
 
 ## entity_heal
 
-Uma entidade viva está prestes a recuperar vida. O servidor ainda não dispara este evento.
+Um jogador está prestes a recuperar vida. As outras entidades ainda não disparam o evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -421,8 +421,8 @@ Uma entidade viva está prestes a recuperar vida. O servidor ainda não dispara 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
-| `amount` | `f32` | sim | Pontos de vida. |
-| `reason` | `str` | não | O motivo da cura, como `regen`, `eating` ou `magic`. |
+| `amount` | `f32` | sim | Pontos de vida, finitos e no mínimo 0. |
+| `reason` | `str` | não | O motivo: `eating`, `peaceful`, `regen`, `magic` ou `wither`. |
 
 ## effect_apply
 
@@ -494,7 +494,7 @@ Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este e
 
 ## portal_use
 
-Uma entidade vai atravessar um portal. O servidor ainda não dispara este evento.
+Um jogador vai atravessar um portal, antes de a saída ser construída. As outras entidades ainda não disparam o evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -504,7 +504,7 @@ Uma entidade vai atravessar um portal. O servidor ainda não dispara este evento
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
-| `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual a entidade vai. |
+| `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual ele vai. Informar outro mundo retorna `unsupported`. |
 
 ## chunk_load
 
@@ -1098,3 +1098,66 @@ Equipamento final do jogador na sincronização dos plugins. A primeira observa�
 | `before` | `nbt` | não | Equipamento anterior por slot ou um composto vazio em um novo retrato. |
 | `after` | `nbt` | não | Pilhas atuais por slot (mainhand, offhand, feet, legs, chest, head, body, saddle). |
 | `unavailable` | `bool` | não | Verdadeiro quando o equipamento não cabe no evento. Ambos os compostos ficam vazios. Descarte os bônus anteriores e aguarde um novo retrato. Opcional. |
+
+## player_action
+
+Ação já realizada pelo jogador. Não pode ser cancelada. Os dados opcionais descrevem apenas esta ação.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador que agiu. |
+| `world` | [`handle:world`](README.md#handles) | não | Mundo da ação. |
+| `action` | `str` | não | Chave da ação. Consulte o guia de eventos. |
+| `tick` | `i64` | não | Tick do servidor. |
+| `x` | `f64` | não | Coordenada x do jogador. |
+| `y` | `f64` | não | Coordenada y do jogador. |
+| `z` | `f64` | não | Coordenada z do jogador. |
+| `target` | `i32` | não | ID temporário da entidade nesse mundo, sem validade permanente. Opcional. |
+| `item` | `str` | não | Chave do item associado. Opcional. |
+| `weapon` | `str` | não | Chave do arco ou da besta que disparou o projétil, se conhecida. Opcional. |
+| `slot` | `str` | não | Espaço do item reparado. Opcional. |
+| `amount` | `i32` | não | Pontos de durabilidade restaurados. Opcional. |
+| `block_x` | `i32` | não | Coordenada x do bloco alvo, quando disponível. Opcional. |
+| `block_y` | `i32` | não | Coordenada y do bloco alvo, quando disponível. Opcional. |
+| `block_z` | `i32` | não | Coordenada z do bloco alvo, quando disponível. Opcional. |
+
+## block_placed
+
+Colocação confirmada do bloco principal após as atualizações. Use block_place para cancelar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador que agiu. |
+| `world` | [`handle:world`](README.md#handles) | não | Mundo da ação. |
+| `pos` | `block_pos` | não | Posição do bloco principal. |
+| `state` | `u32` | não | ID do estado final. |
+| `against` | `block_pos` | não | Bloco clicado. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | Mão usada. |
+| `item` | `str` | não | Chave do item original. |
+| `tick` | `i64` | não | Tick do servidor. |
+
+## piston_committed
+
+O pistão iniciou o movimento. Confira o estado final do destino antes de ativar um dispositivo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 75 | 1.8 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | Mundo da ação. |
+| `pos` | `block_pos` | não | Posição do pistão. |
+| `extending` | `bool` | não | Indica se está estendendo. |
+| `blocks` | `list:block_pos` | não | Origens na ordem de movimento. |
+| `destinations` | `list:block_pos` | não | Destino de cada origem. |
+| `states` | `nbt` | não | Vetor de inteiros com os IDs dos estados de origem na mesma ordem. |
+| `destroyed` | `list:block_pos` | não | Posições destruídas. |

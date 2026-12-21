@@ -1,0 +1,105 @@
+/// Saved points for a skill, rank or other plugin-defined track. Use in a
+/// serialized callback for the owning player. A track is private to the
+/// plugin. Keep the key stable and choose a new one for incompatible rules.
+module progression
+
+import calcite.{AbiError, DATA_OWNER_PLAYER, LIFETIME_SAVED, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT}
+import kit.{one_tag, to_bytes}
+import std.nbt.{Tag}
+
+/// Level zero starts at zero points. Each threshold opens one higher
+/// level. The final threshold is the cap. Thresholds are cumulative.
+pub struct Track {
+    pub key: String
+    pub thresholds: List<i64>
+}
+
+pub struct Progress {
+    pub revision: i64
+    pub points: i64
+    pub level: usize
+    pub highest: usize
+    pub next: i64?
+}
+
+pub struct ProgressChange {
+    pub before: Progress
+    pub after: Progress
+}
+
+impl ProgressChange {
+    /// Only first-time level gains qualify, even after a debit and regain.
+    pub fn unlocked(self, level: usize) -> bool {
+        return level > self.before.highest and level <= self.after.highest
+    }
+}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn corrupt() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+impl Track {
+    fn storage_key(self) -> String ! AbiError {
+        if self.key.is_empty() or self.key.len() > 128 or self.thresholds.is_empty() or self.thresholds.len() > 1024 { fail invalid() }
+        for i in 0..self.key.len() {
+            let c = self.key.byte_at(i)
+            if (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'_' or c == b'-' { continue }
+            fail invalid()
+        }
+        var last: i64 = 0
+        for n in self.thresholds {
+            if n <= last { fail invalid() }
+            last = n
+        }
+        return "ProgressV1_{self.key}"
+    }
+
+    fn snapshot(self, revision: i64, points: i64, peak: i64) -> Progress ! AbiError {
+        if revision < 0 or points < 0 or points > peak or peak > self.thresholds[self.thresholds.len() - 1] { fail corrupt() }
+        var level = 0usize
+        var highest = 0usize
+        for n in self.thresholds {
+            if n > peak { break }
+            highest += 1
+            if n <= points { level += 1 }
+        }
+        let next = if level < self.thresholds.len() { some(self.thresholds[level] - points) } else { none }
+        return Progress { revision: revision, points: points, level: level, highest: highest, next: next }
+    }
+
+    fn load(self, ctx: RegionCtx, player: Player, name: String) -> (Progress, i64) ! AbiError {
+        let bytes = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, name)
+        if bytes.is_empty() { return (try self.snapshot(0, 0, 0), 0) }
+        let Tag.Compound(m) = try one_tag(bytes) else fail corrupt()
+        let Tag.Long(revision) = m.find("revision") else fail corrupt()
+        let Tag.Long(points) = m.find("points") else fail corrupt()
+        let Tag.Long(peak) = m.find("peak") else fail corrupt()
+        if revision == 0 { fail corrupt() }
+        return (try self.snapshot(revision, points, peak), peak)
+    }
+
+    pub fn read(self, ctx: RegionCtx, player: Player) -> Progress ! AbiError {
+        let (snapshot, _) = try self.load(ctx, player, try self.storage_key())
+        return snapshot
+    }
+
+    /// Positive awards saturate at the cap. Spending more than the balance
+    /// fails. A successful request consumes its revision even at the cap.
+    /// This protects retries with the same revision, not external delivery.
+    pub fn change(self, ctx: RegionCtx, player: Player, revision: i64, delta: i64) -> ProgressChange ! AbiError {
+        if delta == 0 or revision < 0 { fail invalid() }
+        let name = try self.storage_key()
+        let (before, peak) = try self.load(ctx, player, name.copy())
+        if revision != before.revision or revision == i64.MAX { fail AbiError { code: STATUS_CONFLICT } }
+        if delta < -before.points { fail invalid() }
+        let cap = self.thresholds[self.thresholds.len() - 1]
+        let points = if delta >= cap - before.points { cap } else { before.points + delta }
+        let best = if points > peak { points } else { peak }
+        let after = try self.snapshot(revision + 1, points, best)
+        var fields = LinkedMap<String, Tag>()
+        fields.insert(String("revision"), Tag.Long(after.revision))
+        fields.insert(String("points"), Tag.Long(points))
+        fields.insert(String("peak"), Tag.Long(best))
+        try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, name, to_bytes(Tag.Compound(fields)))
+        return ProgressChange { before: before, after: after }
+    }
+}

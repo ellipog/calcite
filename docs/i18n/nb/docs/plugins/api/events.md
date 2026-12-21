@@ -412,7 +412,7 @@ En mob døde.
 
 ## entity_heal
 
-En levende entitet er i ferd med å få tilbake helse. Serveren utløser ikke denne hendelsen ennå.
+En spiller er i ferd med å få tilbake helse. Andre entiteter utløser den ikke ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -421,8 +421,8 @@ En levende entitet er i ferd med å få tilbake helse. Serveren utløser ikke de
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
-| `amount` | `f32` | ja | Helsepoeng. |
-| `reason` | `str` | nei | Årsaken, for eksempel `regen`, `eating` eller `magic`. |
+| `amount` | `f32` | ja | Helsepoeng, endelig og minst 0. |
+| `reason` | `str` | nei | Årsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
 
 ## effect_apply
 
@@ -494,7 +494,7 @@ En mob velger et nytt mål. Serveren utløser ikke denne hendelsen ennå.
 
 ## portal_use
 
-En entitet er på vei gjennom en portal. Serveren utløser ikke denne hendelsen ennå.
+En spiller er på vei gjennom en portal, før utgangen bygges. Andre entiteter utløser den ikke ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -504,7 +504,7 @@ En entitet er på vei gjennom en portal. Serveren utløser ikke denne hendelsen 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
-| `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. |
+| `to` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. En annen verden gir `unsupported`. |
 
 ## chunk_load
 
@@ -1098,3 +1098,66 @@ Spillerens endelige utstyr ved synkronisering av plugins. Første observasjon, r
 | `before` | `nbt` | nei | Forrige utstyr per plass eller en tom sammensatt tagg ved nytt øyeblikksbilde. |
 | `after` | `nbt` | nei | Gjeldende stabler etter plass (mainhand, offhand, feet, legs, chest, head, body, saddle). |
 | `unavailable` | `bool` | nei | Sann når utstyret ikke får plass i hendelsen. Begge taggene er tomme. Forkast tidligere bonuser og vent på et nytt øyeblikksbilde. Valgfritt. |
+
+## player_action
+
+Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denne handlingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 73 | 1.8 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som handlet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der handlingen skjedde. |
+| `action` | `str` | nei | Handlingsnøkkel. Se hendelsesveiledningen. |
+| `tick` | `i64` | nei | Servertikk for handlingen. |
+| `x` | `f64` | nei | Spillerens x-koordinat. |
+| `y` | `f64` | nei | Spillerens y-koordinat. |
+| `z` | `f64` | nei | Spillerens z-koordinat. |
+| `target` | `i32` | nei | Midlertidig ID for enheten i denne verdenen, ikke en varig referanse. Valgfritt. |
+| `item` | `str` | nei | Registernøkkel for gjenstanden. Valgfritt. |
+| `weapon` | `str` | nei | Registernøkkelen til buen eller armbrøsten som skjøt prosjektilet, hvis kjent. Valgfritt. |
+| `slot` | `str` | nei | Utstyrsplassen til den reparerte gjenstanden. Valgfritt. |
+| `amount` | `i32` | nei | Antall gjenopprettede holdbarhetspoeng. Valgfritt. |
+| `block_x` | `i32` | nei | Målblokkens x-koordinat hvis kjent. Valgfritt. |
+| `block_y` | `i32` | nei | Målblokkens y-koordinat hvis kjent. Valgfritt. |
+| `block_z` | `i32` | nei | Målblokkens z-koordinat hvis kjent. Valgfritt. |
+
+## block_placed
+
+Hovedblokken er plassert og oppdatert. Bruk block_place for å avbryte før plassering.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som handlet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der handlingen skjedde. |
+| `pos` | `block_pos` | nei | Hovedblokkens posisjon. |
+| `state` | `u32` | nei | Tilstands-ID etter plassering. |
+| `against` | `block_pos` | nei | Blokken spilleren klikket på. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som ble brukt. |
+| `item` | `str` | nei | Registernøkkelen til den opprinnelige gjenstanden. |
+| `tick` | `i64` | nei | Servertikk for handlingen. |
+
+## piston_committed
+
+Stempelet har startet bevegelsen. Kontroller sluttilstanden før en innretning aktiveres.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 75 | 1.8 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der handlingen skjedde. |
+| `pos` | `block_pos` | nei | Stemplets posisjon. |
+| `extending` | `bool` | nei | Om stempelet går ut. |
+| `blocks` | `list:block_pos` | nei | Startposisjoner i flytterekkefølge. |
+| `destinations` | `list:block_pos` | nei | Målposisjon for hver startposisjon. |
+| `states` | `nbt` | nei | Heltallstabell med opprinnelige tilstands-ID-er i samme rekkefølge. |
+| `destroyed` | `list:block_pos` | nei | Posisjoner som ble ødelagt. |
