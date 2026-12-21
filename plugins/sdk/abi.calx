@@ -15,12 +15,45 @@ extern "C" fn calx_write(stream: u32, ptr: *const u8, len: usize)
 extern "C" fn calx_random(ptr: *u8, len: usize)
 
 const STATUS_INTERNAL: i32 = -19
+const FRAME_DIRECTION_CLOSED: u64 = 2
 
 /// The ABI version this SDK was generated for, as `major << 16 | minor`. The host reads it before
 /// anything else and refuses another major version (D35).
 @export_c("calcite_v1_plugin_abi")
 fn plugin_abi() -> u32 {
     return 0x10007
+}
+
+/// A native translator's state, owned by one claimed connection. The SDK calls the
+/// factory on the first frame and reuses that value until close or a fault.
+pub interface ConnectionFrames {
+    fn frame(mut self, ctx: u64, target: u64, input_len: u32) -> i32
+}
+
+struct FrameRoot {
+    handler: dyn ConnectionFrames
+}
+
+extern "C" fn calcite_sdk_frame_root(value: u64) -> u64
+
+/// Dispatch a CALL_KIND_FRAME with TRANSLATE_FLAG_CONNECTION_HEAP. The root is
+/// inaccessible during dispatch, including to a recursive call. Only this module
+/// can turn it into a box. A trap abandons the entire instance.
+pub fn connection_frame(ctx: u64, target: u64, input_len: u32, create: fn() -> dyn ConnectionFrames) -> i32 {
+    let raw = unsafe { calcite_sdk_frame_root(0) }
+    if raw == 0 {
+        if ((target >> 8) & 0xFFu64) == FRAME_DIRECTION_CLOSED { return 0 }
+        return STATUS_INTERNAL
+    }
+    let cell: [u64; 1] = [raw]
+    var root = if raw == 1 {
+        Box(FrameRoot { handler: create() })
+    } else {
+        unsafe { cell.as_ptr().cast<*FrameRoot>().read().to_box() }
+    }
+    let result = root.value.handler.frame(ctx, target, input_len)
+    unsafe { _ = calcite_sdk_frame_root(u64(root.into_ptr().addr())) }
+    return result
 }
 
 fn wire_bool(b: bool) -> u32 {
