@@ -238,3 +238,22 @@ int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t seq
 | `items` | `bytes` | En navnløs NBT-liste med 1 til 36 gyldige stabler, opptil 262144 byte. Hver stabel må være innenfor sin grense. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_item_lore
+
+Erstatter beskrivelsene fra dette tillegget i inventaret og den åpne beholderen til én spiller. Bruker calcite:lore i custom_data eller gjenstandens ID i tilleggets navnerom. Den lagrede stabelen endres ikke. Kreativ modus viser originalen. Slettes ved ny innlasting eller frakobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 244 | 1.7 | region | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `rows` | `bytes` | En NBT-struktur med opptil 32 ID-er og 16 linjer per ID, 256 UTF-8-byte per linje og 8192 byte totalt. En tom liste skjuler beskrivelsen. Send null byte for å fjerne endringene. |
+
+Returnerer 0 når kallet lykkes.

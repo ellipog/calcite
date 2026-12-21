@@ -1,0 +1,154 @@
+/// A saved, plugin-local ledger for single-use revisions of non-stackable
+/// items. Only global callbacks issue and claim. Region writes to global
+/// records are not immediately visible to other regions in the same tick.
+///
+/// A claim reserves an exact successor before delivery. The plugin must
+/// recheck the old slot in its region, replace it only if still expected,
+/// then acknowledge the observed result in a later global callback. Never
+/// grant a second copy on timeout. Keep an unresolved delivery for recovery.
+/// The ledger, inventory and external effects do not share a crash commit.
+module item_instances
+
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT}
+import item_types.{register_private_component}
+import item_nbt.{item_bytes}
+import items.{ItemEdit, edit_item}
+import kit.{Ctx, bytes_of, one_tag, plugin_id, signed}
+import std.nbt.{Tag}
+
+const SEQUENCE: str = "ItemInstancesV1Next"
+
+pub struct ItemInstance {
+    pub serial: i64
+    pub revision: i64
+}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn corrupt() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+fn stale() -> AbiError { return AbiError { code: STATUS_CONFLICT } }
+
+/// Call once during load before registering items. Reserve these names in
+/// the plugin namespace. Never set them on a type's defaults.
+pub fn register_item_instances(ctx: GlobalCtx) ! AbiError {
+    _ = try register_private_component(ctx, "instance_id", Tag.String("long"))
+    _ = try register_private_component(ctx, "instance_revision", Tag.String("long"))
+}
+
+/// Read the stamp without granting permission to act on it. A cloned item
+/// has the same stamp. Only a successful global claim can spend a revision.
+pub fn instance_of<C: Ctx>(ctx: C, item: ItemEdit) -> ItemInstance? ! AbiError {
+    let owner = try plugin_id(ctx)
+    let id = try item.component(ctx, "{owner}:instance_id")
+    let rev = try item.component(ctx, "{owner}:instance_revision")
+    if id == none and rev == none { return none }
+    let Tag.Long(serial) = id else fail invalid()
+    let Tag.Long(revision) = rev else fail invalid()
+    if serial < 1 or revision < 1 or item.amount() != 1 { fail invalid() }
+    let Tag.Int(limit) = try item.component(ctx, "max_stack_size") else fail invalid()
+    if limit != 1 { fail invalid() }
+    return some(ItemInstance { serial: serial, revision: revision })
+}
+
+fn record_name(serial: i64) -> String { return "ItemInstancesV1_{serial}" }
+
+fn read(ctx: GlobalCtx, key: String) -> LinkedMap<String, Tag>? ! AbiError {
+    let bytes = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, key)
+    if bytes.is_empty() { return none }
+    let Tag.Compound(m) = try one_tag(bytes) else fail corrupt()
+    return some(m)
+}
+
+fn write(ctx: GlobalCtx, key: String, m: LinkedMap<String, Tag>) ! AbiError {
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, key, try item_bytes(Tag.Compound(m.copy())))
+}
+
+fn check(ctx: GlobalCtx, item: ItemEdit, pending: bool) -> (ItemInstance, LinkedMap<String, Tag>) ! AbiError {
+    let stamp = try instance_of(ctx, item) else fail invalid()
+    let record = try read(ctx, record_name(stamp.serial)) else fail stale()
+    let Tag.Long(rev) = record.find("revision") else fail corrupt()
+    let Tag.String(kind) = record.find("kind") else fail corrupt()
+    if rev != stamp.revision or kind != item.item_id() or record.contains("pending") != pending { fail stale() }
+    return (stamp, record.copy())
+}
+
+fn prepare(ctx: GlobalCtx, item: ItemEdit, serial: i64, revision: i64) -> List<u8> ! AbiError {
+    let owner = try plugin_id(ctx)
+    var next = item.copy()
+    try next.set("{owner}:instance_id", Tag.Long(serial))
+    try next.set("{owner}:instance_revision", Tag.Long(revision))
+    let bytes = try next.build(ctx)
+    // Keep pending storage bounded and below the host's record size limit.
+    if bytes.len() > 65536 { fail invalid() }
+    let marked = try instance_of(ctx, try edit_item(ctx, bytes.copy())) else fail invalid()
+    if marked.serial != serial or marked.revision != revision { fail invalid() }
+    return bytes
+}
+
+fn reserve(ctx: GlobalCtx, item: ItemEdit, serial: i64, revision: i64, bytes: List<u8>) ! AbiError {
+    var record = LinkedMap<String, Tag>()
+    record.insert("revision", Tag.Long(revision))
+    record.insert("kind", Tag.String(item.item_id()))
+    record.insert("pending", Tag.ByteArray(signed(bytes.copy())))
+    try write(ctx, record_name(serial), record)
+}
+
+/// Issue once for a fresh server-created item. Restrict issuance to trusted
+/// paths. Propagate failures out of the callback to discard staged writes.
+pub fn issue_instance(ctx: GlobalCtx, item: ItemEdit) -> List<u8> ! AbiError {
+    if (try instance_of(ctx, item)) != none { fail stale() }
+    var serial = 1i64
+    if let counter = try read(ctx, String(SEQUENCE)) {
+        let Tag.Long(next) = counter.find("next") else fail corrupt()
+        serial = next
+    }
+    if serial < 1 or serial == i64.MAX { fail stale() }
+    if (try read(ctx, record_name(serial))) != none { fail stale() }
+    let bytes = try prepare(ctx, item, serial, 1)
+    var counter = LinkedMap<String, Tag>()
+    counter.insert("next", Tag.Long(serial + 1))
+    try write(ctx, String(SEQUENCE), counter)
+    try reserve(ctx, item, serial, 1, bytes)
+    return bytes
+}
+
+/// Validate the proposed change before reserving it. A stale, retired,
+/// pending or mismatched stamp cannot reserve another revision.
+pub fn advance_instance(ctx: GlobalCtx, original: List<u8>, replacement: ItemEdit) -> List<u8> ! AbiError {
+    let item = try edit_item(ctx, original)
+    let (stamp, _) = try check(ctx, item, false)
+    let proposed = try instance_of(ctx, replacement) else fail invalid()
+    if proposed.serial != stamp.serial or proposed.revision != stamp.revision or item.item_id() != replacement.item_id() or stamp.revision == i64.MAX { fail stale() }
+    let revision = stamp.revision + 1
+    let bytes = try prepare(ctx, replacement, stamp.serial, revision)
+    try reserve(ctx, replacement, stamp.serial, revision, bytes)
+    return bytes
+}
+
+/// Retrieve the reserved stack for reconciliation. A pending revision is
+/// locked until the exact delivered stack has been observed.
+pub fn pending_instance(ctx: GlobalCtx, serial: i64) -> List<u8>? ! AbiError {
+    if serial < 1 { fail invalid() }
+    let record = try read(ctx, record_name(serial)) else return none
+    let pending = record.find("pending") else return none
+    let bytes = match bytes_of(pending) { ok(v) => v, err(_) => fail corrupt() }
+    let (stamp, _) = try check(ctx, try edit_item(ctx, bytes.copy()), true)
+    if stamp.serial != serial { fail corrupt() }
+    return some(bytes)
+}
+
+/// Call with the observed, unchanged delivered stack. Acknowledge once.
+pub fn acknowledge_instance(ctx: GlobalCtx, observed: List<u8>) ! AbiError {
+    let item = try edit_item(ctx, observed)
+    let (stamp, saved) = try check(ctx, item, true)
+    var record = saved.copy()
+    let pending = record.remove("pending") else fail corrupt()
+    let bytes = match bytes_of(pending) { ok(v) => v, err(_) => fail corrupt() }
+    if (try one_tag(bytes)) != (try one_tag(observed)) { fail stale() }
+    try write(ctx, record_name(stamp.serial), record)
+}
+
+/// Retire a confirmed revision. The serial counter must never be reset.
+pub fn retire_instance(ctx: GlobalCtx, original: List<u8>) ! AbiError {
+    let (stamp, _) = try check(ctx, try edit_item(ctx, original), false)
+    try ctx.data_remove(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, record_name(stamp.serial))
+}

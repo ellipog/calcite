@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 6u
-#define CALCITE_V1_ABI_VERSION 0x10006u
-#define CALCITE_V1_FN_COUNT 244u
+#define CALCITE_V1_ABI_MINOR 7u
+#define CALCITE_V1_ABI_VERSION 0x10007u
+#define CALCITE_V1_FN_COUNT 245u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1403,6 +1403,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_experience)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_done)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
     int32_t (*player_teleport_cost)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+    int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2449,6 +2450,12 @@ CALCITE_V1_IMPORT("player_advancement_done") int32_t calcite_v1_player_advanceme
  * requested world are allowed. (ID 243)
  */
 CALCITE_V1_IMPORT("player_teleport_cost") int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+/* Replace this plugin's display lore for one viewer's inventory and open container. Matches the
+ * stack's calcite:lore key in custom_data, or its registered item ID when no key is present. Only
+ * the calling plugin's namespace is accepted. The saved stack stays unchanged. Creative mode shows
+ * the original. Changes last until replaced, plugin reload or disconnect. (ID 244)
+ */
+CALCITE_V1_IMPORT("player_item_lore") int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

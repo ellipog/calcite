@@ -238,3 +238,22 @@ int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t seq
 | `items` | `bytes` | 无名 NBT 列表，含1至36组有效物品，最多262144字节。各组不能超过自身堆叠上限。 |
 
 成功时返回 0。
+
+## player_item_lore
+
+替换该插件在某位玩家背包和打开容器中的物品说明。按 custom_data 中的 calcite:lore 或物品 ID 匹配，仅限插件自己的命名空间。不修改存档，创造模式显示原文。插件重载或断开连接时清除。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 244 | 1.7 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域的玩家。 |
+| `rows` | `bytes` | NBT 复合标签，最多 32 个 ID，每个 ID 最多 16 行，每行最多 256 个 UTF-8 字节，共 8192 字节。空列表隐藏说明，零字节清除全部覆盖。 |
+
+成功时返回 0。

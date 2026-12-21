@@ -50,6 +50,61 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `inventory_get(inventory, slot)` | 槽位中的堆叠，格式为 NBT；空槽位为空字节。 | 槽位超过 40 时返回 `bad_argument`。`stale_handle`、`out_of_region`。 |
 | `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。`stale_handle`、`out_of_region`。 |
 
+## 自定义物品
+
+加载时使用 `registries` 权限注册类型。原生插件和 Wasm 插件使用同一套 SDK。服务器保存的是 `smith:charm`。如果没有资源包提供的模型，原版客户端会显示绿宝石。仅由服务器发放的物品应设置 `creative: false`。
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{plugin}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Part}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", name: "Smith", version: "0.1.0")
+pub struct Smith {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var charm = ItemType { base: "minecraft:emerald", max_stack: 1, creative: false }
+        charm.components.insert("smith:charges", Tag.Int(7))
+        _ = try charm.register(ctx, "charm")
+    }
+}
+
+pub fn make_charm(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var item = try new_item("smith:charm")
+    try item.named("Aurora")
+    try item.model("smith:aurora")
+    try item.glint(true)
+    return try item.build(ctx)
+}
+
+pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
+    if stack.is_empty() { return none }
+    var item = try edit_item(ctx, stack)
+    if item.item_id() != "smith:charm" { return none }
+    let Tag.Int(n) = try item.component(ctx, "smith:charges") else return none
+    if n < 1 { return none }
+    try item.set("smith:charges", Tag.Int(n - 1))
+    return some(try item.build(ctx))
+}
+```
+
+`player_item_lore` 为单个玩家替换插件显示的说明。用 `ViewerLore.put` 指定本地路径，再在玩家所在区域调用 `send` 发送整张表。更新时重发，发送空表即可清除。默认键为注册 ID。`viewer_key` 可在任意物品的 `custom_data` 中设置可见的 `calcite:lore` 选择器，仅用于显示。创造模式显示原始说明。玩家断开连接或插件重载时清除该表。
+
+在同一次区域回调中，将 `inventory_get` 读取的当前物品传给 `spend`，仅在返回 `some` 时调用 `inventory_set`。`build` 验证整组物品，不修改背包。请勿写回上一次回调的快照。
+
+`change` 检查修改记录，`component` 读取实际生效的值。`unset` 屏蔽默认值，`reset` 恢复默认值，`copy_component` 复制一个解析后的值。`set` 可设置编解码器支持的持久化组件。`Tool` 按顺序分别判断挖掘速度和掉落资格。`modifier` 替换一个属性与 ID 的组合，`on_consume` 追加一个效果。
+
+`put_data` 和 `put_tag` 将带命名空间的数据存入客户端可见的 `custom_data`。请勿依赖这些值判定剩余次数或所有权。私有组件只保留在服务器上，其他服务器插件也可读取。
+
 ## 物品和容器 {#items-and-containers}
 
 | 调用 | 作用 | 失败情况 |

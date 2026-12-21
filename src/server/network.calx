@@ -920,6 +920,7 @@ struct Connection {
     name: String?
     profile: GameProfile?
     skins: Box<SkinLayers>? = none
+    item_lore: Box<ViewerLore>? = none
     // The profile a Velocity proxy forwarded, while the login waits for its turn at `pre_auth`.
     forwarded: GameProfile? = none
     // The address a login comes from, `origin_key`'s, which its waits at `pre_auth` and
@@ -1149,6 +1150,54 @@ fn next_container_state(state: i32, virtual_menu: bool, latest: mut i32) -> i32 
 // property shared across player directory snapshots, even under an override.
 const SKIN_SYNC_INTERVAL: i64 = 20
 const SKIN_SYNC_BURST: i64 = 3
+
+// The projected stack is used only by the recipient's inventory packet
+// encoder. Listeners, saves, click checks and other viewers keep the original.
+struct ViewerLore {
+    layers: List<(usize, u64, Tag)> = []
+    dirty: bool = false
+}
+
+impl ViewerLore {
+    fn replace(mut self, owner: usize, epoch: u64, rows: own Tag) {
+        for (i, e, old) in self.layers {
+            if i == owner and e == epoch and old.java_equals(rows) { return }
+        }
+        let before = self.layers.len()
+        self.layers.retain(|layer| layer.0 != owner)
+        if let Tag.Compound(m) = rows {
+            if not m.is_empty() {
+                self.layers.push((owner, epoch, rows.copy()))
+                self.dirty = true
+                return
+            }
+        }
+        if self.layers.len() != before { self.dirty = true }
+    }
+
+    fn project(self, stack: Tag) -> Tag? {
+        let Tag.Compound(m) = stack else return none
+        let Tag.Str(id) = m.find(String("id")) else return none
+        var key = id.copy()
+        if let Tag.Compound(parts) = m.find(String("components")) {
+            if let Tag.Compound(data) = parts.find(String("minecraft:custom_data")) {
+                if let Tag.Str(k) = data.find(String("calcite:lore")) { key = k.copy() }
+            }
+        }
+        for (_, _, rows) in self.layers {
+            let Tag.Compound(values) = rows else continue
+            let lore = values.find(key.copy()) else continue
+            var top = m.copy()
+            var patch = JavaHashMap<String, Tag>()
+            if let Tag.Compound(parts) = top.remove("components") { patch = parts }
+            _ = patch.remove("!minecraft:lore")
+            patch.insert(String("minecraft:lore"), lore.copy())
+            top.insert(String("components"), Tag.Compound(patch))
+            return some(Tag.Compound(top))
+        }
+        return none
+    }
+}
 
 struct SkinLayers {
     original: Shared<ProfileProperty>? = none
@@ -35697,7 +35746,7 @@ impl Network {
             let n = menu_of(usize(i))
             let stack = c.player.inventory.menu_slot(n)
             c.player.menu.set_remote(n, stack.copy())
-            let sent = self.sent_stack(stack)
+            let sent = self.viewer_stack(c, stack)
             self.send(mut c, ClientboundSetPlayerInventory { slot: i32.wrap(i), stack: sent }, State.Play)
         }
     }
@@ -36568,8 +36617,9 @@ impl Network {
             self.finish_registry_reload()
         }
         for slot in self.by_joining() {
-            if self.connections[slot]!.value!.player.rank == none and self.connections[slot]!.value!.skins == none { continue }
+            if self.connections[slot]!.value!.player.rank == none and self.connections[slot]!.value!.skins == none and self.connections[slot]!.value!.item_lore == none { continue }
             var con = self.take_conn(slot)!
+            self.refresh_item_lore(mut con)
             self.expire_skin_layers(mut con)
             self.expire_prefix_layers(mut con)
             self.put_conn(slot, con)
@@ -37760,6 +37810,14 @@ impl Network {
                 }
                 self.put_conn(slot, c)
             },
+            PlayerChange.ItemLore(raw, epoch, rows) => {
+                if self.plugin_epoch(owner) != some(epoch) { return }
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                if c.item_lore == none and not rows.is_empty() { c.item_lore = some(Box(ViewerLore {})) }
+                if let view = mut c.item_lore { view.value.replace(owner, epoch, Tag.Compound(rows.copy())) }
+                self.put_conn(slot, c)
+            },
             PlayerChange.Title(raw, title, subtitle, fade_in, stay, fade_out) => {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.take_conn(slot) else return
@@ -37787,7 +37845,7 @@ impl Network {
             PlayerChange.OpenBook(raw, item) => {
                 let slot = self.plugin_teleport_slot(raw) else return
                 var c = self.take_conn(slot) else return
-                let original = self.sent_stack(held_marked(c, 0))
+                let original = self.viewer_stack(c, held_marked(c, 0))
                 let held = c.player.selected
                 self.send(mut c, ClientboundSetPlayerInventory { slot: held, stack: item.copy() }, State.Play)
                 self.send(mut c, ClientboundOpenBook { hand: 0 }, State.Play)
@@ -37916,6 +37974,7 @@ impl Network {
     }
 
     fn expire_player_change(mut self, c: mut Connection) {
+        if c.item_lore != none { self.refresh_item_lore(mut c) }
         let expired = if let origin = c.mining_origin {
             self.driver.value == none or self.driver.value!.host.permission_tick.wrapping_sub(origin.tick) > 200
         } else { false }
@@ -39873,13 +39932,40 @@ impl Network {
 
     // The inventory menu's 46 slots, as `sendAllDataToRemote` sends them, its state up one: what's
     // in the player's inventory, or nothing in a world without its registries (D372).
+    fn refresh_item_lore(mut self, c: mut Connection) {
+        if c.phase != Phase.Play or c.registry_configuring or c.closing or c.gone { return }
+        var state = c.item_lore.take() else return
+        let old = state.value.layers.len()
+        state.value.layers.retain(|layer| self.plugin_epoch(layer.0) == some(layer.1))
+        let refresh = state.value.dirty or old != state.value.layers.len()
+        state.value.dirty = false
+        if not state.value.layers.is_empty() { c.item_lore = some(state) }
+        if refresh {
+            self.send_inventory(mut c)
+            if c.player.container != none { self.send_container(mut c) }
+        }
+    }
+
+    fn viewer_stack(mut self, c: Connection, stack: Tag?) -> SentStack {
+        if c.player.mode != GameType.Creative {
+            if let view = c.item_lore {
+                if let current = stack {
+                    if let projected = view.value.project(current) {
+                        return self.sent_stack(some(projected.copy()))
+                    }
+                }
+            }
+        }
+        return self.sent_stack(stack)
+    }
+
     fn send_inventory(mut self, con: mut Connection) {
         con.player.menu_state = (con.player.menu_state + 1) & 32767
         var slots = List<SentStack>()
         for n in 0..MENU_SLOTS {
-            slots.push(self.sent_stack(con.player.inventory.menu_slot(n)))
+            slots.push(self.viewer_stack(con, con.player.inventory.menu_slot(n)))
         }
-        let carried = self.sent_stack(con.player.menu.carried)
+        let carried = self.viewer_stack(con, con.player.menu.carried)
         // The client has it all now, as `RemoteSlot.force` takes it (D374).
         con.player.menu.sent_all(Slots { inv: con.player.inventory.copy() })
         let state = con.player.menu_state
@@ -39943,7 +40029,7 @@ impl Network {
             let send = con.player.menu.sync_slot(n, current.copy(), taken)
             if send {
                 self.items = some(taken)
-                let sent = self.sent_stack(current)
+                let sent = self.viewer_stack(con, current)
                 con.player.menu_state = (con.player.menu_state + 1) & 32767
                 let state = con.player.menu_state
                 self.send(mut con, ClientboundContainerSetSlot { container_id: 0, state_id: state, slot: i16.wrap(n), stack: sent }, State.Play)
@@ -39959,7 +40045,7 @@ impl Network {
         let carried = con.player.menu.sync_carried(taken)
         self.items = some(taken)
         if carried {
-            let sent = self.sent_stack(con.player.menu.carried)
+            let sent = self.viewer_stack(con, con.player.menu.carried)
             self.send(mut con, ClientboundSetCursorItem { stack: sent }, State.Play)
         }
     }
@@ -43371,7 +43457,7 @@ impl Network {
                         con.player.menu.set_remote(0, made.copy())
                         con.player.menu_state = (con.player.menu_state + 1) & 32767
                         let state = con.player.menu_state
-                        let sent = self.sent_stack(made)
+                        let sent = self.viewer_stack(con, made)
                         self.send(mut con, ClientboundContainerSetSlot { container_id: 0, state_id: state, slot: 0i16, stack: sent }, State.Play)
                     } else {
                         // The crafting table's menu they have open, with its own ID and state.
@@ -43381,7 +43467,7 @@ impl Network {
                             open.state = next_container_state(open.state, false, mut con.virtual_state)
                             let (id, state) = (open.id, open.state)
                             con.player.container = some(open)
-                            let sent = self.sent_stack(made)
+                            let sent = self.viewer_stack(con, made)
                             self.send(mut con, ClientboundContainerSetSlot { container_id: id, state_id: state, slot: 0i16, stack: sent }, State.Play)
                         }
                     }
@@ -43395,7 +43481,7 @@ impl Network {
                     }
                 },
                 Effect.Placed(slot, stack) => {
-                    let sent = self.sent_stack(stack)
+                    let sent = self.viewer_stack(con, stack)
                     self.send(mut con, ClientboundSetPlayerInventory { slot: i32.wrap(slot), stack: sent }, State.Play)
                 },
                 Effect.Dropped(stack, alone) => self.drop_item(mut con, stack, false, alone),
@@ -45650,9 +45736,9 @@ impl Network {
         open.menu.sent_all(slots)
         var items = List<SentStack>()
         for n in 0..open.menu.slots() {
-            items.push(self.sent_stack(stack_in(slots, n)))
+            items.push(self.viewer_stack(con, stack_in(slots, n)))
         }
-        let carried = self.sent_stack(open.menu.carried)
+        let carried = self.viewer_stack(con, open.menu.carried)
         let (id, state) = (open.id, open.state)
         con.player.container = some(open)
         self.send(mut con, ClientboundContainerSetContent { container_id: id, state_id: state, items: items, carried: carried }, State.Play)
@@ -45762,7 +45848,7 @@ impl Network {
             let (id, state) = (o.id, o.state)
             con.player.container = some(o)
             if send {
-                let sent = self.sent_stack(current)
+                let sent = self.viewer_stack(con, current)
                 self.send(mut con, ClientboundContainerSetSlot { container_id: id, state_id: state, slot: i16.wrap(n), stack: sent }, State.Play)
             }
         }
@@ -45784,7 +45870,7 @@ impl Network {
         let suppressed = open.menu.is_suppressed()
         con.player.container = some(open)
         if carried {
-            let sent = self.sent_stack(held)
+            let sent = self.viewer_stack(con, held)
             self.send(mut con, ClientboundSetCursorItem { stack: sent }, State.Play)
         }
         if not gone and not suppressed {
@@ -128016,6 +128102,7 @@ impl Network {
         con.player.previous_mode = some(con.player.mode)
         con.mining_origin = none
         con.player.mode = mode
+        if let view = mut con.item_lore { view.value.dirty = true }
         con.player.abilities.update(mode)
         if con.player.abilities.flying and mode != GameType.Spectator and self.near_ground(con) {
             con.player.abilities.flying = false
@@ -163843,6 +163930,27 @@ fn install_local_owner(server: mut Network) {
     server.settings.online_mode = true
     server.settings.local_identity_provider = String("bridge")
     server.install_plugins(host)
+}
+
+@test
+fn item_lore_queued_before_reload() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    install_local_owner(mut server)
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    let player = plugin_player(c)
+    server.put_conn(slot, c)
+    var rows = JavaHashMap<String, Tag>()
+    rows.insert(String("bridge:gem"), Tag.List([Tag.Str(String("old"))]))
+    let epoch = server.plugin_epoch(0)!
+    let queued = PlayerChange.ItemLore(player, epoch, rows.copy())
+    if let host = mut server.driver.value { host.host.plugins[0].reload_epoch += 1 }
+    server.player_change(0, queued)
+    assert(server.connections[slot]!.value!.item_lore == none)
+    server.player_change(0, PlayerChange.ItemLore(player, epoch + 1, rows))
+    assert(server.connections[slot]!.value!.item_lore != none)
 }
 
 @test

@@ -238,3 +238,22 @@ int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t seq
 | `items` | `bytes` | Lista NBT sem nome com 1 a 36 pilhas válidas, até 262144 bytes. Cada pilha deve respeitar o próprio limite. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_item_lore
+
+Substitui a descrição deste plugin no inventário e no recipiente aberto de um jogador. Usa calcite:lore em custom_data ou o ID do item no namespace do plugin. Não altera a pilha salva. O modo criativo mostra o original. Expira ao recarregar ou desconectar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 244 | 1.7 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador desta região. |
+| `rows` | `bytes` | Composto NBT com até 32 IDs e 16 linhas por ID, 256 bytes UTF-8 por linha e 8192 bytes no total. Uma lista vazia oculta a descrição. Envie zero bytes para limpar as alterações. |
+
+Retorna 0 se a operação for bem-sucedida.

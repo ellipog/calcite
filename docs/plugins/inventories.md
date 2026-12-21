@@ -50,6 +50,61 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 | `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `stale_handle`, `out_of_region`. |
 
+## Custom items
+
+Register the type during load with the `registries` grant. Both native and Wasm plugins can use the same SDK. The server saves `smith:charm`. A vanilla client sees an emerald unless a resource pack supplies the custom model. Set `creative: false` for an item players should only receive from the server.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{plugin}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Part}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", name: "Smith", version: "0.1.0")
+pub struct Smith {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var charm = ItemType { base: "minecraft:emerald", max_stack: 1, creative: false }
+        charm.components.insert("smith:charges", Tag.Int(7))
+        _ = try charm.register(ctx, "charm")
+    }
+}
+
+pub fn make_charm(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var item = try new_item("smith:charm")
+    try item.named("Aurora")
+    try item.model("smith:aurora")
+    try item.glint(true)
+    return try item.build(ctx)
+}
+
+pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
+    if stack.is_empty() { return none }
+    var item = try edit_item(ctx, stack)
+    if item.item_id() != "smith:charm" { return none }
+    let Tag.Int(n) = try item.component(ctx, "smith:charges") else return none
+    if n < 1 { return none }
+    try item.set("smith:charges", Tag.Int(n - 1))
+    return some(try item.build(ctx))
+}
+```
+
+`player_item_lore` replaces one plugin’s display lines for one viewer. Use `ViewerLore.put` with a local path, then `send` the complete table from the viewer’s region. Resend after a change, or send an empty table to clear it. For a custom item the key defaults to its registered ID. `viewer_key` sets the visible `calcite:lore` selector in `custom_data` on any stack. Only use this selector for display. Creative mode shows saved lore. A disconnect or plugin reload drops the table.
+
+In one region callback, pass the current slot from `inventory_get` to `spend`. Only call `inventory_set` if it returns `some`. `build` checks the whole stack without touching the inventory. Never write back a snapshot from an earlier callback.
+
+`change` inspects the patch. `component` reads the effective value. `unset` masks a default, `reset` restores it, and `copy_component` transfers one resolved value. Use `set` for any saved component its codec accepts. `Tool` rules resolve speed and drops separately in order. `modifier` replaces one attribute and ID pair. `on_consume` appends an effect.
+
+`put_data` and `put_tag` store namespaced, client-visible `custom_data`. Never trust it for charges or ownership. A private component stays on the server and is readable by other server plugins.
+
 ## Items and containers
 
 | Call | Does | Fails with |

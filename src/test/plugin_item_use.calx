@@ -5,7 +5,7 @@ module test.plugin_item_use
 import plugin.abi_v1.{EVENT_PLAYER_USE_ITEM}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
-import protocol.play.{ClientboundCooldown, ClientboundOpenScreen, ClientboundSetEntityData, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundUseItem}
+import protocol.play.{ClientboundCooldown, ClientboundOpenScreen, ClientboundSetEntityData, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundInteract, ServerboundPlayerInput, ServerboundPunch, ServerboundUseItem, ServerboundUseItemOn}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.link.{Link}
@@ -16,16 +16,47 @@ import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.pos.{BlockPos}
 
 const ACTION: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.{AbiError, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, AbilityGate, ability_input}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "action", api: "1.6")
 pub struct Action {
     request: Request
+    hit_block: HitBlock
+    hit_entity: HitEntity
+    punch: Punch
+}
+
+fn targeted(ctx: RegionCtx, e: Event, trigger: u32, label: String) ! AbiError {
+    let input = try ability_input(ctx, e) else fail AbiError { code: -10 }
+    var action = input
+    let rule = Ability { item: "minecraft:blaze_rod", trigger: trigger, hand: some(HAND_MAIN), sneaking: some(true) }
+    assert(not action.matches(Ability { item: "minecraft:blaze_rod" }))
+    assert(try action.claim(ctx, rule))
+    assert(not (try action.claim(ctx, rule)))
+    if trigger != EVENT_PLAYER_SWING { assert(try ctx.event_cancelled()) }
+    try ctx.log(LOG_LEVEL_INFO, label)
+}
+
+@on("player_interact_block")
+pub fn hit_block(ctx: RegionCtx, e: Event) ! AbiError {
+    try targeted(ctx, e, EVENT_PLAYER_INTERACT_BLOCK, "block")
+}
+
+@on("player_interact_entity")
+pub fn hit_entity(ctx: RegionCtx, e: Event) ! AbiError {
+    try targeted(ctx, e, EVENT_PLAYER_INTERACT_ENTITY, "entity")
+}
+
+@on("player_swing")
+pub fn punch(ctx: RegionCtx, e: Event) ! AbiError {
+    try targeted(ctx, e, EVENT_PLAYER_SWING, "swing")
 }
 
 @on("player_use_item")
@@ -35,6 +66,22 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -2 }
     let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -3 }
     let Tag.String(id) = stack["id"] else fail AbiError { code: -4 }
+    let input = try ability_input(ctx, e) else fail AbiError { code: -11 }
+    var action = input.copy()
+    assert(action.item == id and action.hand == u32.wrap(hand))
+    assert(action.slot == (if hand == 0 { 0u32 } else { 40u32 }))
+    if id == "minecraft:blaze_rod" {
+        let normal = Ability { item: id.copy(), hand: some(HAND_OFF), sneaking: some(false) }
+        assert(not action.matches(normal))
+        assert(not action.matches(Ability { item: id.copy(), hand: some(HAND_MAIN) }))
+        let shifted = Ability { item: id.copy(), hand: some(HAND_OFF), sneaking: some(true), cooldown_ticks: 17 }
+        var gate = AbilityGate.new()
+        assert(try gate.claim(ctx, mut action, shifted))
+        var second = input.copy()
+        assert(not (try gate.claim(ctx, mut second, shifted)))
+        try ctx.log(LOG_LEVEL_INFO, "shift offhand")
+        return
+    }
     assert(e.fields["sneaking"] == Tag.Byte(0))
     assert(e.fields["handled"] == Tag.Byte(0) and e.fields["cooldown_ticks"] == Tag.Int(0))
     try ctx.log(LOG_LEVEL_INFO, "{name} {hand} {id}")
@@ -42,15 +89,21 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
     if id == "minecraft:compass" {
         let menu = try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3")
         _ = try ctx.inventory_open_virtual(p, menu, to_bytes(Tag.String(String("Gear"))))
-        try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
-        try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(22)))
+        let rule = Ability { item: "minecraft:compass", sneaking: some(false), cooldown_ticks: 22 }
+        var another = input.copy()
+        assert(try action.claim(ctx, rule))
+        assert(not (try action.claim(ctx, rule)))
+        assert(not (try another.claim(ctx, Ability { item: id.copy(), cooldown_ticks: 5 })))
         return
     }
     if id == "minecraft:bow" {
         try Event.cancel(ctx, true)
+        assert(not (try action.claim(ctx, Ability { item: id.copy() })))
         return
     }
     for bad in [-1, 72001] {
+        let err(invalid) = action.claim(ctx, Ability { item: id.copy(), cooldown_ticks: bad }) else fail AbiError { code: -12 }
+        assert(invalid.code == STATUS_BAD_ARGUMENT)
         let err(problem) = ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(bad))) else fail AbiError { code: -5 }
         assert(problem.code == STATUS_BAD_ARGUMENT)
     }
@@ -68,6 +121,7 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
         // The edit must not turn this request into a throw of the new item.
         let inv = try ctx.player_inventory(p)
         try ctx.inventory_set(inv, 0, to_bytes(parse_snbt("\{id:'minecraft:snowball',count:1\}")!))
+        assert(not (try action.claim(ctx, Ability { item: id.copy() })))
         return
     }
     try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
@@ -217,9 +271,29 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         check(mut rig, "if items entity Steve weapon.mainhand minecraft:compass")
         rig.tick_n(42)
     }
+    if active {
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:blaze_rod")
+        rig.console("item replace entity Steve weapon.offhand with minecraft:blaze_rod")
+        rig.console("setblock 1 -60 0 minecraft:stone")
+        rig.console("tp Alex 0.5 -60 2.5")
+        rig.accept_pending(alex)
+        rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+        rig.tick_n(3)
+        rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 20 }, State.Play))
+        rig.tick_n(2)
+        let target = rig.clients[alex].id
+        rig.send(steve, packet(ServerboundInteract { entity_id: target, hand: 0, rest: [0u8, 1u8] }, State.Play))
+        rig.tick_n(2)
+        rig.send(steve, packet(ServerboundPunch {}, State.Play))
+        rig.tick_n(2)
+        request(mut rig, steve, 1, 21, [(String("minecraft:blaze_rod"), 17)], repeat: true)
+        check(mut rig, "if items entity Steve weapon.offhand minecraft:blaze_rod")
+        rig.send(steve, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+        rig.tick_n(18)
+    }
     rig.console("gamemode spectator Steve")
     rig.tick_n(3)
-    request(mut rig, steve, 1, 20, [])
+    request(mut rig, steve, 1, 23, [])
     let driver = mut rig.server.driver.value else panic("missing item-use driver")
     let got = notices(mut driver.host)
     let expected: List<String> = [
@@ -229,6 +303,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("Steve 0 minecraft:snowball"), String("Steve 1 minecraft:snowball"),
         String("Steve 0 minecraft:ender_pearl"), String("Steve 1 minecraft:ender_pearl"), String("Steve 0 minecraft:snowball"),
         String("Steve 0 minecraft:bow"), String("Steve 0 minecraft:compass"),
+        String("block"), String("entity"), String("swing"), String("shift offhand"),
     ]
     if active {
         assert(got == expected, "uses {got}, expected {expected}")
@@ -256,14 +331,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 13 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        assert(got.len() == 17 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 13usize } else { 0usize }), "item use events {trace}")
+    assert(trace.len() == (if active { 17usize } else { 0usize }), "item use events {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!

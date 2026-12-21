@@ -1983,4 +1983,12 @@ int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uin
     return t->player_teleport_cost(t->host, ctx, player, to_ptr, to_len, levels);
 }
 
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 244u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_item_lore) + sizeof(t->player_item_lore) || t->player_item_lore == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_item_lore(t->host, ctx, player, rows_ptr, rows_len);
+}
+
 #endif
