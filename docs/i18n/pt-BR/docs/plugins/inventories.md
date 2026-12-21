@@ -71,4 +71,12 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
+## Mudar o título sem reabrir o baú
+
+Para mudar de página em um baú virtual rastreado, passe a edição de `inventory_edit_virtual` para `inventory_set_virtual_title` na mesma chamada. Atualize os espaços nessa mesma edição. Se uma gravação falhar, a edição inteira será descartada.
+
+## Entregar um kit completo
+
+Em um comando de entrega de kits na região do jogador, consulte `player_grant_sequence` e passe o número seguinte para `player_grant_items`. Se o kit inteiro não couber, nenhum item será entregue. Confira a sequência em um comando posterior antes de marcar o kit como recebido.
+
 Referência (em inglês): [inventory](../../../../../docs/plugins/api/inventory.md).

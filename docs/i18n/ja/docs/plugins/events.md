@@ -161,6 +161,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## イベント {#events}
 
+クライアントはどちらの手でも `"player_use_item"` を送信できます。ブロックやエンティティへの操作が処理されなかった後にも届くため、空中を狙ったとは限りません。`hand`、`item`、`sneaking` を確認します。独自の動作には `handled` を true にし、必要に応じて `cooldown_ticks`（0～72000）を設定します。アイテムは残り、通常のクールダウングループが使われます。キャンセルが優先され、その場合はクールダウンが始まりません。素手、観戦中、クールダウン中は発生しません。
+
 `"player_swing"` はサーバーが処理する前のスイング要求を通知します。メインハンド、空でなければそのアイテム、サーバー上のスニーク状態を示します。`"player_slot_change"` で変更を拒否すると、アイテム使用を中断せずに元のスロットを再送します。
 
 `"falling_block_land"` は着地時の設置またはアイテムのドロップを通知します。ハンドラーの実行中に落下ブロックを参照できます。`"resource_pack_status"` はパックの UUID とクライアントが報告した状態を通知します。設定中はネットワークスコープの接続、プレイ中はリージョンスコープのプレイヤーを渡します。両方を扱うには `u64` トークンを受け取り、存在するフィールドで分岐します。
@@ -204,6 +206,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | はい | `player`, `command`* |
 | `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | はい | `player`, `entity`, `hand` |
+| `"player_use_item"` | はい | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 
 ホットリスタートで引き継がれたプレイヤーには、`"player_join"` の代わりに `"hot_restart_adopt"` が発火し、両方が発火することはありません。`how` は、プレイしたまま引き継がれたのか、もう一度コンフィギュレーションを通ったのか、トランスファーで一度離れて戻ってきたのかを示します。参加したことは誰にも知らされないので、メッセージはありません。
 
@@ -246,9 +249,12 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"virtual_menu"` | いいえ | `uuid`、`view`、`key`、`phase`、`size`、`player`、`slot`、`button`、`action`、`carried`、`inventory` |
 | `"container_open"` | はい | `player`, `pos`, `inventory` |
 | `"container_close"` | いいえ | `player`, `inventory` |
-| `"craft_item"` | はい | `player`, `recipe`, `result`* |
+| `"craft_item"` | はい | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
+| `"player_crafted"` | いいえ | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 
-`"craft_item"` は `"inventory_click"` の後、プレイヤーがインベントリのクラフト枠または作業台から完成品を取り出せるときに発生します。プレビューや何も取れないクリックでは発生しません。Shift クリックや Ctrl+Q では 1 回分ずつ順に通知されます。`recipe` はレシピ ID です。`result` を編集すると受け取る品が変わりますが、材料や残るアイテムは変わりません。明示的に捨てる場合は続いて `"item_drop"` が発生します。途中で 1 回でもクラフトや投棄をキャンセルするか、メニューを差し替えるか、プレイヤーのインベントリに書き込むと、クリック全体が破棄されます。ハンドラー自身の書き込みは残ります。
+`"craft_item"` は `"inventory_click"` の後、プレイヤーがインベントリのクラフト枠または作業台から完成品を取り出せるときに発生します。プレビューや何も取れないクリックでは発生しません。Shift クリックや Ctrl+Q では 1 回分ずつ順に通知されます。`recipe` はレシピ ID です。`result` を編集すると受け取る品が変わりますが、材料や残るアイテムは変わりません。明示的に捨てる場合は続いて `"item_drop"` が発生します。途中で 1 回でもクラフトや投棄をキャンセルするか、メニューを差し替えるか、プレイヤーのインベントリに書き込むと、クリック全体が破棄されます。ハンドラー自身の書き込みは残ります。 Shift クリック中に表示されたアイテムが入らなくなると、直前に承認された結果がまだ入るかを確認します。各回の承認は別々に必要です。
+
+クラフトの成功回数を数えるには `"player_crafted"` を使います。アイテムの投棄の確認も含め、クリック全体が確定してから各回を順番に通知します。2 回目が取り消されると 1 回目も通知されません。各フィールドは読み取り専用です。`batch` は 1 から始まり、`batches` はこのクリックでの合計回数です。`result` は `"craft_item"` の変更を反映し、地図の処理や投げたアイテムの変更より前の出力です。インベントリに入ったことは保証しません。
 
 プレイヤーが少なくとも 1 個拾えるときに `"item_pickup"` が発火します。`item` は提示されたスタック全体です。キャンセルすると地面に残り、もう一度拾えます。受け渡しの前にインベントリの変更が適用されるため、許可されても実際に拾う数が減ったりゼロになったりします。エンティティの削除を予約する場合は拾得もキャンセルしてください。
 
@@ -305,11 +311,24 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"entity_damage"` | はい | `entity`, `source`, `attacker`, `amount`*, `knockback`* |
 | `"entity_death"` | いいえ | `entity`, `killer`, `weapon`, `drops`*, `xp`* |
 | `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
-| `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`* |
+| `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`, `potion`, `source_uuid`, `flags`*, `current_duration`, `current_amplifier`, `current_flags`, `cloud_uuid` |
+| `"player_effect_removed"` | いいえ | `player`, `effect`, `active_again` |
 | `"projectile_hit"` | はい | `projectile`, `entity`, `pos` |
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | はい | `entity`, `target`* |
 | `"portal_use"` | はい | `entity`, `from`, `to`* |
+
+`"effect_apply"` は消費アイテム、スプラッシュポーション、効果の雲（残留ポーションを含む）、プレイヤーやモブに命中した効果付きの矢について、対象ごとに効果 1 つにつき 1 回発火します。`cause` は `drink`、`consume`、`splash`、`cloud`、`arrow` のいずれかです。`minecraft:swiftness`、`minecraft:long_swiftness`、`minecraft:strong_swiftness` は `potion` で区別できます。カスタム効果だけの場合は元のポーションがないこともあります。`cloud` の場合、`cloud_uuid` は雲を示し、所有者が分かる場合は `source_uuid` が所有者を示します。同じ雲によるボーナスを 1 回に限るなら、雲、対象、効果を組にして記録してください。複数の雲が同じ所有者を持つことがあります。
+
+`"player_effect_removed"` 最後の効果が切れたときや、コマンドやアイテムで効果が消えたときに、次の同期時に削除順で届く読み取り専用の通知です。隠れていた効果への切り替え、死亡時の無通知のリセット、切断では発生しません。タイマーを止める前に `active_again` を確認してください。
+
+`flags` — `entity_add_effect` と同じビットです。環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。即時効果の場合は読み取り専用です。
+
+`drink` は `minecraft:potion_contents` の効果です。`consume` は `minecraft:consumable.on_consume_effects` 内の `minecraft:apply_effects` から、グループの確率判定に成功したときに発火します。1 個のアイテムで両方が発火することもあります。1 つをキャンセルしても他の効果には影響しません。トーテムの効果は別に処理されます。`consume` は怪しげなシチューと不吉な瓶にも適用されます。効果を取り消してもアイテムは消費されます。
+
+持続時間を延ばす前に `current_duration`、`current_amplifier`、`current_flags` を確認してください。これらは読み取り専用で、現在有効な同じ種類の効果を示し、隠れた効果は含みません。対象にその効果がなければ 3 つとも省略されます。持続時間 -1 は無限です。1 本の効能付きの矢が与える各効果はすべて命中時点の状態を参照します。
+
+`duration` にはゲームの補正後の正のティック数を指定します。`-1` は無限です。`instant` が真の場合は `amplifier` だけを変更できます。キャンセルは今回の効果に限られ、瓶や雲、他の対象は通常どおり処理されます。飲むこと自体を止めるには、先に `"item_consumed"` をキャンセルします。既存効果との統合や耐性のルールは変わりません。キャンセルしても矢のダメージやノックバックは変わりません。コマンドや光の矢では発火しません。
 
 ### ワールド {#world}
 
@@ -317,10 +336,34 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | --- | --- | --- |
 | `"chunk_load"` | いいえ | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | いいえ | `world`, `chunk` |
+| `"brew_start"` | いいえ | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
+| `"brew"` | はい | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
 | `"block_physics"` | はい | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | いいえ | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | はい | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
 | `"weather_change"` | はい | `world`, `raining`*, `thundering`* |
+
+`"brew_start"` は醸造台が新しい醸造に燃料を使うと一度発火します。`ticks` の初期値には燃料による速度が反映されています。1 から 32767 の整数を指定すると、醸造時間と進捗バーを一緒に更新できます。保存済みの醸造を再開する際は発火しません。`"brew"` の直前にレシピを再確認します。
+
+`"brew"` は醸造が完了すると醸造台のリージョンで一度呼ばれます。`bottles`、`recipes`、`results` で同じスロットを参照します。`results` の複合タグ全体を一度に設定してください。空のスロットや結果のない瓶に出力を追加することはできません。編集が拒否されても直前の有効な結果は変わりません。
+
+キャンセルすると瓶と材料はそのまま残り、残余アイテムは出ません。開始時に使った燃料は戻りません。瓶か材料の変更、レシピか醸造台の再読み込み、または最後のリスナーの解除まで、再開と燃料の補充を停止します。燃料だけ変えても再開しません。
+
+有効なプラグイン `kettle` がネイティブ版でも Wasm 版でも、サーバーの起動前に `plugins/kettle/data/kettle/recipe/infusion.json` に次のファイルを置きます。このレシピには任意の `minecraft:potion` とアメジストの欠片 1 個を使います。スロット 0 の瓶がレシピに一致すると、`recipes["0"]` に ID `kettle:infusion` が入ります。
+
+```json
+{
+  "type": "minecraft:brewing",
+  "input": { "item": "minecraft:potion" },
+  "reagent": { "item": "minecraft:amethyst_shard" },
+  "output": {
+    "id": "minecraft:potion",
+    "components": { "minecraft:potion_contents": { "potion": "minecraft:healing" } }
+  }
+}
+```
+
+ファイルを編集したら `/reload` を実行します。再読み込みが成功すると、醸造中の台は残り時間を維持し、完了時に現在のレシピを確認します。一時停止中の台は、材料が引き続き一致して燃料があれば、新しい醸造を開始できます。再読み込みで完成済みの瓶が書き換わることはありません。
 
 `"block_physics"` は、反応するブロックのリージョンで、隣接ブロックの変更ハンドラーより先に tick 予算で実行されます。`source` は通知が中継された場合も通知元の座標です。キャンセルするとこの反応だけが省かれ、通知元の変更や別個の形状更新には影響しません。
 
@@ -363,6 +406,6 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_death"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
 
 `"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。`inventory` ハンドルはそのハンドラー内だけで有効です。`inventory_size` と `inventory_get` で読み取れます。ブロックのコンテナ、エンダーチェスト、インベントリ付きの乗り物では、プレイヤーがスペクテイターでなければ観測専用でないハンドラーは `inventory_set` も使えます。後続のハンドラーは保留中の変更を参照できますが、変更はメニューが開いた場合にだけ適用されます。キャンセルするとプレイヤーのインベントリが再同期され、生成済みのアイテムはそのまま残ります。

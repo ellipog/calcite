@@ -271,3 +271,24 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición del bloque. |
 
 Resultado: `u32`. El ID de ejecución del estado del bloque.
+
+## blocks_transform
+
+Refleja una caja de estados de bloque y luego la gira. Las posiciones y los estados siguen las reglas de colocación de estructuras de vanilla. Los estados personalizados conservan sus ID. No se leen ni se escriben bloques. El búfer no incluye datos de entidades de bloque ni entidades. Devuelve `wrong_phase` si el registro activo de la región no está disponible y `bad_argument` si la caja, la longitud del búfer, un ID de estado, el reflejo o el giro no son válidos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 239 | 1.6 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Solo importan las dimensiones, incluidos ambos extremos. El límite es de 4096 bloques. |
+| `states` | `bytes` | Los bytes de `blocks_read`, un `u32` little-endian por bloque en orden Y, Z, X. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | El reflejo que se aplica primero. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | El giro que sigue al reflejo. |
+
+Resultado: `bytes`. El mismo formato para `blocks_write`, desde la nueva esquina de coordenadas mínimas. Un cuarto de vuelta intercambia las longitudes en X y Z. Y no cambia.

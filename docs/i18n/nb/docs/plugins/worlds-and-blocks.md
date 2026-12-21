@@ -152,4 +152,8 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt innlastet chunk i regionen. Skriving trer først i kraft etter et vellykket kall. Lesing viser bekreftede data. Du kan beholde et handle fra `chunk_at` mellom kall. Et handle fra en chunkhendelse er bare gyldig under callbacken. Hver lesing kontrollerer at chunken fortsatt er helt innlastet i regionen som gjør kallet. Les ukomprimerte Anvil-NBT-data med `scratch_read` og frigjør dem med `scratch_free`.
 
+## Speilvend og roter et utvalg
+
+Bruk `blocks_transform` for å speilvende et område med blokktilstander og deretter rotere det. Sjekk resultatet i bufferen før du skriver det til verdenen. Håndter data for blokkenheter separat.
+
 Se [verdener](../../../../../docs/plugins/api/world.md) og [blokker](../../../../../docs/plugins/api/block.md).

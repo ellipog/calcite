@@ -190,4 +190,8 @@ Klienten kan skrive til `custom_data` i kreativ modus som i vanilla. Dermed kan 
 
 Serveren styrer `"calcite:item"` i `custom_data`. `registry_register` avviser en itemdefinisjon med komponenter som setter denne verdien, og `item_make` avviser komponenter som setter den.
 
+## Registrer en oppskrift
+
+Kall `recipe_register` når utvidelsen lastes inn. En oppskrift med samme nøkkel i en datapakke har forrang. Start serveren på nytt etter at du har endret oppskriftene i utvidelsen. Sett `player_only` til `true` hvis bare spillere skal kunne bruke en oppskrift i håndverksrutenettet.
+
 Se [registre](../../../../../docs/plugins/api/registry.md).

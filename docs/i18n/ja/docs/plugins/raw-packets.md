@@ -189,6 +189,7 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `channel_register(channel, states)` | 読み込み時に、チャンネルを登録します。名前空間のない名前には `minecraft:` が付きます。同じチャンネルを同じ状態で再度登録しても何も起きません。 | 名前空間付き ID でない名前、状態がない場合、またはログイン、コンフィグレーション、プレイ以外の状態は `bad_argument`。ほかのプラグインのチャンネル、別の状態での同じチャンネル、`minecraft:register`、`minecraft:unregister`、`minecraft:brand`、`velocity:player_info` は `conflict`。読み込み後は `wrong_phase`。 |
+| `custom_payload_channel()` | 受信したペイロードの完全なチャンネル名を取得します。数値の宛先とバイト列は変わりません。 | 自分のチャンネルのネットワークメッセージ以外では `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | プラグインのチャンネルの 1 つでペイロードを送ります。net の呼び出しでは、呼び出しが戻った後に送られます。 | 1 MiB を超えると `bad_argument`。どのプラグインも登録していないチャンネルは `not_found`。ほかのプラグインのチャンネルは `denied`。net の呼び出しでは、接続の状態で開いていないチャンネルは `wrong_phase`、ほかの接続は `stale_handle`。 |
 | `connection_player(connection)` | プレイ中の現在の接続のプレイヤー（ペイロードを送ったプレイヤーなど）を返します。 | プレイ以外では `wrong_phase`。別の接続には `stale_handle`。 |
 

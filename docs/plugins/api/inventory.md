@@ -181,3 +181,60 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 | `view` | `i64` | The view number returned by `inventory_track_virtual`. |
 
 Returns 0 on success.
+
+## inventory_set_virtual_title
+
+Stage a new title on a tracked virtual chest edit. Title and slots apply together, without closing the view. A failed write discards the edit.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | The edit returned by `inventory_edit_virtual` in this call. |
+| `title` | `bytes` | The title, as an NBT text component. |
+
+Returns 0 on success.
+
+## player_grant_sequence
+
+Read this plugin's last committed grant number for the sender of a region command. Confirm a grant in a later command, never by assuming that staging succeeded. Numbers are local to the live session and server process.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The sender of this player command. |
+
+Result: `i64`. Zero before the first grant, then the last number committed.
+
+## player_grant_items
+
+Stage one all-or-nothing addition to the sender's 36 hotbar and inventory slots. A full bag returns denied, including in creative mode. A repeated or skipped number or a conflicting slot edit returns conflict. No spill or equipment changes. Commit follows successful command completion and other queued changes only if the session, position, selection and bag still match. A failure reply discards the grant. Check player_grant_sequence later.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The sender of this player command. |
+| `sequence` | `i64` | The next number, starting at one. Reuse the same number for a retry within this session. |
+| `items` | `bytes` | One unnamed NBT list of 1 to 36 valid item stacks, up to 262144 bytes. Each stack must fit its own limit. |
+
+Returns 0 on success.

@@ -271,3 +271,24 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | The block position. |
 
 Result: `u32`. The runtime block-state ID.
+
+## blocks_transform
+
+Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement. Custom states keep their IDs. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 239 | 1.6 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Only the inclusive dimensions matter, up to 4,096 blocks. |
+| `states` | `bytes` | The bytes from `blocks_read`, one little-endian `u32` per block in Y, Z, X order. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | The reflection to apply first. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | The turn after reflection. |
+
+Result: `bytes`. The same layout for `blocks_write`, starting at the new minimum corner. A quarter turn swaps X and Z lengths. Y stays the same.

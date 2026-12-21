@@ -821,3 +821,58 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | `player_ban_read` が返す `entry` 文字列。 |
 
 成功時は 0 を返します。
+
+## player_skin
+
+直近のスナップショットからオンラインプレイヤーの表示用テクスチャプロパティを読み取ります。保留中の変更は含みません。`kit.player_head` はこの見た目の頭を 1 個返します。プロパティがない場合は通常の頭を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 234 | 1.6 | global, region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインプレイヤー。 |
+
+結果: `bytes`. 文字列 value と任意の文字列 signature を含む無名の NBT コンパウンド。既定の外見なら空のコンパウンド。
+
+## player_set_skin
+
+このプラグイン用の一時的なテクスチャレイヤーを登録します。新規レイヤーが優先され、更新時は順序を維持します。他のクライアントがテクスチャや署名を拒否することがあります。アカウントは変更せず、ローカルでのリスポーンも強制しません。 本人のクライアントには、スペクテイターモード以外での通常のリスポーン時またはディメンション移動時に変更が送られます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインプレイヤー。 |
+| `skin` | `bytes` | Base64 の value と任意の Base64 の signature を含む無名の NBT コンパウンド。Minecraft のテクスチャ URL を含む通常のテクスチャプロパティを使います。 |
+
+成功時は 0 を返します。
+
+## player_reset_skin
+
+このプラグインのテクスチャレイヤーだけを削除します。切断、アンロード、正常な再読み込みでもレイヤーは失効します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインプレイヤー。 |
+
+成功時は 0 を返します。
