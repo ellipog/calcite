@@ -1736,6 +1736,16 @@ struct DryMarks {
     fork_limit: i32
 }
 
+// An advancement done while what its loot or function needs was out, `held_grants`: the entity ID
+// of the player who did it, the advancements as they were then and its place among them. A
+// reward function can reload the data packs before it's granted, which vanilla does only once
+// what's under way is done, so it's granted as it was done (CAL-1240, CAL-2640).
+struct HeldGrant {
+    player: i32
+    advancements: Shared<Advancements>
+    at: usize
+}
+
 // Only Dropped.Item filters broken stacks, not spills or other item variants.
 fn spawns_item(stack: Tag, items: ItemCodecs?) -> bool {
     let codecs = items else return true
@@ -9567,9 +9577,12 @@ pub struct Network {
     // to drop where vanilla's `drop` comes in it once they're back, `drop_kept` (CAL-1226).
     holding_drops: bool = false
     held_drops: List<Tag> = List<Tag>()
-    // The advancements done while what their loot or function needs was out, by the entity ID of
-    // the player who did each and its place, granted once that's back, `grants_due` (CAL-1240).
-    held_grants: List<(i32, usize)> = List<(i32, usize)>()
+    // The advancements done while what their loot or function needs was out, granted once that's
+    // back, `grants_due` (CAL-1240).
+    held_grants: List<HeldGrant> = List<HeldGrant>()
+    // How many times `reload_packs` has replaced `world.advancements`, so what holds a place among
+    // them across a reward function finds it again by ID, `advancement_now` (CAL-2640).
+    advancement_reloads: u64 = 0u64
     // Whether what's done now is held, `held_grants`, whatever it needs, as a fishing hook
     // another player owns, reeled in by the one out of the connections, grants its owner what it
     // gives once both are among the others, so its announcement reaches both (CAL-1363).
@@ -42904,11 +42917,26 @@ impl Network {
     }
 
     // Each of `matched`, a criterion that held, awarded in turn, as `SimpleCriterionTrigger`
-    // awards them once it's found them all (CAL-164).
+    // awards them once it's found them all (CAL-164). One's reward function can reload the data
+    // packs, which vanilla does only once what's under way is done, so the rest are found again
+    // by ID, any the reload took out skipped (CAL-2640).
     fn award_all(mut self, con: mut Connection, matched: List<Listener>) {
+        let reloads = self.advancement_reloads
         for key in matched {
-            _ = self.award(mut con, key.at, key.criterion)
+            let at = self.advancement_now(key, reloads) else continue
+            _ = self.award(mut con, at, key.criterion)
         }
+    }
+
+    // The place among `world.advancements` of the advancement `key` listens for: where it was, if
+    // `reload_packs` hasn't replaced them since it had replaced them `reloads` times, else found
+    // by its ID, none where it's gone (CAL-2640).
+    fn advancement_now(self, key: Listener, reloads: u64) -> usize? {
+        if self.advancement_reloads == reloads {
+            return some(key.at)
+        }
+        let a = self.world.advancements.copy() else return none
+        return a.value.find(key.id.to_string())
     }
 
     // When a criterion's obtained, `CriterionProgress.grant`'s `Instant.now`: the wall clock's
@@ -42937,7 +42965,7 @@ impl Network {
             return done.granted
         }
         if self.grant_waits(a.value, at) {
-            self.held_grants.push((con.player.entity_id, at))
+            self.held_grants.push(HeldGrant { player: con.player.entity_id, advancements: a, at: at })
             return true
         }
         self.grant(mut con, a.value, at)
@@ -43046,8 +43074,8 @@ impl Network {
     // Whether a player in their slot has a grant waiting, `held_grants`, for `grants_due_slots`
     // (CAL-1240).
     fn grants_slotted(self) -> bool {
-        for (p, _) in self.held_grants {
-            if let slot = self.slot_of_entity(p) {
+        for g in self.held_grants {
+            if let slot = self.slot_of_entity(g.player) {
                 if self.connections[slot] != none {
                     return true
                 }
@@ -43063,22 +43091,21 @@ impl Network {
         self.grants_due_first(mut con, all)
     }
 
-    // `grants_due` of those of the first `n` of `held_grants` that are the player `con`'s
-    // (CAL-1240).
+    // `grants_due` of those of the first `n` of `held_grants` that are the player `con`'s, each
+    // of the advancements as they were when it was done (CAL-1240, CAL-2640).
     fn grants_due_first(mut self, con: mut Connection, n: usize) {
         if self.held_grants.is_empty() or not self.world_whole() {
             return
         }
-        let a = self.world.advancements.copy() else return
         let me = con.player.entity_id
-        var mine = List<usize>()
-        var rest = List<(i32, usize)>()
+        var mine = List<HeldGrant>()
+        var rest = List<HeldGrant>()
         var k = 0usize
-        for (p, at) in self.held_grants.copy() {
-            if p == me and k < n {
-                mine.push(at)
+        for g in self.held_grants.copy() {
+            if g.player == me and k < n {
+                mine.push(g.copy())
             } else {
-                rest.push((p, at))
+                rest.push(g.copy())
             }
             k += 1
         }
@@ -43086,28 +43113,27 @@ impl Network {
             return
         }
         self.held_grants = rest
-        for at in mine {
-            self.grant(mut con, a.value, at)
+        for g in mine {
+            self.grant(mut con, g.advancements.value, g.at)
         }
     }
 
-    // `grants_due` of each player in their slot, in the order the grants were done; those of a
-    // player out of their slot, whose handler gives them, kept, and those of a player gone,
-    // dropped (CAL-1240).
+    // `grants_due` of each player in their slot, in the order the grants were done, each of the
+    // advancements as they were when it was done; those of a player out of their slot, whose
+    // handler gives them, kept, and those of a player gone, dropped (CAL-1240, CAL-2640).
     fn grants_due_slots(mut self) {
         if self.held_grants.is_empty() or not self.world_whole() {
             return
         }
-        let a = self.world.advancements.copy() else return
         let held = self.held_grants.copy()
-        self.held_grants = List<(i32, usize)>()
-        for (p, at) in held {
-            let slot = self.slot_of_entity(p) else continue
+        self.held_grants = List<HeldGrant>()
+        for g in held {
+            let slot = self.slot_of_entity(g.player) else continue
             var con = self.take_conn(slot) else {
-                self.held_grants.push((p, at))
+                self.held_grants.push(g.copy())
                 continue
             }
-            self.grant(mut con, a.value, at)
+            self.grant(mut con, g.advancements.value, g.at)
             self.put_conn(slot, con)
         }
     }
@@ -118415,6 +118441,7 @@ impl Network {
         self.world.registries = some(registries.copy())
         self.refresh_anvil_opens()
         self.world.advancements = some(advancements.copy())
+        self.advancement_reloads += 1u64
         self.cond_reqs_cache.clear()
         self.simple_trigger_plans.clear()
         self.biomes_set_cache.clear()
@@ -118527,6 +118554,11 @@ impl Network {
                 }
                 var warned = List<Entry>()
                 con.player.advancements = PlayerAdvancements.loaded(advancements.value, some(Json.Object(members)), path, mut warned)
+                // Their mutes counted from the start again, so their tick's note that it found
+                // every `minecraft:tick` criterion of theirs done goes, or the count it was noted
+                // at comes round again and their tick never looks at the new ones (CAL-2640).
+                con.player.tick_trig_muted_gen = 0u64
+                con.player.tick_trig_muted_epoch = -1i64
                 for e in warned {
                     self.logs.push(e.copy())
                 }
