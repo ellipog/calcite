@@ -1,58 +1,170 @@
-<img src="../../assets/logo/calcite-banner.png" alt="Calcite" width="100%">
-
-<p align="center">
-  <a href="../../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <strong>Español</strong> · <a href="README.pt-BR.md">Português</a> · <a href="README.nb.md">Norsk</a> · <a href="README.sv.md">Svenska</a>
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logo/calcite-banner-dark.png">
+    <img alt="Calcite" src="../../assets/logo/calcite-banner.png" width="100%">
+  </picture>
 </p>
 
-<p align="center">
-  <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
+Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero en [Calx](https://calxlang.com). Los jugadores entran con el juego normal, y Calcite lee y escribe los mismos mundos, datapacks y `server.properties` que vanilla, el servidor de Mojang.
+
+[Descargar](https://calcitemc.com/es/download) · [Documentación](https://calcitemc.com/es/docs) · [Plugins](https://calcitemc.com/es/plugins) · [Discord](https://calcitemc.com/discord)
+
+[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · Español · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
+
+> [!WARNING]
+> Calcite está en desarrollo y todavía no tiene una versión estable, solo compilaciones nightly. Haz una copia de seguridad del mundo antes de abrirlo con una de ellas.
+
+## Qué funciona
+
+- **Supervivencia:** criaturas, combate, redstone, cultivos, comercio, encantamientos, invasiones, el Nether, el End y los jefes, como en vanilla.
+- **Mundos:** el mismo terreno que vanilla con la misma semilla. Un mundo puede pasar de vanilla a Calcite y volver.
+- **Comandos y datapacks:** los comandos de vanilla, y datapacks con funciones, recetas, tablas de botín y generación de mundo.
+- **Cuentas y chat:** modo online con cuentas de Mojang, chat firmado y proxies Velocity.
+- **Reinicios:** los jugadores siguen conectados mientras el servidor se reinicia o cambia a una compilación nueva, en Linux y macOS.
+- **Fallos:** el servidor vuelve a arrancar solo, y los jugadores están de nuevo en el mundo [alrededor de un segundo después](https://calcitemc.com/es/docs/hosting#what-a-crash-costs-a-player) sin tener que volver a entrar, en Linux y macOS.
+- **Plugins:** plugins nativos y plugins de WebAssembly en un entorno aislado, mediante la API propia de Calcite. Se pueden recargar con el servidor en marcha.
+- **Alojamiento:** compilaciones para Windows, Linux y macOS, una imagen de Docker, eggs para Pterodactyl y Pelican, pregeneración de chunks y un profiler.
+
+## Límites
+
+- **Un solo hilo ejecuta el tick de todo el mundo**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Ejecutar en paralelo varias regiones del mundo está en desarrollo y viene desactivado.
+- **Los plugins y mods de otros servidores no funcionan en Calcite.** Eso incluye los plugins de Bukkit, Spigot y Paper, y los mods de Fabric, Forge y NeoForge.
+- **La API de plugins no está terminada.** Algunos de sus eventos y funciones [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status), y pueden añadirse más antes de la primera versión.
+- **En Windows**, un reinicio obliga a todos los jugadores a volver a conectarse, y un servidor que falla se queda parado hasta que lo vuelves a iniciar.
+
+## Pon en marcha un servidor
+
+En estos comandos, `eula=true` significa que aceptas el [EULA de Minecraft](https://aka.ms/MinecraftEULA).
+
+**Linux y macOS**
+
+```sh
+curl -fsSL https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz | tar -xz
+cd calcite
+echo "eula=true" > eula.txt
+./calcite
+```
+
+En Linux ARM64 el archivo es `calcite-linux-arm64.tar.gz`, y en un Mac con Apple Silicon, `calcite-macos-arm64.tar.gz`. En un sistema Linux mínimo puede que antes tengas que instalar [libcurl y los certificados CA](https://calcitemc.com/es/docs/start#download-a-nightly).
+
+**Windows** (PowerShell)
+
+```powershell
+curl.exe -LO https://calcitemc.com/download/archive/calcite-windows-x64.zip
+Expand-Archive calcite-windows-x64.zip .
+cd calcite
+Set-Content eula.txt "eula=true"
+.\start.cmd
+```
+
+**Docker**
+
+```sh
+docker run -d -it --name calcite -p 25565:25565 \
+  -v calcite-data:/data -e EULA=true --stop-timeout 60 \
+  ghcr.io/ellipog/calcite:nightly
+```
+
+La primera vez, el servidor descarga de Mojang unos pocos megabytes de datos del juego y crea un mundo nuevo. Cuando está listo muestra esto, y puedes entrar en `localhost`:
+
+```text
+   calcite   Minecraft 26.4.1 · listo en 1567.1 ms
+
+  ›  Dirección  localhost:25565
+  ›  Cuentas    verificadas con Mojang
+  ›  Mundo      Default, 10 chunks de visión, 10 simulados
+  ›  Jugadores  hasta 20
+```
+
+La [página de descargas](https://calcitemc.com/es/download) tiene todas las compilaciones, incluida una para procesadores sin AVX2, y puede incluir en el archivo tus ajustes, tu lista blanca y tus operadores. [Primeros pasos](es/docs/guide/start.md) explica cada paso y cómo compilar Calcite desde el código fuente.
+
+Una vez por hora, el servidor avisa a calcitemc.com de que está en marcha, con [un ID aleatorio y nada más](https://calcitemc.com/es/docs/configuration#heartbeat). Se desactiva con `heartbeat=false` en `calcite.properties`.
+
+## Benchmarks
+
+<p>
+  <picture>
+    <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-dark.png">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-phone-dark.png">
+    <source media="(max-width: 699px)" srcset="../../assets/readme/worldgen-phone.png">
+    <img alt="Gráfico de barras de los chunks generados por segundo con 32 hilos. El primer grupo, el terreno de vanilla, está en la tabla de abajo. El segundo es con Terralith y Terratonic: Calcite 1772, C2ME 849, Paper 399, vanilla 90." src="../../assets/readme/worldgen.png" width="100%">
+  </picture>
 </p>
 
-Un servidor de Minecraft Java Edition 26.4.1 escrito desde cero en [Calx](https://calxlang.com).
+Chunks del terreno de vanilla generados por segundo, según el número de hilos:
 
-## Estado actual
+<!-- worldgen: written by `bun run readme` in site/ from bench/results -->
 
-**Fase 7: soporte para plugins en desarrollo.** Los plugins nativos de Calx y los de WebAssembly que se ejecutan en un entorno aislado comparten la API `calcite_v1`. Ya pueden guardar datos, programar tareas, enviar mensajes y modificar los inventarios de los jugadores. Seguimos trabajando en los eventos del juego, la recarga en caliente y el catálogo de plugins.
+| Servidor | 1 hilo | 8 hilos | 32 hilos |
+| --- | ---: | ---: | ---: |
+| **Calcite** | **599** | **3721** | **5539** |
+| Pumpkin | 129 | 519 | 1346 |
+| C2ME | 83 | 665 | 1265 |
+| Paper | 90 | 668 | 797 |
+| Vanilla | 63 | 230 | 253 |
 
-**Las fases 0 a 6 han superado sus pruebas de aceptación.** Puedes entrar con el cliente vanilla en modo online y usar el chat firmado. El [banco de pruebas](../../rig/README.md) compara sesiones grabadas con vanilla, incluida la IA de las criaturas, la redstone, los fluidos, el combate, los objetos y los comandos.
+<!-- /worldgen -->
 
-**Paralelismo.** La generación del mundo, la iluminación, la E/S de chunks, la codificación de paquetes, la compresión y el guardado se ejecutan fuera del hilo de simulación. El servidor todavía simula el mundo como una sola región. La simulación de varias regiones en paralelo está en desarrollo.
+Medido en un i9-13900K con Linux, la mediana de 3 pasadas. Calcite usó Minecraft 26.4.1, Pumpkin 26.4 y los demás 26.3. Con 1 y 8 hilos, todo el proceso de Pumpkin está limitado a esa cantidad de hilos, mientras que en los demás solo lo están los hilos que generan.
 
-## Rendimiento
+Más mediciones de la misma máquina:
 
-Estas [mediciones](../../bench/README.md) se hicieron en un i9-13900K en Linux. La generación sin datapacks (Calcite y Pumpkin) y la iluminación usaron Minecraft 26.4.1; la comparativa con Terralith y Terratonic y las referencias de Java usaron 26.3.
+| Medición | Resultado |
+| --- | --- |
+| El cliente de Mojang entra en un mundo nuevo con distancia de renderizado 32 (Minecraft 26.4) | Tiene los 3725 chunks a los 3,2 s |
+| Ese cliente vuela a 269 bloques por segundo, 25 veces la velocidad normal | Tiene de media el 98,4 % de los chunks a la vista, y nunca menos del 93,6 % |
+| Memoria del servidor sin nadie conectado, con ese jugador quieto y, como máximo, mientras vuela | 176 MiB, 791 MiB y 1365 MiB |
+| Iluminar terreno, frente al motor de luz de vanilla (Minecraft 26.4.1) | De 2,4 a 3,7 veces más rápido, con la misma luz |
 
-- **La generación de mundo coincide con vanilla.** El Overworld, el Nether y el End superan las suites de generación en la cuadrícula de semillas del banco de pruebas. Con Terralith y Terratonic, cada uno de los 264 chunks muestreados contiene lo que corresponde a vanilla; los únicos bloques que difieren son los determinados por el orden en que se decoran los chunks, algo que el propio vanilla tampoco fija.
-- **Los mundos son intercambiables** entre vanilla y Calcite en ambos sentidos, y la generación de mundo, iluminación y E/S de chunks producen resultados idénticos con un hilo o varios a partir del mismo registro de entrada.
-- **Generación:** en el [benchmark de generación de mundo](../../bench/README.md#worldgen-benchmark) (Linux, mediana de 3 pasadas rotadas), sin datapacks en Minecraft 26.4.1, Calcite pregenera 599.2 chunks por segundo a través de todo el servidor en un hilo, 3,720.7 en 8 y 5,538.9 en 32 (frente a 128.8, 518.9 y 1,346.2 de Pumpkin en 26.4.1, y las referencias Java en 26.3: 82.8, 664.6 y 1,265.4 de C2ME; 90.1, 668.2 y 796.9 de Paper; y 63.1, 229.6 y 253.0 de vanilla). Con Terralith y Terratonic en 26.3, configurado igual que el benchmark de C2ME, Calcite alcanza 239.5, 1,398.0 y 1,771.6 (frente a 57.2, 442.8 y 848.7 de C2ME; 60.9, 369.3 y 398.7 de Paper; y 40.4, 86.5 y 90.2 de vanilla).
-- **Un cliente real:** el cliente oficial de Mojang entrando a un mundo nuevo con distancia de visión 32 recibe los 3,725 chunks en 3.2 s. Volando a 25 veces la velocidad de vanilla (269 bloques por segundo), mantiene el 98.4% de su vista de media y nunca baja del 93.6%.
-- **Memoria:** el servidor consume 176 MiB en reposo, 791 MiB con un jugador quieto a distancia de visión 32, y como máximo 1,365 MiB mientras ese jugador vuela a 25×.
-- **Iluminación:** es de 2.4 a 3.7 veces más rápida que el motor de vanilla en las cargas de terreno del banco de pruebas, con exactamente la misma luz hasta el último nibble.
+Todavía no se ha comparado con otros servidores cuánto tarda un tick. [La página de benchmarks](../../bench/README.md) tiene todos los resultados y explica cómo ejecutar cada uno.
 
-Los números de tarea de la documentación y los commits, como CAL-163 para Calcite y CLX-580 para Calx, son internos. Los errores y las peticiones van a las [issues de GitHub](https://github.com/ellipog/calcite/issues). Los hitos de cada fase están en el [plan de desarrollo](../PLAN.md).
+## Plugins
 
-## Descarga
+Un plugin se escribe en Calx, y el mismo código se compila como biblioteca nativa o como módulo de WebAssembly que se ejecuta en un entorno aislado. Este cambia el mensaje que aparece cuando entra un jugador:
 
-Todavía no hay una versión estable. Cada noche se compila el último commit cuyas pruebas han pasado para Windows, Linux y macOS (x86-64 y ARM64): [calcitemc.com/download](https://calcitemc.com/download) o [GitHub Releases](https://github.com/ellipog/calcite/releases). Son compilaciones de desarrollo, así que haz una copia de seguridad de tus mundos antes de abrirlos con una. En Linux, el servidor necesita glibc y libcurl con certificados CA, que las imágenes mínimas de contenedor suelen omitir ([qué instalar](../guide/start.md#download-a-nightly)). [Primeros pasos](../guide/start.md) explica cómo iniciarlo o compilarlo por tu cuenta.
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text}
+
+@plugin(id: "greeter", name: "Greeter", version: "0.1.0")
+pub struct Greeter {
+    join: Join
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    let message = try Text.plain("{name} is here").component(ctx)
+    try ctx.event_set_field(String("message"), message)
+}
+```
+
+Empieza por [tu primer plugin](es/docs/plugins/first-plugin.md), o lee los [plugins de ejemplo](es/plugins/samples/README.md).
+
+## Cómo se comprueba frente a vanilla
+
+El [banco de pruebas](../../rig/README.md) da a vanilla y a Calcite la misma entrada y compara bit a bit lo que sale: terreno, luz, paquetes, criaturas, redstone, fluidos, combate, objetos y comandos. Cada pull request ejecuta las partes a las que podría afectar.
+
+Calcite debe hacer lo mismo que vanilla en todo lo que un jugador, una granja o un datapack pueda notar. Donde se diferencia a propósito, por ejemplo porque corrige un error o un exploit, la diferencia está [en una lista](../../rig/differences/README.md).
 
 ## Documentación
 
-- [Ejecutar Calcite](../guide/README.md): compilar e iniciar un servidor, configuración, proxies, consola, grabación y migración de mundos
-- [Docker y paneles de alojamiento](es/docs/guide/docker.md): la imagen, Docker Compose y los eggs de Pterodactyl y Pelican
-- [Plan de desarrollo](../PLAN.md): fases, tareas e hitos de validación
-- [Registro de decisiones](../decisions.md): todo lo que está decidido y por qué
-- [Pregeneración de chunks](../pregen.md): `/pregen`, estilo Chunky integrado
-- [Crea tu primer plugin en Calx](es/docs/plugins/first-plugin.md) · [Empaqueta un plugin](es/docs/plugins/packaging.md) · [Referencia de la API](../plugins/api/README.md)
-- [Código fuente](../../src/README.md): los módulos de Calcite en Calx y sus pruebas
-- [Banco oráculo](../../rig/README.md): cómo se verifica Calcite frente a vanilla bit a bit
-- [Benchmarks](../../bench/README.md): tiempos del servidor con 100 jugadores por commit; generación de mundo con y sin Terralith y Terratonic frente a Pumpkin, vanilla, Paper y C2ME; entrada y vuelo con el cliente oficial de Mojang junto con memoria del servidor; y el motor de iluminación frente a vanilla
-- [Generador de datos y tablas](../../oracle/datagen/README.md): las tablas que lee el generador de código de Calcite, extraídas del JAR
-- [Sitio web](../../site/README.md): el sitio público y la guía de marca, generados a partir de los archivos anteriores
+**Lleva un servidor:** [Primeros pasos](es/docs/guide/start.md) · [Configuración](es/docs/guide/configuration.md) · [Docker y paneles de alojamiento](es/docs/guide/docker.md) · [Reinicios, fallos y alojamiento](es/docs/hosting.md) · [Pregenerar chunks](es/docs/pregen.md) · [Detrás de un proxy](es/docs/guide/proxies.md) · [La consola](es/docs/guide/console.md) · [Perfilado](es/docs/guide/profiling.md) · [Grabación y reproducción](es/docs/guide/recording.md) · [Mundos y vanilla](es/docs/guide/vanilla.md)
+
+**Escribe plugins:** [Tu primer plugin](es/docs/plugins/first-plugin.md) · [API de plugins, con todas las guías](es/plugins/api/HOST_API.md) · [Referencia de la API](es/docs/plugins/api/README.md) · [Empaquetado](es/docs/plugins/packaging.md) · [WebAssembly](es/docs/plugins/wasm.md) · [Pruebas](es/docs/plugins/testing.md) · [Ejemplos](es/plugins/samples/README.md)
+
+**Trabaja en Calcite** (en inglés): [Contribuir](../../CONTRIBUTING.md) · [Código fuente](../../src/README.md) · [Banco de pruebas](../../rig/README.md) · [Benchmarks](../../bench/README.md) · [Generador de datos](../../oracle/datagen/README.md) · [Sitio web](../../site/README.md) · [Plan de desarrollo](../PLAN.md) · [Registro de decisiones](../decisions.md)
+
+## Ayuda y contribuciones
+
+Avisa de errores y pide funciones en las [issues de GitHub](https://github.com/ellipog/calcite/issues), y haz preguntas en [Discord](https://calcitemc.com/discord). [CONTRIBUTING](../../CONTRIBUTING.md) explica cómo enviar un cambio. Los números como CAL-163 y CLX-580 de la documentación y los commits son números de tarea internos.
 
 ## Licencia
 
-Calcite es código abierto bajo la [Licencia MIT](../../LICENSE).
+Calcite es código abierto bajo la [Licencia MIT](../../LICENSE), y [NOTICE](../../NOTICE) enumera lo que tiene otras licencias. Un plugin puede tener cualquier licencia.
 
-La API de plugins y los plugins de ejemplo también son MIT, así que los plugins pueden usar cualquier licencia. Calx, el lenguaje en el que está escrito Calcite, también es MIT. [NOTICE](../../NOTICE) enumera todo lo que está bajo otras licencias, y [CONTRIBUTING](../../CONTRIBUTING.md) explica cómo contribuir.
+Calcite no contiene código ni recursos de Mojang. Lee los datos de vanilla del JAR del cliente de Mojang, ya sea de una copia instalada del juego o descargando solo esa parte del JAR.
 
-Calcite no contiene código ni recursos de Mojang. Lee los datos de vanilla del JAR oficial del cliente de Mojang: desde la copia local del juego si está instalada, o descargando únicamente la parte del JAR que contiene los datos la primera vez que se inicia.
+No es un producto oficial de Minecraft. No está aprobado ni asociado con Mojang o Microsoft.

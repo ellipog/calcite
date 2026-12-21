@@ -1,58 +1,170 @@
-<img src="../../assets/logo/calcite-banner.png" alt="Calcite" width="100%">
-
-<p align="center">
-  <a href="../../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a> · <strong>Norsk</strong> · <a href="README.sv.md">Svenska</a>
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logo/calcite-banner-dark.png">
+    <img alt="Calcite" src="../../assets/logo/calcite-banner.png" width="100%">
+  </picture>
 </p>
 
-<p align="center">
-  <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
-</p>
+Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i [Calx](https://calxlang.com). Spillerne kobler til med det vanlige spillet, og Calcite leser og skriver de samme verdenene, datapackene og `server.properties` som vanilla, altså Mojangs egen server.
 
-En server for Minecraft Java Edition 26.4.1, skrevet fra bunnen av i [Calx](https://calxlang.com).
+[Last ned](https://calcitemc.com/nb/download) · [Dokumentasjon](https://calcitemc.com/nb/docs) · [Plugins](https://calcitemc.com/nb/plugins) · [Discord](https://calcitemc.com/discord)
 
-## Status
+[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Norsk · [Svenska](README.sv.md)
 
-**Fase 7 er i gang.** Nå utvikler vi støtte for plugins. Native Calx-plugins (som kjører direkte på maskinen) og WebAssembly-plugins i sandbox bruker samme API, `calcite_v1`. Plugins kan allerede lagre data, planlegge oppgaver, sende meldinger og endre spillernes inventar. Vi jobber videre med hendelser i spillet, hot reload og pluginkatalogen.
+> [!WARNING]
+> Calcite er under utvikling og har ingen stabil utgivelse ennå, bare nightly-versjoner. Ta sikkerhetskopi av verdenen før du åpner den med en av dem.
 
-**Fase 0 til 6 er godkjent.** Du kan koble til med vanilla-klienten i online-modus og bruke signert chat. [Orakelriggen](../../rig/README.md) sammenligner opptak av spilløkter med vanilla. Det gjelder blant annet mob-AI, redstone, væsker, kamp, items og kommandoer.
+## Dette virker
 
-**Parallell kjøring.** Verdensgenerering, lysberegning, lesing og skriving av chunker, koding av pakker, komprimering og lagring skjer utenfor tick-tråden. Når serveren kjører, behandler den fortsatt hele verdenen som én region i hver tick. Vi jobber med å simulere flere regioner samtidig.
+- **Survival:** mobs, kamp, redstone, jordbruk, handel, enchanting, raids, Nether, Enden og bossene, som i vanilla.
+- **Verdener:** samme terreng som i vanilla fra samme seed. En verden kan flyttes fra vanilla til Calcite og tilbake igjen.
+- **Kommandoer og datapacks:** kommandoene fra vanilla, og datapacks med funksjoner, oppskrifter, loot tables og verdensgenerering.
+- **Kontoer og chat:** online-modus med Mojang-kontoer, signert chat og Velocity-proxyer.
+- **Omstart:** spillerne er fortsatt tilkoblet mens serveren starter på nytt eller bytter til en ny versjon, på Linux og macOS.
+- **Krasj:** serveren starter seg selv igjen, og spillerne er tilbake i verdenen [omtrent ett sekund senere](https://calcitemc.com/nb/docs/hosting#what-a-crash-costs-a-player) uten å koble til på nytt, på Linux og macOS.
+- **Plugins:** native plugins (som kjører direkte på maskinen) og WebAssembly-plugins i sandbox, gjennom Calcites eget API. De kan lastes inn på nytt mens serveren kjører.
+- **Drift:** versjoner for Windows, Linux og macOS, et Docker-image, egg for Pterodactyl og Pelican, forhåndsgenerering av chunker og en profiler.
+
+## Begrensninger
+
+- **Én tråd kjører ticken for hele verdenen**, som i vanilla. Generering, lysberegning, lasting og lagring av chunker, og koding og komprimering av pakker, skjer på andre tråder. Vi jobber med å kjøre flere regioner av verdenen samtidig, men det er slått av som standard.
+- **Plugins og mods for andre servere virker ikke på Calcite.** Det gjelder blant annet plugins for Bukkit, Spigot og Paper, og mods for Fabric, Forge og NeoForge.
+- **Plugin-API-et er ikke ferdig.** Noen få av hendelsene og funksjonene [virker ikke ennå](https://calcitemc.com/nb/docs/host-api#status), og det kan komme flere til før den første utgivelsen.
+- **På Windows** må alle spillerne koble til på nytt når serveren starter på nytt, og krasjer den, er den nede til du starter den igjen.
+
+## Kjør en server
+
+`eula=true` i disse kommandoene betyr at du godtar [Minecrafts EULA](https://aka.ms/MinecraftEULA) (lisensavtalen).
+
+**Linux og macOS**
+
+```sh
+curl -fsSL https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz | tar -xz
+cd calcite
+echo "eula=true" > eula.txt
+./calcite
+```
+
+På Linux med ARM64 heter filen `calcite-linux-arm64.tar.gz`, og på en Mac med Apple Silicon `calcite-macos-arm64.tar.gz`. Et minimalt Linux-system kan mangle [libcurl og CA-sertifikater](https://calcitemc.com/nb/docs/start#download-a-nightly), som du da må installere først.
+
+**Windows** (PowerShell)
+
+```powershell
+curl.exe -LO https://calcitemc.com/download/archive/calcite-windows-x64.zip
+Expand-Archive calcite-windows-x64.zip .
+cd calcite
+Set-Content eula.txt "eula=true"
+.\start.cmd
+```
+
+**Docker**
+
+```sh
+docker run -d -it --name calcite -p 25565:25565 \
+  -v calcite-data:/data -e EULA=true --stop-timeout 60 \
+  ghcr.io/ellipog/calcite:nightly
+```
+
+Første gang laster serveren ned noen få megabyte med spilldata fra Mojang og lager en ny verden. Når den er klar, skriver den dette, og du kan koble til på `localhost`:
+
+```text
+   calcite   Minecraft 26.4.1 · klar på 1567.1 ms
+
+  ›  Adresse    localhost:25565
+  ›  Kontoer    sjekket med Mojang
+  ›  Verden     Default, 10 synlige chunker, 10 simulerte
+  ›  Spillere   opptil 20
+```
+
+På [nedlastingssiden](https://calcitemc.com/nb/download) finner du alle versjonene, også en for prosessorer uten AVX2, og du kan få innstillinger, hviteliste og operatører lagt inn i arkivet. [Kom i gang](nb/docs/guide/start.md) forklarer hvert steg, og hvordan du bygger Calcite fra kildekoden.
+
+Én gang i timen sier serveren fra til calcitemc.com at den kjører, med [en tilfeldig ID og ingenting annet](https://calcitemc.com/nb/docs/configuration#heartbeat). Det slår du av med `heartbeat=false` i `calcite.properties`.
 
 ## Benchmarks
 
-Disse [målingene](../../bench/README.md) er gjort på en i9-13900K på Linux. Vanilla-verdensgenerering (Calcite og Pumpkin) og lysberegning ble kjørt på Minecraft 26.4.1, mens sammenligningen med Terralith og Terratonic og Java-referansene er fra 26.3.
+<p>
+  <picture>
+    <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-dark.png">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-phone-dark.png">
+    <source media="(max-width: 699px)" srcset="../../assets/readme/worldgen-phone.png">
+    <img alt="Stolpediagram over chunker generert i sekundet på 32 tråder. Den første gruppen, terrenget i vanilla, står i tabellen under. Den andre er med Terralith og Terratonic: Calcite 1 772, C2ME 849, Paper 399, vanilla 90." src="../../assets/readme/worldgen.png" width="100%">
+  </picture>
+</p>
 
-- **Verdensgenereringen er lik vanilla.** Oververdenen, Nether og Enden består testene for verdensgenerering på riggens rutenett av seeds. Med Terralith og Terratonic har hver eneste av 264 utvalgte chunker det som må være likt vanilla. Blokkene som er ulike, er de som avhenger av rekkefølgen chunkene blir dekorert i, og den ligger ikke fast i vanilla heller.
-- **Verdener kan flyttes begge veier** mellom vanilla og Calcite. Verdensgenerering, lysberegning og lesing og skriving av chunker gir helt like resultater på én tråd og på mange, ut fra den samme inndataloggen.
-- **Generering:** I [benchmarken for verdensgenerering](../../bench/README.md#worldgen-benchmark) (Linux, median av 3 roterende runder), uten datapacks på Minecraft 26.4.1, forhåndsgenererer Calcite 599,2 chunker i sekundet gjennom hele serveren på én tråd, 3 720,7 på 8 og 5 538,9 på 32 (mot 128,8, 518,9 og 1 346,2 for Pumpkin på 26.4.1, og 26.3-tallene for C2ME på 82,8, 664,6 og 1 265,4, Paper på 90,1, 668,2 og 796,9, og vanilla på 63,1, 229,6 og 253,0). Med Terralith og Terratonic på 26.3, satt opp slik C2ME setter opp sin egen benchmark, klarer Calcite 239,5, 1 398,0 og 1 771,6 (mot 57,2, 442,8 og 848,7 for C2ME, 60,9, 369,3 og 398,7 for Paper, og 40,4, 86,5 og 90,2 for vanilla).
-- **En ekte klient:** Når Mojangs klient kommer inn i en ny verden med render distance 32, har den alle 3 725 chunkene på 3,2 s. Når den flyr 25 ganger så fort som i vanilla, 269 blokker i sekundet, har den i snitt 98,4 % av synsfeltet sitt og aldri under 93,6 %.
-- **Minne:** Serveren bruker 176 MiB når den går på tomgang, 791 MiB med én spiller som står stille med render distance 32, og høyst 1 365 MiB mens den spilleren flyr i 25 ganger vanilla-fart.
-- **Lys** beregnes 2,4 til 3,7 ganger så fort som med lysmotoren i vanilla på terrengtestene i riggen, med nøyaktig det samme lyset ned til hver nibble.
+Chunker med vanilla-terreng generert i sekundet, etter antall tråder:
 
-Oppgavenumre som CAL-163 for Calcite og CLX-580 for Calx i dokumentasjonen og commitene er interne. Meld fra om feil og ønsker i [GitHub Issues](https://github.com/ellipog/calcite/issues). [Byggeplanen](../PLAN.md) viser kravene til hver fase.
+<!-- worldgen: written by `bun run readme` in site/ from bench/results -->
 
-## Last ned
+| Server | 1 tråd | 8 tråder | 32 tråder |
+| --- | ---: | ---: | ---: |
+| **Calcite** | **599** | **3 721** | **5 539** |
+| Pumpkin | 129 | 519 | 1 346 |
+| C2ME | 83 | 665 | 1 265 |
+| Paper | 90 | 668 | 797 |
+| Vanilla | 63 | 230 | 253 |
 
-Det finnes ingen utgivelse ennå. Hver natt blir den nyeste commiten som besto testene, bygd for Windows, Linux og macOS (x86-64 og ARM64): [calcitemc.com/download](https://calcitemc.com/nb/download) eller [GitHub Releases](https://github.com/ellipog/calcite/releases) (de siste 30 dagene med daterte nightly-versjoner og endringslogger, pluss vedlikeholdsversjoner for eldre Minecraft-versjoner). Dette er utviklingsversjoner, så ta sikkerhetskopi av verdenen før du åpner den med en av dem. På Linux trenger serveren glibc og libcurl med CA-sertifikater, noe som mangler i minimale containerimages ([hva du må installere](https://calcitemc.com/nb/docs/start#download-a-nightly)). [Kom i gang](nb/docs/guide/start.md) forklarer hvordan du starter en av dem, eller bygger den selv.
+<!-- /worldgen -->
+
+Målt på en i9-13900K med Linux, medianen av 3 runder. Calcite kjørte Minecraft 26.4.1, Pumpkin 26.4 og de andre 26.3. På 1 og 8 tråder er hele Pumpkin-prosessen begrenset til så mange tråder, mens det for de andre bare gjelder trådene som genererer.
+
+Mer fra samme maskin:
+
+| Måling | Resultat |
+| --- | --- |
+| Mojangs klient kommer inn i en ny verden med render distance 32 (Minecraft 26.4) | Den har alle 3 725 chunkene etter 3,2 s |
+| Den klienten flyr 269 blokker i sekundet, 25 ganger så fort som vanlig | Den har 98,4 % av chunkene i synsfeltet i snitt, og aldri under 93,6 % |
+| Minnet til serveren uten noen pålogget, med den spilleren stående stille, og på det meste mens den flyr | 176 MiB, 791 MiB og 1 365 MiB |
+| Lysberegning av terreng, mot lysmotoren i vanilla (Minecraft 26.4.1) | 2,4 til 3,7 ganger så fort, med det samme lyset |
+
+Hvor lang tid en tick tar, er ikke sammenlignet med andre servere ennå. [Siden om benchmarks](../../bench/README.md) har alle resultatene og hvordan du kjører hver av dem.
+
+## Plugins
+
+En plugin skrives i Calx, og den samme kildekoden kan bygges som et native bibliotek eller som en WebAssembly-modul som kjører i sandbox. Denne endrer meldingen når en spiller kommer inn:
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text}
+
+@plugin(id: "greeter", name: "Greeter", version: "0.1.0")
+pub struct Greeter {
+    join: Join
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    let message = try Text.plain("{name} is here").component(ctx)
+    try ctx.event_set_field(String("message"), message)
+}
+```
+
+Begynn med [din første plugin](nb/docs/plugins/first-plugin.md), eller les [eksempelpluginene](nb/plugins/samples/README.md).
+
+## Slik sjekkes det mot vanilla
+
+[Orakelriggen](../../rig/README.md) gir vanilla og Calcite det samme å jobbe med og sammenligner det som kommer ut, bit for bit: terreng, lys, pakker, mobs, redstone, væsker, kamp, items og kommandoer. Hver pull request kjører de delene den kan påvirke.
+
+Calcite skal gjøre det samme som vanilla overalt der en spiller, en farm eller en datapack kan merke forskjell. Der Calcite er annerledes med vilje, for eksempel fordi en feil eller en exploit er rettet, står forskjellen [på en liste](../../rig/differences/README.md).
 
 ## Dokumentasjon
 
-- [Kjøre Calcite](nb/docs/guide/README.md): bygge og starte en server, innstillingene, proxyer, konsollen, opptak og flytting av verdener
-- [Docker og serverpaneler](nb/docs/guide/docker.md) – Docker-imaget, Docker Compose og egg for Pterodactyl og Pelican
-- [Byggeplan](../PLAN.md): faser, oppgaver og krav
-- [Beslutningslogg](../decisions.md): alt som er bestemt, og hvorfor
-- [Forhåndsgenerere chunker](nb/docs/pregen.md): `/pregen`, Chunky innebygd
-- [Skriv din første Calx-plugin](nb/docs/plugins/first-plugin.md) · [Pakk en plugin](nb/docs/plugins/packaging.md) · [API-referanse](nb/docs/plugins/api/README.md)
-- [Kildekode](../../src/README.md): Calx-modulene til Calcite og testene deres
-- [Orakelriggen](../../rig/README.md): hvordan Calcite sjekkes mot vanilla, bit for bit
-- [Benchmarks](../../bench/README.md): serveren målt med 100 spillere, per commit. Generering av en verden med Terralith og Terratonic, ved siden av vanilla, Paper og C2ME, og uten pakkene ved siden av Pumpkin, vanilla, Paper og C2ME. Mojangs egen klient som kommer inn og flyr, med minnebruken til serveren. Lysmotoren sammenlignet med den i vanilla
-- [Datagenerator og tabeller](../../oracle/datagen/README.md): tabellene som kodegenereringen i Calcite leser, generert fra jar-filen
-- [Nettsiden](../../site/README.md): den offentlige nettsiden og merkevareguiden, bygd fra filene ovenfor
+**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Docker og serverpaneler](nb/docs/guide/docker.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Forhåndsgenerere chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Profilering](nb/docs/guide/profiling.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Verdener og vanilla](nb/docs/guide/vanilla.md)
+
+**Skriv plugins:** [Din første plugin](nb/docs/plugins/first-plugin.md) · [Plugin-API-et, med alle guidene](nb/plugins/api/HOST_API.md) · [API-referanse](nb/docs/plugins/api/README.md) · [Pakking](nb/docs/plugins/packaging.md) · [WebAssembly](nb/docs/plugins/wasm.md) · [Testing](nb/docs/plugins/testing.md) · [Eksempler](nb/plugins/samples/README.md)
+
+**Jobb med Calcite** (på engelsk): [Bidra](../../CONTRIBUTING.md) · [Kildekode](../../src/README.md) · [Orakelriggen](../../rig/README.md) · [Benchmarks](../../bench/README.md) · [Datagenerator](../../oracle/datagen/README.md) · [Nettsiden](../../site/README.md) · [Byggeplan](../PLAN.md) · [Beslutningslogg](../decisions.md)
+
+## Hjelp og bidrag
+
+Meld fra om feil og ønsker i [GitHub Issues](https://github.com/ellipog/calcite/issues), og still spørsmål på [Discord](https://calcitemc.com/discord). [CONTRIBUTING](../../CONTRIBUTING.md) forklarer hvordan du sender inn en endring. Numre som CAL-163 og CLX-580 i dokumentasjonen og commitene er interne oppgavenumre.
 
 ## Lisens
 
-Calcite er åpen kildekode under [MIT-lisensen](../../LICENSE).
+Calcite er åpen kildekode under [MIT-lisensen](../../LICENSE), og [NOTICE](../../NOTICE) lister opp det som har andre lisenser. En plugin kan ha hvilken lisens som helst.
 
-Plugin-API-et og eksempelpluginene er MIT, så plugins kan bruke hvilken lisens som helst. Calx, språket Calcite er skrevet i, er også MIT. [NOTICE](../../NOTICE) lister opp alt som har andre lisenser, og [CONTRIBUTING](../../CONTRIBUTING.md) forklarer hvordan du kan bidra.
+Calcite inneholder ingen kode eller ressurser fra Mojang. Serveren leser dataene til vanilla fra Mojangs klient-jar, enten fra spillet hvis det er installert, eller ved å laste ned bare den delen av jar-filen.
 
-Calcite inneholder ingen kode eller ressurser fra Mojang. Serveren leser dataene til vanilla fra Mojangs offisielle klient-jar: fra kopien til spillet hvis det er installert, og ellers ved å laste ned bare den delen av jar-filen som inneholder dataene, første gang den starter.
+Ikke et offisielt Minecraft-produkt. Ikke godkjent av eller tilknyttet Mojang eller Microsoft.

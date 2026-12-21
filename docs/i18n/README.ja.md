@@ -1,58 +1,170 @@
-<img src="../../assets/logo/calcite-banner.png" alt="Calcite" width="100%">
-
-<p align="center">
-  <a href="../../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <strong>日本語</strong> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.nb.md">Norsk</a> · <a href="README.sv.md">Svenska</a>
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logo/calcite-banner-dark.png">
+    <img alt="Calcite" src="../../assets/logo/calcite-banner.png" width="100%">
+  </picture>
 </p>
 
-<p align="center">
-  <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
-</p>
+Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft: Java Edition 26.4.1 用のサーバーです。プレイヤーは通常のゲームからそのまま参加できます。ワールド、データパック、`server.properties` は、Mojang 公式サーバー（バニラ）と同じものを読み書きします。
 
-[Calx](https://calxlang.com) でゼロから書かれた Minecraft Java Edition 26.4.1 サーバーです。
+[ダウンロード](https://calcitemc.com/ja/download) · [ドキュメント](https://calcitemc.com/ja/docs) · [プラグイン](https://calcitemc.com/ja/plugins) · [Discord](https://calcitemc.com/discord)
 
-## 開発状況
+[English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
 
-**フェーズ 7：プラグイン対応を開発中です。** ネイティブの Calx プラグインと、サンドボックスで動く WebAssembly プラグインは、共通の `calcite_v1` API を使います。データの保存、タスクの予約、メッセージの送信、プレイヤーのインベントリの変更に対応しています。現在はゲーム内イベント、プラグインのホットリロード、プラグインカタログの開発を進めています。
+> [!WARNING]
+> Calcite は開発中です。安定版はまだなく、毎晩作られるナイトリービルドだけがあります。ワールドを開く前に、必ずバックアップを取ってください。
 
-**フェーズ 0 から 6 まではすべて検証に合格しました。** バニラクライアントでオンラインモードのサーバーに参加し、署名付きチャットを使えます。[検証基盤](../../rig/README.md)では、記録したセッションを使って、モブの AI、レッドストーン、流体、戦闘、アイテム、コマンドの挙動をバニラと比較します。
+## できること
 
-**並列処理。** ワールド生成、光源計算、チャンクの入出力、パケットのエンコード、圧縮、保存は tick スレッドの外で実行します。現在のサーバーはワールド全体を 1 つのリージョンとして処理します。複数のリージョンを並列にシミュレートする機能は開発中です。
+- **サバイバル：** モブ、戦闘、レッドストーン、農業、取引、エンチャント、襲撃、ネザー、エンド、ボスが、バニラと同じように動きます。
+- **ワールド：** 同じシード値からバニラと同じ地形を生成します。ワールドはバニラから Calcite へ移すことも、元に戻すこともできます。
+- **コマンドとデータパック：** バニラのコマンドと、関数、レシピ、ルートテーブル、ワールド生成を含むデータパックが使えます。
+- **アカウントとチャット：** Mojang アカウントによるオンラインモード、署名付きチャット、Velocity プロキシに対応しています。
+- **再起動：** Linux と macOS では、サーバーの再起動中や新しいビルドへの切り替え中も、プレイヤーは接続したままです。
+- **クラッシュ：** Linux と macOS では、サーバーが自動で起動し直し、プレイヤーは参加し直すことなく[約 1 秒後](https://calcitemc.com/ja/docs/hosting#what-a-crash-costs-a-player)にワールドへ戻ります。
+- **プラグイン：** Calcite 独自の API で、ネイティブプラグインと、サンドボックス内で動く WebAssembly プラグインを使えます。サーバーを動かしたまま再読み込みできます。
+- **ホスティング：** Windows、Linux、macOS 用のビルド、Docker イメージ、Pterodactyl と Pelican の egg、チャンクの事前生成、プロファイラーがあります。
+
+## 制限
+
+- **ワールド全体の tick は、バニラと同じく 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。ワールドの複数のリージョンを並列に処理する機能は開発中で、既定では無効です。
+- **他のサーバー用のプラグインや MOD は動きません。** Bukkit、Spigot、Paper のプラグインも、Fabric、Forge、NeoForge の MOD も使えません。
+- **プラグイン API は未完成です。** 一部のイベントと関数は[まだ動きません](https://calcitemc.com/ja/docs/host-api#status)。最初のリリースまでに追加されるものもあります。
+- **Windows では**、再起動すると全プレイヤーが接続し直すことになります。クラッシュしたサーバーは、手動で起動し直すまで止まったままです。
+
+## サーバーを動かす
+
+以下のコマンドの `eula=true` は、[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意することを意味します。
+
+**Linux と macOS**
+
+```sh
+curl -fsSL https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz | tar -xz
+cd calcite
+echo "eula=true" > eula.txt
+./calcite
+```
+
+ARM64 の Linux ではファイル名が `calcite-linux-arm64.tar.gz`、Apple シリコンの Mac では `calcite-macos-arm64.tar.gz` になります。最小構成の Linux では、先に [libcurl と CA 証明書](https://calcitemc.com/ja/docs/start#download-a-nightly)のインストールが必要な場合があります。
+
+**Windows**（PowerShell）
+
+```powershell
+curl.exe -LO https://calcitemc.com/download/archive/calcite-windows-x64.zip
+Expand-Archive calcite-windows-x64.zip .
+cd calcite
+Set-Content eula.txt "eula=true"
+.\start.cmd
+```
+
+**Docker**
+
+```sh
+docker run -d -it --name calcite -p 25565:25565 \
+  -v calcite-data:/data -e EULA=true --stop-timeout 60 \
+  ghcr.io/ellipog/calcite:nightly
+```
+
+初回の起動時に、数メガバイトのゲームデータを Mojang からダウンロードし、新しいワールドを作ります。準備ができると次のように表示され、`localhost` から参加できます。
+
+```text
+   calcite   Minecraft 26.4.1 · 起動時間 1567.1 ms
+
+  ›  アドレス    localhost:25565
+  ›  アカウント  Mojang で認証
+  ›  ワールド    Default、描画距離 10 チャンク、シミュレーション距離 10 チャンク
+  ›  プレイヤー  最大 20 人
+```
+
+[ダウンロードページ](https://calcitemc.com/ja/download)には、AVX2 のないプロセッサ用を含むすべてのビルドがあります。設定、ホワイトリスト、オペレーターをアーカイブに入れておくこともできます。各手順と、ソースからのビルド方法は[はじめに](ja/docs/guide/start.md)で説明しています。
+
+サーバーは 1 時間に 1 回、動いていることを calcitemc.com に知らせます。送るのは[ランダムな ID だけ](https://calcitemc.com/ja/docs/configuration#heartbeat)です。`calcite.properties` に `heartbeat=false` と書くと止められます。
 
 ## ベンチマーク
 
-[測定](../../bench/README.md)には Linux 上の i9-13900K を使用しました。バニラ地形のワールド生成（Calcite と Pumpkin）およびライティングは Minecraft 26.4.1 で、Terralith・Terratonic 導入時の比較と Java サーバー基準値は 26.3 で測定しました。
+<p>
+  <picture>
+    <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-dark.png">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-phone-dark.png">
+    <source media="(max-width: 699px)" srcset="../../assets/readme/worldgen-phone.png">
+    <img alt="32 スレッドで 1 秒間に生成したチャンク数の棒グラフ。1 つ目のグループはバニラの地形で、数値は下の表にあります。2 つ目は Terralith と Terratonic を入れた場合で、Calcite 1,772、C2ME 849、Paper 399、バニラ 90 です。" src="../../assets/readme/worldgen.png" width="100%">
+  </picture>
+</p>
 
-- **バニラ一致のワールド生成。** オーバーワールド、ネザー、エンドのすべてが、検証基盤のシードグリッド上のワールド生成スイートを通過しています。Terralith と Terratonic を導入した場合、サンプリングした 264 チャンクすべてにバニラと一致すべき要素が含まれており、差異が出るブロックはチャンク装飾の順序に依存するものだけで、これはバニラ側でも固定されていません。
-- **ワールドの相互変換。** バニラと Calcite の間でワールドを往復変換でき、ワールド生成、ライティング、チャンク I/O は同じ入力ログから 1 スレッドでも複数スレッドでも同一の結果が得られます。
-- **生成速度：** Linux での 3 周回ローテーション中央値による[ワールド生成ベンチマーク](../../bench/README.md#worldgen-benchmark)では、データパックなし（Minecraft 26.4.1）で Calcite はサーバー全体を通して 1 スレッドで毎秒 599.2 チャンク、8 スレッドで 3,720.7 チャンク、32 スレッドで 5,538.9 チャンクを事前生成します（同じ 26.4.1 の Pumpkin は 128.8 / 518.9 / 1,346.2、26.3 の Java 基準値は C2ME が 82.8 / 664.6 / 1,265.4、Paper が 90.1 / 668.2 / 796.9、バニラが 63.1 / 229.6 / 253.0）。Terralith および Terratonic 導入時（Minecraft 26.3、C2ME ベンチマークと同構成）は Calcite が 239.5 / 1,398.0 / 1,771.6（C2ME は 57.2 / 442.8 / 848.7、Paper は 60.9 / 369.3 / 398.7、バニラは 40.4 / 86.5 / 90.2）です。
-- **実クライアントでの挙動：** Mojang 公式クライアントが描画距離 32 で新規ワールドに参加すると、全 3,725 チャンクを 3.2 秒で受信します。バニラの 25 倍の速度（毎秒 269 ブロック）で飛行しても、視界内チャンクの充填率は平均 98.4%、最小でも 93.6% を維持します。
-- **メモリ使用量：** アイドル時は 176 MiB、描画距離 32 で静止しているプレイヤー 1 人では 791 MiB、そのプレイヤーが 25× 速度で飛行中でも最大 1,365 MiB に収まります。
-- **ライティング**は検証基盤の地形ワークロードにおいてバニラの 2.4〜3.7 倍高速で、光量はニブル単位まで完全に一致します。
+バニラの地形で 1 秒間に生成したチャンク数（スレッド数別）：
 
-ドキュメントやコミットにある CAL-163（Calcite）や CLX-580（Calx）のようなタスク番号は内部用です。バグや要望は [GitHub Issues](https://github.com/ellipog/calcite/issues) に送ってください。フェーズゲートは[開発計画](../PLAN.md)にあります。
+<!-- worldgen: written by `bun run readme` in site/ from bench/results -->
 
-## ダウンロード
+| サーバー | 1 スレッド | 8 スレッド | 32 スレッド |
+| --- | ---: | ---: | ---: |
+| **Calcite** | **599** | **3,721** | **5,539** |
+| Pumpkin | 129 | 519 | 1,346 |
+| C2ME | 83 | 665 | 1,265 |
+| Paper | 90 | 668 | 797 |
+| バニラ | 63 | 230 | 253 |
 
-正式リリースはまだありません。テストを通過した最新コミットが毎晩 Windows、Linux、macOS（x86-64 および ARM64）向けにビルドされます：[calcitemc.com/download](https://calcitemc.com/download) または [GitHub Releases](https://github.com/ellipog/calcite/releases)。開発版ビルドのため、既存のワールドを開く前に必ずバックアップを取ってください。Linux では glibc と CA 証明書付きの libcurl が必要です（最小限のコンテナイメージには含まれていない場合があります。[必要なパッケージ](../guide/start.md#download-a-nightly)）。起動方法や自前ビルドの手順は[スタートガイド](../guide/start.md)を参照してください。
+<!-- /worldgen -->
+
+Linux の i9-13900K で測定した 3 回の中央値です。Minecraft のバージョンは、Calcite が 26.4.1、Pumpkin が 26.4、その他が 26.3 です。1 スレッドと 8 スレッドの測定では、Pumpkin はプロセス全体をそのスレッド数に制限していますが、他のサーバーで制限しているのは生成用のスレッドだけです。
+
+同じマシンでのその他の測定：
+
+| 測定内容 | 結果 |
+| --- | --- |
+| Mojang のクライアントが描画距離 32 で新しいワールドに参加（Minecraft 26.4） | 3.2 秒で 3,725 チャンクすべてが揃う |
+| そのクライアントが毎秒 269 ブロック（通常の 25 倍の速度）で飛行 | 視界内のチャンクの平均 98.4% が揃い、93.6% を下回らない |
+| サーバーのメモリ使用量（誰もいないとき、そのプレイヤーが静止中、飛行中の最大） | 176 MiB、791 MiB、1,365 MiB |
+| 地形の光源計算（バニラの光源エンジンとの比較、Minecraft 26.4.1） | 2.4～3.7 倍の速さで、光は同一 |
+
+1 tick にかかる時間は、まだ他のサーバーと比較していません。すべての結果と測定方法は[ベンチマークのページ](../../bench/README.md)にあります。
+
+## プラグイン
+
+プラグインは Calx で書きます。同じソースを、ネイティブライブラリとしても、サンドボックス内で動く WebAssembly モジュールとしてもビルドできます。次の例は、プレイヤーが参加したときのメッセージを変えます。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text}
+
+@plugin(id: "greeter", name: "Greeter", version: "0.1.0")
+pub struct Greeter {
+    join: Join
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    let message = try Text.plain("{name} is here").component(ctx)
+    try ctx.event_set_field(String("message"), message)
+}
+```
+
+まずは[初めてのプラグイン](ja/docs/plugins/first-plugin.md)から始めるか、[サンプルプラグイン](ja/plugins/samples/README.md)を読んでください。
+
+## バニラとの照合
+
+[検証基盤](../../rig/README.md)は、バニラと Calcite に同じ入力を与え、地形、光、パケット、モブ、レッドストーン、流体、戦闘、アイテム、コマンドの出力をビット単位で比較します。プルリクエストごとに、その変更が影響しうる部分を実行します。
+
+プレイヤー、装置、データパックが違いに気づきうるところでは、Calcite はバニラと同じ動作をすることを目指しています。バグや不正利用の修正などで意図的に変えている点は、[一覧](../../rig/differences/README.md)にまとめています。
 
 ## ドキュメント
 
-- [Calcite の運用](../guide/README.md)：サーバーのビルドと起動、設定、プロキシ、コンソール、録画、ワールドの移行
-- [Docker とホスティングパネル](ja/docs/guide/docker.md)：Docker イメージ、Docker Compose、Pterodactyl と Pelican の egg
-- [開発計画](../PLAN.md)：フェーズ、タスク、ゲート
-- [設計判断ログ](../decisions.md)：確定したすべての決定事項とその理由
-- [チャンクの事前生成](../pregen.md)：Chunky 相当の組み込み `/pregen` コマンド
-- [初めての Calx プラグイン](ja/docs/plugins/first-plugin.md) · [プラグインのパッケージ化](ja/docs/plugins/packaging.md) · [API リファレンス](../plugins/api/README.md)
-- [ソースコード](../../src/README.md)：Calcite の各 Calx モジュールとそのテスト
-- [オラクル検証基盤](../../rig/README.md)：Calcite をバニラとビット単位で検証する仕組み
-- [ベンチマーク](../../bench/README.md)：コミットごとの 100 プレイヤー負荷計測、Terralith・Terratonic あり／なしでの Pumpkin・バニラ・Paper・C2ME とのワールド生成比較、Mojang 公式クライアントの参加・飛行とメモリ計測、バニラとのライティングエンジン比較
-- [データジェネレータとテーブル](../../oracle/datagen/README.md)：バニラ JAR から生成され、Calcite のコード生成が読み込むデータテーブル
-- [Web サイト](../../site/README.md)：上記ファイルから構築される公開サイトとブランドガイド
+**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [設定](ja/docs/guide/configuration.md) · [Docker とホスティングパネル](ja/docs/guide/docker.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [チャンクの事前生成](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [プロファイリング](ja/docs/guide/profiling.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとバニラ互換性](ja/docs/guide/vanilla.md)
+
+**プラグインを書く：** [初めてのプラグイン](ja/docs/plugins/first-plugin.md) · [プラグイン API（全ガイド）](ja/plugins/api/HOST_API.md) · [API リファレンス](ja/docs/plugins/api/README.md) · [パッケージ化](ja/docs/plugins/packaging.md) · [WebAssembly](ja/docs/plugins/wasm.md) · [テスト](ja/docs/plugins/testing.md) · [サンプル](ja/plugins/samples/README.md)
+
+**Calcite の開発に参加する（英語）：** [コントリビューション](../../CONTRIBUTING.md) · [ソースコード](../../src/README.md) · [検証基盤](../../rig/README.md) · [ベンチマーク](../../bench/README.md) · [データジェネレータ](../../oracle/datagen/README.md) · [Web サイト](../../site/README.md) · [開発計画](../PLAN.md) · [設計判断ログ](../decisions.md)
+
+## ヘルプとコントリビューション
+
+バグの報告と機能の要望は [GitHub Issues](https://github.com/ellipog/calcite/issues) に、質問は [Discord](https://calcitemc.com/discord) にお寄せください。変更の送り方は [CONTRIBUTING](../../CONTRIBUTING.md) で説明しています。ドキュメントやコミットにある CAL-163 や CLX-580 のような番号は、内部のタスク番号です。
 
 ## ライセンス
 
-Calcite は [MIT License](../../LICENSE) の下でオープンソースとして公開されています。
+Calcite は [MIT License](../../LICENSE) のオープンソースソフトウェアです。他のライセンスのものは [NOTICE](../../NOTICE) に記載しています。プラグインのライセンスは自由に選べます。
 
-プラグイン API およびサンプルプラグインも MIT のため、プラグイン側には任意のライセンスを選択できます。Calcite の記述言語である Calx も MIT です。他ライセンスの項目は [NOTICE](../../NOTICE) に記載されており、コントリビューションの手順は [CONTRIBUTING](../../CONTRIBUTING.md) にまとめています。
+Calcite には Mojang のコードもアセットも含まれていません。バニラのデータは Mojang のクライアント JAR から読み取ります。ゲームがインストールされていればその JAR を使い、なければ JAR の必要な部分だけをダウンロードします。
 
-Calcite には Mojang のコードもアセットも含まれていません。バニラのデータは Mojang 公式クライアント JAR から読み取ります。ゲームがインストール済みであればそのコピーを使用し、見つからない場合は初回起動時にデータを含む部分だけをダウンロードします。
+Minecraft の公式製品ではありません。Mojang または Microsoft によって承認・関連付けられたものではありません。
