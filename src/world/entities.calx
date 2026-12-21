@@ -2258,6 +2258,9 @@ pub struct Entities {
     shot_cause: usize? = none
     at: Handles = Handles()
     by_uuid: Map<(i64, i64), i32> = Map<(i64, i64), i32>()
+    // Whether an entity may be here that `by_uuid` doesn't have: one that came gone, or with the
+    // UUID of another here (CAL-2665). `begin_tick` finds out whether it still is.
+    uuids_untold: bool = false
     empty: usize = 0
     // The entities in each section, by `SectionPos.asLong`, in the order they came into it, and
     // the section each is in.
@@ -4585,6 +4588,9 @@ impl Entities {
         let id = p.body.id
         let key = section_key(p.body.x, p.body.y, p.body.z)
         let place = self.home.len()
+        if p.body.removed or self.by_uuid.contains(p.body.uuid) {
+            self.uuids_untold = true
+        }
         if not p.body.removed {
             self.by_uuid.insert(p.body.uuid, id)
         }
@@ -6909,6 +6915,39 @@ impl Entities {
     /// The entity here of the UUID `uuid`, which isn't a player, by its ID, where it isn't gone,
     /// as `getEntity` finds it (CAL-165).
     pub fn id_of_uuid(self, uuid: (i64, i64)) -> i32? {
+        if self.uuids_untold {
+            return self.id_of_uuid_among_all(uuid)
+        }
+        let found = self.id_of_uuid_told(uuid)
+        if self.check_entities {
+            let all = self.id_of_uuid_among_all(uuid)
+            if found != all {
+                panic("CALCITE_CHECK_ENTITIES (id_of_uuid): {found} by the index, {all} among all")
+            }
+        }
+        return found
+    }
+
+    // `id_of_uuid` by `by_uuid`, which has everyone here (CAL-2665).
+    fn id_of_uuid_told(self, uuid: (i64, i64)) -> i32? {
+        if let id = self.by_uuid.get(uuid) {
+            if let row = self.at.get(id) {
+                var here = false
+                if let s = self.skipped_read(row) {
+                    here = s.uuid == uuid and not s.removed
+                } else if let e = self.stores[self.source(row)].rows[self.offset[row]] {
+                    let b = body_of(e.value!)
+                    here = b.uuid == uuid and not b.removed
+                }
+                if here and not self.hidden(id) {
+                    return some(id)
+                }
+            }
+        }
+        return self.departed_id(uuid)
+    }
+
+    fn id_of_uuid_among_all(self, uuid: (i64, i64)) -> i32? {
         for id in self.in_arrival_order() {
             if self.players_in.contains(id) {
                 continue
@@ -8103,6 +8142,9 @@ impl Entities {
         let id = p.body.id
         let key = section_key(p.body.x, p.body.y, p.body.z)
         let place = self.home.len()
+        if p.body.removed or self.by_uuid.contains(p.body.uuid) {
+            self.uuids_untold = true
+        }
         if not p.body.removed {
             self.by_uuid.insert(p.body.uuid, id)
         }
@@ -8509,6 +8551,51 @@ impl Entities {
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Fangs(p)))
     }
 
+    // Whether `by_uuid` has every entity here by its UUID.
+    fn uuids_all_told(self) -> bool {
+        for (id, row) in self.at.live {
+            let e = self.stores[self.home[row]].rows[self.offset[row]] else return false
+            if self.by_uuid.get(body_of(e.value!).uuid) != some(id) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // The rows, from the first up to the second, that may hold the entity of the UUID `uuid`, so
+    // that looking for it goes through no others: its own, none where there's none here, and
+    // every one where `by_uuid` can't say (CAL-2665). One gone since the cut is still in its row
+    // for the other owners.
+    fn uuid_rows(self, uuid: (i64, i64)) -> (usize, usize) {
+        let (first, end) = self.uuid_rows_told(uuid)
+        if self.check_entities {
+            for row in 0..self.home.len() {
+                if row >= first and row < end {
+                    continue
+                }
+                let there = if let s = self.skipped_read(row) { s.uuid } else if let e = self.stores[self.source(row)].rows[self.offset[row]] { body_of(e.value!).uuid } else { continue }
+                if there == uuid {
+                    panic("CALCITE_CHECK_ENTITIES (uuid_rows): row {row} has {uuid} and {first}..{end} was told")
+                }
+            }
+        }
+        return (first, end)
+    }
+
+    fn uuid_rows_told(self, uuid: (i64, i64)) -> (usize, usize) {
+        if self.uuids_untold {
+            return (0, self.home.len())
+        }
+        if let id = self.by_uuid.get(uuid) {
+            let row = self.at.get(id) else return (0, self.home.len())
+            return (row, row + 1)
+        }
+        if let (_, row) = self.at.departed_uuid.get(uuid) {
+            return (row, row + 1)
+        }
+        return (0, 0)
+    }
+
     /// The living entity of the UUID `uuid` here, a mob or an armor stand, not gone, by its ID,
     /// as `EntityReference.getLivingEntity` finds an owner (CAL-200).
     pub fn living_by_uuid(self, uuid: (i64, i64)) -> i32? {
@@ -8516,7 +8603,8 @@ impl Entities {
             let id = self.id_with_uuid(uuid) else return none
             return if self.is_mob(id) or self.is_stand(id) { some(id) } else { none }
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(uuid)
+        for row in first..end {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(__mb90) => {
@@ -8867,6 +8955,7 @@ impl Entities {
         if not new_body.removed {
             var replace = true
             if let prev_id = self.by_uuid.get(new_body.uuid) {
+                self.uuids_untold = true
                 if let prev_idx = self.at.get(prev_id) {
                     if let prev_e = self.stores[self.source(prev_idx)].rows[self.offset[prev_idx]] {
                         if not body_of(prev_e.value!).removed {
@@ -8878,6 +8967,8 @@ impl Entities {
             if replace {
                 self.by_uuid.insert(new_body.uuid, id)
             }
+        } else {
+            self.uuids_untold = true
         }
         let hot_entry = hot_of_entity(e)
         self.at.put_live(id, place)
@@ -18022,6 +18113,9 @@ impl Entities {
     /// Starts a tick of the entities there are now.
     pub fn begin_tick(mut self) {
         self.unsee_all()
+        if self.uuids_untold {
+            self.uuids_untold = not self.uuids_all_told()
+        }
         self.end_stuck = none
         if not self.check_entities_init {
             self.check_entities_init = true
@@ -23656,7 +23750,8 @@ impl Entities {
             let id = self.id_with_uuid(u) else return none
             return self.homing_at(id)
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(u)
+        for row in first..end {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(__mb307) => {
@@ -25005,13 +25100,21 @@ impl Entities {
         if victim == a.living.body.id {
             return not a.living.body.removed and a.living.health() > 0.0f32
         }
-        if self.is_mob(victim) {
-            let m = self.mob(victim)
-            return not m.living.body.removed and m.living.health() > 0.0f32
-        }
-        if self.is_stand(victim) {
-            let s = self.stand(victim)
-            return not s.living.body.removed and s.living.health() > 0.0f32
+        // Read where it is, not from a copy of the whole mob (CAL-2665).
+        if let row = self.at.get(victim) {
+            if let e = self.stores[self.source(row)].rows[self.offset[row]] {
+                match e.value! {
+                    Entity.Mob(boxed) => {
+                        let m = boxed.value else panic("empty mob")
+                        return not m.living.body.removed and m.living.health() > 0.0f32
+                    },
+                    Entity.Stand(boxed) => {
+                        let s = boxed.value else panic("empty stand")
+                        return not s.living.body.removed and s.living.health() > 0.0f32
+                    },
+                    _ => {},
+                }
+            }
         }
         for p in players {
             if p.id == victim {
@@ -25308,7 +25411,8 @@ impl Entities {
                 return some(OwnerView { id: p.id, bounds: bounds, player: true, team: p.side.team, friendly_fire: p.friendly_fire, eye: (p.x, p.y + f64(p.eyes), p.z), returnable: not p.dead and not p.spectator, stack: stack })
             }
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(u)
+        for row in first..end {
             if let s = self.skipped_read(row) {
                 if s.uuid != u or s.removed {
                     continue
@@ -25995,7 +26099,8 @@ impl Entities {
                 return some(player_holding(Held { id: p.id, uuid: u, player: true, object: p.object }, p))
             }
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(u)
+        for row in first..end {
             if let s = self.skipped_read(row) {
                 if s.uuid != u or s.removed {
                     continue
@@ -29057,7 +29162,8 @@ impl Entities {
         if self.online_players.contains(who) {
             return none
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(who)
+        for row in first..end {
             if let id = self.mob_row_is(row, who) {
                 return some(id)
             }
