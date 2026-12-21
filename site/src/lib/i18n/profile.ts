@@ -1,4 +1,4 @@
-import { INTL_LOCALE, type Locale } from './config';
+import { INTL_LOCALE, spacesUnits, type Locale } from './config';
 
 // The detailed profiler previously had English-only labels. Keep English as the fallback.
 const EN = {
@@ -271,7 +271,144 @@ const NB: typeof EN = {
 	margin: 'Bruker {pct} % av tick-budsjettet på {budget} ms. P99 er {p99} ms.',
 };
 
-export const profileText = (locale: Locale) => locale === 'nb' ? NB : EN;
+const SV: typeof EN = {
+	privateLink: 'Privat länk.',
+	privateInfo: 'Profilen raderas när du stänger fliken. Du kan läsa in sidan igen.',
+	sharedLink: 'Delad länk.',
+	expires: 'Går ut om {time}.',
+	lasts: 'Gäller i 24 timmar.',
+	sample: 'Exempelprofil.',
+	local: 'Lokal fil.',
+	localInfo: 'Filen har inte laddats upp.',
+	share: 'Dela i 24 timmar',
+	copyLink: 'Kopiera länk',
+	remove: 'Radera nu',
+	summary: 'Sammanfattning',
+	avgMspt: 'Genomsnittlig MSPT',
+	slowTick: 'Långsammaste tick',
+	memory: 'Minne',
+	players: 'Spelare',
+	spike: 'lagspik',
+	spikes: 'lagspikar',
+	cores: 'kärnor',
+	chunks: 'chunkar',
+	entitiesLower: 'entiteter',
+	budget: 'Tickbudget',
+	budgetLine: '{ms} ms vid {rate} TPS · använder i snitt {percent} %',
+	budgetAlt: 'Snitt {mean} ms, p99 {p99} ms och långsammaste tick {slow} ms med en budget på {budget} ms',
+	mean: 'snitt',
+	slowest: 'långsammast',
+	over: 'över budgeten',
+	of: 'av',
+	ticks: 'tick',
+	high: 'Hög',
+	medium: 'Medel',
+	info: 'Obs',
+	findings: 'Fynd',
+	copy: 'Kopiera',
+	name: 'Namn',
+	base: 'Utgångspunkt',
+	compare: 'Jämför',
+	change: 'Ändring',
+	against: 'mot',
+	close: 'Stäng',
+	phases: 'Faser',
+	entities: 'Entiteter',
+	blocks: 'Blockentiteter',
+	largest: 'ms per tick, största ändringar',
+	kind: 'Kategori',
+	functions: 'Funktioner',
+	dimension: 'Dimension',
+	allDims: 'Alla dimensioner',
+	filter: 'Filtrera',
+	filterFn: 'filtrera efter namespace:path',
+	filterEntity: 'filtrera efter villager, hopper',
+	noFunctions: 'Inga datapaketsfunktioner kördes under inspelningen.',
+	noMatchFn: 'Inga funktioner matchar sökningen.',
+	fn: 'Funktion',
+	shareTick: 'Andel av tick',
+	perCall: 'per anrop',
+	each: 'per enhet',
+	slow: 'Långsammast',
+	calls: 'Anrop',
+	noBlocks: 'Inga blockentiteter uppdaterades under inspelningen.',
+	noEntities: 'Inga entiteter uppdaterades under inspelningen.',
+	noMatch: 'Inga träffar.',
+	count: 'Antal',
+	rest: 'resten',
+	noSpikes: 'Inget tick tog mer än {ms} ms.',
+	took: 'Varaktighet',
+	mostly: 'Huvudfas',
+	split: 'Fördelning per fas',
+	during: 'Samtidigt',
+	before: 'före start',
+	budgetUnit: '× budgeten',
+	autosave: 'autosparning',
+	showTick: 'Visa på tidslinjen',
+	missingTick: 'utanför tidslinjen',
+	rings: 'Stronghold-ringar',
+	starts: 'Strukturstart',
+	biomes: 'Biomer',
+	terrain: 'Terrängbrus',
+	features: 'Features och dekoration',
+	encode: 'Slutförande och kodning',
+	platform: 'Plattform',
+	used: 'används',
+	distances: 'Avstånd',
+	view: 'renderingsavstånd',
+	simulation: 'simuleringsavstånd',
+	workers: 'Chunktrådar',
+	uptime: 'Drifttid',
+	dimensions: 'Dimensioner',
+	loadedChunks: 'Inlästa chunkar',
+	ticking: 'Aktiva',
+	blockTicks: 'Block- och vätsketick',
+	queue: 'Chunkkö',
+	worldgen: 'Trådar för världsgenerering',
+	workerTime: 'ms på arbetstrådarna',
+	noneGenerated: 'Inga chunkar genererades under inspelningen.',
+	environment: 'Körmiljö',
+	loadError: 'Det gick inte att läsa in profilen (HTTP {status}).',
+	apiError: 'Fick ingen kontakt med profil-API:t.',
+	comparing: 'Jämför med {file} ({ticks} tick)',
+	loaded: 'Läste in {file}',
+	readError: 'Det gick inte att läsa profilfilen.',
+	promoteError: 'Det gick inte att dela profilen.',
+	copied: 'Delningslänken har kopierats och gäller i 24 timmar',
+	uploadError: 'Uppladdningen misslyckades.',
+	linkCopied: 'Länken har kopierats',
+	deleteError: 'Det gick inte att radera profilen.',
+	deleted: 'Raderad från servern. Den lokala kopian är fortfarande öppen i fliken.',
+	flame: 'Flamgraf och anropsträd',
+	map: 'Chunkkarta',
+	spikeTab: 'Lagspikar',
+	system: 'Trådar och system',
+	compareFile: 'Jämför med fil',
+	download: 'Ladda ner JSON',
+	another: 'Öppna en annan',
+	timeline: 'Tidslinje för tick',
+	zoom: 'ms per tick · dra över tidslinjen för att zooma',
+	views: 'Profilvyer',
+	zipError: 'ZIP-arkivet saknar både server/profile.json och server/ticks.csv.',
+	jsonError: 'Filen innehåller inte giltig JSON.',
+	schemaError: 'JSON-filen är inte en giltig rapport i formatet calcite-profile v1.',
+	phaseShare: '{phase} står för {pct} % av ticktiden',
+	phaseTime: 'I snitt {avg} ms per tick, som mest {max} ms.',
+	entityTime: '{type} använder {avg} ms per tick',
+	entityShare: '{pct} % av ticktiden fördelat på {count} entiteter i {dim} ({us} µs per entitet och tick).',
+	blockShare: '{pct} % av ticktiden fördelat på {count} aktiva blockentiteter i {dim}.',
+	hot: 'Chunken ({x}, {z}) i {dim} kräver mycket tid',
+	hotDetail: '{pct} % av ticktiden ({avg} ms per tick), {entities} entiteter och {blocks} blockentiteter.',
+	saved: ' ({count} sammanföll med autosparning)',
+	exceeded: '{count} {unit} tog mer än {ms} ms',
+	worst: 'Långsammaste tick var nr {id} och tog {ms} ms{extra}.',
+	healthy: 'God marginal i tickbudgeten ({mean} ms i snitt)',
+	margin: 'Använder {pct} % av tickbudgeten på {budget} ms. P99 är {p99} ms.',
+};
+
+const TEXT: Partial<Record<Locale, typeof EN>> = { nb: NB, sv: SV };
+
+export const profileText = (locale: Locale) => TEXT[locale] ?? EN;
 
 function formats(locale: Locale) {
 	const intl = INTL_LOCALE[locale];
@@ -279,7 +416,7 @@ function formats(locale: Locale) {
 		new Intl.NumberFormat(intl, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format,
 	);
 	const fixed = (v: number, digits = 0) => decimals[digits](v);
-	const percent = locale === 'nb' ? ' %' : '%';
+	const percent = spacesUnits(locale) ? ' %' : '%';
 	const signed = (v: number, digits = 2) => {
 		const sign = Number(v.toFixed(digits)) === 0 ? '±' : v > 0 ? '+' : '−';
 		return sign + fixed(Math.abs(v), digits);
@@ -297,7 +434,7 @@ export function profileNumbers(locale: Locale) {
 	return result;
 }
 
-const errors: Record<string, string> = {
+const errorsNb: Record<string, string> = {
 	'Invalid profile ID.': 'Ugyldig profil-ID.',
 	'Profile not found.': 'Fant ikke profilen.',
 	'This private profile was deleted when its tab closed.': 'Den private profilen ble slettet da fanen ble lukket.',
@@ -313,7 +450,26 @@ const errors: Record<string, string> = {
 	'Payload is not a valid calcite-profile v1 document.': NB.schemaError,
 };
 
+const errorsSv: Record<string, string> = {
+	'Invalid profile ID.': 'Ogiltigt profil-id.',
+	'Profile not found.': 'Profilen hittades inte.',
+	'This private profile was deleted when its tab closed.': 'Den privata profilen raderades när fliken stängdes.',
+	'This profile has expired.': 'Profilen har gått ut.',
+	'Profile has expired.': 'Profilen har gått ut.',
+	'Profile expired.': 'Profilen har gått ut.',
+	'Only the viewer session that opened this private profile can promote it.': 'Du kan bara dela den privata profilen från fliken där du öppnade den.',
+	'Rate limit exceeded. Try again in a few minutes.': 'För många förfrågningar. Försök igen om några minuter.',
+	'Profile payload exceeds 4 MiB limit.': 'Profilen är större än gränsen på 4 MiB.',
+	'Empty request body.': 'Förfrågan är tom.',
+	'Invalid or oversized gzip payload.': 'De komprimerade data är ogiltiga eller för stora.',
+	'Invalid JSON payload.': SV.jsonError,
+	'Payload is not a valid calcite-profile v1 document.': SV.schemaError,
+};
+
+const ERRORS: Partial<Record<Locale, Record<string, string>>> = { nb: errorsNb, sv: errorsSv };
+
 export function profileError(locale: Locale, message: string | undefined, fallback: string) {
 	if (!message) return fallback;
-	return locale === 'nb' && Object.hasOwn(errors, message) ? errors[message] : message;
+	const errors = ERRORS[locale];
+	return errors && Object.hasOwn(errors, message) ? errors[message] : message;
 }

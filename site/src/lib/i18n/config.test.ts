@@ -20,6 +20,17 @@ test('Norwegian browser tags select Bokmål and respect language priorities', ()
 	assert.deepEqual(stripLocale('/nb/docs'), { locale: 'nb', path: '/docs' });
 });
 
+test('Swedish browser tags select Swedish and respect language priorities', () => {
+	for (const tag of ['sv', 'sv-SE', 'sv-FI']) {
+		assert.equal(pickLocale(`${tag},en;q=0.8`), 'sv');
+	}
+	assert.equal(pickLocale('sv;q=0.5,nb'), 'nb');
+	assert.equal(pickLocale('sv;q=0'), 'en');
+	assert.equal(openGraphLocale('sv'), 'sv');
+	assert.equal(localePath('sv', '/docs'), '/sv/docs');
+	assert.deepEqual(stripLocale('/sv/docs'), { locale: 'sv', path: '/docs' });
+});
+
 test('the English fallback rewrite leaves all explicit locale prefixes intact', async () => {
 	const nextConfig = config('phase-production-build');
 	async function rewrite(path: string) {
@@ -47,4 +58,18 @@ test('Bokmål preserves the placeholders in every English string', () => {
 	}
 	for (const get of [getClientDict, getServerDict, getStoreDict, profileText]) check(get('en'), get('nb'), get.name);
 	check(profileCharts('en').label, profileCharts('nb').label, 'charts');
+});
+
+test('Swedish preserves the placeholders in every English string', () => {
+	function check(en: unknown, sv: unknown, key: string) {
+		if (typeof en === 'string') {
+			assert.ok(typeof sv === 'string' && (sv.trim() || !en.trim()), key);
+			const tokens = (value: string) => (value.match(/\{\w+\}/g) ?? []).sort();
+			assert.deepEqual(tokens(sv), tokens(en), key);
+		} else if (en && typeof en === 'object') {
+			for (const [name, value] of Object.entries(en)) check(value, (sv as Record<string, unknown>)[name], `${key}.${name}`);
+		}
+	}
+	for (const get of [getClientDict, getServerDict, getStoreDict, profileText]) check(get('en'), get('sv'), get.name);
+	check(profileCharts('en').label, profileCharts('sv').label, 'charts');
 });

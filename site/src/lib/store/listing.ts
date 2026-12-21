@@ -105,8 +105,14 @@ export interface Listing {
 	trailer?: string;
 }
 
-// Earlier directory entries have no Norwegian title. Preserve that when editing them.
-type FeaturedTitle = Record<Exclude<Locale, 'nb'>, string> & { nb?: string };
+// Earlier directory entries have no Norwegian or Swedish title. Preserve that when editing them.
+type OptionalTitleLocale = 'nb' | 'sv';
+type FeaturedTitle = Record<Exclude<Locale, OptionalTitleLocale>, string> & Partial<Record<OptionalTitleLocale, string>>;
+
+/** Whether a featured title may leave out `locale`, as catalogs from before it was added do. */
+export function optionalTitle(locale: Locale): locale is OptionalTitleLocale {
+	return locale === 'nb' || locale === 'sv';
+}
 
 /** A featured list an admin sets: the shape the directory service's
  *  /api/v1/featured sends and /api/v1/admin/featured takes. */
@@ -142,16 +148,16 @@ export interface Category {
 
 /** The categories a [directory] table accepts, in src/server/i18n.calx's order. */
 export const CATEGORIES: Category[] = [
-	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon' } },
-	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat' } },
-	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi' } },
-	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk' } },
-	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker' } },
-	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill' } },
-	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse' } },
-	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy' } },
-	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden' } },
-	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet' } },
+	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon', sv: 'Administration' } },
+	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat', sv: 'Chatt' } },
+	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi', sv: 'Ekonomi' } },
+	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk', sv: 'Spelmekanik' } },
+	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker', sv: 'Bibliotek' } },
+	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill', sv: 'Minispel' } },
+	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse', sv: 'Skydd' } },
+	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy', sv: 'Verktyg' } },
+	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden', sv: 'Värld' } },
+	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet', sv: 'Övrigt' } },
 ];
 
 type Json = Record<string, unknown>;
@@ -218,7 +224,7 @@ export function apiListingOf(v: unknown): ApiListing | null {
 
 function titleOf(value: unknown): FeaturedTitle | null {
 	if (!isObject(value)) return null;
-	const entries = LOCALES.filter((l) => l !== 'nb' || value.nb !== undefined);
+	const entries = LOCALES.filter((l) => !optionalTitle(l) || value[l] !== undefined);
 	if (!entries.every((l) => typeof value[l] === 'string')) return null;
 	return Object.fromEntries(entries.map((l) => [l, value[l]])) as FeaturedTitle;
 }

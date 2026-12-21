@@ -5,7 +5,7 @@
 import { LOCALE_LABELS, LOCALES } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import type { Entry } from './directory';
-import { isDay, type Shelf, type StoreEvent, type Translations } from './listing';
+import { isDay, optionalTitle, type Shelf, type StoreEvent, type Translations } from './listing';
 import { httpsUrl } from './safe';
 
 export type Account = { provider: 'github'; account_id: string };
@@ -264,7 +264,7 @@ export function shelfProblems(shelves: Shelf[]): ShelfProblem[] {
 		else if (ids.has(s.id)) out.push({ kind: 'duplicateId', shelf, id: s.id });
 		ids.add(s.id);
 		for (const locale of LOCALES) {
-			if (locale === 'nb' && s.title.nb === undefined) continue;
+			if (optionalTitle(locale) && s.title[locale] === undefined) continue;
 			const n = [...(s.title[locale] ?? '')].length;
 			if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', shelf, locale });
 		}
@@ -289,7 +289,7 @@ export type EventProblem =
 export function eventProblems(e: StoreEvent): EventProblem[] {
 	const out: EventProblem[] = [];
 	for (const locale of LOCALES) {
-		if (locale === 'nb' && e.title.nb === undefined) continue;
+		if (optionalTitle(locale) && e.title[locale] === undefined) continue;
 		const n = [...(e.title[locale] ?? '')].length;
 		if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', locale });
 	}
