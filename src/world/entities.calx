@@ -696,6 +696,14 @@ impl FrozenMobSink for FrozenEntityRows {
     }
 }
 
+// A mob's row and the cut copy `freeze_mob_turns` makes of it on the pool (CAL-2547).
+struct MobCopy {
+    owner: usize
+    off: usize
+    live: Box<Entity?>?
+    frozen: Box<Entity?>? = none
+}
+
 fn freeze_entity_row(row: own Box<Entity?>) -> (Box<Entity?>, Box<Entity?>) {
     var rows = FrozenEntityRows { live: row, frozen: Box<Entity?>(none) }
     let e = rows.live.value.take() ?? panic("empty entity box")
@@ -2264,6 +2272,16 @@ pub struct Entities {
     /// `CALCITE_FREEZE_ALL`: every lent mob keeps its cut copy, as before CAL-2305.
     pub freeze_all: bool = false
     freeze_all_init: bool = false
+    /// Test-only: each mob's turn makes its cut copy on the tick thread, as before CAL-2547,
+    /// rather than `freeze_mob_turns` making them on the pool.
+    pub debug_serial_lends: bool = false
+    /// How many mobs' cut copies `freeze_mob_turns` made on the pool since the level began, how
+    /// many lends made their own on the tick thread, the most one batch made, and how many rows
+    /// had a cut copy as their tick ended, for tests (CAL-2547).
+    pub pool_copies: u64 = 0
+    pub lend_copies: u64 = 0
+    pub widest_copies: usize = 0
+    pub cut_copies: u64 = 0
     /// How many lent mobs kept no cut copy since the level began, and how many owners the last
     /// split tick sealed, for tests (CAL-2305).
     pub skips: u64 = 0
@@ -2858,6 +2876,96 @@ impl Entities {
             let off = self.offset[i]
             self.ensure_frozen_slot(k, off)
         }
+    }
+
+    /// Makes on the pool, in one batch, the cut copies the turns of the mobs each owner ticks
+    /// before `before` would each make on the tick thread one at a time (CAL-2547). Only
+    /// `tick_items` calls it, as its turns begin and before any lend reads another owner's rows:
+    /// each owner's mobs from its next scheduled one up to the first that came into the level at
+    /// or after `before`, as `next_up` stops there, in chunks that tick their entities. One that
+    /// keeps no cut copy (CAL-2305), already has one, was spawned this tick or is a test's missed
+    /// barrier is left to its turn. A row with no cut copy is still as the cut held it, so each
+    /// copy is the one `ensure_frozen_slot` would make at the mob's turn, lent or not.
+    pub fn freeze_mob_turns<B: EntityTicking>(mut self, before: u64, blocks: B) {
+        if not self.cut_active or self.debug_serial_lends {
+            return
+        }
+        var jobs = List<MobCopy>()
+        for k in 0..self.width {
+            var place = self.stores[k].cursor
+            while place < self.stores[k].turns.len() {
+                let slot = self.stores[k].turns[place]
+                place += 1
+                let id = self.tick_list[slot] else continue
+                let i = self.at.get(id) else continue
+                let owner = self.home[i]
+                let off = self.offset[i]
+                let entered = self.entered_at(owner, off) else continue
+                if entered >= before {
+                    break
+                }
+                if not self.copies_ahead(owner, off, id, blocks) {
+                    continue
+                }
+                let row = self.stores[owner].rows[off].take() else continue
+                jobs.push(MobCopy { owner: owner, off: off, live: some(row) })
+            }
+        }
+        if jobs.is_empty() {
+            return
+        }
+        parallel for job in mut jobs {
+            let row = job.live.take() ?? panic("lent row missing")
+            let (live, frozen) = freeze_entity_row(row)
+            job.live = some(live)
+            job.frozen = some(frozen)
+        }
+        for job in mut jobs {
+            self.stores[job.owner].rows[job.off] = job.live.take()
+            self.stores[self.width + job.owner].rows[job.off] = job.frozen.take()
+            self.stores[job.owner].dirty.push(job.off)
+        }
+        self.pool_copies += u64(jobs.len())
+        if jobs.len() > self.widest_copies {
+            self.widest_copies = jobs.len()
+        }
+    }
+
+    // Whether the row `i` has a cut copy this tick.
+    fn has_cut_copy(self, i: usize) -> bool {
+        if not self.cut_active {
+            return false
+        }
+        let frozen = self.width + self.home[i]
+        let off = self.offset[i]
+        return off < self.stores[frozen].rows.len() and self.stores[frozen].rows[off] != none
+    }
+
+    // Whether owner `k`'s row `off`, the entity `id`'s, is a mob whose turn this tick makes a cut
+    // copy of it, through `ensure_frozen_slot` (CAL-2547): one the cut held, in a chunk that ticks
+    // its entities, that has none yet and keeps one, as `lend_live_row` finds.
+    fn copies_ahead<B: EntityTicking>(self, k: usize, off: usize, id: i32, blocks: B) -> bool {
+        if off >= self.stores[k].cut_len or self.stores[self.width + k].rows[off] != none {
+            return false
+        }
+        if (self.skipping and self.skip_marked(k, off)) or self.skippable(k, off) {
+            return false
+        }
+        // A test's missed barrier stays on the turn it names.
+        if self.debug_skip_row_barrier_id == some(id) {
+            return false
+        }
+        let row = self.stores[k].rows[off] else return false
+        let Entity.Mob(__mb) = row.value else return false
+        let m = __mb.value else panic("empty mob")
+        let pos = ChunkPos.containing(m.living.body.x, m.living.body.z)
+        return blocks.ticks_entities(pos.x, pos.z)
+    }
+
+    // When owner `k`'s row `off` came into the level, none where it's empty.
+    fn entered_at(self, k: usize, off: usize) -> u64? {
+        let row = self.stores[k].rows[off] else return none
+        return some(entered_of(row.value!))
     }
 
     fn invalidate_hot(mut self, i: usize) {
@@ -3826,7 +3934,11 @@ impl Entities {
         let id = self.scheduled(self.cursor)!
         self.cursor += 1
         let i = self.at[id]
+        let copied = self.has_cut_copy(i)
         var row = self.lend_live_row(i)!
+        if not copied and self.has_cut_copy(i) {
+            self.lend_copies += 1u64
+        }
         if let Entity.Mob(__mb13) = mut row.value {
             let a = mut __mb13.value else panic("empty mob")
             if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players) != none {
@@ -32463,6 +32575,7 @@ impl Entities {
                 self.hot[hi].valid = false
             }
             for k in 0..self.width {
+                self.cut_copies += u64(self.stores[k].dirty.len())
                 let dirty = self.stores[k].dirty.copy()
                 for off in dirty {
                     self.stores[self.width + k].rows[off] = none
