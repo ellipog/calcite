@@ -474,6 +474,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `surface_and_carvers` | 3 | 統合された地表ルールを適用し、洞窟や峡谷を掘ります。値 4 は独立したステージではありません。 |
 | `features` | 5 | 地物や構造物のパーツを配置する。 |
 | `initial_mobs` | 6 | チャンクの最初のモブをスポーンさせます。ラッパーはバニラのスポーンを維持または抑制し、エンティティを追加できますが、バニラが生成したモブを調べたり書き換えたりはできません。 |
+| `carvers` | 11 | TODO |
+
+### VanillaPart
+
+TODO ビット集合です。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `structures` | 1 | TODO |
+| `features` | 2 | TODO |
+| `carvers` | 4 | TODO |
 
 ### PathType
 
@@ -662,6 +673,19 @@ Java の `UUID` と同じく、UUID を 2 つの半分で表したもの。 16 �
 | `biomes` | `u32[64]` | 16384 | 4×4×4 のセルごとのバイオームのランタイム ID。インデックスは `(y * 4 + z) * 4 + x`。 |
 | `non_air` | `u32` | 16640 | 空気以外の状態の数。書き込み時にホストが数え直す。 |
 | `reserved` | `u32` | 16644 | ゼロ。 |
+
+### ClimatePoint
+
+TODO 48 バイト、8 バイト境界に整列。
+
+| フィールド | 型 | オフセット | 意味 |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | TODO |
+| `humidity` | `f64` | 8 | TODO |
+| `continentalness` | `f64` | 16 | TODO |
+| `erosion` | `f64` | 24 | TODO |
+| `depth` | `f64` | 32 | TODO |
+| `weirdness` | `f64` | 40 | TODO |
 
 ### StageInfo
 

@@ -474,6 +474,17 @@ description: calcite_v1 的枚举及批量记录布局。
 | `surface_and_carvers` | 3 | 应用合并后的地表规则并雕刻洞穴和峡谷。值 4 不再代表单独的阶段。 |
 | `features` | 5 | 放置地物和结构部件。 |
 | `initial_mobs` | 6 | 生成区块中的首批生物。包装器可以保留或禁止原版生成，也可以添加实体，但不能查看或改写原版生成的生物。 |
+| `carvers` | 11 | TODO |
+
+### VanillaPart
+
+TODO 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `structures` | 1 | TODO |
+| `features` | 2 | TODO |
+| `carvers` | 4 | TODO |
 
 ### PathType
 
@@ -662,6 +673,19 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 | `biomes` | `u32[64]` | 16384 | 每个 4×4×4 单元格的生物群系运行时 ID，索引为 `(y * 4 + z) * 4 + x`。 |
 | `non_air` | `u32` | 16640 | 非空气状态的数量。宿主在写入时重新计数。 |
 | `reserved` | `u32` | 16644 | 零。 |
+
+### ClimatePoint
+
+TODO 48 字节，按 8 字节对齐。
+
+| 字段 | 类型 | 偏移量 | 含义 |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | TODO |
+| `humidity` | `f64` | 8 | TODO |
+| `continentalness` | `f64` | 16 | TODO |
+| `erosion` | `f64` | 24 | TODO |
+| `depth` | `f64` | 32 | TODO |
+| `weirdness` | `f64` | 40 | TODO |
 
 ### StageInfo
 

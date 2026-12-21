@@ -65,9 +65,14 @@ import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.wire.{Reader as WireReader}
 import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
-import plugin.worldgen.{Generation, SectionEdits}
+import plugin.abi_v1.{ClimatePoint, REGISTRY_FLUID, REGISTRY_STRUCTURE, VANILLA_PART_CARVERS, VANILLA_PART_FEATURES, VANILLA_PART_STRUCTURES, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_CARVERS, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
+import plugin.storage.{valid_record}
+import plugin.worldgen.{Generation, SectionEdits, vanilla_asked}
+import worldgen.density.{StageQueries, has_data}
+import worldgen.kept_data.{Kept, kept_tag}
+import worldgen.shared_cache.{MAX_SHARED_KEY, MAX_SHARED_VALUE, SharedCache}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
-import world.chunk.{Chunk}
+import world.chunk.{AIR_STATE, Chunk, MAX_REGION_EDITS, RegionEdit, TemplateEdit}
 import plugin.worldgen_selection.{Claim, Generator, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
@@ -82,7 +87,7 @@ import server.regions.{Owners}
 import server.users.{Profiles}
 import server.world_opens.{OpenRequest, WorldOpens}
 import storage.world_templates.{DELETE, ROLLBACK, SNAPSHOT, template_name}
-import std.bytes.{i32_le, put_u32_le, u32_le, u64_le}
+import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
 import std.thread.{sleep}
@@ -584,6 +589,10 @@ fn batch_bytes(batch: MineBatch, offset: i32) -> List<u8> ! i32 {
 
 // The effect bytes a block a call sets keeps until the server sets it.
 const BLOCK_WRITE_BYTES: usize = 32
+// How far from its chunk a worldgen stage may place a template's corner, in blocks, and how
+// large what it keeps under a key may be.
+const MAX_TEMPLATE_REACH: i32 = 512
+const MAX_KEPT_DATA: usize = 65536
 
 /// A block a region call set (CAL-2200): its world's handle, its position, the state and the
 /// `BLOCK_UPDATE_*` flags. The server sets it once the call has returned, and only if the call
@@ -1553,7 +1562,8 @@ pub interface ServiceRouter {
 }
 
 pub interface WorldgenContinuation {
-    fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>, chunk: mut Chunk?) -> i32
+    // `made` says whether what it gives is vanilla's, or a plugin's that called vanilla.
+    fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>, chunk: mut Chunk?, made: mut bool) -> i32
 }
 
 pub struct WorldgenCall {
@@ -1620,6 +1630,10 @@ pub struct Bindings {
     pub anvil_worlds: bool = false
     pub generation: Shared<Generation>? = none
     pub worldgen_raw_seed: i64? = none
+    // The config of the generator's claim a worldgen call is for, and what its workers share.
+    pub worldgen_config: Shared<List<u8>>? = none
+    pub worldgen_shared: Shared<SharedCache>? = none
+    pub worldgen_world: u64 = 0
     pub worldgen: WorldgenCall? = none
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
@@ -2811,6 +2825,53 @@ impl CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    // Keeps `edit` with what the call's stage does, for `bytes` of its effects.
+    fn stage_edit(self, edit: own RegionEdit, bytes: usize) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve_more(BLOCK_WRITE_BYTES + bytes) { return exhausted(s) }
+        var e = s.value.changes()
+        if e.value.sections.terrain.ops.len() >= MAX_REGION_EDITS { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.sections.terrain.ops.push(edit)
+        return leave(s, e, STATUS_OK)
+    }
+
+    // What the dimension's own generator answers a worldgen stage about a block, or the status
+    // a call that can't ask gets.
+    fn stage_queries(self, x: i32, y: i32?, z: i32) -> dyn StageQueries ! i32 {
+        let gen = self.generation() else fail STATUS_WRONG_PHASE
+        let queries = gen.value.queries() else fail STATUS_UNSUPPORTED
+        if x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 { fail STATUS_BAD_ARGUMENT }
+        if let at = y {
+            if at < gen.value.info.min_y or at >= gen.value.info.min_y + gen.value.info.height { fail STATUS_BAD_ARGUMENT }
+        }
+        return queries
+    }
+
+    // A registry entry's runtime ID, a custom one's past the built-in ones.
+    fn entry_id(self, entry: AbiHandle, registry: u32) -> u32? {
+        if self.entry_name(entry, registry) == none { return none }
+        let (_, id) = entry_of(entry) else return none
+        if id & 0x80000000 == 0 { return some(id) }
+        let s = unsafe { state_at(self.state) }
+        let base = if let b = s.value.bindings { b.custom.value.base(registry) } else { 0 }
+        unsafe { _ = s.into_ptr() }
+        return some(base + (id & 0x7fffffff))
+    }
+
+    // The claim's shared cache, and `key` with the world before it.
+    fn shared_cache(self, key: List<u8>) -> (Shared<SharedCache>, List<u8>) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        let (cache, world, running) = if let b = s.value.bindings { (b.worldgen_shared.copy(), b.worldgen_world, b.worldgen_raw_seed != none) } else { (none, 0u64, false) }
+        unsafe { _ = s.into_ptr() }
+        if not running { fail STATUS_WRONG_PHASE }
+        if key.is_empty() or key.len() > MAX_SHARED_KEY { fail STATUS_BAD_ARGUMENT }
+        let found = cache else fail STATUS_UNSUPPORTED
+        var full = List<u8>()
+        put_u64_le(mut full, world)
+        full.extend(key)
+        return (found, full)
+    }
+
     fn stage_generation_tag(self, tag: own Tag, block: bool) -> i32 {
         var bytes = List<u8>()
         if let err(_) = tag.write_any(mut bytes) { return STATUS_BAD_LAYOUT }
@@ -3491,12 +3552,13 @@ impl CoreHost {
             let continuation = next else return status
             out.clear()
             var chunk: Chunk? = none
-            let result = continuation.call(input, vanilla, mut out, mut chunk)
+            var made = false
+            let result = continuation.call(input, vanilla, mut out, mut chunk, mut made)
             if let base = chunk {
                 var state = unsafe { state_at(self.state) }
                 if let b = mut state.value.bindings {
                     if let gen = b.generation.copy() {
-                        b.generation = some(Shared(gen.value.with_source(base.copy())))
+                        b.generation = some(Shared(gen.value.with_source(base.copy(), made)))
                     }
                 }
                 unsafe { _ = state.into_ptr() }
@@ -4867,6 +4929,225 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    fn worldgen_config(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let (config, running) = if let b = s.value.bindings { (b.worldgen_config.copy(), b.worldgen_raw_seed != none) } else { (none, false) }
+        unsafe { _ = s.into_ptr() }
+        let found = config else return if running { STATUS_UNSUPPORTED } else { STATUS_WRONG_PHASE }
+        out = found.value.copy()
+        return STATUS_OK
+    }
+
+    fn worldgen_block_get(mut self, ctx: CtxToken, pos: BlockPos, out: mut u32) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        let e = s.value.changes()
+        let status = match gen.value.block(e.value.sections, pos.x, pos.y, pos.z) {
+            ok(state) => {
+                out = state
+                STATUS_OK
+            },
+            err(code) => code,
+        }
+        return leave(s, e, status)
+    }
+
+    fn worldgen_block_set(mut self, ctx: CtxToken, pos: BlockPos, state: u32, flags: u32) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage != WORLDGEN_STAGE_FEATURES { return STATUS_WRONG_PHASE }
+        if flags > 0xFFFF { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve_more(BLOCK_WRITE_BYTES) { return exhausted(s) }
+        var e = s.value.changes()
+        let status = gen.value.set_block(mut e.value.sections, pos.x, pos.y, pos.z, state, i32.wrap(flags))
+        return leave(s, e, status)
+    }
+
+    fn worldgen_section_read_at(mut self, ctx: CtxToken, chunk_x: i32, section_y: i32, chunk_z: i32, out: mut ChunkSection) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        let e = s.value.changes()
+        let status = gen.value.read_near(e.value.sections, chunk_x, section_y, chunk_z, mut out)
+        return leave(s, e, status)
+    }
+
+    fn worldgen_schedule_tick(mut self, ctx: CtxToken, pos: BlockPos, target: AbiHandle, priority: i32) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        let stage = gen.value.info.stage
+        if stage != WORLDGEN_STAGE_TERRAIN and stage != WORLDGEN_STAGE_SURFACE_AND_CARVERS and stage != WORLDGEN_STAGE_CARVERS and stage != WORLDGEN_STAGE_FEATURES { return STATUS_WRONG_PHASE }
+        if not gen.value.reaches(pos.x, pos.y, pos.z) { return STATUS_OUT_OF_REGION }
+        if priority < -3 or priority > 3 { return STATUS_BAD_ARGUMENT }
+        if let block = self.entry_id(target, REGISTRY_BLOCK) { return self.stage_edit(RegionEdit.BlockTick(block, pos.x, pos.y, pos.z, priority), 0) }
+        let fluid = self.entry_id(target, REGISTRY_FLUID) else return STATUS_BAD_HANDLE
+        if priority != 0 { return STATUS_BAD_ARGUMENT }
+        return self.stage_edit(RegionEdit.FluidTick(fluid, pos.x, pos.y, pos.z), 0)
+    }
+
+    fn worldgen_place_feature(mut self, ctx: CtxToken, id: String, pos: BlockPos, seed: i64) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage != WORLDGEN_STAGE_FEATURES { return STATUS_WRONG_PHASE }
+        let ok(name) = Identifier.parse(id) else return STATUS_BAD_ARGUMENT
+        if not gen.value.reaches(pos.x, pos.y, pos.z) { return STATUS_OUT_OF_REGION }
+        let full = name.to_string()
+        let source = gen.value.density else return STATUS_UNSUPPORTED
+        if not has_data(source.data.value, "placed_feature", full) and not has_data(source.data.value, "feature", full) { return STATUS_NOT_FOUND }
+        return self.stage_edit(RegionEdit.Feature(full.copy(), pos.x, pos.y, pos.z, seed), full.len())
+    }
+
+    fn worldgen_place_template(mut self, ctx: CtxToken, id: String, pos: BlockPos, mirror: u32, rotation: u32, integrity: f32, seed: i64, entities: bool) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage != WORLDGEN_STAGE_FEATURES { return STATUS_WRONG_PHASE }
+        let ok(name) = Identifier.parse(id) else return STATUS_BAD_ARGUMENT
+        if mirror > BLOCK_MIRROR_FRONT_BACK or rotation > BLOCK_ROTATION_COUNTERCLOCKWISE_90 or not (integrity >= 0.0f32 and integrity <= 1.0f32) { return STATUS_BAD_ARGUMENT }
+        let far = i64(MAX_TEMPLATE_REACH)
+        if (i64(pos.x) - i64(gen.value.info.chunk_x) * 16).abs() > far or (i64(pos.z) - i64(gen.value.info.chunk_z) * 16).abs() > far or
+            i64(pos.y) < i64(gen.value.info.min_y) - far or i64(pos.y) > i64(gen.value.info.min_y) + i64(gen.value.info.height) + far { return STATUS_OUT_OF_REGION }
+        let full = name.to_string()
+        return self.stage_edit(RegionEdit.Template(TemplateEdit { id: full.copy(), x: pos.x, y: pos.y, z: pos.z, rotation: i32.wrap(rotation), mirror: i32.wrap(mirror), integrity: integrity, seed: seed, entities: entities }), full.len())
+    }
+
+    fn worldgen_place_vanilla(mut self, ctx: CtxToken, parts: u32) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        let known = VANILLA_PART_STRUCTURES | VANILLA_PART_FEATURES | VANILLA_PART_CARVERS
+        if parts == 0 or parts & ~known != 0 { return STATUS_BAD_ARGUMENT }
+        let stage = gen.value.info.stage
+        let allowed = if stage == WORLDGEN_STAGE_FEATURES { VANILLA_PART_STRUCTURES | VANILLA_PART_FEATURES } else if stage == WORLDGEN_STAGE_SURFACE_AND_CARVERS { VANILLA_PART_CARVERS } else { 0 }
+        if parts & ~allowed != 0 { return STATUS_WRONG_PHASE }
+        // Each part runs once: not after vanilla's whole stage, or an earlier ask.
+        if gen.value.asked_vanilla(parts) { return STATUS_CONFLICT }
+        let s = unsafe { state_at(self.state) }
+        var asked = false
+        if s.value.effects != 0 {
+            var state = unsafe { state_at(self.state) }
+            let e = state.value.changes()
+            asked = vanilla_asked(e.value.sections.terrain.ops, parts)
+            _ = leave(state, e, STATUS_OK)
+        }
+        unsafe { _ = s.into_ptr() }
+        if asked { return STATUS_CONFLICT }
+        return self.stage_edit(RegionEdit.Vanilla(parts), 0)
+    }
+
+    fn worldgen_start_structure(mut self, ctx: CtxToken, structure: AbiHandle, any_biome: bool) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage != WORLDGEN_STAGE_STRUCTURE_STARTS { return STATUS_WRONG_PHASE }
+        let name = self.entry_name(structure, REGISTRY_STRUCTURE) else return STATUS_BAD_HANDLE
+        return self.stage_edit(RegionEdit.Start(name.copy(), any_biome), name.len())
+    }
+
+    fn worldgen_biome_at(mut self, ctx: CtxToken, pos: BlockPos, out: mut u32) -> i32 {
+        let queries = match self.stage_queries(pos.x, some(pos.y), pos.z) {
+            ok(q) => q,
+            err(status) => return status,
+        }
+        let ok(biome) = queries.biome(pos.x, pos.y, pos.z) else return STATUS_INTERNAL
+        out = u32.wrap(biome)
+        return STATUS_OK
+    }
+
+    fn worldgen_climate(mut self, ctx: CtxToken, pos: BlockPos, out: mut ClimatePoint) -> i32 {
+        let queries = match self.stage_queries(pos.x, some(pos.y), pos.z) {
+            ok(q) => q,
+            err(status) => return status,
+        }
+        let ok(c) = queries.climate(pos.x, pos.y, pos.z) else return STATUS_INTERNAL
+        out = ClimatePoint { temperature: f64.nearest(c[0]) / 10000.0, humidity: f64.nearest(c[1]) / 10000.0, continentalness: f64.nearest(c[2]) / 10000.0, erosion: f64.nearest(c[3]) / 10000.0, depth: f64.nearest(c[4]) / 10000.0, weirdness: f64.nearest(c[5]) / 10000.0 }
+        return STATUS_OK
+    }
+
+    fn worldgen_height_at(mut self, ctx: CtxToken, x: i32, z: i32, heightmap: u32, out: mut i32) -> i32 {
+        if heightmap >= 6 { return STATUS_BAD_ARGUMENT }
+        let queries = match self.stage_queries(x, none, z) {
+            ok(q) => q,
+            err(status) => return status,
+        }
+        let ok(found) = queries.height(x, z, i32.wrap(heightmap)) else return STATUS_INTERNAL
+        out = found
+        return STATUS_OK
+    }
+
+    fn worldgen_column_read(mut self, ctx: CtxToken, x: i32, z: i32, out: mut List<u8>) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        let queries = match self.stage_queries(x, none, z) {
+            ok(q) => q,
+            err(status) => return status,
+        }
+        let ok((from, states)) = queries.column(x, z) else return STATUS_INTERNAL
+        out.clear()
+        for y in gen.value.info.min_y..gen.value.info.min_y + gen.value.info.height {
+            let i = y - from
+            put_u32_le(mut out, if i >= 0 and usize.wrap(i) < states.len() { states[usize.wrap(i)] } else { AIR_STATE })
+        }
+        return STATUS_OK
+    }
+
+    fn worldgen_sea_level(mut self, ctx: CtxToken, out: mut i32) -> i32 {
+        let queries = match self.stage_queries(0, none, 0) {
+            ok(q) => q,
+            err(status) => return status,
+        }
+        out = queries.sea_level()
+        return STATUS_OK
+    }
+
+    fn worldgen_data_write(mut self, ctx: CtxToken, key: String, value: List<u8>) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or gen.value.info.stage == WORLDGEN_STAGE_BIOMES { return STATUS_WRONG_PHASE }
+        let fields = match generation_nbt(value) {
+            ok(f) => f,
+            err(status) => return status,
+        }
+        var s = unsafe { state_at(self.state) }
+        if value.len() > MAX_KEPT_DATA or not valid_record(s.value.id, key, value) {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_BAD_ARGUMENT
+        }
+        if not s.value.reserve(value.len() + key.len()) { return exhausted(s) }
+        let record = Kept { plugin: s.value.id.copy(), key: key.copy(), value: Tag.Compound(fields) }
+        var e = s.value.changes()
+        e.value.sections.terrain.entities.push(kept_tag(record))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn worldgen_data_read(mut self, ctx: CtxToken, chunk_x: i32, chunk_z: i32, key: String, out: mut List<u8>) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        let id = s.value.id.copy()
+        let e = s.value.changes()
+        var tag = Tag.Byte(0)
+        let status = match gen.value.kept(e.value.sections, chunk_x, chunk_z, id, key) {
+            ok(some(t)) => {
+                tag = t
+                STATUS_OK
+            },
+            ok(none) => STATUS_NOT_FOUND,
+            err(code) => code,
+        }
+        _ = leave(s, e, status)
+        if status != STATUS_OK { return status }
+        out.clear()
+        if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn worldgen_cache_get(mut self, ctx: CtxToken, key: List<u8>, out: mut List<u8>) -> i32 {
+        let (cache, full) = match self.shared_cache(key) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        return if cache.value.get(full, mut out) { STATUS_OK } else { STATUS_NOT_FOUND }
+    }
+
+    fn worldgen_cache_put(mut self, ctx: CtxToken, key: List<u8>, value: List<u8>) -> i32 {
+        let (cache, full) = match self.shared_cache(key) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        if value.len() > MAX_SHARED_VALUE { return STATUS_BAD_ARGUMENT }
+        cache.value.put(full, value)
+        return STATUS_OK
+    }
+
     fn auth_complete(mut self, ctx: CtxToken, connection: AbiHandle, accept: bool, profile: List<u8>) -> i32 {
         let s = unsafe { state_at(self.state) }
         let auth_net = s.value.bindings!.net
@@ -4940,7 +5221,7 @@ impl HostV1 for CoreHost {
     fn worldgen_add_entity(mut self, ctx: CtxToken, kind: AbiHandle, at: Vec3, nbt: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         if not in_world(at) { return STATUS_BAD_ARGUMENT }
-        if not gen.value.contains(i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor())) { return STATUS_OUT_OF_REGION }
+        if not gen.value.reaches(i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor())) { return STATUS_OUT_OF_REGION }
         let name = self.entry_name(kind, REGISTRY_ENTITY_TYPE) else return STATUS_BAD_HANDLE
         var fields = if nbt.is_empty() { JavaHashMap<String, Tag>() } else {
             match generation_nbt(nbt) {
@@ -4958,7 +5239,7 @@ impl HostV1 for CoreHost {
     fn worldgen_add_block_entity(mut self, ctx: CtxToken, pos: BlockPos, nbt: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         if gen.value.info.stage == WORLDGEN_STAGE_INITIAL_MOBS { return STATUS_WRONG_PHASE }
-        if not gen.value.contains(pos.x, pos.y, pos.z) { return STATUS_OUT_OF_REGION }
+        if not gen.value.reaches(pos.x, pos.y, pos.z) { return STATUS_OUT_OF_REGION }
         var fields = match generation_nbt(nbt) {
             ok(f) => f,
             err(status) => return status,

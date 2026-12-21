@@ -24,6 +24,8 @@ Genera chunks de una dimensión en los hilos de chunks, de forma completa o por 
 | `locate_structure` | 2 | Busca la estructura más cercana para `/locate`. | ID de operación, seguido de un compuesto NBT con `structure` y `from` como posición de bloque. | Un `BlockPos`, o nada si no hay ninguna en el alcance. |
 | `init` | 3 | Opta con `provider_claim_ops`. Se ejecuta la primera vez que la copia del trabajador usa la reclamación. La entrada de etapa añade los bytes de caché tras el ID de operación. | ID de operación, semilla bruta (`i64`), Y mínima y altura (`i32`), todos en orden little-endian, seguidos del ID del mundo en UTF-8. | Hasta 64 KiB de caché inmutable mediante `invocation_output`. |
 | `shutdown` | 4 | Opta junto con `init`. Se ejecuta al retirar una copia inicializada correctamente, salvo si se deshabilitó el proveedor. | ID de operación seguido de los bytes de caché. | Nada. |
+| `locate_biome` | 5 | TODO | TODO | TODO |
+| `base_height` | 6 | TODO | TODO | TODO |
 
 ## chunk_storage
 

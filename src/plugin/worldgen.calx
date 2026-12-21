@@ -1,13 +1,16 @@
 /// One generation callback sees an immutable chunk plus its own pending replacements.
 module plugin.worldgen
 
-import plugin.abi_v1.{AbiHandle, CHUNK_SECTION_SIZE, ChunkSection, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_INITIAL_MOBS}
+import plugin.abi_v1.{AbiHandle, CHUNK_SECTION_SIZE, ChunkSection, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, StageInfo, WORLDGEN_STAGE_FEATURES}
 import plugin.registries.{PluginRegistries, entry_of}
 import plugin.services.{mix}
 import plugin.worldgen_selection.{WORLDGEN_CHUNK_STAGES}
 import std.palette.{PalettedContainer}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, Section, TerrainEdits}
-import worldgen.density.{DensitySource}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MAX_REGION_EDITS, RegionEdit, Section, TerrainEdits}
+import world.pos.{BlockPos}
+import nbt.tag.{Tag}
+import worldgen.density.{DensitySource, StageAccess, StageQueries}
+import worldgen.kept_data.{find_kept}
 
 pub struct Generation {
     pub density: DensitySource? = none
@@ -15,11 +18,61 @@ pub struct Generation {
     pub seed: u64? = none
     table: BlockStates
     source: Chunk
+    // Whether vanilla decorated the chunks `source` is of, and the blocks the providers inside
+    // this one set in them, by their section and place in it (CAL-2663).
+    decorated: bool = false
+    blocks: Map<i64, Map<i32, u32>> = Map<i64, Map<i32, u32>>()
 }
 
 pub struct SectionEdits {
     pub terrain: TerrainEdits = TerrainEdits()
     writes: Map<usize, ChunkSection> = Map<usize, ChunkSection>()
+    blocks: Map<i64, Map<i32, u32>> = Map<i64, Map<i32, u32>>()
+}
+
+// The key of the section at `x`, `y`, `z`, in sections, and a block's index in its section.
+fn section_key(x: i32, y: i32, z: i32) -> i64 { return BlockPos { x: x, y: y, z: z }.pack() }
+
+fn cell_of(x: i32, y: i32, z: i32) -> i32 { return ((y & 15) << 8) | ((z & 15) << 4) | (x & 15) }
+
+pub fn vanilla_asked(ops: List<RegionEdit>, parts: u32) -> bool {
+    for op in ops {
+        if let RegionEdit.Vanilla(asked) = op {
+            if asked & parts != 0 { return true }
+        }
+    }
+    return false
+}
+
+fn overlay(blocks: Map<i64, Map<i32, u32>>, x: i32, y: i32, z: i32, states: mut List<u32>) {
+    if blocks.is_empty() { return }
+    if let cells = blocks.find(section_key(x, y, z)) {
+        for (cell, state) in cells { states[usize.wrap(cell)] = state }
+    }
+}
+
+fn block_in(blocks: Map<i64, Map<i32, u32>>, x: i32, y: i32, z: i32) -> u32? {
+    if blocks.is_empty() { return none }
+    if let cells = blocks.find(section_key(x >> 4, y >> 4, z >> 4)) { return cells.get(cell_of(x, y, z)) }
+    return none
+}
+
+// Takes the blocks set in the section at `x`, `y`, `z`, in sections, out of `ops`.
+fn drop_blocks(ops: mut List<RegionEdit>, x: i32, y: i32, z: i32) {
+    var kept = List<RegionEdit>()
+    for op in ops {
+        if let RegionEdit.Block(bx, by, bz, _, _) = op {
+            if bx >> 4 == x and by >> 4 == y and bz >> 4 == z { continue }
+        }
+        kept.push(op.copy())
+    }
+    ops = kept
+}
+
+fn put_block(blocks: mut Map<i64, Map<i32, u32>>, x: i32, y: i32, z: i32, state: u32) {
+    let key = section_key(x >> 4, y >> 4, z >> 4)
+    if not blocks.contains(key) { blocks.insert(key, Map<i32, u32>()) }
+    blocks[key].insert(cell_of(x, y, z), state)
 }
 
 impl Generation {
@@ -27,10 +80,106 @@ impl Generation {
         return self.source.copy()
     }
 
-    pub fn with_source(self, chunk: own Chunk) -> Generation {
+    pub fn with_source(self, chunk: own Chunk, decorated: bool) -> Generation {
         var next = self.copy()
+        next.decorated = decorated
+        if let edits = chunk.terrain_edits {
+            for op in edits.value.ops {
+                if let RegionEdit.Block(x, y, z, state, _) = op { put_block(mut next.blocks, x, y, z, state) }
+            }
+        }
         next.source = chunk
         return next
+    }
+
+    // Whether the block is in the chunk, or in one of the eight about it where the stage
+    // decorates it, and in the world.
+    pub fn reaches(self, x: i32, y: i32, z: i32) -> bool {
+        let r = if self.info.stage == WORLDGEN_STAGE_FEATURES { 1i64 } else { 0i64 }
+        return (i64(x >> 4) - i64(self.info.chunk_x)).abs() <= r and (i64(z >> 4) - i64(self.info.chunk_z)).abs() <= r and
+            y >= self.info.min_y and y < self.info.min_y + self.info.height
+    }
+
+    // The block at x, y, z as the call has it so far, what it set included.
+    pub fn block(self, edits: SectionEdits, x: i32, y: i32, z: i32) -> u32 ! i32 {
+        if not self.reaches(x, y, z) { fail STATUS_OUT_OF_REGION }
+        if let state = block_in(edits.blocks, x, y, z) { return state }
+        let own_chunk = self.contains(x, y, z)
+        let index = usize.wrap((y - self.info.min_y) >> 4)
+        if own_chunk and edits.writes.contains(index) { return edits.writes[index].states[usize.wrap(cell_of(x, y, z))] }
+        if let state = block_in(self.blocks, x, y, z) { return state }
+        if own_chunk { return self.source.section(index).block(x & 15, y & 15, z & 15) }
+        let access = self.access() else fail STATUS_UNSUPPORTED
+        let read = if self.decorated { access.value.decorated.copy() } else { access.value.region.copy() }
+        let region = read else fail STATUS_OUT_OF_REGION
+        let state = region.state(x, y, z) else fail STATUS_OUT_OF_REGION
+        return state
+    }
+
+    fn access(self) -> Shared<StageAccess>? {
+        let source = self.density else return none
+        return source.access.copy()
+    }
+
+    // The section at `x`, `y`, `z`, in sections, as `read` gives the chunk's own.
+    pub fn read_near(self, edits: SectionEdits, x: i32, y: i32, z: i32, out: mut ChunkSection) -> i32 {
+        if x == self.info.chunk_x and z == self.info.chunk_z { return self.read(edits, y, mut out) }
+        let index = self.index(y) else return STATUS_BAD_ARGUMENT
+        if not self.reaches(x.saturating_mul(16), y * 16, z.saturating_mul(16)) { return STATUS_OUT_OF_REGION }
+        let access = self.access() else return STATUS_UNSUPPORTED
+        let read = if self.decorated { access.value.decorated.copy() } else { access.value.region.copy() }
+        let region = read else return STATUS_OUT_OF_REGION
+        out = ChunkSection {}
+        if not region.section(x, index, z, mut out.states, mut out.biomes) { return STATUS_OUT_OF_REGION }
+        overlay(self.blocks, x, y, z, mut out.states)
+        overlay(edits.blocks, x, y, z, mut out.states)
+        var count = 0u32
+        for state in out.states { if not self.table.is_air(state) { count += 1 } }
+        out.non_air = count
+        return STATUS_OK
+    }
+
+    // Keeps a block the call sets while it decorates the chunk.
+    pub fn set_block(self, edits: mut SectionEdits, x: i32, y: i32, z: i32, state: u32, flags: i32) -> i32 {
+        if not self.reaches(x, y, z) { return STATUS_OUT_OF_REGION }
+        if state >= self.table.len() { return STATUS_BAD_ARGUMENT }
+        if edits.terrain.ops.len() >= MAX_REGION_EDITS { return STATUS_BUDGET_EXCEEDED }
+        edits.terrain.ops.push(RegionEdit.Block(x, y, z, state, flags))
+        put_block(mut edits.blocks, x, y, z, state)
+        return STATUS_OK
+    }
+
+    // Whether vanilla's `parts` ran in the stage already, or a plugin inside this one asked for
+    // one of them.
+    pub fn asked_vanilla(self, parts: u32) -> bool {
+        if self.decorated { return true }
+        if let inner = self.source.terrain_edits { return vanilla_asked(inner.value.ops, parts) }
+        return false
+    }
+
+    // The data `plugin` keeps under `key` with the chunk at `x`, `z`, in chunks.
+    pub fn kept(self, edits: SectionEdits, x: i32, z: i32, plugin: String, key: String) -> Tag? ! i32 {
+        let mine = x == self.info.chunk_x and z == self.info.chunk_z
+        if mine {
+            if let found = find_kept(edits.terrain.entities, plugin, key) { return some(found) }
+            if let inner = self.source.terrain_edits {
+                if let found = find_kept(inner.value.entities, plugin, key) { return some(found) }
+            }
+        } else if self.info.stage != WORLDGEN_STAGE_FEATURES or (i64(x) - i64(self.info.chunk_x)).abs() > 1 or (i64(z) - i64(self.info.chunk_z)).abs() > 1 {
+            fail STATUS_OUT_OF_REGION
+        }
+        let access = self.access() else return none
+        if let region = access.value.region {
+            let entities = region.entities(x, z) else return none
+            return find_kept(entities, plugin, key)
+        }
+        return if mine { find_kept(access.value.kept, plugin, key) } else { none }
+    }
+
+    // What the dimension's own generator answers, for a stage to ask.
+    pub fn queries(self) -> (dyn StageQueries)? {
+        let access = self.access() else return none
+        return access.value.queries.copy()
     }
 
     pub fn seed_stage(mut self, world_seed: i64, plugin: String) {
@@ -47,7 +196,7 @@ impl Generation {
             fail STATUS_STALE_HANDLE
         }
         if info.reserved != 0 { fail STATUS_BAD_LAYOUT }
-        if info.stage > WORLDGEN_STAGE_INITIAL_MOBS or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 or info.min_y != chunk.min_y() or info.height != i32.wrap(chunk.section_count()) * 16 or
+        if info.stage >= 32 or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 or info.min_y != chunk.min_y() or info.height != i32.wrap(chunk.section_count()) * 16 or
             info.min_y < -2032 or i64(info.min_y) + i64(info.height) > 2032 or
             info.chunk_x < -1875000 or info.chunk_x >= 1875000 or info.chunk_z < -1875000 or info.chunk_z >= 1875000 {
             fail STATUS_BAD_ARGUMENT
@@ -75,6 +224,7 @@ impl Generation {
         let index = self.index(y) else return STATUS_BAD_ARGUMENT
         if edits.writes.contains(index) {
             out = edits.writes[index].copy()
+            overlay(edits.blocks, self.info.chunk_x, y, self.info.chunk_z, mut out.states)
             return STATUS_OK
         }
         let section = self.source.section(index)
@@ -84,6 +234,13 @@ impl Generation {
             out.states.push(section.block(i & 15, i >> 8, (i >> 4) & 15))
         }
         for cell in 0..64 { out.biomes.push(self.biome(index, cell)) }
+        if not self.blocks.is_empty() or not edits.blocks.is_empty() {
+            overlay(self.blocks, self.info.chunk_x, y, self.info.chunk_z, mut out.states)
+            overlay(edits.blocks, self.info.chunk_x, y, self.info.chunk_z, mut out.states)
+            var count = 0u32
+            for state in out.states { if not self.table.is_air(state) { count += 1 } }
+            out.non_air = count
+        }
         return STATUS_OK
     }
 
@@ -101,6 +258,9 @@ impl Generation {
         var next = data.copy()
         next.non_air = count
         edits.writes.insert(index, next)
+        // A whole section takes the place of the blocks set in it before.
+        let key = section_key(self.info.chunk_x, y, self.info.chunk_z)
+        if edits.blocks.remove(key) != none { drop_blocks(mut edits.terrain.ops, self.info.chunk_x, y, self.info.chunk_z) }
         return STATUS_OK
     }
 
@@ -126,6 +286,12 @@ impl Generation {
             }
         }
         edits.writes = staged.writes
+        if not edits.blocks.is_empty() {
+            for i in 0usize..count {
+                let y = (self.info.min_y >> 4) + i32.wrap(i)
+                if edits.blocks.remove(section_key(self.info.chunk_x, y, self.info.chunk_z)) != none { drop_blocks(mut edits.terrain.ops, self.info.chunk_x, y, self.info.chunk_z) }
+            }
+        }
         return STATUS_OK
     }
 
@@ -151,10 +317,17 @@ impl Generation {
 
     /// Publish once, with fresh counts, tick mask and heightmaps, never stale packed data.
     pub fn commit(self, edits: SectionEdits, chunk: mut Chunk) {
-        let terrain = edits.terrain.copy()
-        if not terrain.heights.is_empty() or not terrain.entities.is_empty() or not terrain.block_entities.is_empty() {
-            chunk.terrain_edits = some(Shared(terrain.copy()))
+        // What the providers inside this one asked for comes first, but for blocks in a section
+        // this one then wrote whole.
+        var terrain = if let inner = self.source.terrain_edits { inner.value.copy() } else { TerrainEdits() }
+        if not self.blocks.is_empty() {
+            for (index, _) in edits.writes {
+                let y = (self.info.min_y >> 4) + i32.wrap(index)
+                if self.blocks.contains(section_key(self.info.chunk_x, y, self.info.chunk_z)) { drop_blocks(mut terrain.ops, self.info.chunk_x, y, self.info.chunk_z) }
+            }
         }
+        terrain.merge(edits.terrain)
+        if not terrain.is_empty() { chunk.terrain_edits = some(Shared(terrain.copy())) }
         if edits.writes.is_empty() {
             for (kind, heights) in terrain.heights { chunk.hold_heights(kind, heights) }
             return

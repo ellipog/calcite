@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10008
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 249
+pub const FN_COUNT: u32 = 267
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 73
 /// How many providers the ABI defines.
@@ -727,14 +727,23 @@ pub const WORLDGEN_STAGE_STRUCTURE_STARTS: u32 = 0
 pub const WORLDGEN_STAGE_BIOMES: u32 = 1
 /// `WorldgenStage.terrain`: Fills the block-state buffers with the base terrain.
 pub const WORLDGEN_STAGE_TERRAIN: u32 = 2
-/// `WorldgenStage.surface_and_carvers`: Applies the fused surface rules and carves caves and
-/// canyons. Value 4 is not a separate stage.
+/// `WorldgenStage.surface_and_carvers`: Applies the surface rules and carves caves and canyons.
+/// Where `carvers` is claimed, it carves nothing. Values 4 and 7 to 10 are not stages.
 pub const WORLDGEN_STAGE_SURFACE_AND_CARVERS: u32 = 3
 /// `WorldgenStage.features`: Places features and structure pieces.
 pub const WORLDGEN_STAGE_FEATURES: u32 = 5
 /// `WorldgenStage.initial_mobs`: Spawns the chunk's first mobs. A wrapper can keep or suppress
 /// vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs.
 pub const WORLDGEN_STAGE_INITIAL_MOBS: u32 = 6
+/// `WorldgenStage.carvers`: Carves caves and canyons. It only runs apart from `surface_and_carvers`
+/// where it's claimed.
+pub const WORLDGEN_STAGE_CARVERS: u32 = 11
+/// `VanillaPart.structures`: The pieces of the structures that reach the chunk.
+pub const VANILLA_PART_STRUCTURES: u32 = 1
+/// `VanillaPart.features`: The features of the chunk's biomes.
+pub const VANILLA_PART_FEATURES: u32 = 2
+/// `VanillaPart.carvers`: Caves and canyons, in `surface_and_carvers` only.
+pub const VANILLA_PART_CARVERS: u32 = 4
 /// `PathType.blocked`: `BLOCKED`, a block a mob can't pass (-1).
 pub const PATH_TYPE_BLOCKED: u32 = 0
 /// `PathType.open`: `OPEN`, air or a block it can pass through (0).
@@ -1047,6 +1056,13 @@ pub const PROVIDER_WORLDGEN_OP_INIT: u32 = 3
 /// The `worldgen` provider's `shutdown` op. Opt in alongside `init`. Runs when a successfully
 /// initialized generation worker copy retires, unless the provider has been disabled.
 pub const PROVIDER_WORLDGEN_OP_SHUTDOWN: u32 = 4
+/// The `worldgen` provider's `locate_biome` op. Finds the nearest of the biomes for `/locate
+/// biome`.
+pub const PROVIDER_WORLDGEN_OP_LOCATE_BIOME: u32 = 5
+/// The `worldgen` provider's `base_height` op. Gives the height of the generator's terrain in any
+/// column, which vanilla fits its structures to. Runs on chunk worker threads and must depend only
+/// on the seed, the settings and the position.
+pub const PROVIDER_WORLDGEN_OP_BASE_HEIGHT: u32 = 6
 /// The `chunk_storage` provider. The legacy whole-chunk ABI. It cannot open a pinned world. Use
 /// `storage_claim` to offer a negotiated format.
 pub const PROVIDER_CHUNK_STORAGE: u32 = 1
@@ -2102,6 +2118,81 @@ impl ChunkSection {
     pub fn encode_all(records: List<ChunkSection>) -> List<u8> {
         var out: List<u8> = []
         out.reserve(records.len() * CHUNK_SECTION_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
+/// The size of a `ClimatePoint` record, in bytes.
+pub const CLIMATE_POINT_SIZE: usize = 48
+
+/// The values vanilla picks a biome by.
+pub struct ClimatePoint {
+    /// Temperature.
+    pub temperature: f64 = 0.0
+    /// Humidity.
+    pub humidity: f64 = 0.0
+    /// Continentalness, lower at sea and higher inland.
+    pub continentalness: f64 = 0.0
+    /// Erosion, higher where the land is flatter.
+    pub erosion: f64 = 0.0
+    /// Depth below the surface.
+    pub depth: f64 = 0.0
+    /// Weirdness, which picks biome variants.
+    pub weirdness: f64 = 0.0
+}
+
+impl ClimatePoint {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_f64_le(mut out, self.temperature)
+        bytes.put_f64_le(mut out, self.humidity)
+        bytes.put_f64_le(mut out, self.continentalness)
+        bytes.put_f64_le(mut out, self.erosion)
+        bytes.put_f64_le(mut out, self.depth)
+        bytes.put_f64_le(mut out, self.weirdness)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 48 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> ClimatePoint {
+        return ClimatePoint { temperature: bytes.f64_le(b, at + 0), humidity: bytes.f64_le(b, at + 8), continentalness: bytes.f64_le(b, at + 16), erosion: bytes.f64_le(b, at + 24), depth: bytes.f64_le(b, at + 32), weirdness: bytes.f64_le(b, at + 40) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> ClimatePoint? {
+        if b.len() != CLIMATE_POINT_SIZE {
+            return none
+        }
+        return some(ClimatePoint.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<ClimatePoint>? {
+        if b.len() % CLIMATE_POINT_SIZE != 0 {
+            return none
+        }
+        var out: List<ClimatePoint> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(ClimatePoint.read(b, at))
+            at += CLIMATE_POINT_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<ClimatePoint>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * CLIMATE_POINT_SIZE)
         for r in records {
             r.put(mut out)
         }
@@ -6194,6 +6285,158 @@ fn do_worldgen_generator(token: u64, target: String, priority: i32, stages: u32,
     return Provider { raw: out }
 }
 
+fn do_worldgen_config(token: u64) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.worldgen_config(token, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_block_get(token: u64, pos: BlockPos) -> u32 ! AbiError {
+    var out: u32 = 0
+    let status = abi.worldgen_block_get(token, pos.encode(), mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_block_set(token: u64, pos: BlockPos, state: u32, flags: u32) ! AbiError {
+    let status = abi.worldgen_block_set(token, pos.encode(), state, flags)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_worldgen_section_read_at(token: u64, chunk_x: i32, section_y: i32, chunk_z: i32) -> ChunkSection ! AbiError {
+    var out: List<u8> = []
+    let status = abi.worldgen_section_read_at(token, chunk_x, section_y, chunk_z, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = ChunkSection.decode(out) else {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return decoded
+}
+
+fn do_worldgen_schedule_tick(token: u64, pos: BlockPos, target: RegistryEntry, priority: i32) ! AbiError {
+    let status = abi.worldgen_schedule_tick(token, pos.encode(), target.raw, priority)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_worldgen_place_feature(token: u64, id: String, pos: BlockPos, seed: i64) ! AbiError {
+    let status = abi.worldgen_place_feature(token, id, pos.encode(), seed)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_worldgen_place_template(token: u64, id: String, pos: BlockPos, mirror: u32, rotation: u32, integrity: f32, seed: i64, entities: bool) ! AbiError {
+    let status = abi.worldgen_place_template(token, id, pos.encode(), mirror, rotation, integrity, seed, entities)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_worldgen_place_vanilla(token: u64, parts: u32) ! AbiError {
+    let status = abi.worldgen_place_vanilla(token, parts)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_worldgen_start_structure(token: u64, structure: RegistryEntry, any_biome: bool) ! AbiError {
+    let status = abi.worldgen_start_structure(token, structure.raw, any_biome)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_worldgen_biome_at(token: u64, pos: BlockPos) -> u32 ! AbiError {
+    var out: u32 = 0
+    let status = abi.worldgen_biome_at(token, pos.encode(), mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_climate(token: u64, pos: BlockPos) -> ClimatePoint ! AbiError {
+    var out: List<u8> = []
+    let status = abi.worldgen_climate(token, pos.encode(), mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = ClimatePoint.decode(out) else {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return decoded
+}
+
+fn do_worldgen_height_at(token: u64, x: i32, z: i32, heightmap: u32) -> i32 ! AbiError {
+    var out: i32 = 0
+    let status = abi.worldgen_height_at(token, x, z, heightmap, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_column_read(token: u64, x: i32, z: i32) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.worldgen_column_read(token, x, z, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_sea_level(token: u64) -> i32 ! AbiError {
+    var out: i32 = 0
+    let status = abi.worldgen_sea_level(token, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_data_write(token: u64, key: String, value: List<u8>) ! AbiError {
+    let status = abi.worldgen_data_write(token, key, value)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_worldgen_data_read(token: u64, chunk_x: i32, chunk_z: i32, key: String) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.worldgen_data_read(token, chunk_x, chunk_z, key, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_cache_get(token: u64, key: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.worldgen_cache_get(token, key, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_cache_put(token: u64, key: List<u8>, value: List<u8>) ! AbiError {
+    let status = abi.worldgen_cache_put(token, key, value)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -7875,10 +8118,10 @@ impl GlobalCtx {
         try do_provider_claim_ops(self.token, provider, ops)
     }
 
-    /// Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup
-    /// are replace-only; a wrap mask containing either operation returns `bad_argument`. Use the
-    /// same mask for a whole generator across dimensions, with an empty target or `*`. A legacy
-    /// worldgen claim only covers terrain.
+    /// Wraps or replaces selected chunk stages for a dimension. Spawn position, structure and biome
+    /// lookup, and base heights are replace-only; a wrap mask containing any of them returns
+    /// `bad_argument`. Use the same mask for a whole generator across dimensions, with an empty
+    /// target or `*`. A legacy worldgen claim only covers terrain.
     pub fn worldgen_claim(self, target: String, mode: u32, priority: i32, stages: u32) -> Provider ! AbiError {
         return try do_worldgen_claim(self.token, target, mode, priority, stages)
     }
@@ -8391,6 +8634,123 @@ impl WorldgenCtx {
     /// depend on the plugin, chunk or stage.
     pub fn worldgen_raw_seed(self) -> i64 ! AbiError {
         return try do_worldgen_raw_seed(self.token)
+    }
+
+    /// The generator settings the running claim works with. In a world that already has a
+    /// generator, these are the ones saved with the world. Returns `unsupported` for a claim made
+    /// without `worldgen_generator`.
+    pub fn worldgen_config(self) -> List<u8> ! AbiError {
+        return try do_worldgen_config(self.token)
+    }
+
+    /// A block of the chunk being generated, with this call's own section and block writes. In
+    /// `features`, the eight chunks around it can be read too, as they are when the call starts.
+    /// After `provider_call_vanilla`, reads see vanilla's result.
+    pub fn worldgen_block_get(self, pos: BlockPos) -> u32 ! AbiError {
+        return try do_worldgen_block_get(self.token, pos)
+    }
+
+    /// Sets a block in the chunk being decorated or one of the eight chunks around it, in
+    /// `features` only. Writes happen after this call's sections, in the order they were made.
+    /// Writing a whole section drops the blocks set in it before.
+    pub fn worldgen_block_set(self, pos: BlockPos, state: u32, flags: u32) ! AbiError {
+        try do_worldgen_block_set(self.token, pos, state, flags)
+    }
+
+    /// A whole section, as `worldgen_block_get` reads blocks. In `features`, the eight chunks
+    /// around the chunk can be read too.
+    pub fn worldgen_section_read_at(self, chunk_x: i32, section_y: i32, chunk_z: i32) -> ChunkSection ! AbiError {
+        return try do_worldgen_section_read_at(self.token, chunk_x, section_y, chunk_z)
+    }
+
+    /// Schedules a block or fluid tick, which runs once the chunk is loaded in the world. Works in
+    /// `biomes`, `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features`
+    /// reaches the eight chunks around the chunk.
+    pub fn worldgen_schedule_tick(self, pos: BlockPos, target: RegistryEntry, priority: i32) ! AbiError {
+        try do_worldgen_schedule_tick(self.token, pos, target, priority)
+    }
+
+    /// Places a placed feature, or a feature if there's no placed feature with that ID, in
+    /// `features` only. It happens after the call returns, in order with the blocks set, so later
+    /// reads in the call don't see it. Returns `not_found` if the data packs have neither.
+    pub fn worldgen_place_feature(self, id: String, pos: BlockPos, seed: i64) ! AbiError {
+        try do_worldgen_place_feature(self.token, id, pos, seed)
+    }
+
+    /// Places a structure template, in `features` only, after the call returns and in order with
+    /// the blocks set. Blocks outside the chunk and the eight around it are left out, so place a
+    /// larger template from every chunk it reaches. A template that doesn't exist logs a warning.
+    pub fn worldgen_place_template(self, id: String, pos: BlockPos, mirror: u32, rotation: u32, integrity: f32, seed: i64, entities: bool) ! AbiError {
+        try do_worldgen_place_template(self.token, id, pos, mirror, rotation, integrity, seed, entities)
+    }
+
+    /// Runs parts of vanilla's own work over the result of the call. `structures` and `features`
+    /// work in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`,
+    /// once per call. Other combinations return `wrong_phase`.
+    pub fn worldgen_place_vanilla(self, parts: u32) ! AbiError {
+        try do_worldgen_place_vanilla(self.token, parts)
+    }
+
+    /// Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla lays out its
+    /// pieces. A structure that already starts there or can't fit is left out.
+    pub fn worldgen_start_structure(self, structure: RegistryEntry, any_biome: bool) ! AbiError {
+        try do_worldgen_start_structure(self.token, structure, any_biome)
+    }
+
+    /// The biome vanilla's generator for the dimension has at a block, anywhere in the world.
+    /// Custom biomes aren't included. The dimension's own data-pack settings are used.
+    pub fn worldgen_biome_at(self, pos: BlockPos) -> u32 ! AbiError {
+        return try do_worldgen_biome_at(self.token, pos)
+    }
+
+    /// The climate vanilla's generator for the dimension has at a block, anywhere in the world.
+    pub fn worldgen_climate(self, pos: BlockPos) -> ClimatePoint ! AbiError {
+        return try do_worldgen_climate(self.token, pos)
+    }
+
+    /// The height of vanilla's base terrain in a column, anywhere in the world, before surface
+    /// rules, caves and features.
+    pub fn worldgen_height_at(self, x: i32, z: i32, heightmap: u32) -> i32 ! AbiError {
+        return try do_worldgen_height_at(self.token, x, z, heightmap)
+    }
+
+    /// The blocks of vanilla's base terrain in a column, anywhere in the world, before surface
+    /// rules, caves and features.
+    pub fn worldgen_column_read(self, x: i32, z: i32) -> List<u8> ! AbiError {
+        return try do_worldgen_column_read(self.token, x, z)
+    }
+
+    /// The sea level of vanilla's generator for the dimension.
+    pub fn worldgen_sea_level(self) -> i32 ! AbiError {
+        return try do_worldgen_sea_level(self.token)
+    }
+
+    /// Keeps data of this plugin's with the chunk being generated. Later stages read it with
+    /// `worldgen_data_read`. Once the chunk is in the world, `data_read` has it under the same key
+    /// for the chunk. Not available in `structure_starts`.
+    pub fn worldgen_data_write(self, key: String, value: List<u8>) ! AbiError {
+        try do_worldgen_data_write(self.token, key, value)
+    }
+
+    /// Reads data an earlier stage or this call kept with a chunk. In `features`, the eight chunks
+    /// around the chunk can be read too. Returns `not_found` if there's none.
+    pub fn worldgen_data_read(self, chunk_x: i32, chunk_z: i32, key: String) -> List<u8> ! AbiError {
+        return try do_worldgen_data_read(self.token, chunk_x, chunk_z, key)
+    }
+
+    /// Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world.
+    /// Returns `not_found` for a key that was never kept or was dropped to make room, so always be
+    /// ready to work it out again.
+    pub fn worldgen_cache_get(self, key: List<u8>) -> List<u8> ! AbiError {
+        return try do_worldgen_cache_get(self.token, key)
+    }
+
+    /// Shares bytes with every generation worker of this claim and world until they're dropped to
+    /// make room or the server stops. The bytes must depend only on the key, the seed and the
+    /// settings, or chunks will differ between runs. If the key is already kept, the first bytes
+    /// stay. Returns `unsupported` where nothing can be shared.
+    pub fn worldgen_cache_put(self, key: List<u8>, value: List<u8>) ! AbiError {
+        try do_worldgen_cache_put(self.token, key, value)
     }
 }
 

@@ -24,6 +24,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `locate_structure` | 2 | `/locate` 用に最も近い構造物を探します。 | 操作 ID の後に `structure` とブロック座標の `from` を含む NBT コンパウンド。 | `BlockPos`。範囲内になければ何も返しません。 |
 | `init` | 3 | `provider_claim_ops` で有効にします。生成ワーカーのコピーがクレームを初めて使うときに実行します。ステージ入力では操作 ID の後ろにキャッシュが付きます。 | 操作 ID、生のシード（`i64`）、最小 Y と高さ（`i32`）をリトルエンディアンで並べ、その後に UTF-8 のワールド ID が続きます。 | `invocation_output` で最大 64 KiB の不変キャッシュを返します。 |
 | `shutdown` | 4 | `init` と一緒に有効にします。初期化に成功したワーカーコピーの破棄時に実行します。無効なプロバイダーは呼びません。 | 操作 ID にキャッシュのバイト列が続きます。 | なし。 |
+| `locate_biome` | 5 | TODO | TODO | TODO |
+| `base_height` | 6 | TODO | TODO | TODO |
 
 ## chunk_storage
 

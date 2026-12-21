@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 249u
+#define CALCITE_V1_FN_COUNT 267u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -370,6 +370,10 @@ extern "C" {
 #define CALCITE_V1_WORLDGEN_STAGE_SURFACE_AND_CARVERS 3u
 #define CALCITE_V1_WORLDGEN_STAGE_FEATURES 5u
 #define CALCITE_V1_WORLDGEN_STAGE_INITIAL_MOBS 6u
+#define CALCITE_V1_WORLDGEN_STAGE_CARVERS 11u
+#define CALCITE_V1_VANILLA_PART_STRUCTURES 1u
+#define CALCITE_V1_VANILLA_PART_FEATURES 2u
+#define CALCITE_V1_VANILLA_PART_CARVERS 4u
 #define CALCITE_V1_PATH_TYPE_BLOCKED 0u
 #define CALCITE_V1_PATH_TYPE_OPEN 1u
 #define CALCITE_V1_PATH_TYPE_WALKABLE 2u
@@ -494,6 +498,8 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE 2u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_INIT 3u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_SHUTDOWN 4u
+#define CALCITE_V1_PROVIDER_WORLDGEN_OP_LOCATE_BIOME 5u
+#define CALCITE_V1_PROVIDER_WORLDGEN_OP_BASE_HEIGHT 6u
 #define CALCITE_V1_PROVIDER_CHUNK_STORAGE 1u
 #define CALCITE_V1_PROVIDER_CHUNK_STORAGE_OP_LOAD 0u
 #define CALCITE_V1_PROVIDER_CHUNK_STORAGE_OP_SAVE 1u
@@ -685,6 +691,23 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, states) == 0, "CalciteV
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, biomes) == 16384, "CalciteV1ChunkSection.biomes is at 16384");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, non_air) == 16640, "CalciteV1ChunkSection.non_air is at 16640");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, reserved) == 16644, "CalciteV1ChunkSection.reserved is at 16644");
+
+/* The values vanilla picks a biome by. */
+typedef struct CalciteV1ClimatePoint {
+    double temperature;
+    double humidity;
+    double continentalness;
+    double erosion;
+    double depth;
+    double weirdness;
+} CalciteV1ClimatePoint;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ClimatePoint) == 48, "CalciteV1ClimatePoint is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ClimatePoint, temperature) == 0, "CalciteV1ClimatePoint.temperature is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ClimatePoint, humidity) == 8, "CalciteV1ClimatePoint.humidity is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ClimatePoint, continentalness) == 16, "CalciteV1ClimatePoint.continentalness is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ClimatePoint, erosion) == 24, "CalciteV1ClimatePoint.erosion is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ClimatePoint, depth) == 32, "CalciteV1ClimatePoint.depth is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ClimatePoint, weirdness) == 40, "CalciteV1ClimatePoint.weirdness is at 40");
 
 /* The chunk stage a worldgen invocation works on. */
 typedef struct CalciteV1StageInfo {
@@ -1414,6 +1437,24 @@ typedef struct CalciteHostV1 {
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*worldgen_generator)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+    int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_block_get)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+    int32_t (*worldgen_block_set)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+    int32_t (*worldgen_section_read_at)(void* host, uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_schedule_tick)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
+    int32_t (*worldgen_place_feature)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
+    int32_t (*worldgen_place_template)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
+    int32_t (*worldgen_place_vanilla)(void* host, uint64_t ctx, uint32_t parts);
+    int32_t (*worldgen_start_structure)(void* host, uint64_t ctx, uint64_t structure, uint32_t any_biome);
+    int32_t (*worldgen_biome_at)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+    int32_t (*worldgen_climate)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_height_at)(void* host, uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+    int32_t (*worldgen_column_read)(void* host, uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_sea_level)(void* host, uint64_t ctx, int32_t* out);
+    int32_t (*worldgen_data_write)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+    int32_t (*worldgen_data_read)(void* host, uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_cache_get)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_cache_put)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2087,10 +2128,10 @@ CALCITE_V1_IMPORT("player_play_sound") int32_t calcite_v1_player_play_sound(uint
  * Particle types that need options return `unsupported`. (ID 167)
  */
 CALCITE_V1_IMPORT("player_particles") int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
-/* Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are
- * replace-only; a wrap mask containing either operation returns `bad_argument`. Use the same mask
- * for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim
- * only covers terrain. (ID 168)
+/* Wraps or replaces selected chunk stages for a dimension. Spawn position, structure and biome
+ * lookup, and base heights are replace-only; a wrap mask containing any of them returns
+ * `bad_argument`. Use the same mask for a whole generator across dimensions, with an empty target
+ * or `*`. A legacy worldgen claim only covers terrain. (ID 168)
  */
 CALCITE_V1_IMPORT("worldgen_claim") int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
 /* Offers negotiated storage for a named target. The host refuses an empty target and the reserved
@@ -2490,6 +2531,87 @@ CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipmen
  * identify the generator in every dimension it makes chunks in. (ID 248)
  */
 CALCITE_V1_IMPORT("worldgen_generator") int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+/* The generator settings the running claim works with. In a world that already has a generator,
+ * these are the ones saved with the world. Returns `unsupported` for a claim made without
+ * `worldgen_generator`. (ID 249)
+ */
+CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* A block of the chunk being generated, with this call's own section and block writes. In
+ * `features`, the eight chunks around it can be read too, as they are when the call starts. After
+ * `provider_call_vanilla`, reads see vanilla's result. (ID 250)
+ */
+CALCITE_V1_IMPORT("worldgen_block_get") int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+/* Sets a block in the chunk being decorated or one of the eight chunks around it, in `features`
+ * only. Writes happen after this call's sections, in the order they were made. Writing a whole
+ * section drops the blocks set in it before. (ID 251)
+ */
+CALCITE_V1_IMPORT("worldgen_block_set") int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+/* A whole section, as `worldgen_block_get` reads blocks. In `features`, the eight chunks around
+ * the chunk can be read too. (ID 252)
+ */
+CALCITE_V1_IMPORT("worldgen_section_read_at") int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+/* Schedules a block or fluid tick, which runs once the chunk is loaded in the world. Works in
+ * `biomes`, `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features` reaches
+ * the eight chunks around the chunk. (ID 253)
+ */
+CALCITE_V1_IMPORT("worldgen_schedule_tick") int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
+/* Places a placed feature, or a feature if there's no placed feature with that ID, in `features`
+ * only. It happens after the call returns, in order with the blocks set, so later reads in the
+ * call don't see it. Returns `not_found` if the data packs have neither. (ID 254)
+ */
+CALCITE_V1_IMPORT("worldgen_place_feature") int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
+/* Places a structure template, in `features` only, after the call returns and in order with the
+ * blocks set. Blocks outside the chunk and the eight around it are left out, so place a larger
+ * template from every chunk it reaches. A template that doesn't exist logs a warning. (ID 255)
+ */
+CALCITE_V1_IMPORT("worldgen_place_template") int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
+/* Runs parts of vanilla's own work over the result of the call. `structures` and `features` work
+ * in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`, once per
+ * call. Other combinations return `wrong_phase`. (ID 256)
+ */
+CALCITE_V1_IMPORT("worldgen_place_vanilla") int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
+/* Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla lays out its
+ * pieces. A structure that already starts there or can't fit is left out. (ID 257)
+ */
+CALCITE_V1_IMPORT("worldgen_start_structure") int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
+/* The biome vanilla's generator for the dimension has at a block, anywhere in the world. Custom
+ * biomes aren't included. The dimension's own data-pack settings are used. (ID 258)
+ */
+CALCITE_V1_IMPORT("worldgen_biome_at") int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+/* The climate vanilla's generator for the dimension has at a block, anywhere in the world. (ID
+ * 259)
+ */
+CALCITE_V1_IMPORT("worldgen_climate") int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+/* The height of vanilla's base terrain in a column, anywhere in the world, before surface rules,
+ * caves and features. (ID 260)
+ */
+CALCITE_V1_IMPORT("worldgen_height_at") int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+/* The blocks of vanilla's base terrain in a column, anywhere in the world, before surface rules,
+ * caves and features. (ID 261)
+ */
+CALCITE_V1_IMPORT("worldgen_column_read") int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* The sea level of vanilla's generator for the dimension. (ID 262) */
+CALCITE_V1_IMPORT("worldgen_sea_level") int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
+/* Keeps data of this plugin's with the chunk being generated. Later stages read it with
+ * `worldgen_data_read`. Once the chunk is in the world, `data_read` has it under the same key for
+ * the chunk. Not available in `structure_starts`. (ID 263)
+ */
+CALCITE_V1_IMPORT("worldgen_data_write") int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+/* Reads data an earlier stage or this call kept with a chunk. In `features`, the eight chunks
+ * around the chunk can be read too. Returns `not_found` if there's none. (ID 264)
+ */
+CALCITE_V1_IMPORT("worldgen_data_read") int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+/* Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world.
+ * Returns `not_found` for a key that was never kept or was dropped to make room, so always be
+ * ready to work it out again. (ID 265)
+ */
+CALCITE_V1_IMPORT("worldgen_cache_get") int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+/* Shares bytes with every generation worker of this claim and world until they're dropped to make
+ * room or the server stops. The bytes must depend only on the key, the seed and the settings, or
+ * chunks will differ between runs. If the key is already kept, the first bytes stay. Returns
+ * `unsupported` where nothing can be shared. (ID 266)
+ */
+CALCITE_V1_IMPORT("worldgen_cache_put") int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

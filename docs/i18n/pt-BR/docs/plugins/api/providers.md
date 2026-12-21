@@ -24,6 +24,8 @@ Gera chunks de uma dimensão nas threads de chunks, por inteiro ou por etapa. Su
 | `locate_structure` | 2 | Busca a estrutura mais próxima para `/locate`. | ID da operação, seguido de um composto NBT com `structure` e `from` como posição de bloco. | Um `BlockPos`, ou nada se não houver nenhuma no alcance. |
 | `init` | 3 | Ative com `provider_claim_ops`. Executa no primeiro uso da reivindicação por uma cópia do worker. A entrada da etapa inclui os bytes do cache após o ID da operação. | ID da operação, semente bruta (`i64`), Y mínimo e altura (`i32`), todos em little-endian, seguidos do ID do mundo em UTF-8. | Até 64 KiB de cache imutável por `invocation_output`. |
 | `shutdown` | 4 | Ative junto com `init`. Executa ao descartar uma cópia inicializada com sucesso, salvo se o provedor estiver desativado. | ID da operação seguido dos bytes do cache. | Nada. |
+| `locate_biome` | 5 | TODO | TODO | TODO |
+| `base_height` | 6 | TODO | TODO | TODO |
 
 ## chunk_storage
 

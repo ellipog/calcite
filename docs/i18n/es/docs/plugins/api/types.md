@@ -474,6 +474,17 @@ Las etapas de generación de chunks que un proveedor de generación del mundo pu
 | `surface_and_carvers` | 3 | Aplica las reglas de superficie combinadas y excava cuevas y cañones. El valor 4 no representa una etapa independiente. |
 | `features` | 5 | Coloca elementos del terreno y piezas de estructuras. |
 | `initial_mobs` | 6 | Genera las primeras criaturas del chunk. Un envoltorio puede conservar o suprimir la aparición de criaturas de vanilla y añadir entidades, pero no puede inspeccionar ni modificar las criaturas de vanilla. |
+| `carvers` | 11 | TODO |
+
+### VanillaPart
+
+TODO Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `structures` | 1 | TODO |
+| `features` | 2 | TODO |
+| `carvers` | 4 | TODO |
 
 ### PathType
 
@@ -662,6 +673,19 @@ Una sección de chunk de 16×16×16 transferida en bloque: los ID de estado de b
 | `biomes` | `u32[64]` | 16384 | ID de bioma en tiempo de ejecución para cada celda de 4×4×4, en el índice `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Cuántos estados no son aire. El host los vuelve a contar al escribir. |
 | `reserved` | `u32` | 16644 | Cero. |
+
+### ClimatePoint
+
+TODO 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | TODO |
+| `humidity` | `f64` | 8 | TODO |
+| `continentalness` | `f64` | 16 | TODO |
+| `erosion` | `f64` | 24 | TODO |
+| `depth` | `f64` | 32 | TODO |
+| `weirdness` | `f64` | 40 | TODO |
 
 ### StageInfo
 

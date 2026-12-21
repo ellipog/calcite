@@ -58,7 +58,7 @@ import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RES
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
-import std.bytes.{put_u32_le, put_u64_le, u64_le}
+import std.bytes.{i32_le, put_u32_le, put_u64_le, u64_le}
 import std.net.{Net}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
@@ -81,8 +81,8 @@ import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
-import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
-import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_BASE_HEIGHT, PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_BIOME, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
+import plugin.abi_v1.{WORLDGEN_STAGE_CARVERS, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import worldgen.worker_cache
@@ -96,7 +96,7 @@ import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmIns
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, StageInfo, WORLDGEN_STAGE_BIOMES, status_name, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
-import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_SPAWN, WORLDGEN_TARGETS}
+import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_BASE_HEIGHT, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_LOCATE_BIOME, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
@@ -126,7 +126,9 @@ import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
 import storage.pin.{Pin, pin_first, pin_read}
-import world.chunk.{BlockStates, Chunk}
+import world.chunk.{BlockStates, Chunk, RegionEdit}
+import worldgen.provider_starts.{encode_starts}
+import worldgen.shared_cache.{SharedCache}
 
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
 /// slow.
@@ -464,6 +466,8 @@ pub struct Plugin {
     pool: TerrainPool? = none
     // A WASM provider's stores on the chunk workers, made with its first terrain plan.
     wasm_stores: WasmStores? = none
+    // What its generation workers share, from the first plan of one (CAL-2663).
+    shared: Shared<SharedCache>? = none
     // Where its `mob_ai` `sense` calls run ahead on the workers, kept from tick to tick
     // (CAL-1801).
     ahead: List<AheadLane> = []
@@ -884,8 +888,11 @@ struct TerrainChain {
     biomes: List<TerrainChoice>
     terrain: List<TerrainChoice>
     surface: List<TerrainChoice>
+    carvers: List<TerrainChoice>
     features: List<TerrainChoice>
     initial_mobs: List<TerrainChoice>
+    // The one plugin that answers base heights, if any (CAL-2663).
+    heights: List<TerrainChoice>
     accounts: List<TerrainChoice>
     scratch: TerrainScratch
     // Each stage a whole generator owns here, and its claim, which may be one that can't run
@@ -947,18 +954,21 @@ struct StagePlan {
 }
 
 impl WorldgenContinuation for StageChain {
-    fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>, chunk: mut Chunk?) -> i32 {
+    fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>, chunk: mut Chunk?, made: mut bool) -> i32 {
         _ = input
         if not vanilla {
             if let answer = self.run() {
                 self.remember_continuation(answer.vanilla, answer.output.bytes)
                 if answer.status < 0 { return answer.status }
                 out = answer.output.bytes.copy()
-                if self.base != none { chunk = some(answer.chunk.copy()) }
+                // One that starts structures gives no chunk, only what it asked for (CAL-2663).
+                chunk = some(answer.chunk.copy())
+                made = answer.vanilla
                 return STATUS_OK
             }
         }
         if self.owner != 0 { return STATUS_UNSUPPORTED }
+        made = true
         chunk = self.base.copy()
         out = self.vanilla.copy()
         self.remember_continuation(true, self.vanilla)
@@ -1050,6 +1060,19 @@ impl StageChain {
         if code >= 0 { return }
         out.fault = some(worker.guard.bad_answer(String(handler), "returned {code} ({status_name(code)})"))
     }
+}
+
+// The structures a call for starts asked for, once each.
+fn starts_asked(chunk: Chunk) -> List<(String, bool)> {
+    var out = List<(String, bool)>()
+    if let edits = chunk.terrain_edits {
+        for op in edits.value.ops {
+            if let RegionEdit.Start(id, anywhere) = op {
+                if not out.any(|known| known.0 == id) { out.push((id.copy(), anywhere)) }
+            }
+        }
+    }
+    return out
 }
 
 impl StagePlan {
@@ -1160,7 +1183,7 @@ impl StagePlan {
 
 impl TerrainProvider for TerrainChain {
     fn worker_cache(self) -> bool {
-        for group in [self.choices.copy(), self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
+        for group in [self.choices.copy(), self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.carvers.copy(), self.features.copy(), self.initial_mobs.copy(), self.heights.copy()] {
             if group.any(|c| c.slot.value.ops & WORLDGEN_INIT != 0) { return true }
         }
         return false
@@ -1202,7 +1225,7 @@ impl TerrainProvider for TerrainChain {
     fn owns_stage(self, stage: u32) -> bool { return self.owner(stage) != 0 }
 
     fn claims_starts(self) -> bool {
-        if self.owns_stage(WORLDGEN_STAGE_STRUCTURE_STARTS) { return true }
+        if self.owns_stage(WORLDGEN_STAGE_STRUCTURE_STARTS) or self.claims_heights() { return true }
         for choice in self.starts {
             if not choice.pool.account.disabled() { return true }
         }
@@ -1217,15 +1240,41 @@ impl TerrainProvider for TerrainChain {
             let answer = made else return some(StartOutput { id: "", bytes: [], unavailable: true })
             // One that gives nothing starts no structures, as `vanilla` has none here.
             let bytes = if answer.output.bytes.is_empty() { vanilla.copy() } else { answer.output.bytes.copy() }
-            return some(StartOutput { id: answer.output.id.copy(), bytes: bytes, unavailable: answer.status < 0 })
+            return some(StartOutput { id: answer.output.id.copy(), bytes: bytes, unavailable: answer.status < 0, asked: starts_asked(answer.chunk) })
         }
-        let answer = made else return none
-        if answer.status >= 0 and answer.output.bytes == vanilla { return none }
+        // Vanilla's own are kept too where they were fitted to a plugin's heights, as a replay
+        // has none of those to fit them to.
+        let fitted: StartOutput? = if self.claims_heights() { some(StartOutput { id: self.heights[0].slot.value.id.copy(), bytes: vanilla.copy() }) } else { none }
+        let answer = made else return fitted
         if answer.status < 0 {
-            if answer.vanilla { return none }
+            if answer.vanilla { return fitted }
             return some(StartOutput { id: answer.output.id.copy(), bytes: [], rejected: some("provider returned status {answer.status}") })
         }
-        return some(answer.output)
+        let asked = starts_asked(answer.chunk)
+        if answer.output.bytes == vanilla and asked.is_empty() { return fitted }
+        var bytes = answer.output.bytes.copy()
+        if bytes.is_empty() and not asked.is_empty() {
+            if let ok(empty) = encode_starts([]) { bytes = empty }
+        }
+        return some(StartOutput { id: answer.output.id.copy(), bytes: bytes, asked: asked })
+    }
+
+    fn claims_heights(self) -> bool { return self.heights.any(|choice| not choice.pool.account.disabled()) }
+
+    fn base_height(self, x: i32, z: i32, kind: i32) -> i32? {
+        for choice in self.heights {
+            var permits = choice.pool.permits.value.share()
+            var back = permits.sender()
+            let active = permits.wait()!
+            if not active or choice.pool.account.disabled() {
+                back.send(active)
+                return none
+            }
+            let found = choice.slot.value.run_height(choice, x, z, kind)
+            back.send(true)
+            return found
+        }
+        return none
     }
 
     fn claims_biomes(self) -> bool {
@@ -1331,6 +1380,7 @@ impl TerrainChain {
         return match stage {
             WORLDGEN_STAGE_TERRAIN => self.terrain.copy(),
             WORLDGEN_STAGE_SURFACE_AND_CARVERS => self.surface.copy(),
+            WORLDGEN_STAGE_CARVERS => self.carvers.copy(),
             WORLDGEN_STAGE_FEATURES => self.features.copy(),
             WORLDGEN_STAGE_INITIAL_MOBS => self.initial_mobs.copy(),
             _ => [],
@@ -1624,7 +1674,14 @@ impl Plugin {
         return some(plan)
     }
 
+    fn shared_cache(mut self) -> Shared<SharedCache>? {
+        if self.shared == none { self.shared = some(Shared(SharedCache.new())) }
+        return self.shared.copy()
+    }
+
     fn stop_terrain(mut self) {
+        // Those a running call has are dropped when it ends.
+        self.shared = none
         if let pool = self.pool { pool.account.close() }
         for lease in mut self.terrain_stops { lease.stop.send(true) }
         self.terrain_stops.clear()
@@ -1666,6 +1723,10 @@ pub struct TerrainSlot {
     plugin: u32
     info: StageInfo
     seed: i64
+    // The generator's config, where one made the claim, and what the plugin's workers share
+    // (CAL-2663).
+    config: Shared<List<u8>>? = none
+    shared: Shared<SharedCache>? = none
 }
 
 pub struct TerrainWorker {
@@ -1737,6 +1798,34 @@ impl TerrainSlot {
         return some((if out.fault != none { STATUS_SERVICE_FAILED } else { out.code() }, candidate, out.output.copy()))
     }
 
+    // What it answers as the base height of the column at `x`, `z`, or none where it can't
+    // (CAL-2663).
+    fn run_height(self, choice: TerrainChoice, x: i32, z: i32, kind: i32) -> i32? {
+        let given = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: self.native())
+        let guard = given else {
+            choice.pool.account.heap_unavailable()
+            return none
+        }
+        var worker = self.worker(guard, none, none)
+        worker.guard.stages = some(self.account.copy())
+        if self.terrain_inputs { worker.guard.input_time(0) }
+        if let ok(true) = choice.cached(mut worker) {} else { return none }
+        let ok((got, logs)) = worker.height(x, z, kind) else return none
+        var out = got
+        let answered = out.fault == none and out.code() >= 0
+        if answered and out.output.len() != 4 {
+            out.fault = some(worker.guard.bad_answer(String("worldgen.base_height"), "gave {out.output.len()} bytes, not 4"))
+        } else if not answered and out.fault == none {
+            out.fault = some(worker.guard.bad_answer(String("worldgen.base_height"), "returned {out.code()} ({status_name(out.code())})"))
+        }
+        self.account.publish(out, StageReport { world: self.info.world, x: x >> 4, z: z >> 4, logs: logs, fault: out.fault.copy() }, heap: worker.guard.heap_peak())
+        if out.fault != none { return none }
+        // One outside the world is its nearest end.
+        let y = i32_le(out.output, 0)
+        if y < self.info.min_y { return some(self.info.min_y) }
+        return some(if y > self.info.min_y + self.info.height { self.info.min_y + self.info.height } else { y })
+    }
+
     fn worker(self, given: own Guard, registries: TerrainRegistries?, density: DensitySource?) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
@@ -1764,6 +1853,9 @@ impl TerrainSlot {
         }
         bindings.worlds = self.worlds.copy()
         bindings.plugin = self.plugin
+        bindings.worldgen_config = self.config.copy()
+        bindings.worldgen_shared = self.shared.copy()
+        bindings.worldgen_world = self.info.world
         return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
     }
 }
@@ -1790,6 +1882,9 @@ impl TerrainWorker {
         }
         var bindings = Bindings.empty(none)
         bindings.terrain_lifecycle = true
+        bindings.worldgen_config = self.bindings.worldgen_config.copy()
+        bindings.worldgen_shared = self.bindings.worldgen_shared.copy()
+        bindings.worldgen_world = self.bindings.worldgen_world
         let state = self.host.attach(bindings)
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
@@ -1809,6 +1904,42 @@ impl TerrainWorker {
             self.run_native(handler, state, token, len)
         }
         if init and out.fault == none and out.code() >= 0 { out.output = self.host.output() }
+        self.host.end()
+        return (out, self.host.take_logs())
+    }
+
+    fn height(mut self, x: i32, z: i32, kind: i32) -> (Outcome, List<LogLine>) ! i32 {
+        var bindings = self.bindings.copy()
+        bindings.worldgen_raw_seed = some(self.seed)
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_WORLDGEN_OP_BASE_HEIGHT)
+        put_u64_le(mut input, self.info.world)
+        for v in [x, z, kind] { put_u32_le(mut input, u32.wrap(v)) }
+        if let cache = self.cache { input.extend(cache.value) }
+        let state = self.host.attach(bindings)
+        let len = u32.wrap(input.len())
+        let token = self.host.begin_worker(SCOPE_WORLDGEN, input, self.account.next_invocation()).raw
+        var out = if let stores = self.stores() {
+            match stores.take() {
+                ok(some(inst)) => {
+                    var ready = inst
+                    let called = wasm_worker_call(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String("worldgen.base_height"))
+                    stores.give(ready)
+                    called
+                },
+                ok(none) => {
+                    self.host.end()
+                    fail STORE_UNAVAILABLE
+                },
+                err(e) => {
+                    self.host.end()
+                    return (unmade_store(mut self.guard, e), [])
+                },
+            }
+        } else {
+            self.run_native("worldgen.base_height", state, token, len)
+        }
+        if out.fault == none and out.code() >= 0 { out.output = self.host.output() }
         self.host.end()
         return (out, self.host.take_logs())
     }
@@ -1911,7 +2042,7 @@ impl TerrainWorker {
         if out.fault == none and out.code() >= 0 and info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS {
             out.output = self.host.output()
         }
-        if out.fault == none and out.code() >= 0 and info.stage != WORLDGEN_STAGE_STRUCTURE_STARTS {
+        if out.fault == none and out.code() >= 0 {
             let gen = self.host.continued_generation()!
             chunk = gen.value.chunk()
             gen.value.commit(out.effects.sections, mut chunk)
@@ -4372,7 +4503,7 @@ impl PluginHost {
             resolved.clear()
             let pins = self.generation_policy.pinned()
             var matched = Set<String>()
-            for stage in 0u32..=WORLDGEN_LOCATE {
+            for stage in 0u32..=WORLDGEN_STAGE_CARVERS {
                 if WORLDGEN_TARGETS & (1u32 << stage) == 0 { continue }
                 if not self.has_explicit_stage(stage) {
                     if stage == WORLDGEN_STAGE_TERRAIN {
@@ -5059,7 +5190,7 @@ impl PluginHost {
     }
 
     pub fn worldgen_provider(self, info: StageInfo) -> AbiHandle? {
-        if info.stage > WORLDGEN_LOCATE or (WORLDGEN_TARGETS >> info.stage) & 1 == 0 { return none }
+        if info.stage >= 32 or (WORLDGEN_TARGETS >> info.stage) & 1 == 0 { return none }
         if not self.has_explicit_stage(info.stage) {
             if info.stage != WORLDGEN_STAGE_TERRAIN { return none }
             let claim = self.generation_policy.provider(info.world, self.dimensions) else return none
@@ -5079,11 +5210,11 @@ impl PluginHost {
 
     pub fn worldgen_position(mut self, world: u64, stage: u32, seed: i64, args: List<u8>) -> Outcome? {
         if self.settings.replays { return none }
-        let op = if stage == WORLDGEN_LOCATE { PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE } else { PROVIDER_WORLDGEN_OP_SPAWN_POSITION }
+        let op = if stage == WORLDGEN_LOCATE { PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE } else if stage == WORLDGEN_LOCATE_BIOME { PROVIDER_WORLDGEN_OP_LOCATE_BIOME } else { PROVIDER_WORLDGEN_OP_SPAWN_POSITION }
         let claim = self.worldgen_provider(StageInfo { world: world, stage: stage }) else {
             // Vanilla's structures aren't there where a generator that was disabled made the
             // world, so none is found (CAL-2663).
-            if stage != WORLDGEN_LOCATE or not self.held_owner(world, stage) { return none }
+            if (stage != WORLDGEN_LOCATE and stage != WORLDGEN_LOCATE_BIOME) or not self.held_owner(world, stage) { return none }
             return some(Outcome { status: some(STATUS_OK), fault: none, micros: 0 })
         }
         let i = usize(claim.index())
@@ -5091,10 +5222,16 @@ impl PluginHost {
         var input = List<u8>()
         put_u32_le(mut input, op)
         input.extend(args)
-        let handler = if stage == WORLDGEN_LOCATE { String("worldgen.locate_structure") } else { String("worldgen.spawn_position") }
+        let handler = if stage == WORLDGEN_LOCATE { String("worldgen.locate_structure") } else if stage == WORLDGEN_LOCATE_BIOME { String("worldgen.locate_biome") } else { String("worldgen.spawn_position") }
         self.bindings.worldgen_raw_seed = some(seed)
+        self.bindings.worldgen_config = self.claim_config(claim)
+        self.bindings.worldgen_shared = self.plugins[i].shared_cache()
+        self.bindings.worldgen_world = world
         let out = self.call(i, handler, SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
         self.bindings.worldgen_raw_seed = none
+        self.bindings.worldgen_config = none
+        self.bindings.worldgen_shared = none
+        self.bindings.worldgen_world = 0
         return some(out)
     }
 
@@ -5107,11 +5244,13 @@ impl PluginHost {
         let starts = self.stage_choices(WORLDGEN_STAGE_STRUCTURE_STARTS, world, worlds, type_id, seed, min_y, height)
         let biomes = self.stage_choices(WORLDGEN_STAGE_BIOMES, world, worlds, type_id, seed, min_y, height)
         let surface = self.stage_choices(WORLDGEN_STAGE_SURFACE_AND_CARVERS, world, worlds, type_id, seed, min_y, height)
+        let carvers = self.stage_choices(WORLDGEN_STAGE_CARVERS, world, worlds, type_id, seed, min_y, height)
         let features = self.stage_choices(WORLDGEN_STAGE_FEATURES, world, worlds, type_id, seed, min_y, height)
         let initial_mobs = self.stage_choices(WORLDGEN_STAGE_INITIAL_MOBS, world, worlds, type_id, seed, min_y, height)
+        let heights = self.stage_choices(WORLDGEN_BASE_HEIGHT, world, worlds, type_id, seed, min_y, height)
         var accounts = List<TerrainChoice>()
         var found = Set<u32>()
-        for group in [choices.copy(), starts.copy(), biomes.copy(), terrain.copy(), surface.copy(), features.copy(), initial_mobs.copy()] {
+        for group in [choices.copy(), starts.copy(), biomes.copy(), terrain.copy(), surface.copy(), carvers.copy(), features.copy(), initial_mobs.copy(), heights.copy()] {
             for choice in group {
                 let id = choice.slot.value.plugin
                 if found.contains(id) { continue }
@@ -5122,7 +5261,7 @@ impl PluginHost {
         let owners = self.stage_owners(world)
         if accounts.is_empty() and owners.is_empty() { return none }
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
-        return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, features: features, initial_mobs: initial_mobs, accounts: accounts, scratch: self.terrain_scratch!.copy(), owners: owners }))
+        return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, carvers: carvers, features: features, initial_mobs: initial_mobs, heights: heights, accounts: accounts, scratch: self.terrain_scratch!.copy(), owners: owners }))
     }
 
     // Each chunk stage a whole generator owns in the dimension, and its claim. One that was
@@ -5130,7 +5269,7 @@ impl PluginHost {
     fn stage_owners(self, world: usize) -> List<(u32, u64)> {
         var out = List<(u32, u64)>()
         if world >= self.dimensions.len() or self.dimensions[world].1.is_empty() { return out }
-        for stage in 0u32..WORLDGEN_SPAWN {
+        for stage in 0u32..=WORLDGEN_STAGE_CARVERS {
             if (WORLDGEN_CHUNK_STAGES >> stage) & 1 == 0 { continue }
             if let claim = self.stage_owner(self.dimensions[world].1, stage) { out.push((stage, claim.raw)) }
         }
@@ -5177,8 +5316,10 @@ impl PluginHost {
         choices.extend(self.stage_choices(WORLDGEN_STAGE_STRUCTURE_STARTS, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_BIOMES, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_SURFACE_AND_CARVERS, world, worlds, type_id, seed, min_y, height))
+        choices.extend(self.stage_choices(WORLDGEN_STAGE_CARVERS, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_FEATURES, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_INITIAL_MOBS, world, worlds, type_id, seed, min_y, height))
+        choices.extend(self.stage_choices(WORLDGEN_BASE_HEIGHT, world, worlds, type_id, seed, min_y, height))
         if choices.is_empty() { return none }
         var ids = List<String>()
         for choice in choices {
@@ -5236,6 +5377,8 @@ impl PluginHost {
         b.worlds = some(Shared(self.dimensions.copy()))
         var slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
         slot.ops = ops
+        slot.config = self.claim_config(claim)
+        slot.shared = self.plugins[i].shared_cache()
         if self.plugins[i].pool == none {
             if self.settings.terrain_inputs { self.plugins[i].guard.input_time(0) }
             let pool = TerrainPool { permits: Shared(Receiver<bool>()), account: slot.account.copy() }
@@ -5244,6 +5387,15 @@ impl PluginHost {
         }
         if self.settings.terrain_inputs and not self.plugins[i].terrain_worlds.contains(info.world) { self.plugins[i].terrain_worlds.push(info.world) }
         return some(TerrainChoice { slot: Shared(slot), pool: self.plugins[i].pool!.copy() })
+    }
+
+    // The config of the generator that made `claim`, none for another's (CAL-2663).
+    fn claim_config(self, claim: AbiHandle) -> Shared<List<u8>>? {
+        for (_, _, entry) in self.stage_claims {
+            if entry.claim.handle.raw != claim.raw { continue }
+            if let made = entry.generator { return some(Shared(made.config.copy())) }
+        }
+        return none
     }
 
     /// Settles what the terrain providers' calls came to, live. Recording or replaying, they
@@ -5376,7 +5528,7 @@ impl PluginHost {
     /// Reserve once per worker, not per job. Only locally checked, metered SDK
     /// builds can opt in. An older shim must never fall through to the live table.
     pub fn terrain_slot(mut self, info: StageInfo, seed: i64) -> TerrainSlot? {
-        if self.unload_prepared or info.stage > WORLDGEN_STAGE_INITIAL_MOBS or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 { return none }
+        if self.unload_prepared or info.stage >= 32 or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 { return none }
         let claim = self.worldgen_provider(info) else return none
         let i = usize(claim.index())
         var b = Bindings.empty(none)
@@ -5393,7 +5545,7 @@ impl PluginHost {
     pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
         let claim = provider else return 0
         if not claim.is(HANDLE_PROVIDER) { return STATUS_BAD_HANDLE }
-        if info.stage > WORLDGEN_STAGE_INITIAL_MOBS or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 { return STATUS_STALE_HANDLE }
+        if info.stage >= 32 or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 { return STATUS_STALE_HANDLE }
         let i = usize(claim.index())
         let live = self.worldgen_provider(info) else return STATUS_STALE_HANDLE
         if claim.raw != live.raw { return STATUS_STALE_HANDLE }

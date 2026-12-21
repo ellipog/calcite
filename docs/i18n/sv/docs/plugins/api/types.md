@@ -474,6 +474,17 @@ Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta 
 | `surface_and_carvers` | 3 | Tillämpar de sammanslagna ytreglerna och huggar ut grottor och raviner. Värde 4 är inte ett separat steg. |
 | `features` | 5 | Placerar features och strukturdelar. |
 | `initial_mobs` | 6 | Spawnar chunkens första mobbar. En omslutning kan behålla eller undertrycka vanillas spawning och lägga till entiteter, men kan inte granska eller skriva om vanillas mobbar. |
+| `carvers` | 11 | TODO |
+
+### VanillaPart
+
+TODO En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `structures` | 1 | TODO |
+| `features` | 2 | TODO |
+| `carvers` | 4 | TODO |
 
 ### PathType
 
@@ -662,6 +673,19 @@ En chunksektion på 16x16x16 i mängd: blocktillstånds-id:n vid körning och bi
 | `biomes` | `u32[64]` | 16384 | Biomernas id:n vid körning per cell på 4x4x4, på index `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Hur många tillstånd som inte är luft. Värden räknar om det vid skrivning. |
 | `reserved` | `u32` | 16644 | Noll. |
+
+### ClimatePoint
+
+TODO 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | TODO |
+| `humidity` | `f64` | 8 | TODO |
+| `continentalness` | `f64` | 16 | TODO |
+| `erosion` | `f64` | 24 | TODO |
+| `depth` | `f64` | 32 | TODO |
+| `weirdness` | `f64` | 40 | TODO |
 
 ### StageInfo
 

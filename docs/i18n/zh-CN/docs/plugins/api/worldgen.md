@@ -241,3 +241,341 @@ int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, s
 | `config` | `bytes` | 生成器针对此目标的设置，格式不限，最多 65536 字节。可以为空。 |
 
 结果： [`handle:provider`](README.md#handles). 声明句柄。
+
+## worldgen_config
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 249 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. TODO
+
+## worldgen_block_get
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 250 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+
+结果： `u32`. TODO
+
+## worldgen_block_set
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 251 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `state` | `u32` | TODO |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | TODO |
+
+成功时返回 0。
+
+## worldgen_section_read_at
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 252 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `chunk_x` | `i32` | TODO |
+| `section_y` | `i32` | TODO |
+| `chunk_z` | `i32` | TODO |
+
+结果： [`layout:ChunkSection`](types.md#chunksection). TODO
+
+## worldgen_schedule_tick
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `target` | [`handle:registry_entry`](README.md#handles) | TODO |
+| `priority` | `i32` | TODO |
+
+成功时返回 0。
+
+## worldgen_place_feature
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 254 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `seed` | `i64` | TODO |
+
+成功时返回 0。
+
+## worldgen_place_template
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 255 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | TODO |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | TODO |
+| `integrity` | `f32` | TODO |
+| `seed` | `i64` | TODO |
+| `entities` | `bool` | TODO |
+
+成功时返回 0。
+
+## worldgen_place_vanilla
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `parts` | [`enum:VanillaPart`](types.md#vanillapart) | TODO |
+
+成功时返回 0。
+
+## worldgen_start_structure
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `structure` | [`handle:registry_entry`](README.md#handles) | TODO |
+| `any_biome` | `bool` | TODO |
+
+成功时返回 0。
+
+## worldgen_biome_at
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 258 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+
+结果： `u32`. TODO
+
+## worldgen_climate
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 259 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+
+结果： [`layout:ClimatePoint`](types.md#climatepoint). TODO
+
+## worldgen_height_at
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 260 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `x` | `i32` | TODO |
+| `z` | `i32` | TODO |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | TODO |
+
+结果： `i32`. TODO
+
+## worldgen_column_read
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 261 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `x` | `i32` | TODO |
+| `z` | `i32` | TODO |
+
+结果： `bytes`. TODO
+
+## worldgen_sea_level
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 262 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
+```
+
+结果： `i32`. TODO
+
+## worldgen_data_write
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 263 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `key` | `str` | TODO |
+| `value` | `bytes` | TODO |
+
+成功时返回 0。
+
+## worldgen_data_read
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 264 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `chunk_x` | `i32` | TODO |
+| `chunk_z` | `i32` | TODO |
+| `key` | `str` | TODO |
+
+结果： `bytes`. TODO
+
+## worldgen_cache_get
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `key` | `bytes` | TODO |
+
+结果： `bytes`. TODO
+
+## worldgen_cache_put
+
+TODO
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.8 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `key` | `bytes` | TODO |
+| `value` | `bytes` | TODO |
+
+成功时返回 0。

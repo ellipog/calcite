@@ -474,6 +474,17 @@ Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte 
 | `surface_and_carvers` | 3 | Bruker de sammenslåtte overflatereglene og graver ut huler og raviner. Verdien 4 er ikke et eget trinn. |
 | `features` | 5 | Plasserer features og strukturdeler. |
 | `initial_mobs` | 6 | Spawner de første mobene i chunken. Et lag kan beholde eller stanse vanillas spawning og legge til entiteter, men kan verken lese eller endre mobene fra vanilla. |
+| `carvers` | 11 | TODO |
+
+### VanillaPart
+
+TODO Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `structures` | 1 | TODO |
+| `features` | 2 | TODO |
+| `carvers` | 4 | TODO |
 
 ### PathType
 
@@ -662,6 +673,19 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 | `biomes` | `u32[64]` | 16384 | Kjøretids-ID-er for biomer per celle på 4 × 4 × 4, på indeks `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Antall tilstander som ikke er luft. Ved skriving teller hosten på nytt. |
 | `reserved` | `u32` | 16644 | Null. |
+
+### ClimatePoint
+
+TODO 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | TODO |
+| `humidity` | `f64` | 8 | TODO |
+| `continentalness` | `f64` | 16 | TODO |
+| `erosion` | `f64` | 24 | TODO |
+| `depth` | `f64` | 32 | TODO |
+| `weirdness` | `f64` | 40 | TODO |
 
 ### StageInfo
 

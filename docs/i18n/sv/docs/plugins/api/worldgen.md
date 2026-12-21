@@ -241,3 +241,341 @@ int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, s
 | `config` | `bytes` | Generatorns inställningar för det här målet i valfritt format, upp till 65536 byte. Får vara tomt. |
 
 Resultat: [`handle:provider`](README.md#handles). Anspråket.
+
+## worldgen_config
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 249 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. TODO
+
+## worldgen_block_get
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 250 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+
+Resultat: `u32`. TODO
+
+## worldgen_block_set
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 251 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `state` | `u32` | TODO |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | TODO |
+
+Returnerar 0 vid framgång.
+
+## worldgen_section_read_at
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 252 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `chunk_x` | `i32` | TODO |
+| `section_y` | `i32` | TODO |
+| `chunk_z` | `i32` | TODO |
+
+Resultat: [`layout:ChunkSection`](types.md#chunksection). TODO
+
+## worldgen_schedule_tick
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `target` | [`handle:registry_entry`](README.md#handles) | TODO |
+| `priority` | `i32` | TODO |
+
+Returnerar 0 vid framgång.
+
+## worldgen_place_feature
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 254 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `seed` | `i64` | TODO |
+
+Returnerar 0 vid framgång.
+
+## worldgen_place_template
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 255 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | TODO |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | TODO |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | TODO |
+| `integrity` | `f32` | TODO |
+| `seed` | `i64` | TODO |
+| `entities` | `bool` | TODO |
+
+Returnerar 0 vid framgång.
+
+## worldgen_place_vanilla
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `parts` | [`enum:VanillaPart`](types.md#vanillapart) | TODO |
+
+Returnerar 0 vid framgång.
+
+## worldgen_start_structure
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `structure` | [`handle:registry_entry`](README.md#handles) | TODO |
+| `any_biome` | `bool` | TODO |
+
+Returnerar 0 vid framgång.
+
+## worldgen_biome_at
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 258 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+
+Resultat: `u32`. TODO
+
+## worldgen_climate
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 259 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | TODO |
+
+Resultat: [`layout:ClimatePoint`](types.md#climatepoint). TODO
+
+## worldgen_height_at
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 260 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `x` | `i32` | TODO |
+| `z` | `i32` | TODO |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | TODO |
+
+Resultat: `i32`. TODO
+
+## worldgen_column_read
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 261 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `x` | `i32` | TODO |
+| `z` | `i32` | TODO |
+
+Resultat: `bytes`. TODO
+
+## worldgen_sea_level
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 262 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
+```
+
+Resultat: `i32`. TODO
+
+## worldgen_data_write
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 263 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `key` | `str` | TODO |
+| `value` | `bytes` | TODO |
+
+Returnerar 0 vid framgång.
+
+## worldgen_data_read
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 264 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `chunk_x` | `i32` | TODO |
+| `chunk_z` | `i32` | TODO |
+| `key` | `str` | TODO |
+
+Resultat: `bytes`. TODO
+
+## worldgen_cache_get
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `key` | `bytes` | TODO |
+
+Resultat: `bytes`. TODO
+
+## worldgen_cache_put
+
+TODO
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.8 | worldgen | ingen | `worldgen` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `key` | `bytes` | TODO |
+| `value` | `bytes` | TODO |
+
+Returnerar 0 vid framgång.

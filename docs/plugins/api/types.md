@@ -471,9 +471,20 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `structure_starts` | 0 | Places structure starts. |
 | `biomes` | 1 | Fills the biome buffers. |
 | `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface_and_carvers` | 3 | Applies the fused surface rules and carves caves and canyons. Value 4 is not a separate stage. |
+| `surface_and_carvers` | 3 | Applies the surface rules and carves caves and canyons. Where `carvers` is claimed, it carves nothing. Values 4 and 7 to 10 are not stages. |
 | `features` | 5 | Places features and structure pieces. |
 | `initial_mobs` | 6 | Spawns the chunk's first mobs. A wrapper can keep or suppress vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs. |
+| `carvers` | 11 | Carves caves and canyons. It only runs apart from `surface_and_carvers` where it's claimed. |
+
+### VanillaPart
+
+What a worldgen stage can have vanilla place around its own work. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `structures` | 1 | The pieces of the structures that reach the chunk. |
+| `features` | 2 | The features of the chunk's biomes. |
+| `carvers` | 4 | Caves and canyons, in `surface_and_carvers` only. |
 
 ### PathType
 
@@ -662,6 +673,19 @@ A 16x16x16 chunk section in bulk: runtime block-state IDs and biome indexes, as 
 | `biomes` | `u32[64]` | 16384 | Biome runtime IDs per 4x4x4 cell, at index `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | How many states aren't air. The host recounts it on write. |
 | `reserved` | `u32` | 16644 | Zero. |
+
+### ClimatePoint
+
+The values vanilla picks a biome by. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperature. |
+| `humidity` | `f64` | 8 | Humidity. |
+| `continentalness` | `f64` | 16 | Continentalness, lower at sea and higher inland. |
+| `erosion` | `f64` | 24 | Erosion, higher where the land is flatter. |
+| `depth` | `f64` | 32 | Depth below the surface. |
+| `weirdness` | `f64` | 40 | Weirdness, which picks biome variants. |
 
 ### StageInfo
 
