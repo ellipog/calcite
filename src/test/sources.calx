@@ -11,7 +11,7 @@
 /// go with one in it.
 module test.sources
 
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag, read_unnamed}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
@@ -850,6 +850,198 @@ fn arrow_buttons() {
     println("ok arrow_buttons")
 }
 
+// Mid-flight readback and deferred `Whole` chunk snapshot parity while a vibration is parked in
+// `vib_wheel`: `block_entity_tag` and `plugin_chunk_nbt` (with `shared_block_entities` populated by
+// `mob_terrain`) both report exact vanilla `event_delay` on every travel tick and exact
+// `last_vibration_frequency` + cleared `event` upon arrival.
+fn vib_wheel_midflight_and_snapshot() {
+    let f = facts()
+    var level = sculk_level(f, vibrations())
+    set(mut level, 4, -60, 34, named(f, "sculk_sensor"), "the sensor wasn't set")
+    run(mut level, 1)
+    let chunk = ChunkPos { x: 0, z: 2 }
+    // Populate `shared_block_entities[k]` so `saved_snapshot` uses the deferred `be_base` +
+    // `VibrationPatch` path.
+    _ = level.mob_terrain(none)
+    // Post 6 blocks away -> travel starts at 6, parking ticks 5..2 in `vib_wheel`.
+    post_or_panic(f, mut level, "minecraft:block_place", 4.5, -59.5, 40.5)
+    for expected_delay in [5, 4, 3, 2, 1] {
+        run(mut level, 1)
+        let Tag.Compound(be) = level.block_entity_tag(4, -60, 34) ?? Tag.End else panic("sensor tag missing at delay {expected_delay}")
+        let Tag.Compound(listener) = be.find("listener") else panic("listener missing at delay {expected_delay}")
+        let Tag.Int(delay) = listener.find("event_delay") else panic("event_delay missing at delay {expected_delay}")
+        if delay != expected_delay {
+            panic("live event_delay expected {expected_delay}, got {delay}")
+        }
+        let bytes = level.plugin_chunk_nbt(chunk) else panic("plugin_chunk_nbt returned none at delay {expected_delay}")
+        var at: usize = 0
+        var acc = Accounter.unlimited()
+        let root = match read_unnamed(bytes, mut at, mut acc) {
+            ok(t) => t,
+            err(e) => panic("decoding snapshot at delay {expected_delay}: {e.message}"),
+        }
+        let Tag.Compound(rc) = root else panic("chunk root not compound")
+        let Tag.List(bes) = rc.find("block_entities") else panic("snapshot missing block_entities")
+        var found_delay = -1
+        for item in bes {
+            if let Tag.Compound(c) = item {
+                if c.contains("x") and c["x"] == Tag.Int(4) and c.contains("y") and c["y"] == Tag.Int(-60) and c.contains("z") and c["z"] == Tag.Int(34) {
+                    if let Tag.Compound(sl) = c.find("listener") {
+                        if let Tag.Int(sd) = sl.find("event_delay") {
+                            found_delay = sd
+                        }
+                    }
+                }
+            }
+        }
+        if found_delay != expected_delay {
+            panic("snapshot event_delay expected {expected_delay}, got {found_delay}")
+        }
+    }
+    // Final tick: vibration arrives, sensor activates, `event_delay` is 0, frequency is 13 (`block_place`).
+    run(mut level, 1)
+    check(f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("active")), "sensor didn't activate on arrival")
+    let bytes = level.plugin_chunk_nbt(chunk) else panic("plugin_chunk_nbt returned none after arrival")
+    var at: usize = 0
+    var acc = Accounter.unlimited()
+    let root = match read_unnamed(bytes, mut at, mut acc) {
+        ok(t) => t,
+        err(e) => panic("decoding snapshot after arrival: {e.message}"),
+    }
+    let Tag.Compound(rc) = root else panic("chunk root not compound after arrival")
+    let Tag.List(bes) = rc.find("block_entities") else panic("snapshot missing block_entities after arrival")
+    var found_freq = -1
+    var has_event = true
+    for item in bes {
+        if let Tag.Compound(c) = item {
+            if c.contains("x") and c["x"] == Tag.Int(4) and c.contains("y") and c["y"] == Tag.Int(-60) and c.contains("z") and c["z"] == Tag.Int(34) {
+                if let Tag.Int(fr) = c.find("last_vibration_frequency") {
+                    found_freq = fr
+                }
+                if let Tag.Compound(sl) = c.find("listener") {
+                    has_event = sl.contains("event")
+                }
+            }
+        }
+    }
+    if found_freq != 13 {
+        panic("snapshot last_vibration_frequency expected 13, got {found_freq}")
+    }
+    check(not has_event, "snapshot still had in-flight event after arrival")
+    quiet(mut level, "vib_wheel midflight and snapshot")
+    println("ok vib_wheel_midflight_and_snapshot")
+}
+
+// Section occluder cache (`occludes_masks`) stays exact when the section promotes to
+// `BlockContainer.Full` (>8 distinct block states): placing wool blocks vibrations and removing
+// wool lets them through again.
+fn full_section_occluder_cache() {
+    var blocks = registry(5, "block")
+    let wool_id = blocks.id(full(String("white_wool"))) ?? panic("no white_wool")
+    blocks.tags.push(RegistryTag { name: full(String("occludes_vibration_signals")), values: [wool_id] })
+    let f = match Facts.new(blocks, registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(v) => v,
+        err(e) => panic("the block facts with wool tag: {e}"),
+    }
+    var level = sculk_level(f, vibrations())
+    // Place 10 distinct non-occluding block states in section (0, -4, 2) to force `BlockContainer.Full`.
+    let fillers: List<str> = ["stone", "granite", "diorite", "andesite", "cobblestone", "oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks"]
+    for (idx, name) in fillers.enumerate() {
+        set(mut level, i32.wrap(idx), -60, 32, named(f, name), "filler wasn't set")
+    }
+    set(mut level, 4, -60, 34, named(f, "sculk_sensor"), "the sensor wasn't set")
+    run(mut level, 1)
+    // Open line -> sensor hears event.
+    post_or_panic(f, mut level, "minecraft:step", 4.5, -59.5, 38.5)
+    run(mut level, 6)
+    check(f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("active")), "sensor missed unoccluded step in Full section")
+    run(mut level, 45)
+    check(f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("inactive")), "sensor didn't cool down")
+    // Place white wool wall between (4,-60,38) and (4,-60,34) -> must invalidate `occludes_masks` and block.
+    set(mut level, 4, -60, 36, named(f, "white_wool"), "wool wasn't set")
+    post_or_panic(f, mut level, "minecraft:step", 4.5, -59.5, 38.5)
+    run(mut level, 6)
+    check(f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("inactive")), "sensor heard step through wool in Full section")
+    // Remove wool -> must invalidate `occludes_masks` and allow vibration again.
+    set(mut level, 4, -60, 36, AIR_STATE, "wool wasn't cleared")
+    post_or_panic(f, mut level, "minecraft:step", 4.5, -59.5, 38.5)
+    run(mut level, 6)
+    check(f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("active")), "sensor missed step after wool removed in Full section")
+    quiet(mut level, "full section occluder cache")
+    println("ok full_section_occluder_cache")
+}
+
+// A sneaking player stepping on wool (`#dampens_vibrations`) near a sculk sensor must still
+// trigger `AVOID_VIBRATION` ("Sneak 100") as in vanilla `VibrationSystem.User.isValidVibration`,
+// while a non-sneaking step on wool is dampened without triggering `avoided` or the sensor.
+fn avoid_vibration_on_wool() {
+    var blocks = registry(5, "block")
+    let wool_id = blocks.id(full(String("white_wool"))) ?? panic("no white_wool")
+    blocks.tags.push(RegistryTag { name: full(String("dampens_vibrations")), values: [wool_id] })
+    let f = match Facts.new(blocks, registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(v) => v,
+        err(e) => panic("the block facts with dampens_vibrations: {e}"),
+    }
+    var level = sculk_level(f, vibrations())
+    set(mut level, 4, -60, 34, named(f, "sculk_sensor"), "the sensor wasn't set")
+    run(mut level, 1)
+    let wool = named(f, "white_wool")
+    let sneaking = EventSource { id: 77, player: true, careful: true }
+    match post(f, mut level, String("minecraft:step"), 4.5, -59.5, 36.5, sneaking, some(wool)) {
+        ok => {},
+        err(t) => panic("posting sneaking step on wool: {t.message}"),
+    }
+    check(level.avoided.len() == 1 and level.avoided[0] == 77, "sneaking on wool didn't trigger AVOID_VIBRATION")
+    run(mut level, 4)
+    check(f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("inactive")), "sensor heard sneaking step on wool")
+    level.avoided.clear()
+    let walking = EventSource { id: 78, player: true, careful: false }
+    match post(f, mut level, String("minecraft:step"), 4.5, -59.5, 36.5, walking, some(wool)) {
+        ok => {},
+        err(t) => panic("posting walking step on wool: {t.message}"),
+    }
+    check(level.avoided.is_empty(), "non-sneaking step on wool triggered AVOID_VIBRATION")
+    run(mut level, 4)
+    check(f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("inactive")), "sensor heard walking step on wool")
+    quiet(mut level, "avoid vibration on wool")
+    println("ok avoid_vibration_on_wool")
+}
+
+// Jumping `game_time` while a vibration is parked in `vib_wheel` (as happens when a dimension is
+// idle past `EMPTY_TICKS` and skips `tick_block_entities`) must keep `event_delay` paused and
+// resume cleanly without dropping or sticking the vibration.
+fn vib_wheel_idle_dimension_pause() {
+    let f = facts()
+    var level = sculk_level(f, vibrations())
+    set(mut level, 4, -60, 34, named(f, "sculk_sensor"), "the sensor wasn't set")
+    run(mut level, 1)
+    post_or_panic(f, mut level, "minecraft:block_place", 4.5, -59.5, 40.5)
+    // Launch and park with `event_delay == 5`.
+    run(mut level, 1)
+    // Simulate 12 idle-dimension ticks where `game_time` advances without `tick_block_entities`.
+    level.game_time += 12
+    let Tag.Compound(be_paused) = level.block_entity_tag(4, -60, 34) ?? Tag.End else panic("sensor missing while paused")
+    let Tag.Compound(l_paused) = be_paused.find("listener") else panic("listener missing while paused")
+    let Tag.Int(delay_paused) = l_paused.find("event_delay") else panic("event_delay missing while paused")
+    if delay_paused != 5 {
+        panic("event_delay drifted during idle dimension pause: expected 5, got {delay_paused}")
+    }
+    // Resume normal ticking: remaining 5 ticks must count down 4, 3, 2, 1 and activate on tick 5.
+    for expected in [4, 3, 2, 1] {
+        run(mut level, 1)
+        let Tag.Compound(be) = level.block_entity_tag(4, -60, 34) ?? Tag.End else panic("sensor missing after resume")
+        let Tag.Compound(l) = be.find("listener") else panic("listener missing after resume")
+        let Tag.Int(d) = l.find("event_delay") else panic("event_delay missing after resume")
+        if d != expected {
+            panic("post-pause event_delay expected {expected}, got {d}")
+        }
+    }
+    run(mut level, 1)
+    check(f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("active")), "sensor didn't activate after idle dimension resume")
+    quiet(mut level, "vib_wheel idle dimension pause")
+    println("ok vib_wheel_idle_dimension_pause")
+}
+
 pub fn main() {
     signals()
     button_and_lever()
@@ -866,5 +1058,9 @@ pub fn main() {
     placed_sensor_particle()
     placed_shelf_block_activate()
     arrow_buttons()
+    vib_wheel_midflight_and_snapshot()
+    full_section_occluder_cache()
+    avoid_vibration_on_wool()
+    vib_wheel_idle_dimension_pause()
     println("ok")
 }
