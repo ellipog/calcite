@@ -861,7 +861,7 @@ Resultado: `bool`. Verdadero si está completo y falso si existe pero está inco
 
 ## player_teleport_cost
 
-Encola un teletransporte y cobra los niveles solo si se realiza. Con cero usa `player_teleport`. Si el coste es positivo, cambiar el mundo de destino o carecer de niveles al moverse cancela el viaje sin cobrar. Se pueden modificar las coordenadas dentro del mundo solicitado.
+Encola un teletransporte y cobra los niveles solo si se realiza. Con cero usa `player_teleport`. Si el coste es positivo, cambiar el mundo de destino, un chunk de destino sin cargar o carecer de niveles al moverse cancela el viaje sin cobrar. Se pueden modificar las coordenadas dentro del mundo solicitado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

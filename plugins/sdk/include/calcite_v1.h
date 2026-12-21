@@ -2351,8 +2351,9 @@ CALCITE_V1_IMPORT("player_experience") int32_t calcite_v1_player_experience(uint
  */
 CALCITE_V1_IMPORT("player_advancement_done") int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
 /* Queues a teleport and charges levels only when the move succeeds. Zero uses `player_teleport`.
- * With a positive cost, a change of destination world or insufficient levels at the move cancels
- * the trip without charge. Coordinate edits within the requested world are allowed. (ID 232)
+ * With a positive cost, a change of destination world, an unloaded destination chunk or
+ * insufficient levels at the move cancels the trip without charge. Coordinate edits within the
+ * requested world are allowed. (ID 232)
  */
 CALCITE_V1_IMPORT("player_teleport_cost") int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
 

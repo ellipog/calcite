@@ -861,7 +861,7 @@ Resultat: `bool`. Sann hvis det er fullført, usann hvis det finnes, men er uful
 
 ## player_teleport_cost
 
-Legger en teleportering i kø og trekker nivåer bare når flyttingen lykkes. Null bruker `player_teleport`. Ved positiv pris avbrytes reisen uten trekk hvis målverdenen endres eller spilleren mangler nivåer ved flytting. Koordinater i den angitte verdenen kan endres.
+Legger en teleportering i kø og trekker nivåer bare når flyttingen lykkes. Null bruker `player_teleport`. Ved positiv pris avbrytes reisen uten trekk hvis målverdenen endres, en målchunk ikke er lastet inn, eller spilleren mangler nivåer ved flytting. Koordinater i den angitte verdenen kan endres.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

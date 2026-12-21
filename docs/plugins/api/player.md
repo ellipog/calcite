@@ -861,7 +861,7 @@ Result: `bool`. True if complete, false if known but incomplete.
 
 ## player_teleport_cost
 
-Queues a teleport and charges levels only when the move succeeds. Zero uses `player_teleport`. With a positive cost, a change of destination world or insufficient levels at the move cancels the trip without charge. Coordinate edits within the requested world are allowed.
+Queues a teleport and charges levels only when the move succeeds. Zero uses `player_teleport`. With a positive cost, a change of destination world, an unloaded destination chunk or insufficient levels at the move cancels the trip without charge. Coordinate edits within the requested world are allowed.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
