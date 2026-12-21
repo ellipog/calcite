@@ -11,9 +11,6 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
 
-> [!WARNING]
-> Calcite は開発中です。安定版はまだなく、毎晩作られるナイトリービルドだけがあります。ワールドを開く前に、必ずバックアップを取ってください。
-
 ## できること
 
 - **サバイバル：** モブ、戦闘、レッドストーン、農業、取引、エンチャント、襲撃、ネザー、エンド、ボスが、バニラと同じように動きます。
@@ -27,6 +24,7 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 
 ## 制限
 
+- **安定版はまだありません。** あるのは毎晩作られるナイトリービルドだけです。ワールドを開く前に、必ずバックアップを取ってください。
 - **ワールド全体の tick は、バニラと同じく 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。ワールドの複数のリージョンを並列に処理する機能は開発中で、既定では無効です。
 - **他のサーバー用のプラグインや MOD は動きません。** Bukkit、Spigot、Paper のプラグインも、Fabric、Forge、NeoForge の MOD も使えません。
 - **プラグイン API は未完成です。** 一部のイベントと関数は[まだ動きません](https://calcitemc.com/ja/docs/host-api#status)。最初のリリースまでに追加されるものもあります。
@@ -87,7 +85,7 @@ docker run -d -it --name calcite -p 25565:25565 \
     <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-dark.png">
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-phone-dark.png">
     <source media="(max-width: 699px)" srcset="../../assets/readme/worldgen-phone.png">
-    <img alt="32 スレッドで 1 秒間に生成したチャンク数の棒グラフ。1 つ目のグループはバニラの地形で、数値は下の表にあります。2 つ目は Terralith と Terratonic を入れた場合で、Calcite 1,772、C2ME 849、Paper 399、バニラ 90 です。" src="../../assets/readme/worldgen.png" width="100%">
+    <img alt="32 スレッドで 1 秒間に生成したバニラの地形のチャンク数の棒グラフ。数値は下の表にあります。" src="../../assets/readme/worldgen.png" width="100%">
   </picture>
 </p>
 

@@ -67,16 +67,12 @@ function says(text: string, values: string[], where: string, source: string, ord
 }
 
 test('the measurements every README names are what bench/results and bench/README.md say', () => {
-	const w = worldgen(), [calcite, pumpkin, ...java] = w.vanilla.map((b) => b.version);
-	assert.equal(new Set([...java, ...w.packs.map((b) => b.version)]).size, 1, 'bench/results: the servers other than Calcite and Pumpkin ran more than one Minecraft version, so the READMEs have to name each');
+	const [calcite, pumpkin, ...java] = worldgen().map((b) => b.version);
+	assert.equal(new Set(java).size, 1, 'bench/results: the servers other than Calcite and Pumpkin ran more than one Minecraft version, so the READMEs have to name each');
 	for (const locale of LOCALES) {
 		const path = README[locale], text = plain(read(path));
 		const chart = text.indexOf('assets/readme/worldgen'), table = text.indexOf('<!-- /worldgen -->'), end = text.indexOf('```calx');
 		assert.ok(chart > 0 && table > chart && end > table, `${path}: its benchmarks should come as the chart, the table and then the rest, before the plugin example`);
-
-		// the chart's description has the numbers of the group that isn't in the table
-		const alt = /alt="([^"]+)" src="[^"]*assets\/readme\/worldgen\.png"/.exec(text)?.[1] ?? '';
-		says(alt, chartData(w).packs.map((b) => num(locale, b.rate)), `${path}: the chart's alt text`, 'bench/results/terralith-linux.json and others-linux.json', true);
 
 		// "Calcite ran Minecraft 26.4.1, Pumpkin 26.4 and the others 26.3", in any language
 		const ran = new RegExp(`Calcite\\D{1,24}${literal(calcite)}\\D{1,6}Pumpkin\\D{1,12}${literal(pumpkin)}\\D{1,24}${literal(java[0])}(?!\\d|\\.\\d)`);

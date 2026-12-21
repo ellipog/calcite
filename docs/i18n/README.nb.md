@@ -11,9 +11,6 @@ Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Norsk · [Svenska](README.sv.md)
 
-> [!WARNING]
-> Calcite er under utvikling og har ingen stabil utgivelse ennå, bare nightly-versjoner. Ta sikkerhetskopi av verdenen før du åpner den med en av dem.
-
 ## Dette virker
 
 - **Survival:** mobs, kamp, redstone, jordbruk, handel, enchanting, raids, Nether, Enden og bossene, som i vanilla.
@@ -27,6 +24,7 @@ Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i
 
 ## Begrensninger
 
+- **Det finnes ingen stabil utgivelse ennå**, bare nightly-versjoner. Ta sikkerhetskopi av verdenen før du åpner den med en av dem.
 - **Én tråd kjører ticken for hele verdenen**, som i vanilla. Generering, lysberegning, lasting og lagring av chunker, og koding og komprimering av pakker, skjer på andre tråder. Vi jobber med å kjøre flere regioner av verdenen samtidig, men det er slått av som standard.
 - **Plugins og mods for andre servere virker ikke på Calcite.** Det gjelder blant annet plugins for Bukkit, Spigot og Paper, og mods for Fabric, Forge og NeoForge.
 - **Plugin-API-et er ikke ferdig.** Noen få av hendelsene og funksjonene [virker ikke ennå](https://calcitemc.com/nb/docs/host-api#status), og det kan komme flere til før den første utgivelsen.
@@ -87,7 +85,7 @@ På [nedlastingssiden](https://calcitemc.com/nb/download) finner du alle versjon
     <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-dark.png">
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-phone-dark.png">
     <source media="(max-width: 699px)" srcset="../../assets/readme/worldgen-phone.png">
-    <img alt="Stolpediagram over chunker generert i sekundet på 32 tråder. Den første gruppen, terrenget i vanilla, står i tabellen under. Den andre er med Terralith og Terratonic: Calcite 1 772, C2ME 849, Paper 399, vanilla 90." src="../../assets/readme/worldgen.png" width="100%">
+    <img alt="Stolpediagram over chunker med vanilla-terreng generert i sekundet på 32 tråder. Tallene står i tabellen under." src="../../assets/readme/worldgen.png" width="100%">
   </picture>
 </p>
 

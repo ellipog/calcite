@@ -11,9 +11,6 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · Svenska
 
-> [!WARNING]
-> Calcite är under utveckling och har ingen stabil utgåva än, bara nightly-versioner. Säkerhetskopiera världen innan du öppnar den med en av dem.
-
 ## Det här fungerar
 
 - **Överlevnad:** mobbar, strid, redstone, odling, handel, förtrollning, räder, Nether, End och bossarna, som i vanilla.
@@ -27,6 +24,7 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 
 ## Begränsningar
 
+- **Det finns ingen stabil utgåva än**, bara nightly-versioner. Säkerhetskopiera världen innan du öppnar den med en av dem.
 - **En enda tråd kör hela världens tick**, som i vanilla. Chunkar genereras, ljussätts, laddas och sparas på andra trådar, och paket kodas och komprimeras också där. Att köra flera regioner av världen parallellt är under utveckling och är avstängt som standard.
 - **Pluginer och moddar för andra servrar fungerar inte på Calcite.** Det gäller bland annat pluginer för Bukkit, Spigot och Paper, och moddar för Fabric, Forge och NeoForge.
 - **Plugin-API:t är inte färdigt.** Några av dess händelser och funktioner [fungerar inte än](https://calcitemc.com/sv/docs/host-api#status), och fler kan tillkomma före den första utgåvan.
@@ -87,7 +85,7 @@ En gång i timmen talar servern om för calcitemc.com att den körs, med [ett sl
     <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-dark.png">
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-phone-dark.png">
     <source media="(max-width: 699px)" srcset="../../assets/readme/worldgen-phone.png">
-    <img alt="Stapeldiagram över chunkar genererade per sekund på 32 trådar. Den första gruppen, vanillas terräng, finns i tabellen nedanför. Den andra är med Terralith och Terratonic: Calcite 1 772, C2ME 849, Paper 399, vanilla 90." src="../../assets/readme/worldgen.png" width="100%">
+    <img alt="Stapeldiagram över chunkar med vanillas terräng genererade per sekund på 32 trådar. Siffrorna finns i tabellen nedanför." src="../../assets/readme/worldgen.png" width="100%">
   </picture>
 </p>
 

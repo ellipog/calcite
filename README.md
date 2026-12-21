@@ -11,9 +11,6 @@ Calcite is a server for Minecraft: Java Edition 26.4.1, written from scratch in 
 
 English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/README.ja.md) · [Español](docs/i18n/README.es.md) · [Português](docs/i18n/README.pt-BR.md) · [Norsk](docs/i18n/README.nb.md) · [Svenska](docs/i18n/README.sv.md)
 
-> [!WARNING]
-> Calcite is in development and has no stable release yet, only nightly builds. Back up a world before you open it with one.
-
 ## What works
 
 - **Survival:** mobs, combat, redstone, farming, trading, enchanting, raids, the Nether, the End and the bosses, as in vanilla.
@@ -27,6 +24,7 @@ English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/RE
 
 ## Limits
 
+- **There's no stable release yet**, only nightly builds. Back up a world before you open it with one.
 - **One thread ticks the whole world**, as in vanilla. Generating, lighting, loading and saving chunks, and encoding and compressing packets, happen on other threads. Ticking regions of the world in parallel is being built, and is off by default.
 - **Plugins and mods for other servers don't run on Calcite.** That includes Bukkit, Spigot and Paper plugins, and Fabric, Forge and NeoForge mods.
 - **The plugin API isn't finished.** A few of its events and functions [don't work yet](plugins/api/HOST_API.md#status), and more can be added before the first release.
@@ -87,7 +85,7 @@ Once an hour the server tells calcitemc.com that it's running, with [a random ID
     <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="assets/readme/worldgen-dark.png">
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/worldgen-phone-dark.png">
     <source media="(max-width: 699px)" srcset="assets/readme/worldgen-phone.png">
-    <img alt="Bar chart of chunks generated per second on 32 threads. The first group, vanilla's terrain, is in the table below. The second is with Terralith and Terratonic: Calcite 1,772, C2ME 849, Paper 399, vanilla 90." src="assets/readme/worldgen.png" width="100%">
+    <img alt="Bar chart of the chunks of vanilla's terrain generated per second on 32 threads. The table below has the numbers." src="assets/readme/worldgen.png" width="100%">
   </picture>
 </p>
 

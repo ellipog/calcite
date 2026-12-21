@@ -11,9 +11,6 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · Español · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
 
-> [!WARNING]
-> Calcite está en desarrollo y todavía no tiene una versión estable, solo compilaciones nightly. Haz una copia de seguridad del mundo antes de abrirlo con una de ellas.
-
 ## Qué funciona
 
 - **Supervivencia:** criaturas, combate, redstone, cultivos, comercio, encantamientos, invasiones, el Nether, el End y los jefes, como en vanilla.
@@ -27,6 +24,7 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 
 ## Límites
 
+- **Todavía no hay una versión estable**, solo compilaciones nightly. Haz una copia de seguridad del mundo antes de abrirlo con una de ellas.
 - **Un solo hilo ejecuta el tick de todo el mundo**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Ejecutar en paralelo varias regiones del mundo está en desarrollo y viene desactivado.
 - **Los plugins y mods de otros servidores no funcionan en Calcite.** Eso incluye los plugins de Bukkit, Spigot y Paper, y los mods de Fabric, Forge y NeoForge.
 - **La API de plugins no está terminada.** Algunos de sus eventos y funciones [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status), y pueden añadirse más antes de la primera versión.
@@ -87,7 +85,7 @@ Una vez por hora, el servidor avisa a calcitemc.com de que está en marcha, con 
     <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-dark.png">
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-phone-dark.png">
     <source media="(max-width: 699px)" srcset="../../assets/readme/worldgen-phone.png">
-    <img alt="Gráfico de barras de los chunks generados por segundo con 32 hilos. El primer grupo, el terreno de vanilla, está en la tabla de abajo. El segundo es con Terralith y Terratonic: Calcite 1772, C2ME 849, Paper 399, vanilla 90." src="../../assets/readme/worldgen.png" width="100%">
+    <img alt="Gráfico de barras de los chunks del terreno de vanilla generados por segundo con 32 hilos. Los números están en la tabla de abajo." src="../../assets/readme/worldgen.png" width="100%">
   </picture>
 </p>
 

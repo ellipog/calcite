@@ -11,9 +11,6 @@ Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https
 
 [English](../../README.md) · 简体中文 · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
 
-> [!WARNING]
-> Calcite 仍在开发中，目前还没有稳定版，只有每晚构建的版本。用它打开世界之前，请先备份。
-
 ## 已支持的功能
 
 - **生存：** 生物、战斗、红石、种植、交易、附魔、袭击、下界、末地和 Boss，都与原版一样。
@@ -27,6 +24,7 @@ Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https
 
 ## 限制
 
+- **目前还没有稳定版**，只有每晚构建的版本。用它打开世界之前，请先备份。
 - **整个世界的 tick 由一个线程执行**，与原版相同。区块的生成、光照计算、加载和保存，以及数据包的编码和压缩，都在其他线程上进行。并行执行世界中多个区域的功能仍在开发中，默认关闭。
 - **为其他服务端编写的插件和模组无法在 Calcite 上运行。** 这包括 Bukkit、Spigot 和 Paper 插件，以及 Fabric、Forge 和 NeoForge 模组。
 - **插件 API 尚未完成。** 有少数事件和函数[还不能使用](https://calcitemc.com/zh/docs/host-api#status)，首个正式版发布前还可能增加新的内容。
@@ -87,7 +85,7 @@ docker run -d -it --name calcite -p 25565:25565 \
     <source media="(min-width: 700px) and (prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-dark.png">
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/worldgen-phone-dark.png">
     <source media="(max-width: 699px)" srcset="../../assets/readme/worldgen-phone.png">
-    <img alt="32 线程下每秒生成区块数的条形图。第一组是原版地形，数据见下表。第二组使用 Terralith 和 Terratonic：Calcite 1,772，C2ME 849，Paper 399，原版 90。" src="../../assets/readme/worldgen.png" width="100%">
+    <img alt="32 线程下每秒生成的原版地形区块数的条形图。数据见下表。" src="../../assets/readme/worldgen.png" width="100%">
   </picture>
 </p>
 
