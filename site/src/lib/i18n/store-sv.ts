@@ -83,7 +83,8 @@ export const STORE_SV: StoreDict = {
 		copied: 'kopierat',
 		copyFailed: 'kunde inte kopiera',
 		copyNamed: 'Kopiera kommandot {cmd}',
-		preview: 'Bara förhandsvisning. Du kan inte installera eller uppdatera ännu.',
+		older: 'Okänt kommando? Kör /update först.',
+		guide: 'Installera pluginer',
 		trust: 'Förtroende',
 		means: {
 			'WASM Sandboxed': 'Körs i en sandlåda med begränsat minne och bara de behörigheter den deklarerar, utom dem du nekar.',

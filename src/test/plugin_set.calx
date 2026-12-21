@@ -4,16 +4,16 @@
 /// ever overwriting what it set aside.
 module test.plugin_set
 
-import plugin.bundle.{read_bundle}
+import plugin.bundle.{native_ext, read_bundle}
 import plugin.capabilities.{Budgets, Policy}
 import plugin.manifest.{Manifest}
 import server.plugin_set.{
-    InstallProblem, PluginPaths, RECORD, RESTORE_PENDING, Release, Restored, RestoreProblem, SetProblem,
-    check_snapshot, install, mark_restore, probe_of, restore_at_boot, restore_pending, rollback_point, snapshot, unmark_restore,
+    InstallProblem, PluginPaths, RECORD, RESTORE_PENDING, Release, RemoveProblem, Restored, RestoreProblem, SetProblem,
+    ROLLBACK_POINT, check_snapshot, install, mark_restore, note_build, note_newer_build, probe_of, remove, restore_at_boot, restore_pending, rollback_plugins_only, rollback_point, snapshot, unmark_restore, update_rollback_point,
 }
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{Kind, copy_dir_all, exists, is_file, kind, list, make_dir_all, make_link, read, remove_dir_all, remove_file, rename, temp_dir, write, write_text}
+import std.fs.{Kind, copy_dir_all, exists, is_file, kind, list, make_dir_all, make_link, metadata, read, remove_dir_all, remove_file, rename, set_mode, set_modified, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.path.{join}
 import std.time.{Timestamp}
@@ -405,6 +405,201 @@ fn install_faults() {
     remove_dir_all(f.root)!
 }
 
+fn remove_name(e: RemoveProblem) -> String {
+    return String(match e {
+        RemoveProblem.BadId(_, _) => "bad id",
+        RemoveProblem.NotThere => "not there",
+        RemoveProblem.Several(_) => "several",
+        RemoveProblem.ByHand(_) => "by hand",
+        RemoveProblem.Set(s) => match s {
+            SetProblem.Injected(_) => "injected",
+            _ => "set",
+        },
+        RemoveProblem.Stuck(_, _) => "stuck",
+    })
+}
+
+// `fixture`, with alpha's own folder in `plugins/`, as its config and files are.
+fn owned() -> Fixture {
+    let f = fixture()
+    make_dir_all(join(f.paths.plugins.copy(), "alpha/files"))!
+    write_text(join(f.paths.plugins.copy(), "alpha/config.toml"), "speed = 2\n")!
+    write_text(join(f.paths.plugins.copy(), "alpha/files/map.txt"), "a map")!
+    return f
+}
+
+// `remove` refuses what isn't a bundle of the plugin's own, or a name that could lead elsewhere,
+// before it changes or backs up anything, and never goes through a link.
+fn removal_refusals() {
+    let f = owned()
+    let p = f.paths.plugins.copy()
+    let outside = join(f.root.copy(), "outside")
+    make_dir_all(outside.copy())!
+    write_text(join(outside.copy(), "keep.txt"), "not the server's")!
+    write(join(outside.copy(), "linked.calcite"), bundle("linked", "1.0.0", "linked one"))!
+    write(join(p.copy(), "twin-1.calcite"), bundle("twin", "1.0.0", "twin one"))!
+    write(join(p.copy(), "twin-2.calcite"), bundle("twin", "2.0.0", "twin two"))!
+    // The loader names a library without a plugin.toml after its file. A folder with one is a
+    // plugin's source under whatever name, not files a plugin keeps.
+    write(join(p.copy(), "loose.{native_ext()}"), [1u8])!
+    make_dir_all(join(p.copy(), "workshop"))!
+    write_text(join(p.copy(), "workshop/plugin.toml"), "id = 'bench'\nversion = '1.0.0'\napi_version = '1.0'\n")!
+    write(join(p.copy(), "decoy.calcite"), bundle("hidden", "1.0.0", "hidden one"))!
+    let kept = tree(outside.copy())
+    var cases: List<(str, bool, str)> = [
+        ("", true, "bad id"), ("..", true, "bad id"), ("../outside", true, "bad id"), ("alpha/../beta", true, "bad id"), ("Alpha", true, "bad id"),
+        ("nope", false, "not there"), ("nope", true, "not there"), ("gamma", false, "by hand"), ("gamma", true, "by hand"), ("twin", false, "several"),
+        ("loose", false, "by hand"), ("workshop", true, "by hand"), ("decoy", true, "not there"),
+    ]
+    if os() != "windows" {
+        make_link(join(outside.copy(), "linked.calcite"), join(p.copy(), "linked.calcite"))!
+        make_link(outside.copy(), join(f.paths.data.copy(), "beta-old"))!
+        make_link(outside.copy(), join(f.paths.data.copy(), "delta"))!
+        cases.push(("linked", false, "by hand"))
+        cases.push(("delta", true, "by hand"))
+    }
+    let before = state(f.paths.copy())
+    for (id, data, want) in cases {
+        match remove(f.paths.copy(), f.backups.copy(), String(id), data) {
+            ok(_) => panic("{id}: removed"),
+            err(e) => same(remove_name(e), String(want), "{id}"),
+        }
+        same(state(f.paths.copy()), before.copy(), "{id}: changed the plugins")
+        check(not exists(f.backups.copy()), "{id}: made a backup")
+    }
+    same(tree(outside), kept, "what a link names was changed")
+    remove_dir_all(f.root)!
+}
+
+// The plugin goes and its data stays, or goes too; either way the backup has all of it, and a
+// rollback puts it back as it was.
+fn removals() {
+    for data in [false, true] {
+        let f = owned()
+        let before = state(f.paths.copy())
+        let done = remove(f.paths.copy(), f.backups.copy(), String("alpha"), data)!
+        check(done.plugin and done.data == data and done.left == none, "what went, with data {data}")
+        check(not is_file(join(f.paths.plugins.copy(), "alpha-1.calcite")), "alpha is still there")
+        check(exists(join(f.paths.data.copy(), "alpha")) != data and exists(join(f.paths.plugins.copy(), "alpha")) != data, "alpha's data, with data {data}")
+        let after = state(f.paths.copy())
+        check(not after.contains(".calcite-removed"), "something is left aside:\n{after}")
+        for other in ["beta.calcite", "gamma/plugin.toml", "capabilities.toml", "beta/empty/"] {
+            check(after.contains(other), "{other} went with alpha")
+        }
+        check_snapshot(done.snapshot.copy())!
+        same(snapshot_state(done.snapshot.copy()), before.copy(), "the backup")
+        same(rollback_point(f.backups.copy()) ?? String(), done.snapshot.copy(), "the rollback point")
+        if not data {
+            // Its data on its own, once the plugin is gone, in a backup of its own.
+            let rest = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
+            check(not rest.plugin and rest.data and rest.snapshot != done.snapshot, "only the data went")
+            same(snapshot_state(rest.snapshot.copy()), after, "the second backup")
+            check(not exists(join(f.paths.data.copy(), "alpha")) and not exists(join(f.paths.plugins.copy(), "alpha")), "the data is still there")
+            remove_dir_all(f.root)!
+            continue
+        }
+        check(mark_restore(f.backups.copy())! == some(done.snapshot.copy()), "marked the rollback")
+        _ = booted(f.paths.copy(), f.backups.copy())
+        same(state(f.paths.copy()), before, "rolled back")
+        remove_dir_all(f.root)!
+    }
+}
+
+// A failure at any step leaves the plugin, its data and the rollback point as they were.
+fn removal_faults() {
+    let f = owned()
+    let first = remove(f.paths.copy(), f.backups.copy(), String("beta"), false)!
+    let before = state(f.paths.copy())
+    for fault in ["copy", "copy:3", "verify", "commit", "point", "aside", "aside:2", "aside:3"] {
+        match remove(f.paths.copy(), f.backups.copy(), String("alpha"), true, String(fault)) {
+            ok(_) => panic("{fault}: removed"),
+            err(e) => same(remove_name(e), "injected", "{fault}"),
+        }
+        same(state(f.paths.copy()), before.copy(), "{fault}: changed the plugins")
+        same(rollback_point(f.backups.copy()) ?? String(), first.snapshot.copy(), "{fault}: the rollback point")
+    }
+    // What removals killed part way left aside is in their backups, and the next change of any
+    // plugin clears it before its own backup.
+    for installs in [false, true] {
+        make_dir_all(join(f.paths.data.copy(), ".calcite-removed-delta-data.part/nested"))!
+        write_text(join(f.paths.plugins.copy(), ".calcite-removed-delta.part"), "old")!
+        let snap = if installs {
+            install(f.paths.copy(), f.backups.copy(), [release("beta", "2.0.0", bundle("beta", "2.0.0", "beta two"))])!.snapshot
+        } else {
+            remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!.snapshot
+        }
+        check(not state(f.paths.copy()).contains(".calcite-removed"), "an earlier removal's files are left")
+        check(not snapshot_state(snap).contains(".calcite-removed"), "an earlier removal's files are backed up")
+        check(rollback_plugins_only(f.backups.copy()) != installs, "a removal's rollback leaves the program alone")
+    }
+    remove_dir_all(f.root)!
+}
+
+// A leftover that can't be read or deleted stops no later change, not even of the same plugin.
+// Its mode keeps it that way on Linux and macOS, for anyone but root.
+fn stuck_leftover() {
+    if os() == "windows" { return }
+    let f = owned()
+    let stuck = join(f.paths.plugins.copy(), ".calcite-removed-alpha-files.part/locked")
+    make_dir_all(stuck.copy())!
+    write_text(join(stuck.copy(), "map.txt"), "a map")!
+    set_mode(stuck.copy(), 0)!
+    _ = install(f.paths.copy(), f.backups.copy(), [release("beta", "2.0.0", bundle("beta", "2.0.0", "beta two"))])!
+    let done = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
+    check(done.plugin and done.data and done.left == none, "alpha didn't go past a leftover")
+    check(not exists(join(f.paths.plugins.copy(), "alpha")), "alpha's folder is still there")
+    check(not snapshot_state(done.snapshot).contains(".calcite-removed"), "a leftover is backed up")
+    set_mode(stuck, 0o755)!
+    remove_dir_all(f.root)!
+}
+
+// A bundle that can't be read goes by the name an install gave its file.
+fn removes_unreadable() {
+    let f = owned()
+    let file = join(f.paths.plugins.copy(), "broken.calcite")
+    write_text(file.copy(), "not a zip")!
+    let before = state(f.paths.copy())
+    let done = remove(f.paths.copy(), f.backups.copy(), String("broken"), false)!
+    check(done.plugin and not exists(file), "a broken bundle is still there")
+    same(snapshot_state(done.snapshot), before, "the backup of a broken bundle")
+    remove_dir_all(f.root)!
+}
+
+// A build that goes in after a plugin change is the last change, so `/update rollback` leaves the
+// plugins, and `/plugin rollback` still has where to go back to. The next plugin change is the
+// last one again.
+fn builds_since() {
+    let f = owned()
+    note_build(f.backups.copy())!
+    check(not exists(join(f.backups.copy(), String(ROLLBACK_POINT))), "a build made a rollback point")
+    let first = remove(f.paths.copy(), f.backups.copy(), String("beta"), false)!.snapshot
+    check(update_rollback_point(f.backups.copy()) == some(first.copy()), "a plugin change is the last")
+    for _ in 0..2 {
+        note_build(f.backups.copy())!
+        check(update_rollback_point(f.backups.copy()) == none, "a build is the last change")
+        check(rollback_point(f.backups.copy()) == some(first.copy()) and not rollback_plugins_only(f.backups.copy()), "the plugin change's point")
+    }
+    let second = remove(f.paths.copy(), f.backups.copy(), String("alpha"), false)!.snapshot
+    check(update_rollback_point(f.backups.copy()) == some(second), "a plugin change after the build")
+    // A build a Calcite without the mark put in is told by its time, and the program put back
+    // after a plugin change, or from before it, isn't one.
+    let point = join(f.backups.copy(), String(ROLLBACK_POINT))
+    let program = join(f.root.copy(), "calcite")
+    let at = metadata(point.copy())!.modified
+    note_newer_build(f.backups.copy(), program.copy())!
+    write_text(program.copy(), "a build")!
+    for (ms, since) in [(-60000i64, false), (0i64, false), (60000i64, true)] {
+        set_modified(program.copy(), Timestamp { unix_ms: at.unix_ms + ms })!
+        set_modified(point.copy(), at)!
+        note_newer_build(f.backups.copy(), program.copy())!
+        check((update_rollback_point(f.backups.copy()) == none) == since, "a build {ms} ms after a plugin change")
+    }
+    check(mark_restore(f.backups.copy())! != none, "marked past a build")
+    _ = booted(f.paths.copy(), f.backups.copy())
+    check(is_file(join(f.paths.plugins.copy(), "alpha-1.calcite")), "alpha isn't back")
+    remove_dir_all(f.root)!
+}
+
 // A boot stopped while it waited for the folders to be let go, with one of them moved aside:
 // the next boot puts it back first, and the rollback goes in with it counted as there.
 fn probe_left_aside() {
@@ -677,6 +872,12 @@ pub fn main() {
     install_does_not_grant_owner_capabilities()
     installs_and_rolls_back()
     install_faults()
+    removal_refusals()
+    removals()
+    removal_faults()
+    stuck_leftover()
+    removes_unreadable()
+    builds_since()
     boot_faults()
     record_stays()
     waits_on_hot_restart()

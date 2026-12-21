@@ -104,7 +104,7 @@ Pluginkatalogen godtar bara arkiv i den form som `--pack-plugin` skriver. Den ne
 
 ## Installera och kontrollera förtroendet {#install-and-check-trust}
 
-Med servern stoppad, kopiera bara `package.calcite` till `plugins/hello.calcite` i serverkatalogen. Packa inte upp det. Håll lösa bibliotek, källkodskataloger och äldre paket med samma id utanför `plugins/` för att undvika dubbel upptäckt.
+En plugin i butiken installeras med `/plugin install` ([Installera pluginer](../guide/installing-plugins.md)). För att testa ett eget paket, kopiera med servern stoppad bara `package.calcite` till `plugins/hello.calcite` i serverkatalogen. Packa inte upp det. Håll lösa bibliotek, källkodskataloger och äldre paket med samma id utanför `plugins/` för att undvika dubbel upptäckt.
 
 Starta servern. Som standard kör ett paket som inte står i listan `plugin.wasm` om den finns, annars sitt native bibliotek. Med `require-trusted-plugins=true`, lägg till dess manifest-id i `trusted-plugins` för att tillåta det native biblioteket, eller välj dess WASM-bygge med `wasm-plugins`. `trusted-source-plugins` godkänner bara lokala källkodsbyggen med `--safe-only`. Se [calcite.properties](../guide/configuration.md#plugins).
 

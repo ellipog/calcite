@@ -14,7 +14,7 @@ Calcite has passed the gates of Phases 0 to 6 of its [plan](../PLAN.md). Phase 7
 - explore worlds generated as vanilla generates them, in the Overworld, the Nether and the End, with data packs such as Terralith, while the server saves and loads them in vanilla's format;
 - play survival as in vanilla: breaking, placing and using blocks and items, inventories, crafting, smelting, brewing, enchanting and trading; mobs with their AI, breeding and spawning; redstone, fluids and block ticks; combat, effects, loot and advancements; raids, the Ender Dragon and the Wither.
 
-The rig compares each of these with vanilla's own server, packet for packet; the [differences](../../rig/differences/README.md) Calcite keeps on purpose are listed. Vanilla's commands work, `ban`, `whitelist` and `op` among them, with data packs' functions, predicates, item modifiers and recipes, `/reload` and `/datapack`. A feature Calcite doesn't have yet is logged in the console as it's reached, as "… isn't in Calcite yet". Plugins come in Phase 7.
+The rig compares each of these with vanilla's own server, packet for packet; the [differences](../../rig/differences/README.md) Calcite keeps on purpose are listed. Vanilla's commands work, `ban`, `whitelist` and `op` among them, with data packs' functions, predicates, item modifiers and recipes, `/reload` and `/datapack`. A feature Calcite doesn't have yet is logged in the console as it's reached, as "… isn't in Calcite yet". [Plugins](installing-plugins.md) are installed with `/plugin`.
 
 On Linux and macOS, players stay connected while the server restarts into a new build, and through a crash, which loses at most about a quarter second of play: see [Restarts, crashes and hosting](../hosting.md).
 
@@ -27,7 +27,8 @@ On Linux and macOS, players stay connected while the server restarts into a new 
 5. [Pregenerating chunks](../pregen.md)
 6. [Behind a proxy](proxies.md)
 7. [The console](console.md)
-8. [Recording and replay](recording.md)
-9. [Worlds and vanilla](vanilla.md)
-10. [Profiling](profiling.md)
-11. [Your first native Calx plugin](../plugins/first-plugin.md)
+8. [Installing plugins](installing-plugins.md)
+9. [Recording and replay](recording.md)
+10. [Worlds and vanilla](vanilla.md)
+11. [Profiling](profiling.md)
+12. [Your first native Calx plugin](../plugins/first-plugin.md)

@@ -1,0 +1,219 @@
+module test.cal_2678
+
+// CAL-2678: `/plugin` as the server's thread runs it. Only an owner has it, from chat, the console
+// or RCON. It answers at once and leaves the store to the updater, whose lines come back to the
+// player who asked, with their links and buttons, for as long as they're an owner. It completes
+// from what the updater gave it. What the updater does is `plugin_commands`' part, and that a
+// recording refuses it is `replay`'s.
+
+import calcite.{plugin_notices}
+import chat.component.{ClickEvent, Component, Style}
+import chat.language.{Language}
+import plugin.loader.{PluginHost, Settings}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat, ServerboundCommandSuggestion}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.commands.{PluginAsk, UpdateAsk}
+import server.i18n.{Locale, cmd_plugin_store_checking, cmd_update_rcon_denied, store_removing}
+import server.log.{Log}
+import server.network.{Network}
+import server.plugin_set.{PluginPaths, ROLLBACK_POINT, snapshot}
+import server.plugin_store.{PluginState, StoreNames, rollback_hint}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.time.{Timestamp}
+import std.zip.{Writer}
+import test.support.hostile.{Rig, load_vanilla_data, one_player, open_server, packet, stopped}
+
+const CHANGES: [str; 6] = ["plugin install atlas", "plugin update atlas", "plugin update all", "plugin remove atlas", "plugin remove atlas --data", "plugin rollback confirm"]
+const LOOKS: [str; 7] = ["plugin", "plugin list", "plugin browse 2", "plugin search a map", "plugin info atlas", "plugin update check", "plugin rollback"]
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn rcon(server: mut Network, command: String) -> String {
+    server.rcon(command.copy())
+    check(not server.rcon_waiting(), "{command} didn't finish")
+    return server.rcon_reply()
+}
+
+// The packets named `kind` the player `at` is sent over `ticks` ticks.
+fn sent(rig: mut Rig, at: usize, kind: str, ticks: i32) -> List<List<u8>> {
+    for _ in 0..ticks {
+        rig.tick_step()
+    }
+    var out = List<List<u8>>()
+    if let packets = mut rig.clients[at].command_packets {
+        for (name, body) in packets {
+            if name == kind { out.push(body.copy()) }
+        }
+        packets.clear()
+    }
+    return out
+}
+
+fn heard(rig: mut Rig, at: usize) -> List<Component> {
+    var out = List<Component>()
+    for body in sent(mut rig, at, "system_chat", 3) {
+        var r = Reader.new(body.copy())
+        out.push(ClientboundSystemChat.read(mut r)!.content)
+    }
+    return out
+}
+
+fn types(rig: mut Rig, at: usize, command: str) {
+    rig.send(at, packet(ServerboundChatCommand { command: String(command) }, State.Play))
+}
+
+// What `typed` completes to, for the player `at`.
+fn completed(rig: mut Rig, at: usize, typed: str) -> List<String> {
+    rig.send(at, packet(ServerboundCommandSuggestion { request: 7, command: String(typed) }, State.Play))
+    var out = List<String>()
+    for body in sent(mut rig, at, "command_suggestions", 3) {
+        var r = Reader.new(body.copy())
+        for s in ClientboundCommandSuggestions.read(mut r)!.suggestions { out.push(s.text.copy()) }
+    }
+    return out
+}
+
+fn plugin_asked(server: mut Network) -> bool {
+    let ask = server.take_update() else return false
+    return match ask {
+        UpdateAsk.Plugin(_) => true,
+        _ => false,
+    }
+}
+
+fn live() {
+    let lang = Language.empty()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, steve) = one_player(v, rsa, "cal-2678", "Steve", disable_spawns: true)
+    var rig = made
+    rig.clients[steve].command_packets = some([])
+    rig.server.give_plugin_names(StoreNames { store: [(String("atlas"), [String("1.1.0"), String("1.0.0")]), (String("atoll"), [String("1.0.0")])] })
+
+    // Someone who isn't an owner has no such command and is told no names.
+    _ = heard(mut rig, steve)
+    for c in ["plugin", "plugin install atlas"] {
+        types(mut rig, steve, c)
+        let said = heard(mut rig, steve)
+        check(not said.is_empty() and said[0].get_string(lang).contains("command.unknown.command"), "a player's /{c}: {said.len()} lines")
+        check(not plugin_asked(mut rig.server), "a player's /{c} was asked")
+    }
+    check(completed(mut rig, steve, "/plugin install a").is_empty(), String("a player is told what the store has"))
+
+    // RCON is an owner. It looks, but changes only where it's let.
+    for c in LOOKS {
+        let said = rcon(mut rig.server, String(c))
+        check(said == (if c == "plugin rollback" { String() } else { cmd_plugin_store_checking(Locale.En) }), "RCON's {c}: {said}")
+        check(plugin_asked(mut rig.server) and rig.server.update_asker() == 0, "RCON's {c} wasn't asked")
+    }
+    for c in CHANGES {
+        check(rcon(mut rig.server, String(c)) == cmd_update_rcon_denied(Locale.En), "RCON's {c} wasn't refused")
+        check(not plugin_asked(mut rig.server), "RCON's {c} was asked")
+    }
+
+    // An owner in play, in their language.
+    _ = rcon(mut rig.server, String("op Steve"))
+    types(mut rig, steve, "language ja")
+    _ = heard(mut rig, steve)
+    for c in [LOOKS[1], CHANGES[0], CHANGES[2]] {
+        types(mut rig, steve, c)
+        let said = heard(mut rig, steve)
+        check(said.len() == 1 and said[0].get_string(lang) == cmd_plugin_store_checking(Locale.Ja), "Steve's /{c}: {said.len()} lines")
+        check(plugin_asked(mut rig.server) and rig.server.update_asker() != 0, "Steve's /{c} wasn't asked")
+    }
+    types(mut rig, steve, "plugin remove atlas")
+    let removing = heard(mut rig, steve)
+    check(removing.len() == 1 and removing[0].get_string(lang) == store_removing(Locale.Ja, "atlas"), "Steve's removal: {removing.len()} lines")
+    let UpdateAsk.Plugin(PluginAsk.Remove(id, false)) = rig.server.take_update()! else panic("not a removal")
+    check(id == "atlas", "it removes {id}")
+    let by = rig.server.update_asker()
+    check(rig.server.asker_locale(by) == Locale.Ja and rig.server.asker_locale(0) == Locale.En, String("the asker's language"))
+
+    // What the updater says later reaches them as it was made, and no one else.
+    let url = String("https://calcitemc.com/plugins/atlas")
+    let link = Component.literal("Atlas").styled(Style { click_event: some(ClickEvent.OpenUrl(url.copy())) })
+    rig.server.tell_asker_chat(by, link.copy())
+    rig.server.tell_asker_chat(by + 1, link.copy())
+    rig.server.tell_asker_chat(0, link.copy())
+    let told = heard(mut rig, steve)
+    check(told.len() == 1 and told[0].style.click_event == some(ClickEvent.OpenUrl(url)), "the link: {told.len()} lines")
+
+    // Commands that come together, as a script pasted into the console does, are all asked, in
+    // order, each for who typed it.
+    for c in ["plugin install atlas", "plugin remove atoll", "update apply"] { rig.server.command(String(c)) }
+    _ = heard(mut rig, steve)
+    types(mut rig, steve, "plugin install atoll")
+    _ = heard(mut rig, steve)
+    var asked = List<String>()
+    while let ask = rig.server.take_update() {
+        let who = if rig.server.update_asker() == 0 { "console" } else { "Steve" }
+        asked.push(match ask {
+            UpdateAsk.Plugin(PluginAsk.Install(which)) => "{who} installs {which}",
+            UpdateAsk.Plugin(PluginAsk.Remove(which, _)) => "{who} removes {which}",
+            UpdateAsk.Apply(_, _, _) => "{who} updates",
+            _ => String("something else"),
+        })
+    }
+    check(asked == [String("console installs atlas"), String("console removes atoll"), String("console updates"), String("Steve installs atoll")], "asked together: {asked}")
+
+    check(completed(mut rig, steve, "/plugin install a") == [String("atlas"), String("atoll")], String("what the store has"))
+    check(completed(mut rig, steve, "/plugin install atlas@") == [String("atlas@1.0.0"), String("atlas@1.1.0")], String("its versions"))
+    check(completed(mut rig, steve, "/plugin info ato") == [String("atoll")], String("info"))
+    check(completed(mut rig, steve, "/plugin remove ").is_empty(), String("nothing's installed"))
+
+    // One who's no longer an owner isn't told what they asked for.
+    _ = rcon(mut rig.server, String("deop Steve"))
+    _ = heard(mut rig, steve)
+    rig.server.tell_asker_chat(by, link)
+    check(heard(mut rig, steve).is_empty(), String("told after /deop"))
+    stopped(mut rig)
+}
+
+// A plugin that doesn't load as the server starts is known by its ID, so the list says it doesn't
+// run and it can be removed. The log says how to undo the last plugin change only where that
+// brought the plugin's file.
+fn refused() {
+    let dir = temp_dir()!
+    let paths = PluginPaths.beside("{dir}/world", "{dir}/plugins")
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), "id = 'later'\nversion = '1.0.0'\napi_version = '9.0'\n".to_bytes())
+    zip.add(String("plugin.wasm"), "wasm".to_bytes())
+    make_dir_all("{dir}/plugins")!
+    make_dir_all("{dir}/backups")!
+    let empty = snapshot(paths.copy(), "{dir}/backups/empty")!.dir
+    write("{dir}/plugins/later.calcite", zip.finish())!
+    write_text("{dir}/plugins/broken.calcite", "not a zip")!
+    let whole = snapshot(paths, "{dir}/backups/whole")!.dir
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), "{dir}/world", true)
+    let hint = rollback_hint(Locale.En).plain
+    for (point, hinted) in [(whole, false), (empty, true)] {
+        write_text("{dir}/backups/{ROLLBACK_POINT}", "plugins-only\n{point}\n")!
+        server.plugins_refused = List<String>()
+        server.install_plugins(PluginHost.start(Settings { dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy() }, []))
+        make_dir_all("{dir}/logs-{hinted}")!
+        var out = unsafe { Log.open("{dir}/logs-{hinted}", Timestamp.now()) }
+        plugin_notices(mut server, mut out, some("{dir}/backups"))
+        out.close()
+        let said = read_text("{dir}/logs-{hinted}/latest.log")! ?? String()
+        check(said.contains("later") and said.contains(hint[..]) == hinted, "the log, with the hint {hinted}: {said}")
+        let known = server.host_plugins()
+        check(known.len() == 1 and known[0].id == "later" and known[0].state == PluginState.Refused, "known: {known.len()} plugins")
+    }
+    server.halt()
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    live()
+    refused()
+    println("ok")
+}
