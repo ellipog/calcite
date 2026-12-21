@@ -31,6 +31,12 @@ Coração de zumbi adiciona um item comestível, feito de corante vermelho, ao s
 
 Supply drop coloca baús com saque perto de jogadores conectados e remove os que expiram sem serem abertos. Em `supplydrop/`, execute `calx build --plugin supplydrop.calx` ou `calx build --target wasm32 supplydrop.calx`. [Empacote o binário](../../docs/plugins/packaging.md) com [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) como `plugin.toml`. Inclua a pasta `data/` fornecida em um pacote nativo ou copie-a para `plugins/supplydrop/data/` para qualquer uma das duas versões. Com `require-trusted-plugins=true`, a pasta `data/` do próprio pacote só é carregada se o plugin estiver em `trusted-plugins`. Configure `every` e `lifetime` em ticks, `min_players`, `radius` em blocos e `loot` em `plugins/supplydrop/config.toml`. Se a coluna escolhida não estiver disponível, a entrega tenta a coluna do jogador. Uma caixa expirada espera até haver um jogador em uma região que possa alterá-la.
 
+## Pack links {#pack-links}
+
+O Pack links publica pacotes de recursos e dá aos jogadores links para baixá-los. `/pack` lista os pacotes, e um clique baixa o pacote no navegador. O comando usa `packlink.use`.
+
+Compile [`packlink.calx`](packlink/packlink.calx) em `packlink/` com `calx build --plugin packlink.calx` ou `calx build --target wasm32 packlink.calx`. Instale o binário ao lado de [`packlink.toml`](packlink/packlink.toml). Coloque zips prontos, ou pastas com um `pack.mcmeta`, em `plugins/packlink/files/`, e escreva os nomes em `plugins/packlink/config.toml`, por exemplo `packs = ["blocks.zip", "sounds"]`. Os jogadores baixam pela própria porta do jogo. Veja [Pacotes de recursos](../../docs/plugins/resource-packs.md).
+
 ## Demonstração para clientes com mods {#modded-client-showcase}
 
 Compile [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) em `modded_showcase/` com `calx build --plugin modded_showcase.calx` ou `calx build --target wasm32 modded_showcase.calx`. Instale o binário ao lado de [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Ele precisa de concessões para `registries` e `modded_clients`, em `[plugins.modded_showcase]` no arquivo `plugins/capabilities.toml`.
