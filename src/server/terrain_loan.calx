@@ -1,6 +1,7 @@
 module server.terrain_loan
 
 import std.mail.{Mail, Outbox}
+import server.hot_cuts.{HotCuts}
 import server.layout.{Layout, Placed}
 import server.regions.{GLOBAL, Owners}
 import world.pos.{BlockPos}
@@ -110,6 +111,28 @@ impl TerrainLoan {
     }
 }
 
+/// The letters of `mail` in the order the barrier makes them, each with whether it's into another
+/// owner's chunk, and where the letters across a cut start. A letter into the global ring, which
+/// runs no turn, keeps its place. A letter across a cut, into a cell of a hot region that ran a
+/// turn of its own (CAL-2454), waits till every owner's own writes are made, so it lands only over
+/// what its sender read, whichever cell has the smaller ID.
+pub fn barrier_order(mail: mut Mail<TerrainDestination, BlockChange>) -> (List<(bool, BlockChange)>, usize) {
+    var order = List<(bool, BlockChange)>()
+    var across = List<BlockChange>()
+    while let letter = mail.next() {
+        if letter.to.owner != letter.from and letter.to.owner != GLOBAL {
+            across.push(letter.message)
+        } else {
+            order.push((letter.to.owner != letter.from, letter.message))
+        }
+    }
+    let start = order.len()
+    for change in across {
+        order.push((true, change))
+    }
+    return (order, start)
+}
+
 pub fn collect_block_changes(loans: mut List<TerrainLoan>) -> Mail<TerrainDestination, BlockChange> {
     var senders = List<(u32, usize)>()
     for (i, loan) in loans.enumerate() {
@@ -198,4 +221,51 @@ fn foreign_mail_applies_only_over_what_was_read() {
     assert(letter.message.applies_over(10) and not letter.message.applies_over(9))
     let local = BlockChange { pos: BlockPos { x: 0, y: -61, z: 0 }, state: 9, flags: 3, limit: 512 }
     assert(local.applies_over(9) and local.applies_over(10))
+}
+
+@test
+fn letters_across_a_cut_wait_for_the_cells_own_writes() {
+    // One region cut into the four cells that meet at chunk 0, 0. West's chunk -1 and East's
+    // chunk 0 abut; chunk -3 is the global actor's ring.
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    var cuts = HotCuts()
+    cuts.limits.split = 0
+    cuts.weigh([(layout.regions[0].id, 0, 1u64)])
+    assert(cuts.cut(layout, placed))
+    let owners = Owners.of_cuts(layout, placed, cuts)
+    let ring = BlockPos { x: -48, y: -61, z: 8 }
+    assert(owners.of(0, -3, 0) == GLOBAL)
+    for (sender, receiver) in [(-1, 0), (0, -1)] {
+        // The sender spreads onto dirt, 10, across the cut, as it read it, and into the ring; the
+        // receiver makes its own write to the same block.
+        let from = owners.of(0, sender, 0)
+        let to = owners.of(0, receiver, 0)
+        assert(from != to and from != GLOBAL and to != GLOBAL)
+        let at = BlockPos { x: receiver * 16, y: -61, z: 8 }
+        var loans: List<TerrainLoan> = [TerrainLoan.new(0, from), TerrainLoan.new(0, to)]
+        assert(loans[0].send_foreign(owners, BlockChange { pos: ring, state: 9, flags: 3, limit: 512, expect: some(10u32) }))
+        assert(loans[0].send_foreign(owners, BlockChange { pos: at, state: 9, flags: 3, limit: 512, expect: some(10u32) }))
+        assert(loans[1].stage_local(owners, BlockChange { pos: at, state: 11, flags: 3, limit: 512 }))
+        var mail = collect_block_changes(mut loans)
+        let (order, start) = barrier_order(mut mail)
+        // The ring letter and the receiver's own write in mail order, then the letter across.
+        assert(order.len() == 3 and start == 2)
+        let ring_at = if from < to { 0usize } else { 1usize }
+        assert(order[ring_at].0 and order[ring_at].1.pos == ring)
+        assert(not order[1 - ring_at].0 and order[1 - ring_at].1.state == 11u32)
+        assert(order[2].0 and order[2].1.pos == at and order[2].1.state == 9u32)
+        // Made in that order, the letter finds the receiver's write and is dropped, whichever
+        // cell has the smaller ID.
+        var block = 10u32
+        var made = 0
+        for (_, change) in order {
+            if change.pos == at and change.applies_over(block) {
+                block = change.state
+                made += 1
+            }
+        }
+        assert(block == 11u32 and made == 1)
+    }
 }
