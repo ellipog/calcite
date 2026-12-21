@@ -292,3 +292,44 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | 反転後に適用する回転。 |
 
 結果: `bytes`. 変換後の各座標が最小の角を起点とする `blocks_write` と同じ形式です。90° 回すと X と Z の長さが入れ替わります。Y は変わりません。
+
+## break_blocks_as_player
+
+サバイバルでプレイヤーが直接採掘した後、異なるブロックを 1～1024 個、指定順にキューに入れます。`player_mined` を購読してください。サーバーは受理前にリスト全体を検証し、実行時に各ブロックを再確認します。親の採掘に失敗すると、その子孫も処理しません。`player_break_result` を待たずに `break_batch_result` を確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 244 | 1.6 | region | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 元のブロックを採掘したプレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | そのプレイヤーのワールド。 |
+| `origin` | `i64` | 直接の採掘による `player_mined` イベントの元の操作番号。 |
+| `targets` | `bytes` | `x:i32`、`y:i32`、`z:i32`、`expected:u32`（実行時の正確な状態）、`parent:u32` の順に並べたリトルエンディアンの 20 バイトのレコードを連結します。独立した対象なら 0、依存する場合は面、辺、頂点のいずれかで接する先行ブロックの番号（1 始まり）を指定します。 |
+| `reserve` | `i32` | ツールに残す耐久値の下限です。0 なら通常どおり消耗します。負の値は無効です。 |
+
+結果: `i64`. このプラグインインスタンス用のチケットです。キューへの登録だけでは採掘成功を意味しません。
+
+## break_batch_result
+
+次のティックから、確定済みの結果を順に最大 64 件取得できます。合計 `count` に達するまで、取得した件数だけ進めます。チケットは完了後 200 ティック有効です。未知、期限切れ、他のインスタンスのもの、再読み込み前のものは `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 245 | 1.6 | region, global | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `ticket` | `i64` | `break_blocks_as_player` が返したチケットです。 |
+| `offset` | `i32` | 0 始まりの開始位置です。負の値または `count` を超える値は `bad_argument` を返します。確定済みの件数以上の有効な位置を指定すると空のページになります。 |
+
+結果: `bytes`. `origin:Long`、`count:Int`、`offset:Int`、`results:List<Compound>` を含む無名の NBT コンパウンドです。各項目には `pos:IntArray`、`op:Long`、`reason:String` が入ります。`player_break_result` の理由に加え、親の失敗は `blocked`、耐久値の下限による中止は `tool_reserve` です。
