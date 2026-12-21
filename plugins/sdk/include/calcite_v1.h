@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 5u
-#define CALCITE_V1_ABI_VERSION 0x10005u
-#define CALCITE_V1_FN_COUNT 231u
+#define CALCITE_V1_ABI_MINOR 6u
+#define CALCITE_V1_ABI_VERSION 0x10006u
+#define CALCITE_V1_FN_COUNT 241u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -144,6 +144,7 @@ extern "C" {
 #define CALCITE_V1_CAP_MINE_AS_PLAYER 21u
 #define CALCITE_V1_CAP_PROTECT_MINING 22u
 #define CALCITE_V1_CAP_ACTION_AUDIT 23u
+#define CALCITE_V1_CAP_UDP_LISTEN 24u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -203,6 +204,13 @@ extern "C" {
 #define CALCITE_V1_HEIGHTMAP_OCEAN_FLOOR 3u
 #define CALCITE_V1_HEIGHTMAP_MOTION_BLOCKING 4u
 #define CALCITE_V1_HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES 5u
+#define CALCITE_V1_BLOCK_MIRROR_NONE 0u
+#define CALCITE_V1_BLOCK_MIRROR_LEFT_RIGHT 1u
+#define CALCITE_V1_BLOCK_MIRROR_FRONT_BACK 2u
+#define CALCITE_V1_BLOCK_ROTATION_NONE 0u
+#define CALCITE_V1_BLOCK_ROTATION_CLOCKWISE_90 1u
+#define CALCITE_V1_BLOCK_ROTATION_CLOCKWISE_180 2u
+#define CALCITE_V1_BLOCK_ROTATION_COUNTERCLOCKWISE_90 3u
 #define CALCITE_V1_BLOCK_UPDATE_NEIGHBORS 1u
 #define CALCITE_V1_BLOCK_UPDATE_CLIENTS 2u
 #define CALCITE_V1_BLOCK_UPDATE_INVISIBLE 4u
@@ -467,6 +475,11 @@ extern "C" {
 #define CALCITE_V1_EVENT_BLOCK_BREAK_COMMITTED 63u
 #define CALCITE_V1_EVENT_ITEM_PICKUP_COMMITTED 64u
 #define CALCITE_V1_EVENT_WORLD_RESTORE_RESULT 65u
+#define CALCITE_V1_EVENT_BREW 66u
+#define CALCITE_V1_EVENT_BREW_START 67u
+#define CALCITE_V1_EVENT_PLAYER_USE_ITEM 68u
+#define CALCITE_V1_EVENT_PLAYER_CRAFTED 69u
+#define CALCITE_V1_EVENT_PLAYER_EFFECT_REMOVED 70u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1365,6 +1378,16 @@ typedef struct CalciteHostV1 {
     int32_t (*brain_sensor_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
     int32_t (*brain_behavior_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
     int32_t (*world_restore)(void* host, uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
+    int32_t (*inventory_set_virtual_title)(void* host, uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+    int32_t (*async_udp_listen)(void* host, uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+    int32_t (*recipe_register)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+    int32_t (*player_skin)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_skin)(void* host, uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+    int32_t (*player_reset_skin)(void* host, uint64_t ctx, uint64_t player);
+    int32_t (*player_grant_sequence)(void* host, uint64_t ctx, uint64_t player, int64_t* out);
+    int32_t (*player_grant_items)(void* host, uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+    int32_t (*blocks_transform)(void* host, uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*custom_payload_channel)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2339,6 +2362,62 @@ CALCITE_V1_IMPORT("brain_behavior_edit") int32_t calcite_v1_brain_behavior_edit(
  * call or with 256 restores waiting, and `wrong_phase` where `block_set` would. (ID 230)
  */
 CALCITE_V1_IMPORT("world_restore") int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
+/* Stage a new title on a tracked virtual chest edit. Title and slots apply together, without
+ * closing the view. A failed write discards the edit. (ID 231)
+ */
+CALCITE_V1_IMPORT("inventory_set_virtual_title") int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+/* Listens off the tick. The first success confirms the bind. Later callbacks carry batches of
+ * datagrams for kit.udp_messages. Unavailable while recording or replaying. (ID 232)
+ */
+CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+/* Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`,
+ * `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`,
+ * `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data
+ * packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and
+ * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
+ * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
+ * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
+ * missing patterns. (ID 233)
+ */
+CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+/* Reads the visible textures property of an online player at the last snapshot. Queued changes are
+ * not included. Use `kit.player_head` for a one-item stack with this appearance or a plain head if
+ * the property is absent. (ID 234)
+ */
+CALCITE_V1_IMPORT("player_skin") int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Queues a temporary texture layer for this plugin. New layers go first. Updates keep their
+ * position. Other clients may reject a texture or signature. Does not change the account or force
+ * a local respawn. The player's own client receives the change on a normal respawn or dimension
+ * change outside spectator mode. (ID 235)
+ */
+CALCITE_V1_IMPORT("player_set_skin") int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+/* Removes only this plugin's texture layer. Layers also expire on disconnect, unload and
+ * successful reload. (ID 236)
+ */
+CALCITE_V1_IMPORT("player_reset_skin") int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
+/* Read this plugin's last committed grant number for the sender of a region command. Confirm a
+ * grant in a later command, never by assuming that staging succeeded. Numbers are local to the
+ * live session and server process. (ID 237)
+ */
+CALCITE_V1_IMPORT("player_grant_sequence") int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+/* Stage one all-or-nothing addition to the sender's 36 hotbar and inventory slots. A full bag
+ * returns denied, including in creative mode. A repeated or skipped number or a conflicting slot
+ * edit returns conflict. No spill or equipment changes. Commit follows successful command
+ * completion and other queued changes only if the session, position, selection and bag still
+ * match. A failure reply discards the grant. Check player_grant_sequence later. (ID 238)
+ */
+CALCITE_V1_IMPORT("player_grant_items") int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+/* Mirror a box of block states, then turn it. Positions and states follow vanilla structure
+ * placement. Custom states keep their IDs. No blocks are read or written. The buffer carries no
+ * block entity data or entities. Returns `wrong_phase` without the region's live registry and
+ * `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation. (ID 239)
+ */
+CALCITE_V1_IMPORT("blocks_transform") int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+/* Identifies the channel of the current custom payload. The numeric target and payload bytes stay
+ * unchanged. Returns `wrong_phase` outside a network `message` callback for a channel this plugin
+ * owns, including during a configuration task. (ID 240)
+ */
+CALCITE_V1_IMPORT("custom_payload_channel") int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

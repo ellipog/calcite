@@ -47,3 +47,22 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 | `properties` | `bytes` | An NBT compound of properties and per-state settings. |
 
 Result: `u32`. The block's first state ID. The rest follow in mixed-radix order.
+
+## recipe_register
+
+Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with missing patterns.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, load phase only | `registries` | `custom_registries` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | Recipe ID in this plugin's namespace, up to 256 bytes. |
+| `definition` | `str` | Data pack JSON up to 8192 bytes. Outputs and grid ingredients can use built-in items or vanilla-backed items this plugin already registered. In the grid, `{item, components}` matches each listed component in full, including item defaults. These recipes stay out of the recipe book. Outputs and grid checks support names, lore, item models, custom model data, `minecraft:potion_contents` and `minecraft:potion_duration_scale` (float 0–64). A potion can combine a built-in base and up to 32 custom effects (1–1000000 ticks, amplifier 0–255). Station inputs use vanilla IDs or nonempty lists of IDs. Cooking and stonecutting take one `ingredient`. Cooking requires `cookingtime` (1–32767 ticks). Optional `experience` ranges from 0 to 32767 and must be 0 for campfires. Brewing takes `input` and `reagent` objects with `item` and an optional `potion_contents.potions` filter for base potions. Each matching bottle yields one `output` item. Smithing requires `base`, accepts optional `template` and `addition`, and produces one `result` item. Transmutation takes separate vanilla IDs or lists for `input` and `material`. It copies the input component patch to one distinct vanilla `result` without overrides. `material_count` is a fixed 1 to 8 slots (default 1). Brewing can also filter `potion_contents.effects` with `contains`, `count` and `size`. Each test maps effect IDs to optional `duration` and `amplifier` ranges, plus `ambient` and `visible` booleans. Each list and test accepts 1 to 32 entries. `potions` and `effects` must both match if supplied. |
+
+Returns 0 on success.

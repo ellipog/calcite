@@ -161,6 +161,8 @@ Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria
 
 ## Eventos {#events}
 
+O cliente pode enviar `"player_use_item"` para qualquer mão, inclusive após uma interação sem efeito. Isso não garante que o jogador mirou no ar. Confira `hand`, `item` e `sneaking`. Para uma ação própria, defina `handled` como true e, se quiser, `cooldown_ticks` (0 a 72000). A pilha é mantida com seu grupo normal de recarga. Cancelar tem prioridade e não inicia a recarga. Não há evento com a mão vazia, em modo espectador ou durante a recarga.
+
 `"player_swing"` observa a solicitação antes de o servidor processá-la. Informa a mão principal, seu item quando houver e se o jogador está agachado segundo o servidor. `"player_slot_change"` pode rejeitar outro espaço da barra rápida: o servidor reenvia o anterior sem interromper o uso do item.
 
 `"falling_block_land"` informa a colocação ou a queda de um item ao pousar. A entidade pode ser consultada durante o evento. `"resource_pack_status"` informa o UUID do pacote e a ação enviada pelo cliente. Na configuração, fornece uma conexão no escopo de rede; no jogo, um jogador no escopo de região. Para tratar ambos, use um token `u64` e verifique qual campo está presente.
@@ -204,6 +206,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"command_preprocess"` | sim | `player`, `command`* |
 | `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
+| `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 
 Um jogador que um hot restart trouxe junto recebe `"hot_restart_adopt"` no lugar de `"player_join"`, nunca os dois. `how` diz se ele continuou jogando, passou de novo pela configuração ou saiu por uma transferência e voltou. Ninguém é avisado de que ele entrou, então não há mensagem.
 
@@ -246,9 +249,12 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 | `"virtual_menu"` | não | `uuid`, `view`, `key`, `phase`, `size`, `player`, `slot`, `button`, `action`, `carried`, `inventory` |
 | `"container_open"` | sim | `player`, `pos`, `inventory` |
 | `"container_close"` | não | `player`, `inventory` |
-| `"craft_item"` | sim | `player`, `recipe`, `result`* |
+| `"craft_item"` | sim | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
+| `"player_crafted"` | não | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 
-`"craft_item"` ocorre após `"inventory_click"` quando o jogador pode retirar um resultado da grade do inventário ou da bancada de trabalho. A prévia e os cliques que não retiram nada não disparam o evento. Shift+clique ou Ctrl+Q oferece cada lote em ordem. `recipe` contém o ID da receita. Editar `result` muda o que o jogador recebe sem mudar os ingredientes nem as sobras. Os descartes explícitos passam depois por `"item_drop"`. Cancelar um lote ou descarte, substituir o menu ou escrever no inventário do jogador descarta o clique inteiro. As alterações do próprio manipulador são mantidas.
+`"craft_item"` ocorre após `"inventory_click"` quando o jogador pode retirar um resultado da grade do inventário ou da bancada de trabalho. A prévia e os cliques que não retiram nada não disparam o evento. Shift+clique ou Ctrl+Q oferece cada lote em ordem. `recipe` contém o ID da receita. Editar `result` muda o que o jogador recebe sem mudar os ingredientes nem as sobras. Os descartes explícitos passam depois por `"item_drop"`. Cancelar um lote ou descarte, substituir o menu ou escrever no inventário do jogador descarta o clique inteiro. As alterações do próprio manipulador são mantidas. Com Shift e clique, se a pilha exibida não couber mais, o servidor verifica se ainda há espaço para o último resultado aprovado. Cada lote exige nova aprovação.
+
+Use `"player_crafted"` para contar fabricações concluídas. Cada lote é informado em ordem após a confirmação do clique inteiro, incluindo as verificações de descarte. Se o segundo lote for cancelado, nenhum dos dois será informado. Os campos são somente leitura. `batch` começa em 1 e `batches` é o total do clique. `result` inclui as alterações de `"craft_item"` e precede o processamento de mapas e as alterações nos itens descartados. Não há garantia de que o item tenha chegado ao inventário.
 
 `"item_pickup"` é disparado quando o jogador pode recolher pelo menos um item. `item` representa a pilha inteira. O cancelamento deixa a pilha no chão para outra tentativa. O inventário é editado antes da transferência, então uma tentativa permitida pode mover menos itens ou nenhum. Se o manipulador pedir a remoção da entidade, também deve cancelar a coleta.
 
@@ -305,11 +311,24 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"entity_damage"` | sim | `entity`, `source`, `attacker`, `amount`*, `knockback`* |
 | `"entity_death"` | não | `entity`, `killer`, `weapon`, `drops`*, `xp`* |
 | `"entity_heal"` | sim | `entity`, `amount`*, `reason` |
-| `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`* |
+| `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`, `potion`, `source_uuid`, `flags`*, `current_duration`, `current_amplifier`, `current_flags`, `cloud_uuid` |
+| `"player_effect_removed"` | não | `player`, `effect`, `active_again` |
 | `"projectile_hit"` | sim | `projectile`, `entity`, `pos` |
 | `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | sim | `entity`, `target`* |
 | `"portal_use"` | sim | `entity`, `from`, `to`* |
+
+`"effect_apply"` é disparado uma vez por efeito e alvo ao consumir itens, com poções arremessáveis, com nuvens de efeito em área (inclusive as de poções prolongadas) e quando uma flecha com efeito atinge um jogador ou uma criatura. `cause` vale `drink`, `consume`, `splash`, `cloud` ou `arrow`. `potion` distingue `minecraft:swiftness`, `minecraft:long_swiftness` e `minecraft:strong_swiftness`, mesmo que todas concedam velocidade. Uma mistura personalizada pode não ter poção base. Em doses do tipo `cloud`, `cloud_uuid` identifica a nuvem e `source_uuid` identifica o dono, quando conhecido. Se o bônus deve valer só uma vez por nuvem, registre em conjunto a nuvem, o alvo e o efeito. Duas nuvens podem ter o mesmo dono.
+
+`"player_effect_removed"` A notificação é somente de leitura e chega em ordem na próxima barreira de plugins se a última camada expirar ou se o efeito for removido por um comando ou item. Uma camada oculta que volta a ficar ativa, a limpeza silenciosa na morte e a desconexão não geram o evento. Confira `active_again` antes de parar um temporizador.
+
+`flags` — Os mesmos bits de `entity_add_effect`. Some 1 para ambiente, 2 para partículas e 4 para o ícone. Somente leitura para efeitos instantâneos.
+
+`drink` identifica os efeitos de `minecraft:potion_contents`. `consume` identifica as entradas `minecraft:apply_effects` de `minecraft:consumable.on_consume_effects` quando o grupo passa pelo teste de probabilidade. O mesmo item pode ativar ambos. Cancelar um efeito não afeta os demais do grupo. Os efeitos de totens são tratados separadamente. `consume` também inclui o ensopado suspeito e os frascos sombrios. Cancelar um efeito ainda consome o item.
+
+Antes de prolongar uma dose, leia `current_duration`, `current_amplifier` e `current_flags`. Esses campos de somente leitura descrevem o efeito ativo do mesmo tipo sem as camadas ocultas. Os três ficam ausentes se o alvo não tiver esse efeito. A duração -1 é infinita. Todas as doses de uma flecha com efeito veem os mesmos efeitos iniciais.
+
+Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-1` para duração infinita. Quando `instant` for verdadeiro, só será possível alterar `amplifier`. O cancelamento ignora apenas essa dose. O jogo continua cuidando do frasco, da nuvem e dos outros alvos. Para impedir o consumo da poção, cancele `"item_consumed"` antes. As regras de combinação e imunidade continuam valendo. Cancelar preserva o dano e o empurrão da flecha. Comandos e flechas espectrais não disparam esse evento.
 
 ### Mundo {#world}
 
@@ -317,10 +336,34 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | --- | --- | --- |
 | `"chunk_load"` | não | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | não | `world`, `chunk` |
+| `"brew_start"` | não | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
+| `"brew"` | sim | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
 | `"block_physics"` | sim | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | não | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | sim | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
 | `"weather_change"` | sim | `world`, `raining`*, `thundering`* |
+
+`"brew_start"` é chamado uma vez quando o suporte usa combustível para começar um novo preparo. O valor inicial de `ticks` reflete a velocidade do combustível. Use um inteiro de 1 a 32767 para atualizar ao mesmo tempo o preparo e a barra de progresso. Um preparo salvo continua sem reiniciar. O suporte verifica as receitas novamente antes de `"brew"`.
+
+`"brew"` é chamado uma vez na região do suporte quando o preparo termina. Consulte o mesmo espaço em `bottles`, `recipes` e `results`. Envie todo o composto `results` em uma única chamada. Não é possível incluir saídas em espaços vazios nem em garrafas sem resultado. Uma edição rejeitada mantém os últimos resultados válidos.
+
+Cancelar preserva as garrafas e o ingrediente sem gerar sobras. O preparo já gastou o combustível. O suporte só pode recomeçar ou reabastecer quando uma garrafa ou o ingrediente mudar, as receitas ou o suporte forem recarregados ou o último ouvinte for removido. Trocar apenas o combustível não reinicia o preparo.
+
+Para um plugin nativo ou Wasm chamado `kettle` e habilitado, salve este arquivo em `plugins/kettle/data/kettle/recipe/infusion.json` antes de iniciar o servidor. A receita usa qualquer `minecraft:potion` e um fragmento de ametista. Se a garrafa do espaço 0 corresponder à receita, `recipes["0"]` terá o ID `kettle:infusion`.
+
+```json
+{
+  "type": "minecraft:brewing",
+  "input": { "item": "minecraft:potion" },
+  "reagent": { "item": "minecraft:amethyst_shard" },
+  "output": {
+    "id": "minecraft:potion",
+    "components": { "minecraft:potion_contents": { "potion": "minecraft:healing" } }
+  }
+}
+```
+
+Execute `/reload` depois de editar o arquivo. Se a recarga for bem-sucedida, um preparo em andamento mantém o tempo restante e verifica a receita atual ao terminar. Um suporte em pausa pode começar outro preparo se os ingredientes ainda corresponderem à receita e houver combustível. A recarga não altera as garrafas prontas.
 
 `"block_physics"` usa o orçamento do tick na região do bloco que reage, antes do manipulador de mudanças nos vizinhos. `source` é a posição que originou a notificação, mesmo quando ela é retransmitida. O cancelamento pula essa reação, sem desfazer a mudança na origem nem impedir atualizações de forma separadas.
 
@@ -363,6 +406,6 @@ Um plugin recebe `"plugin_enabled"` quando outro termina de carregar depois dele
 
 Uma recarga confirmada envia `"plugin_disabled"` com `reload` em `reason` e depois `"plugin_enabled"`. Se o carregamento ou a substituição for recusado, não haverá aviso de ativação nem de recarga. Quando uma falha desativa um plugin, `budget` indica que o tempo ou o combustível acabou e `faults` indica um pânico ou um retorno de erro. O aviso chega fora da chamada que falhou, no próximo tick ou antes de recarregar ou encerrar. Falhas nos ouvintes aguardam o fim do aviso atual. O encerramento definitivo segue a ordem inversa e só envia `unload` a ouvintes ainda ativos. Uma transferência reversível não envia avisos de descarregamento.
 
-Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
 
 O evento `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. O identificador `inventory` só é válido durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Em contêineres de blocos, baús do Ender e veículos com inventário, manipuladores que não sejam observadores também podem usar `inventory_set` se o jogador não estiver no modo espectador. Os manipuladores posteriores veem as alterações pendentes, mas elas só são aplicadas se o menu abrir. Cancelar sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.

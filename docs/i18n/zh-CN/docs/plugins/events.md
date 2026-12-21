@@ -161,6 +161,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## 事件 {#events}
 
+客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，可选设 `cooldown_ticks`（0 到 72000）。物品会保留，沿用原冷却组。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。
+
 `"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。
 
 `"falling_block_land"` 报告落地时放置的方块或掉落的物品。可在处理器运行时读取下落方块实体。`"resource_pack_status"` 报告资源包 UUID 和客户端报告的操作。配置阶段在网络作用域中提供连接，游戏阶段在区域作用域中提供玩家。要同时处理这两个阶段，可接收 `u64` 令牌并根据存在的字段分支。
@@ -204,6 +206,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | 是 | `player`、`command`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item` |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
+| `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 
 热重启接管过来的玩家会收到 `"hot_restart_adopt"` 而不是 `"player_join"`，两者不会同时出现。`how` 表示他们是留在游戏中、重新经过配置，还是经由转移离开后又回来。不会通知任何人他们加入了，因此没有消息。
 
@@ -246,9 +249,12 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`、`slot`、`button`、`action`、`carried`、`inventory` |
 | `"container_open"` | 是 | `player`、`pos`、`inventory` |
 | `"container_close"` | 否 | `player`、`inventory` |
-| `"craft_item"` | 是 | `player`、`recipe`、`result`* |
+| `"craft_item"` | 是 | `player`、`recipe`、`result`*、`grid`、`width`、`batch`、`action`、`button` |
+| `"player_crafted"` | 否 | `player`、`recipe`、`result`、`grid`、`width`、`batch`、`batches`、`action`、`button` |
 
-玩家能从物品栏合成格或工作台取出产物时，`"inventory_click"` 之后会触发 `"craft_item"`。预览和无法取出物品的点击不会触发事件。按住 Shift 点击或按 Ctrl+Q 时，每批按顺序触发一次。`recipe` 是配方 ID。修改 `result` 会改变玩家收到的物品，不改变材料和剩余物品。主动丢弃时，随后还会触发 `"item_drop"`。如果取消任何一批合成或丢弃、更换菜单或写入玩家物品栏，整次点击的待处理操作都会作废。处理函数自己写入的数据仍然保留。
+玩家能从物品栏合成格或工作台取出产物时，`"inventory_click"` 之后会触发 `"craft_item"`。预览和无法取出物品的点击不会触发事件。按住 Shift 点击或按 Ctrl+Q 时，每批按顺序触发一次。`recipe` 是配方 ID。修改 `result` 会改变玩家收到的物品，不改变材料和剩余物品。主动丢弃时，随后还会触发 `"item_drop"`。如果取消任何一批合成或丢弃、更换菜单或写入玩家物品栏，整次点击的待处理操作都会作废。处理函数自己写入的数据仍然保留。 按住 Shift 点击时，若背包已放不下显示的物品，服务器会检查是否还能放下上次批准的替代产物。每批仍需单独批准。
+
+统计成功合成次数时请使用 `"player_crafted"`。整个点击操作提交后（包括丢弃物品的检查），按顺序逐批通知。如果第二批被取消，第一批也不会通知。所有字段均为只读。`batch` 从 1 开始，`batches` 为本次点击的总批数。`result` 包含 `"craft_item"` 的修改，表示处理地图和修改丢弃物品前的产物，不保证物品已进入背包。
 
 玩家至少能拾取一件物品时会触发 `"item_pickup"`。`item` 包含整堆物品。取消后物品仍在地上，下次还可以拾取。物品栏的修改会在转移前生效，因此即使允许拾取，实际拾取数量也可能减少或为零。如果处理器已请求移除物品实体，也应取消本次拾取。
 
@@ -305,11 +311,24 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"entity_damage"` | 是 | `entity`、`source`、`attacker`、`amount`*、`knockback`* |
 | `"entity_death"` | 否 | `entity`、`killer`、`weapon`、`drops`*、`xp`* |
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
-| `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`* |
+| `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`、`potion`、`source_uuid`、`flags`*、`current_duration`、`current_amplifier`、`current_flags`、`cloud_uuid` |
+| `"player_effect_removed"` | 否 | `player`, `effect`, `active_again` |
 | `"projectile_hit"` | 是 | `projectile`、`entity`、`pos` |
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities` |
 | `"entity_target"` | 是 | `entity`、`target`* |
 | `"portal_use"` | 是 | `entity`、`from`、`to`* |
+
+消耗物品、喷溅药水命中、区域效果云（包括滞留药水形成的云）施加效果或药箭射中玩家或生物时，`"effect_apply"` 对每个目标的每种效果触发一次。`cause` 为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。`minecraft:swiftness`、`minecraft:long_swiftness` 和 `minecraft:strong_swiftness` 都会提供速度效果，可以通过 `potion` 区分。仅含自定义效果的药水可能没有基础药水。对于 `cloud` 类型的效果，`cloud_uuid` 标识效果云，`source_uuid` 标识已知的所有者。若每朵云只应提供一次加成，请将云、目标和效果一起记录。不同的云可能属于同一位玩家。
+
+`"player_effect_removed"` 最后一层效果到期或被命令、物品移除后，下次插件同步时会按移除顺序发送此只读通知。隐藏效果接替当前效果、死亡时静默重置和断开连接都不会触发通知。停止计时器前请检查 `active_again`。
+
+`flags` — 与 `entity_add_effect` 的标志位相同。环境效果为 1，粒子为 2，图标为 4，可相加。瞬间效果的标志位只读。
+
+`drink` 表示效果来自 `minecraft:potion_contents`。`consume` 表示效果来自 `minecraft:consumable.on_consume_effects` 中的 `minecraft:apply_effects`，仅在该组通过概率判定后触发。一个物品可同时触发两者。取消一个效果不会影响同组的其他效果。图腾效果单独处理。`consume` 也适用于迷之炖菜和不祥之瓶。取消某个效果仍会消耗物品。
+
+延长持续时间前，可读取 `current_duration`、`current_amplifier` 和 `current_flags`。这三个只读字段描述当前生效的同类效果，不含隐藏层。目标没有该效果时三个字段均省略。持续时间 -1 表示无限。同一支药箭施加的各项效果都读取命中时的初始状态。
+
+`duration` 表示游戏缩放后的正整数游戏刻数，`-1` 表示无限。`instant` 为真时只能修改 `amplifier`。取消仅跳过本次效果，药瓶、效果云和其他目标仍按原有规则处理。若要阻止饮用，须先取消 `"item_consumed"`。原有效果合并和免疫规则仍然适用。取消药水效果不会改变箭造成的伤害和击退。命令和光灵箭不会触发此事件。
 
 ### 世界 {#world}
 
@@ -317,10 +336,34 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | --- | --- | --- |
 | `"chunk_load"` | 否 | `world`、`chunk`、`generated` |
 | `"chunk_unload"` | 否 | `world`、`chunk` |
+| `"brew_start"` | 否 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`ticks`* |
+| `"brew"` | 是 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`results`*、`ticks` |
 | `"block_physics"` | 是 | `world`、`pos`、`state`、`source` |
 | `"redstone_change"` | 否 | `world`、`pos`、`old_power`、`new_power`* |
 | `"piston_move"` | 是 | `world`、`pos`、`extending`、`blocks`、`destroyed`、`affected` |
 | `"weather_change"` | 是 | `world`、`raining`*、`thundering`* |
+
+`"brew_start"` 在酿造台消耗燃料开始新一批酿造时触发一次。`ticks` 的初始值考虑了燃料速度。设置 1 到 32767 的整数可同时更新酿造时间和进度条。载入已保存的进度后会继续酿造，无需重新开始。在 `"brew"` 触发前，酿造台会再次检查配方。
+
+`"brew"` 在酿造即将完成时，在酿造台所在区域触发一次。通过同一个槽位查询 `bottles`、`recipes` 和 `results`。一次调用应设置整个 `results` 复合标签。不能向空槽或没有酿造结果的瓶子添加输出。修改被拒绝后，最近一次有效的结果保持不变。
+
+取消时会保留所有瓶子和原料，不产生剩余物品。开始酿造时消耗的燃料不会退还。只有瓶子或原料改变、配方或酿造台重新加载，或最后一个监听器被移除后，酿造台才会恢复酿造和补充燃料。仅更换燃料不会重新开始。
+
+对于已启用的原生或 Wasm 插件 `kettle`，请在服务器启动前将以下文件放在 `plugins/kettle/data/kettle/recipe/infusion.json`。该配方使用任意一瓶 `minecraft:potion` 和一个紫水晶碎片。如果槽位 0 的瓶子符合配方，`recipes["0"]` 的值就是 `kettle:infusion`。
+
+```json
+{
+  "type": "minecraft:brewing",
+  "input": { "item": "minecraft:potion" },
+  "reagent": { "item": "minecraft:amethyst_shard" },
+  "output": {
+    "id": "minecraft:potion",
+    "components": { "minecraft:potion_contents": { "potion": "minecraft:healing" } }
+  }
+}
+```
+
+修改文件后运行 `/reload`。重载成功后，正在酿造的批次保留剩余时间，并在完成时检查当前配方。暂停的酿造台如果仍有燃料且原料仍符合配方，就可以开始新一批酿造。重载不会改写已完成的药水。
 
 `"block_physics"` 在响应方方块所在的区域内使用 tick 预算，先于其邻居变化处理器运行。即使通知经过转发，`source` 仍是发出通知的位置。取消只会跳过这次响应，不会撤销来源方块的变化，也不会阻止单独的形状更新。
 
@@ -363,6 +406,6 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_death"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
 
 `"container_open"` 在战利品表生成物品后、菜单打开前触发。`inventory` 句柄仅在当前处理函数中有效，可用 `inventory_size` 和 `inventory_get` 读取。对于方块容器、末影箱和带物品栏的载具，如果玩家不是旁观者，非观察型处理函数也可以使用 `inventory_set`。后续处理函数可以看到暂存的写入，但只有菜单成功打开时才会应用这些写入。取消会重新同步玩家的物品栏，但不会撤销战利品生成。

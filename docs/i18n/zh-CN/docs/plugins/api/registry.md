@@ -47,3 +47,22 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 | `properties` | `bytes` | 包含属性和各状态设置的 NBT 复合标签。 |
 
 结果： `u32`. 方块的第一个状态 ID。其余 ID 按混合进制顺序排列。
+
+## recipe_register
+
+在加载时注册配方。请给 `crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform` 或 `smithing_trim` 加上 `minecraft:` 前缀。数据包优先。更改配方后需要重启服务器。每个插件最多注册 256 个配方，总共最多 1024 个。 有序、无序和转化配方可设置 `player_only` 为 true，以排除自动合成和染料混合。玩家权限仍需在 `craft_item` 中检查。默认为 false。纹饰配方需用 `pattern` 指定纹饰图案 ID，无需提供 `result`。服务器会跳过找不到图案的配方。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, 仅加载阶段 | `registries` | `custom_registries` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 此插件命名空间内的配方 ID，最多 256 字节。 |
+| `definition` | `str` | 使用数据包格式的 JSON，最多 8192 字节。产物和合成栏原料可以使用原版物品，也可以使用本插件已注册的、以原版物品为基础的物品。合成栏中的 `{item, components}` 要求所列各组件的值完全匹配，匹配时会考虑物品的默认值。这类配方不会显示在配方书中。产物和合成栏条件支持名称、物品描述、物品模型、自定义模型数据、`minecraft:potion_contents` 和 `minecraft:potion_duration_scale`（0 至 64 的浮点数）。药水可以同时指定原版基础药水和最多 32 个自定义效果（持续 1 至 1000000 游戏刻，增幅值为 0 至 255）。加工设备的原料使用原版 ID 或非空 ID 列表。加热和切石都使用一个 `ingredient`。加热必须指定 `cookingtime`（1 至 32767 游戏刻）。可选的 `experience` 取值为 0 至 32767，营火配方只能用 0。酿造的 `input` 和 `reagent` 均为含 `item` 的对象，可用 `potion_contents.potions` 筛选基础药水。每瓶符合条件的药水产出一个 `output` 物品。锻造必须指定 `base`，`template` 和 `addition` 可省略，`result` 只产出一个物品。转化配方的 `input` 和 `material` 使用互不重叠的原版物品 ID 或列表。将输入物品的组件更改原样复制到一个不同的原版 `result`，不允许覆盖组件。`material_count` 为 1 至 8 的固定槽位数，默认为 1。酿造还可用 `contains`、`count` 和 `size` 筛选 `potion_contents.effects`。每个测试按效果 ID 指定可选的 `duration` 和 `amplifier` 范围及 `ambient` 和 `visible` 布尔值。每个列表和测试可含 1 至 32 项。同时指定 `potions` 和 `effects` 时须满足两者。 |
+
+成功时返回 0。

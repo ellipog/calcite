@@ -11,6 +11,7 @@ import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
 import pack.vanilla.{data_path, vanilla_jar, vanilla_only}
 import plugin.abi_v1.{Abilities, AbiHandle, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, EntitySnapshot, FEATURE_DYNAMIC_WORLDS, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
+import plugin.abi_v1.{CALL_KIND_MESSAGE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_PLAY, SCOPE_NET}
 import plugin.host.{OnlinePlayer, PlayerChange, PlayerItems}
 import plugin.isolation.{Budget}
 import plugin.bundle.{native_ext}
@@ -69,7 +70,7 @@ import world.pos.{ChunkPos}
 fn plugin_source(storage_format: u32) -> String {
     let code = String(#"
 import calcite.abi
-import calcite.{Abilities, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import calcite.{Abilities, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import calcite.kit.{from_bytes, recall, remember, to_bytes}
 import calcite.{CALL_KIND_ASYNC, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, PROVIDER_AUTH, STATUS_DENIED}
 import calcite.{FEATURE_DYNAMIC_WORLDS, PROVIDER_CHUNK_STORAGE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_UNSUPPORTED}
@@ -290,6 +291,16 @@ fn on_load(ctx: u64) -> i32 {
     var subscription = 0u64
     var id = List<u8>()
     _ = abi.plugin_id(ctx, mut id)
+    if id == String("aprobe").to_bytes() or id == String("zprobe").to_bytes() {
+        return abi.channel_register(ctx, "other:input", 1u32 << PROTOCOL_STATE_PLAY)
+    }
+    if id == String("payloadprobe").to_bytes() {
+        for channel in ["probe:first", "probe:second", "probe:answer"] {
+            let opened = abi.channel_register(ctx, String(channel), 1u32 << PROTOCOL_STATE_PLAY)
+            if opened != 0 { return opened }
+        }
+        return 0
+    }
     if id == String("portprobe").to_bytes() {
         let status = abi.event_subscribe(ctx, EVENT_SERVER_STARTED, PRIORITY_NORMAL, mut subscription)
         if status != 0 { return status }
@@ -539,6 +550,24 @@ fn verified_profile() -> List<u8> {
     return to_bytes(Tag.Compound(data))
 }
 
+// All three inputs have the same bytes. Only the channel name distinguishes
+// them. Include the existing numeric target and the sender in the reply.
+fn answer_payload(ctx: u64, target: u64, input_len: u32) -> i32 {
+    let net = NetCtx { token: ctx }
+    if input_len == 0 {
+        let err(e) = net.custom_payload_channel() else return -31
+        return if e.code == STATUS_WRONG_PHASE { 0 } else { e.code }
+    }
+    let ok(name) = net.custom_payload_channel() else return -32
+    let ok(sender) = net.connection_player(Connection { raw: CURRENT }) else return -33
+    var data = List<u8>()
+    if abi.invocation_input(ctx, mut data) != 3 or data != [7u8, 0, 9] { return -34 }
+    let ok(again) = net.custom_payload_channel() else return -35
+    if again != name { return -36 }
+    let reply = if name == "other:input" { "other:input" } else { "probe:answer" }
+    return abi.custom_payload_send(ctx, CURRENT, String(reply), "{name} {target} {sender.raw}".to_bytes())
+}
+
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == CALL_KIND_EVENT and (target == u64(EVENT_SERVER_STARTED) or target == u64(EVENT_SERVER_STOPPING)) {
@@ -560,6 +589,9 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == CALL_KIND_MESSAGE {
         var id = List<u8>()
         _ = abi.plugin_id(ctx, mut id)
+        if id == String("payloadprobe").to_bytes() or id == String("aprobe").to_bytes() or id == String("zprobe").to_bytes() {
+            return answer_payload(ctx, target, input_len)
+        }
         if id != String("sessionbroker").to_bytes() or input_len != 4 { return -101 }
         var bytes = List<u8>()
         if abi.invocation_input(ctx, mut bytes) != 4 { return -102 }
@@ -1938,14 +1970,23 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
             let stone = context.format.states.decode(Tag.Str("minecraft:stone"))!
             check(terrain.set_block(context.table, 0, 0, 0, stone) == some(AIR_STATE), "section fixture block was not changed")
         }
-        let whole = Whole { chunk: Shared(terrain.copy()), rest: rest.copy(), light_on: false }
+        // The writer waits for last_update + 1. The first checkpoint must not release both saves.
+        let whole = Whole { chunk: Shared(terrain.copy()), rest: rest.copy(), light_on: false, last_update: i64.wrap(tick - 1) }
         jobs.save_chunk(section_pos, whole.copy(), none)
         var flushed = jobs.flush_probe_at(tick)!
+        // Wait for encoding so the check also catches an early write on the second tick.
+        var ready = jobs.sync_ready_probe()!
+        // Wait for the worker's reply, even when the stack hooks slow down encoding.
+        let gated = unsafe { ready.wait_for(30_000_000_000u64) } ?? panic("no wire section gate reply at tick {tick}")
+        check(not gated, "wire section was not gated at tick {tick}")
         check(flushed.next() == none, "wire section writer passed its save gate early")
         check(source.section_io(id.dimension) == before_io and not is_file("{root}/section-delta"), "section bytes escaped before the checkpoint")
         saving.snapshot(tick, [Save.Chunk(String(region), section_pos, some(whole))], batch_seq: tick)
         saving.wait()
-        check(saving.take_journal_durable() == tick and unsafe { flushed.wait_for(5000000000) } == some(true), "section gate did not durably release the wire write")
+        let durable = saving.take_journal_durable()
+        check(durable == tick, "wire section checkpoint reached {durable}, expected {tick}")
+        let written = unsafe { flushed.wait_for(30_000_000_000u64) } ?? panic("no wire section flush reply at tick {tick}")
+        check(written, "wire section write failed after checkpoint {tick}")
         if tick == 1 {
             before_delta = read("{root}/section")!
             before_journal = read(journal_files(section_rescue, prefix)[0].1.copy())!.len()
@@ -2331,7 +2372,72 @@ fn exercise(dir: String, wasm: bool, parity: String) {
     plugin_teleports(transfers, priorities)
 }
 
+// Reuse the boot fixture as two plugins. The unrelated channel moves
+// before or after the probe's three registrations depending on load order.
+fn payload_channels(dir: String, backend: String) {
+    let ext = if backend == "wasm" { "wasm" } else { native_ext() }
+    let binary = join(dir.copy(), "plugins/testmod.{ext}")
+    for other in ["aprobe", "zprobe"] {
+        let first = other == "aprobe"
+        let offset = if first { 1u64 } else { 0u64 }
+        let foreign = if first { 0u64 } else { 3u64 }
+        var settings = boot_settings(join(dir.copy(), "channels-{other}"))
+        settings.trusted = [String("payloadprobe"), String(other)]
+        make_dir_all(settings.dir.copy())!
+        for id in settings.trusted {
+            copy(binary.copy(), join(settings.dir.copy(), "{id}.{ext}"))!
+            write_text(join(settings.dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.4\"\nprotocol = [779]\ncapabilities = [\"modded_clients\"]\n")!
+        }
+        let host = PluginHost.start(settings, [])
+        let probe_index = if first { 1usize } else { 0usize }
+        check(host.load_order.len() == 2 and host.load_order[probe_index] == "payloadprobe" and host.load_order[1 - probe_index] == other, "{backend} channel order: {host.load_order}")
+        let owner = host.find("payloadprobe")!
+        let unrelated = host.find(String(other))!
+        var hooks = host.bindings.net_hooks()
+        check(hooks.registered.message_channel(u32.wrap(owner), PROTOCOL_STATE_PLAY, foreign) == none, "another plugin's channel")
+        check(hooks.registered.message_channel(u32.wrap(unrelated), PROTOCOL_STATE_PLAY, offset) == none, "probe channel visible to another plugin")
+        check(hooks.registered.message_channel(u32.wrap(owner), PROTOCOL_STATE_CONFIGURATION, offset) == none, "channel outside its state")
+        check(hooks.registered.message_channel(u32.wrap(owner), PROTOCOL_STATE_PLAY, 0x100000000u64 + offset) == none, "truncated channel index")
+        var driver = some(Driver { host: host })
+        for accepted in [6u64, 7u64] {
+            let handle = connection_handle(5, accepted)
+            var con = ConnHooks { handle: handle.raw }
+            hooks.begin_play(mut con)
+            let announced = con.take_outbox()
+            let names = if first { "other:input\u{0}probe:first\u{0}probe:second\u{0}probe:answer" } else { "probe:first\u{0}probe:second\u{0}probe:answer\u{0}other:input" }
+            check(announced.len() == 1 and announced[0].channel == "minecraft:register" and announced[0].payload == names.to_bytes(), "server channel announcement")
+            check(not con.client_has("probe:answer"), "channel announcement leaked into a new connection")
+            let register = Identifier { namespace: "minecraft", path: "register" }
+            _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, register, String("probe:answer\u{0}other:input").to_bytes(), 0)
+            let player = AbiHandle.make(HANDLE_PLAYER, handle.index(), handle.generation()).raw
+            for (space, path, index) in [("probe", "second", offset + 1), ("other", "input", foreign), ("probe", "first", offset)] {
+                let id = Identifier { namespace: String(space), path: String(path) }
+                _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, id, [7u8, 0, 9], 0)
+                let reply = con.take_outbox()
+                let answer = if space == "probe" { "probe:answer" } else { "other:input" }
+                let text = "{space}:{path} {index} {player}"
+                check(reply.len() == 1 and reply[0].channel == answer and reply[0].payload == text.to_bytes(), "{backend} reply to {text}: {reply}")
+            }
+            _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, Identifier { namespace: "minecraft", path: "unregister" }, String("probe:answer").to_bytes(), 0)
+            check(not con.client_has("probe:answer") and con.client_has("other:input"), "client unregister")
+            // A bare message call after dispatch has no active payload, even
+            // with the same target and plugin. It must not reuse the last name.
+            if let d = mut driver {
+                let empty = d.host.call(owner, "probe", SCOPE_NET, Budget.Tick, CALL_KIND_MESSAGE, offset, [])
+                check(empty.code() == 0, "stale channel after dispatch: {empty.code()}")
+            }
+        }
+    }
+}
+
 pub fn main() {
+    if let dir = variable("CALCITE_BOOT_PAYLOAD_DIR") {
+        let backend = variable("CALCITE_BOOT_BACKEND")!
+        check(backend == "native" or backend == "wasm", "unknown payload backend")
+        payload_channels(dir, backend.copy())
+        println("passed {backend} payload channels, both load orders and reconnect")
+        return
+    }
     if let dir = variable("CALCITE_BOOT_IDENTITY_DIR") {
         let group = variable("CALCITE_BOOT_IDENTITY_CASE")!
         let kind = variable("CALCITE_BOOT_BACKEND")!
@@ -2379,6 +2485,9 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
+        let channels = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_PAYLOAD_DIR", dir.copy()).env("CALCITE_BOOT_BACKEND", kind.copy()).output()!
+        check(channels.status.success() and channels.text().contains("passed {kind} payload channels"), "{kind} payloads:\n{channels.text()}{channels.error_text()}")
+        print(channels.text())
         // Each fresh Wasmtime engine keeps a ticker until process exit. Run
         // the independent identity fixtures before loading the world registries.
         for group in [String("claims"), String("login"), String("services")] {

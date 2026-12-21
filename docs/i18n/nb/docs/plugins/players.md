@@ -120,4 +120,8 @@ Med ABI 1.1 sender `player_send_title` tidsverdiene i tick, deretter undertittel
 
 Med `virtual` åpner `player_open_book` en ferdigskrevet bok som du sender som en stabel med items i NBT-format. Spillerens inventar endres ikke. Klienten melder ikke fra når spilleren blar eller lukker boken. Bruk en [dialog](virtual-objects.md) hvis du trenger bekreftelse på en handling.
 
+## Midlertidige utseender
+
+Bruk `player_skin` for å lese teksturen som var synlig i det siste øyeblikksbildet, og `player_set_skin` for å endre utseendet midlertidig. Spilleren må kanskje gjenoppstå eller bytte dimensjon for å se endringen. `player_reset_skin` fjerner bare laget fra din egen utvidelse.
+
 Se referansen for [spillere](../../../../../docs/plugins/api/player.md).

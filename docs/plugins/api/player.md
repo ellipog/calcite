@@ -821,3 +821,58 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | The entry string returned by player_ban_read. |
 
 Returns 0 on success.
+
+## player_skin
+
+Reads the visible textures property of an online player at the last snapshot. Queued changes are not included. Use `kit.player_head` for a one-item stack with this appearance or a plain head if the property is absent.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 234 | 1.6 | global, region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+
+Result: `bytes`. An unnamed NBT compound with string value and optional string signature, or an empty compound for the default appearance.
+
+## player_set_skin
+
+Queues a temporary texture layer for this plugin. New layers go first. Updates keep their position. Other clients may reject a texture or signature. Does not change the account or force a local respawn. The player's own client receives the change on a normal respawn or dimension change outside spectator mode.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `skin` | `bytes` | Unnamed NBT compound with Base64 value and optional Base64 signature. Use a normal textures property with Minecraft texture URLs. |
+
+Returns 0 on success.
+
+## player_reset_skin
+
+Removes only this plugin's texture layer. Layers also expire on disconnect, unload and successful reload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+
+Returns 0 on success.

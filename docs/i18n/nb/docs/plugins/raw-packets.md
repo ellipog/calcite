@@ -189,6 +189,7 @@ Under pålogging sendes data fra pluginen som en påloggingsforespørsel. Klient
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registrerer en kanal ved innlasting. Navn uten navnerom får `minecraft:`. Gjentatt registrering av samme kanal med samme tilstander har ingen virkning. | `bad_argument` ved ugyldig ID med navnerom, ingen tilstander eller en annen tilstand enn pålogging, konfigurering eller spill. `conflict` for en annen plugins kanal, samme kanal med andre tilstander, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` og `velocity:player_info`. `wrong_phase` etter innlasting. |
+| `custom_payload_channel()` | Les hele kanalnavnet til den innkommende meldingen. Tallet som angir målet og bytene er uendret. | `wrong_phase` utenfor nettverksmeldinger på pluginens egen kanal. |
 | `custom_payload_send(connection, channel, payload)` | Sender data på en av pluginens kanaler. I et nettverkskall sendes dataene når kallet returnerer. | `bad_argument` ved mer enn 1 MiB. `not_found` for en uregistrert kanal. `denied` for en annen plugins kanal. I et nettverkskall gir en kanal som er lukket i gjeldende tilstand, `wrong_phase` og en annen tilkobling gir `stale_handle`. |
 | `connection_player(connection)` | Spilleren på gjeldende tilkobling under spill, for eksempel den som sendte dataene. | `wrong_phase` utenfor spill. `stale_handle` for en annen tilkobling. |
 

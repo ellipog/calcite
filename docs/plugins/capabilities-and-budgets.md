@@ -18,7 +18,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Of the 23 capabilities, 9 are granted on request. The other 14 also need the operator to grant them in `plugins/capabilities.toml`, where `deny` takes away one granted on request:
+Of the 25 capabilities, 9 are granted on request. The other 16 also need the operator to grant them in `plugins/capabilities.toml`, where `deny` takes away one granted on request:
 
 ```toml
 [plugins.notes]
@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-A plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `mine_as_player`, `protect_mining`, and `action_audit`, which require explicit grants. Auto-loading an unlisted native plugin grants no extra host capabilities, but these grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
+A plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `mine_as_player`, `protect_mining`, `udp_listen`, and `action_audit`, which require explicit grants. Auto-loading an unlisted native plugin grants no extra host capabilities, but these grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 
