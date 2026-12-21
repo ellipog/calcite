@@ -34501,6 +34501,20 @@ impl Network {
     }
 
     fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>, leaving: u64? = none) {
+        var inventory = List<InventoryChange>()
+        var menus = List<VirtualInventoryOpen>()
+        if let d = mut self.driver.value {
+            inventory = d.host.inventory_changes.copy()
+            d.host.inventory_changes.clear()
+            if not self.applying_menus {
+                menus = d.host.virtual_inventory_opens.copy()
+                d.host.virtual_inventory_opens.clear()
+            }
+        }
+        self.apply_player_changes_with(pending, inventory, menus, slots, leaving)
+    }
+
+    fn apply_player_changes_with(mut self, pending: List<(usize, PlayerChange)>, inventory: List<InventoryChange>, menus: List<VirtualInventoryOpen>, slots: List<usize>, leaving: u64? = none) {
         // Changes plugins made outside the tick and outside a task, as in the tick's first
         // callbacks, a command's suggestions or a player's leaving between ticks, inventories'
         // too, are applied in a frame of their own: a hit one leads to, as an advancement's
@@ -34509,7 +34523,7 @@ impl Network {
         // `block_rules`, in a window of their own where none is open, as a reward's `setblock`
         // beside a claimed block calls its plugins (CAL-2203).
         var windowed = false
-        if not self.in_tick_now() and not self.in_task_now() and (not pending.is_empty() or self.inventory_queued()) {
+        if not self.in_tick_now() and not self.in_task_now() and (not pending.is_empty() or not inventory.is_empty() or not menus.is_empty()) {
             self.frame_combat()
             if not self.rule_window {
                 self.frame_block_rules(true)
@@ -34539,8 +34553,8 @@ impl Network {
             }
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
-        self.apply_inventory_changes(leaving)
-        self.apply_virtual_inventory_opens()
+        self.apply_inventory_list(inventory, leaving)
+        self.apply_virtual_inventory_opens(menus)
         for (owner, change) in sends {
             if self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
@@ -35347,30 +35361,30 @@ impl Network {
 
     fn flush_effect_writes(mut self) {
         if not self.has_effect_writes() { return }
-        let players = self.deferred_effect_writes.players.copy()
-        let inventory = self.deferred_effect_writes.inventory.copy()
-        let menus = self.deferred_effect_writes.menus.copy()
+        let deferred_players = self.deferred_effect_writes.players.copy()
+        let deferred_inventory = self.deferred_effect_writes.inventory.copy()
+        let deferred_menus = self.deferred_effect_writes.menus.copy()
         self.deferred_effect_writes = DeferredEffectWrites()
-        var saved_inventory = List<InventoryChange>()
-        var saved_menus = List<VirtualInventoryOpen>()
+        var players = List<(usize, PlayerChange)>()
+        var inventory = List<InventoryChange>()
+        var menus = List<VirtualInventoryOpen>()
         if let d = mut self.driver.value {
-            saved_inventory = d.host.inventory_changes.copy()
-            d.host.inventory_changes = inventory
-            saved_menus = d.host.virtual_inventory_opens.copy()
-            d.host.virtual_inventory_opens = menus
+            players = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+            inventory = d.host.inventory_changes.copy()
+            d.host.inventory_changes.clear()
+            if self.applying_menus {
+                d.host.virtual_inventory_opens.extend(deferred_menus)
+            } else {
+                menus = d.host.virtual_inventory_opens.copy()
+                d.host.virtual_inventory_opens.clear()
+                menus.extend(deferred_menus)
+            }
         }
+        players.extend(deferred_players)
+        inventory.extend(deferred_inventory)
         let slots = self.by_joining()
-        self.apply_player_changes(players, slots)
-        if let d = mut self.driver.value {
-            if not saved_inventory.is_empty() {
-                saved_inventory.extend(d.host.inventory_changes)
-                d.host.inventory_changes = saved_inventory
-            }
-            if not saved_menus.is_empty() {
-                saved_menus.extend(d.host.virtual_inventory_opens)
-                d.host.virtual_inventory_opens = saved_menus
-            }
-        }
+        self.apply_player_changes_with(players, inventory, menus, slots)
     }
 
     fn flush_effect_writes_with(mut self, con: mut Connection) {
@@ -35474,6 +35488,10 @@ impl Network {
             pending = d.host.inventory_changes.copy()
             d.host.inventory_changes.clear()
         }
+        self.apply_inventory_list(pending, leaving)
+    }
+
+    fn apply_inventory_list(mut self, pending: List<InventoryChange>, leaving: u64? = none) {
         var touched = List<usize>()
         var changed = Map<usize, u64>()
         for change in pending {
@@ -35594,14 +35612,14 @@ impl Network {
         }
     }
 
-    fn apply_virtual_inventory_opens(mut self) {
-        if self.applying_menus { return }
-        let opens = if let d = mut self.driver.value {
-            let queued = d.host.virtual_inventory_opens.copy()
-            d.host.virtual_inventory_opens.clear()
-            queued
-        } else { List<VirtualInventoryOpen>() }
+    fn apply_virtual_inventory_opens(mut self, opens: List<VirtualInventoryOpen>) {
         if opens.is_empty() { return }
+        if self.applying_menus {
+            if let d = mut self.driver.value {
+                d.host.virtual_inventory_opens.extend(opens)
+            }
+            return
+        }
         self.applying_menus = true
         for queued_open in opens {
             // A close can run another callback. Keep later edits reserved
@@ -114300,12 +114318,6 @@ impl Network {
         for level in self.levels {
             if level.in_task { return true }
         }
-        return false
-    }
-
-    // Whether plugins queued inventory changes not applied yet (CAL-2186).
-    fn inventory_queued(self) -> bool {
-        if let d = self.driver.value { return not d.host.inventory_changes.is_empty() or not d.host.virtual_inventory_opens.is_empty() }
         return false
     }
 
