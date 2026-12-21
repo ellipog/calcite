@@ -231,6 +231,17 @@ Lo que hace una operación asíncrona de archivo dentro de la carpeta del plugin
 | `delete` | 3 | Elimina el archivo. |
 | `list` | 4 | Enumera los nombres de una carpeta, uno por línea. |
 
+### PackSource
+
+A partir de qué crea el paquete `resource_pack_publish`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `file` | 0 | Un zip terminado en `plugins/<id>/files/`, que se sirve exactamente como está. |
+| `folder` | 1 | Una carpeta en `plugins/<id>/files/`, que Calcite comprime. Se omiten los nombres que empiezan por un punto. |
+| `zip` | 2 | Los bytes de un zip terminado, que se sirven exactamente como están. |
+| `entries` | 3 | Archivos que Calcite comprime: un compuesto NBT sin nombre de cada ruta del paquete, como `assets/minecraft/lang/en_us.json`, a sus bytes en un array de bytes. |
+
 ### SocketKind
 
 Los tipos de sockets asíncronos.
