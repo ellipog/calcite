@@ -40,6 +40,7 @@ import {
 	emptyDraft,
 	galleryOf,
 	iconOf,
+	labelOf,
 	listOf,
 	mediaSrc,
 	moved,
@@ -345,6 +346,14 @@ test('projects group uploads by ID and take their state from them', () => {
 	assert.equal(teacup.draft?.summary, 'Tea.');
 	assert.equal(projectsOf([live], [])[0].status, 'live');
 	for (const p of projects) assert.ok(STATUSES.includes(p.status));
+});
+
+test('projects with the same name are told apart by their IDs', () => {
+	const projects = projectsOf([], [draft({ id: 'homes', name: 'Homes' }), draft({ id: 'homes_two', name: 'Homes' }), draft({ id: 'mug', name: 'Mug' })]);
+	assert.equal(labelOf('homes', projects), 'Homes (homes)');
+	assert.equal(labelOf('homes_two', projects), 'Homes (homes_two)');
+	assert.equal(labelOf('mug', projects), 'Mug');
+	assert.equal(labelOf('gone', projects), 'gone');
 });
 
 test('a draft is checked as the directory checks its table', () => {
@@ -656,8 +665,8 @@ test('a creator key shows when it was made, and an upload a short hash', () => {
 	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
 	assert.ok(!key.includes('k'.repeat(43)), key);
 	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
-	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), id: true }));
+	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), name: 'Teacup' }));
 	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
 	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
-	assert.ok(row.includes('v1.0.0'), row);
+	assert.ok(row.includes('Teacup v1.0.0'), row);
 });
