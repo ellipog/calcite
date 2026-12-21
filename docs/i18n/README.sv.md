@@ -33,7 +33,7 @@ Uppgiftsnummer i dokumentationen och i commits, som CAL-163 för Calcite och CLX
 
 ## Ladda ner
 
-Det finns ingen utgåva ännu. Varje natt byggs den senaste commit som klarade testerna för Windows, Linux och macOS (x86-64 och ARM64): [calcitemc.com/download](https://calcitemc.com/sv/download) eller [GitHub Releases](https://github.com/ellipog/calcite/releases) (de senaste 30 dagarnas daterade nightly-versioner med ändringsloggar, plus underhållsversioner för äldre Minecraft-versioner). Det här är utvecklingsversioner, så säkerhetskopiera en värld innan du öppnar den med en av dem. På Linux behöver servern glibc och libcurl med CA-certifikat, som saknas i minimala containeravbildningar ([vad du behöver installera](https://calcitemc.com/sv/docs/start#download-a-nightly)). [Kom igång](sv/docs/guide/start.md) förklarar hur du startar en, eller bygger den själv.
+Det finns ingen utgåva ännu. Varje natt byggs den senaste commit som klarade testerna för Windows, Linux och macOS (x86-64 och ARM64): [calcitemc.com/download](https://calcitemc.com/sv/download) eller [GitHub Releases](https://github.com/ellipog/calcite/releases) (de senaste 30 dagarnas daterade nightly-versioner med ändringsloggar, plus underhållsversioner för äldre Minecraft-versioner). Det här är utvecklingsversioner, så säkerhetskopiera en värld innan du öppnar den med en av dem. På Linux behöver servern glibc och libcurl med CA-certifikat, som saknas i minimala containeravbildningar ([vad du behöver installera](sv/docs/guide/start.md#download-a-nightly)). [Kom igång](sv/docs/guide/start.md) förklarar hur du startar en, eller bygger den själv.
 
 ## Dokumentation
 
