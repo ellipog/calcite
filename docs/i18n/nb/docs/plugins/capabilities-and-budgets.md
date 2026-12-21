@@ -61,7 +61,7 @@ For en protokolloversetter setter `frame-budget-ms` en egen grense for hver innk
 
 ### Hva budsjettet måler {#what-a-budget-measures}
 
-Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken.
+Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller.
 
 ### Slik stoppes et kall {#how-a-call-is-stopped}
 
