@@ -14,6 +14,19 @@ module test.cal_2548
 // changed where it can't reach, still does. The skipping run sends the same raw play bytes and
 // keeps the same entity state as a run with CALCITE_FREEZE_ALL and the 4-worker run, its
 // entities checked each tick.
+//
+// CAL-2590: what a held stack leaves as it's used up, its `use_remainder`, is read as the stack
+// is. Foods and potions whose remainders reach no farther than vanilla's items do, vanilla's own
+// written out, a plain totem, chorus fruit that teleports 8, and a remainder nested in one, held
+// or on the ground, stay sealed, as does a chain of 16 remainders; a chain of 17 seals nothing. A
+// fox holding food that leaves a totem that teleports whoever it saves 1000, a fox holding food
+// that leaves an apple that leaves boots of movement speed 5000, a wandering trader holding a
+// potion that leaves an enchanted sword, and food on the ground that leaves a potion of Speed 101
+// unseal the other owner. Live: a wandering trader drinking vanilla's invisibility potion stays
+// sealed, then unseals once the potion it drinks is swapped for one that leaves the boots, until
+// it's drunk, and seals again; a fox eating food that leaves the far totem stays unsealed before
+// and after. A mob with no AI keeps the East owner's rows where the cow starts, so they don't
+// wander out of the enchanted sword's reach.
 
 import std.crypto.{RsaKey}
 import std.pool.{set_workers, workers}
@@ -63,6 +76,10 @@ struct Run {
     // Each phase's name, then for each of its ticks whether the owners the West and East players
     // are homed in were sealed: "W" or "-", then "E" or "-".
     marks: List<String>
+    // What the live phases' mobs had or held as they ended: the drinking trader's effects, then
+    // what the eating fox held.
+    drank: String
+    ate: String
 }
 
 // The players' IDs and what the phases saw so far.
@@ -86,24 +103,61 @@ const TELEPORT: usize = 9
 const HIDDEN: usize = 10
 const SLOWED: usize = 11
 const DROPPED: usize = 12
+const PLAIN: usize = 13
+const EATEN: usize = 14
+const NESTED: usize = 15
+const DRUNK: usize = 16
+const LEFT: usize = 17
+const BOUNDED: usize = 18
+const DEEP: usize = 19
+const DRINKING: usize = 20
+const EATING: usize = 21
 
-// Runs `commands` at once, then `ticks` ticks, marking after each which players' owners were
-// sealed; then kills what it tagged "p" and every cloud, and lets them go.
-fn phase(rig: mut Rig, seen: mut Seen, name: str, commands: List<String>, ticks: i32) {
-    for c in commands {
-        rig.console(c.copy())
-    }
+// How many ticks the live trader drinks vanilla's potion before it's swapped, and how many after.
+const BEFORE_SWAP: i32 = 3
+const AFTER_SWAP: i32 = 40
+
+// Runs each step's commands at once, then its ticks, marking after each which players' owners
+// were sealed.
+fn steps(rig: mut Rig, seen: mut Seen, name: str, parts: List<(List<String>, i32)>) {
     var line = String(name)
-    for _ in 0..ticks {
-        rig.tick_n(1)
-        let w = if rig.server.mob_home_sealed(0, seen.west) { "W" } else { "-" }
-        let e = if rig.server.mob_home_sealed(0, seen.east) { "E" } else { "-" }
-        line = "{line} {w}{e}"
+    for (commands, ticks) in parts {
+        for c in commands {
+            rig.console(c.copy())
+        }
+        for _ in 0..ticks {
+            rig.tick_n(1)
+            let w = if rig.server.mob_home_sealed(0, seen.west) { "W" } else { "-" }
+            let e = if rig.server.mob_home_sealed(0, seen.east) { "E" } else { "-" }
+            line = "{line} {w}{e}"
+        }
     }
     seen.marks.push(line)
+}
+
+// Kills what the phases tagged "p", every cloud and every item, as a fox drops what it held as it
+// dies, and lets them go.
+fn clear(rig: mut Rig) {
     rig.console(String("kill @e[tag=p]"))
     rig.console(String("kill @e[type=minecraft:area_effect_cloud]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
     rig.tick_n(25)
+}
+
+// Runs `commands` at once, then `ticks` ticks, marking after each which players' owners were
+// sealed; then clears what it made.
+fn phase(rig: mut Rig, seen: mut Seen, name: str, commands: List<String>, ticks: i32) {
+    steps(mut rig, mut seen, name, [(commands.copy(), ticks)])
+    clear(mut rig)
+}
+
+// A stack of bowls, each the use remainder of the one around it, `depth` remainders deep.
+fn bowls(depth: i32) -> String {
+    var s = String(#"{id:"minecraft:bowl",count:1}"#)
+    for _ in 0..depth {
+        s = #"{id:"minecraft:bowl",count:1,components:{"minecraft:use_remainder":#{s}}}"#
+    }
+    return s
 }
 
 // Two creative players 720 blocks apart at night, each with quiet mobs around them, then the
@@ -127,7 +181,7 @@ fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) ->
     rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
     var seen = Seen { west: west, east: east }
 
-    let base: List<String> = ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6 \{Tags:[\"w_cow\"]\}", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6 \{Tags:[\"e_cow\"]\}", "summon sheep 726 -60 2"]
+    let base: List<String> = ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6 \{Tags:[\"w_cow\"]\}", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6 \{Tags:[\"e_cow\"]\}", "summon sheep 726 -60 2", "summon sheep 712 -60 2 \{NoAI:1b\}"]
     phase(mut rig, mut seen, "quiet", base, 6)
     // A Speed 101 effect, as potion contents and effect lists write it.
     let speed = #"{id:"minecraft:speed",amplifier:100b,duration:200}"#
@@ -174,6 +228,58 @@ fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) ->
     if upto > SLOWED {
         phase(mut rig, mut seen, "dropped", [String(#"summon item 14 -60 -18 {Item:{id:"minecraft:totem_of_undying",count:1,components:{"minecraft:death_protection":{death_effects:[{type:"minecraft:teleport_randomly",diameter:2000.0f}]}}},PickupDelay:32767s,Tags:["p"]}"#)], 4)
     }
+    // A totem that teleports whoever it saves 1000, as a use remainder writes it (CAL-2590).
+    let far_totem = #"{id:"minecraft:totem_of_undying",count:1,components:{"minecraft:death_protection":{death_effects:[{type:"minecraft:teleport_randomly",diameter:2000.0f}]}}}"#
+    if upto > DROPPED {
+        phase(mut rig, mut seen, "plain", [
+            String(#"summon fox 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:mushroom_stew",count:1,components:{"minecraft:use_remainder":{id:"minecraft:bowl",count:1}}}},Tags:["p"]}"#),
+            String(#"summon wandering_trader 30 -60 -14 {NoAI:1b,equipment:{mainhand:{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:strong_swiftness"},"minecraft:use_remainder":{id:"minecraft:glass_bottle",count:1}}}},Tags:["p"]}"#),
+            String(#"summon zombie 14 -60 -18 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:sweet_berries",count:1,components:{"minecraft:use_remainder":{id:"minecraft:chorus_fruit",count:1,components:{"minecraft:consumable":{on_consume_effects:[{type:"minecraft:teleport_randomly",diameter:16.0f}]}}}}},offhand:{id:"minecraft:apple",count:1,components:{"minecraft:use_remainder":{id:"minecraft:totem_of_undying",count:1}}}},Tags:["p"]}"#),
+            String(#"summon item 20 -60 -20 {Item:{id:"minecraft:honey_bottle",count:1,components:{"minecraft:use_remainder":{id:"minecraft:glass_bottle",count:1,components:{"minecraft:use_remainder":{id:"minecraft:bowl",count:1}}}}},PickupDelay:32767s,Tags:["p"]}"#),
+        ], 4)
+    }
+    if upto > PLAIN {
+        phase(mut rig, mut seen, "eaten", [#"summon fox 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:sweet_berries",count:1,components:{"minecraft:use_remainder":#{far_totem}}}},Tags:["p"]}"#], 4)
+    }
+    if upto > EATEN {
+        phase(mut rig, mut seen, "nested", [#"summon fox 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:sweet_berries",count:1,components:{"minecraft:use_remainder":{id:"minecraft:apple",count:1,components:{"minecraft:use_remainder":#{boots}}}}}},Tags:["p"]}"#], 4)
+    }
+    if upto > NESTED {
+        phase(mut rig, mut seen, "drunk", [String(#"summon wandering_trader 30 -60 -14 {NoAI:1b,equipment:{mainhand:{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:invisibility"},"minecraft:use_remainder":{id:"minecraft:iron_sword",count:1,components:{"minecraft:enchantments":{"minecraft:knockback":1}}}}}},Tags:["p"]}"#)], 4)
+    }
+    if upto > DRUNK {
+        phase(mut rig, mut seen, "left", [#"summon item 14 -60 -18 {Item:{id:"minecraft:sweet_berries",count:1,components:{"minecraft:use_remainder":{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{custom_effects:[#{speed}]}}}}},PickupDelay:32767s,Tags:["p"]}"#], 4)
+    }
+    if upto > LEFT {
+        phase(mut rig, mut seen, "bounded", [#"summon fox 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:mushroom_stew",count:1,components:{"minecraft:use_remainder":#{bowls(15)}}}},Tags:["p"]}"#], 4)
+    }
+    if upto > BOUNDED {
+        phase(mut rig, mut seen, "deep", [#"summon fox 10 -60 -14 {NoAI:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:mushroom_stew",count:1,components:{"minecraft:use_remainder":#{bowls(16)}}}},Tags:["p"]}"#], 4)
+    }
+    var drank = String()
+    if upto > DEEP {
+        // Its own goal puts vanilla's invisibility potion in its hand as it starts drinking at
+        // night; the potion swapped for one that gives Luck too, so what it drinks shows.
+        steps(mut rig, mut seen, "drinking", [
+            ([String(#"summon wandering_trader 30 -60 -14 {Tags:["p","drinker"]}"#)], BEFORE_SWAP),
+            ([#"item replace entity @e[tag=drinker] weapon.mainhand with minecraft:potion[minecraft:potion_contents={potion:"minecraft:invisibility",custom_effects:[{id:"minecraft:luck",duration:2000}]},minecraft:use_remainder=#{boots}]"#], AFTER_SWAP),
+        ])
+        drank = answer(mut rig, String("data get entity @e[tag=drinker,limit=1] active_effects"))
+        clear(mut rig)
+    }
+    var ate = String()
+    if upto > DRINKING {
+        // A fox eats what it holds once 600 ticks have passed since it last ate or picked
+        // something up; walled in, as it runs from players out of where entities tick.
+        steps(mut rig, mut seen, "eating", [([
+            String("fill 9 -60 -15 11 -58 -13 minecraft:glass"),
+            String("fill 10 -60 -14 10 -59 -14 minecraft:air"),
+            #"summon fox 10.5 -60 -13.5 {PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:sweet_berries",count:1,components:{"minecraft:use_remainder":#{far_totem}}}},Tags:["p","eater"]}"#,
+        ], 615)])
+        ate = answer(mut rig, String("data get entity @e[tag=eater,limit=1] equipment.mainhand.id"))
+        rig.console(String("fill 9 -60 -15 11 -58 -13 minecraft:air"))
+        clear(mut rig)
+    }
 
     check(rig.server.mob_turn_width(0) == 2, String("CAL-2548 test never split into two mob waves"))
     let state = "{answer(mut rig, "data get entity @e[tag=w_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=w_cow,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_cow,limit=1] Pos")}"
@@ -181,7 +287,7 @@ fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) ->
     let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
     let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
     stopped(mut rig)
-    return Run { west: w_bytes, east: e_bytes, state: state, skips: skips, marks: seen.marks }
+    return Run { west: w_bytes, east: e_bytes, state: state, skips: skips, marks: seen.marks, drank: drank, ate: ate }
 }
 
 // Phase `at`'s marks, without its name.
@@ -220,6 +326,7 @@ fn check_same(a: Run, b: Run, what: str) {
     check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west)}")
     check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east)}")
     check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+    check(a.drank == b.drank and a.ate == b.ate, "{what} differed on what the live trader drank or the live fox ate:\n{a.drank}\n{a.ate}\n----\n{b.drank}\n{b.ate}")
 }
 
 pub fn main() {
@@ -227,7 +334,7 @@ pub fn main() {
     check_enchanting(v)
     let original = unsafe { workers() }
     let rsa = RsaKey.generate(1024)
-    let all = DROPPED + 1
+    let all = EATING + 1
     let skip1 = run_split(v, rsa, 1usize, "skip", all)
     let skip4 = run_split(v, rsa, 4usize, "skip", all)
     let full1 = run_split(v, rsa, 1usize, "freeze_all", all)
@@ -255,6 +362,31 @@ pub fn main() {
     every_tick(skip1, HIDDEN, "W-", "a West pig with Speed 101 hidden under Speed I")
     every_tick(skip1, SLOWED, "W-", "a West pig of speed 150 slowed by Slowness VI")
     every_tick(skip1, DROPPED, "W-", "a West totem on the ground that teleports whoever it saves 1000")
+    every_tick(skip1, PLAIN, "WE", "West foods and potions whose remainders reach no farther than vanilla's items do, held or on the ground")
+    every_tick(skip1, EATEN, "W-", "a West fox holding food that leaves a totem that teleports 1000")
+    every_tick(skip1, NESTED, "W-", "a West fox holding food that leaves an apple that leaves boots of movement speed 5000")
+    every_tick(skip1, DRUNK, "W-", "a West wandering trader holding a potion that leaves an enchanted sword")
+    every_tick(skip1, LEFT, "W-", "West food on the ground that leaves a potion of Speed 101")
+    every_tick(skip1, BOUNDED, "WE", "a West fox holding food 16 remainders deep")
+    every_tick(skip1, DEEP, "--", "a West fox holding food 17 remainders deep")
+    let drinking = ticks_of(skip1, DRINKING)
+    let swap = usize.wrap(BEFORE_SWAP)
+    for j in 0..swap {
+        check(drinking[j] == "WE", "a West wandering trader drinking vanilla's invisibility potion unsealed East: {skip1.marks[DRINKING]}")
+    }
+    // Unsealed from the swap till it's drunk, most of its 32-tick drink, then sealed to the end.
+    var drunk_at = swap
+    while drunk_at < drinking.len() and drinking[drunk_at] == "W-" {
+        drunk_at += 1
+    }
+    check(drunk_at >= swap + 20, "a West wandering trader drinking a potion that leaves boots of movement speed 5000 didn't unseal East till it was drunk: {skip1.marks[DRINKING]}")
+    check(drunk_at < drinking.len(), "a West wandering trader done drinking didn't seal East again: {skip1.marks[DRINKING]}")
+    for j in drunk_at..drinking.len() {
+        check(drinking[j] == "WE", "a West wandering trader done drinking didn't keep East sealed: {skip1.marks[DRINKING]}")
+    }
+    check(skip1.drank.contains("minecraft:luck"), "the West wandering trader didn't drink the swapped potion: {skip1.drank}")
+    every_tick(skip1, EATING, "W-", "a West fox eating food that leaves a totem that teleports 1000")
+    check(skip1.ate.contains("minecraft:totem_of_undying"), "the West fox didn't eat what it held and hold what it left: {skip1.ate}")
     every_tick(far, QUIET, "--", "a pack's knockback of 1000 a level")
     check(skip1.marks == skip4.marks, "1 and 4 workers sealed differently: {skip1.marks} vs {skip4.marks}")
     for i in 0..full1.marks.len() {

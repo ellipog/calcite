@@ -57,6 +57,8 @@ worldgen-budget-ms = 1000
 heap-mb = 512
 ```
 
+For en protokolloversetter setter `frame-budget-ms` en egen grense for hver innkommende og utgående ramme og for varselet om lukking (1 til 60000 ms). En ny installasjon gir 20 ms per ramme og 10 ms til vanlig arbeid per tick. Uten `frame-budget-ms` gjelder først en eksplisitt `tick-budget-ms` for pluginen, deretter en eventuell endret tickgrense for serveren. Innkommende rammer teller fortsatt mot avsenderens andel. Ved feil i oversetteren kobles klienten fra.
+
 ### Hva budsjettet måler {#what-a-budget-measures}
 
 Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken.
