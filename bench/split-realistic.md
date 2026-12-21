@@ -37,6 +37,8 @@ Use `ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]` to compare tw
 
 `prepare FIXTURE SERVER [RADIUS] flat` makes a flat world instead, with random tick speed 48. Set `CALCITE_REALISTIC_VIEW` to a view and simulation distance from 2 to 10. A smaller distance puts a larger share of each region's chunks on its border.
 
+Set `CALCITE_REALISTIC_HUB` to a spacing from 1 to 64 blocks to put every bot at the first site instead, on a square grid that far apart, so they make one crowded region. The bots don't fall, so the fixture gives each bot a stone floor at y 127 under all of its roam, with air above it, and each bot is teleported there as soon as it joins. The pads follow `CALCITE_REALISTIC_BOTS` and `CALCITE_REALISTIC_HUB`, so prepare and run a hub fixture with the same values. With 100 bots, a spacing of 48 needs a fixture prepared with a 512-block radius, and its region weighs enough to be cut into cells (D2512).
+
 Use `smoke OUT FIXTURE BENCH_SERVER SWARM MODE` for one leg without a timing CSV. For example, set `CALCITE_REALISTIC_BOTS=8` and use `split-16` to check that the harness launches the 16-worker mode before starting the full benchmark.
 
 The benchmark executable sets the Calx worker count and caps packet encoding at three threads in every mode. Timing runs do not record inputs or dump packets. The separate profile runs enable Calcite's local profiler after warmup. Parity records WHOLE with the benchmark executable and replays it on the unwrapped server, then records split at pool 4 and replays at pool 1. Each comparison checks the replay result and raw packet bytes. See D21 and D52 in [the decisions](../docs/decisions.md).

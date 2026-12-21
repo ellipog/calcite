@@ -1,7 +1,7 @@
 module bench.split_realistic
 
 import std.env.{args, variable}
-import std.fs.{absolute, append_text, copy_dir_all, exists, glob, make_dir_all, metadata, read_text, remove_dir_all, write_text}
+import std.fs.{absolute, append_text, copy_dir_all, exists, glob, make_dir_all, metadata, read_text, remove_dir_all, remove_file, write_text}
 import std.io.{flush}
 import std.json
 import std.json.{Json}
@@ -16,6 +16,8 @@ const PORT: usize = 25687
 const SEED: i64 = 84756
 const WARMUP: f64 = 20.0
 const SAMPLE_TICKS: i64 = 200
+// How far each bot walks from where it stands, the swarm's `--roam`.
+const ROAM: i64 = 16
 const MODES: [(str, usize); 6] = [("whole", 4), ("split-1", 1), ("split-2", 2), ("split-4", 4), ("split-8-shared", 8), ("split-16", 16)]
 
 fn cpu_list(pool: usize, server: bool) -> String {
@@ -40,6 +42,58 @@ fn bot_count() -> usize {
 
 fn center(owner: usize) -> usize {
     return 512 + owner * 1024
+}
+
+// With `CALCITE_REALISTIC_HUB` set to a spacing in blocks, every bot stands at the first site, on a
+// square grid that far apart, so they're all one crowded region; else they're spread over the eight
+// sites, a region each.
+fn hub_spacing() -> usize? {
+    let value = variable("CALCITE_REALISTIC_HUB") else return none
+    let spacing = usize.parse(value)!
+    assert(spacing >= 1 and spacing <= 64, "CALCITE_REALISTIC_HUB must be between 1 and 64 blocks")
+    return some(spacing)
+}
+
+fn regions() -> usize {
+    return if hub_spacing() != none { 1 } else { 8 }
+}
+
+// Where the bot `i` of `count` stands. In a hub each stands on its own pad (`hub_pads`).
+fn place(i: usize, count: usize) -> (i64, i64, i64) {
+    let spacing = hub_spacing() else return (i64.wrap(center(i % 8)), 128, 128)
+    var side = 1usize
+    while side * side < count {
+        side += 1
+    }
+    let half = i64.wrap((side - 1) * spacing) / 2
+    return (i64.wrap(center(0)) - half + i64.wrap((i % side) * spacing), 128, 128 - half + i64.wrap((i / side) * spacing))
+}
+
+// The swarm doesn't fall, so in a hub each bot gets a floor of stone at y 127 under all of its roam,
+// with air above it, a row of bots at a time. A bedrock block first makes the air fill change at least
+// one block, so it never fails.
+fn hub_pads(server: Child, file: String, count: usize) {
+    var first = 0usize
+    while first < count {
+        let (x0, _, z) = place(first, count)
+        var end = first + 1
+        while end < count {
+            let (_, _, next) = place(end, count)
+            if next != z { break }
+            end += 1
+        }
+        let (x1, _, _) = place(end - 1, count)
+        command(server, file.copy(), "forceload add {x0 - ROAM} {z - ROAM} {x1 + ROAM} {z + ROAM}", "force loaded")
+        pause(server, file.copy(), 2.0)
+        for i in first..end {
+            let (x, _, _) = place(i, count)
+            command(server, file.copy(), "setblock {x} 127 {z} bedrock", "Changed the block")
+            command(server, file.copy(), "fill {x - ROAM} 127 {z - ROAM} {x + ROAM} 132 {z + ROAM} air", "Successfully filled")
+            command(server, file.copy(), "fill {x - ROAM} 127 {z - ROAM} {x + ROAM} 127 {z + ROAM} stone", "Successfully filled")
+        }
+        send(server, "forceload remove all")
+        first = end
+    }
 }
 
 fn log_until(server: Child, file: String, needle: String, count: usize = 1) -> String {
@@ -83,7 +137,7 @@ fn stop(server: own Child, file: String, split: bool) {
     send(server, "stop")
     if split {
         let stats = log_until(server, file.copy(), "live regions: ticks=")
-        assert(stats.contains("peak-actors=8,") and not stats.contains("entity-turns=0,"), stats)
+        assert(stats.contains("peak-actors={regions()},") and (regions() == 1 or not stats.contains("entity-turns=0,")), stats)
         println(stats)
     }
     while let line = server.read_line(1000) {
@@ -138,6 +192,9 @@ fn prepare(dir: String, binary: String, radius: usize, flat: bool) {
         }
         send(server, "forceload remove all")
     }
+    if hub_spacing() != none {
+        hub_pads(server, file.copy(), bot_count())
+    }
     command(server, file.copy(), "setworldspawn 512 128 128", "Set the world spawn")
     command(server, file.copy(), "weather rain 6000", "Set the weather to rain")
     if flat {
@@ -183,6 +240,36 @@ fn validate_swarm(report: String, count: usize) {
     assert(data.get("joined") == some(Json.Int(i64.wrap(count))) and data.get("closed") == some(Json.Int(0)), report)
 }
 
+// Sends each bot to its place as soon as it joins, since the swarm walks from the first tick and
+// doesn't fall: one left at the spawn while the rest join can walk off a ledge and be kicked for
+// flying. Returns once every bot has been teleported.
+fn place_bots(server: Child, file: String, count: usize) {
+    let began = unsafe { Instant.now() }
+    var joined = 0usize
+    var teleported = 0usize
+    while teleported < count {
+        if unsafe { Instant.now() }.secs_since(began) >= 300.0 {
+            server.kill()
+            panic("{file}: {joined} bots joined, {teleported} teleported")
+        }
+        if let line = server.read_line(250) {
+            append_text(file.copy(), "{line}\n")!
+            if let at = line.find(" logged in with entity id") {
+                let words = line[..at].split_whitespace()
+                let word = words[words.len() - 1].copy()
+                let name = word[..word.find("[")!].copy()
+                let (x, y, z) = place(usize.parse(name[3..])!, count)
+                send(server, "tp {name} {x}.5 {y} {z}.5")
+                joined += 1
+            } else if line.contains("Teleported bot") {
+                teleported += 1
+            }
+        } else {
+            assert(server.try_wait() == none, "{file}: server ended early")
+        }
+    }
+}
+
 fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize, split: bool, profile: bool, record: bool) -> String {
     make_dir_all(dir.copy())!
     copy_dir_all("{fixture}/world", "{dir}/world")!
@@ -193,12 +280,8 @@ fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize,
     _ = log_until(server, file.copy(), "Done (")
     let swarm_log = "{dir}/swarm.txt"
     let count = bot_count()
-    var bots = Command.new("/usr/bin/taskset").args(["-c", cpu_list(pool, false), swarm.copy(), "{PORT}", "{count}", "40", "600", "{view()}", "--walk-at-once", "--roam=16", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
-    _ = log_until(server, file.copy(), "logged in with entity id", count)
-    for i in 0..count {
-        send(server, "tp bot{i} {center(i % 8)}.5 128 128.5")
-    }
-    _ = log_until(server, file.copy(), "Teleported bot", count)
+    var bots = Command.new("/usr/bin/taskset").args(["-c", cpu_list(pool, false), swarm.copy(), "{PORT}", "{count}", "40", "600", "{view()}", "--walk-at-once", "--roam={ROAM}", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
+    place_bots(server, file.copy(), count)
     pause(server, file.copy(), WARMUP)
     if profile {
         command(server, file.copy(), "profile start --local", "Profiler started")
@@ -285,7 +368,8 @@ fn ab(out: String, fixture: String, base: String, head: String, swarm: String, b
             deltas[k].push((sums[1][k] - sums[0][k]) / 2.0)
         }
     }
-    var summary = "mode={mode} blocks={blocks} bots={bot_count()} view={view()}\n"
+    let layout = if let spacing = hub_spacing() { "hub={spacing}" } else { String("sites=8") }
+    var summary = "mode={mode} blocks={blocks} bots={bot_count()} view={view()} {layout}\n"
     for (k, label) in ["mean", "p50", "p95"].enumerate() {
         let improved = deltas[k].filter(|d| d < 0.0).len()
         summary.push_str("{label}: base {median(legs[0][k].copy())} head {median(legs[1][k].copy())} median delta {median(deltas[k].copy())} ms/tick, head faster in {improved}/{blocks} blocks\n")
@@ -296,7 +380,7 @@ fn ab(out: String, fixture: String, base: String, head: String, swarm: String, b
 
 fn check_topology(file: String, output: String, pool: usize, split: bool) {
     let prefix = "lockstep topology: pool={pool}, peak-logical-owners="
-    let expected = if split { "8, peak-world-actors=8" } else { ", peak-world-actors=1" }
+    let expected = if split { "{regions()}, peak-world-actors={regions()}" } else { ", peak-world-actors=1" }
     for line in output.lines() {
         if line.starts_with(prefix) and line.ends_with(expected) {
             println(line)
@@ -323,6 +407,9 @@ fn replay(dir: String, binary: String, pool: usize, split: bool) {
     let cmp = Command.new("/usr/bin/cmp").args(["{dir}/recorded.packets", "{dir}/replayed.packets"]).output()!
     assert(cmp.status.success(), "{dir}: {cmp.text()}{cmp.error_text()}")
     println("{dir}: {bytes} byte-identical raw packet bytes")
+    // A hub's two streams can take half of a small disk, and the next leg needs it.
+    remove_file("{dir}/recorded.packets")!
+    remove_file("{dir}/replayed.packets")!
 }
 
 pub fn main() {

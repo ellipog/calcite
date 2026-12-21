@@ -1,0 +1,107 @@
+module test.cal_2454
+
+// A hot region is cut for chunk ticking (CAL-2454). Hub stands alone at the origin, so its region
+// holds every chunk that ticks, chunks -2..2. With the limits low, the barrier's weighing cuts it
+// on the grid into the four cells that meet at chunk 0, 0, which abut, while entities keep the
+// region as their owner. Grass a block from each cut, on dirt, spreads across the cuts: each cell's
+// chunks read their neighbours' as the wave found them and send what they spread there as mail,
+// made where the block is still dirt once every cell's own writes are. A load between
+// the limits leaves the cut as it is; under the lower one it joins again, and over the upper one
+// it's cut again with new cells. Pool 1 and pool 3 give the same blocks.
+
+import server.regions.{GLOBAL}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn run(v: Vanilla, rsa: RsaKey, threads: usize) -> String {
+    set_workers(threads)
+    let folder = "cal2454-{threads}"
+    let (made, _) = one_player(v, rsa, folder.copy(), "Hub", true, some(100))
+    var rig = made
+    rig.server.enable_live_actors()
+    rig.server.set_hot_limits_for_test(10, 5)
+    rig.tick_n(3)
+    let region = rig.server.chunk_owner_for_test(0, 0, 0)
+    check(region != GLOBAL, "Hub has no region")
+    rig.server.reseed_levels(0, 2454)
+    rig.console("time set 1000")
+    // Dirt over the claim and the ring around it, and grass a block from each cut on both sides,
+    // so the dirt on the cuts' first rows is spread to from both cells.
+    let dirt = answer(mut rig, "fill -48 -61 -48 63 -61 63 dirt")
+    check(dirt.contains("Successfully filled"), "dirt: {dirt}")
+    for line in ["-1 -61 -32 -1 -61 31", "1 -61 -32 1 -61 31", "-32 -61 -1 31 -61 -1", "-32 -61 1 31 -61 1"] {
+        let seed = answer(mut rig, "fill {line} grass_block")
+        check(seed.contains("Successfully filled"), "grass at {line}: {seed}")
+    }
+    let grass = rig.server.block_state_for_test(0, 1, -61, 0)
+    // An item thrown across the cut at x 0.
+    let thrown = answer(mut rig, "summon item -3.5 -60 8.5 \{Item:\{id:\"minecraft:stone\",count:1\},Motion:[0.6d,0.2d,0.0d],PickupDelay:32767s\}")
+    check(thrown.contains("Summoned"), "item: {thrown}")
+    // The first weighing past the limit cuts the region into the four cells around the corner.
+    rig.tick_n(20)
+    let (cell, cells) = rig.server.work_owner_for_test(0, 0, 0)
+    check(cells.len() == 4, "the region was cut into {cells.len()} cells: {rig.server.hot_cuts_for_test()}")
+    check(cell != region and not cells.contains(region), "the region kept chunk 0, 0 for chunk ticking")
+    for (x, z) in [(-1, -1), (-1, 0), (0, -1)] {
+        check(rig.server.work_owner_for_test(0, x, z).0 != cell, "chunk {x}, {z} shares a cell with chunk 0, 0")
+        check(rig.server.chunk_owner_for_test(0, x, z) == region, "chunk {x}, {z} left the region for entities")
+    }
+    check(rig.server.work_owner_for_test(0, 3, 0).0 == GLOBAL, "the ring was cut")
+    check(rig.server.live_actor_count() == 1, "the cut made {rig.server.live_actor_count()} actors")
+    rig.console("gamerule random_tick_speed 1000")
+    rig.tick_n(40)
+    let (border, sent, stale) = rig.server.weather_border_for_test(0)
+    let (across, across_stale) = rig.server.weather_across_for_test()
+    var spread = 0u64
+    for x in -32..32 {
+        for z in -32..32 {
+            if rig.server.block_state_for_test(0, x, -61, z) == grass {
+                spread += 1
+            }
+        }
+    }
+    let item = answer(mut rig, "execute if entity @e[type=item,x=0,y=-64,z=0,dx=15,dy=10,dz=15]")
+    // Between the limits, the cut stays; under the lower, it joins again; over the upper, it's
+    // cut again into new cells.
+    rig.server.set_hot_limits_for_test(1000000, 5)
+    rig.tick_n(60)
+    let kept = rig.server.hot_cuts_for_test()
+    let still = rig.server.work_owner_for_test(0, 0, 0)
+    rig.server.set_hot_limits_for_test(1000000, 1000000)
+    rig.tick_n(20)
+    let joined = rig.server.work_owner_for_test(0, 0, 0)
+    rig.server.set_hot_limits_for_test(10, 5)
+    rig.tick_n(20)
+    let (again, recut) = rig.server.work_owner_for_test(0, 0, 0)
+    println("pool={unsafe { workers() }} border={border} letters={sent} stale={stale} across={across} across_stale={across_stale} grass={spread} {rig.server.hot_cuts_for_test()} item={item}")
+    check(border >= 16, "only {border} border chunks went to workers")
+    check(across > 0, "no letter crossed the cuts")
+    check(sent >= across and stale >= across_stale, "{sent} letters in all, {stale} stale")
+    check(spread > 1000, "grass spread to {spread} blocks")
+    check(item.contains("Test passed"), "the item didn't cross the cut: {item}")
+    check(kept == "peak-cut-cells=4, cuts=1, joins=0" and still.0 == cell and still.1 == cells, "the cut changed between the limits: {kept}")
+    check(joined.0 == region and joined.1 == [region], "the cut didn't join again: {joined.1}")
+    check(recut.len() == 4 and again != cell and not recut.contains(cell), "the cut came back with {recut}")
+    check(rig.server.hot_cuts_for_test() == "peak-cut-cells=4, cuts=2, joins=1", "cuts: {rig.server.hot_cuts_for_test()}")
+    let snapshot = rig.server.block_box_snapshot(0, -48, -61, -48, 63, -55, 63).0
+    stopped(mut rig)
+    return snapshot
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let one = run(v, rsa, 1)
+    let three = run(v, rsa, 3)
+    set_workers(original)
+    check(one == three, "the blocks differ between pool 1 and pool 3")
+    println("ok")
+}
