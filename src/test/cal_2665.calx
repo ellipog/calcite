@@ -1,0 +1,245 @@
+/// Test for CAL-2665: `Entities.prey_near` goes through the sections that hold a species its mob
+/// may want, and finds the same mobs in the same order as vanilla's search of every section in
+/// reach, `EntitySectionStorage.forEachAccessibleNonEmptySection`: sections by their keys, each
+/// one's entities as they came into it, then those the mob keeps wherever they are.
+///
+/// The model here keeps each section's entities itself, from what's added, moved and removed, and
+/// is asked after every round, with crowded sections, negative ones and mobs with targets,
+/// attackers and owners in reach, out of it and gone.
+module test.cal_2665
+
+import nbt.snbt.{parse_compound}
+import registry.registries.{Registries}
+import server.play.{block_states}
+import std.random.{Random}
+import test.support.hostile.{Vanilla, load_vanilla_data}
+import world.collision.{Aabb}
+import world.entities.{Entities}
+import world.item_entity.{ItemEntity}
+import world.leash.{Held, Leash}
+import world.living.{LivingFacts}
+import world.mob.{ENDER_DRAGON, EVOKER, FOX, IRON_GOLEM, Mob, SPECIES_TOP, TRADER_LLAMA, WOLF, ZOMBIE}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2665: {what}")
+    }
+}
+
+fn facts_of(registries: Registries) -> Facts {
+    let blocks = registries.find_builtin(String("block"))!
+    let fluids = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[blocks].copy(), registries.builtin[fluids].copy(), table)!
+}
+
+fn cell(v: f64) -> i32 {
+    return i32.saturate(v.floor()) >> 4
+}
+
+/// `SectionPos.asLong`.
+fn key_of(x: i32, y: i32, z: i32) -> i64 {
+    return ((i64(x) & 0x3fffff) << 42) | ((i64(z) & 0x3fffff) << 20) | (i64(y) & 0xfffff)
+}
+
+struct Model {
+    // Each section with what's in it, in the order it came.
+    sections: List<(i64, List<i32>)> = List<(i64, List<i32>)>()
+}
+
+impl Model {
+    fn take_out(mut self, id: i32) {
+        for i in 0..self.sections.len() {
+            if self.sections[i].1.contains(id) {
+                self.sections[i].1 = self.sections[i].1.filter(|other| other != id)
+            }
+        }
+        self.sections = self.sections.filter(|s| not s.1.is_empty())
+    }
+
+    fn put(mut self, id: i32, key: i64) {
+        for i in 0..self.sections.len() {
+            if self.sections[i].0 == key {
+                self.sections[i].1.push(id)
+                return
+            }
+        }
+        self.sections.push((key, [id]))
+    }
+
+    // Goes to the section `key`, last in it, unless it's there already.
+    fn move_to(mut self, id: i32, key: i64) {
+        for (k, ids) in self.sections {
+            if k == key and ids.contains(id) {
+                return
+            }
+        }
+        self.take_out(id)
+        self.put(id, key)
+    }
+}
+
+fn section_of(m: Mob) -> i64 {
+    return key_of(cell(m.living.body.x), cell(m.living.body.y), cell(m.living.body.z))
+}
+
+fn expected(es: Entities, mobs: List<i32>, model: Model, a: Mob, lf: LivingFacts) -> List<i32> {
+    let me = a.living.body.id
+    let follow = a.living.cached_follow_range_val(lf)
+    let r = if a.species == EVOKER { follow.max(16.0) } else if a.species == WOLF { follow.max(24.0) } else if a.species == FOX or a.species == IRON_GOLEM { follow.max(32.0) } else { follow }
+    let b = a.living.body.bounding_box()
+    let wide = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
+    var hurter: i32? = none
+    if let who = a.living.hurt_by_mob {
+        for id in mobs {
+            if es.mob(id).living.body.uuid == who {
+                hurter = some(id)
+            }
+        }
+    }
+    var holder: i32? = none
+    if a.species == TRADER_LLAMA {
+        if let h = a.leash_holder() {
+            holder = some(h.id)
+        }
+    }
+    let kept: List<i32?> = [a.target, a.owner_target, a.wololo, holder, a.offered_to, hurter]
+    var keys = List<i64>()
+    for (key, _) in model.sections {
+        keys.push(key)
+    }
+    keys.sort()
+    var out = List<i32>()
+    for key in keys {
+        let x = i32.wrap(key >> 42)
+        let z = i32.wrap((key << 22) >> 42)
+        let y = i32.wrap((key << 44) >> 44)
+        if x < cell(wide.min_x - 2.0) or x > cell(wide.max_x + 2.0) or y < cell(wide.min_y - 4.0) or y > cell(wide.max_y) or z < cell(wide.min_z - 2.0) or z > cell(wide.max_z + 2.0) {
+            continue
+        }
+        for (k, ids) in model.sections {
+            if k != key {
+                continue
+            }
+            for id in ids {
+                if id == me or not mobs.contains(id) {
+                    continue
+                }
+                let o = es.mob(id)
+                if o.living.body.bounding_box().intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) and (kept.contains(some(id)) or a.prey_wants_species(o.species)) {
+                    out.push(id)
+                }
+            }
+        }
+    }
+    for other in kept {
+        if let id = other {
+            if id != me and mobs.contains(id) and not out.contains(id) {
+                out.push(id)
+            }
+        }
+    }
+    return out
+}
+
+fn place(rng: mut Random, spread: i64) -> (f64, f64, f64) {
+    // A third of them crowd two sections, either side of 0.
+    if rng.range(0, 3) == 0 {
+        return (f64.nearest(rng.range(0, 24)) - 12.0, 64.5, f64.nearest(rng.range(0, 12)) + 0.25)
+    }
+    return (f64.nearest(rng.range(0, spread * 2)) - f64.nearest(spread) + 0.5, f64.nearest(rng.range(0, 120)) - 20.0, f64.nearest(rng.range(0, spread * 2)) - f64.nearest(spread) + 0.5)
+}
+
+fn rounds(v: Vanilla, seed: u64, count: i32, spread: i64, zombies: bool) -> i64 {
+    let f = facts_of(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var rng = Random.new(seed)
+    var es = Entities.new()
+    var model = Model {}
+    var alive = List<i32>()
+    var next = 100
+    var found = 0i64
+    for round in 0..6 {
+        for _ in 0..(if round == 0 { count } else { count / 6 }) {
+            let (x, y, z) = place(mut rng, spread)
+            let species = i32.wrap(rng.range(0, i64(SPECIES_TOP)))
+            // The dragon's parts are entities of their own.
+            let kind = if species == ENDER_DRAGON or (zombies and rng.range(0, 4) != 0) { ZOMBIE } else { species }
+            let m = Mob.made(lf, mf, kind, 0u32, next, i64(next), x, y, z)
+            model.put(next, section_of(m))
+            es.add_mob(m)
+            alive.push(next)
+            next += 1
+        }
+        for _ in 0..8 {
+            let (x, y, z) = place(mut rng, spread)
+            let item = parse_compound(String("\{id: \"minecraft:bread\", count: 1\}"))!
+            es.add(ItemEntity.new(next, i64(next), x, y, z, item))
+            model.put(next, key_of(cell(x), cell(y), cell(z)))
+            next += 1
+        }
+        // Those of before too, some of which are gone by the time they're asked for.
+        let mobs = alive.copy()
+        for id in mobs {
+            let what = rng.range(0, 10)
+            if what == 0 {
+                es.remove(id)
+                model.take_out(id)
+                alive = alive.filter(|other| other != id)
+            } else if what < 5 {
+                var m = es.lend_mob(id) ?? panic("no mob {id}")
+                let (x, y, z) = place(mut rng, spread)
+                m.living.body.x = x
+                m.living.body.y = y
+                m.living.body.z = z
+                let key = section_of(m)
+                es.give_back_mob(m)
+                model.move_to(id, key)
+            }
+        }
+        for id in alive {
+            var a = es.mob(id).copy()
+            // One it has to do with, here or gone, near or far.
+            let who = mobs[usize.wrap(rng.range(0, i64.wrap(mobs.len())))]
+            let what = rng.range(0, 8)
+            if what == 0 {
+                a.target = some(who)
+            } else if what == 1 {
+                a.owner_target = some(who)
+            } else if what == 2 {
+                a.wololo = some(who)
+            } else if what == 3 {
+                a.offered_to = some(who)
+            } else if what == 4 and alive.contains(who) {
+                a.living.hurt_by_mob = some(es.mob(who).living.body.uuid)
+            } else if what == 5 and alive.contains(who) {
+                a.leash = some(Leash { holder: some(Held { id: who, uuid: es.mob(who).living.body.uuid }) })
+            }
+            let want = expected(es, alive, model, a, lf)
+            var got = List<i32>()
+            for p in es.prey_near(a, lf) {
+                if p.id != id {
+                    got.push(p.id)
+                }
+            }
+            check(got == want, "round {round}: mob {id} of species {a.species} found {got}, not {want}")
+            found += i64.wrap(want.len())
+        }
+    }
+    return found
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    // Close together: more sections in reach than any species has. Then far apart, where a common
+    // species has more sections than there are in reach.
+    let near = rounds(v, 2665u64, 150, 40, false)
+    check(near > 1000, "only {near} found close together")
+    let far = rounds(v, 5662u64, 400, 260, true)
+    check(far > 1000, "only {far} found far apart")
+    println("ok 1 prey_near finds what a search of every section does ({near} and {far} found)")
+    println("ok")
+}

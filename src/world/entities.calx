@@ -89,7 +89,7 @@ import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, 
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
 import world.mob.{ALLAY, AXOLOTL, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
-import world.mob.{SimpleMobSnap, WakeBedWriter, WakeCtx, despawn_distance}
+import world.mob.{SPECIES_TOP, SimpleMobSnap, WakeBedWriter, WakeCtx, despawn_distance}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel, SentBlock}
@@ -1820,6 +1820,35 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
     return r
 }
 
+// The sections a search box takes in, both ends included.
+struct SectionSpan {
+    x0: i32
+    y0: i32
+    z0: i32
+    x1: i32
+    y1: i32
+    z1: i32
+}
+
+// The sections with mobs of one species, each with how many it has, and each section's place here.
+struct SpeciesSections {
+    counts: List<(i64, i32)> = List<(i64, i32)>()
+    place: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+}
+
+impl SectionSpan {
+    fn sections(self) -> i64 {
+        return (i64(self.x1) - i64(self.x0) + 1) * (i64(self.y1) - i64(self.y0) + 1) * (i64(self.z1) - i64(self.z0) + 1)
+    }
+
+    fn holds(self, key: i64) -> bool {
+        let x = i32.wrap(key >> 42)
+        let z = i32.wrap((key << 22) >> 42)
+        let y = i32.wrap((key << 44) >> 44)
+        return x >= self.x0 and x <= self.x1 and z >= self.z0 and z <= self.z1 and y >= self.y0 and y <= self.y1
+    }
+}
+
 // The x and z a set of rows spans, each widened by how far it may move (CAL-2305); `wild` where
 // one of them was NaN or infinite, as motion or a reach read from a save may be, which spans
 // nothing it could be told apart from (CAL-2591).
@@ -2246,10 +2275,16 @@ pub struct Entities {
     chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
     // Parallel non-player section indices so non-player queries (`any_pushable_in`, `any_pickup_in`,
     // `found_in` without `PLAYERS`) skip all players in O(1) while preserving exact section order.
-    non_player_sections: OpenHashMap<i64, List<(i32, usize)>> = OpenHashMap<i64, List<(i32, usize)>>()
+    // Each row is an entity's ID, its species (`NOT_MOB` for one that's no mob, `UNSORTED` for one
+    // not known yet) and its place in `home`.
+    non_player_sections: OpenHashMap<i64, List<(i32, i32, usize)>> = OpenHashMap<i64, List<(i32, i32, usize)>>()
     np_section_pos: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     np_section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     non_player_chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
+    // By species, the sections with mobs of it in `non_player_sections` and how many each has, and
+    // the species with any, so a search for a few species skips every other section (CAL-2665).
+    species_sections: List<SpeciesSections> = List<SpeciesSections>()
+    species_here: List<i32> = List<i32>()
     // A crossing projectile queries nonlocal rows at their sections at the cut.
     // Sparse overlays record only sections/chunks mutated during a split tick.
     cut_active: bool = false
@@ -2323,7 +2358,6 @@ pub struct Entities {
     creaking_ids: List<i32> = List<i32>()
     copper_golem_ids: List<i32> = List<i32>()
     iron_golem_ids: List<i32> = List<i32>()
-    cat_prey_ids: List<i32> = List<i32>()
     near_players_ready: bool = false
     near_players_x: List<f64> = List<f64>()
     near_players_y: List<f64> = List<f64>()
@@ -2342,7 +2376,6 @@ pub struct Entities {
     player_idx_fast: List<i32> = List<i32>()
     player_push_boxes: List<Aabb?> = List<Aabb?>()
     item_ids: OpenHashSet<i32> = OpenHashSet<i32>()
-    endermite_ids: OpenHashSet<i32> = OpenHashSet<i32>()
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
@@ -8562,12 +8595,6 @@ impl Entities {
                 self.item_ids.insert(id)
                 self.non_mob_source_ids.push(id)
             },
-            Entity.Mob(__mb94) => {
-                let m = __mb94.value else panic("empty mob")
-                if m.species == ENDERMITE {
-                    self.endermite_ids.insert(id)
-                }
-            },
             Entity.Cart(_) => self.hopper_gen += 1,
             Entity.Boat(_) => self.hopper_gen += 1,
             Entity.Arrow(_) | Entity.Thrown(_) | Entity.Fireball(_) | Entity.Stand(_) | Entity.Hanging(_) | Entity.Knot(_) => {
@@ -8592,16 +8619,6 @@ impl Entities {
         }
         if is_iron_golem and not self.iron_golem_ids.contains(id) {
             self.iron_golem_ids.push(id)
-        }
-        let is_cat_prey = match e {
-            Entity.Mob(__mb95) => {
-                let m = __mb95.value else panic("empty mob")
-                m.species == RABBIT or m.species == TURTLE
-            },
-            _ => false,
-        }
-        if is_cat_prey and not self.cat_prey_ids.contains(id) {
-            self.cat_prey_ids.push(id)
         }
         if is_llama and not self.llama_ids.contains(id) {
             self.llama_ids.push(id)
@@ -8823,7 +8840,6 @@ impl Entities {
             self.items_gone.insert(id, item_stack)
         }
         self.item_ids.remove(id)
-        self.endermite_ids.remove(id)
         if self.iron_golem_ids.contains(id) {
             var kept_golems = List<i32>()
             for g in self.iron_golem_ids {
@@ -8832,15 +8848,6 @@ impl Entities {
                 }
             }
             self.iron_golem_ids = kept_golems
-        }
-        if self.cat_prey_ids.contains(id) {
-            var kept_cp = List<i32>()
-            for g in self.cat_prey_ids {
-                if g != id {
-                    kept_cp.push(g)
-                }
-            }
-            self.cat_prey_ids = kept_cp
         }
         if let u = owned_by {
             if not self.unloading {
@@ -9964,7 +9971,7 @@ impl Entities {
         var out = List<i32>()
         for key in secs {
             if let ids = self.non_player_sections.find(key) {
-                for (id, _) in ids {
+                for (id, _, _) in ids {
                     if id != i32.MIN {
                         out.push(id)
                     }
@@ -16676,7 +16683,7 @@ impl Entities {
                     let sec = self.non_player_sections.find(key) else continue
                     var acc_checked = false
                     var acc_ok = false
-                    for (id, cached_idx) in sec {
+                    for (id, _, cached_idx) in sec {
                         if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                             continue
                         }
@@ -16750,7 +16757,7 @@ impl Entities {
                         continue
                     }
                     let sec = self.non_player_sections.find(key) else continue
-                    for (id, cached_idx) in sec {
+                    for (id, _, cached_idx) in sec {
                         if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                             continue
                         }
@@ -16822,7 +16829,7 @@ impl Entities {
                     if not self.chunk_accessible(ck) {
                         continue
                     }
-                    for (id, cached_idx) in sec {
+                    for (id, _, cached_idx) in sec {
                         if has_thrown and self.thrown_off.contains(id) {
                             continue
                         }
@@ -16887,7 +16894,7 @@ impl Entities {
                         continue
                     }
                     let sec = self.non_player_sections.find(key) else continue
-                    for (id, cached_idx) in sec {
+                    for (id, _, cached_idx) in sec {
                         if has_thrown and self.thrown_off.contains(id) {
                             continue
                         }
@@ -17079,8 +17086,8 @@ impl Entities {
         }
     }
 
-    fn scan_found_section_np(self, sec: List<(i32, usize)>, b: Aabb, except: i32, kinds: i32, has_thrown: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
-        for (id, cached_idx) in sec {
+    fn scan_found_section_np(self, sec: List<(i32, i32, usize)>, b: Aabb, except: i32, kinds: i32, has_thrown: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
+        for (id, _, cached_idx) in sec {
             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
             }
@@ -17811,15 +17818,6 @@ impl Entities {
             }
         }
         self.iron_golem_ids.truncate(wig)
-        var wcp: usize = 0
-        for i in 0..self.cat_prey_ids.len() {
-            let cid = self.cat_prey_ids[i]
-            if self.at.contains(cid) {
-                self.cat_prey_ids[wcp] = cid
-                wcp += 1
-            }
-        }
-        self.cat_prey_ids.truncate(wcp)
         var wch: usize = 0
         for i in 0..self.chicken_ids.len() {
             let cid = self.chicken_ids[i]
@@ -25976,7 +25974,7 @@ impl Entities {
             if not self.cut_active and self.thrown_off.is_empty() and (self.running == none or self.commanding) {
                 let hlen = self.hot.len()
                 var all_hot_clear = true
-                for (oid, cached_idx) in sec {
+                for (oid, _, cached_idx) in sec {
                     if oid == id {
                         continue
                     }
@@ -28535,6 +28533,198 @@ impl Entities {
         return some(self.kin_of_mob(l, o, a.living.body.id, a.living.alive()))
     }
 
+    // The IDs `prey_near` gives the mob `a`, in the order it gives them, `wide` its box grown by
+    // its reach. `found` goes through the sections in the ascending order of their keys, and in
+    // each in the order its entities came, so going through only those that hold a species `a` may
+    // want or a mob it already has to do with, in that order, finds the same ones (CAL-2665).
+    fn prey_ids(self, a: Mob, wide: Aabb) -> List<i32> {
+        let me = a.living.body.id
+        let hurt_uuid = a.living.hurt_by_mob
+        // Those kept whatever their species, where they're in reach.
+        var kept = if a.has_pinned_prey() { a.pinned_prey() } else { List<i32>() }
+        for other in [a.owner_target, a.wololo, a.offered_to] {
+            if let id = other {
+                kept.push(id)
+            }
+        }
+        var trader_holder: i32? = none
+        if a.species == TRADER_LLAMA {
+            if let h = a.leash_holder() {
+                if not h.player and h.knot == none {
+                    trader_holder = some(h.id)
+                    kept.push(h.id)
+                }
+            }
+        }
+        let hurter = if let who = hurt_uuid { self.mob_with_uuid(who) } else { none }
+        if let id = hurter {
+            kept.push(id)
+        }
+        var ids = List<i32>()
+        self.push_prey_in(a, wide, kept, mut ids)
+        if let t = a.target {
+            if t != me and self.at.contains(t) and not ids.contains(t) {
+                ids.push(t)
+            }
+        }
+        // Those a plugin's `mob_ai` told it to target or attack this tick (CAL-1799).
+        for t in a.ordered_prey() {
+            if t != me and self.at.contains(t) and not ids.contains(t) {
+                ids.push(t)
+            }
+        }
+        // An iron golem's `offered_to`, the one it offers a flower to, is `OfferFlowerGoal`'s
+        // `entity` (CAL-1257).
+        for other in [a.ranged_target(), a.owner_target, a.wololo, trader_holder, a.offered_to] {
+            let id = other else continue
+            if id != me and self.at.contains(id) and not ids.contains(id) {
+                ids.push(id)
+            }
+        }
+        if let id = hurter {
+            if id != me and not ids.contains(id) {
+                ids.push(id)
+            }
+        }
+        return ids
+    }
+
+    // The mob here of the UUID `who`, whoever's, even one gone this tick whose row is still here.
+    fn mob_with_uuid(self, who: (i64, i64)) -> i32? {
+        if let id = self.by_uuid.get(who) {
+            if let row = self.at.get(id) {
+                if self.mob_row_is(row, who) == some(id) {
+                    return some(id)
+                }
+            }
+        }
+        // A player's is no mob's.
+        if self.online_players.contains(who) {
+            return none
+        }
+        for row in 0..self.home.len() {
+            if let id = self.mob_row_is(row, who) {
+                return some(id)
+            }
+        }
+        return none
+    }
+
+    // The ID of the mob at `row` where its UUID is `who`.
+    fn mob_row_is(self, row: usize, who: (i64, i64)) -> i32? {
+        if let s = self.skipped_read(row) {
+            if s.uuid != who {
+                return none
+            }
+        }
+        let e = self.stores[self.source(row)].rows[self.offset[row]] else return none
+        let Entity.Mob(boxed) = e.value else return none
+        let o = boxed.value else panic("empty mob")
+        return if o.living.body.uuid == who { some(o.living.body.id) } else { none }
+    }
+
+    // Adds to `ids` the mobs other than `a` whose boxes meet `wide`, of a species it may want or
+    // among `kept`, as `found` finds them and in its order.
+    fn push_prey_in(self, a: Mob, wide: Aabb, kept: List<i32>, ids: mut List<i32>) {
+        let reach = SectionSpan {
+            x0: section(wide.min_x - 2.0),
+            y0: section(wide.min_y - 4.0),
+            z0: section(wide.min_z - 2.0),
+            x1: section(wide.max_x + 2.0),
+            y1: section(wide.max_y),
+            z1: section(wide.max_z + 2.0),
+        }
+        var wanted = List<usize>()
+        var listed = 0i64
+        for species in self.species_here {
+            if species == UNSORTED or a.prey_wants_species(species) {
+                let s = usize.wrap(species)
+                wanted.push(s)
+                listed += i64.wrap(self.species_sections[s].counts.len())
+            }
+        }
+        var keys = List<i64>()
+        // Species with more sections than are in reach: those in reach are gone through instead.
+        if listed > reach.sections() {
+            for sx in reach.x0..=reach.x1 {
+                for sz in reach.z0..=reach.z1 {
+                    let secs = self.non_player_chunk_sections.find(ChunkPos { x: sx, z: sz }.pack()) else continue
+                    for key in secs {
+                        if reach.holds(key) {
+                            keys.push(key)
+                        }
+                    }
+                }
+            }
+        } else {
+            for s in wanted {
+                for (key, _) in self.species_sections[s].counts {
+                    if reach.holds(key) {
+                        keys.push(key)
+                    }
+                }
+            }
+        }
+        for id in kept {
+            // A player's section isn't looked through for them: they're no mob.
+            if self.at.contains(id) {
+                if let key = self.section_of.get(id) {
+                    if reach.holds(key) {
+                        keys.push(key)
+                    }
+                }
+            }
+        }
+        if keys.is_empty() {
+            return
+        }
+        if keys.len() > 1 {
+            keys.sort()
+        }
+        let me = a.living.body.id
+        let has_thrown = not self.thrown_off.is_empty()
+        let all_local = self.running == none or self.commanding
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if (i > 0 and keys[i - 1] == key) or not self.chunk_accessible(section_chunk(key).pack()) {
+                continue
+            }
+            let sec = self.non_player_sections.find(key) else continue
+            for (id, species, cached_row) in sec {
+                if species == NOT_MOB or id == me {
+                    continue
+                }
+                let named = kept.contains(id)
+                if not named and species != UNSORTED and not a.prey_wants_species(species) {
+                    continue
+                }
+                if has_thrown and self.thrown_off.contains(id) {
+                    continue
+                }
+                let row = if cached_row == usize(u32.MAX) { self.at.get(id) ?? cached_row } else { cached_row }
+                if row == usize(u32.MAX) or (not all_local and self.nonlocal(row)) {
+                    continue
+                }
+                var in_box = false
+                if not self.cut_active and row < self.hot.len() {
+                    let h = self.hot[row]
+                    if h.valid {
+                        if not (h.min_x < wide.max_x and h.max_x > wide.min_x and h.min_z < wide.max_z and h.max_z > wide.min_z and h.min_y < wide.max_y and h.max_y > wide.min_y) {
+                            continue
+                        }
+                        in_box = true
+                    }
+                }
+                let slot = self.stores[self.source(row)].rows[self.offset[row]] else continue
+                let Entity.Mob(boxed) = slot.value else continue
+                let o = boxed.value else panic("empty mob")
+                if (in_box or mob_intersects(o.living.body, wide)) and (named or a.prey_wants_species(o.species)) {
+                    ids.push(id)
+                }
+            }
+        }
+    }
+
     // The other mobs the mob `a` may take up as its target this tick, or has as one, or that hurt
     // it, as they are to it (CAL-244): those whose boxes meet its own grown by its follow range
     // each way, as `found` finds them, the level's order, which `getEntitiesOfClass` has; then its
@@ -28552,214 +28742,7 @@ impl Entities {
         let b = a.living.body.bounding_box()
         let wide = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
         let me = a.living.body.id
-        let hurt_uuid = a.living.hurt_by_mob
-        let owner_t = a.owner_target
-        let wololo = a.wololo
-        let offered = a.offered_to
-        var trader_holder: i32? = none
-        if a.species == TRADER_LLAMA {
-            if let h = a.leash_holder() {
-                if not h.player and h.knot == none {
-                    trader_holder = some(h.id)
-                }
-            }
-        }
-        var hurt_found = false
-        var ids = List<i32>()
-        var used_golem_fast = false
-        let is_cube = cube_kind(a.species)
-        let is_cat = a.species == CAT
-        if not self.cut_active and (is_cube or is_cat) and hurt_uuid == none and owner_t == none and wololo == none and offered == none and trader_holder == none {
-            var mob_pinned = false
-            if a.has_pinned_prey() {
-                for pid in a.pinned_prey() {
-                    if self.at.contains(pid) {
-                        mob_pinned = true
-                        break
-                    }
-                }
-            }
-            if not mob_pinned {
-                if is_cat {
-                    if self.cat_prey_ids.is_empty() {
-                        return List<Follower>()
-                    }
-                    let x0 = section(wide.min_x - 2.0)
-                    let y0 = section(wide.min_y - 4.0)
-                    let z0 = section(wide.min_z - 2.0)
-                    let x1 = section(wide.max_x + 2.0)
-                    let y1 = section(wide.max_y + 0.0)
-                    let z1 = section(wide.max_z + 2.0)
-                    var hit_id: i32 = -1
-                    var hits: usize = 0
-                    let has_thrown = not self.thrown_off.is_empty()
-                    for cid in self.cat_prey_ids {
-                        if cid == me or (has_thrown and self.thrown_off.contains(cid)) {
-                            continue
-                        }
-                        let sk = self.section_of.get(cid) else continue
-                        let gc = section_chunk(sk)
-                        let sy = i32.wrap((sk << 44) >> 44)
-                        if gc.x < x0 or gc.x > x1 or gc.z < z0 or gc.z > z1 or sy < y0 or sy > y1 {
-                            continue
-                        }
-                        if not self.chunk_accessible(gc.pack()) {
-                            continue
-                        }
-                        let idx = self.at.get(cid) else continue
-                        if self.nonlocal(idx) {
-                            continue
-                        }
-                        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                        if let Entity.Mob(__mb380) = slot.value {
-                            let o = __mb380.value else panic("empty mob")
-                            if (o.species == RABBIT or o.species == TURTLE) and mob_intersects(o.living.body, wide) {
-                                hit_id = cid
-                                hits += 1
-                                if hits >= 2 {
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if hits == 0 {
-                        return List<Follower>()
-                    } else if hits == 1 {
-                        ids.push(hit_id)
-                        used_golem_fast = true
-                    }
-                } else {
-                    if self.iron_golem_ids.is_empty() {
-                        return List<Follower>()
-                    }
-                    let x0 = section(wide.min_x - 2.0)
-                    let y0 = section(wide.min_y - 4.0)
-                    let z0 = section(wide.min_z - 2.0)
-                    let x1 = section(wide.max_x + 2.0)
-                    let y1 = section(wide.max_y + 0.0)
-                    let z1 = section(wide.max_z + 2.0)
-                    var hit_id: i32 = -1
-                    var hits: usize = 0
-                    let has_thrown = not self.thrown_off.is_empty()
-                    for gid in self.iron_golem_ids {
-                        if gid == me or (has_thrown and self.thrown_off.contains(gid)) {
-                            continue
-                        }
-                        let sk = self.section_of.get(gid) else continue
-                        let gc = section_chunk(sk)
-                        let sy = i32.wrap((sk << 44) >> 44)
-                        if gc.x < x0 or gc.x > x1 or gc.z < z0 or gc.z > z1 or sy < y0 or sy > y1 {
-                            continue
-                        }
-                        if not self.chunk_accessible(gc.pack()) {
-                            continue
-                        }
-                        let idx = self.at.get(gid) else continue
-                        if self.nonlocal(idx) {
-                            continue
-                        }
-                        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                        if let Entity.Mob(__mb381) = slot.value {
-                            let o = __mb381.value else panic("empty mob")
-                            if o.species == IRON_GOLEM and mob_intersects(o.living.body, wide) {
-                                hit_id = gid
-                                hits += 1
-                                if hits >= 2 {
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if hits == 0 {
-                        return List<Follower>()
-                    } else if hits == 1 {
-                        ids.push(hit_id)
-                        used_golem_fast = true
-                    }
-                }
-            }
-        }
-        let pinned = if used_golem_fast { List<i32>() } else { a.pinned_prey() }
-        let has_pinned = not pinned.is_empty()
-        // An Enderman looks only for endermites unless a goal or an attacker
-        // gives it another target. Keep the ordered search for split-region views.
-        let no_endermites = a.species == ENDERMAN and not self.cut_active and self.endermite_ids.is_empty() and not a.seeks_golems and hurt_uuid == none and not has_pinned and owner_t == none and wololo == none and offered == none
-        if not used_golem_fast and not no_endermites {
-            for cand in self.found(wide, me, 8) {
-                let idx = self.at.get(cand) else continue
-                let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                let keep = match slot.value! {
-                    Entity.Mob(__mb382) => {
-                        let o = __mb382.value else panic("empty mob")
-                        let is_hurt = hurt_uuid != none and hurt_uuid == some(o.living.body.uuid)
-                        if is_hurt {
-                            hurt_found = true
-                        }
-                        a.prey_wants_species(o.species) or (has_pinned and pinned.contains(cand)) or owner_t == some(cand) or wololo == some(cand) or offered == some(cand) or trader_holder == some(cand) or is_hurt
-                    },
-                    _ => true,
-                }
-                if keep {
-                    ids.push(cand)
-                }
-            }
-        }
-        if let t = a.target {
-            if t != me and self.at.contains(t) and not ids.contains(t) {
-                ids.push(t)
-            }
-        }
-        // Those a plugin's `mob_ai` told it to target or attack this tick (CAL-1799).
-        for t in a.ordered_prey() {
-            if t != me and self.at.contains(t) and not ids.contains(t) {
-                ids.push(t)
-            }
-        }
-        if let rt = a.ranged_target() {
-            if rt != me and self.at.contains(rt) and not ids.contains(rt) {
-                ids.push(rt)
-            }
-        }
-        if let t = owner_t {
-            if t != me and self.at.contains(t) and not ids.contains(t) {
-                ids.push(t)
-            }
-        }
-        if let w = wololo {
-            if w != me and self.at.contains(w) and not ids.contains(w) {
-                ids.push(w)
-            }
-        }
-        if let hid = trader_holder {
-            if hid != me and self.at.contains(hid) and not ids.contains(hid) {
-                ids.push(hid)
-            }
-        }
-        // An iron golem's, the one it offers a flower to, `OfferFlowerGoal`'s `entity` (CAL-1257).
-        if let o = offered {
-            if o != me and self.at.contains(o) and not ids.contains(o) {
-                ids.push(o)
-            }
-        }
-        if not hurt_found {
-            if let who = hurt_uuid {
-                for row in 0..self.home.len() {
-                    if let s = self.skipped_read(row) {
-                        if s.uuid != who {
-                            continue
-                        }
-                    }
-                    let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-                    let Entity.Mob(__mb383) = e.value else continue
-                    let o = __mb383.value else panic("empty mob")
-                    let id = o.living.body.id
-                    if o.living.body.uuid == who and id != me and not ids.contains(id) {
-                        ids.push(id)
-                        break
-                    }
-                }
-            }
-        }
+        var ids = self.prey_ids(a, wide)
         // A pufferfish's armor stands too, which puff it up, `PufferfishPuffGoal` (CAL-201), and a
         // fox's, which alert it, `FoxAlertableEntitiesSelector` (CAL-311): one seen, not invisible,
         // and no marker, `canBeSeenByAnyone`, else as one dead; one a mob may see as an enemy where
@@ -32779,7 +32762,7 @@ impl Entities {
                             continue
                         }
                         let sec = self.non_player_sections.find(key) else continue
-                        for (id, cached_idx) in sec {
+                        for (id, _, cached_idx) in sec {
                             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                                 continue
                             }
@@ -33027,7 +33010,7 @@ impl Entities {
         if not is_player {
             let np_idx = self.at.get(id) ?? usize(u32.MAX)
             if not self.non_player_sections.contains(key) {
-                self.non_player_sections.insert(key, List<(i32, usize)>())
+                self.non_player_sections.insert(key, List<(i32, i32, usize)>())
                 let k = section_chunk(key).pack()
                 if not self.non_player_chunk_sections.contains(k) {
                     self.non_player_chunk_sections.insert(k, List<i64>())
@@ -33038,7 +33021,9 @@ impl Entities {
                 }
             }
             self.np_section_pos.insert(id, self.non_player_sections[key].len())
-            self.non_player_sections[key].push((id, np_idx))
+            let species = self.section_species(np_idx)
+            self.non_player_sections[key].push((id, species, np_idx))
+            self.species_into(species, key)
             self.np_section_live.insert(key, (self.np_section_live.get(key) ?? 0usize) + 1usize)
         }
         self.section_of.insert(id, key)
@@ -33130,7 +33115,9 @@ impl Entities {
         if let np_index = self.np_section_pos.remove(id) {
             if self.non_player_sections.contains(key) {
                 if np_index < self.non_player_sections[key].len() and self.non_player_sections[key][np_index].0 == id {
-                    self.non_player_sections[key][np_index] = (i32.MIN, usize(u32.MAX))
+                    let species = self.non_player_sections[key][np_index].1
+                    self.non_player_sections[key][np_index] = (i32.MIN, NOT_MOB, usize(u32.MAX))
+                    self.species_out(species, key)
                 }
                 let np_live = (self.np_section_live.get(key) ?? 1usize) - 1usize
                 if np_live == 0usize {
@@ -33154,18 +33141,73 @@ impl Entities {
                     self.np_section_live.insert(key, np_live)
                     let nplen = self.non_player_sections[key].len()
                     if nplen >= 64usize and nplen >= np_live * 2usize {
-                        var compacted = List<(i32, usize)>()
+                        var compacted = List<(i32, i32, usize)>()
                         compacted.reserve(np_live)
-                        for (other, oidx) in self.non_player_sections[key] {
+                        for (other, species, oidx) in self.non_player_sections[key] {
                             if other != i32.MIN {
                                 self.np_section_pos.insert(other, compacted.len())
-                                compacted.push((other, oidx))
+                                compacted.push((other, species, oidx))
                             }
                         }
                         self.non_player_sections.insert(key, compacted)
                     }
                 }
             }
+        }
+    }
+
+    // The species `non_player_sections` keeps for the entity at `row`.
+    fn section_species(self, row: usize) -> i32 {
+        if row >= self.hot.len() {
+            return UNSORTED
+        }
+        let h = self.hot[row]
+        if h.kind_bit == 8 {
+            return if h.species >= 0 { h.species } else { UNSORTED }
+        }
+        return if h.kind_bit == 0 { UNSORTED } else { NOT_MOB }
+    }
+
+    // Counts a mob of `species` into the section `key`.
+    fn species_into(mut self, species: i32, key: i64) {
+        if species < 0 {
+            return
+        }
+        let s = usize.wrap(species)
+        while self.species_sections.len() <= s {
+            self.species_sections.push(SpeciesSections {})
+        }
+        if let i = self.species_sections[s].place.get(key) {
+            self.species_sections[s].counts[i].1 += 1
+            return
+        }
+        if self.species_sections[s].counts.is_empty() {
+            self.species_here.push(species)
+        }
+        self.species_sections[s].place.insert(key, self.species_sections[s].counts.len())
+        self.species_sections[s].counts.push((key, 1))
+    }
+
+    // Counts a mob of `species` out of the section `key`.
+    fn species_out(mut self, species: i32, key: i64) {
+        if species < 0 {
+            return
+        }
+        let s = usize.wrap(species)
+        let i = self.species_sections[s].place.get(key) else return
+        self.species_sections[s].counts[i].1 -= 1
+        if self.species_sections[s].counts[i].1 > 0 {
+            return
+        }
+        _ = self.species_sections[s].place.remove(key)
+        // The last takes its place.
+        let last = self.species_sections[s].counts.pop()!
+        if last.0 != key {
+            self.species_sections[s].counts[i] = last
+            self.species_sections[s].place.insert(last.0, i)
+        }
+        if self.species_sections[s].counts.is_empty() {
+            self.species_here = self.species_here.filter(|other| other != species)
         }
     }
 
@@ -33200,7 +33242,7 @@ impl Entities {
                 if id == i32.MIN {
                     continue
                 }
-                sec[j].1 = self.at.get(id) ?? usize(u32.MAX)
+                sec[j].2 = self.at.get(id) ?? usize(u32.MAX)
             }
         }
     }
@@ -35940,6 +35982,11 @@ pub const BOATS: i32 = 131072
 /// The kinds `Entities.found` gives leash knots and evoker fangs by (CAL-489).
 pub const KNOTS: i32 = 2048
 pub const FANGS: i32 = 8192
+
+// The species `non_player_sections` keeps for an entity that's no mob, and for one whose place it
+// didn't know as it came, which every search for a species looks at (CAL-2665).
+const NOT_MOB: i32 = -1
+const UNSORTED: i32 = SPECIES_TOP
 
 // The kind `Entities.found` gives a mob lent out of the level by, as it ticks (CAL-201).
 const LENT: i32 = 16384
