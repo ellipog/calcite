@@ -71,4 +71,12 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
+## Ändra en kistas titel utan att öppna den igen {#change-a-chest-title-without-reopening-it}
+
+För att byta sida i en spårad kista skickar du ändringen från `inventory_edit_virtual` till `inventory_set_virtual_title` i samma återanrop. Förbered de nya platserna på samma ändring också. En misslyckad skrivning kastar hela ändringen.
+
+## Tilldela ett helt paket {#grant-a-complete-kit}
+
+För ett paketkommando i spelarens region läser du `player_grant_sequence` och skickar nästa nummer till `player_grant_items`. Om hela paketet inte får plats läggs ingenting till. Kontrollera sekvensen igen i ett senare kommando innan du markerar paketet som uthämtat.
+
 Referens: [inventory](api/inventory.md).

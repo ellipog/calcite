@@ -79,6 +79,27 @@ Vanillas typer av höjdkartor.
 | `motion_blocking` | 4 | Det högsta block som blockerar rörelse eller håller en vätska. |
 | `motion_blocking_no_leaves` | 5 | Som `motion_blocking`, utan löv. |
 
+### BlockMirror
+
+Åt vilket håll ett blockurval speglas innan det vrids.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `none` | 0 | Lämna urvalet som det är. |
+| `left_right` | 1 | Vänd Z, så att norr och söder byter plats. |
+| `front_back` | 2 | Vänd X, så att öster och väster byter plats. |
+
+### BlockRotation
+
+Vridningen kring Y-axeln, sedd uppifrån.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `none` | 0 | Ingen vridning. |
+| `clockwise_90` | 1 | Vrid 90° medurs, från norr till öster. |
+| `clockwise_180` | 2 | Vrid 180°. |
+| `counterclockwise_90` | 3 | Vrid 90° moturs, från norr till väster. |
+
 ### BlockUpdate
 
 Hur en blockändring tillämpas, som vanillas flaggor till `setBlock`. Det vanliga värdet är `neighbors` plus `clients`. En bitmängd.
@@ -250,6 +271,7 @@ Riktningsvärden som packas i `(target >> 8) & 0xFF` för anrop av typen `CallKi
 | `serverbound` | 0 | Från klienten till servern. |
 | `clientbound` | 1 | Från servern till klienten. |
 | `closed` | 2 | Anslutningen stängdes. Anropet är skrivskyddat; nätanrop som ändrar något returnerar `wrong_phase`. |
+| `accepted` | 3 | Godkänd inloggning, före konfiguration eller väntan på bekräftelse. Paket-id är noll. Indata är den färdiga profilen som namnlös NBT med `name`, `uuid` (IntArray) och valfria `properties`. Använd `frame_emit` med `clientbound` för inloggningssvaret; `serverbound` `frame_emit`, `packet_cancel`, `packet_replace`, `frame_replace`, `connection_protocol_set`, `registry_remap_fallback`, `async_http` och `async_sql` returnerar `wrong_phase`. |
 
 ### CallKind
 
@@ -271,7 +293,7 @@ Varför värden anropar en plugins `calcite_v1_on_call`. Eventuell indata läses
 | `callback` | 11 | Ett eget blocks eller en egen entitetstyps återanrop, ett som dess `callbacks` anger, anropat på den plugin som registrerade typen. Målet är typens registerposthandtag. Indata är återanropets bit, ett `BlockCallback` eller `EntityCallback`, som en little-endian u32, och sedan den layout som återanropet anger. Det körs på ticktråden, i blockets eller entitetens region, på tickbudgeten: `use`, `break` och `interact` när spelaren agerar, en entitets `tick` när dess tur slutar, och ett blocks `neighbor`, `place`, `tick` och `random_tick` när steget som orsakade dem slutar, i den ordning de orsakades. Det kan läsa blocken i sin region med `block_get`, `blocks_read` och `world_top_y`. Svaret är tomt, eller för `use` och `interact` en byte, 1 när pluginen hanterade det och mallens egen inte körs, eller för `neighbor`, `tick`, `random_tick` och `place` en little-endian u32-fördröjning på 1 till 72000 tickar, som schemalägger en tick på blockets position när blocket där fortfarande har det tillståndet. Alla andra svar är ett misslyckande, och ett anrop som misslyckas gör inget mer. |
 | `dialog` | 12 | Spelarens första giltiga svar på en virtuell dialog, skickat bara till dess ägare på klientbudgeten. Målet är det virtuella objektets handtag. Indata är en NBT-compound med player (ett Long-spelarhandtag), button (en Int, nollbaserad) och fields (en compound av obetrodda Strings). Dess returvärde är en status, inte ett paket. |
 | `service_undo` | 13 | Ett tjänsteanrop som valt att delta ångrades. Levereras efter att det yttersta anropet slutat, i anropets omfång, med det ursprungliga tjänstehandtaget och indata. |
-| `frame` | 14 | En rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`, eller dess stängningsbesked. `target` packar protokolltillståndet (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 till servern, 1 till klienten, 2 stängd) och paket-id:t på tråden (`target >> 16`, eller 0 vid stängning). Indata (`packet_read` eller `invocation_input`) är paketets kropp utan dess längd eller paket-id, eller tom vid stängning. Använd `packet_cancel` för att släppa, `packet_replace` för att behålla samma paket-id med en ny kropp, `frame_replace` för att ändra både paket-id och kropp, och `frame_emit` för att skicka extra ramar i endera riktningen. Vid `closed` är anropet skrivskyddat. Om ett `frame`-anrop misslyckas eller får en trap stänger Calcite säkert och kopplar bort klienten. |
+| `frame` | 14 | En rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`, eller dess besked om stängning eller godkänd inloggning. `target` packar protokolltillståndet (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 till servern, 1 till klienten, 2 stängd, 3 godkänd) och paket-id:t på tråden (`target >> 16`, eller 0 vid `closed` och `accepted`). Indata (`packet_read` eller `invocation_input`) är paketets kropp utan dess längd eller paket-id, tom vid `closed`, eller den färdiga NBT-profilen vid `accepted`. Använd `packet_cancel` för att släppa, `packet_replace` för att behålla samma paket-id med en ny kropp, `frame_replace` för att ändra både paket-id och kropp, och `frame_emit` för att skicka extra ramar i endera riktningen (bara `clientbound` vid `accepted`). Vid `closed` är anropet skrivskyddat. Om ett `frame`-anrop misslyckas eller får en trap stänger Calcite säkert och kopplar bort klienten. |
 
 ### TranslateFlag
 
@@ -280,6 +302,8 @@ Flaggor som skickas till `connection_translate` vid anspråk på en anslutning f
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `own_login` | 1 | Pluginen äger inloggningsutbytet på tråden i stället för Calcites X25519-flöde för 26.4.1. Calcite skickar vidare alla inkommande inloggningsramar till `frame`-anrop och väntar på `connection_login_complete` eller `connection_disconnect`. |
+| `connection_heap` | 2 | Bara för native Calx SDK. Kör ramanrop i en privat heap per anslutning som det gjorts anspråk på, med en gräns på 256 aktiva anslutningsheapar över hela servern. Använd `calcite.abi.connection_frame` för beständigt tillstånd. Pluginens heapgräns gäller för varje anslutning. Stängning, fel eller urladdning frigör den. Andra körmiljöer returnerar `unsupported`. |
+| `notify_accepted` | 4 | Kräver `own_login`. Begär en `accepted`-ram efter alla åtkomstkontroller och eventuell väntan på dubbel inloggning. Inget besked vid nekande. |
 
 ### BlockCallback
 
@@ -972,3 +996,13 @@ En spelares matnivå och mättnad. 8 byte, justerat till 4.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Matnivå från 0 till 20. |
 | `saturation` | `f32` | 4 | Mättnad från 0 upp till matnivån. |
+
+### ExperienceStatus
+
+En spelares erfarenhet i början av återanropet. 12 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | Nuvarande nivå. |
+| `progress` | `f32` | 4 | Andelen av mätaren som är fylld mot nästa nivå. |
+| `total` | `i32` | 8 | Den lagrade räknaren `XpTotal`, oberoende av nivån och framsteget. |

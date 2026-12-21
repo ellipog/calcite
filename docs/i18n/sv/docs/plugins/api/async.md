@@ -11,7 +11,7 @@ I/O utanför ticken vars slutföranden kommer in i ticken som inspelade indata, 
 
 ## async_http
 
-Startar en HTTP- eller HTTPS-förfrågan utanför ticken. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed`) starta en.
+Startar en HTTP- eller HTTPS-förfrågan utanför ticken. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultat: [`handle:async_op`](README.md#handles). Åtgärden.
 
 ## async_sql
 
-Kör en sats på pluginens egen SQLite-databas, utanför ticken. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed`) starta en.
+Kör en sats på pluginens egen SQLite-databas, utanför ticken. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -143,3 +143,22 @@ int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
 | `op` | [`handle:async_op`](README.md#handles) | Åtgärden. |
 
 Returnerar 0 vid framgång.
+
+## async_udp_listen
+
+Lyssnar utanför ticken. Den första framgången bekräftar bindningen. Senare återanrop bär omgångar av datagram för `kit.udp_messages`. Inte tillgänglig under inspelning eller uppspelning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 232 | 1.6 | global | `udp_listen` | `async_io` | versionstålig |
+
+```c
+int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `address` | `str` | En lokal IP-adress eller `localhost` och en port från 1024 till 65535. |
+| `callback` | `u32` | Återanropsnumret. |
+
+Resultat: [`handle:async_op`](README.md#handles). Lyssnaren. Använd `kit.udp_reply` för att skicka och `async_cancel` för att stänga den.

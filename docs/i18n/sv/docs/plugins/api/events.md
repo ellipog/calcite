@@ -229,6 +229,7 @@ En spelare bröt ett block. Att avbryta återställer det. Ett brytande kan inte
 | `state` | `u32` | nej | Dess blocktillstånds-id vid körning. |
 | `drops` | `list:item` | ja | Vad det släpper. |
 | `xp` | `i32` | ja | Erfarenheten det släpper. |
+| `input_flags` | `i32` | nej | Senaste rörelsestyrning som klienten rapporterade på brytningens körningstick (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs. Det här är indata, inte fysiska tangentkoder eller bevis på rörelse. Valfritt. |
 
 ## block_place
 
@@ -342,6 +343,11 @@ En spelare tar ett tillverkningsresultat.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `recipe` | `str` | nej | Receptets id. |
 | `result` | `item` | ja | Resultatet. |
+| `grid` | `nbt` | nej | Indatastackar i början av den här omgången, med nollbaserad plats i radordning som nyckel. Tomma platser utelämnas. |
+| `width` | `i32` | nej | Rutnätets bredd, 2 för inventariet eller 3 för ett arbetsbord. |
+| `batch` | `i32` | nej | Omgångens nummer i det här klicket, från ett. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
+| `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
 
 ## entity_spawn
 
@@ -400,6 +406,9 @@ En mobb dog.
 | `weapon` | `item` | nej | Mördarens vapen vid dödsögonblicket, som en ögonblicksbild. Valfritt. |
 | `drops` | `list:item` | ja | Vad den släpper. |
 | `xp` | `i32` | ja | Erfarenheten den släpper. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen som dödade offret, när den är känd. Valfritt. |
+| `attacker` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som orsakade den dödliga skadan, om känd. Vem som får dråpet kan skilja sig. Valfritt. |
+| `direct` | `bool` | nej | Om entiteten som orsakade skadan delade ut den själv, när båda entiteterna är kända. Valfritt. |
 
 ## entity_heal
 
@@ -417,7 +426,7 @@ En levande entitet ska just läka.
 
 ## effect_apply
 
-En levande entitet ska just få en effekt.
+Innan en effekt från en brygd eller ett förbrukningsföremål når ett mål. Att avbryta hoppar bara över den här dosen.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -427,8 +436,18 @@ En levande entitet ska just få en effekt.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | nej | Effekten. |
-| `duration` | `i32` | ja | Tickar, eller -1 för oändligt. |
-| `amplifier` | `i32` | ja | Nivån minus ett. |
+| `duration` | `i32` | ja | Tickar efter vanillas skalning, eller -1 för oändligt. Ange ett positivt värde eller -1. Skrivskyddat när `instant` är true. |
+| `amplifier` | `i32` | ja | Nivån minus ett, från 0 till 255. |
+| `cause` | `str` | nej | Hur den levererades. En av `drink`, `consume`, `splash`, `cloud` eller `arrow`. |
+| `instant` | `bool` | nej | Om den här dosen tillämpas direkt i stället för att läggas till som en aktiv effekt. När true är `duration` och `flags` skrivskyddade. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som får effekten, utelämnas för mobbar. Valfritt. |
+| `potion` | `str` | nej | Grundbrygdens id med namnrymd, inklusive eventuellt prefix `long_` eller `strong_`. Saknas för egna effekter utan grundbrygd. Valfritt. |
+| `source_uuid` | `str` | nej | UUID för den som förbrukade, kastade, äger molnet eller sköt pilen, om känt. Valfritt. |
+| `flags` | `u32` | ja | Samma bitar som `entity_add_effect`. Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. Skrivskyddat när `instant` är true. |
+| `current_duration` | `i32` | nej | Tickar kvar på den aktiva effekten av den här sorten vid utskicket, eller -1 för oändligt. Saknas om målet inte har någon. Valfritt. |
+| `current_amplifier` | `i32` | nej | Förstärkaren för den aktiva effekten. Dolda effekter är uteslutna. Valfritt. |
+| `current_flags` | `u32` | nej | Visningsflaggor för den aktiva effekten, med samma bitar som `flags`. Valfritt. |
+| `cloud_uuid` | `str` | nej | Effektmolnets UUID. Upprepade doser från samma moln delar det här värdet. Finns bara för doser från moln. Valfritt. |
 
 ## projectile_hit
 
@@ -558,6 +577,8 @@ En kolv ska just skjutas ut eller dras in.
 | `pos` | `block_pos` | nej | Kolven. |
 | `extending` | `bool` | nej | Om den skjuts ut. |
 | `blocks` | `list:block_pos` | nej | Blocken den flyttar. |
+| `destroyed` | `list:block_pos` | nej | Blocken den bryter. Sedan 1.5. |
+| `affected` | `list:block_pos` | nej | Varje position som rörelsen skulle ändra, en gång var: kolven, dess huvud, de flyttade blockens gamla och nya positioner, de brutna blocken och där en klibbig kolvs indragning stoppar ett block som fortfarande rör sig. Sedan 1.5. |
 
 ## weather_change
 
@@ -764,6 +785,11 @@ En spelare dog, efter att föremål med Försvinnandets förbannelse är borta o
 | `pos` | `block_pos` | nej | Var spelaren dog. |
 | `drops` | `list:item` | ja | Staplarna från inventariet och utrustningen som spelaren släpper, i platsordning. |
 | `xp` | `i32` | ja | Erfarenheten spelaren släpper. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen som dödade offret, när den är känd. Valfritt. |
+| `attacker` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som orsakade den dödliga skadan, om känd. Vem som får dråpet kan skilja sig. Valfritt. |
+| `direct` | `bool` | nej | Om entiteten som orsakade skadan delade ut den själv, när båda entiteterna är kända. Valfritt. |
+| `killer` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som får dråpet tillgodoräknat, om det finns någon. Valfritt. |
+| `weapon` | `item` | nej | Den tillgodoräknade spelarens vapen vid dödsfallet, som en ögonblicksbild. Valfritt. |
 
 ## player_swing
 
@@ -842,6 +868,7 @@ En spelare ska just bryta ett block. Att avbryta förhindrar brytningen innan bl
 | `op` | `i64` | nej | Åtgärdens nummer i den här serversessionen. |
 | `origin` | `i64` | nej | Den direkta brytningens åtgärdsnummer, lika med `op` för direkta brytningar. |
 | `secondary` | `bool` | nej | Om en plugin begärde den här brytningen. |
+| `input_flags` | `i32` | nej | Senaste rörelsestyrning som klienten rapporterade på brytningens körningstick (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs. Det här är indata, inte fysiska tangentkoder eller bevis på rörelse. Valfritt. |
 
 ## player_mined
 
@@ -862,6 +889,7 @@ En spelare i överlevnad skördade ett block. Bara en direkt brytning kan starta
 | `secondary` | `bool` | nej | Om en plugin begärde den här brytningen. |
 | `xp` | `i32` | nej | Slutlig direkt erfarenhet som fortfarande står i kö för den här skörden efter ändringar av det som släpps. Noll om den inte finns. |
 | `instant_xp` | `bool` | ja | Sätt till true för att begära omedelbar insamling för den här skörden. Standard är false. Servern reparerar berättigad utrustning innan den ger brytaren resten. |
+| `input_flags` | `i32` | nej | Senaste rörelsestyrning som klienten rapporterade på brytningens körningstick (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs. Det här är indata, inte fysiska tangentkoder eller bevis på rörelse. Valfritt. |
 
 ## player_break_result
 
@@ -878,6 +906,7 @@ Resultatet av `try_break_as_player`, levererat bara till den plugin som begärde
 | `op` | `i64` | nej | Det försökta brytandets åtgärdsnummer, eller noll om det avvisades före brytningskontrollen. |
 | `pos` | `block_pos` | nej | Det begärda blocket. |
 | `reason` | `str` | nej | `mined` vid framgång. Annars `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` eller `not_harvestable`. |
+| `check_failed` | `bool` | nej | Sant bara om en obligatorisk brytkontroll misslyckades eller inte kunde köras. Orsaken förblir `denied`. Ett veto ensamt sätter inte det här fältet. Valfritt. |
 
 ## virtual_menu
 
@@ -939,3 +968,116 @@ Efter att ett släppt föremål ändrat en spelares inventarium, även vid en de
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `record` | `nbt` | nej | Den oföränderliga åtgärdsposten. Se guiden om händelser för dess fält. |
+
+## world_restore_result
+
+Resultatet av `world_restore`, levererat bara till den begärande pluginen medan den förblir aktiverad. Kräver `action_audit`. En konflikt ändrar ingenting.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Begäransnumret. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `record` | `nbt` | nej | Utfallet, planens `key` och eventuella konflikter. Se guiden för världar och block för dess fält. |
+
+## brew
+
+På sista ticken av en giltig bryggning, innan ingrediensen förbrukas. Att avbryta behåller indata och pausar omgången.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 66 | 1.6 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Bryggställets värld. |
+| `pos` | `block_pos` | nej | Bryggstället. |
+| `ingredient` | `item` | nej | Ingrediensstacken innan bryggstället tar en. |
+| `bottles` | `nbt` | nej | Indatastackar med upptagen flaskplats (`0`, `1`, `2`) som nyckel. |
+| `recipes` | `nbt` | nej | Matchade recept-id:n per flaskplats. |
+| `results` | `nbt` | ja | Resultatstackar per flaskplats. Ersätt hela compoundet i en ändring, med samma nycklar och ett föremål per ändrad plats. |
+| `ticks` | `i32` | nej | Omgångens totala bryggtid i tickar. |
+
+## brew_start
+
+Efter att bryggstället har förbrukat en bränsleladdning för att starta en ny omgång. En sparad bryggning startar inte om vid inläsning.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 67 | 1.6 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Bryggställets värld. |
+| `pos` | `block_pos` | nej | Bryggstället. |
+| `ingredient` | `item` | nej | Ingrediensstacken innan bryggstället tar en. |
+| `bottles` | `nbt` | nej | Indatastackar med upptagen flaskplats (`0`, `1`, `2`) som nyckel. |
+| `recipes` | `nbt` | nej | Matchade recept-id:n per flaskplats. |
+| `ticks` | `i32` | ja | Den beräknade bryggtiden. Sätt 1 till 32767 tickar för att ändra både återstående och total tid. |
+
+## player_use_item
+
+Innan en spelare använder en hållen stack utan en riktad block- eller entitetsinteraktion. En klient kan begära detta efter att en interaktion har passerat. Att avbryta förhindrar både normal användning och ersättningsnedkylningen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 68 | 1.6 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
+| `item` | `item` | nej | Den hållna stacken. |
+| `sneaking` | `bool` | nej | Om servern ser spelaren som smygande. |
+| `handled` | `bool` | ja | Sätt true för att ersätta normal användning. Servern behåller föremålet och tillämpar bara den begärda nedkylningen. |
+| `cooldown_ticks` | `i32` | ja | För en hanterad användning: 0 för ingen nedkylning eller 1 till 72000 tickar för stackens vanliga nedkylningsgrupp. |
+
+## player_crafted
+
+En omgång av en spelares tillverkning, rapporterad i ordning efter att hela klicket har bekräftats. Ett avvisat klick skickar inga notifieringar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 69 | 1.6 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `recipe` | `str` | nej | Receptets id. |
+| `result` | `item` | nej | Det godkända receptresultatet före kartbehandling eller ändringar av ett kastat föremål. |
+| `grid` | `nbt` | nej | Indatastackar i början av den här omgången, med nollbaserad plats i radordning som nyckel. Tomma platser utelämnas. |
+| `width` | `i32` | nej | Rutnätets bredd, 2 för inventariet eller 3 för ett arbetsbord. |
+| `batch` | `i32` | nej | Omgångens nummer i det här klicket, från ett. |
+| `batches` | `i32` | nej | Totalt antal bekräftade omgångar i det här klicket. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
+| `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
+
+## player_effect_removed
+
+En effekt lämnade en ansluten spelares aktiva lista. Levereras i borttagningsordning vid nästa pluginbarriär. Att lyfta fram en dold effekt är en uppdatering. Tysta återställningar vid död eller frånkoppling utlöser inte den här händelsen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 70 | 1.6 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Den borttagna mobbeffekten. |
+| `active_again` | `bool` | nej | Om samma effekttyp är aktiv igen när notifieringen körs. |
+
+## player_item_wear
+
+Nettoförlust av hållbarhet efter förtrollningar och reparationer under samma tick, som Mending, grupperad per spelare på nästa speltick med en post per sliten plats.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 71 | 1.6 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `changes` | `nbt` | nej | Lista med compounds med `slot` (spelarmenyns index 0-45, eller 46 för den öppna menyns markör), `item` (stacken före det föremålets första hållbarhetsändring under ticken), `max` och `left` (återstående hållbarhet, 0 när det gått sönder). |

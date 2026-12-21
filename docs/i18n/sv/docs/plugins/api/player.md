@@ -821,3 +821,115 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | Poststrängen som player_ban_read returnerade. |
 
 Returnerar 0 vid framgång.
+
+## player_skin
+
+Läser den synliga texturegenskapen för en ansluten spelare från den senaste ögonblicksbilden. Köade ändringar ingår inte. Använd `kit.player_head` för en stack med ett föremål med det här utseendet, eller ett vanligt huvud om egenskapen saknas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 234 | 1.6 | global, region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Ansluten spelare. |
+
+Resultat: `bytes`. Ett namnlöst NBT-compound med strängen `value` och valfri sträng `signature`, eller ett tomt compound för standardutseendet.
+
+## player_set_skin
+
+Ställer ett tillfälligt texturlager i kö för den här pluginen. Nya lager hamnar först. Uppdateringar behåller sin position. Andra klienter kan avvisa en textur eller signatur. Ändrar inte kontot och tvingar inte fram en lokal återuppståndelse. Spelarens egen klient får ändringen vid en vanlig återuppståndelse eller ett dimensionsbyte utanför åskådarläge.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 235 | 1.6 | global, region | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Ansluten spelare. |
+| `skin` | `bytes` | Namnlöst NBT-compound med Base64-`value` och valfri Base64-`signature`. Använd en vanlig texturegenskap med webbadresser till Minecraft-texturer. |
+
+Returnerar 0 vid framgång.
+
+## player_reset_skin
+
+Tar bara bort den här pluginens texturlager. Lager går också ut vid frånkoppling, urladdning och lyckad omladdning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 236 | 1.6 | global, region | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Ansluten spelare. |
+
+Returnerar 0 vid framgång.
+
+## player_experience
+
+Läser spelarens bekräftade erfarenhet i början av det här återanropet. Väntande ändringar är uteslutna.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 241 | 1.6 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: [`layout:ExperienceStatus`](types.md#experiencestatus). Nivån, framsteget och den lagrade totalsumman.
+
+## player_advancement_done
+
+Kontrollerar om spelaren har slutfört ett framsteg. Returnerar `bad_argument` för ett felaktigt id och `not_found` för ett okänt framsteg.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 242 | 1.6 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bool`. Sant om slutfört, falskt om det är känt men ofullständigt.
+
+## player_teleport_cost
+
+Ställer en teleportering i kö och drar nivåer bara när förflyttningen lyckas. Noll använder `player_teleport`. Med en positiv kostnad avbryts resan utan kostnad om målvärlden ändras, en målchunk inte är inläst eller spelaren saknar nivåer vid förflyttningen. Koordinatändringar inom den begärda världen är tillåtna.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 243 | 1.6 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `to` | [`layout:Location`](types.md#location) | Vart. |
+| `levels` | `i32` | Nivåer att dra. En negativ kostnad returnerar `bad_argument`. |
+
+Returnerar 0 vid framgång.

@@ -233,7 +233,7 @@ Returnerar 0 vid framgång.
 
 ## try_break_as_player
 
-Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined` och `player_break_result`. Den senaste lyckade direkta brytningen i överlevnad godkänner förfrågningar i upp till 200 tickar. Servern kontrollerar den levande spelaren, världen, regionen, räckvidden, blocket och verktyget igen innan brytningen. En avvisad förfrågan bryter aldrig blocket.
+Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined` och `player_break_result`. Den senaste lyckade direkta brytningen i överlevnad godkänner förfrågningar i upp till 200 tickar. Servern kontrollerar den levande spelaren, världen, regionen, räckvidden, blocket och verktyget igen innan brytningen. En avvisad förfrågan bryter aldrig blocket. Med `mine_from_origin` godtas också ett mål utanför normal räckvidd inom högst 16 block från den ursprungliga brytningen i tre dimensioner. Följdbrytningar flyttar aldrig centrum och förnyar inte tidsgränsen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -271,3 +271,65 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Blockets position. |
 
 Resultat: `u32`. Blocktillståndets id vid körning.
+
+## blocks_transform
+
+Speglar en låda med blocktillstånd och vrider den sedan. Positioner och tillstånd följer vanillas strukturplacering. Egna tillstånd behåller sina id:n. Inga block läses eller skrivs. Bufferten bär ingen blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, tillstånds-id, spegling eller vridning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 239 | 1.6 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Bara de inklusiva måtten spelar roll, upp till 4 096 block. |
+| `states` | `bytes` | Bytena från `blocks_read`, en little-endian `u32` per block i ordningen Y, Z, X. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speglingen som ska tillämpas först. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Vridningen efter speglingen. |
+
+Resultat: `bytes`. Samma layout för `blocks_write`, med start vid det nya lägsta hörnet. En kvarts vridning byter längderna för X och Z. Y förblir oförändrat.
+
+## break_blocks_as_player
+
+Ställ 1 till 1024 distinkta block i kö i ordning efter en direkt brytning i överlevnad. Prenumerera på `player_mined`. Servern validerar hela listan innan den ställs i kö och kontrollerar sedan varje mål igen när det körs. En misslyckad förälder blockerar sina avkomlingar. Läs av `break_batch_result` i stället för att vänta på `player_break_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 244 | 1.6 | region | `mine_as_player` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som bröt det ursprungliga blocket. |
+| `world` | [`handle:world`](README.md#handles) | Den spelarens värld. |
+| `origin` | `i64` | Den ursprungliga åtgärden från en direkt `player_mined`-händelse. |
+| `targets` | `bytes` | Sammanhängande 20-byte little-endian-poster med `x:i32`, `y:i32`, `z:i32`, `expected:u32` (exakt körtidstillstånd) och `parent:u32`. Använd noll för oberoende mål eller det ettbaserade indexet för ett tidigare mål som nuddar via sida, kant eller hörn. |
+| `reserve` | `i32` | Minsta återstående verktygshållbarhet. Noll använder vanligt slitage. Negativa värden är ogiltiga. |
+
+Resultat: `i64`. En biljett för den här plugininstansen. Att ställa i kö bekräftar inte en brytning.
+
+## break_batch_result
+
+Med start nästa tick, läs upp till 64 avgjorda resultat i ordning. Gå framåt med antalet returnerade tills du når det totala antalet `count`. Färdiga biljetter finns kvar i 200 tickar. Okända, utgångna eller främmande biljetter och biljetter från före omladdning returnerar `not_found`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 245 | 1.6 | region, global | `mine_as_player` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `ticket` | `i64` | Biljetten som returnerades av `break_blocks_as_player`. |
+| `offset` | `i32` | Nollbaserat startindex. Utanför 0 till `count` returnerar `bad_argument`. Vid eller förbi det avgjorda prefixet är sidan tom. |
+
+Resultat: `bytes`. Ett namnlöst NBT-compound med `origin:Long`, `count:Int`, `offset:Int` och `results:List<Compound>`. Varje post har `pos:IntArray`, `op:Long` och `reason:String`. Orsakerna matchar `player_break_result` plus `blocked` för en misslyckad förälder och `tool_reserve` för hållbarhetsgränsen.

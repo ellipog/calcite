@@ -190,4 +190,8 @@ Servern nekar ett föremål utan `base` om inte pluginen har behörigheten `modd
 
 `"calcite:item"` i `custom_data` tillhör servern: `registry_register` nekar en föremålsdefinition vars komponenter sätter den, och `item_make` nekar komponenter som sätter den.
 
+## Registrera ett recept {#register-a-recipe}
+
+Anropa `recipe_register` medan pluginen laddas. Ett recept från ett datapaket med samma nyckel har företräde. Starta om servern efter att du ändrat pluginrecept. För ett rutnätsrecept som bara spelare ska kunna tillverka sätter du `player_only` till `true`.
+
 Referens: [registry](api/registry.md).

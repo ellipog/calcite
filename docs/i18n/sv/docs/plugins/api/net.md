@@ -308,7 +308,7 @@ Returnerar 0 vid framgång.
 
 ## frame_emit
 
-Skickar en rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`. Ramar med `clientbound` går direkt till klientens tråd i anropsordning med `connection_set_encryption` och `connection_set_compression`; ramar med `serverbound` matas direkt in i Calcites hanterare för inkommande paket utan att gå in i `frame` igen. Från omfånget `global` tillämpas ramen på nätverkstråden. Returnerar `denied` om den här pluginen inte gjort anspråk på anslutningen eller i `PRIORITY_OBSERVE`, `wrong_phase` vid `closed` eller i anrop till autentiseringsleverantören, `bad_argument` för en ogiltig riktning, ett paket-id över `0x7FFFFFFF` eller en kropp över 2 MiB, `stale_handle` om anslutningen är borta, och `budget_exceeded` över anropets gräns på 8 MiB för ändringar.
+Skickar en rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`. Ramar med `clientbound` går direkt till klientens tråd i anropsordning med `connection_set_encryption` och `connection_set_compression`; ramar med `serverbound` matas direkt in i Calcites hanterare för inkommande paket utan att gå in i `frame` igen. Från omfånget `global` tillämpas ramen på nätverkstråden. Returnerar `denied` om den här pluginen inte gjort anspråk på anslutningen eller i `PRIORITY_OBSERVE`, `wrong_phase` vid `closed`, i anrop till autentiseringsleverantören eller `serverbound` vid `accepted`, `bad_argument` för en ogiltig riktning, ett paket-id över `0x7FFFFFFF` eller en kropp över 2 MiB, `stale_handle` om anslutningen är borta, och `budget_exceeded` över anropets gräns på 8 MiB för ändringar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ Returnerar 0 vid framgång.
 
 ## connection_protocol_set
 
-Sätter klientens protokollversion som registrerats på den aktuella anslutningen, som `connection_info` rapporterar och som härledningen av X25519-sessionsnyckeln i onlineläge använder vid inloggningen. Returnerar `denied` i `PRIORITY_OBSERVE` eller om en annan plugin gjort anspråk på anslutningen med `connection_translate`, `bad_argument` för ett protokoll som inte är positivt, `wrong_phase` vid `closed`, i anrop till autentiseringsleverantören, efter att inloggningens kryptering börjat, eller i konfiguration/spel, och `stale_handle` för en annan anslutning.
+Sätter klientens protokollversion som registrerats på den aktuella anslutningen, som `connection_info` rapporterar och som härledningen av X25519-sessionsnyckeln i onlineläge använder vid inloggningen. Returnerar `denied` i `PRIORITY_OBSERVE` eller om en annan plugin gjort anspråk på anslutningen med `connection_translate`, `bad_argument` för ett protokoll som inte är positivt, `wrong_phase` vid `closed`, `accepted`, i anrop till autentiseringsleverantören, efter att inloggningens kryptering börjat, eller i konfiguration/spel, och `stale_handle` för en annan anslutning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ Returnerar 0 vid framgång.
 
 ## registry_remap_fallback
 
-Sätter en utgående reservmappning, många till en, för ett register på den aktuella anslutningen, så att flera server-id:n kan mappas till samma klient-id (till exempel för att mappa nyare block till sten). Ersätter en befintlig bijektiv mappning eller reservmappning för det registret. För `block` är paren `(server_block_state_id, client_block_state_id)`; för alla andra register är paren `(server_id, client_id)`. En tom mappning rensar en aktiv reservmappning utan att störa en bijektiv `registry_remap`. Returnerar `denied` i `PRIORITY_OBSERVE`, `wrong_phase` i paketkrokar som inte gäller handskakningen, vid `closed` eller i anrop till autentiseringsleverantören, `bad_argument` för ett okänt register, en längd som inte är delbar med 8, ett dubblerat server-id eller ett klient-id utanför intervallet, och `stale_handle` för en annan anslutning.
+Sätter en utgående reservmappning, många till en, för ett register på den aktuella anslutningen, så att flera server-id:n kan mappas till samma klient-id (till exempel för att mappa nyare block till sten). Ersätter en befintlig bijektiv mappning eller reservmappning för det registret. För `block` är paren `(server_block_state_id, client_block_state_id)`; för alla andra register är paren `(server_id, client_id)`. En tom mappning rensar en aktiv reservmappning utan att störa en bijektiv `registry_remap`. Returnerar `denied` i `PRIORITY_OBSERVE`, `wrong_phase` i paketkrokar som inte gäller handskakningen, vid `closed`, `accepted` eller i anrop till autentiseringsleverantören, `bad_argument` för ett okänt register, en längd som inte är delbar med 8, ett dubblerat server-id eller ett klient-id utanför intervallet, och `stale_handle` för en annan anslutning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -496,3 +496,17 @@ int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, ui
 | `mapping` | `bytes` | Little-endian `u32`-par: serverns id (eller blocktillståndets id för `block`), sedan klientens reserv-id. |
 
 Returnerar 0 vid framgång.
+
+## custom_payload_channel
+
+Identifierar kanalen för den aktuella egna payloaden. Det numeriska målet och payloadens bytes förblir oförändrade. Returnerar `wrong_phase` utanför ett `message`-återanrop i nätverket för en kanal som den här pluginen äger, även under en konfigurationsuppgift.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 240 | 1.6 | net | `modded_clients` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Det fullständiga kanal-id:t med namnrymd.

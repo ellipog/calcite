@@ -108,7 +108,7 @@ Med servern stoppad, kopiera bara `package.calcite` till `plugins/hello.calcite`
 
 Starta servern. Som standard kör ett paket som inte står i listan `plugin.wasm` om den finns, annars sitt native bibliotek. Med `require-trusted-plugins=true`, lägg till dess manifest-id i `trusted-plugins` för att tillåta det native biblioteket, eller välj dess WASM-bygge med `wasm-plugins`. `trusted-source-plugins` godkänner bara lokala källkodsbyggen med `--safe-only`. Se [calcite.properties](../guide/configuration.md#plugins).
 
-Native kod körs utan sandlåda och kan köras så fort biblioteket öppnas. `trusted-plugins` beviljar varje begärd behörighet utom `session_op`, `mine_as_player` och `protect_mining` och litar på id:t, inte en viss fil. Verifiera varje native binär innan du installerar den, även ersättningar.
+Native kod körs utan sandlåda och kan köras så fort biblioteket öppnas. `trusted-plugins` beviljar varje begärd behörighet utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining` och litar på id:t, inte en viss fil. Verifiera varje native binär innan du installerar den, även ersättningar.
 
 ## Spelarrangen {#player-ranks}
 

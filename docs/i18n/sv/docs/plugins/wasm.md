@@ -96,7 +96,7 @@ Samma paket kan också hålla native byggen under `native/`, som [Paketera en na
 
 ## Behörigheter {#capabilities}
 
-En WASM-plugin begär behörigheter i `plugin.toml` och får dem enligt samma regler som en native: de som beviljas på begäran, plus det som `plugins/capabilities.toml` beviljar (se [Features och behörigheter](../../plugins/api/HOST_API.md#features-and-capabilities)). Ett id i `trusted-plugins` får varje behörighet det begär utom `session_op`, `mine_as_player` och `protect_mining`, på WASM liksom native.
+En WASM-plugin begär behörigheter i `plugin.toml` och får dem enligt samma regler som en native: de som beviljas på begäran, plus det som `plugins/capabilities.toml` beviljar (se [Features och behörigheter](../../plugins/api/HOST_API.md#features-and-capabilities)). Ett id i `trusted-plugins` får varje behörighet det begär utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining`, på WASM liksom native.
 
 ## Wasmtime {#wasmtime}
 

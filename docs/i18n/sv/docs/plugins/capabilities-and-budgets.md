@@ -5,7 +5,7 @@ description: Behörigheterna som en plugin ber om, tiden och minnet som vart och
 
 # Behörigheter och budgetar
 
-En plugin ber om behörigheter i sin `plugin.toml`, och operatören beviljar de som inte beviljas på begäran. Varje anrop in i pluginen körs med en tidsbudget och inom ett minnestak. Ett anrop som får panik eller överskrider sin budget kraschar, och en plugin som kraschar för ofta inaktiveras tills servern startas om.
+En plugin ber om behörigheter i sin `plugin.toml`. Som standard (`require-trusted-plugins=false`) får pluginer de behörigheter de deklarerar om de inte nekas i `plugins/capabilities.toml`; med `require-trusted-plugins=true` kräver utökade behörigheter uttryckliga tilldelningar. Varje anrop in i pluginen körs med en tidsbudget och inom ett minnestak. Ett anrop som får panik eller överskrider sin budget kraschar, och en plugin som kraschar för ofta inaktiveras tills servern startas om.
 
 ## Behörigheter {#capabilities}
 
@@ -18,7 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Av de 23 behörigheterna beviljas 9 på begäran. De andra 14 kräver också att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` tar bort en som beviljas på begäran:
+Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
+
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 26 behörigheterna på begäran, och de övriga 17 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -26,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En plugin vars id står i `trusted-plugins` får varje behörighet den ber om utom `session_op`, `mine_as_player`, `protect_mining` och `action_audit`, som kräver uttryckliga beviljanden. Att automatiskt ladda en native plugin som inte står i listan beviljar inga extra värdbehörigheter, men de här beviljandena är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
 
@@ -54,6 +56,8 @@ tick-budget-ms = 20
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
+
+För en protokollöversättare sätter `frame-budget-ms` en separat gräns för varje inkommande eller utgående ram och stängningsbeskedet (1 till 60000 ms). En ny installation tillåter 20 ms per översättarram och 10 ms för vanligt tickarbete. Om `frame-budget-ms` saknas gäller fortfarande en uttrycklig `tick-budget-ms` för den här pluginen, följt av en servergräns för tick som inte är standard. Inkommande ramar räknas fortfarande mot den sändande klientens andel. Ett översättarfel kopplar fortfarande från klienten.
 
 ### Vad en budget mäter {#what-a-budget-measures}
 

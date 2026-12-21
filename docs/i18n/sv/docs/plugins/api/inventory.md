@@ -181,3 +181,60 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 | `view` | `i64` | Vynumret som `inventory_track_virtual` returnerade. |
 
 Returnerar 0 vid framgång.
+
+## inventory_set_virtual_title
+
+Förbered en ny titel på en ändring av en spårad virtuell kista. Titel och platser tillämpas tillsammans utan att stänga vyn. En misslyckad skrivning kastar ändringen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ändringen som returnerades av `inventory_edit_virtual` i det här anropet. |
+| `title` | `bytes` | Titeln, som en NBT-textkomponent. |
+
+Returnerar 0 vid framgång.
+
+## player_grant_sequence
+
+Läs den här pluginens senast bekräftade tilldelningsnummer för avsändaren av ett regionkommando. Bekräfta en tilldelning i ett senare kommando, aldrig genom att anta att förberedelsen lyckades. Numren är lokala för den aktiva sessionen och serverprocessen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Avsändaren av det här spelarkommandot. |
+
+Resultat: `i64`. Noll före den första tilldelningen, sedan det senast bekräftade numret.
+
+## player_grant_items
+
+Förbered en allt-eller-inget-tilldelning till avsändarens 36 platser i snabbfältet och inventariet. En full väska returnerar `denied`, även i kreativt läge. Ett upprepat eller överhoppat nummer eller en motstridig platsändring returnerar `conflict`. Inget spills och utrustning ändras inte. Bekräftelse sker efter ett lyckat kommando och andra köade ändringar bara om sessionen, positionen, valet och väskan fortfarande stämmer. Ett felsvar kastar tilldelningen. Kontrollera `player_grant_sequence` senare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Avsändaren av det här spelarkommandot. |
+| `sequence` | `i64` | Nästa nummer, med start på ett. Återanvänd samma nummer vid ett nytt försök inom samma session. |
+| `items` | `bytes` | En namnlös NBT-lista med 1 till 36 giltiga föremålsstackar, upp till 262144 byte. Varje stack måste rymmas inom sin egen gräns. |
+
+Returnerar 0 vid framgång.

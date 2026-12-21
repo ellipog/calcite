@@ -68,6 +68,8 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 | `player_location(player)` | En `Location`: världens handtag, `x`, `y`, `z`, `yaw` och `pitch`. | `out_of_region`, `stale_handle`. |
 | `player_game_mode(player)` | `GAME_MODE_SURVIVAL`, `GAME_MODE_CREATIVE`, `GAME_MODE_ADVENTURE` eller `GAME_MODE_SPECTATOR`. | `out_of_region`, `stale_handle`. |
 | `player_abilities(player)` | En `Abilities`: `flags` (1 osårbar, 2 flyger, 4 får flyga, 8 kreativ: bryter block direkt och förbrukar inga föremål), `fly_speed` och `walk_speed`. | `out_of_region`, `stale_handle`. |
+| `player_experience(player)` | En `ExperienceStatus` med bekräftad `level`, mätarandel `progress` och lagrad `total` (`XpTotal`) när återanropet började. Väntande ändringar från `player_give_experience` är uteslutna. | `wrong_phase` om ögonblicksbilden inte är tillgänglig. `out_of_region`, `stale_handle`. |
+| `player_advancement_done(player, id)` | Om spelaren har slutfört ett framsteg som `minecraft:story/root`. Bara ett känt, ofullständigt framsteg returnerar `false`. | `bad_argument` för ett ogiltigt id, `not_found` för ett okänt framsteg. `wrong_phase` om ögonblicksbilden inte är tillgänglig. `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | Spelarens `Entity`, för `entity_snapshot`. Att återuppstå, byta värld eller lämna gör den inaktuell. | `unsupported` innan spelarens entitet finns. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | Spelarens inventarium, för det här anropet. Se [Inventarier](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Index för spelarens valda plats i snabbfältet, `0` till `8` (motsvarar snabbfältets platser i `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -79,6 +81,7 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Skickar ett systemmeddelande, eller en rad ovanför snabbfältet när `overlay` är true. `text` är en NBT-textkomponent, som `Text.component` skapar. `tell` omsluter det. | `bad_layout` om `text` inte är NBT, `bad_argument` om det inte är en textkomponent eller är över 1 MiB. `stale_handle` för en spelare som håller på att lämna. |
 | `player_teleport(player, to)` | Flyttar spelaren till en `Location`. Inom regionen sker det direkt. Annars lämnas spelaren över till målets region efter att dess chunkar har lästs in. Kräver `world_write`. | `bad_argument` om en koordinat, yaw eller pitch inte är ändlig, om X eller Z inte är från -30 000 000 upp till men inte med 30 000 000, eller om Y inte är från -20 000 000 upp till men inte med 20 000 000. `bad_handle` om `to.world` inte är en värld. `stale_handle` för en värld som inte är inläst. |
+| `player_teleport_cost(player, to, levels)` | Ställer en förflyttning i kö för `levels` erfarenhetsnivåer. Kräver `world_write`. Noll fungerar som `player_teleport`. En betald förflyttning kontrollerar saldot igen och drar bara vid ankomst. Att ändra koordinater inom den begärda världen är tillåtet. Avbrott, omdirigering av värld, en oinläst målchunk eller för få nivåer vid förflyttningen kostar ingenting. | Felen från `player_teleport`, plus `bad_argument` för en negativ kostnad, `denied` för för få nivåer vid begäran och `wrong_phase` om erfarenhetens ögonblicksbild inte är tillgänglig. |
 | `player_set_game_mode(player, mode)` | Ändrar spelläget, som `/gamemode` gör. Kräver `player_admin`. | `bad_argument` för ett okänt läge. |
 | `player_heal(player, amount)` | Läker en levande spelare i den här regionen efter ett lyckat anrop, upp till hens nuvarande maximum. Kräver `world_write`. Det vanliga hälsopaketet rapporterar ändringen. Det kan anropas från `item_consumed`. | `bad_argument` för en negativ eller icke-ändlig mängd. Det återupplivar inte en död spelare. |
 | `player_give_experience(player, points)` | Ger en levande spelare i den här regionen erfarenhetspoäng efter ett lyckat anrop, som `/xp add <player> <points> points` gör: nivån, mätaren och summan uppdateras och skickas till klienten igen. Negativa `points` tar bort poäng, ned till 0. Kräver `world_write`. | `stale_handle` eller `not_found` för en spelare som inte är här eller saknar entitet. |
@@ -119,5 +122,9 @@ Med ABI 1.1 skickar `player_send_title` tidsinställningarna i tickar, sedan und
 `player_food` returnerar matnivån (0 till 20) och mättnaden (0 upp till matnivån), inklusive ändringar som förberetts av det aktuella anropet. `player_set_food` kräver `world_write`, synkroniserar klienten och lämnar utmattningen orörd.
 
 Med `virtual` öppnar `player_open_book` en skriven bok som skickas som en NBT-föremålsstack utan att ändra spelarens inventarium. Klienten rapporterar inte sidvändningar eller att boken stängs. Använd en [dialog](virtual-objects.md) om du behöver bekräfta en åtgärd.
+
+## Tillfälliga skins {#temporary-skins}
+
+Läs den senast synliga texturen med `player_skin`. För att prova ett annat utseende anropar du `player_set_skin`. Spelaren kan behöva återuppstå eller byta dimension för att se det. `player_reset_skin` tar bara bort din plugins lager.
 
 Referens: [player](api/player.md).
