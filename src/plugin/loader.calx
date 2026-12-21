@@ -43,7 +43,7 @@ import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
 import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
-import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
+import plugin.services.{Delivery, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.text.{component_bytes}
@@ -122,7 +122,7 @@ import server.i18n.{Locale}
 import server.link.{Link}
 import server.world_opens.{OpenRequest}
 import std.env.{os}
-import std.fs.{FileLock, kind as file_kind, list, read_text}
+import std.fs.{FileLock, kind as file_kind, list, make_dir_all, read_text, remove_dir_all, temp_dir, write}
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{join}
 import std.plugin.{Stop, memory}
@@ -3177,6 +3177,126 @@ fn chunk_event_handles_after_restart() {
     s.value.end_chunk_event()
 }
 
+// A runtime whose plugins do nothing but say what they're called for: a message's channel, or
+// 100 and a task's callback.
+struct MailRuntime {
+    got: Sender<u64>
+}
+
+impl Runtime for MailRuntime {
+    fn name(self) -> String { return String("mail") }
+    fn accepts(self, a: Artifact) -> bool { return a.kind == Kind.Wasm }
+    fn load(mut self, a: Artifact, m: Manifest, granted: u64, budgets: Budgets) -> u64 ! String { return 1 }
+    fn call(mut self, handle: u64, entry: Entry, scope: u32, kind: u32, subject: u64, input: List<u8>, budget_ms: i64) -> i32 ! Stop {
+        if entry != Entry.Call { return 0 }
+        if kind == CALL_KIND_MESSAGE { self.got.send(subject) }
+        if kind == CALL_KIND_TASK { self.got.send(100 + subject) }
+        return 0
+    }
+    fn unload(mut self, handle: u64) {}
+}
+
+fn mail_host(name: str, got: own Sender<u64>) -> PluginHost {
+    let dir = join(temp_dir()!, "calcite-{name}-{unsafe { Timestamp.now() }.unix_ms}")
+    make_dir_all(dir.copy())!
+    write(join(dir.copy(), "mail.wasm"), [0u8, 97, 115, 109])!
+    var host = PluginHost.start(Settings { dir: dir.copy() }, [MailRuntime { got: got }])
+    var tape = LiveInputs {}
+    host.open_services(mut tape)
+    remove_dir_all(dir)!
+    assert(host.plugins.len() == 1 and host.plugins[0].enabled, "the plugin loads")
+    return host
+}
+
+fn letter(channel: u32, size: usize = 0) -> Delivery {
+    var payload = List<u8>()
+    for _ in 0..size { payload.push(0) }
+    let m = Message { plugin: String("mail"), from_plugin: String("mail"), target: Target.Global, channel: channel, payload: payload, flags: 0 }
+    return Delivery { to: Place.Global, from: none, message: m }
+}
+
+fn all_got(rx: mut Receiver<u64>) -> List<u64> {
+    var got = List<u64>()
+    while let c = rx.next() { got.push(c) }
+    return got
+}
+
+@test
+fn a_message_skipped_for_time_comes_the_next_tick() {
+    var rx = Receiver<u64>()
+    var host = mail_host("late-mail", rx.sender())
+    for channel in 1u32..4u32 { host.mail.push_last(letter(channel)) }
+    // The tick's time is up before any is delivered.
+    host.new_tick(1)
+    host.global_services(1, 1, 0, Snapshot {})
+    assert(all_got(mut rx).is_empty(), "none is handed over with no time left")
+    let carried = host.carry_services()!
+    assert(carried.routed.len() == 3, "a hot restart carries {carried.routed.len()} of 3")
+    // One sent since comes after them.
+    host.mail.push_last(letter(4))
+    host.new_tick(1)
+    host.global_services(2, 2, 0, Snapshot {})
+    assert(all_got(mut rx).is_empty(), "nor in a second tick without time")
+    host.new_tick()
+    host.global_services(3, 3, 0, Snapshot {})
+    let got = all_got(mut rx)
+    assert(got == [1u64, 2, 3, 4], "messages delivered once there's time: {got}")
+    host.new_tick()
+    host.global_services(4, 4, 0, Snapshot {})
+    assert(all_got(mut rx).is_empty(), "each comes once")
+}
+
+@test
+fn messages_waiting_for_time_are_bounded() {
+    var rx = Receiver<u64>()
+    var host = mail_host("much-mail", rx.sender())
+    for channel in 0..MAX_RETAINED + 2 { host.mail.push_last(letter(u32.wrap(channel))) }
+    let said = host.notices.len()
+    host.new_tick(1)
+    host.global_services(1, 1, 0, Snapshot {})
+    assert(host.late.len() == MAX_RETAINED and host.services!.value.post.dropped == 2, "the oldest stay")
+    assert(host.notices.len() == said + 1, "the log says so once")
+    host.new_tick()
+    host.global_services(2, 2, 0, Snapshot {})
+    let got = all_got(mut rx)
+    assert(got.len() == MAX_RETAINED and got[0] == 0 and got[MAX_RETAINED - 1] == u64(MAX_RETAINED) - 1, "{got.len()} delivered")
+    for channel in 1u32..4u32 { host.mail.push_last(letter(channel, MAX_RETAINED_BYTES / 2)) }
+    host.new_tick(1)
+    host.global_services(3, 3, 0, Snapshot {})
+    assert(host.late.len() == 2 and host.late_bytes == MAX_RETAINED_BYTES, "{host.late_bytes} bytes wait")
+    host.drop_services(String("mail"))
+    assert(host.late.is_empty() and host.late_bytes == 0, "an unload drops them")
+}
+
+@test
+fn a_task_skipped_for_time_runs_the_next_tick() {
+    var rx = Receiver<u64>()
+    var host = mail_host("late-task", rx.sender())
+    host.new_tick()
+    host.global_services(1, 1, 0, Snapshot {})
+    if let s = mut host.services {
+        let now = s.value.task_tick()
+        // The first and last run once, and the second every 3 ticks.
+        for (callback, period) in [(1u32, 0u32), (2, 3), (3, 0)] {
+            let (status, _) = s.value.scheduler.schedule(String("mail"), Follows.Global, now, 1, period, callback, [])
+            assert(status == STATUS_OK)
+        }
+    }
+    host.new_tick(1)
+    host.global_services(2, 2, 0, Snapshot {})
+    assert(all_got(mut rx).is_empty(), "none runs with no time left")
+    host.new_tick()
+    host.global_services(3, 3, 0, Snapshot {})
+    let late = all_got(mut rx)
+    assert(late == [101u64, 103], "tasks run in the next tick: {late}")
+    for tick in 4i64..6i64 {
+        host.new_tick()
+        host.global_services(tick, tick, 0, Snapshot {})
+    }
+    let after = all_got(mut rx)
+    assert(after == [102u64], "a repeating one waits for its next turn: {after}")
+}
+
 @test
 fn plugin_text_has_the_servers_language() {
     var texts = Map<String, String>()
@@ -3598,6 +3718,10 @@ pub struct PluginHost {
     cpu_mark: Box<[u64; 2]>? = none
     // D50: packet -> global and global -> world can run this tick, region -> region waits.
     mail: Deque<Delivery> = Deque<Delivery>()
+    // Messages this tick had no time left to hand over. The next tick starts with them.
+    late: List<Delivery> = []
+    late_bytes: usize = 0
+    late_full: bool = false
     // The players whose plugin data is loaded, as of the last tick.
     present: Map<Uuid, u64> = Map<Uuid, u64>()
     dimensions: List<(u64, String)> = []
@@ -6337,6 +6461,10 @@ impl PluginHost {
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
         }
+        if self.late.is_empty() { self.late_full = false }
+        // They go ahead of what was sent since, so each sender's messages stay in order.
+        while let d = self.late.pop() { self.mail.push_first(d) }
+        self.late_bytes = 0
         if not self.unload_prepared { self.publish_changes(false) }
     }
 
@@ -6687,6 +6815,7 @@ impl PluginHost {
     pub fn carry_services(mut self) -> Carried? {
         if not self.has_services() { return none }
         var routed = List<Delivery>()
+        for d in self.late { routed.push(d.copy()) }
         for d in self.mail { routed.push(d.copy()) }
         var carried: Carried? = none
         if let s = mut self.services {
@@ -6998,6 +7127,9 @@ impl PluginHost {
     // tasks and mail. Its saved data stays.
     fn drop_services(mut self, id: String) {
         self.carried_due.retain(|f| f.plugin != id)
+        self.late.retain(|d| d.message.plugin != id and d.message.from_plugin != id)
+        self.late_bytes = 0
+        for d in self.late { self.late_bytes += d.message.payload.len() }
         if let s = mut self.services {
             s.value.remove_plugin(id)
         }
@@ -7373,8 +7505,28 @@ impl PluginHost {
             },
             _ => return,
         }
-        _ = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
+        let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
         self.clear_region()
+        if self.out_of_time(i, out) { self.hold(d) }
+    }
+
+    // Whether the call came to nothing only because this tick had no time left for it.
+    fn out_of_time(self, i: usize, out: Outcome) -> bool {
+        return out.status == none and out.fault == none and self.calls_run(i)
+    }
+
+    // Keeps a message for the next tick, within the limits of those kept for players away.
+    fn hold(mut self, d: own Delivery) {
+        let size = d.message.payload.len()
+        if self.late.len() < MAX_RETAINED and size <= MAX_RETAINED_BYTES - self.late_bytes {
+            self.late_bytes += size
+            self.late.push(d)
+            return
+        }
+        if let s = mut self.services { s.value.post.dropped += 1 }
+        if self.late_full { return }
+        self.late_full = true
+        self.notices.push(Notice.Log(d.message.plugin.copy(), LOG_LEVEL_WARN, String("Messages are being dropped: too many wait for a tick with time left to deliver them")))
     }
 
     // Tasks stay scheduled until taken here, so a cancellation accepted since the global phase
@@ -7382,25 +7534,28 @@ impl PluginHost {
     fn fire(mut self, task: u64) {
         let firing = if let s = mut self.services { s.value.take_for_play(task, self.awaiting_play) } else { none }
         let f = firing else return
-        self.fire_taken(f)
+        if self.fire_taken(f) { return }
+        if let s = mut self.services { s.value.scheduler.put_back(f) }
     }
 
-    fn fire_taken(mut self, f: Firing) {
-        let i = self.find(f.plugin) else return
+    // False where this tick had no time left for the task.
+    fn fire_taken(mut self, f: Firing) -> bool {
+        let i = self.find(f.plugin) else return true
         let scope = match f.follows {
             Follows.Global => SCOPE_GLOBAL,
             Follows.Player(id) => {
-                if not self.bind_target(id) { return }
+                if not self.bind_target(id) { return true }
                 SCOPE_REGION
             },
             Follows.Chunk(w, x, z) => {
-                if not self.bind_chunk(w, x, z) { return }
+                if not self.bind_chunk(w, x, z) { return true }
                 SCOPE_REGION
             },
-            _ => return,
+            _ => return true,
         }
-        _ = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
+        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
         self.clear_region()
+        return not self.out_of_time(i, out)
     }
 
     fn route_mail(mut self, world: Snapshot) {
@@ -7453,7 +7608,9 @@ impl PluginHost {
         }
         held.reverse()
         self.carried_due = held
-        while let f = taken.pop() { self.fire_taken(f) }
+        while let f = taken.pop() {
+            if not self.fire_taken(f) { self.carried_due.push(f) }
+        }
         let tasks = self.due.copy()
         self.due.clear()
         for id in tasks { self.fire(id) }
