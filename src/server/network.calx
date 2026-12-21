@@ -1493,6 +1493,16 @@ fn adopt_event(host: mut PluginHost, player: OnlinePlayer, how: u32) {
     host.clear_region()
 }
 
+// Whether `c`'s login, which its translator speaks (`TRANSLATE_FLAG_OWN_LOGIN`) and has handed
+// over with `connection_login_complete`, isn't through: a `pre_auth` or `player_login` handler
+// waits, or a player with its UUID is still in the world. Its translator isn't told, and has
+// told its client the login's over, so what the client sends meanwhile, its
+// `login_acknowledged` first, waits to be read, where it would be taken for the login's own and
+// dropped.
+fn login_waits(c: Connection) -> bool {
+    return c.phase == Phase.Login and c.hooks.own_login() and (c.login == LoginState.PreAuth or c.login == LoginState.Verifying or c.login == LoginState.WaitingForDupe)
+}
+
 // The event a player's join callback is: `hot_restart_adopt` for one a hot restart carried
 // over, `player_join` for anyone else (D2336).
 fn join_event(c: Connection) -> u32 {
@@ -29773,7 +29783,7 @@ impl Network {
             if con.closing or con.gone {
                 return false
             }
-            if not con.hooks.injected_in.is_empty() and not con.held and con.pending_handshake == none {
+            if not con.hooks.injected_in.is_empty() and not con.held and con.pending_handshake == none and not login_waits(con) {
                 if not self.drain_injected_in(mut con, now) {
                     return false
                 }
@@ -29781,7 +29791,7 @@ impl Network {
             if con.closing or con.gone {
                 return false
             }
-            if con.held or con.pending_handshake != none or self.deferred(con) {
+            if con.held or con.pending_handshake != none or self.deferred(con) or login_waits(con) {
                 return true
             }
             let body = match con.codec.next() {
@@ -30383,6 +30393,9 @@ impl Network {
                     PreAuthTurn.Go => {
                         if con.hooks.own_login() {
                             self.complete_translator_login_verified(mut con)
+                            if not self.login_waited(mut con) {
+                                self.close(mut con)
+                            }
                         } else if let profile = con.forwarded.take() {
                             self.forwarded_on(mut con, profile)
                         } else {
@@ -30974,6 +30987,7 @@ impl Network {
             self.tick_deferred_auth(mut con, wait)
             if con.closing { return }
         }
+        let waited = login_waits(con)
         // After a transfer, the `calcite:restart` cookie's asked for first (CAL-910).
         if con.login == LoginState.Verifying and not self.asks_restart_cookie(mut con) {
             self.verify(mut con)
@@ -30991,6 +31005,11 @@ impl Network {
                 }
             }
         }
+        if waited and not self.login_waited(mut con) {
+            self.close(mut con)
+            return
+        }
+        if con.closing or con.phase != Phase.Login { return }
         let ticks = con.login_ticks
         con.login_ticks += 1
         if ticks == MAX_LOGIN_TICKS {
@@ -37528,7 +37547,7 @@ impl Network {
 
     fn drain_injected_in(mut self, con: mut Connection, now: u64) -> bool {
         while not con.hooks.injected_in.is_empty() {
-            if con.closing or con.gone or con.held { return not con.closing }
+            if con.closing or con.gone or con.held or login_waits(con) { return not con.closing }
             let raw = con.hooks.injected_in.remove(0)
             if not self.packet_inner(mut con, raw, now) {
                 return false
@@ -37599,6 +37618,15 @@ impl Network {
         if con.closing or con.gone or con.phase != Phase.Login or not con.hooks.own_login() or con.login != LoginState.PreAuth { return }
         con.login = LoginState.Verifying
         self.verify(mut con)
+    }
+
+    // What `con`'s client sent while its translator's login waited (`login_waits`) is read once
+    // the login's through, as nothing more may come from a client that waits for the server.
+    // False when it's to close.
+    fn login_waited(mut self, con: mut Connection) -> bool {
+        if con.closing or con.gone or login_waits(con) { return true }
+        let now = self.handed_at
+        return self.decode(mut con, now)
     }
 
     fn notify_translator_closed(mut self, con: mut Connection) {
@@ -160053,9 +160081,11 @@ impl Network {
 
     // Whether the login of `con`, its profile known, asks for the `calcite:restart` cookie
     // first: once, where another server sent the player here and this server has a restart
-    // secret, so it's made tokens. The cookie comes encrypted where the login is.
+    // secret, so it's made tokens. The cookie comes encrypted where the login is. A translator
+    // with `TRANSLATE_FLAG_OWN_LOGIN` has already finished its wire login before `Verifying`,
+    // so it skips the vanilla login cookie exchange instead of entering `LoginState.Cookie`.
     fn asks_restart_cookie(mut self, con: mut Connection) -> bool {
-        if not con.transferred or con.rejoin.asked {
+        if not con.transferred or con.rejoin.asked or con.hooks.own_login() {
             return false
         }
         con.rejoin.asked = true
