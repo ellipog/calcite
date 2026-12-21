@@ -1,0 +1,407 @@
+/// Checks the resource packs plugins publish while the server runs, `plugin.packs` and their part
+/// of `plugin.async_io`: each source, what can't be a pack, replacing and taking back, a reload, an
+/// unload, a stop, a hot restart, and a replay with no disk.
+module test.plugin_packs
+
+import plugin.abi_v1.{PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OK}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, MemoryTape}
+import plugin.carry.{Carried}
+import plugin.packs.{MAX_PACKS, Pack}
+import plugin.reload.{prune_folders}
+import plugin.services.{PostSnapshot}
+import std.bytes.{hex}
+import std.fs.{exists, list, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.hash.{sha1}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.path
+import std.thread.{sleep}
+import std.uuid.{Uuid}
+import std.zip.{Writer as ZipWriter, Zip}
+
+const META: str = "\{\"pack\":\{\"description\":\"\",\"min_format\":75,\"max_format\":75\}\}"
+
+// A folder of its own for a test, with a plugin `demo`'s files in it.
+struct Place {
+    dir: String
+}
+
+impl Place {
+    fn new() -> Place {
+        let dir = path.join(temp_dir()!, "calcite-packs-{Uuid.random().simple()}")
+        make_dir_all(path.join(dir.copy(), "plugins/demo/files"))!
+        return Place { dir: dir }
+    }
+
+    fn file(self, name: str, bytes: List<u8>) {
+        let to = path.join(path.join(self.dir.copy(), "plugins/demo/files"), name)
+        make_dir_all(path.parent_dir(to.copy())!)!
+        write(to, bytes)!
+    }
+
+    fn cache(self) -> String {
+        return path.join(self.dir.copy(), "cache")
+    }
+
+    fn io(self) -> AsyncIo {
+        var io = AsyncIo.new(path.join(self.dir.copy(), "plugins"), false)
+        io.packs.folder = self.cache()
+        return io
+    }
+
+    fn clean(self) {
+        if let err(_) = remove_dir_all(self.dir.copy()) {}
+    }
+}
+
+fn a_zip(names: List<(str, str)>) -> List<u8> {
+    var z = ZipWriter.new()
+    for (name, text) in names { z.add(String(name), text.to_bytes()) }
+    return z.finish()
+}
+
+fn entries(names: List<(str, str)>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    for (name, text) in names {
+        var b = List<i8>()
+        for x in text.to_bytes() { b.push(i8.wrap(x)) }
+        m.insert(String(name), Tag.ByteArray(b))
+    }
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}
+
+fn publish(io: mut AsyncIo, name: str, source: u32, data: List<u8>) -> u64 {
+    var direct: IoQueue? = none
+    let (status, op) = io.publish(mut direct, String("demo"), String(name), source, data, String(), 7)
+    assert(status == STATUS_OK, "publish gave {status}")
+    return op
+}
+
+fn withdraw(io: mut AsyncIo, name: str) {
+    var direct: IoQueue? = none
+    assert(io.withdraw(mut direct, String("demo"), String(name)) == STATUS_OK)
+}
+
+// The next completions, waiting for the worker.
+fn next(io: mut AsyncIo, tape: mut MemoryTape) -> List<Completion> {
+    for _ in 0..2000 {
+        let got = io.cut(mut tape)
+        if not got.is_empty() { return got }
+        unsafe { sleep(5000000) }
+    }
+    panic("nothing completed in 10 seconds")
+}
+
+fn field(c: Completion, name: str) -> String {
+    var at: usize = 0
+    let ok(Tag.Compound(m)) = decode_any(c.result, mut at) else panic("a result that isn't a compound")
+    let tag = m.find(String(name)) else return String()
+    return match tag {
+        Tag.String(s) => s.copy(),
+        other => other.to_snbt(),
+    }
+}
+
+fn published(io: mut AsyncIo, name: str, source: u32, data: List<u8>) -> Completion {
+    var tape = MemoryTape.recording()
+    let op = publish(mut io, name, source, data)
+    let got = next(mut io, mut tape)
+    assert(got.len() == 1 and got[0].op == op and got[0].callback == 7 and got[0].plugin == "demo")
+    return got[0].copy()
+}
+
+fn up(io: AsyncIo, name: str) -> Pack? {
+    return io.packs.find(String("demo"), String(name))
+}
+
+fn the(io: AsyncIo, name: str) -> Pack {
+    let pack = up(io, name) else panic("{name} isn't up")
+    return pack
+}
+
+// Waits for the worker to have removed `file`.
+fn gone(file: String) -> bool {
+    for _ in 0..1000 {
+        if not exists(file.copy()) { return true }
+        unsafe { sleep(5000000) }
+    }
+    return false
+}
+
+fn every_source_makes_a_pack() {
+    let place = Place.new()
+    var io = place.io()
+    let zip = a_zip([("pack.mcmeta", META), ("assets/a/b.txt", "hello")])
+    place.file("packs/done.zip", zip)
+    place.file("folder/pack.mcmeta", META.to_bytes())
+    place.file("folder/assets/a/b.txt", "hello".to_bytes())
+    place.file("folder/.git/config", "secret".to_bytes())
+    place.file("folder/assets/.DS_Store", "junk".to_bytes())
+    let hash = hex(sha1(zip))
+    for (name, source, data) in [("file", PACK_SOURCE_FILE, "packs/done.zip".to_bytes()), ("zip", PACK_SOURCE_ZIP, zip.copy())] {
+        let got = published(mut io, name, source, data)
+        assert(field(got, "ok") == "1b" and field(got, "sha1") == hash and field(got, "path") == "/{hash}.zip", "{name}: {field(got, "error")}")
+        assert(field(got, "size") == "{zip.len()}L", field(got, "size"))
+        let pack = up(io, name)!
+        assert(pack.sha1 == hash and pack.size == u64(zip.len()) and pack.file_name == "{name}.zip")
+        assert(read(pack.file.copy())! == zip, "a finished zip isn't served as it was")
+    }
+    // The same files give the same pack, whatever order they're found in.
+    let folder = published(mut io, "folder", PACK_SOURCE_FOLDER, "folder".to_bytes())
+    let given = published(mut io, "entries", PACK_SOURCE_ENTRIES, entries([("pack.mcmeta", META), ("assets/a/b.txt", "hello")]))
+    assert(field(folder, "ok") == "1b", field(folder, "error"))
+    assert(field(folder, "sha1") == field(given, "sha1") and field(folder, "sha1").len() == 40, field(given, "error"))
+    let bytes = read(the(io, "folder").file.copy())!
+    assert(hex(sha1(bytes)) == field(folder, "sha1"))
+    let inside = Zip.open(bytes)!
+    assert(inside.find("assets/a/b.txt") != none and inside.find(".git/config") == none and inside.find("assets/.DS_Store") == none)
+    // What the plugin does to its files later changes nothing that's served.
+    let before = the(io, "file")
+    place.file("packs/done.zip", "other".to_bytes())
+    assert(read(before.file.copy())! == zip)
+    io.stop()
+    place.clean()
+}
+
+fn what_isnt_a_pack_is_refused_and_leaves_the_old_one() {
+    let place = Place.new()
+    var io = place.io()
+    let zip = a_zip([("pack.mcmeta", META)])
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, zip)
+    let hash = the(io, "main").sha1.copy()
+    place.file("empty/keep.txt", "x".to_bytes())
+    place.file("text.zip", "not a zip".to_bytes())
+    for (source, data, why) in [
+        (PACK_SOURCE_FILE, "missing.zip".to_bytes(), "not found"), (PACK_SOURCE_FILE, "empty".to_bytes(), "not a regular file"),
+        (PACK_SOURCE_FILE, "text.zip".to_bytes(), "zip"), (PACK_SOURCE_FOLDER, "text.zip".to_bytes(), "not a folder"),
+        (PACK_SOURCE_FOLDER, "missing".to_bytes(), "not found"), (PACK_SOURCE_FOLDER, "empty".to_bytes(), "pack.mcmeta"),
+        (PACK_SOURCE_ZIP, "junk".to_bytes(), "zip"), (PACK_SOURCE_ZIP, a_zip([("inner/pack.mcmeta", META)]), "pack.mcmeta"), (PACK_SOURCE_ZIP, List<u8>(), "zip"),
+        (PACK_SOURCE_ENTRIES, "junk".to_bytes(), "compound"), (PACK_SOURCE_ENTRIES, entries([("a.txt", "x")]), "pack.mcmeta"),
+        (PACK_SOURCE_ENTRIES, entries([("pack.mcmeta", META), ("../a.txt", "x")]), "can't be in a pack"),
+        (PACK_SOURCE_ENTRIES, entries([("pack.mcmeta", META), ("/a.txt", "x")]), "can't be in a pack"),
+    ] {
+        let got = published(mut io, "main", source, data)
+        assert(field(got, "ok") == "0b" and field(got, "error").contains(why), "wanted {why}, got {field(got, "error")}")
+        assert(the(io, "main").sha1 == hash, "a failed publish took the old pack down")
+    }
+    // Only the one that's up has a copy.
+    let run = path.join(place.cache(), io.packs.run.copy())
+    assert(list(run)!.len() == 1)
+    var direct: IoQueue? = none
+    for name in ["", "Main", "a/b", "a b", "\u{e9}"] {
+        assert(io.publish(mut direct, String("demo"), String(name), PACK_SOURCE_ZIP, zip, String(), 1).0 == STATUS_BAD_ARGUMENT, name)
+    }
+    assert(io.publish(mut direct, String("demo"), "a".repeat(65), PACK_SOURCE_ZIP, zip, String(), 1).0 == STATUS_BAD_ARGUMENT)
+    assert(io.publish(mut direct, String("demo"), String("a"), 9, zip, String(), 1).0 == STATUS_BAD_ARGUMENT)
+    for at in ["../demo/files/text.zip", "/etc/passwd", "a/../../b", "C:/x", "a\\b"] {
+        assert(io.publish(mut direct, String("demo"), String("a"), PACK_SOURCE_FILE, at.to_bytes(), String(), 1).0 == STATUS_DENIED, at)
+    }
+    assert(io.publish(mut direct, String("demo"), String("a"), PACK_SOURCE_FOLDER, [255, 254], String(), 1).0 == STATUS_BAD_ARGUMENT)
+    assert(io.withdraw(mut direct, String("demo"), String("A b")) == STATUS_BAD_ARGUMENT)
+    io.stop()
+    place.clean()
+}
+
+fn packs_go_when_they_are_replaced_taken_back_or_unloaded() {
+    let place = Place.new()
+    var io = place.io()
+    let one = a_zip([("pack.mcmeta", META), ("a", "1")])
+    let two = a_zip([("pack.mcmeta", META), ("a", "2")])
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, one)
+    let first = the(io, "main")
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, two)
+    let second = the(io, "main")
+    assert(first.sha1 != second.sha1 and io.packs.with_hash(first.sha1) == none and io.packs.with_hash(second.sha1) != none)
+    assert(gone(first.file.copy()) and exists(second.file.copy()), "the replaced pack's copy is still there")
+    _ = published(mut io, "other", PACK_SOURCE_ZIP, two)
+    withdraw(mut io, "main")
+    assert(up(io, "main") == none and gone(second.file.copy()) and io.packs.with_hash(second.sha1) != none, "the same bytes under another name went too")
+    withdraw(mut io, "main")
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, one)
+    withdraw(mut io, "")
+    assert(io.packs.is_empty())
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, one)
+    let last = the(io, "main")
+    // One that's being made as the plugin unloads never comes up.
+    _ = publish(mut io, "late", PACK_SOURCE_ZIP, one)
+    io.drop_plugin(String("demo"))
+    assert(io.packs.is_empty() and gone(last.file.copy()))
+    let run = path.join(place.cache(), io.packs.run.copy())
+    for _ in 0..1000 {
+        if list(run.copy())!.is_empty() { break }
+        unsafe { sleep(5000000) }
+    }
+    assert(list(run.copy())!.is_empty(), "a cancelled pack's copy is still there")
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, one)
+    io.stop()
+    assert(not exists(run) and list(place.cache())!.is_empty(), "a stop left copies")
+    place.clean()
+}
+
+fn a_region_publishes_and_takes_back_at_the_barrier() {
+    let place = Place.new()
+    var io = place.io()
+    let zip = a_zip([("pack.mcmeta", META)])
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, zip)
+    var queue: IoQueue? = some(IoQueue.new(3))
+    assert(io.withdraw(mut queue, String("demo"), String("main")) == STATUS_OK)
+    let (status, op) = io.publish(mut queue, String("demo"), String("second"), PACK_SOURCE_ZIP, zip, String("Second.zip"), 9)
+    assert(status == STATUS_OK and up(io, "main") != none, "a region changed what's up before the barrier")
+    if let q = mut queue { io.adopt(mut q) }
+    assert(up(io, "main") == none)
+    var tape = MemoryTape.recording()
+    let got = next(mut io, mut tape)
+    assert(got[0].op == op and the(io, "second").file_name == "Second.zip")
+    io.stop()
+    place.clean()
+}
+
+fn a_plugin_over_its_limit_gets_a_failure() {
+    let place = Place.new()
+    var io = place.io()
+    let zip = a_zip([("pack.mcmeta", META)])
+    for i in 0..MAX_PACKS { assert(io.packs.put(String("demo"), "p{i}", Pack { sha1: "{i}", size: 1, file_name: "p.zip", file: String() }) == none) }
+    let got = published(mut io, "more", PACK_SOURCE_ZIP, zip)
+    assert(field(got, "ok") == "0b" and up(io, "more") == none, field(got, "error"))
+    let run = path.join(place.cache(), io.packs.run.copy())
+    for _ in 0..1000 {
+        if list(run.copy())!.is_empty() { break }
+        unsafe { sleep(5000000) }
+    }
+    assert(list(run)!.is_empty(), "the refused pack's copy is still there")
+    assert(field(published(mut io, "p3", PACK_SOURCE_ZIP, zip), "ok") == "1b", "replacing one of the most a plugin can have")
+    io.stop()
+    place.clean()
+}
+
+fn a_reload_keeps_packs_and_a_failed_one_undoes_its_own() {
+    let place = Place.new()
+    var io = place.io()
+    let one = a_zip([("pack.mcmeta", META), ("a", "1")])
+    let two = a_zip([("pack.mcmeta", META), ("a", "2")])
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, one)
+    _ = published(mut io, "extra", PACK_SOURCE_ZIP, one)
+    let hash = the(io, "main").sha1.copy()
+    var tape = MemoryTape.recording()
+    // The new version takes one back and replaces one as it loads, then fails to load.
+    let old = io.handles_of(String("demo"))
+    assert(io.hold_reload())
+    withdraw(mut io, "extra")
+    _ = publish(mut io, "main", PACK_SOURCE_ZIP, two)
+    assert(up(io, "extra") != none, "a version that's loading took a pack down")
+    io.end_reload(String("demo"), old, false)
+    for _ in 0..40 {
+        assert(io.cut(mut tape).is_empty())
+        unsafe { sleep(5000000) }
+    }
+    assert(the(io, "main").sha1 == hash and up(io, "extra") != none, "a failed reload changed what's up")
+    // One that loads keeps what it left alone.
+    let before = io.handles_of(String("demo"))
+    assert(io.hold_reload())
+    withdraw(mut io, "extra")
+    _ = publish(mut io, "main", PACK_SOURCE_ZIP, two)
+    io.end_reload(String("demo"), before, true)
+    assert(up(io, "extra") == none and the(io, "main").sha1 == hash)
+    _ = next(mut io, mut tape)
+    assert(the(io, "main").sha1 != hash)
+    io.stop()
+    place.clean()
+}
+
+fn a_hot_restart_takes_the_packs_over() {
+    let place = Place.new()
+    var before = place.io()
+    let zip = a_zip([("pack.mcmeta", META)])
+    _ = published(mut before, "main", PACK_SOURCE_ZIP, zip)
+    var direct: IoQueue? = none
+    var tape = MemoryTape.recording()
+    let (_, other) = before.publish(mut direct, String("away"), String("main"), PACK_SOURCE_ZIP, zip, String(), 1)
+    assert(next(mut before, mut tape)[0].op == other)
+    let (run, packs) = before.packs.carry()
+    let sent = Carried { elapsed: 5, sessions: [], tasks: none, retained: PostSnapshot { kept: [], dropped: 0 }, queued: [], routed: [], pack_run: run.copy(), packs: packs }
+    assert(not sent.is_empty())
+    let bytes = sent.encode()
+    assert(bytes[0] == 8)
+    let carried = Carried.decode(bytes)!
+    assert(carried.packs == sent.packs and carried.pack_run == run)
+
+    // On probation the new process has them, and lets go of none the old one may need again.
+    var after = place.io()
+    after.inherit(before.serial(), true)
+    after.packs.restore(carried.pack_run, carried.packs)
+    let file = the(after, "main").file.copy()
+    assert(read(file.copy())! == zip and the(after, "main").file == the(before, "main").file)
+    after.drop_unloaded_packs([String("demo")])
+    assert(after.packs.find(String("away"), String("main")) == none and up(after, "main") != none)
+    after.stop()
+    let left = before.packs.find(String("away"), String("main"))!
+    assert(up(before, "main") != none and read(file.copy())! == zip and exists(left.file.copy()), "a new process that gave up took the old one's copies")
+
+    // One that takes over has the folder, which another server's start leaves alone.
+    var heir = place.io()
+    heir.inherit(before.serial(), true)
+    heir.packs.restore(carried.pack_run, carried.packs)
+    prune_folders(place.cache(), String())
+    assert(exists(file.copy()), "the old process's lock didn't keep the copies")
+    heir.release()
+    _ = published(mut heir, "main", PACK_SOURCE_ZIP, a_zip([("pack.mcmeta", META), ("new", "")]))
+    assert(gone(file) and exists(the(heir, "main").file.copy()))
+    heir.stop()
+    place.clean()
+}
+
+fn a_start_clears_what_a_crash_left() {
+    let place = Place.new()
+    make_dir_all(path.join(place.cache(), "dead"))!
+    write(path.join(place.cache(), "dead/1.zip"), "x".to_bytes())!
+    write(path.join(place.cache(), "dead.lock"), List<u8>())!
+    var io = place.io()
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, a_zip([("pack.mcmeta", META)]))
+    prune_folders(place.cache(), String())
+    assert(not exists(path.join(place.cache(), "dead")) and not exists(path.join(place.cache(), "dead.lock")))
+    assert(exists(the(io, "main").file.copy()), "a start took a running server's copies")
+    io.stop()
+    place.clean()
+}
+
+fn a_replay_has_the_same_packs_and_touches_no_disk() {
+    let place = Place.new()
+    var io = place.io()
+    var tape = MemoryTape.recording()
+    let zip = a_zip([("pack.mcmeta", META)])
+    let first = publish(mut io, "main", PACK_SOURCE_ZIP, zip)
+    var got = next(mut io, mut tape)
+    _ = publish(mut io, "broken", PACK_SOURCE_ZIP, [1, 2, 3])
+    got.extend(next(mut io, mut tape))
+    let hash = the(io, "main").sha1.copy()
+    var batches = List<List<u8>>()
+    for b in tape.kept { batches.push(b.copy()) }
+
+    var again = AsyncIo.new(path.join(place.dir.copy(), "nowhere"), true)
+    var log = MemoryTape.replaying(batches)
+    assert(publish(mut again, "main", PACK_SOURCE_ZIP, zip) == first)
+    var replayed = next(mut again, mut log)
+    assert(the(again, "main").sha1 == hash and the(again, "main").file.is_empty())
+    _ = publish(mut again, "broken", PACK_SOURCE_ZIP, [1, 2, 3])
+    replayed.extend(next(mut again, mut log))
+    assert(replayed.len() == 2 and replayed[0].result == got[0].result and replayed[1].result == got[1].result)
+    assert(again.packs.all().len() == 1)
+    again.stop()
+    assert(not exists(path.join(place.dir.copy(), "nowhere")))
+    io.stop()
+    place.clean()
+}
+
+pub fn main() {
+    every_source_makes_a_pack()
+    what_isnt_a_pack_is_refused_and_leaves_the_old_one()
+    packs_go_when_they_are_replaced_taken_back_or_unloaded()
+    a_region_publishes_and_takes_back_at_the_barrier()
+    a_plugin_over_its_limit_gets_a_failure()
+    a_reload_keeps_packs_and_a_failed_one_undoes_its_own()
+    a_hot_restart_takes_the_packs_over()
+    a_start_clears_what_a_crash_left()
+    a_replay_has_the_same_packs_and_touches_no_disk()
+    println("ok")
+}

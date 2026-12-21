@@ -1,0 +1,593 @@
+/// The resource packs plugins publish while the server runs, for players to download.
+///
+/// - **Publishing.** `resource_pack_publish` is an operation like `async_file`: a worker reads or
+///   zips the pack, checks and hashes it and writes a copy, and the tick's cut puts it in the
+///   `PackTable` as it hands the plugin the result. So a replay fills its table from the input log,
+///   with no file read or written.
+/// - **The copies.** What's served is the copy, never the plugin's own file, so a pack can't change
+///   under its SHA-1. The copies are in `cache/plugins/packs/`, in a folder of this run's own whose
+///   lock it holds, so another server that shares the cache keeps its hands off. A pack's copy goes
+///   when it's withdrawn, replaced or its plugin unloads, the folder goes as the server stops, and
+///   one a crash left goes at the next start. A hot restart's new process takes the folder over.
+/// - **The address.** `<base>/<sha1>.zip`, where the base is `plugin-resource-pack-url`, or else the
+///   host and port the player's own client connected to, which the game port answers.
+module plugin.packs
+
+import plugin.abi_v1.{PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER}
+import plugin.bundle.{name_problem, names_clash}
+import plugin.cache.{cache_directory, remove_cache_tree}
+import plugin.reload.{lock_folder}
+import std.bytes.{hex}
+import std.fs.{FileLock, Kind, create_new, kind, list, read_part, remove_file, rename}
+import std.hash.{sha1}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.net.{Ip}
+import std.path
+import std.url.{Url}
+import std.uuid.{Uuid}
+import std.zip.{Writer, Zip}
+
+/// The most bytes a pack may be, zipped, and the files in one Calcite zips.
+pub const MAX_PACK: u64 = 67108864
+pub const MAX_PACK_FILES: usize = 16384
+/// The most packs a plugin may have published, and their bytes together.
+pub const MAX_PACKS: usize = 128
+pub const MAX_PLUGIN_PACKS: u64 = 536870912
+/// The longest name a pack may have, and the longest file name a browser is given.
+pub const MAX_PACK_NAME: usize = 64
+pub const MAX_FILE_NAME: usize = 100
+
+/// The folder the runs' folders of copies are in, under the plugin cache.
+pub const FOLDER: str = "packs"
+
+// How many cuts apart the run's lock is tried for, about 5 seconds.
+const LOCK_CUTS: u32 = 100
+
+// The longest host name there is.
+const MAX_HOST: usize = 253
+
+/// A published pack.
+pub struct Pack {
+    /// Its SHA-1, in lowercase hex, which its address ends in and its client checks.
+    pub sha1: String
+    pub size: u64
+    /// What a browser saves it as.
+    pub file_name: String
+    /// Where its copy is.
+    pub file: String
+}
+
+/// The packs that are published now, by their plugin and the name it gave them.
+pub struct PackTable {
+    packs: SortedMap<(String, String), Pack> = SortedMap<(String, String), Pack>()
+    // The same packs by SHA-1, as a request asks for them.
+    by_hash: Map<String, (String, String)> = Map<String, (String, String)>()
+    /// Goes up each time a pack comes or goes.
+    pub changes: u64 = 0
+    /// `plugin-resource-pack-url`, where it's set.
+    pub base: Base? = none
+    /// The folder the runs' folders are in, empty where there's none to publish to.
+    pub folder: String = String()
+    /// This run's folder in it, empty till something's published.
+    pub run: String = String()
+    // Shared, so a plugin host can still be copied.
+    lock: Shared<Held>? = none
+    // Cuts till the lock is tried for again.
+    lock_wait: u32 = 0
+}
+
+// The lock on a run's folder, let go as the last table that holds it goes.
+@handle
+struct Held {
+    lock: FileLock?
+}
+
+impl Held {
+    fn drop(mut self) {
+        if let l = self.lock.take() {
+            if let err(_) = l.release() {}
+        }
+    }
+}
+
+impl PackTable {
+    pub fn is_empty(self) -> bool {
+        return self.packs.is_empty()
+    }
+
+    /// The pack `plugin` published as `name`.
+    pub fn find(self, plugin: String, name: String) -> Pack? {
+        let pack = self.packs.find((plugin.copy(), name.copy())) else return none
+        return some(pack.copy())
+    }
+
+    /// The pack whose SHA-1 is `sha1`, whoever published it.
+    pub fn with_hash(self, hash: String) -> Pack? {
+        let (plugin, name) = self.by_hash.find(hash) else return none
+        return self.find(plugin, name)
+    }
+
+    /// Every pack, with its plugin and name, in their order.
+    pub fn all(self) -> List<(String, String, Pack)> {
+        var out = List<(String, String, Pack)>()
+        for ((plugin, name), pack) in self.packs { out.push((plugin.copy(), name.copy(), pack.copy())) }
+        return out
+    }
+
+    /// The names and packs of `plugin`.
+    pub fn of(self, plugin: String) -> List<(String, Pack)> {
+        var out = List<(String, Pack)>()
+        for ((owner, name), pack) in self.packs {
+            if owner == plugin { out.push((name.copy(), pack.copy())) }
+        }
+        return out
+    }
+
+    /// Why `plugin` can't publish `size` bytes as `name`, or none if it can: it has too many, or
+    /// too many bytes, the pack it replaces left out.
+    pub fn over(self, plugin: String, name: String, size: u64) -> String? {
+        var count: usize = 1
+        var bytes = size
+        for (other, pack) in self.of(plugin) {
+            if other == name { continue }
+            count += 1
+            bytes += pack.size
+        }
+        if count > MAX_PACKS { return some("a plugin can have {MAX_PACKS} packs published") }
+        if bytes > MAX_PLUGIN_PACKS { return some("a plugin's published packs can hold {MAX_PLUGIN_PACKS} bytes together") }
+        return none
+    }
+
+    /// Publishes `pack`, in place of what `plugin` had as `name`, whose copy is given back to be
+    /// removed.
+    pub fn put(mut self, plugin: String, name: String, pack: own Pack) -> String? {
+        let old = self.packs.remove((plugin.copy(), name.copy()))
+        self.packs.insert((plugin.copy(), name.copy()), pack)
+        self.changed()
+        return if let p = old { some(p.file) } else { none }
+    }
+
+    /// Takes back what `plugin` has as `name`, or all it has where that's empty, and gives the
+    /// copies to be removed.
+    pub fn take(mut self, plugin: String, name: String) -> List<String> {
+        var keys = List<(String, String)>()
+        for ((owner, own_name), _) in self.packs {
+            if owner == plugin and (name.is_empty() or own_name == name) { keys.push((owner.copy(), own_name.copy())) }
+        }
+        var files = List<String>()
+        for key in keys {
+            if let p = self.packs.remove(key.copy()) { files.push(p.file) }
+        }
+        if not files.is_empty() { self.changed() }
+        return files
+    }
+
+    /// What a hot restart hands over: this run's folder, and every pack with its copy's name there.
+    pub fn carry(self) -> (String, List<(String, String, Pack)>) {
+        var packs = self.all()
+        for i in 0..packs.len() { packs[i].2.file = path.file_name(packs[i].2.file.copy()) ?? String() }
+        return (self.run.copy(), packs)
+    }
+
+    /// Takes over what the process before a hot restart had published.
+    pub fn restore(mut self, run: String, packs: List<(String, String, Pack)>) {
+        self.run = run.copy()
+        for (plugin, name, pack) in packs {
+            var p = pack.copy()
+            if self.folder.is_empty() { p.file = String() } else { p.file = path.join(path.join(self.folder.copy(), run.copy()), p.file) }
+            self.packs.insert((plugin.copy(), name.copy()), p)
+        }
+        self.changed()
+    }
+
+    fn changed(mut self) {
+        self.changes += 1
+        self.by_hash.clear()
+        for (key, pack) in self.packs {
+            if not self.by_hash.contains(pack.sha1.copy()) { self.by_hash.insert(pack.sha1.copy(), key.copy()) }
+        }
+    }
+
+    /// Where the copy of the pack operation `op` publishes goes. The run gets its folder's name and
+    /// its lock the first time; the worker makes the folder.
+    pub fn file_for(mut self, op: u64) -> String {
+        if self.folder.is_empty() { return String() }
+        if self.run.is_empty() { self.run = Uuid.random().simple() }
+        self.hold()
+        return path.join(path.join(self.folder.copy(), self.run.copy()), "{op}.zip")
+    }
+
+    /// Takes the lock on this run's folder, where it has one and the lock isn't held.
+    fn hold(mut self) {
+        if self.lock == none and not self.folder.is_empty() and not self.run.is_empty() {
+            self.lock = if let held = lock_folder(self.folder.copy(), self.run.copy()) { some(Shared(Held { lock: some(held) })) } else { none }
+        }
+    }
+
+    /// Each cut: after a hot restart the old process holds the lock till it's gone, so it's tried
+    /// for again now and then.
+    pub fn keep_lock(mut self) {
+        if self.lock != none or self.run.is_empty() { return }
+        if self.lock_wait > 0 {
+            self.lock_wait -= 1
+            return
+        }
+        self.lock_wait = LOCK_CUTS
+        self.hold()
+    }
+
+    /// Removes this run's folder and all its copies, as the server stops for good.
+    pub fn clear(mut self) {
+        self.packs.clear()
+        self.changed()
+        if self.folder.is_empty() or self.run.is_empty() { return }
+        remove_cache_tree(path.join(self.folder.copy(), self.run.copy()))
+        if self.lock != none {
+            self.lock = none
+            if let err(_) = remove_file(path.join(self.folder.copy(), "{self.run}.lock")) {}
+        }
+        self.run = String()
+    }
+}
+
+/// Why a pack a hot restart carried, `name` in the run's folder `run`, can't be taken over.
+pub fn carried_pack_problem(run: String, name: String, pack: Pack) -> String? {
+    let copy = pack.file.trim_suffix(".zip")
+    if not lower_id(run, 64) or not lower_id(copy, 64) or copy.len() == pack.file.len() { return some("a resource pack's copy at {run}/{pack.file}") }
+    if pack.sha1.len() != 40 or not lower_id(pack.sha1, 40) { return some("a resource pack with the SHA-1 {pack.sha1}") }
+    if not valid_pack_name(name) { return some("a resource pack called {name}") }
+    if pack.file_name != plain_file_name(pack.file_name, name) { return some("a resource pack saved as {pack.file_name}") }
+    return none
+}
+
+// Whether `text` is 1 to `most` lowercase letters and digits.
+fn lower_id(text: String, most: usize) -> bool {
+    if text.is_empty() or text.len() > most { return false }
+    for b in text.to_bytes() {
+        if not ((b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9')) { return false }
+    }
+    return true
+}
+
+/// Whether a plugin can call a pack `name`: 1 to 64 lowercase letters, digits, `_`, `-` and `.`.
+pub fn valid_pack_name(name: String) -> bool {
+    if name.is_empty() or name.len() > MAX_PACK_NAME { return false }
+    for b in name.to_bytes() {
+        if not ((b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.') { return false }
+    }
+    return true
+}
+
+/// The file name a browser saves the pack `name` as, from the one its plugin asked for: ASCII
+/// letters, digits, spaces and `._-()+` are kept, any other run of characters becomes one `_`, and
+/// it ends in `.zip`. One with nothing left is the pack's own name.
+pub fn plain_file_name(asked: String, name: String) -> String {
+    let base = if asked.to_lower_root().ends_with(".zip") { asked[..asked.len() - 4].copy() } else { asked.copy() }
+    var out = List<u8>()
+    var gap = false
+    for b in base.to_bytes() {
+        let kept = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b' ' or b == b'.' or b == b'_' or b == b'-' or b == b'(' or b == b')' or b == b'+'
+        if kept {
+            out.push(b)
+        } else if not gap {
+            out.push(b'_')
+        }
+        gap = not kept
+        if out.len() >= MAX_FILE_NAME - 4 { break }
+    }
+    let text = (String.from_utf8(out) ?? String()).trim().copy()
+    let shown = text.trim_prefix(".").copy()
+    return if shown.is_empty() or shown == "_" { "{name}.zip" } else { "{shown}.zip" }
+}
+
+// --- making one ----------------------------------------------------------------------------------
+
+/// Makes a pack for the worker: the zip `source` says to take from `data`, from a path under
+/// `files`, already checked, or from the bytes themselves, written to `to`. Its SHA-1 and size.
+pub fn make_pack(source: u32, disk: String, data: List<u8>, to: String) -> (String, u64) ! String {
+    if to.is_empty() { fail "there's no plugin cache to publish from" }
+    let bytes = if source == PACK_SOURCE_FILE {
+        try read_zip(disk)
+    } else if source == PACK_SOURCE_FOLDER {
+        try zip_folder(disk)
+    } else if source == PACK_SOURCE_ENTRIES {
+        try zip_entries(data)
+    } else {
+        data.copy()
+    }
+    if u64(bytes.len()) > MAX_PACK { fail "the pack is {bytes.len()} bytes, and the most is {MAX_PACK}" }
+    let size = u64(bytes.len())
+    let hash = hex(sha1(bytes))
+    // Opened to check it, which leaves the bytes as they are.
+    let zip = match Zip.open(bytes) {
+        ok(z) => z,
+        err(e) => fail "it isn't a zip a client can read: {e}",
+    }
+    if zip.find("pack.mcmeta") == none { fail "there's no pack.mcmeta at the root of the pack" }
+    try write_copy(to, zip.into_bytes())
+    return (hash, size)
+}
+
+fn read_zip(disk: String) -> List<u8> ! String {
+    match kind(disk.copy()) {
+        ok(some(Kind.File)) => {},
+        ok(none) => fail "file not found",
+        ok(_) => fail "not a regular file",
+        err(e) => fail "{e}",
+    }
+    return match read_part(disk, 0, usize.wrap(MAX_PACK) + 1) {
+        ok(b) => b,
+        err(e) => fail "{e}",
+    }
+}
+
+fn zip_folder(root: String) -> List<u8> ! String {
+    match kind(root.copy()) {
+        ok(some(Kind.Dir)) => {},
+        ok(none) => fail "folder not found",
+        ok(_) => fail "not a folder",
+        err(e) => fail "{e}",
+    }
+    var names = List<String>()
+    try gather(root, String(), mut names)
+    var files = List<(String, List<u8>)>()
+    var left = MAX_PACK
+    names.sort()
+    for name in names {
+        var disk = root.copy()
+        for part in name.split("/") { disk = path.join(disk, part) }
+        let bytes = match read_part(disk, 0, usize.wrap(left) + 1) {
+            ok(b) => b,
+            err(e) => fail "{name}: {e}",
+        }
+        if u64(bytes.len()) > left { fail "the pack's files are over {MAX_PACK} bytes together" }
+        left -= u64(bytes.len())
+        files.push((name.copy(), bytes))
+    }
+    return try zipped(files)
+}
+
+// Adds to `names` the files under `disk`, which the pack calls `inside`. Files and folders whose
+// name starts with a dot are the system's or an editor's, and are left out.
+fn gather(disk: String, inside: String, names: mut List<String>) ! String {
+    let found = match list(disk.copy()) {
+        ok(l) => l,
+        err(e) => fail "{disk}: {e}",
+    }
+    for name in found {
+        if name.starts_with(".") { continue }
+        let at = path.join(disk.copy(), name.copy())
+        let entry = if inside.is_empty() { name.copy() } else { "{inside}/{name}" }
+        match kind(at.copy()) {
+            ok(some(Kind.File)) => {
+                names.push(entry)
+                if names.len() > MAX_PACK_FILES { fail "the pack has over {MAX_PACK_FILES} files" }
+            },
+            ok(some(Kind.Dir)) => try gather(at, entry, mut names),
+            ok(some(_)) => fail "`{entry}` is a link or another special file",
+            ok(none) => fail "`{entry}` is gone",
+            err(e) => fail "`{entry}`: {e}",
+        }
+    }
+}
+
+// The files of `data`, an NBT compound from each one's name in the pack to its bytes, zipped.
+fn zip_entries(data: List<u8>) -> List<u8> ! String {
+    var at: usize = 0
+    let fields = match decode_any(data, mut at) {
+        ok(Tag.Compound(m)) => m,
+        _ => fail "the entries aren't an NBT compound",
+    }
+    var files = List<(String, List<u8>)>()
+    for (name, tag) in fields {
+        var raw = List<u8>()
+        match tag {
+            Tag.ByteArray(bytes) => {
+                raw.reserve(bytes.len())
+                for b in bytes { raw.push(u8.wrap(b)) }
+            },
+            _ => fail "`{name}` isn't a byte array",
+        }
+        files.push((name.copy(), raw))
+    }
+    if files.len() > MAX_PACK_FILES { fail "the pack has over {MAX_PACK_FILES} files" }
+    files.sort_by(|a, b| a.0.cmp(b.0))
+    return try zipped(files)
+}
+
+// The same files always make the same bytes, so a client that has the pack keeps it.
+fn zipped(files: List<(String, List<u8>)>) -> List<u8> ! String {
+    var names = List<String>()
+    for (name, _) in files {
+        if let problem = name_problem(name.copy()) { fail "`{name}` can't be in a pack: {problem}" }
+        names.push(name.copy())
+    }
+    if let clash = names_clash(names) { fail clash }
+    var writer = Writer.new()
+    for (name, bytes) in files { writer.add(name.copy(), bytes) }
+    return writer.finish()
+}
+
+// Written beside its name, then moved to it, so nothing half written is ever served.
+fn write_copy(to: String, bytes: own List<u8>) ! String {
+    try cache_directory(path.parent_dir(to.copy()) ?? String("."), true)
+    let part = "{to}.part"
+    let file = match create_new(part.copy(), 0o600) {
+        ok(f) => f,
+        err(e) => fail "{part}: {e}",
+    }
+    if let err(e) = file.write_parts([(0u64, bytes)], false) {
+        if let err(_) = file.close() {}
+        if let err(_) = remove_file(part) {}
+        fail "{to}: {e}"
+    }
+    if let err(e) = file.close() { fail "{to}: {e}" }
+    if let err(e) = rename(part.copy(), to.copy()) {
+        if let err(_) = remove_file(part) {}
+        fail "{to}: {e}"
+    }
+}
+
+/// `packs`, as `resource_pack_list` gives them.
+pub fn listed(packs: List<(String, Pack)>) -> List<u8> {
+    var rows = List<Tag>()
+    for (name, pack) in packs {
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("name"), Tag.String(name.copy()))
+        m.insert(String("sha1"), Tag.String(pack.sha1.copy()))
+        m.insert(String("file_name"), Tag.String(pack.file_name.copy()))
+        m.insert(String("size"), Tag.Long(i64.wrap(pack.size)))
+        rows.push(Tag.Compound(m))
+    }
+    var out = List<u8>()
+    encode_any(Tag.List(rows), mut out)
+    return out
+}
+
+/// A publish's result, as `async_result` gives it.
+pub fn published(hash: String, size: u64) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(1))
+    m.insert(String("sha1"), Tag.String(hash.copy()))
+    m.insert(String("size"), Tag.Long(i64.wrap(size)))
+    m.insert(String("path"), Tag.String("/{hash}.zip"))
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}
+
+/// The SHA-1 and size a publish's result says, or none if it failed.
+pub fn read_published(result: List<u8>) -> (String, u64)? {
+    var at: usize = 0
+    let m = match decode_any(result, mut at) {
+        ok(Tag.Compound(m)) => m,
+        _ => return none,
+    }
+    let hash = m.find(String("sha1")) else return none
+    let size = m.find(String("size")) else return none
+    if let Tag.String(h) = hash {
+        if let Tag.Long(n) = size { return some((h.copy(), u64.wrap(n))) }
+    }
+    return none
+}
+
+// --- the address ---------------------------------------------------------------------------------
+
+/// The base address in `plugin-resource-pack-url`, with a `/` at its end, and its path.
+pub struct Base {
+    pub url: String
+    pub path: String
+}
+
+/// `plugin-resource-pack-url` as a base address, or why it can't be one.
+pub fn read_base(text: String) -> Base ! String {
+    let parsed = try Url.parse(text.copy())
+    if (parsed.scheme != "http" and parsed.scheme != "https") or (parsed.host.copy() ?? String()).is_empty() or parsed.user != none or parsed.query != none or parsed.fragment != none {
+        fail "plugin-resource-pack-url must be a public HTTP(S) base URL without credentials, a query or a fragment"
+    }
+    for b in text.to_bytes() {
+        if b <= 32 or b >= 127 or b == b'\\' { fail "invalid plugin-resource-pack-url" }
+    }
+    return Base { url: with_slash(text), path: with_slash(parsed.path) }
+}
+
+fn with_slash(text: String) -> String {
+    return if text.ends_with("/") { text.copy() } else { "{text}/" }
+}
+
+/// `host`, as a client says it typed it, as it can be written in a URL, or none where it isn't a
+/// plain host name or address. Whatever a client sends ends up in a link other people may see, so
+/// only letters, digits, `-`, `_` and `.` pass, or an IPv6 address, which gets its brackets.
+pub fn plain_host(typed: String) -> String? {
+    // A mod's or a proxy's marks come after a NUL.
+    var host = if let end = typed.find("\u{0}") { typed[..end].copy() } else { typed.copy() }
+    let bracketed = host.starts_with("[") and host.ends_with("]")
+    if bracketed { host = host[1..host.len() - 1].copy() }
+    if bracketed or host.contains(":") {
+        if host.contains("%") { return none }
+        let ip = Ip.parse(host) else return none
+        return if ip.is_v4() { some(ip.to_string()) } else { some("[{ip.to_string()}]") }
+    }
+    // A name a client looked up as a service's has its root dot.
+    if host.ends_with(".") { host = host[..host.len() - 1].copy() }
+    if host.is_empty() or host.len() > MAX_HOST { return none }
+    for label in host.split(".") {
+        if label.is_empty() or label.len() > 63 or label.starts_with("-") or label.ends_with("-") { return none }
+        for b in label.to_bytes() {
+            if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'-' or b == b'_') { return none }
+        }
+    }
+    return some(host.to_lower_root())
+}
+
+/// The address the client that connected to `host` and `port` downloads the pack whose SHA-1 is `hash` from,
+/// or none where there's no saying: a proxy in front of the server gives the player's host with a
+/// port that isn't the server's.
+pub fn pack_address(base: Base?, host: String, port: u16, proxied: bool, hash: String) -> String? {
+    if let b = base { return some("{b.url}{hash}.zip") }
+    if proxied or port == 0 { return none }
+    let at = plain_host(host) else return none
+    return some("http://{at}:{port}/{hash}.zip")
+}
+
+@test
+fn a_typed_host_is_made_plain_or_refused() {
+    for (typed, plain) in [
+        ("play.example.com", "play.example.com"), ("Play.Example.COM.", "play.example.com"), ("localhost", "localhost"),
+        ("192.0.2.1", "192.0.2.1"), ("my_server.example", "my_server.example"), ("play.example.com\u{0}FML3\u{0}", "play.example.com"),
+        ("play.example.com.\u{0}FORGE", "play.example.com"), ("2001:DB8::1", "[2001:db8::1]"), ("[2001:db8::1]", "[2001:db8::1]"),
+        ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+    ] {
+        assert(plain_host(String(typed)) == some(String(plain)), "{typed}: {plain_host(String(typed)) ?? String("refused")}")
+    }
+    for typed in [
+        "", ".", "a..b", "-a.example", "a-.example", "a b", "a/b", "a?b", "a#b", "a@b", "a\\b", "a\r\nb", "a%0d", "é.example", "fe80::1%eth0", "a:b", "[a]",
+        "\u{0}FML", "<script>", "a\"b", "a'b", "a;b",
+    ] {
+        assert(plain_host(String(typed)) == none, "{typed}: {plain_host(String(typed)) ?? String()}")
+    }
+    assert(plain_host("a".repeat(63)) != none and plain_host("a".repeat(64)) == none)
+    assert(plain_host("{"a.".repeat(127)}") == some("a.".repeat(127)[..253].copy()) and plain_host("{"a.".repeat(127)}a") == none)
+}
+
+@test
+fn an_address_is_the_operators_or_the_players() {
+    let base = Base { url: "https://packs.example/a/", path: "/a/" }
+    let sha = String("aa")
+    assert(pack_address(some(base), "x", 1, true, sha) == some(String("https://packs.example/a/aa.zip")))
+    assert(pack_address(none, "Play.example", 25570, false, sha) == some(String("http://play.example:25570/aa.zip")))
+    assert(pack_address(none, "::1", 25565, false, sha) == some(String("http://[::1]:25565/aa.zip")))
+    assert(pack_address(none, "play.example", 25565, true, sha) == none, "behind a proxy")
+    assert(pack_address(none, "play.example", 0, false, sha) == none, "no port")
+    assert(pack_address(none, "a b", 25565, false, sha) == none, "no plain host")
+}
+
+@test
+fn a_file_name_is_plain() {
+    let name = String("main")
+    for (asked, plain) in [
+        ("", "main.zip"), ("Old Textures.zip", "Old Textures.zip"), ("Pack 1.8 (beta).ZIP", "Pack 1.8 (beta).zip"), ("../../etc/passwd", "._.._etc_passwd.zip"),
+        ("a\"; filename=\"b", "a_ filename_b.zip"), ("a\r\nSet-Cookie: b", "a_Set-Cookie_ b.zip"), ("æøå", "main.zip"), (".zip", "main.zip"), ("   ", "main.zip"),
+    ] {
+        assert(plain_file_name(String(asked), name) == plain, "{asked}: {plain_file_name(String(asked), name)}")
+    }
+    assert(plain_file_name("a".repeat(500), name).len() == MAX_FILE_NAME)
+}
+
+@test
+fn a_plugin_has_its_own_names_and_limits() {
+    var t = PackTable {}
+    let pack = Pack { sha1: "aa", size: 100, file_name: "x.zip", file: "1" }
+    assert(t.put("one", "main", pack.copy()) == none and t.with_hash("aa") != none and t.find("two", "main") == none)
+    // The same bytes from another plugin stay up when the first takes its own back.
+    assert(t.put("two", "main", Pack { sha1: "aa", size: 100, file_name: "y.zip", file: "2" }) == none)
+    assert(t.take("one", "main") == [String("1")] and t.with_hash("aa")!.file == "2")
+    assert(t.put("two", "main", Pack { sha1: "bb", size: 100, file_name: "y.zip", file: "3" }) == some(String("2")))
+    assert(t.with_hash("aa") == none and t.with_hash("bb") != none, "a replaced pack is no longer served")
+    let before = t.changes
+    assert(t.take("two", "other").is_empty() and t.changes == before, "nothing to take changed the table")
+    for i in 1..MAX_PACKS { _ = t.put("two", "p{i}", Pack { sha1: "s{i}", size: 1, file_name: "y.zip", file: "f{i}" }) }
+    assert(t.over("two", "main", 1) == none and t.over("two", "more", 1) != none and t.over("one", "more", 1) == none)
+    assert(t.over("two", "main", MAX_PLUGIN_PACKS) != none, "too many bytes")
+    assert(t.take("two", "").len() == MAX_PACKS and t.is_empty())
+}
