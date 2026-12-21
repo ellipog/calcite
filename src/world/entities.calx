@@ -2023,7 +2023,7 @@ pub struct Entities {
     empty: usize = 0
     // The entities in each section, by `SectionPos.asLong`, in the order they came into it, and
     // the section each is in.
-    sections: OpenHashMap<i64, List<i32>> = OpenHashMap<i64, List<i32>>()
+    sections: OpenHashMap<i64, List<(i32, u32)>> = OpenHashMap<i64, List<(i32, u32)>>()
     section_of: OpenHashMap<i32, i64> = OpenHashMap<i32, i64>()
     section_pos: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
@@ -2129,6 +2129,9 @@ pub struct Entities {
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
     non_mob_source_ids: List<i32> = List<i32>()
+    listener_ids: List<i32> = List<i32>()
+    shooter_hint_ids: List<i32> = List<i32>()
+    plugin_goal_ids: OpenHashSet<i32> = OpenHashSet<i32>()
     /// Whether `refresh_entity_place` must refresh because a Cart or Cat was added, removed, or mutated.
     pub place_dirty: bool = true
     /// Monotonic generation bumped whenever an Item, Minecart, Boat, or chunk accessibility changes.
@@ -3549,14 +3552,63 @@ impl Entities {
         let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
         let Entity.Mob(__mb12) = row.value else return false
         let a = __mb12.value else panic("empty mob")
+        if not worker_mob(a) or self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS) or (physics and blocks.serial_travel(a.living.kind)) {
+            return false
+        }
+        if a.last_hurt_mob != none or a.stab_due != none or a.goes_through_villages() or (not a.is_frozen_cut() and a.has_brain()) or a.species == ENDER_DRAGON or a.species == PARROT or raider_kind(a.species) or a.raid != none or a.banner_item >= 0 or a.species == FOX or a.species == SULFUR_CUBE or llama_kind(a.species) or a.species == PANDA or a.species == DOLPHIN {
+            return false
+        }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
-        return worker_mob(a) and not self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS) and (not physics or not blocks.serial_travel(a.living.kind)) and blocks.ticks_entities(pos.x, pos.z)
+        return blocks.ticks_entities(pos.x, pos.z)
     }
 
     pub fn serial_path_head<B: EntityTicking>(self, before: u64, blocks: B) -> bool {
         let id = self.next_up(before) else return false
         let kind = self.mob_kind(id) else return false
         return blocks.serial_paths(kind)
+    }
+
+    /// Zero-copy check whether mob `id` holds any enchanted item in `located_worn` (CAL-1437).
+    pub fn mob_located_enchanted<W: Wearing>(self, id: i32, items: W) -> bool {
+        let idx = self.at.get(id) else return false
+        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return false
+        let Entity.Mob(__mb_loc) = e.value else return false
+        let m = __mb_loc.value else panic("empty mob")
+        return any_worn_enchanted(m.located_worn, items)
+    }
+
+    /// Combined single-lookup head inspection for an owner queue:
+    /// returns `(0u8, 0)` when idle, `(1u8, id)` when worker-eligible, or `(2u8, id)` when coordinator-only.
+    pub fn inspect_head<B: EntityTicking, W: Wearing>(self, before: u64, blocks: B, items: W, physics: bool, paths: bool) -> (u8, i32) {
+        let id = self.next_up(before) else return (0u8, 0)
+        if not self.unseated.is_empty() or self.has_post_tick_work() or self.has_pending_rider() {
+            return (2u8, id)
+        }
+        let i = self.at[id]
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return (2u8, id)
+        let Entity.Mob(__mb_ih) = row.value else return (2u8, id)
+        let a = __mb_ih.value else panic("empty mob")
+        if paths and blocks.serial_paths(a.living.kind) {
+            return (2u8, id)
+        }
+        if a.living.body.portal_process != none {
+            return (2u8, id)
+        }
+        let has_equip = wears_any(a.living.equipment) or wears_any(a.located_worn)
+        if has_equip and (a.species == SULFUR_CUBE or any_worn_enchanted(a.living.equipment, items) or any_worn_enchanted(a.located_worn, items)) {
+            return (2u8, id)
+        }
+        if not worker_mob(a) or self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS) or (physics and blocks.serial_travel(a.living.kind)) {
+            return (2u8, id)
+        }
+        if a.last_hurt_mob != none or a.stab_due != none or a.goes_through_villages() or (not a.is_frozen_cut() and a.has_brain()) or a.species == ENDER_DRAGON or a.species == PARROT or raider_kind(a.species) or a.raid != none or a.banner_item >= 0 or a.species == FOX or a.species == SULFUR_CUBE or llama_kind(a.species) or a.species == PANDA or a.species == DOLPHIN {
+            return (2u8, id)
+        }
+        let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
+        if blocks.ticks_entities(pos.x, pos.z) {
+            return (1u8, id)
+        }
+        return (2u8, id)
     }
 
     // Resolve neighbors against the one cut, with this owner's latest rows
@@ -5027,7 +5079,8 @@ impl Entities {
     /// order they came (CAL-275, CAL-1418).
     pub fn listeners(self) -> List<EntityListener> {
         var out = List<EntityListener>()
-        for i in 0..self.home.len() {
+        for id in self.listener_ids {
+            let i = self.at.get(id) else continue
             let slot = self.stores[self.source(i)].rows[self.offset[i]] else continue
             let Entity.Mob(__mb30) = slot.value else continue
             let m = __mb30.value else panic("empty mob")
@@ -5300,11 +5353,11 @@ impl Entities {
         var seen = OpenHashSet<i32>(positions.len())
         for key in section_keys {
             let sec = self.sections.find(key) else continue
-            for id in sec {
+            for (id, cached_idx) in sec {
                 if id == i32.MIN or id == -1 or (has_thrown and self.thrown_off.contains(id)) or (has_players and self.players_in.contains(id)) {
                     continue
                 }
-                let idx = self.at.get(id) else continue
+                let idx = self.resolve_section_idx(id, cached_idx) else continue
                 if not all_local {
                     if self.nonlocal(idx) {
                         continue
@@ -6060,8 +6113,11 @@ impl Entities {
                             continue
                         }
                         let sec = self.sections.find(key) else continue
-                        for id in sec {
-                            let idx = self.at.get(id) else continue
+                        for (id, cached_idx) in sec {
+                            if id == i32.MIN {
+                                continue
+                            }
+                            let idx = self.resolve_section_idx(id, cached_idx) else continue
                             let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
                             if let box = entity_blocking_box(e.value!) {
                                 if box.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
@@ -6359,6 +6415,58 @@ impl Entities {
         for row in 0..self.home.len() {
             if let e = self.stores[self.source(row)].rows[self.offset[row]] {
                 out.push(id_of(e.value!))
+            }
+        }
+        return out
+    }
+
+    /// Live entities that can match `effect_owner`, `is_bolt`, `projectile_owner`, or
+    /// `fireball_kind` in `observe_shooters`, in `self.home` order.
+    pub fn shooter_ids_hint(self) -> List<i32> {
+        var out = List<i32>()
+        for id in self.shooter_hint_ids {
+            let idx = self.at.get(id) else continue
+            if self.stores[self.source(idx)].rows[self.offset[idx]] != none {
+                out.push(id)
+            }
+        }
+        return out
+    }
+
+    /// Live entity IDs that do not yet have an entry in `homes`, in `self.home` order.
+    pub fn unhomed_ids(self, homes: Map<i32, usize>) -> List<i32> {
+        var out = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let id = id_of(e.value!)
+            if not homes.contains(id) {
+                out.push(id)
+            }
+        }
+        return out
+    }
+
+    /// Clears `homes` entries for live riding or leashed entities and returns all live entity IDs
+    /// without a home (including the cleared entries), in `self.home` order.
+    pub fn reconcile_unhomed(self, homes: mut Map<i32, usize>) -> List<i32> {
+        var out = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let id = id_of(e.value!)
+            let (_, vehicle, _) = riding_of(e.value!)
+            let leashed = match e.value! {
+                Entity.Mob(__mb_ln) => {
+                    let m = __mb_ln.value else panic("empty mob")
+                    m.leash_holder() != none
+                },
+                Entity.Boat(b) => b.leash_holder() != none,
+                _ => false,
+            }
+            if vehicle != none or leashed {
+                _ = homes.remove(id)
+                out.push(id)
+            } else if not homes.contains(id) {
+                out.push(id)
             }
         }
         return out
@@ -6836,13 +6944,7 @@ impl Entities {
 
     /// Whether any of its mobs is of a type plugins add goals to (CAL-1853).
     pub fn any_asks_plugins(self) -> bool {
-        for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-            let Entity.Mob(__mb69) = e.value else continue
-            let m = __mb69.value else panic("empty mob")
-            if m.asks_plugins { return true }
-        }
-        return false
+        return not self.plugin_goal_ids.is_empty()
     }
 
     /// Each of its mobs by ID as a mob that targets or hits it sees it, with what it wears that
@@ -7017,7 +7119,7 @@ impl Entities {
                         continue
                     }
                     let sec = self.sections.find(key) else continue
-                    for id in sec {
+                    for (id, _) in sec {
                         if let c = self.free_chicken(id) {
                             if c.found_by(area) {
                                 out.push(c)
@@ -8223,6 +8325,28 @@ impl Entities {
         if is_pearl and not self.pearl_ids.contains(id) {
             self.pearl_ids.push(id)
         }
+        let (is_listener, mob_asks_plugins) = match e {
+            Entity.Mob(__mb_idx) => {
+                let m = __mb_idx.value else panic("empty mob")
+                (m.species == WARDEN or m.species == ALLAY, m.asks_plugins)
+            },
+            _ => (false, false),
+        }
+        if is_listener and not self.listener_ids.contains(id) {
+            self.listener_ids.push(id)
+        }
+        if mob_asks_plugins {
+            self.plugin_goal_ids.insert(id)
+        } else if not self.plugin_goal_ids.is_empty() {
+            self.plugin_goal_ids.remove(id)
+        }
+        let is_shooter_hint = match e {
+            Entity.Fangs(_) | Entity.Cloud(_) | Entity.Tnt(_) | Entity.Cart(_) | Entity.Arrow(_) | Entity.Thrown(_) | Entity.Fireball(_) | Entity.Bolt(_) => true,
+            _ => false,
+        }
+        if is_shooter_hint and not self.shooter_hint_ids.contains(id) {
+            self.shooter_hint_ids.push(id)
+        }
         let new_body = body_of(e)
         if not new_body.passengers.is_empty() {
             self.any_riders = true
@@ -8615,6 +8739,9 @@ impl Entities {
             self.stores[k].rows[off] = none
         }
         self.at.remove_live(id)
+        if not self.plugin_goal_ids.is_empty() {
+            self.plugin_goal_ids.remove(id)
+        }
         _ = self.arrival.remove(id)
         self.empty += 1
         self.out_of_tick_list(id)
@@ -8767,12 +8894,14 @@ impl Entities {
             // `NearestVisibleLivingEntities` holds direct `LivingEntity` references (and caches
             // `lineOfSightTest` per entity) until `NearestLivingEntitySensor` next refreshes, so a
             // player who just disconnected or changed dimension remains in `nearbyEntities` (CAL-1528).
-            for id in b.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
-                if self.at.contains(id) {
-                    continue
-                }
-                if not ids.contains(id) {
-                    ids.push(id)
+            if let near_ids = b.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) {
+                for id in near_ids.value {
+                    if self.at.contains(id) {
+                        continue
+                    }
+                    if not ids.contains(id) {
+                        ids.push(id)
+                    }
                 }
             }
             ids
@@ -8993,6 +9122,7 @@ impl Entities {
         var key: i64 = 0
         var removed = false
         var is_cat = false
+        var mob_asks_plugins = false
         var ok_mob = false
         if let e = bx.value {
             if let Entity.Mob(__mb106) = e {
@@ -9001,6 +9131,7 @@ impl Entities {
                 key = section_key(m.living.body.x, m.living.body.y, m.living.body.z)
                 removed = m.living.body.removed
                 is_cat = m.species == CAT
+                mob_asks_plugins = m.asks_plugins
                 ok_mob = true
             }
         }
@@ -9008,6 +9139,11 @@ impl Entities {
             return
         }
         let i = self.at.get(id) else return
+        if mob_asks_plugins {
+            self.plugin_goal_ids.insert(id)
+        } else if not self.plugin_goal_ids.is_empty() {
+            self.plugin_goal_ids.remove(id)
+        }
         if not self.cut_active and i < self.hot.len() {
             if let e = bx.value {
                 if let Entity.Mob(__mb107) = e {
@@ -9059,7 +9195,13 @@ impl Entities {
         let key = section_key(m.living.body.x, m.living.body.y, m.living.body.z)
         let removed = m.living.body.removed
         let is_cat = m.species == CAT
+        let mob_asks_plugins = m.asks_plugins
         let wrapped = Entity.Mob(box_mob(m))
+        if mob_asks_plugins {
+            self.plugin_goal_ids.insert(id)
+        } else if not self.plugin_goal_ids.is_empty() {
+            self.plugin_goal_ids.remove(id)
+        }
         if not self.cut_active and i < self.hot.len() {
             let old_has_sec = self.hot[i].has_sec
             let old_sec_key = self.hot[i].sec_key
@@ -9575,13 +9717,82 @@ impl Entities {
         return out
     }
 
+    fn collect_box_sections(self, secs: List<i64>, min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32, min_sy: i32, max_sy: i32, check_sy: bool, out: mut List<i32>) {
+        for sec_key in secs {
+            if check_sy {
+                let sy = i32.wrap((sec_key << 44) >> 44)
+                if sy < min_sy or sy > max_sy {
+                    continue
+                }
+            }
+            let sec = self.non_player_sections.find(sec_key) else continue
+            for (id, _) in sec {
+                if id == i32.MIN {
+                    continue
+                }
+                let idx = self.at.get(id) else continue
+                let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                if removed_of(slot.value!) {
+                    continue
+                }
+                let (x, y, z) = place_of(slot.value!)
+                let bx = i32.saturate(x.floor())
+                let by = i32.saturate(y.floor())
+                let bz = i32.saturate(z.floor())
+                if bx >= min_x and bx <= max_x and by >= min_y and by <= max_y and bz >= min_z and bz <= max_z {
+                    out.push(id)
+                }
+            }
+        }
+    }
+
+    /// Live, non-removed entity IDs whose floored block position lies inclusively within
+    /// `[min_x..=max_x, min_y..=max_y, min_z..=max_z]`, sorted ascending (CAL-2597).
+    pub fn box_ids(self, min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32) -> List<i32> {
+        if min_x > max_x or min_y > max_y or min_z > max_z or self.non_player_sections.is_empty() {
+            return List<i32>()
+        }
+        let min_cx = min_x >> 4
+        let max_cx = max_x >> 4
+        let min_cz = min_z >> 4
+        let max_cz = max_z >> 4
+        let min_sy = min_y >> 4
+        let max_sy = max_y >> 4
+        let check_sy = min_sy >= -524288 and max_sy <= 524287
+        let span_x = i64(max_cx) - i64(min_cx) + 1
+        let span_z = i64(max_cz) - i64(min_cz) + 1
+        var out = List<i32>()
+        if span_x <= 64 and span_z <= 64 and span_x * span_z <= i64.wrap(self.non_player_chunk_sections.len()) {
+            for cx in min_cx..=max_cx {
+                for cz in min_cz..=max_cz {
+                    let ck = ChunkPos { x: cx, z: cz }.pack()
+                    let secs = self.non_player_chunk_sections.find(ck) else continue
+                    self.collect_box_sections(secs, min_x, min_y, min_z, max_x, max_y, max_z, min_sy, max_sy, check_sy, mut out)
+                }
+            }
+        } else {
+            for (_, secs) in self.non_player_chunk_sections {
+                if secs.is_empty() {
+                    continue
+                }
+                let cp = section_chunk(secs[0])
+                if cp.x < min_cx or cp.x > max_cx or cp.z < min_cz or cp.z > max_cz {
+                    continue
+                }
+                self.collect_box_sections(secs, min_x, min_y, min_z, max_x, max_y, max_z, min_sy, max_sy, check_sy, mut out)
+            }
+        }
+        out.sort()
+        return out
+    }
+
     /// Appends every non-player entity ID and player ID currently residing in chunk `k` into
     /// `out_entities` and `out_players` without allocating when the chunk has no entities.
     pub fn append_chunk_tracked(self, k: i64, out_entities: mut List<i32>, out_players: mut List<i32>) {
         let secs = self.chunk_sections.find(k) else return
         for key in secs {
             if let ids = self.sections.find(key) {
-                for id in ids {
+                for (id, _) in ids {
                     if id == i32.MIN {
                         continue
                     }
@@ -9678,6 +9889,29 @@ impl Entities {
     pub fn entity_chunk(self, id: i32) -> (i32, i32)? {
         let (x, _, z) = self.place(id) else return none
         return some((i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4))
+    }
+
+    /// Chunk coords and first group link (`vehicle ?? leash_holder`) for live entity `id` in one
+    /// handle lookup.
+    pub fn entity_chunk_and_link(self, id: i32) -> ((i32, i32), i32?)? {
+        let idx = self.at.get(id) else return none
+        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
+        let (x, _, z) = place_of(slot.value!)
+        let (_, vehicle, _) = riding_of(slot.value!)
+        let link = if vehicle != none {
+            vehicle
+        } else {
+            let held = match slot.value! {
+                Entity.Mob(__mb_lk) => {
+                    let m = __mb_lk.value else panic("empty mob")
+                    m.leash_holder()
+                },
+                Entity.Boat(b) => b.leash_holder(),
+                _ => none,
+            }
+            if let h = held { some(h.id) } else { none }
+        }
+        return some(((i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4), link))
     }
 
     pub fn interaction_entity(self, id: i32) -> (Body, String, f32?, bool, i32)? {
@@ -15390,7 +15624,7 @@ impl Entities {
             let hi = if end - at < n { end - at } else { n }
             at += n
             for j in lo..hi {
-                let id = sec[j]
+                let (id, cached_idx) = sec[j]
                 if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                     continue
                 }
@@ -15411,7 +15645,7 @@ impl Entities {
                     })
                     continue
                 }
-                let idx = self.at.get(id) else continue
+                let idx = self.resolve_section_idx(id, cached_idx) else continue
                 let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
                 match e.value! {
                     Entity.Tnt(p) => {
@@ -16605,7 +16839,7 @@ impl Entities {
                             }
                         } else if let sec = self.sections.find(key) {
                             if self.chunk_accessible(ck) {
-                                self.scan_found_section(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
+                                self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
                             }
                         }
                     } else if non_player_only and not merging {
@@ -16648,7 +16882,7 @@ impl Entities {
                                 }
                             }
                             let sec = self.sections.find(key) else continue
-                            self.scan_found_section(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
+                            self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
                         }
                     }
                 }
@@ -16671,7 +16905,7 @@ impl Entities {
                     self.scan_found_section(sec, b, except, kinds, true, has_thrown, has_players, plain_source, all_local, false, mut out)
                 }
             } else if let sec = self.sections.find(key) {
-                self.scan_found_section(sec, b, except, kinds, true, has_thrown, has_players, plain_source, all_local, false, mut out)
+                self.scan_found_section_cached(sec, b, except, kinds, true, has_thrown, has_players, plain_source, all_local, false, mut out)
             }
         }
     }
@@ -16737,185 +16971,210 @@ impl Entities {
         }
     }
 
+    fn resolve_section_idx(self, id: i32, cached_idx: u32) -> usize? {
+        if not self.cut_active and self.at.reader == none and cached_idx != u32.MAX {
+            let ci = usize(cached_idx)
+            if ci < self.hot.len() and self.hot[ci].valid and self.hot[ci].entity_id == id {
+                return some(ci)
+            }
+        }
+        return self.at.get(id)
+    }
+
+    fn scan_found_section_cached(self, sec: List<(i32, u32)>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
+        let want_players = (kinds & PLAYERS) != 0
+        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.player_idx_ready
+        for (id, cached_idx) in sec {
+            if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
+                continue
+            }
+            self.scan_found_entry(id, cached_idx, b, kinds, remote, has_players, plain_source, all_local, filter_player_push, fast_local_player_push, want_players, mut out)
+        }
+    }
+
     fn scan_found_section(self, sec: List<i32>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
         let want_players = (kinds & PLAYERS) != 0
         let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.player_idx_ready
         for id in sec {
-            if id == except or (has_thrown and self.thrown_off.contains(id)) {
+            if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
             }
-            if fast_local_player_push {
-                var p_hit = -1
-                if id >= 0 {
-                    let u = usize.wrap(id)
-                    if u < 8192usize {
-                        if u < self.player_idx_fast.len() {
-                            p_hit = self.player_idx_fast[u]
-                        }
-                    } else if let pi = self.player_idx_by_id.get(id) {
-                        p_hit = i32.wrap(pi)
+            self.scan_found_entry(id, u32.MAX, b, kinds, remote, has_players, plain_source, all_local, filter_player_push, fast_local_player_push, want_players, mut out)
+        }
+    }
+
+    fn scan_found_entry(self, id: i32, cached_idx: u32, b: Aabb, kinds: i32, remote: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, fast_local_player_push: bool, want_players: bool, out: mut List<i32>) {
+        if fast_local_player_push {
+            var p_hit = -1
+            if id >= 0 {
+                let u = usize.wrap(id)
+                if u < 8192usize {
+                    if u < self.player_idx_fast.len() {
+                        p_hit = self.player_idx_fast[u]
                     }
                 } else if let pi = self.player_idx_by_id.get(id) {
                     p_hit = i32.wrap(pi)
                 }
-                if p_hit >= 0 {
-                    if let pb = self.player_push_boxes[usize.wrap(p_hit)] {
-                        if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                            out.push(id)
-                        }
+            } else if let pi = self.player_idx_by_id.get(id) {
+                p_hit = i32.wrap(pi)
+            }
+            if p_hit >= 0 {
+                if let pb = self.player_push_boxes[usize.wrap(p_hit)] {
+                    if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        out.push(id)
                     }
-                    continue
                 }
-            } else if want_players and has_players and (if remote { self.area_players.contains(id) } else { self.players_in.contains(id) }) {
-                if (self.remote_player(id) != none) == remote {
-                    if filter_player_push and not remote and self.player_idx_ready {
-                        if let pi = self.player_idx_by_id.get(id) {
-                            if let pb = self.player_push_boxes[pi] {
-                                if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                    out.push(id)
-                                }
+                return
+            }
+        } else if want_players and has_players and (if remote { self.area_players.contains(id) } else { self.players_in.contains(id) }) {
+            if (self.remote_player(id) != none) == remote {
+                if filter_player_push and not remote and self.player_idx_ready {
+                    if let pi = self.player_idx_by_id.get(id) {
+                        if let pb = self.player_push_boxes[pi] {
+                            if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                                out.push(id)
                             }
                         }
-                    } else {
-                        out.push(id)
                     }
-                }
-                continue
-            }
-            let idx = self.at.get(id) else continue
-            // A teleport may already have changed sections, but
-            // only the next handoff admits it to local physics,
-            // breeding and other bounded queries (D53).
-            let nonlocal = if all_local { false } else { self.nonlocal(idx) }
-            if nonlocal != remote {
-                continue
-            }
-            if not self.cut_active and idx < self.hot.len() {
-                let h = self.hot[idx]
-                if h.valid {
-                    if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
-                        out.push(id)
-                    }
-                    continue
-                }
-            }
-            let store = if plain_source { self.home[idx] } else { self.source(idx) }
-            let e = self.stores[store].rows[self.offset[idx]] else {
-                if kinds & LENT != 0 {
+                } else {
                     out.push(id)
                 }
-                continue
             }
-            match e.value! {
-                Entity.Item(item) => {
-                    if kinds & 1 != 0 and mob_intersects(item.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Orb(orb) => {
-                    if kinds & 2 != 0 and mob_intersects(orb.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Stand(__sb250) => {
-                    let stand = __sb250.value else panic("empty stand")
-                    if kinds & 4 != 0 and mob_intersects(stand.living.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Mob(__mb251) => {
-                    let mob = __mb251.value else panic("empty mob")
-                    if kinds & 8 != 0 and mob_intersects(mob.living.body, b) {
-                        out.push(id)
-                    }
-                    continue
-                },
-                Entity.Arrow(arrow) => {
-                    if kinds & 16 != 0 and mob_intersects(arrow.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Thrown(thrown) => {
-                    if kinds & 32 != 0 and mob_intersects(thrown.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Cloud(cloud) => {
-                    if kinds & 64 != 0 and mob_intersects(cloud.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Crystal(crystal) => {
-                    if kinds & 128 != 0 and mob_intersects(crystal.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Eye(eye) => {
-                    if kinds & 256 != 0 and mob_intersects(eye.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Fireball(fireball) => {
-                    if kinds & 512 != 0 and mob_intersects(fireball.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Tnt(tnt) => {
-                    if kinds & 1024 != 0 and mob_intersects(tnt.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Falling(falling) => {
-                    if kinds & FALLING != 0 and mob_intersects(falling.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Boat(boat) => {
-                    if kinds & BOATS != 0 and mob_intersects(boat.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Cart(cart) => {
-                    if kinds & CARTS != 0 and mob_intersects(cart.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Knot(knot) => {
-                    if kinds & 2048 != 0 and mob_intersects(knot.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Hanging(hanging) => {
-                    if kinds & HANGING != 0 and mob_intersects(hanging.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Fangs(fangs) => {
-                    if kinds & 8192 != 0 and mob_intersects(fangs.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Bolt(bolt) => {
-                    if kinds & 32768 != 0 and mob_intersects(bolt.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Omen(omen) => {
-                    if kinds & OMENS != 0 and mob_intersects(omen.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Prop(prop) => {
-                    if kinds & PROPS != 0 and mob_intersects(prop.body, b) {
-                        out.push(id)
-                    }
-                },
-                Entity.Custom(custom) => {
-                    if kinds & PROPS != 0 and mob_intersects(custom.body, b) {
-                        out.push(id)
-                    }
-                },
+            return
+        }
+        let idx = self.resolve_section_idx(id, cached_idx) else return
+        // A teleport may already have changed sections, but
+        // only the next handoff admits it to local physics,
+        // breeding and other bounded queries (D53).
+        let nonlocal = if all_local { false } else { self.nonlocal(idx) }
+        if nonlocal != remote {
+            return
+        }
+        if not self.cut_active and idx < self.hot.len() {
+            let h = self.hot[idx]
+            if h.valid {
+                if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
+                    out.push(id)
+                }
+                return
             }
+        }
+        let store = if plain_source { self.home[idx] } else { self.source(idx) }
+        let e = self.stores[store].rows[self.offset[idx]] else {
+            if kinds & LENT != 0 {
+                out.push(id)
+            }
+            return
+        }
+        match e.value! {
+            Entity.Item(item) => {
+                if kinds & 1 != 0 and mob_intersects(item.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Orb(orb) => {
+                if kinds & 2 != 0 and mob_intersects(orb.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Stand(__sb250) => {
+                let stand = __sb250.value else panic("empty stand")
+                if kinds & 4 != 0 and mob_intersects(stand.living.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Mob(__mb251) => {
+                let mob = __mb251.value else panic("empty mob")
+                if kinds & 8 != 0 and mob_intersects(mob.living.body, b) {
+                    out.push(id)
+                }
+                return
+            },
+            Entity.Arrow(arrow) => {
+                if kinds & 16 != 0 and mob_intersects(arrow.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Thrown(thrown) => {
+                if kinds & 32 != 0 and mob_intersects(thrown.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Cloud(cloud) => {
+                if kinds & 64 != 0 and mob_intersects(cloud.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Crystal(crystal) => {
+                if kinds & 128 != 0 and mob_intersects(crystal.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Eye(eye) => {
+                if kinds & 256 != 0 and mob_intersects(eye.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Fireball(fireball) => {
+                if kinds & 512 != 0 and mob_intersects(fireball.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Tnt(tnt) => {
+                if kinds & 1024 != 0 and mob_intersects(tnt.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Falling(falling) => {
+                if kinds & FALLING != 0 and mob_intersects(falling.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Boat(boat) => {
+                if kinds & BOATS != 0 and mob_intersects(boat.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Cart(cart) => {
+                if kinds & CARTS != 0 and mob_intersects(cart.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Knot(knot) => {
+                if kinds & 2048 != 0 and mob_intersects(knot.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Hanging(hanging) => {
+                if kinds & HANGING != 0 and mob_intersects(hanging.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Fangs(fangs) => {
+                if kinds & 8192 != 0 and mob_intersects(fangs.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Bolt(bolt) => {
+                if kinds & 32768 != 0 and mob_intersects(bolt.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Omen(omen) => {
+                if kinds & OMENS != 0 and mob_intersects(omen.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Prop(prop) => {
+                if kinds & PROPS != 0 and mob_intersects(prop.body, b) {
+                    out.push(id)
+                }
+            },
+            Entity.Custom(custom) => {
+                if kinds & PROPS != 0 and mob_intersects(custom.body, b) {
+                    out.push(id)
+                }
+            },
         }
     }
 
@@ -17497,6 +17756,24 @@ impl Entities {
             }
         }
         self.mob_ids.truncate(wmb)
+        var wli: usize = 0
+        for i in 0..self.listener_ids.len() {
+            let cid = self.listener_ids[i]
+            if self.at.contains(cid) {
+                self.listener_ids[wli] = cid
+                wli += 1
+            }
+        }
+        self.listener_ids.truncate(wli)
+        var wsh: usize = 0
+        for i in 0..self.shooter_hint_ids.len() {
+            let cid = self.shooter_hint_ids[i]
+            if self.at.contains(cid) {
+                self.shooter_hint_ids[wsh] = cid
+                wsh += 1
+            }
+        }
+        self.shooter_hint_ids.truncate(wsh)
     }
 
     /// The boxes of what's collided with by nothing in particular, `CAN_BE_COLLIDED_WITH`, which
@@ -17768,6 +18045,22 @@ impl Entities {
         let p = class_place(kind)
         self.type_places.insert(String(kind), p)
         return p
+    }
+
+    /// Cut-safe `skip_idle` for callers inspecting an owner queue before lending its random stream.
+    /// `players` must be the owner's follower cut when loaded non-ticking chunks hold mobs.
+    pub fn skip_idle_before<B: EntityTicking>(mut self, before: u64, blocks: B, players: List<Follower>) {
+        if self.cursor >= self.end or self.yielded_id() != none or self.resuming_id() != none {
+            return
+        }
+        if let k = self.running {
+            let prev = self.at.reader
+            self.read_cut(k)
+            self.skip_idle(before, blocks, players)
+            self.at.reader = prev
+        } else {
+            self.skip_idle(before, blocks, players)
+        }
     }
 
     /// Advances `self.cursor` past non-ticking, non-despawning idle entities before `next_up` so
@@ -24447,31 +24740,48 @@ impl Entities {
         return none
     }
 
+    fn living_alive_at(self, row: usize, who: (i64, i64)) -> bool? {
+        if let s = self.skipped_read(row) {
+            if s.uuid == who and not s.removed {
+                return some(s.alive)
+            }
+            return none
+        }
+        let e = self.stores[self.source(row)].rows[self.offset[row]] else return none
+        return match e.value! {
+            Entity.Mob(__mb328) => {
+                let o = __mb328.value else panic("empty mob")
+                if o.living.body.uuid == who and not o.living.body.removed {
+                    some(o.living.alive())
+                } else {
+                    none
+                }
+            },
+            Entity.Stand(__sb329) => {
+                let o = __sb329.value else panic("empty stand")
+                if o.living.body.uuid == who and not o.living.body.removed {
+                    some(o.living.alive())
+                } else {
+                    none
+                }
+            },
+            _ => none,
+        }
+    }
+
     /// Whether the mob or armor stand of the UUID `who` in this level is alive, none where it
     /// isn't here or is removed.
     pub fn living_alive(self, who: (i64, i64)) -> bool? {
-        for row in 0..self.home.len() {
-            if let s = self.skipped_read(row) {
-                if s.uuid == who and not s.removed {
-                    return some(s.alive)
+        if let id = self.by_uuid.get(who) {
+            if let row = self.at.get(id) {
+                if let alive = self.living_alive_at(row, who) {
+                    return some(alive)
                 }
-                continue
             }
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-            match e.value! {
-                Entity.Mob(__mb328) => {
-                    let o = __mb328.value else panic("empty mob")
-                    if o.living.body.uuid == who and not o.living.body.removed {
-                        return some(o.living.alive())
-                    }
-                },
-                Entity.Stand(__sb329) => {
-                    let o = __sb329.value else panic("empty stand")
-                    if o.living.body.uuid == who and not o.living.body.removed {
-                        return some(o.living.alive())
-                    }
-                },
-                _ => {},
+        }
+        if let id = self.departed_id(who) {
+            if let row = self.at.get(id) {
+                return self.living_alive_at(row, who)
             }
         }
         return none
@@ -25805,7 +26115,7 @@ impl Entities {
             }
             return some(MobPause.PutBack((id, false)))
         }
-        if not self.any_boats and a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.vex_owner == none and not a.has_brain() and not a.tamable() and not a.ai_claimed and not a.ai_wrapped and not a.wants_kin() and a.species != HAPPY_GHAST and a.species != WITHER_BOSS {
+        if not self.any_boats and a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.vex_owner == none and (not a.has_brain() or (a.no_ai() and a.species != WARDEN and not a.brain_held())) and not a.tamable() and not a.ai_claimed and not a.ai_wrapped and not a.wants_kin() and a.species != HAPPY_GHAST and a.species != WITHER_BOSS {
             if not a.living.body.others.is_empty() {
                 a.living.body.others.clear()
             }
@@ -25829,7 +26139,7 @@ impl Entities {
             a.living.body.steered_motion = none
             a.living.body.steerer_known = none
             a.owner_target = none
-            if a.wants_prey() {
+            if a.wants_prey() and (not a.no_ai() or a.species == PUFFERFISH or a.species == TRADER_LLAMA or a.species == WITHER_BOSS) {
                 a.prey = self.prey_near(a, lf)
                 if let wanted = a.target {
                     if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.id == wanted) {
@@ -25861,12 +26171,36 @@ impl Entities {
                     }
                 }
             } else if not a.prey.is_empty() {
-                a.prey = List<Follower>()
+                a.prey.clear()
             }
             a.mob_griefing = self.mob_griefing
             a.ominous_layers = self.ominous_layers
             a.tnt_explodes = self.tnt_explodes
             a.forget_ghosts()
+            if a.has_brain() {
+                if not a.near.is_empty() {
+                    a.near.clear()
+                }
+                if not a.near_went.is_empty() {
+                    a.near_went.clear()
+                }
+                if not a.near_away.is_empty() {
+                    a.near_away.clear()
+                }
+                if not a.gossip_near.is_empty() {
+                    a.gossip_near.clear()
+                }
+                if not a.occupied_beds.is_empty() {
+                    a.occupied_beds.clear()
+                }
+                if not a.near_items.is_empty() {
+                    a.near_items.clear()
+                }
+                a.day = self.day
+                if a.dimension != self.dimension {
+                    a.dimension = self.dimension.copy()
+                }
+            }
             a.mob_drops = self.mob_drops
             a.entity_drops = self.entity_drops
             if a.leash != none {
@@ -26032,7 +26366,7 @@ impl Entities {
                 }
             }
         }
-        if a.wants_prey() {
+        if a.wants_prey() and (not a.no_ai() or a.species == PUFFERFISH or a.species == TRADER_LLAMA or a.species == WITHER_BOSS) {
             a.prey = self.prey_near(a, lf)
             if let o = a.owner_in(players) {
                 for foe in [o.hurt_by, o.hurt_mob] {
@@ -26076,7 +26410,7 @@ impl Entities {
                 }
             }
         } else if not a.prey.is_empty() {
-            a.prey = List<Follower>()
+            a.prey.clear()
         }
         if a.species == WITHER_BOSS {
             let b = a.living.body.bounding_box()
@@ -26089,28 +26423,54 @@ impl Entities {
         a.tnt_explodes = self.tnt_explodes
         a.forget_ghosts()
         if a.has_brain() {
-            self.ensure_player_push_index(players)
-            if a.species == VILLAGER {
-                self.ensure_villager_player_nears(i32.wrap(a.living.kind), players)
+            if not a.no_ai() or a.species == WARDEN or a.brain_held() or a.ai_claimed or a.ai_wrapped {
+                self.ensure_player_push_index(players)
+                if a.species == VILLAGER {
+                    self.ensure_villager_player_nears(i32.wrap(a.living.kind), players)
+                }
+                a.near_went = self.hurt_by_went(a, lf, players)
+                a.near_away = self.trackers_away(a, lf, players)
+                a.near = self.brain_near(a, lf, players)
+                if a.species == WARDEN {
+                    a.vibration_owners_away = self.warden_owners_away(a)
+                }
+                if a.species == PIGLIN {
+                    a.note_avoided()
+                }
+                a.level_activities = (self.villager_activity, self.baby_activity)
+                a.read_activities(blocks)
+                if a.species == VILLAGER {
+                    if a.can_gossip_now(self.game_time) {
+                        let bounded = a.living.sleeping == none and a.living.body.vehicle == none and a.living.body.vx * a.living.body.vx + a.living.body.vy * a.living.body.vy + a.living.body.vz * a.living.body.vz <= 0.25
+                        a.gossip_near = self.gossip_near(a.near, a.living.body.x, a.living.body.y, a.living.body.z, bounded)
+                    } else if not a.gossip_near.is_empty() {
+                        a.gossip_near.clear()
+                    }
+                    a.occupied_beds = self.sleeping_villager_pois(a)
+                }
+                if a.wants_items() {
+                    a.near_items = self.items_for(a, lf, f, items)
+                }
+            } else {
+                if not a.near.is_empty() {
+                    a.near.clear()
+                }
+                if not a.near_went.is_empty() {
+                    a.near_went.clear()
+                }
+                if not a.near_away.is_empty() {
+                    a.near_away.clear()
+                }
+                if not a.gossip_near.is_empty() {
+                    a.gossip_near.clear()
+                }
+                if not a.occupied_beds.is_empty() {
+                    a.occupied_beds.clear()
+                }
+                if not a.near_items.is_empty() {
+                    a.near_items.clear()
+                }
             }
-            a.near_went = self.hurt_by_went(a, lf, players)
-            a.near_away = self.trackers_away(a, lf, players)
-            a.near = self.brain_near(a, lf, players)
-            if a.species == WARDEN {
-                a.vibration_owners_away = self.warden_owners_away(a)
-            }
-            if a.species == PIGLIN {
-                a.note_avoided()
-            }
-            if a.species == VILLAGER {
-                a.gossip_near = self.gossip_near(a.near)
-                a.occupied_beds = self.sleeping_villager_pois(a)
-            }
-            if a.wants_items() {
-                a.near_items = self.items_for(a, lf, f, items)
-            }
-            a.level_activities = (self.villager_activity, self.baby_activity)
-            a.read_activities(blocks)
             a.day = self.day
             if a.dimension != self.dimension {
                 a.dimension = self.dimension.copy()
@@ -28108,63 +28468,114 @@ impl Entities {
         }
         let pinned = if used_golem_fast { List<i32>() } else { a.pinned_prey() }
         let has_pinned = not pinned.is_empty()
+        let need_gossip_golem = a.prey_needs_gossip_golem()
+        let codecs = lf.loot.copy()
+        var out = List<Follower>()
+        var direct_out = false
         // An Enderman looks only for endermites unless a goal or an attacker
         // gives it another target. Keep the ordered search for split-region views.
         let no_endermites = a.species == ENDERMAN and not self.cut_active and self.endermite_ids.is_empty() and not a.seeks_golems and hurt_uuid == none and not has_pinned and owner_t == none and wololo == none and offered == none
-        if not used_golem_fast and not no_endermites {
-            for cand in self.found(wide, me, 8) {
-                let idx = self.at.get(cand) else continue
-                let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                let keep = match slot.value! {
-                    Entity.Mob(__mb382) => {
-                        let o = __mb382.value else panic("empty mob")
-                        let is_hurt = hurt_uuid != none and hurt_uuid == some(o.living.body.uuid)
-                        if is_hurt {
-                            hurt_found = true
+        if not used_golem_fast and not no_endermites and not self.non_player_sections.is_empty() {
+            if not self.cut_active and self.at.reader == none and not self.hot.is_empty() {
+                direct_out = true
+                let x0 = section(wide.min_x - 2.0)
+                let y0 = section(wide.min_y - 4.0)
+                let z0 = section(wide.min_z - 2.0)
+                let x1 = section(wide.max_x + 2.0)
+                let y1 = section(wide.max_y + 0.0)
+                let z1 = section(wide.max_z + 2.0)
+                let has_thrown = not self.thrown_off.is_empty()
+                let all_local = self.running == none or self.commanding
+                let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
+                let pos_z0 = if z0 < 0 { 0 } else { z0 }
+                let neg_z1 = if z1 >= 0 { -1 } else { z1 }
+                for sx in x0..=x1 {
+                    for pass in 0..2 {
+                        let zs = if pass == 0 { pos_z0 } else { z0 }
+                        let ze = if pass == 0 { z1 } else { neg_z1 }
+                        if zs > ze {
+                            continue
                         }
-                        a.prey_wants_species(o.species) or (has_pinned and pinned.contains(cand)) or owner_t == some(cand) or wololo == some(cand) or offered == some(cand) or trader_holder == some(cand) or is_hurt
-                    },
-                    _ => true,
+                        for sz in zs..=ze {
+                            let ck = ChunkPos { x: sx, z: sz }.pack()
+                            if y0 == y1 {
+                                let sec = self.non_player_sections.find(pack(sx, y0, sz)) else continue
+                                if not self.chunk_accessible(ck) {
+                                    continue
+                                }
+                                self.scan_prey_section(sec, a, wide, me, hurt_uuid, pinned, has_pinned, owner_t, wololo, offered, trader_holder, need_gossip_golem, lf, has_thrown, all_local, plain_source, mut hurt_found, mut out)
+                            } else {
+                                let secs = self.non_player_chunk_sections.find(ck) else continue
+                                if not self.chunk_accessible(ck) {
+                                    continue
+                                }
+                                for key in secs {
+                                    let sy = i32.wrap((key << 44) >> 44)
+                                    if sy < y0 or sy > y1 {
+                                        continue
+                                    }
+                                    let sec = self.non_player_sections.find(key) else continue
+                                    self.scan_prey_section(sec, a, wide, me, hurt_uuid, pinned, has_pinned, owner_t, wololo, offered, trader_holder, need_gossip_golem, lf, has_thrown, all_local, plain_source, mut hurt_found, mut out)
+                                }
+                            }
+                        }
+                    }
                 }
-                if keep {
-                    ids.push(cand)
+            } else {
+                for cand in self.found(wide, me, 8) {
+                    let idx = self.at.get(cand) else continue
+                    let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                    let keep = match slot.value! {
+                        Entity.Mob(__mb382) => {
+                            let o = __mb382.value else panic("empty mob")
+                            let is_hurt = hurt_uuid != none and hurt_uuid == some(o.living.body.uuid)
+                            if is_hurt {
+                                hurt_found = true
+                            }
+                            a.prey_wants_species(o.species) or (has_pinned and pinned.contains(cand)) or owner_t == some(cand) or wololo == some(cand) or offered == some(cand) or trader_holder == some(cand) or is_hurt
+                        },
+                        _ => true,
+                    }
+                    if keep {
+                        ids.push(cand)
+                    }
                 }
             }
         }
         if let t = a.target {
-            if t != me and self.at.contains(t) and not ids.contains(t) {
+            if t != me and self.at.contains(t) and not (direct_out and follower_list_contains(out, t)) and not ids.contains(t) {
                 ids.push(t)
             }
         }
         // Those a plugin's `mob_ai` told it to target or attack this tick (CAL-1799).
         for t in a.ordered_prey() {
-            if t != me and self.at.contains(t) and not ids.contains(t) {
+            if t != me and self.at.contains(t) and not (direct_out and follower_list_contains(out, t)) and not ids.contains(t) {
                 ids.push(t)
             }
         }
         if let rt = a.ranged_target() {
-            if rt != me and self.at.contains(rt) and not ids.contains(rt) {
+            if rt != me and self.at.contains(rt) and not (direct_out and follower_list_contains(out, rt)) and not ids.contains(rt) {
                 ids.push(rt)
             }
         }
         if let t = owner_t {
-            if t != me and self.at.contains(t) and not ids.contains(t) {
+            if t != me and self.at.contains(t) and not (direct_out and follower_list_contains(out, t)) and not ids.contains(t) {
                 ids.push(t)
             }
         }
         if let w = wololo {
-            if w != me and self.at.contains(w) and not ids.contains(w) {
+            if w != me and self.at.contains(w) and not (direct_out and follower_list_contains(out, w)) and not ids.contains(w) {
                 ids.push(w)
             }
         }
         if let hid = trader_holder {
-            if hid != me and self.at.contains(hid) and not ids.contains(hid) {
+            if hid != me and self.at.contains(hid) and not (direct_out and follower_list_contains(out, hid)) and not ids.contains(hid) {
                 ids.push(hid)
             }
         }
         // An iron golem's, the one it offers a flower to, `OfferFlowerGoal`'s `entity` (CAL-1257).
         if let o = offered {
-            if o != me and self.at.contains(o) and not ids.contains(o) {
+            if o != me and self.at.contains(o) and not (direct_out and follower_list_contains(out, o)) and not ids.contains(o) {
                 ids.push(o)
             }
         }
@@ -28180,7 +28591,7 @@ impl Entities {
                     let Entity.Mob(__mb383) = e.value else continue
                     let o = __mb383.value else panic("empty mob")
                     let id = o.living.body.id
-                    if o.living.body.uuid == who and id != me and not ids.contains(id) {
+                    if o.living.body.uuid == who and id != me and not (direct_out and follower_list_contains(out, id)) and not ids.contains(id) {
                         ids.push(id)
                         break
                     }
@@ -28193,14 +28604,14 @@ impl Entities {
         // it's seen and not invulnerable too, `canBeSeenAsEnemy`.
         if a.species == PUFFERFISH or a.species == FOX {
             for id in self.found(wide, me, 4) {
-                if not ids.contains(id) {
+                if not (direct_out and follower_list_contains(out, id)) and not ids.contains(id) {
                     ids.push(id)
                 }
             }
         } else if a.species == IRON_GOLEM {
             if let candidates = lf.iron_golem_gift_candidates {
                 for id in self.found(wide, me, 4) {
-                    if ids.contains(id) {
+                    if (direct_out and follower_list_contains(out, id)) or ids.contains(id) {
                         continue
                     }
                     let idx = self.at.get(id) else continue
@@ -28214,35 +28625,112 @@ impl Entities {
                 }
             }
         }
-        if ids.is_empty() {
-            return List<Follower>()
+        if ids.is_empty() and out.is_empty() {
+            return out
         }
         // What each wears that hides it from some mobs, `getVisibilityPercent`'s `MOB_VISIBILITY`,
         // as a player's does (CAL-1088).
-        let codecs = lf.loot.copy()
-        var out = List<Follower>()
-        out.reserve(ids.len())
-        for id in ids {
-            if let found = self.living_follower(id) {
-                var p = found
-                if let l = codecs.copy() {
-                    if self.has_worn(id) {
-                        p.masks = worn_masks(l.value.items, self.worn_of(id))
+        if not ids.is_empty() {
+            out.reserve(out.len() + ids.len())
+            for id in ids {
+                let idx = self.at.get(id) else continue
+                let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                if let Entity.Stand(__sb389) = slot.value {
+                    let s = __sb389.value else panic("empty stand")
+                    let seen = not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0
+                    var p = Follower { id: id, x: s.living.body.x, y: s.living.body.y, z: s.living.body.z, eyes: s.living.body.eyes, spectator: false, dead: not seen, bounds: some(s.living.body.bounding_box()), mob: true, kind: s.living.kind, enemy: seen and not s.living.body.invulnerable, height: s.living.body.height, uuid: some(s.living.body.uuid), side: self.stand_side(s.living.body.uuid) }
+                    if wears_any(s.living.equipment) {
+                        if let l = codecs.copy() {
+                            p.masks = worn_masks(l.value.items, s.living.equipment.copy())
+                        }
                     }
+                    out.push(p)
+                } else if let Entity.Mob(__mb390) = slot.value {
+                    let o = __mb390.value else panic("empty mob")
+                    var p = o.follower_at_prey(self.game_time, need_gossip_golem)
+                    p.hitbox = self.riding_hitbox(o.living.body.id, o.living.body.vehicle, o.living.body.bounding_box())
+                    if wears_any(o.living.equipment) {
+                        if let l = codecs.copy() {
+                            p.masks = worn_masks(l.value.items, o.living.equipment.copy())
+                        }
+                    }
+                    out.push(p)
                 }
-                out.push(p)
             }
         }
         if a.target == some(me) or a.ranged_target() == some(me) {
-            var self_p = self.mob_follower(a)
-            if let l = codecs.copy() {
-                if wears_any(a.living.equipment) {
+            var self_p = a.follower_at_prey(self.game_time, need_gossip_golem)
+            self_p.hitbox = self.riding_hitbox(a.living.body.id, a.living.body.vehicle, a.living.body.bounding_box())
+            if wears_any(a.living.equipment) {
+                if let l = codecs.copy() {
                     self_p.masks = worn_masks(l.value.items, a.living.equipment.copy())
                 }
             }
             out.push(self_p)
         }
         return out
+    }
+
+    fn scan_prey_section(self, sec: List<(i32, usize)>, a: Mob, wide: Aabb, me: i32, hurt_uuid: (i64, i64)?, pinned: List<i32>, has_pinned: bool, owner_t: i32?, wololo: i32?, offered: i32?, trader_holder: i32?, need_gossip_golem: bool, lf: LivingFacts, has_thrown: bool, all_local: bool, plain_source: bool, hurt_found: mut bool, out: mut List<Follower>) {
+        for (cand, cached_idx) in sec {
+            if cand == i32.MIN or cand == me or (has_thrown and self.thrown_off.contains(cand)) {
+                continue
+            }
+            var idx = cached_idx
+            if idx == usize(u32.MAX) or idx >= self.hot.len() or not self.hot[idx].valid or self.hot[idx].entity_id != cand {
+                let f_idx = self.at.get(cand) else continue
+                idx = f_idx
+            }
+            if not all_local and self.nonlocal(idx) {
+                continue
+            }
+            var hot_checked = false
+            if idx < self.hot.len() {
+                let h = self.hot[idx]
+                if h.valid and h.entity_id == cand {
+                    hot_checked = true
+                    if h.kind_bit != 8 {
+                        continue
+                    }
+                    if not (h.min_x < wide.max_x and h.max_x > wide.min_x and h.min_z < wide.max_z and h.max_z > wide.min_z and h.min_y < wide.max_y and h.max_y > wide.min_y) {
+                        continue
+                    }
+                    let is_hurt_hot = match hurt_uuid {
+                        some(hu) => hu.0 == h.uuid_most and hu.1 == h.uuid_least,
+                        none => false,
+                    }
+                    let want_hot = a.prey_wants_species(h.species) or is_hurt_hot or (has_pinned and pinned.contains(cand)) or owner_t == some(cand) or wololo == some(cand) or offered == some(cand) or trader_holder == some(cand)
+                    if not want_hot {
+                        continue
+                    }
+                }
+            }
+            let store = if plain_source { self.home[idx] } else { self.source(idx) }
+            let slot = self.stores[store].rows[self.offset[idx]] else continue
+            let Entity.Mob(__mb382) = slot.value else continue
+            let o = __mb382.value else panic("empty mob")
+            if not hot_checked and not mob_intersects(o.living.body, wide) {
+                continue
+            }
+            let is_hurt = match hurt_uuid {
+                some(hu) => hu == o.living.body.uuid,
+                none => false,
+            }
+            if is_hurt {
+                hurt_found = true
+            }
+            let keep = a.prey_wants_species(o.species) or (has_pinned and pinned.contains(cand)) or owner_t == some(cand) or wololo == some(cand) or offered == some(cand) or trader_holder == some(cand) or is_hurt
+            if keep {
+                var p = o.follower_at_prey(self.game_time, need_gossip_golem)
+                p.hitbox = self.riding_hitbox(o.living.body.id, o.living.body.vehicle, o.living.body.bounding_box())
+                if wears_any(o.living.equipment) {
+                    if let l = lf.loot.copy() {
+                        p.masks = worn_masks(l.value.items, o.living.equipment.copy())
+                    }
+                }
+                out.push(p)
+            }
+        }
     }
 
     // `visibility_to` for an already-borrowed mob `o`, avoiding redundant `self.at` lookup (CAL-589).
@@ -28362,81 +28850,15 @@ impl Entities {
         let wide = Aabb { min_x: b.min_x - follow, min_y: b.min_y - follow, min_z: b.min_z - follow, max_x: b.max_x + follow, max_y: b.max_y + follow, max_z: b.max_z + follow }
         let scan_all = a.living_sensor_due() or a.species == WARDEN or a.species == GOAT or nautilus_kind(a.species)
         let need_all_players = scan_all or a.species == ALLAY
+        let shared_nl = a.nearest_living_shared()
+        let scalars = a.watched_scalar()
+        let wu = a.watched_uuids()
+        let nl_len = if let nl = shared_nl { nl.value.len() } else { 0usize }
         if not need_all_players and a.living.last_damage == none and a.living.hurt_by_mob == none {
-            let w0 = a.watched()
-            let wu0 = a.watched_uuids()
-            if w0.is_empty() and wu0.is_empty() {
+            if nl_len == 0usize and scalars.is_empty() and wu.is_empty() {
                 return List<Near>()
             }
         }
-        var ids = if scan_all { self.found(wide, id, 12 | PLAYERS) } else { List<i32>() }
-        var seen_ids = OpenHashSet<i32>()
-        for o in ids {
-            seen_ids.insert(o)
-        }
-        var watched_player_ids = List<i32>()
-        for w in a.watched() {
-            if w != id {
-                if self.at.contains(w) {
-                    if not seen_ids.contains(w) {
-                        seen_ids.insert(w)
-                        ids.push(w)
-                    }
-                } else if not need_all_players and self.players_in.contains(w) and not seen_ids.contains(w) {
-                    seen_ids.insert(w)
-                    watched_player_ids.push(w)
-                }
-            }
-        }
-        var hurt_added = false
-        var watched_player_uuids = List<(i64, i64)>()
-        if let d = a.living.last_damage {
-            if d.cause >= 0 and d.cause != id {
-                if self.at.contains(d.cause) {
-                    if not seen_ids.contains(d.cause) {
-                        seen_ids.insert(d.cause)
-                        ids.push(d.cause)
-                    }
-                    if a.living.hurt_by_mob != none and d.mob == a.living.hurt_by_mob {
-                        hurt_added = true
-                    }
-                } else if not need_all_players and self.players_in.contains(d.cause) and not seen_ids.contains(d.cause) {
-                    seen_ids.insert(d.cause)
-                    watched_player_ids.push(d.cause)
-                }
-            } else if a.living.hurt_by_mob != none and d.player == a.living.hurt_by_mob {
-                hurt_added = true
-                if not need_all_players {
-                    if let u = a.living.hurt_by_mob {
-                        watched_player_uuids.push(u)
-                    }
-                }
-            }
-        }
-        if not hurt_added {
-            if let u = a.living.hurt_by_mob {
-                if let w = self.id_of_uuid(u) {
-                    if w != id and not seen_ids.contains(w) {
-                        seen_ids.insert(w)
-                        ids.push(w)
-                    }
-                } else if not need_all_players {
-                    watched_player_uuids.push(u)
-                }
-            }
-        }
-        for u in a.watched_uuids() {
-            if let w = self.id_of_uuid(u) {
-                if w != id and not seen_ids.contains(w) {
-                    seen_ids.insert(w)
-                    ids.push(w)
-                }
-            } else if not need_all_players {
-                watched_player_uuids.push(u)
-            }
-        }
-        var out = List<Near>()
-        out.reserve(ids.len() + if need_all_players { players.len() } else { watched_player_ids.len() + watched_player_uuids.len() })
         // Its own job site's dimension, which another's must share to compete for it,
         // `GlobalPos.equals` (CAL-713).
         let site_dimension = a.job_site_dimension() ?? self.dimension.copy()
@@ -28451,149 +28873,254 @@ impl Entities {
         let p_fol = need_followable and lf.followable_friendly.contains(lf.player_kind)
         let p_naut = need_nautilus and lf.nautilus_hostiles.contains(lf.player_kind)
         let use_shared_idx = self.player_idx_ready
-        let use_player_map = not use_shared_idx and players.len() > 8 and not ids.is_empty()
-        var player_idx = OpenHashMap<i32, usize>()
-        if use_player_map {
-            for pi in 0..players.len() {
-                player_idx.insert(players[pi].id, pi)
-            }
-        }
         let use_villager_p_cache = a.species == VILLAGER and self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len()
         let p_fast_len = self.player_idx_fast.len()
+        var out = List<Near>()
+        var watched_player_ids = List<i32>()
+        var watched_player_uuids = List<(i64, i64)>()
         var placed_mask: List<bool> = if need_all_players { [false; players.len()] } else { List<bool>() }
-        for o in ids {
-            if self.players_in.contains(o) {
-                // A player whose box meets it in its place in its section, as
-                // `getEntitiesOfClass` finds it, so one as near as a mob is before or after it as
-                // the sections have them (CAL-938).
-                if use_shared_idx {
-                    var pi_opt: usize? = none
-                    if o >= 0 and usize.wrap(o) < p_fast_len {
-                        let raw = self.player_idx_fast[usize.wrap(o)]
-                        if raw >= 0 {
-                            pi_opt = some(usize.wrap(raw))
-                        }
-                    } else {
-                        pi_opt = self.player_idx_by_id.get(o)
+        if scan_all {
+            var ids = self.found(wide, id, 12 | PLAYERS)
+            var seen_ids = OpenHashSet<i32>()
+            for o in ids {
+                seen_ids.insert(o)
+            }
+            if let nl = shared_nl {
+                for w in nl.value {
+                    if w != id and self.at.contains(w) and not seen_ids.contains(w) {
+                        seen_ids.insert(w)
+                        ids.push(w)
                     }
-                    if let pi = pi_opt {
-                        let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
-                        if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
-                            if use_villager_p_cache {
-                                out.push(self.villager_player_nears[pi])
-                            } else {
-                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                            }
-                            if need_all_players {
-                                placed_mask[pi] = true
-                            }
+                }
+            }
+            for w in scalars {
+                if w != id and self.at.contains(w) and not seen_ids.contains(w) {
+                    seen_ids.insert(w)
+                    ids.push(w)
+                }
+            }
+            var hurt_added = false
+            if let d = a.living.last_damage {
+                if d.cause >= 0 and d.cause != id {
+                    if self.at.contains(d.cause) {
+                        if not seen_ids.contains(d.cause) {
+                            seen_ids.insert(d.cause)
+                            ids.push(d.cause)
                         }
-                    }
-                } else if use_player_map {
-                    if let pi = player_idx.get(o) {
-                        let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
-                        if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
-                            out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                            if need_all_players {
-                                placed_mask[pi] = true
-                            }
+                        if a.living.hurt_by_mob != none and d.mob == a.living.hurt_by_mob {
+                            hurt_added = true
                         }
                     }
-                } else {
-                    for pi in 0..players.len() {
-                        if players[pi].id != o {
-                            continue
-                        }
-                        let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
-                        if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
-                            out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                            if need_all_players {
-                                placed_mask[pi] = true
-                            }
+                } else if a.living.hurt_by_mob != none and d.player == a.living.hurt_by_mob {
+                    hurt_added = true
+                }
+            }
+            if not hurt_added {
+                if let u = a.living.hurt_by_mob {
+                    if let w = self.id_of_uuid(u) {
+                        if w != id and not seen_ids.contains(w) {
+                            seen_ids.insert(w)
+                            ids.push(w)
                         }
                     }
                 }
-                continue
             }
-            let idx = self.at.get(o) else continue
-            let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-            match slot.value! {
-                Entity.Mob(__mb392) => {
-                    let e = __mb392.value else panic("empty mob")
-                    let (profession, xp, site, here, seeks) = if e.species == VILLAGER { e.job_seen(site_dimension) } else { (0, 0, none, false, false) }
-                    out.push(Near {
-                        id: o,
-                        uuid: e.living.body.uuid,
-                        species: e.species,
-                        x: e.living.body.x,
-                        y: e.living.body.y,
-                        z: e.living.body.z,
-                        eyes: e.living.body.eyes,
-                        bounds: e.living.body.bounding_box(),
-                        hitbox: self.riding_hitbox(o, e.living.body.vehicle, e.living.body.bounding_box()),
-                        alive: e.living.alive() and not e.living.body.removed,
-                        // `canBeSeenAsEnemy`: not where it's invulnerable, nor an axolotl playing dead
-                        // (CAL-207).
-                        enemy: not e.living.body.invulnerable and e.living.invulnerable_time <= 0 and not e.playing_dead(),
-                        invulnerable: e.living.body.invulnerable or e.living.invulnerable_time > 0,
-                        baby: e.baby(),
-                        undead: e.undead(),
-                        panicking: e.panicking(),
-                        in_love: e.in_love > 0,
-                        variant: e.breed_variant(),
-                        horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: need_frog and lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
-                        axolotl_hostile: need_axolotl and lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: need_axolotl and lf.axolotl_prey.contains(e.living.kind), nautilus_hostile: need_nautilus and lf.nautilus_hostiles.contains(e.living.kind), followable: need_followable and lf.followable_friendly.contains(e.living.kind),
-                        category: e.category,
-                        profession: profession,
-                        villager_xp: xp,
-                        job_site: site,
-                        job_site_shared: here,
-                        seeks_job_site: seeks,
-                        through: e.path_about(),
-                        food: if e.species == VILLAGER { e.food_points() } else { 0 },
-                        sleeping: e.sleeping(),
-                        interacting: e.interaction_target(),
-                        can_breed: e.species == VILLAGER and e.can_breed(),
-                        villager_type: e.villager_kind(),
-                        passenger: e.living.body.vehicle != none,
-                        huntable: e.species == HOGLIN and not e.cannot_be_hunted,
-                        hunted_recently: e.brain_has(MEMORY_HUNTED_RECENTLY),
-                        hurt_by: e.brain_has(MEMORY_HURT_BY),
-                        in_water: e.living.body.in_water,
-                        head_y_rot: e.living.y_head_rot,
-                        side: e.allegiance(),
-                        // How visible it is to this mob, `getVisibilityPercent` (CAL-1197).
-                        visibility: self.visibility_of_mob(e, kind, lf),
-                    })
-                },
-                Entity.Stand(__sb393) => {
-                    let s = __sb393.value else panic("empty stand")
-                    // Seen, not invisible and no marker, `ArmorStand.canBeSeenByAnyone`, and an
-                    // enemy where it's seen and not invulnerable, `canBeSeenAsEnemy` (CAL-1197).
-                    let seen = not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0
-                    out.push(Near {
-                        id: o,
-                        uuid: s.living.body.uuid,
-                        species: OTHER,
-                        x: s.living.body.x,
-                        y: s.living.body.y,
-                        z: s.living.body.z,
-                        eyes: s.living.body.eyes,
-                        bounds: s.living.body.bounding_box(),
-                        alive: s.living.alive() and not s.living.body.removed,
-                        seen: seen,
-                        enemy: seen and not s.living.body.invulnerable and s.living.invulnerable_time <= 0,
-                        invulnerable: s.living.body.invulnerable or s.living.invulnerable_time > 0,
-                        visibility: self.visibility_of_stand(s, o, kind, lf),
-                        side: self.stand_side(s.living.body.uuid),
-                        axolotl_hostile: lf.axolotl_hostiles.contains(s.living.kind),
-                        axolotl_prey: lf.axolotl_prey.contains(s.living.kind),
-                        frog_food: lf.frog_food.contains(s.living.kind),
-                        followable: lf.followable_friendly.contains(s.living.kind),
-                        nautilus_hostile: lf.nautilus_hostiles.contains(s.living.kind),
-                    })
-                },
-                _ => {},
+            for u in wu {
+                if let w = self.id_of_uuid(u) {
+                    if w != id and not seen_ids.contains(w) {
+                        seen_ids.insert(w)
+                        ids.push(w)
+                    }
+                }
+            }
+            out.reserve(ids.len() + players.len())
+            let use_player_map = not use_shared_idx and players.len() > 8 and not ids.is_empty()
+            var player_idx = OpenHashMap<i32, usize>()
+            if use_player_map {
+                for pi in 0..players.len() {
+                    player_idx.insert(players[pi].id, pi)
+                }
+            }
+            for o in ids {
+                if self.players_in.contains(o) {
+                    // A player whose box meets it in its place in its section, as
+                    // `getEntitiesOfClass` finds it, so one as near as a mob is before or after it as
+                    // the sections have them (CAL-938).
+                    if use_shared_idx {
+                        var pi_opt: usize? = none
+                        if o >= 0 and usize.wrap(o) < p_fast_len {
+                            let raw = self.player_idx_fast[usize.wrap(o)]
+                            if raw >= 0 {
+                                pi_opt = some(usize.wrap(raw))
+                            }
+                        } else {
+                            pi_opt = self.player_idx_by_id.get(o)
+                        }
+                        if let pi = pi_opt {
+                            let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
+                            if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
+                                if use_villager_p_cache {
+                                    out.push(self.villager_player_nears[pi])
+                                } else {
+                                    out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                                }
+                                if need_all_players {
+                                    placed_mask[pi] = true
+                                }
+                            }
+                        }
+                    } else if use_player_map {
+                        if let pi = player_idx.get(o) {
+                            let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
+                            if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
+                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                                if need_all_players {
+                                    placed_mask[pi] = true
+                                }
+                            }
+                        }
+                    } else {
+                        for pi in 0..players.len() {
+                            if players[pi].id != o {
+                                continue
+                            }
+                            let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
+                            if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
+                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                                if need_all_players {
+                                    placed_mask[pi] = true
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                let idx = self.at.get(o) else continue
+                self.push_brain_near_entity(o, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+            }
+        } else {
+            // Avoid allocating `seen_ids` for the common case where `watched_scalar()` is small.
+            let use_seen = scalars.len() > 8
+            var seen_ids = OpenHashSet<i32>()
+            var extra_ids = List<i32>()
+            out.reserve(nl_len + scalars.len() + if need_all_players { players.len() } else { 0usize })
+            if let nl = shared_nl {
+                for o in nl.value {
+                    if o == id {
+                        continue
+                    }
+                    if use_seen {
+                        if seen_ids.contains(o) {
+                            continue
+                        }
+                        seen_ids.insert(o)
+                    }
+                    if let idx = self.at.get(o) {
+                        self.push_brain_near_entity(o, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                    } else if not need_all_players and self.players_in.contains(o) and not watched_player_ids.contains(o) {
+                        watched_player_ids.push(o)
+                    }
+                }
+            }
+            for w in scalars {
+                if w == id {
+                    continue
+                }
+                if let idx = self.at.get(w) {
+                    if use_seen {
+                        if not seen_ids.contains(w) {
+                            seen_ids.insert(w)
+                            self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                        }
+                    } else if not nl_contains(shared_nl, w) and not extra_ids.contains(w) {
+                        extra_ids.push(w)
+                        self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                    }
+                } else if not need_all_players and self.players_in.contains(w) {
+                    if use_seen {
+                        if not seen_ids.contains(w) {
+                            seen_ids.insert(w)
+                            watched_player_ids.push(w)
+                        }
+                    } else if not watched_player_ids.contains(w) {
+                        watched_player_ids.push(w)
+                    }
+                }
+            }
+            var hurt_added = false
+            if let d = a.living.last_damage {
+                if d.cause >= 0 and d.cause != id {
+                    if let idx = self.at.get(d.cause) {
+                        if use_seen {
+                            if not seen_ids.contains(d.cause) {
+                                seen_ids.insert(d.cause)
+                                self.push_brain_near_entity(d.cause, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                            }
+                        } else if not nl_contains(shared_nl, d.cause) and not extra_ids.contains(d.cause) {
+                            extra_ids.push(d.cause)
+                            self.push_brain_near_entity(d.cause, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                        }
+                        if a.living.hurt_by_mob != none and d.mob == a.living.hurt_by_mob {
+                            hurt_added = true
+                        }
+                    } else if not need_all_players and self.players_in.contains(d.cause) {
+                        if use_seen {
+                            if not seen_ids.contains(d.cause) {
+                                seen_ids.insert(d.cause)
+                                watched_player_ids.push(d.cause)
+                            }
+                        } else if not watched_player_ids.contains(d.cause) {
+                            watched_player_ids.push(d.cause)
+                        }
+                    }
+                } else if a.living.hurt_by_mob != none and d.player == a.living.hurt_by_mob {
+                    hurt_added = true
+                    if not need_all_players {
+                        if let u = a.living.hurt_by_mob {
+                            watched_player_uuids.push(u)
+                        }
+                    }
+                }
+            }
+            if not hurt_added {
+                if let u = a.living.hurt_by_mob {
+                    if let w = self.id_of_uuid(u) {
+                        if w != id {
+                            if let idx = self.at.get(w) {
+                                if use_seen {
+                                    if not seen_ids.contains(w) {
+                                        seen_ids.insert(w)
+                                        self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                                    }
+                                } else if not nl_contains(shared_nl, w) and not extra_ids.contains(w) {
+                                    extra_ids.push(w)
+                                    self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                                }
+                            }
+                        }
+                    } else if not need_all_players {
+                        watched_player_uuids.push(u)
+                    }
+                }
+            }
+            for u in wu {
+                if let w = self.id_of_uuid(u) {
+                    if w != id {
+                        if let idx = self.at.get(w) {
+                            if use_seen {
+                                if not seen_ids.contains(w) {
+                                    seen_ids.insert(w)
+                                    self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                                }
+                            } else if not nl_contains(shared_nl, w) and not extra_ids.contains(w) {
+                                extra_ids.push(w)
+                                self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                            }
+                        }
+                    }
+                } else if not need_all_players {
+                    watched_player_uuids.push(u)
+                }
             }
         }
         if need_all_players {
@@ -28684,6 +29211,88 @@ impl Entities {
         return out
     }
 
+    fn push_brain_near_entity(self, o: i32, idx: usize, site_dimension: String, kind: i32, need_frog: bool, need_axolotl: bool, need_nautilus: bool, need_followable: bool, lf: LivingFacts, out: mut List<Near>) {
+        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return
+        match slot.value! {
+            Entity.Mob(__mb392) => {
+                let e = __mb392.value else panic("empty mob")
+                let (profession, xp, site, here, seeks) = if e.species == VILLAGER { e.job_seen(site_dimension) } else { (0, 0, none, false, false) }
+                out.push(Near {
+                    id: o,
+                    uuid: e.living.body.uuid,
+                    species: e.species,
+                    x: e.living.body.x,
+                    y: e.living.body.y,
+                    z: e.living.body.z,
+                    eyes: e.living.body.eyes,
+                    bounds: e.living.body.bounding_box(),
+                    hitbox: self.riding_hitbox(o, e.living.body.vehicle, e.living.body.bounding_box()),
+                    alive: e.living.alive() and not e.living.body.removed,
+                    // `canBeSeenAsEnemy`: not where it's invulnerable, nor an axolotl playing dead
+                    // (CAL-207).
+                    enemy: not e.living.body.invulnerable and e.living.invulnerable_time <= 0 and not e.playing_dead(),
+                    invulnerable: e.living.body.invulnerable or e.living.invulnerable_time > 0,
+                    baby: e.baby(),
+                    undead: e.undead(),
+                    panicking: e.panicking(),
+                    in_love: e.in_love > 0,
+                    variant: e.breed_variant(),
+                    horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: need_frog and lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
+                    axolotl_hostile: need_axolotl and lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: need_axolotl and lf.axolotl_prey.contains(e.living.kind), nautilus_hostile: need_nautilus and lf.nautilus_hostiles.contains(e.living.kind), followable: need_followable and lf.followable_friendly.contains(e.living.kind),
+                    category: e.category,
+                    profession: profession,
+                    villager_xp: xp,
+                    job_site: site,
+                    job_site_shared: here,
+                    seeks_job_site: seeks,
+                    through: e.path_about(),
+                    food: if e.species == VILLAGER { e.food_points() } else { 0 },
+                    sleeping: e.sleeping(),
+                    interacting: e.interaction_target(),
+                    can_breed: e.species == VILLAGER and e.can_breed(),
+                    villager_type: e.villager_kind(),
+                    passenger: e.living.body.vehicle != none,
+                    huntable: e.species == HOGLIN and not e.cannot_be_hunted,
+                    hunted_recently: e.brain_has(MEMORY_HUNTED_RECENTLY),
+                    hurt_by: e.brain_has(MEMORY_HURT_BY),
+                    in_water: e.living.body.in_water,
+                    head_y_rot: e.living.y_head_rot,
+                    side: e.allegiance(),
+                    // How visible it is to this mob, `getVisibilityPercent` (CAL-1197).
+                    visibility: self.visibility_of_mob(e, kind, lf),
+                })
+            },
+            Entity.Stand(__sb393) => {
+                let s = __sb393.value else panic("empty stand")
+                // Seen, not invisible and no marker, `ArmorStand.canBeSeenByAnyone`, and an
+                // enemy where it's seen and not invulnerable, `canBeSeenAsEnemy` (CAL-1197).
+                let seen = not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0
+                out.push(Near {
+                    id: o,
+                    uuid: s.living.body.uuid,
+                    species: OTHER,
+                    x: s.living.body.x,
+                    y: s.living.body.y,
+                    z: s.living.body.z,
+                    eyes: s.living.body.eyes,
+                    bounds: s.living.body.bounding_box(),
+                    alive: s.living.alive() and not s.living.body.removed,
+                    seen: seen,
+                    enemy: seen and not s.living.body.invulnerable and s.living.invulnerable_time <= 0,
+                    invulnerable: s.living.body.invulnerable or s.living.invulnerable_time > 0,
+                    visibility: self.visibility_of_stand(s, o, kind, lf),
+                    side: self.stand_side(s.living.body.uuid),
+                    axolotl_hostile: lf.axolotl_hostiles.contains(s.living.kind),
+                    axolotl_prey: lf.axolotl_prey.contains(s.living.kind),
+                    frog_food: lf.frog_food.contains(s.living.kind),
+                    followable: lf.followable_friendly.contains(s.living.kind),
+                    nautilus_hostile: lf.nautilus_hostiles.contains(s.living.kind),
+                })
+            },
+            _ => {},
+        }
+    }
+
     // The players in other levels that the brain of `a` has its walk or look target follow, as
     // they are there, `away`: an `EntityTracker` holds the entity itself, so its place is where
     // they've gone, `currentPosition` (CAL-1227).
@@ -28749,13 +29358,22 @@ impl Entities {
 
     // Each villager among `near`, by ID, with when it last gossiped and what it's heard, which a
     // villager gossiping with one in its tick reads, `Villager.gossip` (CAL-1022).
-    fn gossip_near(self, near: List<Near>) -> List<(i32, i64, Gossips)> {
+    fn gossip_near(self, near: List<Near>, ax: f64, ay: f64, az: f64, bounded: bool) -> List<(i32, i64, Gossips)> {
         var out = List<(i32, i64, Gossips)>()
         for n in near {
-            if n.species != VILLAGER or not self.at.contains(n.id) {
+            if n.species != VILLAGER {
                 continue
             }
-            let slot = self.stores[self.source(self.at[n.id])].rows[self.offset[self.at[n.id]]] else continue
+            if bounded {
+                let dx = n.x - ax
+                let dy = n.y - ay
+                let dz = n.z - az
+                if not (dx * dx + dy * dy + dz * dz <= 64.0) {
+                    continue
+                }
+            }
+            let idx = self.at.get(n.id) else continue
+            let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
             let Entity.Mob(__mb394) = slot.value else continue
             let e = __mb394.value else panic("empty mob")
             out.push((n.id, e.last_gossip, e.gossips.copy()))
@@ -29085,7 +29703,7 @@ impl Entities {
             let z1 = section(b.max_z + 2.0)
             if x0 == x1 and y0 == y1 and z0 == z1 {
                 if let sec = self.sections.find(pack(x0, y0, z0)) {
-                    if sec.len() == 1usize and sec[0] == id {
+                    if sec.len() == 1usize and sec[0].0 == id {
                         return
                     }
                 } else {
@@ -32005,8 +32623,8 @@ impl Entities {
                 self.hot[hi].valid = false
             }
             for k in 0..self.width {
-                let dirty = self.stores[k].dirty.copy()
-                for off in dirty {
+                for di in 0..self.stores[k].dirty.len() {
+                    let off = self.stores[k].dirty[di]
                     self.stores[self.width + k].rows[off] = none
                 }
                 self.stores[k].dirty.clear()
@@ -32134,7 +32752,7 @@ impl Entities {
         }
         let ids = self.sections[key].copy()
         var boxes = List<(i32, Aabb?)>()
-        for other in ids {
+        for (other, _) in ids {
             if other == i32.MIN or not self.item_ids.contains(other) {
                 continue
             }
@@ -32417,8 +33035,14 @@ impl Entities {
             self.journal_moved.insert(section_chunk(key).pack())
         }
         self.save_cut_section(key)
+        let ent_idx: usize? = if not is_player { self.at.get(id) } else { none }
+        let sec_idx = if let hi = ent_idx {
+            if hi <= usize(u32.MAX) { u32.wrap(hi) } else { u32.MAX }
+        } else {
+            u32.MAX
+        }
         if not self.sections.contains(key) {
-            self.sections.insert(key, List<i32>())
+            self.sections.insert(key, List<(i32, u32)>())
             let k = section_chunk(key).pack()
             self.save_cut_chunk(k)
             if not self.chunk_sections.contains(k) {
@@ -32430,10 +33054,10 @@ impl Entities {
             }
         }
         self.section_pos.insert(id, self.sections[key].len())
-        self.sections[key].push(id)
+        self.sections[key].push((id, sec_idx))
         self.section_live.insert(key, (self.section_live.get(key) ?? 0usize) + 1usize)
         if not is_player {
-            let np_idx = self.at.get(id) ?? usize(u32.MAX)
+            let np_idx = ent_idx ?? usize(u32.MAX)
             if not self.non_player_sections.contains(key) {
                 self.non_player_sections.insert(key, List<(i32, usize)>())
                 let k = section_chunk(key).pack()
@@ -32454,7 +33078,7 @@ impl Entities {
             if not self.sec_moved_all {
                 self.sec_moved_ids.push(id)
             }
-            if let hi = self.at.get(id) {
+            if let hi = ent_idx {
                 if hi < self.hot.len() {
                     self.hot[hi].has_sec = true
                     self.hot[hi].sec_key = key
@@ -32496,8 +33120,8 @@ impl Entities {
             if self.cut_active {
                 self.left_section.insert(id)
             }
-            if index < self.sections[key].len() and self.sections[key][index] == id {
-                self.sections[key][index] = i32.MIN
+            if index < self.sections[key].len() and self.sections[key][index].0 == id {
+                self.sections[key][index] = (i32.MIN, u32.MAX)
             }
             let live = (self.section_live.get(key) ?? 1usize) - 1usize
             if live == 0usize {
@@ -32523,12 +33147,12 @@ impl Entities {
                 self.section_live.insert(key, live)
                 let slen = self.sections[key].len()
                 if slen >= 64usize and slen >= live * 2usize {
-                    var compacted = List<i32>()
+                    var compacted = List<(i32, u32)>()
                     compacted.reserve(live)
-                    for other in self.sections[key] {
+                    for (other, oidx) in self.sections[key] {
                         if other != i32.MIN {
                             self.section_pos.insert(other, compacted.len())
-                            compacted.push(other)
+                            compacted.push((other, oidx))
                         }
                     }
                     self.sections.insert(key, compacted)
@@ -32602,6 +33226,19 @@ impl Entities {
     }
 
     fn refresh_non_player_section_indices(mut self) {
+        for sec in mut self.sections.values() {
+            for j in 0..sec.len() {
+                let id = sec[j].0
+                if id == i32.MIN {
+                    continue
+                }
+                sec[j].1 = if let hi = self.at.get(id) {
+                    if hi <= usize(u32.MAX) { u32.wrap(hi) } else { u32.MAX }
+                } else {
+                    u32.MAX
+                }
+            }
+        }
         for sec in mut self.non_player_sections.values() {
             for j in 0..sec.len() {
                 let id = sec[j].0
@@ -35070,15 +35707,29 @@ struct EntityHot {
     max_z: f64 = 0.0
 }
 
-fn live_section_copy(ids: List<i32>) -> List<i32> {
+fn live_section_copy(ids: List<(i32, u32)>) -> List<i32> {
     var out = List<i32>()
     out.reserve(ids.len())
-    for id in ids {
+    for (id, _) in ids {
         if id != i32.MIN {
             out.push(id)
         }
     }
     return out
+}
+
+fn follower_list_contains(list: List<Follower>, id: i32) -> bool {
+    for p in list {
+        if p.id == id {
+            return true
+        }
+    }
+    return false
+}
+
+fn nl_contains(nl: Shared<List<i32>>?, id: i32) -> bool {
+    let list = nl else return false
+    return list.value.contains(id)
 }
 
 fn equipment_all_none(equip: List<Tag?>) -> bool {
