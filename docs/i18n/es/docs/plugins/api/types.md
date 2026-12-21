@@ -301,6 +301,7 @@ Opciones pasadas a `connection_translate` al reclamar una conexión para traducc
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `own_login` | 1 | El plugin controla el intercambio de inicio de sesión en lugar del flujo X25519 de 26.4.1 de Calcite. Calcite reenvía todas las tramas entrantes de login a llamadas `frame` y espera `connection_login_complete` o `connection_disconnect`. |
+| `connection_heap` | 2 | Solo para el SDK nativo de Calx. `calcite.abi.connection_frame` conserva el estado en un montón privado por conexión, limitado por el presupuesto de memoria del plugin. Se libera al cerrar, fallar o descargar el plugin. Los demás entornos devuelven unsupported. |
 
 ### BlockCallback
 

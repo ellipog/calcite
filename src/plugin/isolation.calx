@@ -1,7 +1,7 @@
 /// Running a plugin's calls so a fault stops only that plugin (P7.3, P7.4, CAL-1563, D25).
 ///
 /// Each native plugin has a `Guard`, which runs every call into it in the plugin's own heap
-/// (`std.plugin.Heap`, CLX-74), reset after each call, with a budget of fuel the plugin's
+/// (`std.plugin.Heap`, CLX-74), reset after each call except opt-in translator frames, with a budget of fuel the plugin's
 /// `--plugin` code counts at loop back-edges and function entries (CLX-6, CLX-623). A call that
 /// panics, or runs out of fuel, comes back as `Stop`, with its heap freed and the tick untouched.
 /// A call that returns but took longer than its budget on the clock counts as one that ran out.
@@ -36,7 +36,7 @@ import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.fs.{File, FsError, absolute, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
-import std.plugin.{Heap, Slots, Stop, set_interrupt, set_interrupt_position, set_interrupt_timing}
+import std.plugin.{Heap, Instance, Slots, Stop, set_interrupt, set_interrupt_position, set_interrupt_timing}
 import std.pool.{workers}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -257,8 +257,8 @@ pub struct GuardMetrics {
     pub busy_ns: u64
     pub budget_hits: u64
     /// The most bytes its native heap has held at once since it was made, or one of its worldgen
-    /// stages' scratch heaps did; 0 once it's disabled (CAL-2089). Each call's reset empties the
-    /// heap, so what it holds between calls is always 0.
+    /// stages' scratch heaps did; 0 once it's disabled (CAL-2089). This measures scratch heaps only. A translator's
+    /// persistent connection instances are included in heap_used().
     pub heap_peak: usize
     /// Of those, the worldgen stages the chunk workers ran, their time, budget hits and faults,
     /// counted as the server thread settled them (CAL-1733).
@@ -655,6 +655,8 @@ pub struct Guard {
     pub native_entry_stop_for_test: i64 = -1
     pub trace_wasm: bool = false
     pub wasm_timing: WasmTiming? = none
+    // Only claimed native connections. Handles include a generation, not just a socket slot.
+    connections: Map<u64, Instance<u64>> = Map<u64, Instance<u64>>()
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
@@ -748,6 +750,46 @@ pub fn native_heap(bytes: usize) -> Heap? {
     return match isolate(|| Heap.new(bytes)) {
         ok(h) => some(h),
         err(_) => none,
+    }
+}
+
+/// A native translator call. The SDK owns the opaque root, never a host pointer.
+pub struct FrameCall {
+    pub connection: u64
+    pub setter: u64
+    pub entry: u64
+    pub token: u64
+    pub kind: u32
+    pub target: u64
+    pub len: u32
+    pub invoke: fn(u64, u64, u32, u64, u32) -> i32
+}
+
+fn swap_root(entry: u64, value: u64) -> u64 {
+    unsafe {
+        let cell: [u64; 1] = [entry]
+        return cell.as_ptr().cast<extern "C" fn(u64) -> u64>().read()(value)
+    }
+}
+
+fn run_frame(root: mut u64, call: FrameCall) -> i32 {
+    _ = swap_root(call.setter, root)
+    let code = (call.invoke)(call.entry, call.token, call.kind, call.target, call.len)
+    root = swap_root(call.setter, 0)
+    return code
+}
+
+impl Guard {
+    pub fn release_connection(mut self, handle: u64) {
+        _ = self.connections.remove(handle)
+    }
+
+    fn prepare_connection(mut self, handle: u64, bytes: usize, fuel: i64) -> bool {
+        if self.connections.contains(handle) { return true }
+        // Heap reservation can fail independently of the guest's own budget.
+        let ok(instance) = isolate(|| Instance<u64>.start(|| 1u64, bytes, fuel)!) else return false
+        self.connections.insert(handle, instance)
+        return true
     }
 }
 
@@ -1557,12 +1599,13 @@ impl Guard {
         return ms
     }
 
-    /// The bytes its heap holds now, 0 once it's disabled.
+    /// Includes the retained state of all claimed connections.
     pub fn heap_used(self) -> usize {
-        return match self.heap {
-            some(h) => h.used(),
-            none => 0,
+        var total = if let h = self.heap { h.used() } else { 0usize }
+        for (_, instance) in self.connections {
+            total += instance.used()
         }
+        return total
     }
 
     /// The most bytes its heap has held at once since it was made, which no call's reset
@@ -1600,7 +1643,7 @@ impl Guard {
     /// that's less than its own budget (CAL-1760, CAL-1800): what its caller has left, less what
     /// the caller keeps to go on with. With `own_cap`, the cap is a layer's own budget, short of
     /// the whole milliseconds it gives only as it's rounded, and running out is its own fault.
-    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, service_clock: u64 = 0, cap: i64 = -1, own_cap: bool = false) -> Outcome {
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, service_clock: u64 = 0, cap: i64 = -1, own_cap: bool = false, frame: FrameCall? = none) -> Outcome {
         let ms = self.call_ms(budget)
         if ms <= 0 {
             return Outcome { status: none, fault: none, micros: 0 }
@@ -1674,36 +1717,48 @@ impl Guard {
         let fuel = if limited { cap } else { ms * FUEL_PER_MS }
         let guest_cpu_start = if trace { unsafe { cx_clock_thread_cpu_ns() } } else { 0u64 }
         let guest_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
-        match self.heap {
-            some(h) => {
-                if loading {
-                    // Slots.start returns only acceptance. Preserve the exact ABI status in
-                    // caller storage, borrowed exclusively until the synchronous call returns.
-                    var status: [i32; 1] = [0]
-                    let at = unsafe { u64(status.as_mut_ptr().addr()) }
-                    match Slots.start(h, || record_load(at, f()), fuel) {
-                        ok(slots) => {
-                            fresh = slots
-                            returned = some(status[0])
-                        },
-                        err(e) => stop = some(e),
-                    }
-                } else if let slots = self.slots {
-                    match slots.run(h, f, fuel) {
-                        ok(s) => returned = some(s),
-                        err(e) => stop = some(e),
-                    }
-                    // A panic or fuel trap bypasses guest cleanup. Detach before settle
-                    // can disable the guard and free this heap.
-                    detach = self.worker_setter
-                } else {
-                    match h.run(f, fuel) {
-                        ok(s) => returned = some(s),
-                        err(e) => stop = some(e),
-                    }
+        if let call = frame {
+            let limit = if let h = self.heap { h.limit() } else { 0usize }
+            if limit > 0 and self.prepare_connection(call.connection, limit, fuel) {
+                match self.connections[call.connection].call(call, run_frame) {
+                    ok(code) => returned = some(code),
+                    err(e) => stop = some(e),
                 }
-            },
-            none => stop = some(Stop.Stopped),
+            } else {
+                stop = some(Stop.Stopped)
+            }
+        } else {
+            match self.heap {
+                some(h) => {
+                    if loading {
+                        // Slots.start returns only acceptance. Preserve the exact ABI status in
+                        // caller storage, borrowed exclusively until the synchronous call returns.
+                        var status: [i32; 1] = [0]
+                        let at = unsafe { u64(status.as_mut_ptr().addr()) }
+                        match Slots.start(h, || record_load(at, f()), fuel) {
+                            ok(slots) => {
+                                fresh = slots
+                                returned = some(status[0])
+                            },
+                            err(e) => stop = some(e),
+                        }
+                    } else if let slots = self.slots {
+                        match slots.run(h, f, fuel) {
+                            ok(s) => returned = some(s),
+                            err(e) => stop = some(e),
+                        }
+                        // A panic or fuel trap bypasses guest cleanup. Detach before settle
+                        // can disable the guard and free this heap.
+                        detach = self.worker_setter
+                    } else {
+                        match h.run(f, fuel) {
+                            ok(s) => returned = some(s),
+                            err(e) => stop = some(e),
+                        }
+                    }
+                },
+                none => stop = some(Stop.Stopped),
+            }
         }
         let fuel_stop = if let Stop.OutOfFuel(_) = stop.copy() { true } else { false }
         let guest_end = if trace or (interrupt != 0 and fuel_stop) { unsafe { cx_clock_ns() } } else { 0u64 }
@@ -1721,6 +1776,15 @@ impl Guard {
         let late_fuel = interrupt != 0 and fuel_stop and stopped_at == -1 and unsafe { calcite_deadline_wall_expired(interrupt, guest_end) } != 0
         let replay_late_fuel = fuel_stop and (if let recorded = self.forced { recorded.fault == CLOCK_OVER and recorded.fuel == -1 } else { false })
         if interrupt != 0 { unsafe { calcite_deadline_disarm(watch, interrupt) } }
+        // A trap bypasses the SDK's detach. Clear the thread-local root after
+        // disarming the watchdog and before any later callback into this library.
+        if stop != none {
+            if let call = frame {
+                if let h = self.heap {
+                    if let err(e) = h.run(|| swap_root(call.setter, 0), FUEL_PER_MS) { stop = some(e) }
+                }
+            }
+        }
         if detach != 0 {
             if let h = self.heap {
                 if let err(e) = h.run(|| set_table(detach, 0), FUEL_PER_MS) { stop = some(e) }
@@ -1917,6 +1981,7 @@ impl Guard {
 
     /// Disables it now, freeing its heap, as a hot unload or an operator would.
     pub fn disable(mut self) {
+        self.connections.clear()
         self.disabled = true
         self.slots = none
         self.heap = none
@@ -1986,6 +2051,37 @@ impl Guard {
         if deferred { self.deferred_notice = some(fault.copy()) }
         return fault
     }
+}
+
+fn count_frame(value: mut u64, trap: bool) -> u64 {
+    value += 1
+    if trap { panic("frame fault") }
+    return value
+}
+
+@test
+fn connection_instances_are_isolated_and_released() {
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    let limit = 1048576usize
+    assert(g.prepare_connection(1, limit, FUEL_PER_MS))
+    assert(g.prepare_connection(2, limit, FUEL_PER_MS))
+    assert(g.connections[1].call(false, count_frame)! == 2)
+    assert(g.prepare_connection(1, limit, FUEL_PER_MS))
+    assert(g.connections[1].call(false, count_frame)! == 3)
+    assert(g.connections[2].call(false, count_frame)! == 2)
+    assert(g.heap_used() > 0)
+    if let ok(_) = g.connections[1].call(true, count_frame) { panic("did not trap") }
+    assert(g.connections[1].stopped())
+    g.release_connection(1)
+    assert(g.connections[2].call(false, count_frame)! == 3)
+    assert(g.prepare_connection(1, limit, FUEL_PER_MS))
+    assert(g.connections[1].call(false, count_frame)! == 2)
+    g.release_connection(1)
+    g.release_connection(2)
+    assert(g.heap_used() == 0)
+    assert(g.prepare_connection(3, limit, FUEL_PER_MS))
+    g.disable()
+    assert(g.connections.is_empty())
 }
 
 @test

@@ -15,6 +15,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{STATUS_UNSUPPORTED, TRANSLATE_FLAG_CONNECTION_HEAP}
 import plugin.abi_v1.{
     AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CAP_EVENTS, CAP_NET_HTTP,
     CAP_RAW_PACKETS, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, FEATURE_CORE,
@@ -299,6 +300,7 @@ fn host_v1_calls() {
     yes(not info_bytes.is_empty(), "connection_info wrote bytes")
     yes(read_nbt_compound(info_bytes)["protocol"] == Tag.Int(778i32), "connection_info protocol")
 
+    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_CONNECTION_HEAP)}", "{STATUS_UNSUPPORTED}", "no native SDK heap on an ordinary host")
     check("{host.connection_translate(tok, current, 777, 0x80u32)}", "{STATUS_BAD_ARGUMENT}", "unknown translate flag")
     check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_OWN_LOGIN)}", "{STATUS_OK}", "connection_translate in handshake")
     check("{host.connection_state_write(tok, current, [1u8, 2, 3])}", "{STATUS_OK}", "state write")
@@ -1372,6 +1374,8 @@ import calcite.{
     PRIORITY_NORMAL, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, Player, REGISTRY_BLOCK,
     RegionCtx, TRANSLATE_FLAG_OWN_LOGIN,
 }
+import calcite.abi.{ConnectionFrames, connection_frame}
+import calcite.{TRANSLATE_FLAG_CONNECTION_HEAP}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, Text, from_bytes, to_bytes}
 import std.bytes.{put_u32_le}
@@ -1489,7 +1493,7 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
             write_varint(mut rewritten, 779)
             rewritten.extend(rest)
             try net.packet_replace(rewritten)
-            try net.connection_translate(CURRENT, 777, TRANSLATE_FLAG_OWN_LOGIN)
+            try net.connection_translate(CURRENT, 777, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_CONNECTION_HEAP)
             return
         }
         if proto == 778 {
@@ -1513,7 +1517,7 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
             write_varint(mut rewritten, 779)
             rewritten.extend(rest)
             try net.packet_replace(rewritten)
-            try net.connection_translate(CURRENT, 778, 0)
+            try net.connection_translate(CURRENT, 778, TRANSLATE_FLAG_CONNECTION_HEAP)
             try net.connection_state_write(CURRENT, [7u8, 8, 9])
             var fb = List<u8>()
             put_u32_le(mut fb, 10)
@@ -1566,6 +1570,23 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
     }
 }
 
+struct History {
+    states: List<u32> = []
+}
+
+fn history() -> dyn ConnectionFrames { return History() }
+
+impl ConnectionFrames for History {
+    fn frame(mut self, ctx: u64, target: u64, input_len: u32) -> i32 {
+        let state = u32.wrap(target & 255)
+        if state == 4 and (self.states.is_empty() or self.states[0] != PROTOCOL_STATE_LOGIN) {
+            return -1
+        }
+        self.states.push(state)
+        return 0
+    }
+}
+
 pub struct WirePart {}
 
 impl Part for WirePart {
@@ -1576,6 +1597,10 @@ impl Part for WirePart {
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         if kind != CALL_KIND_PACKET and kind != CALL_KIND_FRAME {
             return none
+        }
+        if kind == CALL_KIND_FRAME {
+            let status = connection_frame(token, target, u32.wrap(data.len()), history)
+            if status < 0 { return some(status) }
         }
         return match handle_net(token, kind, target, data) {
             ok => some(0),
