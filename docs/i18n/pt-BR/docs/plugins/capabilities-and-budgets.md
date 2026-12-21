@@ -57,7 +57,7 @@ worldgen-budget-ms = 1000
 heap-mb = 512
 ```
 
-Em um tradutor de protocolos, `frame-budget-ms` limita cada quadro de entrada ou saída e o aviso de encerramento (de 1 a 60000 ms). Se omitido, vale o limite de tick do plugin. Os quadros recebidos continuam contando na cota do cliente que os enviou. Uma falha do tradutor desconecta o cliente.
+Em um tradutor de protocolos, `frame-budget-ms` limita cada quadro de entrada ou saída e o aviso de encerramento (de 1 a 60000 ms). Uma instalação nova permite 20 ms por quadro e 10 ms para o trabalho normal do tick. Sem `frame-budget-ms`, vale o `tick-budget-ms` explícito do plugin ou, na ausência dele, o limite de tick personalizado do servidor. Os quadros recebidos continuam contando na cota do cliente que os enviou. Uma falha do tradutor desconecta o cliente.
 
 ### O que um orçamento mede {#what-a-budget-measures}
 

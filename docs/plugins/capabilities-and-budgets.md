@@ -55,7 +55,7 @@ worldgen-budget-ms = 1000
 heap-mb = 512
 ```
 
-For a protocol translator, `frame-budget-ms` sets a separate limit for each incoming or outgoing frame and the close notice (1 to 60000 ms). Omit it to inherit that plugin's tick limit. Incoming frames still count against the sending client's share. A translator fault still disconnects the client.
+For a protocol translator, `frame-budget-ms` sets a separate limit for each incoming or outgoing frame and the close notice (1 to 60000 ms). A fresh install allows 20 ms per translator frame and 10 ms for ordinary tick work. If `frame-budget-ms` is absent, an explicit `tick-budget-ms` for this plugin still applies, followed by a non-default server tick limit. Incoming frames still count against the sending client's share. A translator fault still disconnects the client.
 
 ### What a budget measures
 
