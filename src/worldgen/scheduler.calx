@@ -198,6 +198,113 @@ fn renewal_keeps_claims_waiting_for_their_starts() {
 }
 
 @test
+fn withdrawal_keeps_the_starts_a_claim_waits_for() {
+    // A chunk asked for and looked about, so the terrain about it waits for the starts within 8,
+    // block 2, 2's among them, ready or still waiting for its looks; a map's claim in that block;
+    // then the chunk withdrawn (CAL-2636).
+    for looked in [true, false] {
+        let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+        var sched = Scheduler.new(structures, List<RingSearch>())
+        let starts = node(STARTS, 2, 2)
+        sched.want(0, 0)
+        while let (px, pz) = sched.next_peek() {
+            sched.peeked(px, pz, Saved.Nothing)
+            if not looked and sched.nodes.contains(starts) and sched.nodes[starts].state == WAITING {
+                break
+            }
+        }
+        assert(sched.nodes.contains(starts) and sched.nodes[starts].state == if looked { READY } else { WAITING }, "the terrain about the chunk didn't ask for block 2, 2's starts")
+        sched.claim(9, 9, String("minecraft:a"))
+        sched.unwant(0, 0)
+        assert(starts_out(mut sched) == [(2, 2)], "the withdrawal dropped the starts the claim waits for")
+        starts_made(mut sched, 9, 9, "minecraft:a")
+        assert(sched.claims.is_empty() and references_at(sched, 9, 9) == 1, "the claim wasn't taken as its starts were made")
+    }
+}
+
+@test
+fn a_waiting_claim_is_held() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    // Nothing kept but a claim waiting for its starts, which letting the scheduler go would lose
+    // (CAL-2636).
+    sched.claims.push((9, 9, String("minecraft:a")))
+    assert(sched.holds_any(), "a scheduler holding only a waiting claim holds nothing")
+}
+
+@test
+fn a_failed_look_lets_go_of_its_blocks_claims() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.claim(9, 9, String("minecraft:a"))
+    sched.claim(10, 8, String("minecraft:b"))
+    sched.claim(40, -9, String("minecraft:c"))
+    // A look in the claimed block fails: its starts can't be made, so neither of its claims can be
+    // taken, and nothing of it is left waiting (CAL-2636). Nothing reads those starts at once, so
+    // no block is handed back as one such a read waits for.
+    assert(sched.next_peek() == some((8, 8)), "the claims' starts didn't look at their block's first chunk first")
+    assert(sched.unavailable_read(8, 8, false).is_empty(), "a failed look under a claim handed back a block no read waits for")
+    assert(sched.claims.len() == 1 and sched.claims[0].2 == "minecraft:c", "a claim whose block's look failed was kept, or another block's claim was dropped")
+    assert(not sched.nodes.contains(node(STARTS, 2, 2)), "the failed look was left waiting under the claims' starts")
+    for z in 8..12 {
+        for x in 8..12 {
+            assert(not sched.nodes.contains(node(PEEK, x, z)), "a look at {x}, {z} was left for starts nothing waits for")
+        }
+    }
+    // The other block's claim is still taken.
+    assert(starts_out(mut sched) == [(10, -3)], "the other block's claim lost its starts")
+    starts_made(mut sched, 40, -9, "minecraft:c")
+    assert(sched.claims.is_empty() and references_at(sched, 40, -9) == 1, "the other block's claim wasn't taken")
+    for (n, info) in sched.nodes {
+        assert(info.state == DONE, "node {kind_of(n)} at {x_of(n)}, {z_of(n)} was left waiting")
+    }
+    // A later claim of the chunk looks at it again, and is taken as its starts are made.
+    sched.claim(9, 9, String("minecraft:a"))
+    assert(starts_out(mut sched) == [(2, 2)], "a later claim of the chunk didn't ask for its starts again")
+    starts_made(mut sched, 9, 9, "minecraft:a")
+    assert(sched.claims.is_empty() and references_at(sched, 9, 9) == 1, "a later claim of the chunk wasn't taken")
+    // A block whose starts a read asks for and a map claims: a look failing hands the block back
+    // for the read, and lets go of the claim too.
+    let structures2 = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var both = Scheduler.new(structures2, List<RingSearch>())
+    both.want_starts(9, 9)
+    both.claim(9, 9, String("minecraft:a"))
+    assert(both.next_peek() == some((8, 8)), "the read didn't look at its block's first chunk first")
+    assert(both.unavailable_read(8, 8, false) == [(2, 2)], "the failed look didn't hand back the block the read waits for")
+    assert(both.claims.is_empty() and both.jobs() == 0 and not both.holds_any(), "a block read and claimed kept its claim or its jobs past a failed look")
+    // Blocks meeting at a negative boundary: a look failing in block -2, -1 lets go of its claim,
+    // not the claim of the chunk beside it in block -1, -1.
+    let structures3 = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var edge = Scheduler.new(structures3, List<RingSearch>())
+    edge.claim(-5, -4, String("minecraft:a"))
+    edge.claim(-4, -4, String("minecraft:b"))
+    assert(edge.next_peek() == some((-8, -4)), "the first claim's starts didn't look at their block's first chunk first")
+    assert(edge.unavailable_read(-8, -4, false).is_empty(), "a failed look under a claim handed back a block no read waits for")
+    assert(edge.claims.len() == 1 and edge.claims[0].2 == "minecraft:b", "a look failing in block -2, -1 let go of the wrong claims")
+    assert(starts_out(mut edge) == [(-1, -1)], "the claim beside the failed block lost its starts")
+    // A block terrain waits for and a map claims: the look failing withdraws the chunk asked for,
+    // as it does, and lets go of the claim, with nothing left waiting.
+    let structures4 = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var wanted = Scheduler.new(structures4, List<RingSearch>())
+    wanted.want(9, 9)
+    wanted.claim(10, 10, String("minecraft:a"))
+    var failed = false
+    while let (px, pz) = wanted.next_peek() {
+        if px >> BLOCK_SHIFT == 2 and pz >> BLOCK_SHIFT == 2 {
+            assert(wanted.unavailable_read(px, pz, false).is_empty(), "a failed look under terrain and a claim handed back a block no read waits for")
+            failed = true
+            break
+        }
+        wanted.peeked(px, pz, Saved.Nothing)
+    }
+    assert(failed, "the terrain asked for no look in the claimed block")
+    assert(wanted.claims.is_empty() and wanted.unavailable == [(9, 9)], "a look failing under terrain and a claim kept the claim, or didn't give up the chunk asked for")
+    for (n, info) in wanted.nodes {
+        assert(info.state == DONE, "node {kind_of(n)} at {x_of(n)}, {z_of(n)} was left waiting")
+    }
+}
+
+@test
 fn parked_starts_skips_pruned_finished_chunks() {
     let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
     var sched = Scheduler.new(structures, List<RingSearch>())
@@ -1225,6 +1332,7 @@ impl Scheduler {
         var seen = Set<i64>()
         var roots = List<i64>()
         var starts = List<i64>()
+        var claimed = List<i64>()
         while let n = pending.pop() {
             if seen.contains(n) { continue }
             seen.insert(n)
@@ -1234,12 +1342,23 @@ impl Scheduler {
             if kind_of(n) == STARTS and self.nodes[n].starts_requested {
                 starts.push(n)
             }
+            if kind_of(n) == STARTS and self.block_claimed(x_of(n), z_of(n)) {
+                claimed.push(n)
+            }
             for next in self.nodes[n].dependents { pending.push(next) }
+        }
+        // A block whose look failed has no starts made, so its maps' claims can't be taken, and
+        // go, as its chunks do (CAL-2636). Nothing reads its starts at once for them.
+        for n in claimed {
+            self.drop_claims(x_of(n), z_of(n))
         }
         var blocks = List<(i32, i32)>()
         for n in starts {
             self.nodes[n].starts_requested = false
             blocks.push((x_of(n), z_of(n)))
+            self.drop_node(n)
+        }
+        for n in claimed {
             self.drop_node(n)
         }
         for root in roots {
@@ -1267,6 +1386,10 @@ impl Scheduler {
         }
         let state = self.nodes[n].state
         if state == RUNNING or state == DONE or self.nodes[n].starts_requested or not self.nodes[n].dependents.is_empty() {
+            return
+        }
+        // A map's claim waits for its block's starts, which nothing else may ask for (CAL-2636).
+        if kind_of(n) == STARTS and self.block_claimed(x_of(n), z_of(n)) {
             return
         }
         // A level-34 read is a root too, not just a dependency of nearby finishes.
@@ -1398,14 +1521,14 @@ impl Scheduler {
     /// (CAL-449): a reference more, the chunk kept to be saved with it as one whose starts a
     /// decoration changed is, `parked_starts`. Where its starts aren't made, they're asked for,
     /// with a look at what's saved there, as vanilla's `getChunk` at `STRUCTURE_STARTS` makes
-    /// them, and it's claimed as they come.
+    /// them, and it's claimed as they come. The starts ask for each look, so a look that fails
+    /// reaches them, and none is made while a ring search holds them back (CAL-2636).
     pub fn claim(mut self, x: i32, z: i32, id: own String) {
         if self.starts.chunks.contains(chunk_key(x, z)) {
             self.add_reference(x, z, id)
             return
         }
         self.claims.push((x, z, id))
-        _ = self.need(node(PEEK, x, z))
         _ = self.need(node(STARTS, x >> BLOCK_SHIFT, z >> BLOCK_SHIFT))
     }
 
@@ -1550,9 +1673,10 @@ impl Scheduler {
         return self.protos.len() + self.held_protos.len()
     }
 
-    /// Whether it keeps anything but what its ring searches found: jobs to do, or what jobs made.
+    /// Whether it keeps anything but what its ring searches found: jobs to do, what jobs made, or
+    /// maps' claims waiting for their starts (CAL-2636).
     pub fn holds_any(self) -> bool {
-        return not self.centers.is_empty() or not self.nodes.is_empty() or not self.protos.is_empty() or not self.held_protos.is_empty() or not self.starts.chunks.is_empty() or not self.biomes.is_empty() or not self.saved.is_empty() or not self.wholes.is_empty()
+        return not self.centers.is_empty() or not self.nodes.is_empty() or not self.protos.is_empty() or not self.held_protos.is_empty() or not self.starts.chunks.is_empty() or not self.biomes.is_empty() or not self.saved.is_empty() or not self.wholes.is_empty() or not self.claims.is_empty()
     }
 
     /// How many of each thing it keeps, for a look at what's using memory: nodes, starts,
@@ -1785,6 +1909,30 @@ impl Scheduler {
             }
         }
         return false
+    }
+
+    // Whether a map's claim waits for the starts of the block bx, bz (CAL-2636).
+    fn block_claimed(self, bx: i32, bz: i32) -> bool {
+        if self.claims.is_empty() {
+            return false
+        }
+        for (cx, cz, _) in self.claims {
+            if cx >> BLOCK_SHIFT == bx and cz >> BLOCK_SHIFT == bz {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Lets go of the maps' claims waiting for the starts of the block bx, bz (CAL-2636).
+    fn drop_claims(mut self, bx: i32, bz: i32) {
+        var waiting = List<(i32, i32, String)>()
+        for (cx, cz, id) in self.claims {
+            if cx >> BLOCK_SHIFT != bx or cz >> BLOCK_SHIFT != bz {
+                waiting.push((cx, cz, id.copy()))
+            }
+        }
+        self.claims = waiting
     }
 
     fn node_removable(self, n: i64) -> bool {
