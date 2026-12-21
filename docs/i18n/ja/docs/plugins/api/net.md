@@ -308,7 +308,7 @@ int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* d
 
 ## frame_emit
 
-`connection_translate` で取得した接続に生フレームを送出します。`clientbound` は `connection_set_encryption`・`connection_set_compression` と呼び出し順を保ってクライアントへ直接送信され、`serverbound` は `frame` を再入せずに Calcite の受信ハンドラへ直接渡されます。`global` スコープからの呼び出しはネットワークスレッドで適用されます。未取得接続または `PRIORITY_OBSERVE` では `denied`、`closed` または認証プロバイダー呼び出しでは `wrong_phase`、不正な方向・ID・サイズでは `bad_argument`、切断済みなら `stale_handle`、8 MiB 超では `budget_exceeded` を返します。
+`connection_translate` で取得した接続に生フレームを送出します。`clientbound` は `connection_set_encryption`・`connection_set_compression` と呼び出し順を保ってクライアントへ直接送信され、`serverbound` は `frame` を再入せずに Calcite の受信ハンドラへ直接渡されます。`global` スコープからの呼び出しはネットワークスレッドで適用されます。未取得接続または `PRIORITY_OBSERVE` では `denied`、`closed`・認証プロバイダー呼び出し・`accepted` での `serverbound` では `wrong_phase`、不正な方向・ID・サイズでは `bad_argument`、切断済みなら `stale_handle`、8 MiB 超では `budget_exceeded` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, con
 
 ## connection_protocol_set
 
-現在の接続に記録されるクライアントプロトコル番号を設定します。`connection_info` とオンラインモードの X25519 セッション鍵導出に使用されます。`PRIORITY_OBSERVE` または別プラグインが `connection_translate` で取得済みなら `denied`、非正の値では `bad_argument`、`closed`・認証プロバイダー呼び出し・暗号化開始後・configuration/play では `wrong_phase`、別接続では `stale_handle` を返します。
+現在の接続に記録されるクライアントプロトコル番号を設定します。`connection_info` とオンラインモードの X25519 セッション鍵導出に使用されます。`PRIORITY_OBSERVE` または別プラグインが `connection_translate` で取得済みなら `denied`、非正の値では `bad_argument`、`closed`・`accepted`・認証プロバイダー呼び出し・暗号化開始後・configuration/play では `wrong_phase`、別接続では `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, 
 
 ## registry_remap_fallback
 
-現在の接続のレジストリに対して多対一の送信フォールバック対応を設定します（例: 新ブロックを石へマップ）。そのレジストリの既存の全単射・フォールバック対応を置き換えます。`block` では `(server_block_state_id, client_block_state_id)`、それ以外では `(server_id, client_id)` の組を渡します。空配列は有効なフォールバックのみを解除し、全単射の `registry_remap` は維持します。`PRIORITY_OBSERVE` では `denied`、ハンドシェイク以外のパケットフック・`closed`・認証プロバイダー呼び出しでは `wrong_phase`、不正な引数は `bad_argument`、別接続は `stale_handle` を返します。
+現在の接続のレジストリに対して多対一の送信フォールバック対応を設定します（例: 新ブロックを石へマップ）。そのレジストリの既存の全単射・フォールバック対応を置き換えます。`block` では `(server_block_state_id, client_block_state_id)`、それ以外では `(server_id, client_id)` の組を渡します。空配列は有効なフォールバックのみを解除し、全単射の `registry_remap` は維持します。`PRIORITY_OBSERVE` では `denied`、ハンドシェイク以外のパケットフック・`closed`・`accepted`・認証プロバイダー呼び出しでは `wrong_phase`、不正な引数は `bad_argument`、別接続は `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

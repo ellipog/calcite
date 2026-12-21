@@ -224,10 +224,11 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 协议转换插件可在握手数据包调用中使用 `connection_translate(connection, client_protocol, flags)` 接管连接（需要 `raw_packets`）。接管后：
 
 - status、login、configuration 和 play 中的每一帧入站数据都会在 Calcite 解码前作为 `CALL_KIND_FRAME` 传入，Calcite 发送的每一帧出站数据也会在编码后作为 `CALL_KIND_FRAME` 传入（包括仅观察数据包和状态转换数据包）。
-- `target` 打包了 `state = target & 0xFF`、`direction = (target >> 8) & 0xFF`（`FrameDirection`：0 为服务端方向、1 为客户端方向、2 为关闭；`closed` 调用只读）以及 `packet_id = target >> 16`。若 `CALL_KIND_FRAME` 调用失败，Calcite 会按失败即关闭处理并断开客户端。
+- `target` 打包了 `state = target & 0xFF`、`direction = (target >> 8) & 0xFF`（`FrameDirection`：0 为服务端方向、1 为客户端方向、2 为关闭、3 为获准；`closed` 调用只读）以及 `packet_id = target >> 16`。若 `CALL_KIND_FRAME` 调用失败，Calcite 会按失败即关闭处理并断开客户端。
 - `packet_read()` 读取数据包正文；`packet_cancel()` 丢弃该帧；`packet_replace(data)` 在保持 ID 不变的情况下替换正文；`frame_replace(packet, data)` 同时替换 ID 与正文；`frame_emit(connection, direction, packet, data)` 可沿任一方向发送额外帧（也可从全局作用域调用）。
 - 在线模式的 X25519 会话密钥派生使用客户端原始握手协议号（或通过 `connection_translate` / `connection_protocol_set` 设置的值），因此重写握手后的 26.4 (778) 客户端也能以在线模式加入。
-- 在登录阶段的 `CALL_KIND_FRAME` 调用（不含 `closed`）中，协议转换插件可以发起 `async_http` 和 `async_sql` 操作。传入 `TRANSLATE_FLAG_OWN_LOGIN` 会把整个登录交互交给插件：Calcite 将登录帧转发给 `CALL_KIND_FRAME`，并由插件控制 `connection_set_encryption`、`connection_set_compression`（按与 `frame_emit` 的准确调用顺序生效）以及 `connection_login_complete`。
+- 在登录阶段的 `CALL_KIND_FRAME` 调用（不含 `closed` 和 `accepted`）中，协议转换插件可以发起 `async_http` 和 `async_sql` 操作。传入 `TRANSLATE_FLAG_OWN_LOGIN` 会把整个登录交互交给插件：Calcite 将登录帧转发给 `CALL_KIND_FRAME`，并由插件控制 `connection_set_encryption`、`connection_set_compression`（按与 `frame_emit` 的准确调用顺序生效）以及 `connection_login_complete`。
+- 同时指定 `TRANSLATE_FLAG_OWN_LOGIN` 和 `TRANSLATE_FLAG_NOTIFY_ACCEPTED` 可以推迟登录成功回复。调用 `connection_login_complete` 后，待准入检查通过且旧会话退出，插件在登录阶段收到一次包 ID 为零的 `FRAME_DIRECTION_ACCEPTED` 通知。用 `packet_read()` 读取最终档案（无名 NBT，含 `name`、四个整数表示的 `uuid` 和可选的 `properties`）。进入配置或等待确认前用 `clientbound` 方向的 `frame_emit` 回复。该通知没有对应的数据包（`serverbound` 方向的 `frame_emit`、`packet_cancel`、`packet_replace` 和 `frame_replace` 返回 `wrong_phase`）。拒绝登录或中途断开时不发送通知。
 - `connection_state_read` 与 `connection_state_write` 可跨调用为每个连接保存最多 256 KiB 的插件私有状态（断开连接时释放）；`connection_info` 返回连接与服务器协议元数据（含连接的实时句柄）；`connection_disconnect` 发送与当前状态匹配的断开数据包（包括握手阶段的自定义拒绝）；`config_read` 可在 net 作用域使用；`status_ping` 可修改其 `protocol` 字段。
 - 传入 `TRANSLATE_FLAG_CONNECTION_HEAP`（仅限原生 Calx SDK 插件；其他运行时和未导出 `calcite_sdk_frame_root` 的 C 插件会收到 `unsupported`）会在每个已接管连接的独立持久堆中运行 `CALL_KIND_FRAME` 调用，堆大小受插件的 `heap-mb` 预算限制。通过 `calcite.abi.connection_frame` 和 `ConnectionFrames` 处理器分发帧：SDK 会在首帧创建处理器并在后续帧中复用，在连接关闭、调用失败或插件卸载或禁用时释放该连接的堆。从未运行过帧的连接在关闭时不会分配连接堆。整个服务器最多同时活跃 256 个持久连接堆；超出上限的连接会按失败即关闭处理并记录警告日志，不会计为插件故障，也不会禁用插件。
 

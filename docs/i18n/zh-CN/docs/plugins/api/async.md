@@ -11,7 +11,7 @@ description: calcite_v1 异步组中的函数。
 
 ## async_http
 
-在 tick 之外发起 HTTP 或 HTTPS 请求。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed`）可以发起请求。
+在 tick 之外发起 HTTP 或 HTTPS 请求。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起请求。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr
 
 ## async_sql
 
-在 tick 之外对插件自己的 SQLite 数据库执行语句。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed`）可以发起操作。
+在 tick 之外对插件自己的 SQLite 数据库执行语句。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起操作。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

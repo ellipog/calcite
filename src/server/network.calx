@@ -55,6 +55,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED}
 import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
@@ -31859,9 +31860,37 @@ impl Network {
         return out
     }
 
+    // This is a notice, not a packet. Only the translator's explicit emissions go
+    // on the wire. Its reply must precede configuration, even after a login wait.
+    fn notify_translator_accepted(mut self, con: mut Connection) -> bool {
+        var data = List<u8>()
+        if let profile = con.profile {
+            if let err(_) = profile_tag(profile, "uuid").write_any(mut data) { return false }
+        } else {
+            return false
+        }
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let prev_info = self.bind_net_conn(con)
+        let prev_client = self.swap_plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
+        let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, PROTOCOL_STATE_LOGIN, FRAME_DIRECTION_ACCEPTED, 0, data)
+        _ = self.swap_plugins_client(prev_client)
+        self.restore_net_conn(prev_info)
+        if let FrameResult.Disabled = res { return false }
+        let now = self.handed_at
+        if not self.apply_frame_ops(mut con, now) { return false }
+        self.flush_hooks(mut con)
+        return not con.closing and not con.gone
+    }
+
     // `finishLoginAndWaitForClient`: the client sent its profile, to acknowledge.
     fn finish_login(mut self, con: mut Connection) {
         if con.hooks.own_login() {
+            if (con.hooks.translate_flags & TRANSLATE_FLAG_NOTIFY_ACCEPTED) != 0 {
+                if not self.notify_translator_accepted(mut con) {
+                    if not con.closing and not con.gone { self.close(mut con) }
+                    return
+                }
+            }
             if con.hooks.login_enter_config {
                 con.login = LoginState.Accepted
                 con.phase = Phase.Configuration
@@ -155201,9 +155230,9 @@ fn profile_report(key: String, argument: Component, profile: Tag) -> Component {
 // they hold.
 // A player's profile as `ResolvableProfile.CODEC` writes a resolved one (CAL-320): their UUID,
 // name and properties, those where they have any.
-fn profile_tag(p: GameProfile) -> Tag {
+fn profile_tag(p: GameProfile, id_key: str = "id") -> Tag {
     var m = JavaHashMap<String, Tag>()
-    m.insert(String("id"), uuid_tag((p.id.most, p.id.least)))
+    m.insert(String(id_key), uuid_tag((p.id.most, p.id.least)))
     m.insert(String("name"), Tag.Str(p.name.copy()))
     if not p.properties.is_empty() {
         var props = List<Tag>()
