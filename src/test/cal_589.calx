@@ -21,7 +21,7 @@ import std.crypto.{RsaKey}
 import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
 import world.attributes.{Wearing}
 import world.body.{BodyFacts, EntitySound}
-import world.brain.{Activity, Brain, MEMORY_HURT_BY_ENTITY, SENSOR_ARMADILLO_SCARE, SENSOR_AXOLOTL_ATTACKABLES, SENSOR_BREEZE_ATTACK, SENSOR_FOOD_TEMPTATIONS, SENSOR_FROG_ATTACKABLES, SENSOR_GOLEM_DETECTED, SENSOR_HOGLIN, SENSOR_HURT_BY, SENSOR_IS_IN_WATER, SENSOR_NEAREST_ADULT, SENSOR_NEAREST_ADULT_ANY, SENSOR_NEAREST_BED, SENSOR_NEAREST_ITEMS, SENSOR_NEAREST_LIVING, SENSOR_NEAREST_PLAYERS, SENSOR_PIGLIN, SENSOR_PIGLIN_BRUTE, SENSOR_SECONDARY_POIS, SENSOR_VILLAGER_BABIES, SENSOR_VILLAGER_HOSTILES, SENSOR_WARDEN_ENTITY}
+import world.brain.{Activity, Brain, MEMORY_HURT_BY_ENTITY, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_PLAYERS, Memo, SENSOR_ARMADILLO_SCARE, SENSOR_AXOLOTL_ATTACKABLES, SENSOR_BREEZE_ATTACK, SENSOR_FOOD_TEMPTATIONS, SENSOR_FROG_ATTACKABLES, SENSOR_GOLEM_DETECTED, SENSOR_HOGLIN, SENSOR_HURT_BY, SENSOR_IS_IN_WATER, SENSOR_NEAREST_ADULT, SENSOR_NEAREST_ADULT_ANY, SENSOR_NEAREST_BED, SENSOR_NEAREST_ITEMS, SENSOR_NEAREST_LIVING, SENSOR_NEAREST_PLAYERS, SENSOR_PIGLIN, SENSOR_PIGLIN_BRUTE, SENSOR_SECONDARY_POIS, SENSOR_VILLAGER_BABIES, SENSOR_VILLAGER_HOSTILES, SENSOR_WARDEN_ENTITY}
 import world.collision.{Aabb, CollisionBlocks}
 import world.damage.{Damage}
 import world.entities.{Entities, EntityTicking, StackSizes}
@@ -458,8 +458,9 @@ fn test_brain_near_and_hurt_by_parity(v: Vanilla) {
     let ladder = f.default_state(f.block_named(String("minecraft:ladder"))!)
     let blocks = FlatStone { stone: stone, ladder: ladder }
 
-    // 1. Every sensor that reads `near` / `near_of` triggers `living_sensor_due()` and runs the
-    //    area scan in `brain_near`, while the 5 non-`near` sensors do not.
+    // 1. Every sensor that reads `near` / `near_of` triggers `living_sensor_due()` and gets every
+    //    player from `brain_near`, while the 5 non-`near` sensors do not. Only those that read the
+    //    whole box run its area scan (CAL-2665); the rest get the mobs the brain's memories name.
     var scan_es = Entities {}
     let neighbor = Mob.made(lf, mf, ZOMBIE, 0u32, 401, 401i64, 2.5, 64.0, 0.5)
     scan_es.add_mob(neighbor)
@@ -489,14 +490,19 @@ fn test_brain_near_and_hurt_by_parity(v: Vanilla) {
         b.sensors[0].time_to_tick = 1
         probe.put_live_brain(some(b))
         check(probe.living_sensor_due(), "living_sensor_due must be true for sensor {sensor_kind} when time_to_tick == 1")
-        let near = scan_es.brain_near(probe, lf, List<Follower>())
-        var saw_neighbor = false
-        for n in near {
-            if n.id == 401 {
-                saw_neighbor = true
-            }
+        let boxed = sensor_kind == SENSOR_NEAREST_LIVING or sensor_kind == SENSOR_BREEZE_ATTACK or sensor_kind == SENSOR_WARDEN_ENTITY
+        check(probe.box_sensor_due() == boxed, "box_sensor_due must be {boxed} for sensor {sensor_kind}")
+        let player = Follower { id: 403, x: 60.5, y: 64.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false }
+        let near = scan_es.brain_near(probe, lf, [player.copy()])
+        check(near.any(|n| n.value.id == 401) == boxed, "brain_near must scan the area only when a sensor that reads it all is due, not for {sensor_kind}")
+        check(near.any(|n| n.value.id == 403), "brain_near must find every player when sensor {sensor_kind} is due")
+        if let pb_held = probe.take_live_brain() {
+            var pb = pb_held
+            pb.set(MEMORY_NEAREST_LIVING_ENTITIES, Memo.Entities([401]))
+            probe.put_live_brain(some(pb))
         }
-        check(saw_neighbor, "brain_near must scan area when sensor {sensor_kind} is due")
+        let named = scan_es.brain_near(probe, lf, List<Follower>())
+        check(named.filter(|n| n.value.id == 401).len() == 1, "brain_near must find what a memory names once when sensor {sensor_kind} is due")
         if let pb_held = probe.take_live_brain() {
             var pb = pb_held
             pb.sensors[0].time_to_tick = 2
@@ -564,13 +570,45 @@ fn test_brain_near_and_hurt_by_parity(v: Vanilla) {
         check(not peek2.living_sensor_due(), "{label} should have no living sensor due on tick 2")
         let near2 = es.brain_near(peek2, lf, List<Follower>())
         var has_attacker = false
-        for n in near2 {
+        for held in near2 {
+            let n = held.value
             if n.id == 501 and n.alive {
                 has_attacker = true
             }
         }
         check(has_attacker, "{label} brain_near must retain alive attacker 501 on non-sensor ticks")
         es.give_back_mob(peek2)
+    }
+
+    // 3. Two players as near as one another are in the order of the level's players, whichever
+    //    section each is in, whether or not the box is scanned too: `PlayerSensor` sorts
+    //    `level.players()` by distance, stably (CAL-2665).
+    for boxed in [false, true] {
+        var es = Entities {}
+        es.game_time = 100
+        var looker = Mob.made(lf, mf, VILLAGER, 0u32, 600, 600i64, 16.0, 64.0, 8.0)
+        if let lb_held = looker.take_live_brain() {
+            var lb = lb_held
+            for i in 0..lb.sensors.len() {
+                let kind = lb.sensors[i].kind
+                lb.sensors[i].time_to_tick = if kind == SENSOR_NEAREST_PLAYERS or (boxed and kind == SENSOR_NEAREST_LIVING) { 1 } else { 20 }
+            }
+            looker.put_live_brain(some(lb))
+        }
+        es.add_mob(looker)
+        var players = List<Follower>()
+        for (id, x) in [(602, 20.0), (601, 12.0)] {
+            es.place_player(id, x, 64.0, 8.0)
+            players.push(Follower { id: id, x: x, y: 64.0, z: 8.0, eyes: 1.62f32, spectator: false, dead: false, uuid: some((0i64, i64(id))), bounds: some(Aabb { min_x: x - 0.3, min_y: 64.0, min_z: 7.7, max_x: x + 0.3, max_y: 65.8, max_z: 8.3 }) })
+        }
+        es.begin_tick()
+        var sounds = List<EntitySound>()
+        while es.tick_next(u64.MAX, f, m, t, lf, NoItems {}, blocks, -64, false, players, mut sounds) {}
+        es.end_tick()
+        let after = es.lend_mob(600) ?? panic("cal_589: the looker is gone")
+        let brain = after.live_brain() ?? panic("cal_589: the looker lost its brain")
+        let seen = brain.entities(MEMORY_NEAREST_PLAYERS)
+        check(seen == [602, 601], "players as near as one another must be in the level's order, not {seen} (box scanned: {boxed})")
     }
 
     println("ok 3 brain_near & SENSOR_HURT_BY parity (all 21 sensors + villager/piglin/breeze hurt retention)")

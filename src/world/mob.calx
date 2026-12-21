@@ -1437,6 +1437,37 @@ fn merge_nearest_i32(src: List<(f64, i32)>, dst: mut List<(f64, i32)>, lo: usize
     }
 }
 
+// Of the players `found` nearest first, those as near as one another in the order of the level's
+// `players`, which vanilla's `PlayerSensor` sorts stably.
+fn level_order(found: mut List<(f64, i32)>, players: List<Follower>) {
+    var i: usize = 0
+    while i < found.len() {
+        let (d, _) = found[i]
+        var end = i + 1
+        while end < found.len() and found[end].0 == d {
+            end += 1
+        }
+        if end - i > 1 {
+            var tied = OpenHashSet<i32>()
+            for k in i..end {
+                tied.insert(found[k].1)
+            }
+            var ordered = List<i32>()
+            for p in players {
+                if tied.contains(p.id) {
+                    ordered.push(p.id)
+                }
+            }
+            if ordered.len() == end - i {
+                for k in 0..ordered.len() {
+                    found[i + k] = (d, ordered[k])
+                }
+            }
+        }
+        i = end
+    }
+}
+
 fn sort_nearest(found: mut List<(f64, i32)>) {
     let n = found.len()
     if n <= 1 {
@@ -2485,7 +2516,7 @@ pub struct Mob {
     /// Whether it was gone as its AI step began this tick, despawned or done dying, so
     /// `LivingEntity.tick` skipped `aiStep` and it pushes nothing (CAL-823).
     pub gone_before_ai: bool = false
-    pub near: List<Near> = List<Near>()
+    pub near: List<Shared<Near>> = List<Shared<Near>>()
     near_idx: Map<i32, usize> = Map<i32, usize>()
     near_idx_ready: bool = false
     /// The players in other levels its walk and look targets follow, as they are there, which an
@@ -2809,11 +2840,15 @@ fn gossips_refs_into(g: Gossips, r: mut EntityRefs) {
 // The entities a brain's snapshots of those near it name (CAL-2305).
 fn near_refs_into(ns: List<Near>, r: mut EntityRefs) {
     for n in ns {
-        r.id(n.id)
-        r.uuid(some(n.uuid))
-        r.id(n.last_player)
-        r.some_id(n.interacting)
+        near_ref_into(n, mut r)
     }
+}
+
+fn near_ref_into(n: Near, r: mut EntityRefs) {
+    r.id(n.id)
+    r.uuid(some(n.uuid))
+    r.id(n.last_player)
+    r.some_id(n.interacting)
 }
 
 // The entities a plugin's orders name (CAL-2305).
@@ -2942,7 +2977,9 @@ impl Mob {
         if let os = self.ai_after {
             orders_refs_into(os, mut r)
         }
-        near_refs_into(self.near, mut r)
+        for n in self.near {
+            near_ref_into(n.value, mut r)
+        }
         near_refs_into(self.near_away, mut r)
         r.uuids_of(self.vibration_owners_away)
         near_refs_into(self.near_went, mut r)
@@ -15030,14 +15067,14 @@ impl Mob {
     pub fn near_of(self, id: i32) -> Near? {
         if self.near_idx_ready and not self.near_idx.is_empty() {
             if let idx = self.near_idx.get(id) {
-                if idx < self.near.len() and self.near[idx].id == id {
-                    return some(self.near[idx])
+                if idx < self.near.len() and self.near[idx].value.id == id {
+                    return some(self.near[idx].value)
                 }
             }
         } else {
             for n in self.near {
-                if n.id == id {
-                    return some(n)
+                if n.value.id == id {
+                    return some(n.value)
                 }
             }
         }
@@ -15060,8 +15097,8 @@ impl Mob {
         }
         self.near_idx.clear()
         for k in 0..self.near.len() {
-            if not self.near_idx.contains(self.near[k].id) {
-                self.near_idx.insert(self.near[k].id, k)
+            if not self.near_idx.contains(self.near[k].value.id) {
+                self.near_idx.insert(self.near[k].value.id, k)
             }
         }
         self.near_idx_ready = true
@@ -15952,7 +15989,8 @@ impl Mob {
             let (x0, y0, z0) = (b.min_x - follow, b.min_y - follow, b.min_z - follow)
             let (x1, y1, z1) = (b.max_x + follow, b.max_y + follow, b.max_z + follow)
             var found = List<(f64, i32)>()
-            for n in self.near {
+            for held in self.near {
+                let n = held.value
                 if n.alive and n.id != self.living.body.id and n.bounds.intersects(x0, y0, z0, x1, y1, z1) {
                     found.push((self.distance_sqr_to(n.x, n.y, n.z), n.id))
                 }
@@ -16124,7 +16162,8 @@ impl Mob {
             // first, the nearest of them it may see, and of those it may see, those it may attack,
             // `isEntityAttackable`, and the nearest of them (CAL-200).
             var found = List<(f64, i32)>()
-            for n in self.near {
+            for held in self.near {
+                let n = held.value
                 if n.species == PLAYER and not n.spectator {
                     let d = self.distance_sqr_to(n.x, n.y, n.z)
                     if d < follow * follow {
@@ -16133,6 +16172,7 @@ impl Mob {
                 }
             }
             sort_nearest(mut found)
+            level_order(mut found, players)
             var ids = List<i32>()
             for (_, id) in found {
                 ids.push(id)
@@ -20244,7 +20284,8 @@ impl Mob {
                 self.living.body.vz = cz
                 let b = self.living.body.bounding_box()
                 let border = self.border ?? widest_border()
-                for n in self.near.copy() {
+                for held in self.near.copy() {
+                    let n = held.value
                     if n.id == self.living.body.id or not self.attackable_near(n) or not may_charge(n, self.mob_griefing, border) {
                         continue
                     }
@@ -20957,7 +20998,8 @@ impl Mob {
     // the players near it, all its level's, are: the middle of their block nearer than 32,
     // `closerToCenterThan` (CAL-950).
     fn particle_seen(self, x: f64, y: f64, z: f64) -> bool {
-        for n in self.near {
+        for held in self.near {
+            let n = held.value
             if n.species != PLAYER {
                 continue
             }
@@ -21409,7 +21451,8 @@ impl Mob {
     // nearer than 64.
     fn allay_liked_player(self, brain: Brain) -> Near? {
         let who = brain.uuid(MEMORY_LIKED_PLAYER) else return none
-        for n in self.near {
+        for held in self.near {
+            let n = held.value
             if n.species == PLAYER and n.uuid == who {
                 if n.spectator {
                     return none
@@ -22047,7 +22090,8 @@ impl Mob {
             return
         }
         let b = self.living.body.bounding_box()
-        for n in self.near.copy() {
+        for found in self.near.copy() {
+            let n = found.value
             if n.id == self.living.body.id or not may_ram(n, self.mob_griefing, self.border ?? widest_border()) or self.allied_near(n) {
                 continue
             }
@@ -23646,8 +23690,8 @@ impl Mob {
     /// one its level finds for it wherever it is, `watched_uuids`.
     pub fn near_with_uuid(self, u: (i64, i64)) -> Near? {
         for n in self.near {
-            if n.uuid == u {
-                return some(n)
+            if n.value.uuid == u {
+                return some(n.value)
             }
         }
         return none
@@ -25089,6 +25133,18 @@ impl Mob {
             }
         }
         return false
+    }
+
+    /// Whether a sensor that reads every living entity its box meets scans on this brain tick, or a
+    /// held brain may (CAL-2665): the rest that read `self.near` look up only those its memories
+    /// name, and players.
+    pub fn box_sensor_due(self) -> bool {
+        self.require_live_ai("box_sensor_due")
+        if self.live_ai[0].held_brain != none {
+            return true
+        }
+        let b = self.live_ai[0].brain else return false
+        return b.sensor_soon(SENSOR_NEAREST_LIVING) or b.sensor_soon(SENSOR_BREEZE_ATTACK) or b.sensor_soon(SENSOR_WARDEN_ENTITY)
     }
 
     /// Item entity IDs currently referenced by brain memories (`MEMORY_NEAREST_VISIBLE_WANTED_ITEM`,
