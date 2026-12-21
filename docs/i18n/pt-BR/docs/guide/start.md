@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 No Windows, use o nome `server/calcite.exe`. A build release é a que você deve rodar: uma build de debug é muitas vezes mais lenta.
 
+Para ver o que a build está fazendo, adicione `--verbose`, que mostra os comandos do clang e do linker, ou `--timings`, que mostra quanto tempo cada etapa levou.
+
 ## Iniciar {#start-it}
 
 O Calcite lê e escreve seus arquivos na pasta em que é iniciado, como o vanilla:

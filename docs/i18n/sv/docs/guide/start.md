@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 På Windows heter den `server/calcite.exe`. Det är release-versionen du ska köra: en debug-version är många gånger långsammare.
 
+Vill du se vad bygget gör lägger du till `--verbose`, som skriver ut clang- och länkarkommandona, eller `--timings`, som skriver ut hur lång tid varje steg tog.
+
 ## Starta den {#start-it}
 
 Calcite läser och skriver sina filer i den mapp där den startas, som vanilla:
