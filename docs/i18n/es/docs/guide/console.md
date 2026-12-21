@@ -44,6 +44,7 @@ Dónde difiere Calcite:
 - **`locate`** encuentra la estructura, el bioma o el punto de interés más cercano en cualquier lugar, y en la dimensión que lo tiene, mientras que vanilla se detiene en el primero que encuentra ([locate structure](../../rig/differences/locate-nearest.md), [locate biome](../../rig/differences/locate-biome-nearest.md), [locate poi](../../rig/differences/locate-poi-anywhere.md)). Una búsqueda larga responde cuando termina sin frenar el tick.
 - **`jfr`** falla como en una JVM sin Flight Recorder, porque Calcite no es una JVM ([jfr](../../rig/differences/no-flight-recorder.md)). `perf` y `debug` registran lo que Calcite soporta.
 - **`test`** ejecuta pruebas de funciones. Las pruebas basadas en bloques fallan como pruebas que Calcite todavía no ejecuta (CAL-376).
+- **`version`** termina con una línea sobre la compilación de Calcite: su versión publicada o que es una compilación de desarrollo, su commit y su plataforma.
 
 Los comandos propios de Calcite vienen además de los de vanilla:
 
@@ -51,9 +52,9 @@ Los comandos propios de Calcite vienen además de los de vanilla:
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Abreviaturas de `gamemode creative`, `survival`, `adventure` y `spectator` |
 | `pregen ...` | Genera un área por adelantado ([Pregenerar chunks](../pregen.md)) |
-| `calcite flyspeed [<speed>]` | Velocidad de vuelo de un jugador como múltiplo de la de vanilla, hasta 1000, para pruebas. Mientras vuela, el límite de distancia antes de considerar un movimiento demasiado rápido aumenta proporcionalmente, para no devolverlo atrás |
-| `calcite dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Muestra o cambia el idioma de los comandos y avisos de Calcite (desde la consola también cambia la interfaz de consola y los registros de Calcite) |
+| `flyspeed [<speed>]` | Velocidad de vuelo de un jugador como múltiplo de la de vanilla, hasta 1000, para pruebas. Mientras vuela, el límite de distancia antes de considerar un movimiento demasiado rápido aumenta proporcionalmente, para no devolverlo atrás |
+| `dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Muestra o cambia el idioma de los comandos y avisos de Calcite (desde la consola también cambia la interfaz de consola y los registros de Calcite) |
 
 ## Registros {#logs}
 

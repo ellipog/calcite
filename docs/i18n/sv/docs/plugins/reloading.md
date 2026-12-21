@@ -1,11 +1,11 @@
 ---
 title: Omladdning
-description: Sätta en plugins nya version på plats på en server som körs med /calcite plugin reload, vad den behåller och när servern nekar.
+description: Sätta en plugins nya version på plats på en server som körs med /plugin reload, vad den behåller och när servern nekar.
 ---
 
 # Omladdning
 
-`/calcite plugin reload <id>` sätter den nya versionen av en plugin som körs, som dess fil i `plugins/` ser ut nu, i stället för versionen som körs, med spelare inloggade. `/calcite plugin reload <id> --cascade` laddar om pluginerna som beror på den efter den, som [tjänster](#services) beskriver. `/calcite plugin reload all` gör det för varje plugin som körs, i laddningsordning. Serverägare (behörighetsnivå 4) och konsolen kan köra det.
+`/plugin reload <id>` sätter den nya versionen av en plugin som körs, som dess fil i `plugins/` ser ut nu, i stället för versionen som körs, med spelare inloggade. `/plugin reload <id> --cascade` laddar om pluginerna som beror på den efter den, som [tjänster](#services) beskriver. `/plugin reload all` gör det för varje plugin som körs, i laddningsordning. Serverägare (behörighetsnivå 4) och konsolen kan köra det.
 
 ## Vad som händer {#what-happens}
 
@@ -49,7 +49,7 @@ En plugin som exporterar [tjänster](services.md) laddas om medan dess anropare 
 
 En ny version som inte exporterar en tjänst igen, eller exporterar den med en version som en anropares krav inte godtar, bryter den anroparen: dess handtag skulle bli inaktuellt, och dess anrop skulle få `stale_handle`. Omladdningen nekas, och nekandet namnger anroparen och tjänsten, om inte anroparen laddas om efter den i samma omladdning, så att dess nya version slår upp tjänsten igen i `on_load`. En anropare vars nya version kommer att nekas av ett eget skäl, som ändrade behörigheter, räknas inte.
 
-`--cascade` laddar om, efter pluginen, varje plugin som körs och som beror på den i `[dependencies]` eller slog upp en av dess tjänster, sedan pluginerna som beror på dem, alla i laddningsordning. Var och en sätts på plats i tur och ordning, som en egen omladdning. En beroende plugin som laddas om på det här sättet kontrolleras mot sin nya versions `[dependencies]`, så att en plugin och pluginerna som behöver den kan gå över till en ny huvudversion tillsammans. En beroende plugin vars nya version inte laddas fortsätter att köras som den var, och dess anrop till en tjänst som den nya versionen bröt får `stale_handle`. `/calcite plugin reload all` laddar om varje plugin ändå, så en anropare senare i laddningsordningen stoppar det inte.
+`--cascade` laddar om, efter pluginen, varje plugin som körs och som beror på den i `[dependencies]` eller slog upp en av dess tjänster, sedan pluginerna som beror på dem, alla i laddningsordning. Var och en sätts på plats i tur och ordning, som en egen omladdning. En beroende plugin som laddas om på det här sättet kontrolleras mot sin nya versions `[dependencies]`, så att en plugin och pluginerna som behöver den kan gå över till en ny huvudversion tillsammans. En beroende plugin vars nya version inte laddas fortsätter att köras som den var, och dess anrop till en tjänst som den nya versionen bröt får `stale_handle`. `/plugin reload all` laddar om varje plugin ändå, så en anropare senare i laddningsordningen stoppar det inte.
 
 Om en anropares omladdning misslyckas efter att den slagit upp en tjänst återställer värden anroparens gamla versionskrav. De kraven gäller fortfarande för senare omladdningar av leverantören.
 

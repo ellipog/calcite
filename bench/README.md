@@ -193,7 +193,7 @@ The bots pace themselves as the server lets them. A real player's client asks fo
 
 1. Its join is timed through the rig's relay: the chunks it's sent, and when it had 95% of them and all.
 2. Once the chunks have stopped coming for 3 seconds, and 15 more have passed, the server's memory is read as a still player's.
-3. The client types `/calcite flyspeed`, takes off and flies forward for 30 seconds. Four times a second the relay counts how much of the circle of 32 chunks about the player the client has, and how far the nearest chunk it doesn't have is. The server's ticks come from its `--tick-times` file.
+3. The client types `/flyspeed`, takes off and flies forward for 30 seconds. Four times a second the relay counts how much of the circle of 32 chunks about the player the client has, and how far the nearest chunk it doesn't have is. The server's ticks come from its `--tick-times` file.
 4. It stops, and the chunks have up to a minute to catch up.
 
 Memory is the server's resident set on Linux (working set on Windows): before the client joined, 15 seconds after the server was ready, then with the player still, and the most it had, which is the flight's peak. It needs a desktop and a launcher that has run 26.4, and takes the client's window to the front while it flies, so it isn't in CI.

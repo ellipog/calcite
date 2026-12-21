@@ -44,6 +44,7 @@ Onde o Calcite é diferente:
 - **`locate`** encontra a estrutura, o bioma ou o ponto de interesse mais próximo em qualquer lugar, e na dimensão que o tiver, enquanto o do vanilla para no primeiro que encontra ([locate structure](../../rig/differences/locate-nearest.md), [locate biome](../../rig/differences/locate-biome-nearest.md), [locate poi](../../rig/differences/locate-poi-anywhere.md)). Uma busca longa responde quando termina, sem segurar o tick.
 - **`jfr`** falha como em uma JVM sem o Flight Recorder, já que o Calcite não é uma JVM ([jfr](../../rig/differences/no-flight-recorder.md)). `perf` e `debug` gravam o que o Calcite consegue.
 - **`test`** roda testes de função. Os testes baseados em blocos falham como testes que o Calcite ainda não roda (CAL-376).
+- **`version`** termina com uma linha sobre a build do Calcite: a versão publicada ou que é uma build de desenvolvimento, o commit e a plataforma.
 
 Os comandos próprios do Calcite vêm depois dos do vanilla:
 
@@ -51,9 +52,9 @@ Os comandos próprios do Calcite vêm depois dos do vanilla:
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Atalhos para `gamemode creative`, `survival`, `adventure` e `spectator` |
 | `pregen ...` | Gera uma área com antecedência ([Pré-geração de chunks](../pregen.md)) |
-| `calcite flyspeed [<speed>]` | A velocidade de voo de um jogador, como múltiplo da do vanilla, até 1,000, para testes. Enquanto ele voa, a distância que um movimento pode percorrer antes de ser considerado rápido demais cresce junto, então um voo rápido não é puxado de volta |
-| `calcite dimension <dimension> [<player>]` | Leva um jogador para outra dimensão, para testes |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
+| `flyspeed [<speed>]` | A velocidade de voo de um jogador, como múltiplo da do vanilla, até 1,000, para testes. Enquanto ele voa, a distância que um movimento pode percorrer antes de ser considerado rápido demais cresce junto, então um voo rápido não é puxado de volta |
+| `dimension <dimension> [<player>]` | Leva um jogador para outra dimensão, para testes |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
 
 ## Logs {#logs}
 

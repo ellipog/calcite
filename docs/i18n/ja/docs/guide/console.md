@@ -44,6 +44,7 @@ Calcite スタイルでは、サーバーの準備完了時にバニラの `Star
 - **`locate`**：バニラが最初に見つけた地点で探索を終えるのに対し、Calcite は該当するディメンション全体から最も近い構造物・バイオーム・POI を探します（[locate structure](../../rig/differences/locate-nearest.md)、[locate biome](../../rig/differences/locate-biome-nearest.md)、[locate poi](../../rig/differences/locate-poi-anywhere.md)）。時間のかかる探索でもティックを止めず、完了後に結果を返します。
 - **`jfr`**：Calcite は JVM ではないため、Flight Recorder のない JVM と同様に失敗します（[jfr](../../rig/differences/no-flight-recorder.md)）。Calcite が計測できる情報は `perf` と `debug` で記録できます。
 - **`test`**：ファンクションテストを実行します。ブロックベースのテストは未実装のため失敗します（CAL-376）。
+- **`version`**：最後に Calcite のビルドの行が加わります。リリース（または開発ビルドであること）、コミット、プラットフォームを示します。
 
 Calcite 独自のコマンドは以下のとおりです。
 
@@ -51,9 +52,9 @@ Calcite 独自のコマンドは以下のとおりです。
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | `gamemode creative`、`survival`、`adventure`、`spectator` の短縮形 |
 | `pregen ...` | 指定範囲のチャンクを事前に生成します（[チャンクの事前生成](../pregen.md)） |
-| `calcite flyspeed [<speed>]` | テスト用にプレイヤーの飛行速度をバニラの倍率で指定します（最大 1,000）。飛行中は移動速度上限も合わせて引き上げられるため、高速飛行時に引き戻されません |
-| `calcite dimension <dimension> [<player>]` | テスト用にプレイヤーを別のディメンションへ移動します |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Calcite のコマンドやゲーム内メッセージの言語を確認・変更します（コンソールから実行するとコンソール UI と Calcite サーバーログの言語も切り替わります） |
+| `flyspeed [<speed>]` | テスト用にプレイヤーの飛行速度をバニラの倍率で指定します（最大 1,000）。飛行中は移動速度上限も合わせて引き上げられるため、高速飛行時に引き戻されません |
+| `dimension <dimension> [<player>]` | テスト用にプレイヤーを別のディメンションへ移動します |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Calcite のコマンドやゲーム内メッセージの言語を確認・変更します（コンソールから実行するとコンソール UI と Calcite サーバーログの言語も切り替わります） |
 
 ## ログ {#logs}
 

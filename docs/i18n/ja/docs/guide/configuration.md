@@ -109,7 +109,7 @@ Calcite 独自のコマンド、ゲーム内通知（再起動・クラッシュ
 - ゲーム内の各プレイヤーには、自身の Minecraft クライアント言語に合わせて Calcite のメッセージが表示されます（未対応の言語は英語にフォールバックします）。
 - 対話端末ではシステムロケール（`LC_ALL`、`LC_MESSAGES`、`LANG`）を自動検出し、パイプ・ホスティングパネル・`logs/latest.log` はバニラ互換形式を維持します。
 - `language=ja`、`zh`、`es`、`pt`、`nb`、`sv`、`en`（`ja-JP`、`pt-BR`、`nb-NO`、`sv-SE` などの標準タグも可）を指定すると、サーバー言語を明示的に固定できます。
-- OP とコンソールは `/calcite language [auto|en|zh|ja|es|pt|nb|sv]` で稼働中に言語を確認・変更できます。
+- OP とコンソールは `/language [auto|en|zh|ja|es|pt|nb|sv]` で稼働中に言語を確認・変更できます。
 - `calcite.properties` で再起動やクラッシュのメッセージを独自に編集している場合は、翻訳で上書きせずその文言をそのまま使用します。
 
 ## ハートビート {#heartbeat}

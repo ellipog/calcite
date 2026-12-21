@@ -64,7 +64,7 @@ El plugin solicita la capacidad `commands` en `plugin.toml`, que se concede al s
 
 La función no devuelve nada o devuelve un `Text`, que el remitente ve como respuesta. Falla con un `Text`, que el remitente ve en rojo. Una llamada al host fallida dentro de ella, propagada con `try`, aparece como "the server refused it" con el nombre del estado.
 
-Cada comando está disponible como `/<plugin>:<name>`, y como `/<name>` salvo que vanilla tenga ese nombre o lo haya tomado un plugin anterior en el orden de IDs de plugin.
+Cada comando está disponible como `/<plugin>:<name>`, y como `/<name>` salvo que vanilla o Calcite tengan ese nombre o lo haya tomado un plugin anterior en el orden de IDs de plugin.
 
 ## Argumentos {#arguments}
 

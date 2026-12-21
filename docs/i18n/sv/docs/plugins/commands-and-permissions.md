@@ -64,7 +64,7 @@ Pluginen begär behörigheten `commands` i `plugin.toml`, som beviljas på begä
 
 Funktionen returnerar ingenting eller en `Text`, som avsändaren ser som svaret. Den misslyckas med en `Text`, som avsändaren ser i rött. Ett misslyckat värdanrop inuti den, vidareskickat med `try`, visas som "the server refused it" med statusens namn.
 
-Varje kommando nås som `/<plugin>:<name>`, och som `/<name>` om inte vanilla har det namnet eller en plugin tidigare i plugin-id-ordning tog det.
+Varje kommando nås som `/<plugin>:<name>`, och som `/<name>` om inte vanilla eller Calcite har det namnet eller en plugin tidigare i plugin-id-ordning tog det.
 
 ## Argument {#arguments}
 

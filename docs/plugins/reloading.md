@@ -1,11 +1,11 @@
 ---
 title: Reloading
-description: Putting a plugin's new version in place on a running server with /calcite plugin reload, what it keeps, and when the server refuses.
+description: Putting a plugin's new version in place on a running server with /plugin reload, what it keeps, and when the server refuses.
 ---
 
 # Reloading
 
-`/calcite plugin reload <id>` puts the new version of a running plugin, as its file in `plugins/` is now, in place of the version running, with players online. `/calcite plugin reload <id> --cascade` reloads the plugins that depend on it after it, as [services](#services) describes. `/calcite plugin reload all` does it for every running plugin, in load order. Server owners (permission level 4) and the console can run it.
+`/plugin reload <id>` puts the new version of a running plugin, as its file in `plugins/` is now, in place of the version running, with players online. `/plugin reload <id> --cascade` reloads the plugins that depend on it after it, as [services](#services) describes. `/plugin reload all` does it for every running plugin, in load order. Server owners (permission level 4) and the console can run it.
 
 ## What happens
 
@@ -49,7 +49,7 @@ A plugin that exports [services](services.md) reloads with its callers running. 
 
 A new version that doesn't export a service again, or exports it at a version a caller's requirement doesn't take, breaks that caller: its handle would go stale, and its calls would get `stale_handle`. The reload is refused, and the refusal names the caller and the service, unless the caller is reloaded after it in the same reload, so its new version looks the service up again in `on_load`. A caller whose new version will be refused for a reason of its own, such as changed capabilities, doesn't count.
 
-`--cascade` reloads, after the plugin, each running plugin that depends on it in `[dependencies]` or looked up one of its services, then the plugins that depend on those, all of them in load order. Each is put in place in turn, as a reload of its own. A dependent reloaded this way is checked against its new version's `[dependencies]`, so a plugin and the plugins that need it can move to a new major version together. A dependent whose new version fails to load runs on as it was, and its calls to a service the new version broke get `stale_handle`. `/calcite plugin reload all` reloads every plugin anyway, so a caller later in the load order doesn't stop it.
+`--cascade` reloads, after the plugin, each running plugin that depends on it in `[dependencies]` or looked up one of its services, then the plugins that depend on those, all of them in load order. Each is put in place in turn, as a reload of its own. A dependent reloaded this way is checked against its new version's `[dependencies]`, so a plugin and the plugins that need it can move to a new major version together. A dependent whose new version fails to load runs on as it was, and its calls to a service the new version broke get `stale_handle`. `/plugin reload all` reloads every plugin anyway, so a caller later in the load order doesn't stop it.
 
 If a caller's reload fails after looking up a service, the host restores the caller's old version requirements. Those requirements still apply to later reloads of the provider.
 

@@ -85,7 +85,7 @@ A call faults when:
 
 All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin's instance refuses every later call, which faults, until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual.
 
-After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/calcite plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
+After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
 
 ## Quarantine
 

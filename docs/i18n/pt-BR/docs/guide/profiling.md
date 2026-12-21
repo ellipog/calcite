@@ -7,6 +7,15 @@ description: Profiling de um servidor Calcite com perf no Linux.
 
 As builds nightly para Linux mantêm o frame pointer de cada função, então o `perf record -g` acompanha a pilha de chamadas inteira de cada amostra, e, como não são stripped, o perf consegue dar nome a cada função. Os frame pointers não custam tempo mensurável: seis replays da mesma sessão gravada levaram de 8.7 a 10.4 segundos com eles e de 9.2 a 10.6 segundos sem eles.
 
+## Comandos ao vivo {#live-commands}
+
+| Comando | Nível | O que mostra |
+| --- | --- | --- |
+| `/tps` | 2 (gamemaster) | TPS recente (5 s, 10 s, 1 min, 5 min e 15 min), mediana, p95 e máximo do MSPT em 10 s, CPU e RAM do processo e, se houver plugins carregados, o tempo deles por tick |
+| `/mspt` | 2 (gamemaster) | Duração dos ticks (média, p50, p95, p99 e máximo) em 10 s, 1 min e 5 min, as fases que mais tomam tempo, a parte do tick usada pelos plugins, os três plugins mais lentos e a parte do anti-xray quando ele está ligado |
+| `/health` | 2 (gamemaster) | Estado completo: TPS, MSPT, CPU, RAM, chunks carregados e em tick, entidades, entidades de bloco, filas de trabalho, picos de lag recentes, e os plugins carregados e desativados, o tempo deles por tick, as falhas e o heap; com o anti-xray ligado, também as camadas, o tempo por tick dentro e fora da thread do servidor e a memória dele |
+| `/profile ...` | 3 (admin) | Profiler embutido para uma análise mais profunda, e visualização dos picos de lag |
+
 ## A thread do servidor {#the-server-thread}
 
 Os ticks rodam na primeira thread do processo, cujo id é o do processo. O comando abaixo amostra essa thread 499 vezes por segundo durante 15 segundos:

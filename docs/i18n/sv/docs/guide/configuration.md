@@ -109,7 +109,7 @@ Som standard är `language=auto` i `calcite.properties`:
 - Varje spelare i spelet ser Calcites meddelanden på sin Minecraft-klients språk, och på engelska om Calcite inte har det språket ännu.
 - Interaktiva terminaler känner av systemets språk (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hostingpaneler och `logs/latest.log` förblir kompatibla med vanilla.
 - `language=zh`, `ja`, `es`, `pt`, `nb`, `sv` eller `en` (eller taggar som `zh-CN`, `pt-BR`, `nb-NO` och `sv-SE`) anger serverns språk uttryckligen.
-- Operatörer och konsolen kan byta språk direkt med `/calcite language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Operatörer och konsolen kan byta språk direkt med `/language [auto|en|zh|ja|es|pt|nb|sv]`.
 - Ett eget meddelande för omstart eller krasch som ändrats i `calcite.properties` behålls ordagrant i stället för att översättas.
 
 ## Heartbeat {#heartbeat}

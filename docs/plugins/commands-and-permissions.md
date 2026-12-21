@@ -64,7 +64,7 @@ The plugin requests the `commands` capability in `plugin.toml`, which is granted
 
 The function returns nothing or a `Text`, which the sender sees as the reply. It fails with a `Text`, which the sender sees in red. A failed host call inside it, passed on with `try`, shows as "the server refused it" with the status's name.
 
-Each command is reachable as `/<plugin>:<name>`, and as `/<name>` unless vanilla has that name or a plugin earlier in plugin ID order took it.
+Each command is reachable as `/<plugin>:<name>`, and as `/<name>` unless vanilla or Calcite has that name or a plugin earlier in plugin ID order took it.
 
 ## Arguments
 

@@ -44,6 +44,7 @@ Där Calcite skiljer sig:
 - **`locate`** hittar närmaste struktur, biom eller intressepunkt var som helst, och i den dimension där den finns, medan vanillas stannar vid den första den hittar ([locate structure](../../../../../rig/differences/locate-nearest.md), [locate biome](../../../../../rig/differences/locate-biome-nearest.md), [locate poi](../../../../../rig/differences/locate-poi-anywhere.md)). En lång sökning svarar när den är klar utan att hålla upp ticken.
 - **`jfr`** misslyckas som på en JVM utan Flight Recorder, eftersom Calcite inte är en JVM ([jfr](../../../../../rig/differences/no-flight-recorder.md)). `perf` och `debug` spelar in det Calcite kan.
 - **`test`** kör funktionstester. Blockbaserade tester misslyckas som tester som Calcite inte kör ännu (CAL-376).
+- **`version`** avslutas med en rad om Calcite: vilken utgåva det är eller att det är en utvecklarversion, dess commit och plattformen.
 
 Calcites egna kommandon kommer efter vanillas:
 
@@ -52,12 +53,12 @@ Calcites egna kommandon kommer efter vanillas:
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Kort för `gamemode creative`, `survival`, `adventure` och `spectator` |
 | `tps` | Aktuell TPS (5 s, 10 s, 1 min, 5 min, 15 min), MSPT för 10 s, CPU och RAM |
 | `mspt` | Percentiler för ticktid (snitt, p50, p95, p99, max) över 10 s, 1 min och 5 min, plus de tyngsta tickfaserna |
-| `health` (eller `calcite health`) | Ögonblicksbild av serverns hälsa: TPS, MSPT, CPU, RAM, antal per dimension, arbetarköer och toppar |
-| `profile ...` (eller `calcite profile ...`) | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profilering](profiling.md)) |
+| `health` | Ögonblicksbild av serverns hälsa: TPS, MSPT, CPU, RAM, antal per dimension, arbetarköer och toppar |
+| `profile ...` | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profilering](profiling.md)) |
 | `pregen ...` | Genererar ett område i förväg ([Förgenerera chunkar](../pregen.md)) |
-| `calcite flyspeed [<speed>]` | En spelares flyghastighet som en multipel av vanillas, upp till 1 000, för tester. Medan spelaren flyger växer hur långt en förflyttning får gå innan den är för snabb, så att en snabb flygtur inte skickas tillbaka |
-| `calcite dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
+| `flyspeed [<speed>]` | En spelares flyghastighet som en multipel av vanillas, upp till 1 000, för tester. Medan spelaren flyger växer hur långt en förflyttning får gå innan den är för snabb, så att en snabb flygtur inte skickas tillbaka |
+| `dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
 
 ## Loggar {#logs}
 

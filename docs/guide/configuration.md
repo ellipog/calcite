@@ -109,7 +109,7 @@ By default `language=auto` in `calcite.properties`:
 - Each player in game sees Calcite messages in their Minecraft client's language, falling back to English if Calcite doesn't have it yet.
 - Interactive terminals detect the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hosting panels, and `logs/latest.log` stay vanilla-compatible.
 - Setting `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, or `en` (or tags like `zh-CN`, `pt-BR`, `nb-NO` and `sv-SE`) sets the server language explicitly.
-- Operators and the console can switch language live with `/calcite language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Operators and the console can switch language live with `/language [auto|en|zh|ja|es|pt|nb|sv]`.
 - Any custom restart or crash message edited in `calcite.properties` is kept verbatim instead of being localized.
 
 ## Heartbeat

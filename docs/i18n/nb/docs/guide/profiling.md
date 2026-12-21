@@ -14,7 +14,7 @@ Calcite har en innebygd profiler, en opptaker for lag spikes som alltid står p�
 | `/tps` | 2 (gamemaster) | Glidende TPS (5 s, 10 s, 1 min, 5 min og 15 min), median, p95 og maks for MSPT over 10 s, CPU- og minnebruk for prosessen og tidsbruk per tick for eventuelle plugins |
 | `/mspt` | 2 (gamemaster) | Tick-tid (snitt, p50, p95, p99 og maks) over 10 s, 1 min og 5 min, de tyngste fasene, hvor mye av ticken pluginene bruker, de tre tregeste pluginene og andelen som går til anti-xray hvis det er på |
 | `/health` | 2 (gamemaster) | Full status med TPS, MSPT, CPU, RAM, innlastede og aktive chunker, entiteter, blokkentiteter, arbeidskøer, nylige topper, innlastede og deaktiverte plugins, tid per tick, feil og heap. Når anti-xray er på, ser du også aktive lag, tidsbruk per tick på og utenfor tick-tråden og minnebruk |
-| `/profile ...` | 3 (admin) | Innebygd profiler for dypere analyse, og visning av lag spikes (finnes også som `/calcite profile ...`) |
+| `/profile ...` | 3 (admin) | Innebygd profiler for dypere analyse, og visning av lag spikes |
 
 ## Innebygd profiler {#built-in-profiler}
 

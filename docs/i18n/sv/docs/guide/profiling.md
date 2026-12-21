@@ -14,7 +14,7 @@ Calcite har en inbyggd profilerare, en inspelare av lagspikar som alltid är ig�
 | `/tps` | 2 (gamemaster) | Löpande TPS (5 s, 10 s, 1 min, 5 min, 15 min), median, p95 och max för MSPT under 10 s, processens CPU och RAM, plus pluginernas tid per tick när några är inlästa |
 | `/mspt` | 2 (gamemaster) | Percentiler för tickens längd (snitt, p50, p95, p99, max) över 10 s, 1 min och 5 min, plus de tyngsta tickfaserna, pluginernas andel av ticken, de tre långsammaste pluginerna och anti-xrays andel av ticken när den är på |
 | `/health` | 2 (gamemaster) | Fullständig ögonblicksbild av hälsan: TPS, MSPT, CPU, RAM, inlästa och tickande chunkar, entiteter, blockentiteter, arbetarköer, senaste toppar, inlästa och inaktiverade pluginer, deras tid per tick, fel och heap, och, när anti-xray är på, dess lager, dess tid per tick på och utanför ticktråden, och dess minne |
-| `/profile ...` | 3 (admin) | Inbyggd djupprofilerare och granskare av toppar (finns också under `/calcite profile ...`) |
+| `/profile ...` | 3 (admin) | Inbyggd djupprofilerare och granskare av toppar |
 
 ## Inbyggd profilerare {#built-in-profiler}
 

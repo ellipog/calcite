@@ -44,6 +44,7 @@ Calcite 与原版存在差异的命令：
 - **`locate`**：在拥有目标的维度内全局查找距离最近的结构、生物群系或兴趣点（POI），而原版会在找到第一个结果时即停止（见 [locate structure](../../rig/differences/locate-nearest.md)、[locate biome](../../rig/differences/locate-biome-nearest.md)、[locate poi](../../rig/differences/locate-poi-anywhere.md)）。耗时较长的搜索会在完成后返回结果，不会卡住游戏刻。
 - **`jfr`**：由于 Calcite 不运行在 JVM 上，表现与未启用 Flight Recorder 的 JVM 一致，执行会报错（见 [jfr](../../rig/differences/no-flight-recorder.md)）。`perf` 与 `debug` 会记录 Calcite 自身支持的数据。
 - **`test`**：支持运行函数测试；基于方块的测试目前尚不支持，会按未实现的测试类型返回失败（见 CAL-376）。
+- **`version`**：最后多一行 Calcite 的构建信息：发布版本或标明为开发构建、提交和平台。
 
 Calcite 额外提供的专用命令如下：
 
@@ -51,9 +52,9 @@ Calcite 额外提供的专用命令如下：
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | `gamemode creative`、`survival`、`adventure`、`spectator` 的简写 |
 | `pregen ...` | 提前预生成指定区域的区块（见[预生成区块](../pregen.md)） |
-| `calcite flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
-| `calcite dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
+| `flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
+| `dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
 
 ## 日志 {#logs}
 

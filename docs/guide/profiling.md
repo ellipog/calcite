@@ -14,7 +14,7 @@ Calcite ships with a built-in profiler, an always-on lag spike recorder, live pe
 | `/tps` | 2 (gamemaster) | Rolling TPS (5s, 10s, 1m, 5m, 15m), 10s MSPT median/p95/max, process CPU, and RAM, plus plugins' time per tick when any are loaded |
 | `/mspt` | 2 (gamemaster) | Tick duration percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases, plugins' share of the tick, the three slowest plugins, and anti-xray's share of the tick when it's on |
 | `/health` | 2 (gamemaster) | Full health snapshot: TPS, MSPT, CPU, RAM, loaded and ticking chunks, entities, block entities, worker queues, recent spikes, plugins loaded, disabled, their time per tick, faults, and heap, and, when anti-xray is on, its layers, its time per tick on and off the tick thread, and its memory |
-| `/profile ...` | 3 (admin) | Built-in deep profiler and spike inspector (also under `/calcite profile ...`) |
+| `/profile ...` | 3 (admin) | Built-in deep profiler and spike inspector |
 
 ## Built-in profiler
 
