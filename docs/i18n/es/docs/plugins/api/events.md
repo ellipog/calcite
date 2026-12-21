@@ -229,6 +229,7 @@ Un jugador rompió un bloque. Cancelar lo restaura. No se puede cancelar la rotu
 | `state` | `u32` | no | Su ID de estado de bloque en tiempo de ejecución. |
 | `drops` | `list:item` | sí | Los objetos que suelta. |
 | `xp` | `i32` | sí | La experiencia que suelta. |
+| `input_flags` | `i32` | no | Últimos controles de movimiento del cliente en el tick de ejecución de la rotura (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero. No indican teclas físicas ni prueban el movimiento. Opcional. |
 
 ## block_place
 
@@ -867,6 +868,7 @@ Un jugador está a punto de minar un bloque. Cancelar evita la rotura antes de q
 | `op` | `i64` | no | El número de operación en esta sesión del servidor. |
 | `origin` | `i64` | no | El número de operación de la rotura directa. Coincide con `op` si la rotura es directa. |
 | `secondary` | `bool` | no | Indica si un plugin solicitó esta rotura. |
+| `input_flags` | `i32` | no | Últimos controles de movimiento del cliente en el tick de ejecución de la rotura (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero. No indican teclas físicas ni prueban el movimiento. Opcional. |
 
 ## player_mined
 
@@ -887,6 +889,7 @@ Un jugador en supervivencia extrajo un bloque. Solo una rotura directa puede ini
 | `secondary` | `bool` | no | Indica si un plugin solicitó esta rotura. |
 | `xp` | `i32` | no | Experiencia directa que sigue en la cola tras los cambios en las recompensas. Vale cero si no está disponible. |
 | `instant_xp` | `bool` | sí | Usa true para solicitar la recogida inmediata de esta recompensa. Por defecto vale false. El servidor repara el equipo apto y entrega el resto al jugador. |
+| `input_flags` | `i32` | no | Últimos controles de movimiento del cliente en el tick de ejecución de la rotura (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero. No indican teclas físicas ni prueban el movimiento. Opcional. |
 
 ## player_break_result
 
@@ -1065,3 +1068,16 @@ Se ha quitado un efecto de la lista activa de un jugador conectado. El aviso se 
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto eliminado. |
 | `active_again` | `bool` | no | Indica si el mismo tipo de efecto vuelve a estar activo al enviar el aviso. |
+
+## player_item_wear
+
+Pérdida neta de durabilidad tras aplicar encantamientos y reparaciones del mismo tick como Reparación, agrupada por jugador en el siguiente tick con una entrada por ranura desgastada.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 71 | 1.6 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `changes` | `nbt` | no | Lista de compuestos con slot (índice del menú del jugador 0-45, o 46 para el cursor del menú abierto), item (pila antes del primer cambio de durabilidad de ese objeto en el tick), max y left (durabilidad restante, 0 si se rompió). |
