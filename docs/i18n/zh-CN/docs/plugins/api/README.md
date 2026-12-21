@@ -7,7 +7,7 @@ description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.t
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.7，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.8，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -190,7 +190,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
-| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
+| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit`, `worldgen_generator` |
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |

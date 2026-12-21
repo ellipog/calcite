@@ -94,9 +94,9 @@ import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
-import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, StageInfo, WORLDGEN_STAGE_BIOMES, status_name, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
-import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
+import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_SPAWN, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
@@ -888,6 +888,9 @@ struct TerrainChain {
     initial_mobs: List<TerrainChoice>
     accounts: List<TerrainChoice>
     scratch: TerrainScratch
+    // Each stage a whole generator owns here, and its claim, which may be one that can't run
+    // (CAL-2663).
+    owners: List<(u32, u64)>
 }
 
 struct StageChain {
@@ -896,6 +899,8 @@ struct StageChain {
     index: usize
     vanilla: List<u8>
     base: Chunk? = none
+    // The claim of the generator that owns the stage, which has no vanilla to continue to, or 0.
+    owner: u64 = 0
 }
 
 struct StageFrame {
@@ -937,6 +942,8 @@ struct StagePlan {
     base: Chunk? = none
     registries: TerrainRegistries?
     density: DensitySource?
+    // The claim of the generator that owns the stage, or 0.
+    owner: u64 = 0
 }
 
 impl WorldgenContinuation for StageChain {
@@ -951,6 +958,7 @@ impl WorldgenContinuation for StageChain {
                 return STATUS_OK
             }
         }
+        if self.owner != 0 { return STATUS_UNSUPPORTED }
         chunk = self.base.copy()
         out = self.vanilla.copy()
         self.remember_continuation(true, self.vanilla)
@@ -997,8 +1005,10 @@ impl StageChain {
             let fuel = unsafe { cx_fuel_left() }
             if fuel >= 0 { unsafe { cx_fuel_set(-1) } }
             match worker.lifecycle(PROVIDER_WORLDGEN_OP_INIT, none, store, init_id) {
-                ok((out, logs)) => {
+                ok((got, logs)) => {
+                    var out = got
                     if out.fault == none and out.code() >= 0 { worker.cache = some(Shared(out.output.copy())) }
+                    self.fault_owner(choice, mut worker, mut out, "worldgen.init")
                     init = some((out, logs, worker.guard.take_report()))
                 },
                 err(_) => {},
@@ -1009,7 +1019,11 @@ impl StageChain {
         let (status, out, logs): (i32, Outcome?, List<LogLine>) = if not ready {
             (STATUS_SERVICE_FAILED, none, List<LogLine>())
         } else { match worker.run_ready(x, z, states, mut chunk, serial, mut store, self.init_clock) {
-            ok((outcome, lines)) => (if outcome.fault != none { STATUS_SERVICE_FAILED } else { outcome.code() }, some(outcome), lines),
+            ok((got, lines)) => {
+                var outcome = got
+                self.fault_owner(choice, mut worker, mut outcome, "worldgen.stage")
+                (if outcome.fault != none { STATUS_SERVICE_FAILED } else { outcome.code() }, some(outcome), lines)
+            },
             err(code) => (code, none, List<LogLine>()),
         } }
         var returned = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
@@ -1027,10 +1041,21 @@ impl StageChain {
         if not ready { return next.run() }
         return some(StageAnswer { status: status, output: StartOutput { id: id, bytes: bytes }, chunk: chunk, vanilla: vanilla })
     }
+
+    // A failed status from the generator that owns the stage counts as a fault: its chunks are
+    // asked for again till it makes them or is disabled (CAL-2663).
+    fn fault_owner(self, choice: TerrainChoice, worker: mut TerrainWorker, out: mut Outcome, handler: str) {
+        if self.owner == 0 or choice.slot.value.claim.raw != self.owner or out.fault != none { return }
+        let code = out.status else return
+        if code >= 0 { return }
+        out.fault = some(worker.guard.bad_answer(String(handler), "returned {code} ({status_name(code)})"))
+    }
 }
 
 impl StagePlan {
     fn run(self) -> StageAnswer? {
+        // Wraps have nothing to run around where the generator that owns the stage is gone.
+        if self.owner != 0 and not self.choices.any(|c| c.slot.value.claim.raw == self.owner and not c.pool.account.disabled()) { return none }
         var frame = Box(StageFrame { calls: [], x: self.x, z: self.z, states: self.states.copy(), chunk: self.chunk.copy() })
         // Acquire in loader order, independently of wrapper priority.
         var choices = self.choices.copy()
@@ -1094,7 +1119,7 @@ impl StagePlan {
         let addr = unsafe { u64(frame.into_ptr().addr()) }
         var clock: [u64; 5] = [0; 5]
         let init_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
-        let chain = StageChain { at: addr, init_clock: init_clock, index: 0, vanilla: self.vanilla.copy(), base: self.base.copy() }
+        let chain = StageChain { at: addr, init_clock: init_clock, index: 0, vanilla: self.vanilla.copy(), base: self.base.copy(), owner: self.owner }
         let answer = chain.run()
         let cell: [u64; 1] = [addr]
         var finished = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
@@ -1144,7 +1169,11 @@ impl TerrainProvider for TerrainChain {
     // Whether failed terrain can be tried again now: once a heap slot is free where a live stage
     // takes one, and at once where none does, as a WASM stage whose module doesn't register
     // never takes one (CAL-2565).
+    //
+    // Never while a generator that owns a stage can't run, which holds the dimension's new chunks
+    // back (CAL-2663).
     fn capacity(self) -> bool {
+        if not self.owners_run() { return false }
         return TerrainScratch.capacity() or not self.accounts.any(|c| not c.pool.account.disabled() and c.slot.value.takes_slot())
     }
 
@@ -1170,7 +1199,10 @@ impl TerrainProvider for TerrainChain {
         return false
     }
 
+    fn owns_stage(self, stage: u32) -> bool { return self.owner(stage) != 0 }
+
     fn claims_starts(self) -> bool {
+        if self.owns_stage(WORLDGEN_STAGE_STRUCTURE_STARTS) { return true }
         for choice in self.starts {
             if not choice.pool.account.disabled() { return true }
         }
@@ -1178,8 +1210,16 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartOutput? {
-        let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return none
+        let owner = self.owner(WORLDGEN_STAGE_STRUCTURE_STARTS)
+        let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy(), density: density.copy(), owner: owner }
+        let made = chain.run()
+        if owner != 0 {
+            let answer = made else return some(StartOutput { id: "", bytes: [], unavailable: true })
+            // One that gives nothing starts no structures, as `vanilla` has none here.
+            let bytes = if answer.output.bytes.is_empty() { vanilla.copy() } else { answer.output.bytes.copy() }
+            return some(StartOutput { id: answer.output.id.copy(), bytes: bytes, unavailable: answer.status < 0 })
+        }
+        let answer = made else return none
         if answer.status >= 0 and answer.output.bytes == vanilla { return none }
         if answer.status < 0 {
             if answer.vanilla { return none }
@@ -1189,20 +1229,22 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn claims_biomes(self) -> bool {
-        return self.biomes.any(|choice| not choice.pool.account.disabled())
+        return self.owns_stage(WORLDGEN_STAGE_BIOMES) or self.biomes.any(|choice| not choice.pool.account.disabled())
     }
 
     fn claims_chunk_stage(self, stage: u32) -> bool {
-        return self.chunk_stage(stage).any(|c| not c.pool.account.disabled())
+        return self.owns_stage(stage) or self.chunk_stage(stage).any(|c| not c.pool.account.disabled())
     }
 
     fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
         vanilla = true
+        let owner = self.owner(stage)
+        let unmade = if owner != 0 { TerrainResult.Unavailable } else { TerrainResult.Vanilla }
         let choices = self.chunk_stage(stage)
-        if choices.is_empty() { return TerrainResult.Vanilla }
-        let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return TerrainResult.Vanilla
-        if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
+        if choices.is_empty() { return unmade }
+        let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy(), owner: owner }
+        let answer = chain.run() else return unmade
+        if answer.status < 0 and (answer.vanilla or owner != 0) { return unmade }
         let next = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
         if answer.vanilla and next.same_as(chunk) and next.terrain_edits == none { return TerrainResult.Vanilla }
         vanilla = answer.vanilla
@@ -1211,9 +1253,11 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
-        let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return TerrainResult.Vanilla
-        if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
+        let owner = self.owner(WORLDGEN_STAGE_BIOMES)
+        let unmade = if owner != 0 { TerrainResult.Unavailable } else { TerrainResult.Vanilla }
+        let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy(), owner: owner }
+        let answer = chain.run() else return unmade
+        if answer.status < 0 and (answer.vanilla or owner != 0) { return unmade }
         chunk = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
         return TerrainResult.Replaced(answer.output.id.copy())
     }
@@ -1262,6 +1306,27 @@ impl TerrainChain {
 }
 
 impl TerrainChain {
+    // The claim of the generator that owns `stage`, or 0 (CAL-2663).
+    fn owner(self, stage: u32) -> u64 {
+        for (owned, claim) in self.owners {
+            if owned == stage { return claim }
+        }
+        return 0
+    }
+
+    // Whether each generator that owns a stage can still be called for it.
+    fn owners_run(self) -> bool {
+        for (stage, claim) in self.owners {
+            let choices = match stage {
+                WORLDGEN_STAGE_STRUCTURE_STARTS => self.starts.copy(),
+                WORLDGEN_STAGE_BIOMES => self.biomes.copy(),
+                _ => self.chunk_stage(stage),
+            }
+            if not choices.any(|c| c.slot.value.claim.raw == claim and not c.pool.account.disabled()) { return false }
+        }
+        return true
+    }
+
     fn chunk_stage(self, stage: u32) -> List<TerrainChoice> {
         return match stage {
             WORLDGEN_STAGE_TERRAIN => self.terrain.copy(),
@@ -3454,6 +3519,9 @@ pub struct PluginHost {
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
     stage_claims: List<(usize, String, StageClaim)> = []
+    // Those of whole generators disabled since their load, which still own their stages
+    // (CAL-2663).
+    held_claims: List<(usize, String, StageClaim)> = []
     pub mob_ai_conflicts: List<Notice> = []
     // Which plugin runs each claimed mob type's AI, and how many claims it last chose among.
     mob_policy: Selection = Selection()
@@ -5012,7 +5080,12 @@ impl PluginHost {
     pub fn worldgen_position(mut self, world: u64, stage: u32, seed: i64, args: List<u8>) -> Outcome? {
         if self.settings.replays { return none }
         let op = if stage == WORLDGEN_LOCATE { PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE } else { PROVIDER_WORLDGEN_OP_SPAWN_POSITION }
-        let claim = self.worldgen_provider(StageInfo { world: world, stage: stage }) else return none
+        let claim = self.worldgen_provider(StageInfo { world: world, stage: stage }) else {
+            // Vanilla's structures aren't there where a generator that was disabled made the
+            // world, so none is found (CAL-2663).
+            if stage != WORLDGEN_LOCATE or not self.held_owner(world, stage) { return none }
+            return some(Outcome { status: some(STATUS_OK), fault: none, micros: 0 })
+        }
         let i = usize(claim.index())
         if not self.calls_run(i) { return none }
         var input = List<u8>()
@@ -5046,9 +5119,52 @@ impl PluginHost {
                 accounts.push(choice.copy())
             }
         }
-        if accounts.is_empty() { return none }
+        let owners = self.stage_owners(world)
+        if accounts.is_empty() and owners.is_empty() { return none }
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
-        return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, features: features, initial_mobs: initial_mobs, accounts: accounts, scratch: self.terrain_scratch!.copy() }))
+        return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, features: features, initial_mobs: initial_mobs, accounts: accounts, scratch: self.terrain_scratch!.copy(), owners: owners }))
+    }
+
+    // Each chunk stage a whole generator owns in the dimension, and its claim. One that was
+    // disabled still owns its stages, so nothing else makes chunks in its place (CAL-2663).
+    fn stage_owners(self, world: usize) -> List<(u32, u64)> {
+        var out = List<(u32, u64)>()
+        if world >= self.dimensions.len() or self.dimensions[world].1.is_empty() { return out }
+        for stage in 0u32..WORLDGEN_SPAWN {
+            if (WORLDGEN_CHUNK_STAGES >> stage) & 1 == 0 { continue }
+            if let claim = self.stage_owner(self.dimensions[world].1, stage) { out.push((stage, claim.raw)) }
+        }
+        return out
+    }
+
+    // The claim of the whole generator that owns `stage` in the dimension `key`, disabled ones
+    // among them.
+    fn stage_owner(self, key: String, stage: u32) -> AbiHandle? {
+        var claims = self.stage_claims.copy()
+        claims.extend(self.held_claims.copy())
+        var able = self.worldgen_enabled()
+        for (i, _, _) in self.held_claims { able.insert(i) }
+        let policy = self.generation_policy.for_stage(stage, claims)
+        let claim = policy.op_replacement(key, 0, able) else return none
+        return if policy.claim_owns(claim) { some(claim) } else { none }
+    }
+
+    // Whether a generator that was disabled since its load owns `stage` in `world`.
+    fn held_owner(self, world: u64, stage: u32) -> bool {
+        if self.held_claims.is_empty() { return false }
+        for (handle, key) in self.dimensions {
+            if handle != world or key.is_empty() { continue }
+            let claim = self.stage_owner(key, stage) else return false
+            return self.held_claims.any(|entry| entry.2.claim.handle.raw == claim.raw)
+        }
+        return false
+    }
+
+    /// A bit for each chunk stage a whole generator owns in the dimension (CAL-2663).
+    pub fn owned_stages(self, world: usize) -> u32 {
+        var owned = 0u32
+        for (stage, _) in self.stage_owners(world) { owned |= 1u32 << stage }
+        return owned
     }
 
     /// Replaying, the IDs of the providers `terrain_hook` selects for the dimension, in order,
@@ -5741,6 +5857,9 @@ impl PluginHost {
         if self.plugins[i].worldgen {
             self.plugins[i].stop_terrain()
             self.generation_policy.remove(i)
+            for entry in self.stage_claims.copy() {
+                if entry.0 == i and entry.2.claim.owns { self.held_claims.push(entry.copy()) }
+            }
             self.stage_claims.retain(|entry| entry.0 != i)
         }
         // Its mob types fall to the next claim, or back to their goals (CAL-1568).
@@ -6549,6 +6668,7 @@ impl PluginHost {
         self.replay_choices.clear()
         self.generation_policy = Selection()
         self.stage_claims.clear()
+        self.held_claims.clear()
         self.worldgen_conflicts.clear()
         self.mob_policy = Selection()
         self.mob_ai_conflicts.clear()

@@ -219,3 +219,25 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 Result: `i64`. The signed 64-bit world seed.
+
+## worldgen_generator
+
+Claims the selected stages for a whole generator. Vanilla is never made for them, so `provider_call_vanilla` returns `unsupported` there. Wraps by other plugins run around the generator's result. If the generator fails or is disabled, new chunks in the dimension wait, and neither vanilla nor another plugin takes its place. The plugin's ID, `version` and `config` identify the generator in every dimension it makes chunks in.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.8 | global, load phase only | `providers` | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | Dimension identifier, or empty or `*` for every dimension. |
+| `priority` | `i32` | Higher wins among replacements. |
+| `stages` | `u32` | The same mask as `worldgen_claim`, with at least one chunk stage. |
+| `version` | `str` | The version of the generator's output, 1 to 64 bytes. Change it only when the same seed and config would make different chunks. |
+| `config` | `bytes` | The generator's settings for this target in any format, up to 65536 bytes. May be empty. |
+
+Result: [`handle:provider`](README.md#handles). The claim.

@@ -68,7 +68,7 @@ import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVID
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.chunk.{Chunk}
-import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
+import plugin.worldgen_selection.{Claim, Generator, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
@@ -2384,6 +2384,9 @@ fn absorb(into: mut Effects, from: Routed) {
 }
 
 const WORLDGEN_STAGE_CLAIMS: u32 = 0x300000
+// What a whole generator's version and settings are held to, in bytes (CAL-2663).
+const MAX_GENERATOR_VERSION: usize = 64
+const MAX_GENERATOR_CONFIG: usize = 65536
 
 // The first generation of `mob_ai` claims' handles, apart from worldgen's from 2 (CAL-1568).
 pub const AUTH_CLAIM: u32 = 0x800000
@@ -2783,6 +2786,29 @@ impl CoreHost {
         let gen = if let b = s.value.bindings { b.generation.copy() } else { none }
         unsafe { _ = s.into_ptr() }
         return gen
+    }
+
+    // Registers a claim on worldgen stages, made in this load: `generator`'s own, else a wrap or
+    // a replacement.
+    fn claim_stages(self, ctx: CtxToken, target: String, priority: i32, stages: u32, wrap: bool, generator: Generator?, out: mut AbiHandle) -> i32 {
+        let key = if target.is_empty() { String("*") } else { target.copy() }
+        if not valid_target(key) or stages == 0 or stages & ~WORLDGEN_TARGETS != 0 { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        let size = if let g = generator { key.len() + g.version.len() + g.config.len() } else { key.len() }
+        if not s.value.reserve(size) { return exhausted(s) }
+        var e = s.value.registration()
+        if e.value.load!.overlaps_worldgen(key, stages) { return leave(s, e, STATUS_CONFLICT) }
+        out = AbiHandle.make(HANDLE_PROVIDER, plugin, WORLDGEN_STAGE_CLAIMS + u32.wrap(e.value.load!.worldgen_stages.len()))
+        if let reg = mut e.value.load {
+            let claim = Claim { handle: out, priority: priority, wrap: wrap, ops: WORLDGEN_STAGE_OPS, owns: generator != none }
+            reg.worldgen_stages.push(StageClaim { target: key, stages: stages, claim: claim, generator: generator.copy() })
+        }
+        return leave(s, e, STATUS_OK)
     }
 
     fn stage_generation_tag(self, tag: own Tag, block: bool) -> i32 {
@@ -5119,24 +5145,18 @@ impl HostV1 for CoreHost {
     }
 
     fn worldgen_claim(mut self, ctx: CtxToken, target: String, mode: u32, priority: i32, stages: u32, out: mut AbiHandle) -> i32 {
-        let key = if target.is_empty() { String("*") } else { target.copy() }
-        if not valid_target(key) or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) or stages == 0 or stages & ~WORLDGEN_TARGETS != 0 or (mode == PROVIDER_MODE_WRAP and stages & ~WORLDGEN_CHUNK_STAGES != 0) {
+        if (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) or (mode == PROVIDER_MODE_WRAP and stages & ~WORLDGEN_CHUNK_STAGES != 0) {
             return STATUS_BAD_ARGUMENT
         }
-        var s = unsafe { state_at(self.state) }
-        if not ctx.in_load() or s.value.bindings == none {
-            unsafe { _ = s.into_ptr() }
-            return STATUS_WRONG_PHASE
+        return self.claim_stages(ctx, target, priority, stages, mode == PROVIDER_MODE_WRAP, none, mut out)
+    }
+
+    // A whole generator's claim, which owns its stages (CAL-2663).
+    fn worldgen_generator(mut self, ctx: CtxToken, target: String, priority: i32, stages: u32, version: String, config: List<u8>, out: mut AbiHandle) -> i32 {
+        if version.is_empty() or version.len() > MAX_GENERATOR_VERSION or config.len() > MAX_GENERATOR_CONFIG or stages & WORLDGEN_CHUNK_STAGES == 0 {
+            return STATUS_BAD_ARGUMENT
         }
-        let plugin = s.value.bindings!.plugin
-        if not s.value.reserve(key.len()) { return exhausted(s) }
-        var e = s.value.registration()
-        if e.value.load!.overlaps_worldgen(key, stages) { return leave(s, e, STATUS_CONFLICT) }
-        out = AbiHandle.make(HANDLE_PROVIDER, plugin, WORLDGEN_STAGE_CLAIMS + u32.wrap(e.value.load!.worldgen_stages.len()))
-        if let reg = mut e.value.load {
-            reg.worldgen_stages.push(StageClaim { target: key, stages: stages, claim: Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP, ops: WORLDGEN_STAGE_OPS } })
-        }
-        return leave(s, e, STATUS_OK)
+        return self.claim_stages(ctx, target, priority, stages, false, some(Generator { version: version.copy(), config: config.copy() }), mut out)
     }
 
     // Limits one of this plugin's claims, made in this load, to the ops `ops`, of those its

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 7u
-#define CALCITE_V1_ABI_VERSION 0x10007u
-#define CALCITE_V1_FN_COUNT 248u
+#define CALCITE_V1_ABI_MINOR 8u
+#define CALCITE_V1_ABI_VERSION 0x10008u
+#define CALCITE_V1_FN_COUNT 249u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1413,6 +1413,7 @@ typedef struct CalciteHostV1 {
     int32_t (*break_batch_result)(void* host, uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+    int32_t (*worldgen_generator)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2482,6 +2483,13 @@ CALCITE_V1_IMPORT("player_item_lore") int32_t calcite_v1_player_item_lore(uint64
  * changes are discarded. (ID 247)
  */
 CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+/* Claims the selected stages for a whole generator. Vanilla is never made for them, so
+ * `provider_call_vanilla` returns `unsupported` there. Wraps by other plugins run around the
+ * generator's result. If the generator fails or is disabled, new chunks in the dimension wait, and
+ * neither vanilla nor another plugin takes its place. The plugin's ID, `version` and `config`
+ * identify the generator in every dimension it makes chunks in. (ID 248)
+ */
+CALCITE_V1_IMPORT("worldgen_generator") int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

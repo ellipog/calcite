@@ -219,3 +219,25 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 Resultat: `i64`. Verdensseedet som et 64-biters heltall med fortegn.
+
+## worldgen_generator
+
+Reserverer de valgte trinnene for en hel generator. Vanilla genereres aldri i dem, så `provider_call_vanilla` gir `unsupported` der. Innpakninger fra andre plugins kjører rundt resultatet fra generatoren. Hvis generatoren feiler eller deaktiveres, venter nye chunks i dimensjonen, og verken Vanilla eller en annen plugin tar over. Plugin-ID-en, `version` og `config` identifiserer generatoren i hver dimensjon der den lager chunks.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.8 | global, bare i innlastingsfasen | `providers` | `worldgen` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `target` | `str` | Dimensjons-ID, eller tomt eller `*` for alle dimensjoner. |
+| `priority` | `i32` | Høyere prioritet vinner blant erstatninger. |
+| `stages` | `u32` | Samme maske som `worldgen_claim`, med minst ett chunktrinn. |
+| `version` | `str` | Versjonen av generatorens resultat, 1 til 64 byte. Endre den bare når samme seed og innstillinger ville gitt andre chunks. |
+| `config` | `bytes` | Generatorens innstillinger for dette målet i valgfritt format, opptil 65536 byte. Kan være tomt. |
+
+Resultat: [`handle:provider`](README.md#handles). Registreringen.

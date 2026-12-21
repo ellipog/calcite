@@ -219,3 +219,25 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 结果： `i64`. 有符号 64 位世界种子。
+
+## worldgen_generator
+
+为完整的生成器声明所选阶段。这些阶段不会生成原版内容，因此其中的 `provider_call_vanilla` 返回 `unsupported`。其他插件的包装会围绕该生成器的结果运行。如果生成器失败或被禁用，该维度的新区块会等待，原版和其他插件都不会代替它。插件 ID、`version` 和 `config` 用于标识在各维度中生成区块的生成器。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.8 | global, 仅加载阶段 | `providers` | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `target` | `str` | 维度标识符；留空或使用 `*` 表示所有维度。 |
+| `priority` | `i32` | 多个替换中优先级较高者胜出。 |
+| `stages` | `u32` | 与 `worldgen_claim` 相同的掩码，至少包含一个区块阶段。 |
+| `version` | `str` | 生成器输出的版本，1 到 64 字节。仅当相同种子和配置会生成不同区块时才更改。 |
+| `config` | `bytes` | 生成器针对此目标的设置，格式不限，最多 65536 字节。可以为空。 |
+
+结果： [`handle:provider`](README.md#handles). 声明句柄。

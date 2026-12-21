@@ -219,3 +219,25 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 Resultado: `i64`. A seed do mundo, um inteiro de 64 bits com sinal.
+
+## worldgen_generator
+
+Reivindica as etapas selecionadas para um gerador inteiro. O Vanilla nunca é gerado nelas, então `provider_call_vanilla` retorna `unsupported`. Os encapsulamentos de outros plugins rodam em torno do resultado do gerador. Se o gerador falhar ou for desativado, os novos chunks da dimensão esperam, e nem o Vanilla nem outro plugin assume o lugar dele. O ID do plugin, `version` e `config` identificam o gerador em cada dimensão em que ele cria chunks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.8 | global, somente durante o carregamento | `providers` | `worldgen` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `target` | `str` | Identificador da dimensão. Deixe vazio ou use `*` para todas as dimensões. |
+| `priority` | `i32` | A prioridade mais alta prevalece entre as substituições. |
+| `stages` | `u32` | A mesma máscara de `worldgen_claim`, com pelo menos uma etapa de chunk. |
+| `version` | `str` | A versão do resultado do gerador, de 1 a 64 bytes. Altere-a somente quando a mesma seed e configuração produzirem chunks diferentes. |
+| `config` | `bytes` | As configurações do gerador para este alvo em qualquer formato, até 65536 bytes. Pode ficar vazio. |
+
+Resultado: [`handle:provider`](README.md#handles). O identificador da reivindicação.

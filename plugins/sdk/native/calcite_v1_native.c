@@ -2024,4 +2024,12 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
     return t->player_equipment_effects(t->host, ctx, player, revision, rows_ptr, rows_len);
 }
 
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 248u || (size_t)t->struct_size < offsetof(CalciteHostV1, worldgen_generator) + sizeof(t->worldgen_generator) || t->worldgen_generator == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->worldgen_generator(t->host, ctx, target_ptr, target_len, priority, stages, version_ptr, version_len, config_ptr, config_len, out);
+}
+
 #endif

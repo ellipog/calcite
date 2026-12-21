@@ -219,3 +219,25 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 結果: `i64`. 符号付き 64 ビットのワールドシード。
+
+## worldgen_generator
+
+ジェネレーター全体として、選んだステージを取得します。これらのステージでは Vanilla の生成は行われないため、`provider_call_vanilla` は `unsupported` を返します。他のプラグインのラップは、このジェネレーターの結果を包む形で実行されます。ジェネレーターが失敗するか無効になると、そのディメンションの新しいチャンクは待機し、Vanilla や他のプラグインが代わりに生成することはありません。プラグイン ID、`version`、`config` は、各ディメンションでチャンクを生成したジェネレーターを識別します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.8 | global, ロード時のみ | `providers` | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `target` | `str` | ディメンションの識別子。空または `*` は全ディメンションを表します。 |
+| `priority` | `i32` | 置き換え同士では値が大きいものが優先されます。 |
+| `stages` | `u32` | `worldgen_claim` と同じマスク。チャンクステージを 1 つ以上含めます。 |
+| `version` | `str` | ジェネレーターの出力のバージョン。1～64 バイト。同じシードと設定で異なるチャンクになる場合にのみ変更します。 |
+| `config` | `bytes` | この対象に対するジェネレーターの設定。形式は自由で、最大 65536 バイト。空でも構いません。 |
+
+結果: [`handle:provider`](README.md#handles). クレームのハンドル。
