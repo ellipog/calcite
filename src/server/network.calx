@@ -35804,7 +35804,8 @@ impl Network {
     }
 
     // Read only the final command, keeping argument offsets in the original input.
-    // The execute steps already belong to the plan.
+    // The execute steps already belong to the plan, and its loot arguments were checked as the
+    // whole command was read.
     fn reparse_plugin(mut self, input: String, start: usize, level: i32, sender: CommandSender?) -> ParseContext? {
         var set = self.commands.take() else return none
         if let who = sender {
@@ -35816,7 +35817,7 @@ impl Network {
                 _ => set.project_console(self.plugin_commands),
             }
         }
-        let ctx: ParseContext? = match isolate(|| parse_from(set.tree, input.copy(), start, level, set.types)) {
+        let ctx: ParseContext? = match isolate(|| parse_from(set.tree, input.copy(), start, level, set.types, true)) {
             ok(p) => match finish_command(p) {
                 ok(c) => some(c),
                 err(_) => none,
@@ -44822,8 +44823,8 @@ impl Network {
         self.flush_advancements_shown(mut con, true)
     }
 
-    // `flushDirty` with `show` given, as `advancement ... everything` flushes them, shown before,
-    // then not (CAL-165).
+    // `flushDirty` with `show` given, as `advancement grant ... everything` flushes them, shown
+    // before, then not (CAL-165).
     fn flush_advancements_shown(mut self, con: mut Connection, show: bool) {
         if not con.player.advancements.needs_flush() {
             return
@@ -101570,9 +101571,9 @@ impl Network {
         }
         if let message = thrown {
             if let id = named {
-                fail Failure.alone(Component.translatable_args(String("command.compute.result.named.invalid"), [Argument.Text(Component.literal(id)), Argument.Text(Component.literal(message))]))
+                fail Failure.alone(Component.translatable_args(String("commands.compute.result.named.invalid"), [Argument.Text(Component.literal(id)), Argument.Text(Component.literal(message))]))
             }
-            fail Failure.alone(Component.translatable_args(String("command.compute.result.unnamed.invalid"), [Argument.Text(Component.literal(message))]))
+            fail Failure.alone(Component.translatable_args(String("commands.compute.result.unnamed.invalid"), [Argument.Text(Component.literal(message))]))
         }
         var exact = true
         if float {
@@ -101587,7 +101588,7 @@ impl Network {
             args.push(Argument.Number(Tag.Float(original)))
         }
         args.push(Argument.Number(Tag.Int(result)))
-        let key = "command.compute.result.{if named != none { "named" } else { "unnamed" }}.{if exact { "exact" } else { "rounded" }}"
+        let key = "commands.compute.result.{if named != none { "named" } else { "unnamed" }}.{if exact { "exact" } else { "rounded" }}"
         self.success(source, Component.translatable_args(key, args), false)
         return result
     }
@@ -117258,7 +117259,8 @@ impl Network {
         let units = units_of(command)
         let at: usize = if not units.is_empty() and units[0] == '/' { 1 } else { 0 }
         // A panic as it's parsed is contained, and suggests nothing (CAL-1046).
-        let p = match isolate(|| parse_from(set.tree, command.copy(), at, level, set.types)) {
+        // Not checked as it's read, as `SuggestionContext` checks `LAZY`.
+        let p = match isolate(|| parse_from(set.tree, command.copy(), at, level, set.types, true)) {
             ok(p) => p,
             err(e) => {
                 self.commands = some(set.restore())
@@ -117358,6 +117360,19 @@ impl Network {
                 }
                 b.suggest_resources_after(tags, "#")
                 b.suggest_resources(names.entries.copy())
+            }
+        }
+        // `recipe`'s, `RecipeCommand.SUGGEST_LEARNABLE_RECIPE`: the recipes that aren't special
+        // (CAL-1182, CAL-2686).
+        if path == "recipe give targets recipe" or path == "recipe take targets recipe" {
+            if let shared = self.world.recipes {
+                var learnable = List<Identifier>()
+                for i in 0..shared.value.all.len() {
+                    if not shared.value.is_special(i) {
+                        learnable.push(shared.value.all[i].id.copy())
+                    }
+                }
+                b.suggest_resources(learnable)
             }
         }
         // `place template`'s, `PlaceCommand.SUGGEST_TEMPLATES`: the templates (CAL-371).
@@ -118005,7 +118020,12 @@ impl Network {
                 let p = if needs_stamp(typed) { stamped(typed, 0, self.adventure_kept.fresh()) } else { typed }
                 self.run_parsed(source, p, signed, input)
             },
-            err(f) => self.command_failed(source, f),
+            err(f) => {
+                if let line = f.logged {
+                    self.logs.push(Entry.warn(line.copy()))
+                }
+                self.command_failed(source, f)
+            },
         }
     }
 
@@ -118855,12 +118875,15 @@ impl Network {
                 texts.insert(id.copy(), text.copy())
             }
             for (id, text) in texts {
-                match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang, reading) {
+                var logged = List<Entry>()
+                match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang, reading, mut logged) {
                     ok(f) => {
+                        self.logs.extend(logged)
                         names.add(id.copy(), none)
                         self.functions.push(f)
                     },
                     err(message) => {
+                        self.logs.extend(logged)
                         // Calcite's words leave out the class where it's the usual one.
                         let usual = "java.lang.IllegalArgumentException: "
                         let words = if message.starts_with(usual) { message[usual.len()..] } else { message.copy() }
@@ -119772,8 +119795,8 @@ impl Network {
     // (CAL-165): the world's clocks, its timelines and the entity types; and the predicates, item
     // modifiers and loot tables loot arguments name (D570), and the slot sources (D571); and the
     // biomes, with their tags (D601), the types of points of interest, with theirs (D602), and
-    // the mob effects (D675); and the rest `registry_resource_names` gives and the recipes that
-    // aren't special, which their arguments suggest (CAL-1182).
+    // the mob effects (D675); and the rest `registry_resource_names` gives, with the recipes there
+    // are now (CAL-1182).
     fn resource_names(self) -> List<ResourceNames> {
         var clocks = List<Identifier>()
         for c in self.world.clocks.clocks {
@@ -119789,16 +119812,17 @@ impl Network {
         if let r = self.world.registries {
             registry_resource_names(r.value, mut out)
         }
-        // The recipes that aren't special, `RecipeCommand.LEARNABLE_RECIPE`, the filter `recipe`'s
-        // key suggests them through (CAL-1182).
+        // `ResourceArgument` reads a special recipe too, which `getLearnableRecipe` then refuses.
         if let shared = self.world.recipes {
-            var learnable = List<Identifier>()
+            var every = List<Identifier>()
             for i in 0..shared.value.all.len() {
-                if not shared.value.is_special(i) {
-                    learnable.push(shared.value.all[i].id.copy())
+                every.push(shared.value.all[i].id.copy())
+            }
+            for i in 0..out.len() {
+                if out[i].registry == "minecraft:recipe" {
+                    out[i].names = every.copy()
                 }
             }
-            out.push(ResourceNames { registry: String("minecraft:recipe"), names: learnable })
         }
         return out
     }
@@ -119855,7 +119879,11 @@ impl Network {
                 }
             },
             some(c) => {
-                match help_node(set.tree, c.copy(), level, set.types) {
+                let found = help_node(set.tree, c.copy(), level, set.types)
+                for line in found.logged {
+                    self.logs.push(Entry.warn(line.copy()))
+                }
+                match found.node {
                     some(at) => {
                         for u in usage(set.tree, at, level) {
                             lines.push("/{c} {u}")
@@ -122408,12 +122436,14 @@ impl Network {
             let fresh = self.adventure_kept.fresh()
             let level = self.function_level
             let lang = self.lang.copy()
-            match instantiate(mut self.functions[f], arguments, set.tree, set.types, level, lang, fresh) {
+            var logged = List<Entry>()
+            match instantiate(mut self.functions[f], arguments, set.tree, set.types, level, lang, fresh, mut logged) {
                 ok(instance) => made = some(instance),
                 err(Unmade.Failed(reason)) => why = some(reason),
                 err(Unmade.Threw(message)) => why = some(Component.translatable("commands.function.error.validation", [id.copy(), Component.literal(message)])),
             }
             self.commands = some(set)
+            self.logs.extend(logged)
             if let reason = why {
                 fail Failure.alone(Component.translatable("commands.function.instantiationFailure", [id, reason]))
             }
@@ -129401,10 +129431,10 @@ impl Network {
     // parents, nearest first, where `mode` takes them, and its children, each before its own,
     // where it takes those, as `getAdvancements` gathers them; or every advancement. Each player
     // given has each granted, every criterion left awarded, `award`, where it wasn't done, or
-    // revoked, every criterion obtained taken back, where it had any; `grant everything` and
-    // `revoke everything` send what changed at once, shown first, then not, as `flushDirty`
-    // does, where the rest leave it for the tick's end. A criterion named is awarded or taken
-    // back alone,
+    // revoked, every criterion obtained taken back, where it had any; `grant everything` sends
+    // what changed at once, shown first, then not, as `flushDirty` does, where the rest,
+    // `revoke everything` too, leave it for the tick's end (CAL-2686). A criterion named is
+    // awarded or taken back alone,
     // `commands.advancement.criterionNotFound` where the advancement hasn't it. Then the source
     // told, and the operators, as `CommandResponseTracker` words it, or failed where nothing
     // changed.
@@ -129476,14 +129506,14 @@ impl Network {
             self.success(source, said, true)
             return total
         }
-        let everything = mode == ADVANCEMENT_EVERYTHING
+        let flushed = grant and mode == ADVANCEMENT_EVERYTHING
         var found: List<(Component, i32)> = []
         for slot in who {
             if slot >= self.connections.len() {
                 continue
             }
             var con = self.take_conn(slot) else continue
-            if everything {
+            if flushed {
                 self.flush_advancements_shown(mut con, true)
             }
             var count: i32 = 0
@@ -129506,7 +129536,7 @@ impl Network {
                     count += 1
                 }
             }
-            if everything {
+            if flushed {
                 self.flush_advancements_shown(mut con, false)
             }
             self.put_conn(slot, con)
@@ -129616,10 +129646,10 @@ impl Network {
     }
 
     // `recipe give` and `recipe take` as `RecipeCommand` runs them (CAL-165): the recipe named,
-    // which must be one that isn't special, `recipe.notFound`, or every recipe, `*`, added to each
-    // player's recipe book, `addRecipes`, or taken from it, `removeRecipes`, each counting the
-    // displays sent. Then the source told, and the operators, of those whose count isn't 0, or
-    // failed where none's is.
+    // which must be one that isn't special, `ResourceArgument.getLearnableRecipe`, or every one,
+    // `*`, added to each player's recipe book, `addRecipes`, or taken from it, `removeRecipes`,
+    // each counting the displays sent. Then the source told, and the operators, of those whose
+    // count isn't 0, or failed where none's is.
     fn recipe_command(mut self, source: Source, give: bool, targets: own Selector, recipe: own Identifier?) -> i32 ! Failure {
         let who = try self.players_selected(source, targets)
         if who.is_empty() {
@@ -129630,9 +129660,9 @@ impl Network {
         match recipe {
             some(id) => {
                 let name = id.to_string()
-                let i = shared.value.find(name.copy()) else fail Failure.alone(Component.translatable("recipe.notFound", [Component.literal(name)]))
-                if shared.value.is_special(i) {
-                    fail Failure.alone(Component.translatable("recipe.notFound", [Component.literal(name)]))
+                let i = shared.value.find(name.copy()) ?? shared.value.all.len()
+                if i == shared.value.all.len() or shared.value.is_special(i) {
+                    fail Failure.alone(Component.translatable("argument.resource.not_found", [Component.literal(name), Component.literal("minecraft:recipe")]))
                 }
                 chosen.push(i)
             },
