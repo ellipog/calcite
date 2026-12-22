@@ -284,7 +284,7 @@ import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import protocol.play.{ClientboundInitializeBorder, ClockUpdate, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly, ServerboundPlayerInput}
 import world.clocks.{Clocks, saved_id as clocks_id}
 import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
-import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
+import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER, Told as MobTold}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
@@ -10219,6 +10219,12 @@ pub struct Network {
     // The piglins to tell of what hurt one of them, `broadcastAngerTarget` and
     // `broadcastUniversalAnger`, once its level's entities are back, `put_entities` (CAL-200).
     piglin_alerts: List<PiglinAlert> = List<PiglinAlert>()
+    // The births of this tick's turns with a partner another owner held, for the barrier,
+    // `deliver_births` (CAL-2626).
+    births_due: List<BirthDue> = List<BirthDue>()
+    // The plugin orders of this tick's turns on an entity another owner held, each with the
+    // generation its queue had, for the barrier, `EntityMail.Order` (CAL-2627).
+    plugin_orders_due: List<(u32, EntityOrder)> = List<(u32, EntityOrder)>()
     // Whether a mob's use is under way with its level's entities out, so what it gives the
     // player that has no room in their inventory is held, `held_drops`, `drop_unfit`, for the use
     // to drop where vanilla's `drop` comes in it once they're back, `drop_kept` (CAL-1226).
@@ -39774,7 +39780,35 @@ impl Network {
             return
         }
         let id = i32.wrap(AbiHandle { raw: order.target }.index())
-        if not self.plugin_entity_is_local(d, id, order) { return }
+        let owner = self.plugin_entity_ticked_by(d, id) else return
+        if self.entities[d]!.value!.list.remote_entity(owner) {
+            // Another owner's row, in an owner's turn: only its owner changes it, so the order waits
+            // for the barrier, in the order it was sent (CAL-2627).
+            self.plugin_orders_due.push((self.levels[d].queue.generation, order.copy()))
+            if let cx_eb = mut self.entities[d] {
+                if let es = mut cx_eb.value { es.list.mail(EntityMail.Order(self.plugin_orders_due.len() - 1)) }
+            }
+            return
+        }
+        self.plugin_entity_act(d, id, order)
+    }
+
+    // The plugin order `n` of `plugin_orders_due` done at the barrier in the level `d`, where its
+    // entity's still there, at the generation its queue had, and then what it queued, as
+    // `drain_queue` does one its own turn may do (CAL-2627).
+    fn deliver_plugin_order(mut self, d: usize, n: usize) {
+        let (generation, order) = self.plugin_orders_due[n].copy()
+        let id = i32.wrap(AbiHandle { raw: order.target }.index())
+        if self.plugin_entity_ticked_by(d, id) == none { return }
+        let outer = self.levels[d].queue.generation
+        self.levels[d].queue.generation = generation
+        self.plugin_entity_act(d, id, order)
+        self.levels[d].queue.generation = outer
+        self.drain_between()
+    }
+
+    // What `order` does to the entity `id` of the level `d`, which isn't a player.
+    fn plugin_entity_act(mut self, d: usize, id: i32, order: EntityOrder) {
         // Where a mob walks and looks, and what it goes for, isn't a change to it, and its hit is
         // one to what it hits.
         let altered: i32? = match order.action {
@@ -39825,13 +39859,15 @@ impl Network {
         }
     }
 
-    fn plugin_entity_is_local(self, d: usize, id: i32, order: EntityOrder) -> bool {
-        let cx_eb = self.entities[d] else return false
-        let es = cx_eb.value else return false
-        let p = es.list.picking(id) else return false
-        let owner = if let (parent, _) = es.list.part_of(id) { parent } else { id }
-        let (cx, cz) = es.list.entity_chunk(owner) ?? (mth_floor(p.x) >> 4, mth_floor(p.z) >> 4)
-        return p.alive and order.owners.value.of(d, cx, cz) == order.region
+    // The entity whose turn ticks the entity `id` of the level `d`, an ender dragon's part's dragon,
+    // else itself, where it's there and alive. An order goes by its row's owner and not by the chunk
+    // it's in, which an earlier order of the call may have changed (CAL-2627).
+    fn plugin_entity_ticked_by(self, d: usize, id: i32) -> i32? {
+        let cx_eb = self.entities[d] else return none
+        let es = cx_eb.value else return none
+        let p = es.list.picking(id) else return none
+        if not p.alive { return none }
+        return if let (parent, _) = es.list.part_of(id) { some(parent) } else { some(id) }
     }
 
     fn plugin_mob_entity_order(mut self, d: usize, id: i32, order: MobOrder) {
@@ -53654,7 +53690,13 @@ impl Network {
                             self.put_entities(d, back)
                         }
                     },
+                    EntityMail.Order(n) => self.deliver_plugin_order(d, n),
                     EntityMail.Brain(told) => {
+                        // `deliver_births` has either villager of a birth that waits for it digest,
+                        // where the birth stands (CAL-2626).
+                        if let MobTold.Digest(x) = told {
+                            if self.births_due.any(|b| b.dim == d and b.b.species == VILLAGER and (b.parent == x or b.b.partner == x)) { continue }
+                        }
                         var sounds = List<EntitySound>()
                         var here = self.take_entities(d)
                         here.list.tell_others([told], shared.value.facts, mut sounds)
@@ -53704,6 +53746,58 @@ impl Network {
         self.shooter_draws.clear()
         self.shooter_gear.clear()
         self.blast_skulls.clear()
+        self.plugin_orders_due.clear()
+        self.deliver_births()
+    }
+
+    // The births that waited for every turn to be done, as another owner held the partner, in the
+    // order their parents tick (CAL-2626). Both parents may have bred in the one tick, each as the
+    // cut had the other, in love, and one mob may be the partner of two: a single owner's turns
+    // have the first breed and the others find it out of love, so theirs are taken back. So is one
+    // whose partner bred with a mob of its own owner's. A villager partner digests as the birth
+    // stands, unless it did in its own turn, breeding too.
+    fn deliver_births(mut self) {
+        if self.births_due.is_empty() { return }
+        var due = self.births_due.copy()
+        self.births_due.clear()
+        due.sort_by(|a, b| (a.dim, a.entered).cmp((b.dim, b.entered)))
+        var spent = List<(usize, i32)>()
+        for a in due {
+            let (d, partner) = (a.dim, a.b.partner)
+            var es = self.take_entities(d)
+            let bred = es.list.is_mob(partner) and es.list.mob(partner).age > 0 and not due.any(|o| o.dim == d and o.parent == partner)
+            if bred or spent.contains((d, a.parent)) or spent.contains((d, partner)) {
+                if let lent = es.list.lend_mob(a.parent) {
+                    var parent = lent
+                    parent.unbred(not spent.contains((d, a.parent)))
+                    es.list.give_back_mob(parent)
+                }
+                self.put_entities(d, es)
+                if let (x, y, z) = a.b.bed {
+                    var pois = self.levels[d].lend_pois()
+                    _ = pois.release(BlockPos { x: x, y: y, z: z })
+                    self.levels[d].give_back_pois(pois)
+                }
+                continue
+            }
+            spent.push((d, a.parent))
+            spent.push((d, partner))
+            if a.b.species == VILLAGER and not due.any(|o| o.dim == d and o.parent == partner and o.entered > a.entered) {
+                if let shared = self.levels[d].shared_env() {
+                    var sounds = List<EntitySound>()
+                    es.list.tell_others([MobTold.Digest(partner)], shared.value.facts, mut sounds)
+                }
+            }
+            es = self.show(es, d, a.parent, Shown.Bred(a.b.copy()))
+            // One that ticks after the parent is a tick on by now in a single owner's turns.
+            if let lent = es.list.lend_mob(partner) {
+                var after = lent
+                if after.living.body.entered > a.entered and after.age == 6000 { after.set_age(5999) }
+                es.list.give_back_mob(after)
+            }
+            self.put_entities(d, es)
+            self.send_level_events(d)
+        }
     }
 
     // Starts the tick of the level `d`'s items (CAL-148).
@@ -56821,6 +56915,7 @@ impl Network {
             // (CAL-604).
             Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
             Shown.IronGolemGift(golem) => return self.shown_iron_golem_gift(es, d, golem),
+            Shown.Murdered(who) => return self.shown_murdered(es, d, id, who),
             Shown.Roared => {
                 self.send_level_events(d)
                 return self.ravager_roar(es, d, id)
@@ -59621,6 +59716,10 @@ impl Network {
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_bred(mut self, es: own LevelEntities, d: usize, id: i32, b: Bred) -> LevelEntities {
         self.send_level_events(d)
+        if es.list.remote_entity(b.partner) and es.list.is_mob(id) {
+            self.births_due.push(BirthDue { dim: d, entered: es.list.mob(id).living.body.entered, parent: id, b: b.copy() })
+            return es
+        }
         self.put_entities(d, es)
         if let lf = self.living_facts.take() {
             self.bred(d, id, b, lf)
@@ -74971,6 +75070,55 @@ impl Network {
         return some((dr.phase, target, dr.nearest_crystal))
     }
 
+    /// For tests (CAL-2626): how many tickets the bed at `pos` of the level `d` has free, one taken
+    /// first where `take`.
+    pub fn bed_tickets(mut self, d: usize, pos: BlockPos, take: bool) -> i32 {
+        var pois = self.levels[d].lend_pois()
+        if take {
+            _ = pois.take(types_of(1u32 << u32.wrap(HOME)), some(pos), pos, 1)
+        }
+        let bed = pois.record_at(pos) else panic("no bed at {pos.x} {pos.y} {pos.z}")
+        self.levels[d].give_back_pois(pois)
+        return bed.free_tickets
+    }
+
+    /// For tests (CAL-2626): the brain of the mob `id` of the level `d` has only `other` in view.
+    pub fn stage_view(mut self, d: usize, id: i32, other: i32) {
+        var es = self.take_entities(d)
+        if let lent = es.list.lend_mob(id) {
+            var mob = lent
+            mob.have_in_view(other)
+            es.list.give_back_mob(mob)
+        }
+        self.put_entities(d, es)
+    }
+
+    /// For tests (CAL-2626): the villager `id` of the level `d` tells `other` to digest as its turn
+    /// ends, as `VillagerMakeLove.tick` has it.
+    pub fn stage_digest(mut self, d: usize, id: i32, other: i32) {
+        var es = self.take_entities(d)
+        if let lent = es.list.lend_mob(id) {
+            var mob = lent
+            mob.told.push(MobTold.Digest(other))
+            es.list.give_back_mob(mob)
+        }
+        self.put_entities(d, es)
+    }
+
+    /// For tests (CAL-2626): the mob `id` of the level `d` breeds with `partner`, as its brain has it do
+    /// at the time it drew, and shows it in its next turn.
+    pub fn stage_breeding(mut self, d: usize, id: i32, partner: i32) {
+        var es = self.take_entities(d)
+        let with = es.list.kin_of_mob(partner, es.list.mob(partner), id, true)
+        if let lent = es.list.lend_mob(id) {
+            var mob = lent
+            mob.breed(with, 0)
+            es.list.give_back_mob(mob)
+        }
+        es.bump_see_mut()
+        self.put_entities(d, es)
+    }
+
     /// For tests (CAL-2625): the end crystal `id` of the level `d` broken without its explosion in
     /// the turn of the owner holding `turn_of`, by the player `by` where that's some, else by
     /// nothing, as a hit breaks it, `hurtServer`: gone, then its fight told.
@@ -76051,7 +76199,9 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let held = self.movement.take() else return es
         var mine = es
-        var repriced = List<i32>()
+        var witnesses = List<i32>()
+        // In an owner's turn, another's villagers are seen as the cut has them (CAL-2626).
+        let view = mine.list.callback_view()
         match self.living_facts {
             some(lf) => {
                 for w in villager.visible_living() {
@@ -76062,21 +76212,44 @@ impl Network {
                     if not villager.sees_visible(near, f, held, self.levels[d]) {
                         continue
                     }
-                    var witness = mine.list.lend_mob(w) else continue
-                    self.tell_trader_hero(mut witness)
-                    if witness.heard_killed(who) {
-                        repriced.push(w)
-                    }
-                    mine.list.give_back_mob(witness)
+                    witnesses.push(w)
                 }
             },
             none => {},
         }
+        mine.list.restore_view(view)
         self.movement = some(held)
+        var repriced = List<i32>()
+        for w in witnesses {
+            if mine.list.defer_own(w, Shown.Murdered(who)) {
+                continue
+            }
+            if self.heard_murder(mut mine, w, who) {
+                repriced.push(w)
+            }
+        }
         for w in repriced {
             mine = self.repriced_for(mine, d, w)
         }
         return mine
+    }
+
+    // The witness `w` of the murder of a villager by `who` told of it, `heard_killed`, and whether
+    // its offers were priced again for them.
+    fn heard_murder(self, all: mut LevelEntities, w: i32, who: (i64, i64)) -> bool {
+        var witness = all.list.lend_mob(w) else return false
+        self.tell_trader_hero(mut witness)
+        let again = witness.heard_killed(who)
+        all.list.give_back_mob(witness)
+        return again
+    }
+
+    // `show_one`'s `Shown.Murdered`: a witness another owner's villager was murdered before, told
+    // at the barrier (CAL-2626).
+    fn shown_murdered(mut self, es: own LevelEntities, d: usize, id: i32, who: (i64, i64)) -> LevelEntities {
+        self.send_level_events(d)
+        var all = es
+        return if self.heard_murder(mut all, id, who) { self.repriced_for(all, d, id) } else { all }
     }
 
     // `Villager.die` of the villager `mob`, lent out of `es` in the level `d`, killed by the
@@ -77510,7 +77683,8 @@ impl Network {
             some(p) => {
                 var partner = p
                 their_cause = partner.love_cause()
-                partner_seen = some(partner.seen_whole())
+                // As it was before a breeding of its own in the same tick, taken back (CAL-2626).
+                partner_seen = some(if let bs = partner.bred_seen.take() { bs.value.copy() } else { partner.seen_whole() })
                 // A panda's pick of its genes for the baby, as it drew it (CAL-201).
                 if b.species == PANDA {
                     panda_theirs = partner.panda_picked()
@@ -163894,6 +164068,15 @@ struct PiglinAlert {
     waits: bool = false
     had: List<Near> = List<Near>()
     saw: Near? = none
+}
+
+// What the breeding of the mob `parent` of the level `dim`, which came into it as `entered`, asks
+// of that level, once every owner's turn is done, as another owner held its partner (CAL-2626).
+struct BirthDue {
+    dim: usize
+    entered: u64
+    parent: i32
+    b: Bred
 }
 
 // Whether `id` is another owner's row of `list` while an owner's turn runs, which only its own
