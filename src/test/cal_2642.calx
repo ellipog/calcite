@@ -1,0 +1,246 @@
+module test.cal_2642
+
+// CAL-2642: a split tick's cut copies are all taken out of the frozen stores as it ends and
+// dropped together, on the pool where there are at least `CUT_DROP_POOL_MIN` of them and more than
+// one worker, and on the tick thread otherwise. A unit check on a level split two ways, with
+// CALCITE_CHECK_ENTITIES on so the next tick's begin stops on any copy left behind, drops one
+// fewer than the bound on the tick thread, the bound itself on the pool, and the bound on the tick
+// thread with one worker and with the test switch, two ticks each, with every live row still there
+// to copy again.
+// Four players in a row, the first three within the seal gap of the next and the last far off,
+// each with a herd, wolves angry at another owner's pig and zombies following another owner's
+// villager: the runs dropping on the pool with 4 workers, by default, keeping every copy
+// (CALCITE_FREEZE_ALL), with the eager reference cut and with live split ticks, send the same raw
+// play bytes and end in the same entity state as those with 1 worker, which drop on the tick
+// thread, with every tick's copies dropped, none left behind, and the entity cut checks on.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.chunk.{BlockStates}
+import world.entities.{CUT_DROP_POOL_MIN, Entities, EntityTicking}
+import world.living.{LivingFacts}
+import world.mob.{Mob, PIG}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn load_facts(v: Vanilla) -> Facts {
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    return Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+}
+
+// Every chunk ticks its entities.
+struct Ticking {}
+
+impl EntityTicking for Ticking {
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+}
+
+// `n` pigs over two owners, alternating, the second's 1024 blocks along, for two split ticks
+// with `threads` workers whose turns all copy their pig ahead; `serial` drops on the tick thread
+// whatever the count. Gives the copies dropped on the pool and the most one tick dropped there.
+fn drop_ticks(lf: LivingFacts, mf: MobFacts, n: usize, threads: usize, serial: bool) -> (u64, usize) {
+    set_workers(threads)
+    var es = Entities.new()
+    es.set_check_entities(true)
+    es.debug_serial_drops = serial
+    var homes = Map<i32, usize>()
+    for j in 0usize..n {
+        let id = 100 + i32.wrap(j)
+        let owner = j % 2
+        var m = Mob.made(lf, mf, PIG, 0u32, id, 1000i64 + i64(id), f64.nearest(owner) * 1024.0 + f64.nearest(j) + 0.5, 64.0, 2.5)
+        m.living.body.entered = 5u64
+        es.add_mob(m)
+        homes.insert(id, owner)
+    }
+    es.migrate(homes, 2)
+    for tick in 0u64..2 {
+        // With the checks on, a copy the last tick left in a frozen store, or an offset left to
+        // drop, stops the server here.
+        es.begin_tick()
+        es.freeze_mob_turns(u64.MAX, Ticking {})
+        check(es.pool_copies == u64(n) * (tick + 1u64) and es.dirty_cut_count() == n, "tick {tick} of {n} pigs: {es.pool_copies} copies made in all, {es.dirty_cut_count()} to drop")
+        es.end_tick()
+        check(es.dirty_cut_count() == 0, "tick {tick} of {n} pigs left {es.dirty_cut_count()} to drop")
+    }
+    check(es.cut_copies == 2u64 * u64(n), "{n} pigs over two ticks counted {es.cut_copies} copies")
+    return (es.pool_drops, es.widest_drops)
+}
+
+fn check_bound(v: Vanilla) {
+    let lf = LivingFacts.new(load_facts(v))
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let few = drop_ticks(lf, mf, CUT_DROP_POOL_MIN - 1, 4, false)
+    check(few == (0u64, 0usize), "{CUT_DROP_POOL_MIN - 1} copies a tick were dropped on the pool: {few}")
+    let bound = drop_ticks(lf, mf, CUT_DROP_POOL_MIN, 4, false)
+    check(bound == (2u64 * u64(CUT_DROP_POOL_MIN), CUT_DROP_POOL_MIN), "{CUT_DROP_POOL_MIN} copies a tick over two ticks dropped {bound} on the pool")
+    let alone = drop_ticks(lf, mf, CUT_DROP_POOL_MIN, 1, false)
+    check(alone == (0u64, 0usize), "one worker dropped {alone} on the pool")
+    let serial = drop_ticks(lf, mf, CUT_DROP_POOL_MIN, 4, true)
+    check(serial == (0u64, 0usize), "the test switch still dropped {serial} on the pool")
+}
+
+// Where each player stands along x: the first three within the seal gap of the next, the last
+// far from them all.
+fn spot(p: usize) -> i32 {
+    return [0, 260, 520, 2000][p]
+}
+
+const PLAYERS: usize = 4
+const TICKS: usize = 16
+
+struct Run {
+    bytes: List<List<(i32, List<u8>)>>
+    state: String
+    sealed: String
+    // Over the ticks after the summons: rows that had a cut copy as their tick ended, and copies
+    // dropped on the pool; and the most one tick dropped there.
+    cut: u64
+    dropped: u64
+    widest: usize
+}
+
+// The players in place and creative, at night so the zombies keep; `freeze_all` keeps every cut
+// copy, `eager` copies every row as the cut begins.
+fn start(v: Vanilla, rsa: RsaKey, threads: usize, name: str, live: bool, freeze_all: bool, eager: bool) -> (Rig, List<usize>) {
+    set_workers(threads)
+    let (made, first) = one_player(v, rsa, "cal2642-{name}-{threads}-{live}", "P0", true, some(100))
+    var rig = made
+    if live {
+        rig.server.enable_live_actors()
+    }
+    var at: List<usize> = [first]
+    for p in 1usize..PLAYERS {
+        let c = rig.join("P{p}", some(100 + 100 * i32.wrap(p)))
+        rig.console("tp P{p} {spot(p)} -60 0")
+        rig.accept_pending(c)
+        at.push(c)
+    }
+    for p in 0usize..PLAYERS {
+        rig.console("gamemode creative P{p}")
+    }
+    rig.console(String("time set 18000"))
+    rig.tick_n(3)
+    rig.server.set_eager_cut(eager)
+    rig.server.set_mob_skips(freeze_all, false, false)
+    return (rig, at)
+}
+
+fn run(v: Vanilla, rsa: RsaKey, threads: usize, name: str, live: bool, freeze_all: bool, eager: bool) -> Run {
+    let (made, at) = start(v, rsa, threads, name, live, freeze_all, eager)
+    var rig = made
+    rig.server.check_entities(true)
+    for c in at {
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    // Rows another owner's turns read: P1's wolf P0's pig, P0's and P2's wolves P1's pig, and P0's
+    // and P2's zombies P1's villager.
+    let zombie = "attributes:[\{id:\"minecraft:follow_range\",base:400.0\}]"
+    let lined: List<String> = [
+        "summon pig 2 -60 3 \{UUID:[I;0,1,0,1],Tags:[\"pig0\"]\}",
+        "summon wolf 260 -60 8 \{anger_end_time:100000L,angry_at:[I;0,1,0,1],Tags:[\"wolf1\"]\}",
+        "summon pig 262 -60 3 \{UUID:[I;0,2,0,1],Tags:[\"pig1\"]\}",
+        "summon wolf 0 -60 8 \{anger_end_time:100000L,angry_at:[I;0,2,0,1],Tags:[\"wolf0\"]\}",
+        "summon wolf 520 -60 8 \{anger_end_time:100000L,angry_at:[I;0,2,0,1],Tags:[\"wolf2\"]\}",
+        "summon zombie -6 -60 6 \{{zombie},Tags:[\"zombie0\"]\}",
+        "summon villager 266 -60 6 \{Tags:[\"villager\"]\}",
+        "summon zombie 514 -60 6 \{{zombie},Tags:[\"zombie2\"]\}",
+    ]
+    for c in lined {
+        rig.console(c)
+    }
+    // A herd of 10 by each player, so the three owners that keep copies make more than
+    // `CUT_DROP_POOL_MIN` between them every tick, and none does alone.
+    for p in 0usize..PLAYERS {
+        let x = spot(p)
+        for j in 0..5 {
+            rig.console("summon cow {x - 4 - j * 2} -60 -3")
+            rig.console("summon sheep {x + 3} -60 {-8 - j * 2}")
+        }
+    }
+    let (_, _, _, cut_before) = rig.server.lent_copies(0)
+    let (dropped_before, _) = rig.server.cut_drops(0)
+    rig.tick_n(i32.wrap(TICKS))
+    let (_, _, _, cut_after) = rig.server.lent_copies(0)
+    let (dropped_after, widest) = rig.server.cut_drops(0)
+    var state = String()
+    for tag in ["pig0", "pig1", "wolf0", "wolf1", "wolf2", "villager", "zombie0", "zombie2"] {
+        state.push_str("{tag} {answer(mut rig, "data get entity @e[tag={tag},limit=1] Pos")} {answer(mut rig, "data get entity @e[tag={tag},limit=1] Health")}\n")
+    }
+    var sealed = String()
+    for c in at {
+        sealed.push_str(if rig.server.mob_home_sealed(0, rig.clients[c].id) { "S" } else { "-" })
+    }
+    var bytes = List<List<(i32, List<u8>)>>()
+    for c in at {
+        bytes.push(rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>())
+    }
+    stopped(mut rig)
+    return Run { bytes: bytes, state: state, sealed: sealed, cut: cut_after - cut_before, dropped: dropped_after - dropped_before, widest: widest }
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    for p in 0usize..PLAYERS {
+        check(a.bytes[p] == b.bytes[p], "{what} differed on P{p}'s raw play bytes ({a.bytes[p].len()} vs {b.bytes[p].len()} packets)")
+    }
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+}
+
+// Every copy of the run's ticks dropped on the pool, at least a bound's worth at once, no fewer
+// copies than the run with one worker made, and `sealed` the owners sealed at the end.
+fn check_pooled(r: Run, alone: Run, sealed: str, what: str) {
+    check(r.dropped == r.cut and r.cut >= alone.cut and r.widest >= CUT_DROP_POOL_MIN, "{what}: {r.dropped} of {r.cut} copies dropped on the pool, at most {r.widest} at once, against {alone.cut} copies with one worker")
+    check(r.sealed == sealed, "{what}: the owners sealed at the end were {r.sealed}, not {sealed}")
+}
+
+// Enough copies for the pool, and none dropped there with one worker.
+fn check_alone(r: Run, what: str) {
+    check(r.dropped == 0u64 and r.widest == 0 and r.cut >= u64(TICKS * CUT_DROP_POOL_MIN), "{what}: {r.dropped} of {r.cut} copies dropped on the pool with one worker")
+    check(r.sealed == "---S", "{what}: the owners sealed at the end were {r.sealed}, not only P3's")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let original = unsafe { workers() }
+    check_bound(v)
+    let rsa = RsaKey.generate(1024)
+    let alone = run(v, rsa, 1usize, "default", false, false, false)
+    let pool = run(v, rsa, 4usize, "default", false, false, false)
+    let all = run(v, rsa, 4usize, "freeze_all", false, true, false)
+    let eager = run(v, rsa, 4usize, "eager", false, false, true)
+    let live_alone = run(v, rsa, 1usize, "default", true, false, false)
+    let live = run(v, rsa, 4usize, "default", true, false, false)
+    set_workers(original)
+
+    for p in 0usize..PLAYERS {
+        check(not alone.bytes[p].is_empty(), "P{p} received no play packets")
+    }
+    check_alone(alone, "default")
+    check_alone(live_alone, "live split")
+    check_pooled(pool, alone, "---S", "4 workers")
+    check_pooled(all, alone, "----", "CALCITE_FREEZE_ALL")
+    check_pooled(eager, alone, "----", "eager cut")
+    check_pooled(live, live_alone, "---S", "live split")
+    check(pool.cut == alone.cut and live.cut == live_alone.cut and all.cut > alone.cut, "copies made: {alone.cut} with 1 worker, {pool.cut} with 4, {all.cut} keeping every copy, and live {live_alone.cut} and {live.cut}")
+    check_same(alone, pool, "pool drops (4 workers) vs drops on the tick thread (1 worker)")
+    check_same(alone, all, "CALCITE_FREEZE_ALL pool drops vs drops on the tick thread")
+    check_same(alone, eager, "eager reference pool drops vs drops on the tick thread")
+    check_same(live_alone, live, "live split pool drops (4 workers) vs drops on the tick thread (1 worker)")
+    println("cal_2642: {pool.dropped} cut copies dropped on the pool over {TICKS} ticks with 4 workers, at most {pool.widest} at once, and none with 1 ({all.dropped} keeping every copy, {eager.dropped} with the eager cut); raw play bytes and entity state identical (1 worker vs 4, CALCITE_FREEZE_ALL, eager, live split)")
+    println("ok")
+}

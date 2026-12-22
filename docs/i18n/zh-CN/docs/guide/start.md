@@ -7,6 +7,45 @@ description: 下载每夜构建或从源码构建，启动服务端并使用 Min
 
 Calcite 尚未发布正式版本。你可以下载每夜构建，或从源码自行构建：安装好 Calx 后只需一条命令即可完成构建。
 
+## 一条命令完成安装 {#install-it-with-one-command}
+
+在 Windows 上，从“开始”菜单打开 PowerShell 并粘贴：
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+在 Linux 上，打开终端运行：
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+它会下载适合你处理器的最新每夜构建，校验 SHA-256，然后询问安装文件夹、服务器名称、你的 Minecraft 名称、允许谁加入，以及是否同意 Minecraft 的 EULA。按回车即采用建议的答案；如果选择更改更多设置，还可以设定游戏模式、难度、世界类型、种子、人数上限、视距和端口。如果 25565 端口已被其他服务器占用，它会建议下一个空闲端口。最后会显示用于加入的地址；如果服务器无法启动，则会说明原因。服务器窗口底部的状态栏由 [`console-dashboard`](console.md#the-dashboard) 控制。其他人如何连接见[与好友一起玩](friends.md)。提问为英文。
+
+- 在 Windows 上，服务端安装在用户文件夹下的 `calcite` 中，并在桌面和“开始”菜单创建快捷方式，不需要管理员权限。
+- 在 Linux 上，服务端安装在 `~/calcite`，可以通过 systemd 在后台运行并随系统启动。`~/calcite/manage` 用于启动和停止、查看日志以及执行控制台命令。以 root 身份安装时，会创建专用用户 `calcite` 和系统服务，文件位于 `/opt/calcite`，命令为 `sudo /usr/local/bin/calcite`。
+
+再次运行同一条命令即可更新程序。在 Windows 上，请先停止服务端。你的世界、设置、玩家名单和插件绝不会被替换。也可以在服务端控制台输入 `update`。如果选择自动更新，适用于同一 Minecraft 版本的新构建会在无人在线时安装。由于插件和数据包可能不兼容，绝不会自动切换到新的 Minecraft 版本：需要时请使用 `upgrade`（[更新与跨版本升级](configuration.md#updates-and-upgrades)）。
+
+如需跳过提问，或指定 `server.properties` 中的任意设置，可以传入选项。`-AcceptEula` 和 `--accept-eula` 表示你同意 [Minecraft 的 EULA](https://aka.ms/MinecraftEULA)。在 Linux 上用 `--help` 查看，在 Windows 上见[脚本](https://calcitemc.com/install.ps1)开头：
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Yes -AcceptEula -Dir D:\server -Set max-players=8,gamemode=creative
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir ~/server --set max-players=8 --set gamemode=creative
+```
+
+卸载时，在 Linux 上运行 `~/calcite/manage uninstall`；如果是以 root 身份安装的，则运行 `sudo /usr/local/bin/calcite uninstall`。在 Windows 上，先停止服务端，再打开其文件夹中的 `uninstall.cmd`，或运行以下命令；如果选择了其他文件夹，请用 `-Dir` 指定：
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall
+```
+
+之后两者都会询问是否同时删除世界、设置和插件；除非输入 `delete`，否则都会保留。
+
 ## 下载每夜构建 {#download-a-nightly}
 
 每晚系统都会将 `main` 分支上最新通过测试的提交构建为 Windows、Linux 与 macOS（x86-64 与 ARM64）带日期预发布版本（`nightly-YYYY-MM-DD`，保留 30 天）并附带自动生成的变更日志。可在 [calcitemc.com/download](https://calcitemc.com/download) 查看最新与近期构建，或在 [GitHub Releases](https://github.com/ellipog/calcite/releases) 查看每次构建的提交记录、变更日志与校验和。最新每夜构建的固定下载地址保持不变：
@@ -92,7 +131,9 @@ cd server
 
 在 Windows 上，请运行压缩包中的 `.\start.cmd`，不要直接运行 `calcite.exe`。将两个文件放在同一目录，以便脚本在更新中断后恢复可执行文件。如果服务或面板要求指定可执行程序，请通过 `cmd.exe /c` 运行脚本。已有安装需从较新的 Windows 压缩包复制该脚本，服务端内置更新程序不会安装它。
 
-首次启动时，服务端会生成 `server.properties` 和 `eula.txt`，随后退出（与原版行为一致）。`server.properties` 包含全部原版配置项，除 `white-list` 为关闭外均为原版默认值。同意 [Minecraft EULA](https://aka.ms/MinecraftEULA) 后，在 `eula.txt` 中设置 `eula=true` 并再次启动。此时服务端会：
+对于新服务端，`start.cmd` 会先提出与安装程序相同的问题（包括 EULA），然后启动。带参数运行时，或像服务和面板那样没有键盘输入时，不会提问。双击打开时，窗口会在服务端停止后保留一分钟，方便查看原因。
+
+以其他方式首次启动时，服务端会生成 `server.properties` 和 `eula.txt`，随后退出（与原版行为一致）。`server.properties` 包含全部原版配置项，除 `white-list` 为关闭外均为原版默认值。同意 [Minecraft EULA](https://aka.ms/MinecraftEULA) 后，在 `eula.txt` 中设置 `eula=true` 并再次启动。此时服务端会：
 
 - 生成包含 Calcite 专用配置项的 `calcite.properties`（见[配置](configuration.md)）；
 - 从 Minecraft 客户端 jar 读取原版数据：若本机已通过 Mojang 官方启动器、Prism Launcher 或 Modrinth App 安装了对应版本，则直接读取；否则仅从 Mojang 服务器下载 jar 中存放数据的 5.6 MB 部分，按固定哈希校验后缓存在 `cache/` 目录中；
@@ -125,6 +166,8 @@ cd server
   ```
 
 控制台命令会立即保存列表；如果手动编辑了 `whitelist.json`，可执行 `whitelist reload` 或重启服务端生效。管理员名单以同样方式写入 `ops.json` 并附带 `level` 权限等级；使用 `pregen` 命令需要 4 级权限或在控制台中执行。
+
+家中其他电脑以及互联网上的好友如何加入，见[与好友一起玩](friends.md)。
 
 ## 加入服务器 {#join}
 

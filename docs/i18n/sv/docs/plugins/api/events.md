@@ -1105,7 +1105,7 @@ En slutförd spelarhandling som inte kan avbrytas. Valfria fält gäller bara de
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 73 | 1.8 | region | nej | `core` |
+| 73 | 1.10 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1129,7 +1129,7 @@ Ett blockföremål har placerat sitt huvudblock. Visar tillståndet efter placer
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 74 | 1.8 | region | nej | `core` |
+| 74 | 1.10 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1148,7 +1148,7 @@ En kolv har börjat flytta block. Destinationerna kan innehålla rörliga block 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 75 | 1.8 | region | nej | `core` |
+| 75 | 1.10 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

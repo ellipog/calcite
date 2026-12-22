@@ -1105,7 +1105,7 @@ Ação já realizada pelo jogador. Não pode ser cancelada. Os dados opcionais d
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 73 | 1.8 | region | não | `core` |
+| 73 | 1.10 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1129,7 +1129,7 @@ Colocação confirmada do bloco principal após as atualizações. Use block_pla
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 74 | 1.8 | region | não | `core` |
+| 74 | 1.10 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1148,7 +1148,7 @@ O pistão iniciou o movimento. Confira o estado final do destino antes de ativar
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 75 | 1.8 | region | não | `core` |
+| 75 | 1.10 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

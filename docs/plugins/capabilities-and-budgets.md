@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 By default (`require-trusted-plugins=false`), any known capability listed in `plugin.toml` is granted unless listed under `deny` in `plugins/capabilities.toml`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 26 capabilities are granted on request, and the other 17 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 28 capabilities are granted on request, and the other 19 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 
@@ -46,7 +46,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
 
-The server's tick deadline is separate from a plugin's budget. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
+The server's tick deadline is separate from a plugin's budget. A command given to the console or over RCON isn't held to it, and runs even in a late tick. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
 
 The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000 and `worldgen-budget-ms` up to 600000:
 

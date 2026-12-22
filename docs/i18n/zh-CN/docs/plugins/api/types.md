@@ -231,6 +231,17 @@ description: calcite_v1 的枚举及批量记录布局。
 | `delete` | 3 | 删除文件。 |
 | `list` | 4 | 列出目录中的名称，每行一个。 |
 
+### PackSource
+
+`resource_pack_publish` 用什么制作资源包。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `file` | 0 | `plugins/<id>/files/` 下的成品 zip，原样提供。 |
+| `folder` | 1 | `plugins/<id>/files/` 下的文件夹，由 Calcite 打包成 zip。以点开头的名称不会包含在内。 |
+| `zip` | 2 | 成品 zip 的字节，原样提供。 |
+| `entries` | 3 | 由 Calcite 打包成 zip 的文件：一个无名 NBT 复合标签，从包内的每个路径（例如 `assets/minecraft/lang/en_us.json`）映射到以字节数组表示的内容。 |
+
 ### SocketKind
 
 异步套接字的类型。
@@ -552,6 +563,15 @@ description: calcite_v1 的枚举及批量记录布局。
 | `click` | 1 | 当前菜单收到了一次未被取消的点击。 |
 | `closed` | 2 | 视图已关闭且不再有效。 |
 | `rejected` | 3 | 请求的菜单未能打开。 |
+
+### VisibilityProfile
+
+`hide-ores-raycast` 向某个玩家显示多少内容，用于 `player_set_visibility_profile`。配置只会比管理员的设置显示得更少，绝不会更多。以后的版本可能会增加新的取值。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `ordinary` | 0 | 使用管理员的设置。 |
+| `strict_rays` | 1 | 视线从玩家眼睛当前所在的位置发出，而不是从即将到达的位置发出。 |
 
 ## 布局 {#layouts}
 

@@ -1105,7 +1105,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 73 | 1.8 | region | いいえ | `core` |
+| 73 | 1.10 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1129,7 +1129,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 74 | 1.8 | region | いいえ | `core` |
+| 74 | 1.10 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1148,7 +1148,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 75 | 1.8 | region | いいえ | `core` |
+| 75 | 1.10 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |

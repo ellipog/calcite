@@ -1105,7 +1105,7 @@ A committed gameplay action. This observation cannot cancel the action. Optional
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 73 | 1.8 | region | no | `core` |
+| 73 | 1.10 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1129,7 +1129,7 @@ A block item successfully placed its primary block. Reports the resulting state 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 74 | 1.8 | region | no | `core` |
+| 74 | 1.10 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1148,7 +1148,7 @@ A piston started moving blocks. Destinations may contain moving blocks until the
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 75 | 1.8 | region | no | `core` |
+| 75 | 1.10 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

@@ -104,11 +104,11 @@ El directorio de plugins solo acepta archivos con la forma que escribe `--pack-p
 
 ## Instalar y comprobar la confianza {#install-and-check-trust}
 
-Con el servidor detenido, copia solo `package.calcite` a `plugins/hello.calcite` en la carpeta del servidor. No lo descomprimas. Deja fuera de `plugins/` las bibliotecas sueltas, las carpetas de código fuente y los paquetes anteriores con el mismo ID para evitar duplicados.
+Un plugin de la tienda se instala con `/plugin install` ([Instalar plugins](../guide/installing-plugins.md)). Para probar un paquete propio, con el servidor detenido, copia solo `package.calcite` a `plugins/hello.calcite` en la carpeta del servidor. No lo descomprimas. Deja fuera de `plugins/` las bibliotecas sueltas, las carpetas de código fuente y los paquetes anteriores con el mismo ID para evitar duplicados.
 
 Inicia el servidor. Por defecto, un paquete que no figura en la lista ejecuta `plugin.wasm` si lo incluye y, si no, su biblioteca nativa. Con `require-trusted-plugins=true`, añade el ID del manifiesto a `trusted-plugins` para permitir la biblioteca nativa o selecciona su versión WASM con `wasm-plugins`. `trusted-source-plugins` solo autoriza compilaciones locales con `--safe-only` desde el código fuente. Consulta [calcite.properties](../guide/configuration.md#plugins).
 
-El código nativo se ejecuta sin aislamiento y puede ejecutarse en cuanto se abre la biblioteca. Por defecto, cada plugin recibe las capacidades que solicita, figure o no en la lista. Con `require-trusted-plugins=true`, `trusted-plugins` concede todas las capacidades solicitadas salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` y `protect_mining`. Confía en el ID, no en un archivo concreto. Verifica cada binario nativo antes de instalarlo, también cuando reemplace a otro.
+El código nativo se ejecuta sin aislamiento y puede ejecutarse en cuanto se abre la biblioteca. Por defecto, cada plugin recibe las capacidades que solicita, figure o no en la lista. Con `require-trusted-plugins=true`, `trusted-plugins` concede todas las capacidades solicitadas salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`. Confía en el ID, no en un archivo concreto. Verifica cada binario nativo antes de instalarlo, también cuando reemplace a otro.
 
 ## Rangos de jugadores {#player-ranks}
 

@@ -1105,7 +1105,7 @@ Acción del jugador ya realizada. No se puede cancelar. Los datos opcionales sol
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 73 | 1.8 | region | no | `core` |
+| 73 | 1.10 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1129,7 +1129,7 @@ Colocación confirmada del bloque principal tras las actualizaciones. Para cance
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 74 | 1.8 | region | no | `core` |
+| 74 | 1.10 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1148,7 +1148,7 @@ El pistón inició el movimiento. Comprueba el estado de destino cuando termine 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 75 | 1.8 | region | no | `core` |
+| 75 | 1.10 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

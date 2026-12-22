@@ -1105,7 +1105,7 @@ Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denn
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 73 | 1.8 | region | nei | `core` |
+| 73 | 1.10 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1129,7 +1129,7 @@ Hovedblokken er plassert og oppdatert. Bruk block_place for å avbryte før plas
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 74 | 1.8 | region | nei | `core` |
+| 74 | 1.10 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1148,7 +1148,7 @@ Stempelet har startet bevegelsen. Kontroller sluttilstanden før en innretning a
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 75 | 1.8 | region | nei | `core` |
+| 75 | 1.10 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
