@@ -8,7 +8,7 @@
 /// doesn't compile.
 module test.plugin_abi
 
-import plugin.abi_v1.{FN_DATA_WRITE, FN_EVENT_CANCEL, FN_SERVER_PLAYERS}
+import plugin.abi_v1.{FN_DATA_WRITE, FN_EVENT_CANCEL, FN_EVENT_CANCELLED, FN_EVENT_FLAGS, FN_SERVER_PLAYERS}
 import plugin.abi_v1.{
     ABILITIES_SIZE, ABI_MAJOR, ABI_MINOR, ABI_NAME, ABI_VERSION, Abilities, AbiHandle, BLOCK_POS_SIZE, BlockBox,
     BlockPos, CAPS_GRANTED, CAP_EVENTS, CAP_MODDED_CLIENTS, CAP_PLAYER_ADMIN, CAP_PROVIDERS, CAP_RAW_PACKETS,
@@ -30,11 +30,12 @@ import plugin.abi_v1.{
 }
 import plugin.wasm_v1.{IMPORT_MODULE, WASM_F64, WASM_I32, WASM_I64, valkinds, wasm_exports, wasm_import}
 import std.bytes
-import std.env.{os, script, variable}
+import std.env.{os, script}
 import std.fs.{copy, current_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.hash.{sha256}
 import std.path
-import std.process.{Command, Output, which}
+import std.process.{Command, Output}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -288,10 +289,15 @@ fn gating() {
     let wgen = CtxToken.make(SCOPE_WORLDGEN, false, 5, 1)
     let all_reg = Invocation { token: reg, granted: CAPS_GRANTED, features: FEATURES_ALL }
     let guard = Invocation { token: reg, granted: CAPS_GRANTED, features: FEATURES_ALL, audit: true, break_check: true }
+    let mining = Invocation { token: reg, granted: CAPS_GRANTED, features: FEATURES_ALL, break_check: true }
     let receipt = Invocation { token: reg, granted: CAPS_GRANTED, features: FEATURES_ALL, audit: true }
-    same(check_call(FN_EVENT_CANCEL, reg, guard), STATUS_OK, "the check can veto")
+    for mode in [guard, mining, receipt] {
+        same(check_call(FN_EVENT_FLAGS, reg, mode), STATUS_OK, "every handler can ask what it may do")
+        same(check_call(FN_EVENT_CANCELLED, reg, mode), STATUS_OK, "and whether the event is cancelled")
+        // `event_cancel` itself refuses an event that's over, with `denied` (CAL-2845).
+        same(check_call(FN_EVENT_CANCEL, reg, mode), STATUS_OK, "and try to cancel it")
+    }
     same(check_call(FN_DATA_WRITE, reg, guard), STATUS_WRONG_PHASE, "no guard writes")
-    same(check_call(FN_EVENT_CANCEL, reg, receipt), STATUS_WRONG_PHASE, "no cancellation after commit")
     same(check_call(FN_DATA_WRITE, reg, receipt), STATUS_OK, "a plugin may record a receipt")
     for mode in [guard, receipt] {
         same(check_call(FN_PLAYER_NAME, reg, mode), STATUS_OK, "the actor is available")
@@ -502,15 +508,6 @@ fn repo_root() -> String {
     }
 }
 
-fn calx_path() -> String? {
-    if let given = variable("CALX") {
-        if not given.is_empty() {
-            return some(given)
-        }
-    }
-    return which("calx")
-}
-
 fn run(calx: String, args: List<String>, dir: String) -> Output {
     return match Command.new(calx).args(args).dir(dir).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output() {
         ok(o) => o,
@@ -681,11 +678,9 @@ fn on_call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     let lib = if os() == "windows" { "out/sample.dll" } else if os() == "macos" { "out/libsample.dylib" } else { "out/libsample.so" }
     let native = run(calx.copy(), [String("build"), String("--plugin"), String("sample.calx"), String("-o"), String(lib)], plugin.copy())
     check(native.status.success() and is_file(path.join(plugin.copy(), lib)), "the sample plugin builds as a native --plugin:\n{native.text()}{native.error_text()}")
-    if which("wasm-ld") != none {
+    if has_wasm_ld() {
         let wasm = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("sample.calx"), String("-o"), String("out/sample.wasm")], plugin.copy())
         check(wasm.status.success() and is_file(path.join(plugin.copy(), "out/sample.wasm")), "the sample plugin builds for wasm32:\n{wasm.text()}{wasm.error_text()}")
-    } else {
-        println("no wasm-ld, so the wasm32 build is left out")
     }
 
     write_text(path.join(plugin.copy(), "wrong_scope.calx"), String(#"
@@ -728,14 +723,12 @@ pub fn main() {
     gating()
     virtual_menu_abi()
     dispatching()
-    if let calx = calx_path() {
+    if let calx = test_calx() {
         let root = repo_root()
         let scratch = temp_dir()!
         schema_and_generator(calx.copy(), root.copy(), scratch.copy())
         sdk_builds(calx, root, scratch.copy())
         remove_dir_all(scratch)!
-    } else {
-        println("no calx, so the generator and SDK build checks are skipped")
     }
     println("ok")
 }

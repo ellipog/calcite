@@ -130,7 +130,7 @@ De här berättar ingenting för klienterna och gäller från den nya processens
 | --- | --- |
 | `network-compression-threshold` | Var och en behåller den gräns den fick |
 | `enforce-secure-profile` | Var och en behåller det dess inloggning sa, och dess chatt kontrolleras efter det |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Ingenting: de är förbi sin inloggning |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Ingenting: de är förbi sin inloggning |
 | `max-players` | Ingen ansluten skickas bort |
 | `white-list`, `enforce-whitelist` | Ingen ansluten skickas bort |
 | `gamemode`, `force-gamemode` | Ingenting: de gäller när spelare ansluter |
@@ -318,7 +318,7 @@ Varje kvarts sekund, i slutet av en tick, skriver servern det som ändrats till 
 - varje chunk som ändrats under spelet: block som placerats eller brutits, kistor och andra blockentiteter som ändrats
 - entiteterna runt varje spelare, de som flyttat från en chunk till en annan, och varje inläst entitet var 10:e sekund.
 
-Varje skrivning är en omgång med en kontrollsumma, synkad till disken. Eftersom en spelare och kistan eller de släppta föremål som spelaren lämnat föremål till ligger i samma omgång, tar en krasch tillbaka dem tillsammans. Varje vanligt sparande av en spelare eller världens data går in i journalen innan det når sin fil, och varje dimensions sparande av entiteter loggas först till en egen journal, så journalen är aldrig äldre än världen. Själva världsmappen skrivs exakt som vanilla skriver den. Ett rent stopp tar bort journalen, och det gör också en hot restart när dess sparande ligger på disken.
+Varje skrivning är en omgång med en kontrollsumma, synkad till disken. Eftersom en spelare och kistan eller de släppta föremål som spelaren lämnat föremål till ligger i samma omgång, tar en krasch tillbaka dem tillsammans. Varje vanligt sparande av en spelare eller världens data går in i journalen innan det når sin fil, och varje dimensions sparande av entiteter loggas först till en egen journal, så journalen är aldrig äldre än världen. Själva världsmappen skrivs exakt som vanilla skriver den. Ett rent stopp tar bort journalen, och det gör också en hot restart när dess sparande ligger på disken. Om något inte kunde sparas behåller stoppet journalen och säger till i loggen, och nästa start återställer från den.
 
 Nästa start, innan världen läses, lägger tillbaka journalen i världen om varje omgång i den går att läsa felfritt: kontrollsummorna, varje fil och chunk som går att tolka, varje spelares fil som är spelarens egen, varje chunk som ligger där den säger, den här serverns dataversion, och att världens `level.dat` är en som journalen har sett, så att en värld som återställts från en säkerhetskopia inte skrivs över. En sista omgång som kraschen klippte av utelämnas. Om något misslyckas, och ingen tidigare start hade börjat använda journalen (nedan), flyttas hela journalen till `rescue/<level-name>/refused-<time>/`, ett fel loggas, och servern startar från världen som den senast sparades. Filer och regionfiler som journalen ersätter kopieras först till `rescue/<level-name>/applied-<time>/replaced/`, och de 3 senast använda journalerna behålls. Chunkar kommer tillbaka utan sitt ljus, som räknas ut igen när de läses in. Loggen säger vad som kom tillbaka:
 

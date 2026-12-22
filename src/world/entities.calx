@@ -41,7 +41,7 @@ import world.analog_output.{slots_signal}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
 import world.entity_facts.{attribute_max}
-import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, insecure_uuid, push_between}
+import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, PROJECTILE_PORTAL_DELAY, VEHICLE_PORTAL_DELAY, insecure_uuid, push_between}
 import chat.component.{Component}
 import world.combat.{Blame}
 import server.log.{Entry}
@@ -51,7 +51,7 @@ import std.time.{Instant}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, SENSOR_FOOD_TEMPTATIONS, Told, Near, OTHER, PLAYER, Tracker}
-import world.clip.{border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
+import world.clip.{BlockHit, border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
 import world.push_ups.{lift_by, shape_bounds}
 import world.rails.{CartOutput, detector_box}
@@ -109,7 +109,7 @@ import world.loot.{Asks, Attacked, LootEntity, LootParams}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
-import world.thrown.{Doser, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt}
+import world.thrown.{Doser, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt, pass_by}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -465,6 +465,15 @@ pub struct PearlOwner {
     pub alive: bool
     pub serial: i64
     pub won_game: bool = false
+}
+
+// What a projectile whose tick stopped for plugins to be asked about its hit met, the entity, or
+// none for a block; the chunk it began its tick in, which an ender pearl's ticket reads; and
+// whether they had the hit come to nothing (CAL-2763).
+struct HitAsk {
+    hit: ThrownHit?
+    from: (i32, i32)
+    cancelled: bool = false
 }
 
 /// What an ender pearl that landed took of its owner, not a player, in their level, `pearl_take`
@@ -1096,8 +1105,11 @@ impl MobAttack {
 }
 
 pub enum EntityMail {
+    // What plugins asked for as they heard of a hit, by its place among what the level's to do
+    // once the hit's delivered (CAL-2763).
+    HitOrders(usize)
     Brain(Told)
-    Mount(i32, i32, bool)
+    Mount(i32, i32, bool, (f64, f64, f64))
     Pearl(usize, i32, (i64, i64), (f64, f64, f64))
     PlayerPearl(i32, Box<PearlHit>)
     Impact(i32, (i64, i64), Box<Impact>)
@@ -2254,6 +2266,45 @@ pub struct CompactFalling {
     pub viewers: u64
 }
 
+/// An entity whose turn stopped after its enchantments, as they may have changed a player, and goes on
+/// with its step: its ID, and how far the nearest player was from it before them, squared. Whether a mob
+/// despawns goes by that, as vanilla looks before the mob's tick (CAL-2810).
+pub struct Enchanted {
+    pub id: i32
+    pub nearest: f64?
+}
+
+// What mobs keep of a list of players: where those who are no spectators stand, in order of x, and
+// about them all; where in the list each is by ID, and their boxes that may be pushed; and what a
+// villager reads of each. `same_place` compares what goes into it.
+struct PlayerPlaces {
+    near_players_ready: bool = false
+    near_players_x: List<f64> = List<f64>()
+    near_players_y: List<f64> = List<f64>()
+    near_players_z: List<f64> = List<f64>()
+    near_min_x: f64 = 0.0
+    near_max_x: f64 = 0.0
+    near_min_y: f64 = 0.0
+    near_max_y: f64 = 0.0
+    near_min_z: f64 = 0.0
+    near_max_z: f64 = 0.0
+    player_idx_ready: bool = false
+    player_idx_by_id: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
+    player_idx_fast: List<i32> = List<i32>()
+    player_push_boxes: List<Aabb?> = List<Aabb?>()
+    villager_player_nears_ready: bool = false
+    villager_player_nears_kind: i32 = -1
+    villager_player_nears: List<Shared<Near>> = List<Shared<Near>>()
+}
+
+impl PlayerPlaces {
+    fn forget(mut self) {
+        self.near_players_ready = false
+        self.player_idx_ready = false
+        self.villager_player_nears_ready = false
+    }
+}
+
 pub struct Entities {
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
@@ -2435,6 +2486,14 @@ pub struct Entities {
     /// Test-only: `plan_skips` widens no row by its own reach, its follow range, blast, speed or
     /// enchantments, so a turn reaching past the gap reaches the stop (CAL-2305).
     pub debug_skip_reach: bool = false
+    /// Test-only: no read that asks `reads_hot` goes by a hot row, so what it finds is held against
+    /// the row itself, byte for byte (CAL-2812). These read theirs without asking: the order of the
+    /// turns, `entered_at_row` and `peek_next_reg_entered`; which species is where,
+    /// `section_species`; whether one that doesn't tick has anything to send,
+    /// `track_non_player_send`; items merging; the runs of items and falling blocks; and, only in a
+    /// level that isn't split, the mobs ticked apart, `collect_iso_mob_wave`, and the chunk a turn
+    /// is in.
+    pub debug_no_hot_reads: bool = false
     /// Track entity moves and hopper transfers for the next rescue batch (CAL-1040).
     pub journaling: bool = false
     /// Whether what happens to items is to be told, and what did since it was last taken.
@@ -2470,27 +2529,18 @@ pub struct Entities {
     creaking_ids: List<i32> = List<i32>()
     copper_golem_ids: List<i32> = List<i32>()
     iron_golem_ids: List<i32> = List<i32>()
-    near_players_ready: bool = false
-    near_players_x: List<f64> = List<f64>()
-    near_players_y: List<f64> = List<f64>()
-    near_players_z: List<f64> = List<f64>()
-    near_min_x: f64 = 0.0
-    near_max_x: f64 = 0.0
-    near_min_y: f64 = 0.0
-    near_max_y: f64 = 0.0
-    near_min_z: f64 = 0.0
-    near_max_z: f64 = 0.0
-    player_idx_ready: bool = false
-    villager_player_nears_ready: bool = false
-    villager_player_nears_kind: i32 = -1
-    villager_player_nears: List<Shared<Near>> = List<Shared<Near>>()
-    player_idx_by_id: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
-    player_idx_fast: List<i32> = List<i32>()
-    player_push_boxes: List<Aabb?> = List<Aabb?>()
-    // Which list of players the above are of: 0 for the one the tick began with, else an owner's own,
-    // its place and one, where a player of its own left or came since, `own_lists` (CAL-2682).
+    // What's kept of the list of players the running owner's turns are given, first, and which list
+    // that is, `kept_list`: 0 for the one the tick began with, else an owner's own, its place and one,
+    // where a player of its own left, came or changed since, `own_lists` (CAL-2682, CAL-2810). The
+    // other lists' come after it, each at its number and one, so owners taking turns don't make them
+    // again each time.
+    places: List<PlayerPlaces> = [PlayerPlaces()]
     kept_list: usize = 0
     own_lists: List<bool> = List<bool>()
+    // How many times where players are in their list was made, for tests.
+    pub player_index_builds: usize = 0
+    // The mob whose turn goes on after its enchantments, `Enchanted`.
+    pub enchanted: Enchanted? = none
     item_ids: OpenHashSet<i32> = OpenHashSet<i32>()
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
@@ -2736,8 +2786,17 @@ pub struct Entities {
     // `tick_next` goes on with once its level's dealt the hits (CAL-159).
     paused_arrow: usize? = none
     // The fishing hook whose tick stopped at the block it struck, its handle, which the
-    // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491).
+    // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491);
+    // or the thrown item or fireball whose tick stopped at what it hit, `hit_ask` (CAL-2763).
     paused_hook: usize? = none
+    /// Whether plugins are to be asked about what projectiles hit, `projectile_hit`, as its level
+    /// sets it each tick; and the hit of the projectile whose tick stopped for them to be, that
+    /// of `paused_arrow` or `paused_hook` (CAL-2763).
+    pub asks_hits: bool = false
+    hit_ask: HitAsk? = none
+    /// Whether plugins are to be asked about what goes through a portal, `portal_use`, as its level
+    /// sets it each tick (CAL-2763).
+    pub asks_trips: bool = false
     // The boat whose tick stopped as its leash's began, at the end of `Entity.baseTick`, for the
     // knot its leash was saved tied to, its handle, which the next `tick_next` goes on
     // with once its level's got or made the knot (CAL-676, CAL-680).
@@ -2871,6 +2930,9 @@ pub struct Entities {
     // (D708).
     ticking: (i32, i32?)? = none
     riders: List<(i32, i32)> = List<(i32, i32)>()
+    // The end crystals gone in an owner's turn this split tick, each with the place in the tick list
+    // of what ticked then, for a dragon another owner holds (CAL-2653).
+    crystals_broken: List<(i32, usize)> = List<(i32, usize)>()
     // What got off something, to be put where it gets off where its level's blocks are at hand,
     // as the next entity's tick begins (D708).
     unseated: List<Unseat> = List<Unseat>()
@@ -3782,7 +3844,7 @@ impl Entities {
     // Whether the hot row `i`, where it's valid, may answer for a read of the row: it follows the
     // live row, so not where `source` gives the cut's (CAL-2677).
     fn reads_hot(self, i: usize) -> bool {
-        return i < self.hot.len() and not (self.cut_active and self.reads_cut(i))
+        return i < self.hot.len() and not self.debug_no_hot_reads and not (self.cut_active and self.reads_cut(i))
     }
 
     /// Whether a read of the entity `id` now goes by its hot row, for a test (CAL-2677).
@@ -4051,6 +4113,7 @@ impl Entities {
         var pending = List<(ArrowHit, (i64, i64)?)>()
         for i in start..hits.len() {
             var h = hits[i]
+            h.asked = i == start
             h.redirect = self.can_redirect(h.target)
             var who = self.remote_impact(h.target) ?? self.impact_uuid(h.target)
             if h.player {
@@ -4061,6 +4124,84 @@ impl Entities {
         }
         self.paused_arrow = none
         self.mail(EntityMail.Arrow(source, uuid, Box(attack), pending))
+    }
+
+    /// Whether a projectile's tick stopped with a hit yet to be dealt in full: for plugins to be
+    /// asked about it, or for its level to deal what a block does of it before it lands (CAL-2763).
+    pub fn hit_waits(self) -> bool {
+        if self.hit_ask != none or self.paused_hook != none {
+            return true
+        }
+        let a = self.stopped_arrow() else return false
+        return a.block_due != none
+    }
+
+    // The arrow whose tick stopped, `paused_arrow`, a copy.
+    fn stopped_arrow(self) -> Arrow? {
+        let at = self.paused_arrow else return none
+        let e = self.stores[self.source(at)].rows[self.offset[at]] else return none
+        let Entity.Arrow(a) = e.value else return none
+        return some(a.copy())
+    }
+
+    /// The arrow whose steps go on, `arrow_on`, as the next `tick_next` resumes it, if one's do: it
+    /// pierces what it hit, or plugins had it fly past (CAL-2763).
+    pub fn arrow_goes_on(self) -> i32? {
+        if self.hit_ask != none {
+            return none
+        }
+        let a = self.stopped_arrow() else return none
+        if a.body.removed or a.block_due != none or a.deflected_now or (a.pierce() <= 0i8 and not a.flies_on) {
+            return none
+        }
+        return some(a.body.id)
+    }
+
+    /// How many notes the owner whose turn it is has sent others this tick, none between turns
+    /// (CAL-2763).
+    pub fn mail_sent(self) -> usize? {
+        let k = self.running else return none
+        return some(self.stores[k].mail.len())
+    }
+
+    /// The hit `hit_waits` of, come to nothing.
+    pub fn cancel_hit(mut self) {
+        if let asked = mut self.hit_ask {
+            asked.cancelled = true
+        }
+    }
+
+    /// The arrow `id` doesn't meet `target` again, as plugins had it fly past; and where `on`, its
+    /// steps go on (CAL-2763).
+    pub fn arrow_passes(mut self, id: i32, target: i32, on: bool) {
+        let ids = self.passed_with(target)
+        var a = self.lend_arrow(id) else return
+        pass_by(mut a.passed, ids)
+        if on {
+            a.flies_on = true
+        }
+        self.give_back_arrow(a)
+    }
+
+    /// Whether the arrow `id` is still here and doesn't fly past `target`, `passed`.
+    pub fn arrow_meets(self, id: i32, target: i32) -> bool {
+        let i = self.at.get(id) else return false
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        let Entity.Arrow(a) = e.value else return false
+        if a.body.removed {
+            return false
+        }
+        let ids = a.passed else return true
+        return not ids.contains(target)
+    }
+
+    // What a projectile that flies past `target` meets none of: it, or every part of the ender
+    // dragon it's a part of (CAL-2763).
+    fn passed_with(self, target: i32) -> List<i32> {
+        if let (dragon, _) = self.part_of(target) {
+            return self.parts_of_dragon(dragon)
+        }
+        return [target]
     }
 
     pub fn continue_arrow(mut self, id: i32) {
@@ -9595,6 +9736,7 @@ impl Entities {
             if existed_at_cut {
                 self.at.departed.insert(id, (k, i))
                 self.at.departed_uuid.insert(u, (id, i))
+                self.crystal_broke(i, id)
             }
         }
         self.invalidate_hot(i)
@@ -9627,6 +9769,29 @@ impl Entities {
         self.gone.push(id)
         self.gone_after.push(self.heard)
         self.gone_shown.push(self.shown.len())
+    }
+
+    // The place in the tick list of what an owner's turn ticks now, its vehicle's for what rides it.
+    fn turn_place(self) -> usize? {
+        let k = self.running else return none
+        return if self.cursor == 0 { none } else { some(self.stores[k].turns[self.cursor - 1]) }
+    }
+
+    // Where `i` is an end crystal, `id`, going in an owner's turn, keeps it in `crystals_broken`.
+    fn crystal_broke(mut self, i: usize, id: i32) {
+        let place = self.turn_place() else return
+        let crystal = if let row = self.stores[self.home[i]].rows[self.offset[i]] {
+            if let Entity.Crystal(_) = row.value! { true } else { false }
+        } else { false }
+        if crystal {
+            self.crystals_broken.push((id, place))
+        }
+    }
+
+    // Whether the end crystal `id` broke this tick as something ticked that comes before `place` in
+    // the tick list, so what ticks there finds it gone, though the cut still has it (CAL-2653).
+    fn crystal_broke_before(self, id: i32, place: usize) -> bool {
+        return self.crystals_broken.any(|broken| broken.0 == id and broken.1 < place)
     }
 
     fn remove_fast_falling(mut self, i: usize, id: i32, uuid: (i64, i64)) {
@@ -11017,6 +11182,8 @@ impl Entities {
 
     /// Zero-copy check whether entity `id` might need `portal_ways_read` before its tick
     /// (currently inside a portal, or an arrow/thrown projectile/fireball that can enter one).
+    /// Where plugins are asked about trips, a falling block or an end crystal too, which go in the
+    /// tick a portal takes them in (CAL-2763).
     pub fn may_enter_portal(self, id: i32) -> bool {
         let idx = self.at.get(id) else return false
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return false
@@ -11033,10 +11200,10 @@ impl Entities {
                 m.living.body.portal_process != none
             },
             Entity.Cloud(c) => c.body.portal_process != none,
-            Entity.Crystal(c) => c.body.portal_process != none,
+            Entity.Crystal(c) => self.asks_trips or c.body.portal_process != none,
             Entity.Eye(eye) => eye.body.portal_process != none,
             Entity.Tnt(p) => p.body.portal_process != none,
-            Entity.Falling(p) => p.body.portal_process != none,
+            Entity.Falling(p) => self.asks_trips or p.body.portal_process != none,
             Entity.Boat(p) => p.body.portal_process != none,
             Entity.Cart(p) => p.body.portal_process != none,
             Entity.Knot(p) => p.body.portal_process != none,
@@ -11771,6 +11938,46 @@ impl Entities {
             }
         }
         return out
+    }
+
+    /// Whether an end portal out of the End leaves the entity `id` in it: it carries a player who
+    /// hasn't seen the credits, or is the pearl of one, `pearls_kept` (CAL-2763).
+    pub fn kept_in_end(self, id: i32) -> bool {
+        if self.carries_unseen(id) {
+            return true
+        }
+        let i = self.at.get(id) else return false
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        if let Entity.Thrown(p) = e.value {
+            if let u = p.owner {
+                return p.pearl and self.pearls_kept.contains(u)
+            }
+        }
+        return false
+    }
+
+    /// Plugins had the entity `id` not go through the portal it's in or about to be in: it's in
+    /// none, and can't go into one till it's been out of them for its time between portals,
+    /// `portalCooldown`, as if it had gone through (CAL-2763).
+    pub fn refuse_portal(mut self, id: i32) {
+        let i = self.at.get(id) else return
+        let delay = if let e = self.stores[self.source(i)].rows[self.offset[i]] {
+            match e.value! {
+                Entity.Arrow(_) | Entity.Thrown(_) | Entity.Fireball(_) => PROJECTILE_PORTAL_DELAY,
+                Entity.Boat(_) | Entity.Cart(_) => VEHICLE_PORTAL_DELAY,
+                Entity.Mob(kept) => {
+                    let m = kept.value else panic("empty mob")
+                    m.living.portal_delay
+                },
+                _ => PORTAL_DELAY,
+            }
+        } else {
+            return
+        }
+        var b = self.body_at(id) else return
+        b.portal_process = none
+        b.portal_cooldown = delay
+        self.put_body(id, b)
     }
 
     // Whether a player who hasn't seen the credits, `credits_unseen`, rides the entity `id`
@@ -12848,9 +13055,11 @@ impl Entities {
             return false
         }
         // A command can join two queues after the cut. Keep both independent
-        // for this tick and commit the pair on live rows at grouped handoff.
+        // for this tick and commit the pair on live rows at grouped handoff: onto
+        // what this found on top, though it got off `asked` since, and where that
+        // was (CAL-2632).
         if defer {
-            self.mail(EntityMail.Mount(rider, asked, force))
+            self.mail(EntityMail.Mount(rider, vehicle, force, (v.x, v.y, v.z)))
             return true
         }
         if r.vehicle != none {
@@ -17974,7 +18183,7 @@ impl Entities {
 
     fn scan_found_section_cached(self, sec: List<(i32, u32)>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
         let want_players = (kinds & PLAYERS) != 0
-        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.player_idx_ready
+        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.places[0].player_idx_ready
         for (id, cached_idx) in sec {
             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
@@ -17985,7 +18194,7 @@ impl Entities {
 
     fn scan_found_section(self, sec: List<i32>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
         let want_players = (kinds & PLAYERS) != 0
-        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.player_idx_ready
+        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.places[0].player_idx_ready
         for id in sec {
             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
@@ -18000,17 +18209,17 @@ impl Entities {
             if id >= 0 {
                 let u = usize.wrap(id)
                 if u < 8192usize {
-                    if u < self.player_idx_fast.len() {
-                        p_hit = self.player_idx_fast[u]
+                    if u < self.places[0].player_idx_fast.len() {
+                        p_hit = self.places[0].player_idx_fast[u]
                     }
-                } else if let pi = self.player_idx_by_id.get(id) {
+                } else if let pi = self.places[0].player_idx_by_id.get(id) {
                     p_hit = i32.wrap(pi)
                 }
-            } else if let pi = self.player_idx_by_id.get(id) {
+            } else if let pi = self.places[0].player_idx_by_id.get(id) {
                 p_hit = i32.wrap(pi)
             }
             if p_hit >= 0 {
-                if let pb = self.player_push_boxes[usize.wrap(p_hit)] {
+                if let pb = self.places[0].player_push_boxes[usize.wrap(p_hit)] {
                     if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                         out.push(id)
                     }
@@ -18019,9 +18228,9 @@ impl Entities {
             }
         } else if want_players and has_players and (if remote { self.area_players.contains(id) } else { self.players_in.contains(id) }) {
             if (self.remote_player(id) != none) == remote {
-                if filter_player_push and not remote and self.player_idx_ready {
-                    if let pi = self.player_idx_by_id.get(id) {
-                        if let pb = self.player_push_boxes[pi] {
+                if filter_player_push and not remote and self.places[0].player_idx_ready {
+                    if let pi = self.places[0].player_idx_by_id.get(id) {
+                        if let pb = self.places[0].player_push_boxes[pi] {
                             if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                                 out.push(id)
                             }
@@ -18521,7 +18730,9 @@ impl Entities {
         self.end = self.tick_list.len()
         self.compact_cursor = 0
         self.compact_end = self.compact_falling.len()
-        self.invalidate_near_players()
+        for kept in mut self.places {
+            kept.forget()
+        }
         self.kept_list = 0
         self.own_lists.clear()
         self.iso_early_ran = false
@@ -19768,10 +19979,10 @@ impl Entities {
             min_y: min_y,
             fast_lava: fast_lava,
             profile: profile,
-            near_ready: self.near_players_ready,
-            near_x: if self.near_players_ready { self.near_players_x.copy() } else { List<f64>() },
-            near_y: if self.near_players_ready { self.near_players_y.copy() } else { List<f64>() },
-            near_z: if self.near_players_ready { self.near_players_z.copy() } else { List<f64>() },
+            near_ready: self.places[0].near_players_ready,
+            near_x: if self.places[0].near_players_ready { self.places[0].near_players_x.copy() } else { List<f64>() },
+            near_y: if self.places[0].near_players_ready { self.places[0].near_players_y.copy() } else { List<f64>() },
+            near_z: if self.places[0].near_players_ready { self.places[0].near_players_z.copy() } else { List<f64>() },
         }
         if max_lanes <= 1usize or self.compact_live > 0usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
             return (0usize, empty_cfg)
@@ -20006,13 +20217,13 @@ impl Entities {
     }
 
     fn any_player_within_8(self, mx: f64, my: f64, mz: f64, players: List<Follower>) -> bool {
-        if self.near_players_ready {
-            if mx < self.near_min_x - 8.0 or mx > self.near_max_x + 8.0 or mz < self.near_min_z - 8.0 or mz > self.near_max_z + 8.0 {
+        if self.places[0].near_players_ready {
+            if mx < self.places[0].near_min_x - 8.0 or mx > self.places[0].near_max_x + 8.0 or mz < self.places[0].near_min_z - 8.0 or mz > self.places[0].near_max_z + 8.0 {
                 return false
             }
-            let n = self.near_players_x.len()
+            let n = self.places[0].near_players_x.len()
             for i in 0..n {
-                let px = self.near_players_x[i]
+                let px = self.places[0].near_players_x[i]
                 let dx = mx - px
                 if dx < -8.0 {
                     break
@@ -20020,11 +20231,11 @@ impl Entities {
                 if dx > 8.0 {
                     continue
                 }
-                let dz = mz - self.near_players_z[i]
+                let dz = mz - self.places[0].near_players_z[i]
                 if dz < -8.0 or dz > 8.0 {
                     continue
                 }
-                let dy = my - self.near_players_y[i]
+                let dy = my - self.places[0].near_players_y[i]
                 if dx * dx + dy * dy + dz * dz <= 64.0 {
                     return true
                 }
@@ -20228,7 +20439,7 @@ impl Entities {
             return true
         }
         if let hooked_at = self.paused_hook.take() {
-            self.resume_hook(hooked_at, f, m, t, blocks, mut sounds)
+            self.resume_hook(hooked_at, f, m, t, blocks, players, mut sounds)
             return true
         }
         if let knotted_at = self.paused_boat.take() {
@@ -20492,24 +20703,76 @@ impl Entities {
     fn resume_arrow<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
+        let asked = self.hit_ask.take()
         let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
-            Entity.Arrow(a) => self.arrow_on(at, a, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds),
+            Entity.Arrow(a) => {
+                if let ask = asked {
+                    self.arrow_lands(at, a, ask.cancelled, f, t, codecs, blocks, min_y, fast_lava, mut sounds)
+                } else {
+                    self.arrow_on(at, a, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
+                }
+            },
             other => self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(other)),
         }
     }
 
-    // A fishing hook's tick that stopped at the block it struck goes on, `hook_on` (CAL-1366).
-    fn resume_hook<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+    // A fishing hook's tick that stopped at the block it struck goes on, `hook_on` (CAL-1366); or
+    // a thrown item's or a fireball's that stopped at what it hit, once plugins were asked about
+    // it (CAL-2763).
+    fn resume_hook<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
+        let asked = self.hit_ask.take()
         let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
-            Entity.Thrown(p) => self.hook_on(at, p, f, m, t, blocks, mut sounds),
+            Entity.Thrown(p) => {
+                if let ask = asked {
+                    self.thrown_on(at, p, ask, f, m, t, blocks, players, mut sounds)
+                } else {
+                    self.hook_on(at, p, f, m, t, blocks, mut sounds)
+                }
+            },
+            Entity.Fireball(b) => {
+                if let ask = asked {
+                    self.fireball_on(at, b, ask, f, blocks, players, mut sounds)
+                } else {
+                    self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(Entity.Fireball(b)))
+                }
+            },
             other => self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(other)),
         }
+    }
+
+    // Whether plugins are to be asked about what a projectile's way `way` met, the entity `hit`,
+    // else the block there, before it does anything of it: not the world border, nor air
+    // (CAL-2763).
+    fn asks_hit<B: CollisionBlocks>(self, f: Facts, blocks: B, way: BlockHit, hit: ThrownHit?) -> bool {
+        if not self.asks_hits {
+            return false
+        }
+        if hit != none {
+            return true
+        }
+        return not way.missed and not way.border and not f.is_air(blocks.collision_state(way.bx, way.by, way.bz) ?? 0)
+    }
+
+    // The projectile `id` at `i`, back as `e` in the section `key` with what blocks did to it
+    // kept, its tick stopped at what its way `way` met, `ask`, for plugins to be asked about it,
+    // `Shown.HitAsk`, after `heard` of its tick's sounds; the next `tick_next` goes on with it,
+    // `resume_hook` or `resume_arrow` (CAL-2763).
+    fn stop_at_hit(mut self, i: usize, id: i32, e: own Entity, key: i64, way: BlockHit, ask: HitAsk, heard: usize) {
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(e))
+        self.move_section(id, key)
+        let target: i32? = if let h = ask.hit { some(h.target) } else { none }
+        let pos: (i32, i32, i32)? = if target == none { some((way.bx, way.by, way.bz)) } else { none }
+        self.shown.push(Shown.HitAsk(target, pos))
+        self.shown_by.push(id)
+        self.shown_after.push(heard)
+        self.heard = heard
+        self.hit_ask = some(ask)
     }
 
     // A boat's tick that stopped goes on, `boat_on`, what holds its leash found again, the knot
@@ -23882,40 +24145,11 @@ impl Entities {
             let targets = self.bullet_targets(b, owner, players)
             let hit = b.nearest(targets)
             b.bullet_go(f, t, blocks, mut sounds)
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            var deflected = false
-            if let h = hit {
-                if not b.body.removed {
-                    let (met, _) = self.deflects(h.target, false, mut b.body, mut sounds)
-                    deflected = met
-                }
+            if not b.body.removed and self.asks_hit(f, blocks, b.way, hit) {
+                self.stop_fireball(i, b, hit, sounds.len())
+                return
             }
-            if not b.body.removed and not deflected {
-                if let struck = b.bullet_hit(hit) {
-                    let id = b.body.id
-                    let state = blocks.collision_state(b.way.bx, b.way.by, b.way.bz) ?? 0
-                    // What the block, or the block where it met the world border, does of it first,
-                    // `onHitBlock`'s `onProjectileHit`, its level's to deal (CAL-491).
-                    if hit == none {
-                        if let s = b.block_struck(f, state) {
-                            self.struck_shown(mut b.acted, mut b.acted_after, id, b.body.bounding_box(), s, sounds.len())
-                        }
-                    }
-                    // `Projectile.onHit`'s `PROJECTILE_LAND`, then `destroy`'s `ENTITY_DAMAGE` where
-                    // it is, both made by it (CAL-275), its level's to post after what it hit is
-                    // hurt and given levitation, or its burst's shown (CAL-953).
-                    let by = EventSource { id: id, uuid: some(b.body.uuid), owner: b.owner }
-                    var bullet = struck
-                    bullet.land = some(landing(by, hit, (b.way.bx, b.way.by, b.way.bz), state))
-                    self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
-                    b.acted.clear()
-                    b.acted_after.clear()
-                    self.shown.push(Shown.Fireballed(bullet))
-                    self.shown_by.push(id)
-                    self.shown_after.push(sounds.len())
-                    b.body.removed = true
-                }
-            }
+            self.bullet_met(mut b, hit, false, f, blocks, mut sounds)
             b.bullet_end(target, f, blocks)
         } else if b.too_high(self.max_y) {
             if let high = b.burst_above(self.max_y) {
@@ -23932,26 +24166,126 @@ impl Entities {
             let hit = b.nearest(targets)
             b.go(f, t, blocks, hit, mut sounds)
             b.tick_end(f, t, blocks, min_y, fast_lava, owner, mut sounds)
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            // `WindCharge.deflect` refuses while `noDeflectTicks > 0`, before `WindCharge.tick`
-            // decrements it (CAL-1423).
-            var deflected = false
-            if let h = hit {
-                if not b.body.removed {
-                    let (met, reversed) = self.deflects_with(h.target, wind_kind(b.kind), b.kind == WIND_CHARGE and b.no_deflect > 0, mut b.body, mut sounds)
-                    deflected = met
-                    if reversed {
-                        b.acceleration = b.acceleration * 0.5
-                    }
-                }
+            if not b.body.removed and self.asks_hit(f, blocks, b.way, hit) {
+                self.stop_fireball(i, b, hit, sounds.len())
+                return
             }
-            if not deflected {
-                self.fireball_hit(mut b, f, blocks, hit, owner, sounds.len())
-            }
-            if b.no_deflect > 0 {
-                b.no_deflect -= 1
+            self.fireball_met(mut b, hit, false, f, blocks, owner, mut sounds)
+        }
+        self.fireball_done(i, b, sounds.len())
+    }
+
+    // What the shulker's bullet `b` met, `hit` the entity, else a block or the world border, or
+    // nothing (CAL-200); where plugins had that come to nothing, `cancelled`, it goes past the
+    // entity, or is gone at the block without a burst (CAL-2763).
+    fn bullet_met<B: CollisionBlocks>(mut self, b: mut Fireball, hit: ThrownHit?, cancelled: bool, f: Facts, blocks: B, sounds: mut List<EntitySound>) {
+        if cancelled {
+            self.fireball_let_by(mut b, hit)
+            return
+        }
+        // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
+        var deflected = false
+        if let h = hit {
+            if not b.body.removed {
+                let (met, _) = self.deflects(h.target, false, mut b.body, mut sounds)
+                deflected = met
             }
         }
+        if b.body.removed or deflected {
+            return
+        }
+        let struck = b.bullet_hit(hit) else return
+        let id = b.body.id
+        let state = blocks.collision_state(b.way.bx, b.way.by, b.way.bz) ?? 0
+        // What the block, or the block where it met the world border, does of it first,
+        // `onHitBlock`'s `onProjectileHit`, its level's to deal (CAL-491).
+        if hit == none {
+            if let s = b.block_struck(f, state) {
+                self.struck_shown(mut b.acted, mut b.acted_after, id, b.body.bounding_box(), s, sounds.len())
+            }
+        }
+        // `Projectile.onHit`'s `PROJECTILE_LAND`, then `destroy`'s `ENTITY_DAMAGE` where it is,
+        // both made by it (CAL-275), its level's to post after what it hit is hurt and given
+        // levitation, or its burst's shown (CAL-953).
+        let by = EventSource { id: id, uuid: some(b.body.uuid), owner: b.owner }
+        var bullet = struck
+        bullet.land = some(landing(by, hit, (b.way.bx, b.way.by, b.way.bz), state))
+        self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
+        b.acted.clear()
+        b.acted_after.clear()
+        self.shown.push(Shown.Fireballed(bullet))
+        self.shown_by.push(id)
+        self.shown_after.push(sounds.len())
+        b.body.removed = true
+    }
+
+    // What any other fireball or wind charge `b` met, `hit` the entity and `owner` its owner,
+    // `fireball_hit`; where plugins had that come to nothing, `cancelled`, as `bullet_met`
+    // (CAL-2763).
+    fn fireball_met<B: CollisionBlocks>(mut self, b: mut Fireball, hit: ThrownHit?, cancelled: bool, f: Facts, blocks: B, owner: OwnerView?, sounds: mut List<EntitySound>) {
+        // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
+        // `WindCharge.deflect` refuses while `noDeflectTicks > 0`, before `WindCharge.tick`
+        // decrements it (CAL-1423).
+        var deflected = false
+        if cancelled {
+            self.fireball_let_by(mut b, hit)
+        } else if let h = hit {
+            if not b.body.removed {
+                let (met, reversed) = self.deflects_with(h.target, wind_kind(b.kind), b.kind == WIND_CHARGE and b.no_deflect > 0, mut b.body, mut sounds)
+                deflected = met
+                if reversed {
+                    b.acceleration = b.acceleration * 0.5
+                }
+            }
+        }
+        if not cancelled and not deflected {
+            self.fireball_hit(mut b, f, blocks, hit, owner, sounds.len())
+        }
+        if b.no_deflect > 0 {
+            b.no_deflect -= 1
+        }
+    }
+
+    // The hit `hit` of the fireball `b`, a block's where none, come to nothing: past the entity
+    // for good, or gone at the block (CAL-2763).
+    fn fireball_let_by(self, b: mut Fireball, hit: ThrownHit?) {
+        match hit {
+            some(h) => pass_by(mut b.passed, self.passed_with(h.target)),
+            none => b.body.removed = true,
+        }
+    }
+
+    // The fireball `fireball` at `i`, its tick stopped at what it met, `stop_at_hit` (CAL-2763).
+    fn stop_fireball(mut self, i: usize, fireball: own Fireball, hit: ThrownHit?, heard: usize) {
+        var b = fireball
+        let id = b.body.id
+        self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
+        b.acted.clear()
+        b.acted_after.clear()
+        let key = section_key(b.body.x, b.body.y, b.body.z)
+        let way = b.way
+        self.stop_at_hit(i, id, Entity.Fireball(b), key, way, HitAsk { hit: hit, from: (0, 0) }, heard)
+        self.paused_hook = some(i)
+    }
+
+    // The fireball at `i` goes on from what it met, plugins asked about it, `ask` (CAL-2763).
+    fn fireball_on<B: CollisionBlocks>(mut self, i: usize, fireball: own Fireball, ask: HitAsk, f: Facts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var b = fireball
+        if b.kind == SHULKER_BULLET {
+            self.bullet_met(mut b, ask.hit, ask.cancelled, f, blocks, mut sounds)
+            let target = self.homing_of(b.target, players)
+            b.bullet_end(target, f, blocks)
+        } else {
+            let owner = self.owner_of(b.owner, players)
+            self.fireball_met(mut b, ask.hit, ask.cancelled, f, blocks, owner, mut sounds)
+        }
+        self.fireball_done(i, b, sounds.len())
+    }
+
+    // The fireball `fireball` back at `i` with its tick done, `heard` its sounds: what blocks did
+    // to it kept, and it moved into its section, or gone.
+    fn fireball_done(mut self, i: usize, fireball: own Fireball, heard: usize) {
+        var b = fireball
         let id = b.body.id
         self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
         b.acted.clear()
@@ -23959,7 +24293,7 @@ impl Entities {
         let key = section_key(b.body.x, b.body.y, b.body.z)
         let removed = b.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Fireball(b)))
-        self.heard = sounds.len()
+        self.heard = heard
         if removed {
             self.remove(id)
         } else {
@@ -24457,15 +24791,9 @@ impl Entities {
         // wherever they are; one whose owner's dead goes where `ender_pearls_vanish_on_death`
         // has it, its tick passed over, but not while they watch the credits, `wonGame`
         // (CAL-707).
-        let (cx, cz) = (i32.saturate(p.body.x.floor()) >> 4, i32.saturate(p.body.z.floor()) >> 4)
-        var pearl_owner: PearlOwner? = none
-        if p.pearl {
-            pearl_owner = self.pearl_owner_of(p.owner)
-            if let o = pearl_owner {
-                if not o.alive and not o.won_game and self.pearls_vanish {
-                    p.body.removed = true
-                }
-            }
+        let from = (i32.saturate(p.body.x.floor()) >> 4, i32.saturate(p.body.z.floor()) >> 4)
+        if self.pearl_vanishes(p) {
+            p.body.removed = true
         }
         if p.spit and not p.body.removed {
             // A llama's spit's own tick, `LlamaSpit.tick` (CAL-201): `Projectile.tick`'s and
@@ -24475,18 +24803,11 @@ impl Entities {
             p.spit_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut sounds)
             let targets = self.thrown_targets(p, owner, players)
             let hit = p.nearest(targets)
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            var deflected = false
-            if let h = hit {
-                if not p.body.removed {
-                    let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                    deflected = met
-                }
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+                self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
+                return
             }
-            if not deflected {
-                self.spit_hit(mut p, f, blocks, hit, sounds.len())
-            }
-            p.spit_end(f, blocks)
+            self.thrown_met(mut p, hit, false, f, m, blocks, players, mut sounds)
         } else if p.rocket and not p.body.removed {
             // A firework rocket's own tick, `FireworkRocketEntity.tick` (CAL-214):
             // `Projectile.tick`'s and `baseTick` first, its motion sped up, and what it hits along
@@ -24540,23 +24861,11 @@ impl Entities {
             if p.attached == none {
                 p.rocket_move(f, m, t, blocks, mut sounds)
             }
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            var deflected = false
-            if let h = hit {
-                if not p.body.removed {
-                    let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                    deflected = met
-                }
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+                self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
+                return
             }
-            if deflected {
-                p.body.needs_sync = true
-            } else {
-                self.rocket_hit(mut p, f, m, blocks, players, hit, sounds.len())
-            }
-            if p.rocket_end(mut sounds) {
-                let seen = not p.body.removed
-                self.burst(mut p, f, m, blocks, players, seen, none, sounds.len())
-            }
+            self.thrown_met(mut p, hit, false, f, m, blocks, players, mut sounds)
         } else if p.bobber and not p.body.removed {
             // A fishing hook's own tick, `FishingHook.tick` (CAL-214): its owner, a player among
             // `players` or in another level, `hook_owner` (CAL-680), keeps it where they can still
@@ -24581,57 +24890,17 @@ impl Entities {
             let look = p.hook_start(f, m, t, blocks, min_y, fast_lava, owner, keeps, sky, self.game_time, border, hooked, mut sounds)
             if look == 1 {
                 let targets = self.hook_targets(p, owner, players)
-                match p.nearest(targets) {
-                    some(h) => {
-                        // A breeze it hit turns it back, and it hooks nothing, `hitTargetOrDeflectSelf`
-                        // (CAL-421).
-                        let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                        if not met {
-                            // A projectile of `#redirectable_projectile` it hit sent on first,
-                            // `onRedirectProjectile`, by its owner, then hooked (CAL-416,
-                            // CAL-1358).
-                            if self.redirects(h.target) {
-                                p.acted.push(Acted.Redirected((h.target, p.owner)))
-                                p.acted_after.push(sounds.len())
-                            }
-                            p.set_hooked(some(h.target))
-                            // `Projectile.onHit`'s `PROJECTILE_LAND` at the hit, made by it (CAL-275).
-                            p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, some(h), (p.way.bx, p.way.by, p.way.bz), 0))
-                            p.acted_after.push(sounds.len())
-                        }
-                    },
-                    none => {
-                        let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
-                        if let s = p.hook_hit_block(f, state) {
-                            // What the block does of it, its level's to deal first, `Shown.Struck`,
-                            // after its tick's sounds so far and its particles; it goes on once
-                            // that's dealt, as what it did to the block may change how it moves,
-                            // `hook_on` (CAL-491).
-                            let id = p.body.id
-                            self.spray_shown(mut p)
-                            self.struck_shown(mut p.acted, mut p.acted_after, id, p.body.bounding_box(), s, sounds.len())
-                            let key = section_key(p.body.x, p.body.y, p.body.z)
-                            self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Thrown(p)))
-                            self.move_section(id, key)
-                            self.heard = sounds.len()
-                            self.paused_hook = some(i)
-                            return
-                        }
-                        // `Projectile.onHit`'s `PROJECTILE_LAND` on the block, made by it, where it
-                        // didn't bounce off the world border (CAL-275).
-                        if not p.way.missed and not p.way.border {
-                            p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, none, (p.way.bx, p.way.by, p.way.bz), state))
-                            p.acted_after.push(sounds.len())
-                        }
-                    },
+                let hit = p.nearest(targets)
+                if self.asks_hit(f, blocks, p.way, hit) {
+                    self.spray_shown(mut p)
+                    self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
+                    return
                 }
+                self.hook_met(i, p, hit, false, f, m, t, blocks, mut sounds)
+                return
             }
             if look >= 0 {
-                // The boats about it, which it collides with as it moves, `move(MoverType.SELF)`'s
-                // `getEntityCollisions`, `canBeCollidedWith` (CAL-418).
-                p.body.others = self.boat_boxes_near(p.body)
-                p.hook_end(f, m, t, blocks, mut sounds)
-                p.body.others.clear()
+                self.hook_moves(mut p, f, m, t, blocks, mut sounds)
             }
             self.spray_shown(mut p)
         } else if not p.body.removed {
@@ -24642,18 +24911,144 @@ impl Entities {
             let hit = p.nearest(targets)
             p.go(f, t, blocks, hit, mut sounds)
             p.tick_end(f, t, blocks, min_y, fast_lava, owner, mut sounds)
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            var deflected = false
-            if let h = hit {
-                if not p.body.removed {
-                    let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                    deflected = met
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+                self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
+                return
+            }
+            self.thrown_met(mut p, hit, false, f, m, blocks, players, mut sounds)
+        }
+        self.thrown_done(i, p, from, sounds.len())
+    }
+
+    // What the thrown item `p`, no fishing hook, met, `hit` the entity, else a block or the world
+    // border, or nothing, and the rest of its tick after: a breeze it hit turns it back, and it
+    // hits nothing, `hitTargetOrDeflectSelf` (CAL-421); else a llama's spit's hit, `spit_hit`, and
+    // its move; a firework rocket's, `rocket_hit`, and its life; or any other's, `thrown_hit`.
+    // Where plugins had that come to nothing, `cancelled`, it goes past the entity, or is gone at
+    // the block with nothing of it, but a rocket flies on (CAL-2763).
+    fn thrown_met<B: CollisionBlocks>(mut self, p: mut ThrownItem, hit: ThrownHit?, cancelled: bool, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var deflected = false
+        if let h = hit {
+            if cancelled {
+                pass_by(mut p.passed, self.passed_with(h.target))
+            } else if not p.body.removed {
+                let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
+                deflected = met
+            }
+        } else if cancelled and not p.rocket {
+            p.body.removed = true
+        }
+        if p.spit {
+            if not cancelled and not deflected {
+                self.spit_hit(mut p, f, blocks, hit, sounds.len())
+            }
+            p.spit_end(f, blocks)
+        } else if p.rocket {
+            if deflected {
+                p.body.needs_sync = true
+            } else if not cancelled {
+                self.rocket_hit(mut p, f, m, blocks, players, hit, sounds.len())
+            }
+            if p.rocket_end(mut sounds) {
+                let seen = not p.body.removed
+                self.burst(mut p, f, m, blocks, players, seen, none, sounds.len())
+            }
+        } else if not cancelled and not deflected {
+            self.thrown_hit(mut p, f, blocks, hit, sounds.len())
+        }
+    }
+
+    // What the fishing hook at `i` met, `hit` the entity, else a block or the world border, or
+    // nothing, then its move (CAL-214). Where plugins had that come to nothing, `cancelled`, it
+    // goes past the entity, or rests at the block, which does nothing of it (CAL-2763).
+    fn hook_met<B: CollisionBlocks + Rain + Gateways + MobLight>(mut self, i: usize, hook: own ThrownItem, hit: ThrownHit?, cancelled: bool, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        var p = hook
+        if let h = hit {
+            if cancelled {
+                pass_by(mut p.passed, self.passed_with(h.target))
+            } else {
+                // A breeze it hit turns it back, and it hooks nothing, `hitTargetOrDeflectSelf`
+                // (CAL-421).
+                let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
+                if not met {
+                    // A projectile of `#redirectable_projectile` it hit sent on first,
+                    // `onRedirectProjectile`, by its owner, then hooked (CAL-416, CAL-1358).
+                    if self.redirects(h.target) {
+                        p.acted.push(Acted.Redirected((h.target, p.owner)))
+                        p.acted_after.push(sounds.len())
+                    }
+                    p.set_hooked(some(h.target))
+                    // `Projectile.onHit`'s `PROJECTILE_LAND` at the hit, made by it (CAL-275).
+                    p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, some(h), (p.way.bx, p.way.by, p.way.bz), 0))
+                    p.acted_after.push(sounds.len())
                 }
             }
-            if not deflected {
-                self.thrown_hit(mut p, f, blocks, hit, sounds.len())
+        } else {
+            let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
+            if let s = p.hook_hit_block(f, state) {
+                if not cancelled {
+                    // What the block does of it, its level's to deal first, `Shown.Struck`, after
+                    // its tick's sounds so far and its particles; it goes on once that's dealt, as
+                    // what it did to the block may change how it moves, `hook_on` (CAL-491).
+                    let id = p.body.id
+                    self.spray_shown(mut p)
+                    self.struck_shown(mut p.acted, mut p.acted_after, id, p.body.bounding_box(), s, sounds.len())
+                    let key = section_key(p.body.x, p.body.y, p.body.z)
+                    self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Thrown(p)))
+                    self.move_section(id, key)
+                    self.heard = sounds.len()
+                    self.paused_hook = some(i)
+                    return
+                }
+            }
+            // `Projectile.onHit`'s `PROJECTILE_LAND` on the block, made by it, where it didn't
+            // bounce off the world border (CAL-275).
+            if not p.way.missed and not p.way.border {
+                p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, none, (p.way.bx, p.way.by, p.way.bz), state))
+                p.acted_after.push(sounds.len())
             }
         }
+        self.hook_moves(mut p, f, m, t, blocks, mut sounds)
+        self.spray_shown(mut p)
+        self.thrown_done(i, p, (0, 0), sounds.len())
+    }
+
+    // The fishing hook `p`'s move, `hook_end`, among the boats about it, which it collides with,
+    // `move(MoverType.SELF)`'s `getEntityCollisions`, `canBeCollidedWith` (CAL-418).
+    fn hook_moves<B: CollisionBlocks + Rain + Gateways + MobLight>(self, p: mut ThrownItem, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        p.body.others = self.boat_boxes_near(p.body)
+        p.hook_end(f, m, t, blocks, mut sounds)
+        p.body.others.clear()
+    }
+
+    // The thrown item `thrown` at `i`, its tick stopped at what it met, `stop_at_hit` (CAL-2763).
+    fn stop_thrown(mut self, i: usize, thrown: own ThrownItem, ask: HitAsk, heard: usize) {
+        var p = thrown
+        let id = p.body.id
+        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+        p.acted.clear()
+        p.acted_after.clear()
+        let key = section_key(p.body.x, p.body.y, p.body.z)
+        let way = p.way
+        self.stop_at_hit(i, id, Entity.Thrown(p), key, way, ask, heard)
+        self.paused_hook = some(i)
+    }
+
+    // The thrown item at `i` goes on from what it met, plugins asked about it, `ask` (CAL-2763).
+    fn thrown_on<B: CollisionBlocks + Rain + Gateways + MobLight>(mut self, i: usize, thrown: own ThrownItem, ask: HitAsk, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var p = thrown
+        if p.bobber {
+            self.hook_met(i, p, ask.hit, ask.cancelled, f, m, t, blocks, mut sounds)
+            return
+        }
+        self.thrown_met(mut p, ask.hit, ask.cancelled, f, m, blocks, players, mut sounds)
+        self.thrown_done(i, p, ask.from, sounds.len())
+    }
+
+    // The end of a thrown item's tick, `thrown` at `i`, which began in the chunk `from`, `heard`
+    // its sounds.
+    fn thrown_done(mut self, i: usize, thrown: own ThrownItem, from: (i32, i32), heard: usize) {
+        var p = thrown
         // Then, still here, its ticket put again about the chunk it's in, `ENDER_PEARL`, where its
         // owner's a player, once its timer's out or it's come into another chunk, `ticketTimer`
         // then its ticket's ticks less one (D579), and it's among their pearls,
@@ -24661,8 +25056,8 @@ impl Entities {
         if p.pearl and not p.body.removed {
             p.ticket_timer -= 1
             let (nx, nz) = (i32.saturate(p.body.x.floor()) >> 4, i32.saturate(p.body.z.floor()) >> 4)
-            if let o = pearl_owner {
-                if p.ticket_timer <= 0 or nx != cx or nz != cz {
+            if let o = self.pearl_owner_of(p.owner) {
+                if p.ticket_timer <= 0 or (nx, nz) != from {
                     p.registered = o.serial
                     self.pearl_tickets.push((nx, nz))
                     p.ticket_timer = PEARL_TICKET_TICKS - 1
@@ -24676,7 +25071,7 @@ impl Entities {
         let key = section_key(p.body.x, p.body.y, p.body.z)
         let removed = p.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Thrown(p)))
-        self.heard = sounds.len()
+        self.heard = heard
         if removed {
             self.remove(id)
         } else {
@@ -24704,23 +25099,9 @@ impl Entities {
         let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
         p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, none, (p.way.bx, p.way.by, p.way.bz), state))
         p.acted_after.push(sounds.len())
-        p.body.others = self.boat_boxes_near(p.body)
-        p.hook_end(f, m, t, blocks, mut sounds)
-        p.body.others.clear()
+        self.hook_moves(mut p, f, m, t, blocks, mut sounds)
         self.spray_shown(mut p)
-        let id = p.body.id
-        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
-        p.acted.clear()
-        p.acted_after.clear()
-        let key = section_key(p.body.x, p.body.y, p.body.z)
-        let removed = p.body.removed
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Thrown(p)))
-        self.heard = sounds.len()
-        if removed {
-            self.remove(id)
-        } else {
-            self.move_section(id, key)
-        }
+        self.thrown_done(i, p, (0, 0), sounds.len())
     }
 
     // The player owning an ender pearl of the UUID `owner`, as `findOwnerIncludingDeadPlayer`
@@ -25372,7 +25753,10 @@ impl Entities {
         // Turned back by what it hit, a breeze, its steps end, pierce as it may (CAL-861).
         let deflected = a.deflected_now
         a.deflected_now = false
-        if not a.body.removed and a.pierce() > 0i8 and not deflected {
+        // On past what plugins had it fly past, where it hit nothing else (CAL-2763).
+        let flies_on = a.flies_on
+        a.flies_on = false
+        if not a.body.removed and (a.pierce() > 0i8 or flies_on) and not deflected {
             let owner = if self.delivering == none { self.owner_of(a.owner, players) } else { none }
             self.arrow_steps(i, a, owner, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
             return
@@ -25391,27 +25775,7 @@ impl Entities {
     fn arrow_steps<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, arrow: own Arrow, owner: OwnerView?, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var a = arrow
         if not a.body.removed {
-            let from = (a.body.x, a.body.y, a.body.z)
-            let end = (a.way.x, a.way.y, a.way.z)
-            // hits covers the whole segment to way, not just the first stop.
-            // Delivery consumed its frozen intersections. Only the remaining
-            // movement and block callbacks can still run, even on another resume.
-            let hits = if self.delivering != none {
-                List<ArrowHit>()
-            } else {
-                let targets = self.targets_of(a, owner, players)
-                a.hits(f, m, blocks, targets, from, end, self.border ?? widest_border())
-            }
-            if hits.is_empty() {
-                a.body.x = a.way.x
-                a.body.y = a.way.y
-                a.body.z = a.way.z
-            } else {
-                a.body.x = hits[0].x
-                a.body.y = hits[0].y
-                a.body.z = hits[0].z
-            }
-            a.step_acts(f, t, blocks, from, mut sounds)
+            let hits = self.arrow_step(mut a, owner, f, m, t, blocks, players, mut sounds)
             a.step_portal(blocks, sounds.len())
             if hits.is_empty() {
                 if not a.body.removed and not a.way.missed and a.way.border {
@@ -25420,32 +25784,12 @@ impl Entities {
                     a.turn_back()
                     a.body.needs_sync = true
                 } else if not a.body.removed and not a.way.missed {
-                    let state = blocks.collision_state(a.way.bx, a.way.by, a.way.bz) ?? 0
-                    if not f.is_air(state) {
-                        if a.struck_by_level(f, state) {
-                            // What the block does of it, its level's to deal first,
-                            // `Shown.Struck`, after its tick's sounds so far; it lands as it goes
-                            // on, `arrow_on` (CAL-159).
-                            let id = a.body.id
-                            self.keep_acted(id, a.body.bounding_box(), a.acted, a.acted_after)
-                            a.acted.clear()
-                            a.acted_after.clear()
-                            a.block_due = some(state)
-                            let struck = a.struck_block(state)
-                            let key = section_key(a.body.x, a.body.y, a.body.z)
-                            self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Arrow(a)))
-                            self.move_section(id, key)
-                            self.shown.push(Shown.Struck(struck))
-                            self.shown_by.push(id)
-                            self.shown_after.push(sounds.len())
-                            self.heard = sounds.len()
-                            self.paused_arrow = some(i)
-                            return
-                        }
-                        a.hit_block(state, codecs.state_saved(state), mut sounds)
-                        a.landed(state, sounds.len())
+                    if self.asks_hit(f, blocks, a.way, none) {
+                        self.stop_arrow(i, a, sounds.len())
+                        return
                     }
-                    a.body.needs_sync = true
+                    self.arrow_lands(i, a, false, f, t, codecs, blocks, min_y, fast_lava, mut sounds)
+                    return
                 }
             } else if not a.body.removed and not a.body.no_physics {
                 let id = a.body.id
@@ -25465,6 +25809,80 @@ impl Entities {
         }
         a.tick_end(f, t, blocks, min_y, fast_lava, mut sounds)
         self.arrow_done(i, a, sounds.len())
+    }
+
+    // The arrow `a` moved along its way to the first of what it hits, given, the nearest first, or
+    // to its end, and what the blocks it went through do to it.
+    fn arrow_step<B: CollisionBlocks + Rain + Gateways>(self, a: mut Arrow, owner: OwnerView?, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) -> List<ArrowHit> {
+        let from = (a.body.x, a.body.y, a.body.z)
+        let end = (a.way.x, a.way.y, a.way.z)
+        // hits covers the whole segment to way, not just the first stop.
+        // Delivery consumed its frozen intersections. Only the remaining
+        // movement and block callbacks can still run, even on another resume.
+        let hits = if self.delivering != none {
+            List<ArrowHit>()
+        } else {
+            let targets = self.targets_of(a, owner, players)
+            a.hits(f, m, blocks, targets, from, end, self.border ?? widest_border())
+        }
+        if hits.is_empty() {
+            a.body.x = a.way.x
+            a.body.y = a.way.y
+            a.body.z = a.way.z
+        } else {
+            a.body.x = hits[0].x
+            a.body.y = hits[0].y
+            a.body.z = hits[0].z
+        }
+        a.step_acts(f, t, blocks, from, mut sounds)
+        return hits
+    }
+
+    // The arrow at `i` on the block its way met, where that's still there: what the block does of
+    // it, its level's to deal first, `Shown.Struck`, after its tick's sounds so far, it landing as
+    // it goes on, `arrow_on` (CAL-159); else it lands, `hit_block`, its state kept as `codecs`
+    // save it; then the end of its tick. Where plugins had the hit come to nothing, `cancelled`,
+    // it lands all the same, but the block does nothing of it (CAL-2763).
+    fn arrow_lands<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, arrow: own Arrow, cancelled: bool, f: Facts, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
+        var a = arrow
+        let state = blocks.collision_state(a.way.bx, a.way.by, a.way.bz) ?? 0
+        if not f.is_air(state) {
+            if not cancelled and a.struck_by_level(f, state) {
+                let id = a.body.id
+                self.keep_acted(id, a.body.bounding_box(), a.acted, a.acted_after)
+                a.acted.clear()
+                a.acted_after.clear()
+                a.block_due = some(state)
+                let struck = a.struck_block(state)
+                let key = section_key(a.body.x, a.body.y, a.body.z)
+                self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Arrow(a)))
+                self.move_section(id, key)
+                self.shown.push(Shown.Struck(struck))
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.heard = sounds.len()
+                self.paused_arrow = some(i)
+                return
+            }
+            a.hit_block(state, codecs.state_saved(state), mut sounds)
+            a.landed(state, sounds.len())
+        }
+        a.body.needs_sync = true
+        a.tick_end(f, t, blocks, min_y, fast_lava, mut sounds)
+        self.arrow_done(i, a, sounds.len())
+    }
+
+    // The arrow `arrow` at `i`, its tick stopped at the block it met, `stop_at_hit` (CAL-2763).
+    fn stop_arrow(mut self, i: usize, arrow: own Arrow, heard: usize) {
+        var a = arrow
+        let id = a.body.id
+        self.keep_acted(id, a.body.bounding_box(), a.acted, a.acted_after)
+        a.acted.clear()
+        a.acted_after.clear()
+        let key = section_key(a.body.x, a.body.y, a.body.z)
+        let way = a.way
+        self.stop_at_hit(i, id, Entity.Arrow(a), key, way, HitAsk { hit: none, from: (0, 0) }, heard)
+        self.paused_arrow = some(i)
     }
 
     // The arrow `a` back at `i` with its tick done, `heard` its sounds: what blocks did that its
@@ -27037,6 +27455,12 @@ impl Entities {
         return self.tick_prepared(mut a, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
     }
 
+    /// How far the nearest of `players` is from the entity `id`, squared.
+    pub fn nearest_player(self, id: i32, players: List<Follower>) -> f64? {
+        let (x, y, z) = self.place(id) else return none
+        return nearest_player_sq_ro(x, y, z, players)
+    }
+
     /// Gives the players in this level where they are now, `players_now`.
     pub fn set_players_now(mut self, players: own List<Follower>) {
         self.players_now = players
@@ -27048,82 +27472,88 @@ impl Entities {
         self.region_players_now = some(players.copy())
     }
 
-    /// Lets go of all that's kept from the players mobs are given, all of it at once. That holds their
-    /// places in the list, so it has to go whenever who's in the list changes (CAL-2682).
+    /// Lets go of all that's kept from the players the running owner's mobs are given, all of it at
+    /// once. That holds their places in the list, so it has to go whenever who's in the list changes
+    /// (CAL-2682).
     pub fn invalidate_near_players(mut self) {
-        self.near_players_ready = false
-        self.player_idx_ready = false
-        self.villager_player_nears_ready = false
+        self.places[0].forget()
     }
 
-    /// The owner `k` has a new list of the players, `moved` where one of its own left or came since
-    /// the tick began, so the places in it aren't the ones other owners' lists have.
-    pub fn new_owner_players(mut self, k: usize, moved: bool) {
+    /// The owner `k` has a new list of the players, `changed` where one of its own left or came since the
+    /// tick began, or isn't where or as they were then, `same_place`. Other owners' lists have them as
+    /// they were, so what's kept of this one is its own.
+    pub fn new_owner_players(mut self, k: usize, changed: bool) {
         while self.own_lists.len() <= k {
             self.own_lists.push(false)
         }
-        if self.kept_list == k + 1 {
+        self.own_lists[k] = changed
+        self.keep_players_for(k)
+        if changed {
             self.invalidate_near_players()
         }
-        self.own_lists[k] = moved
-        self.keep_players_for(k)
     }
 
     fn keep_players_for(mut self, k: usize) {
         let list = if k < self.own_lists.len() and self.own_lists[k] { k + 1 } else { 0usize }
-        if list != self.kept_list {
-            self.invalidate_near_players()
-            self.kept_list = list
+        if list == self.kept_list {
+            return
         }
+        while self.places.len() <= list.max(self.kept_list) + 1 {
+            self.places.push(PlayerPlaces())
+        }
+        self.places.swap(0, self.kept_list + 1)
+        self.places.swap(0, list + 1)
+        self.kept_list = list
     }
 
     fn ensure_villager_player_nears(mut self, kind: i32, players: List<Follower>) {
-        if self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len() {
+        if self.places[0].villager_player_nears_ready and self.places[0].villager_player_nears_kind == kind and self.places[0].villager_player_nears.len() == players.len() {
             return
         }
-        self.villager_player_nears.clear()
-        self.villager_player_nears.reserve(players.len())
+        self.places[0].villager_player_nears.clear()
+        self.places[0].villager_player_nears.reserve(players.len())
         for pi in 0..players.len() {
-            self.villager_player_nears.push(Shared(player_near_tagged(players[pi], kind, PlayerTags {})))
+            self.places[0].villager_player_nears.push(Shared(player_near_tagged(players[pi], kind, PlayerTags {})))
         }
-        self.villager_player_nears_kind = kind
-        self.villager_player_nears_ready = true
+        self.places[0].villager_player_nears_kind = kind
+        self.places[0].villager_player_nears_ready = true
     }
 
     fn ensure_player_push_index(mut self, players: List<Follower>) {
-        if self.player_idx_ready {
+        if self.places[0].player_idx_ready {
             return
         }
-        self.player_idx_by_id.clear()
-        for j in 0..self.player_idx_fast.len() {
-            self.player_idx_fast[j] = -1
+        self.player_index_builds += 1
+        self.places[0].player_idx_by_id.clear()
+        for j in 0..self.places[0].player_idx_fast.len() {
+            self.places[0].player_idx_fast[j] = -1
         }
-        self.player_push_boxes.clear()
-        self.player_push_boxes.reserve(players.len())
+        self.places[0].player_push_boxes.clear()
+        self.places[0].player_push_boxes.reserve(players.len())
         for i in 0..players.len() {
             let pid = players[i].id
-            self.player_idx_by_id.insert(pid, i)
+            self.places[0].player_idx_by_id.insert(pid, i)
             if pid >= 0 {
                 let u = usize.wrap(pid)
                 if u < 8192usize {
-                    while self.player_idx_fast.len() <= u {
-                        self.player_idx_fast.push(-1)
+                    while self.places[0].player_idx_fast.len() <= u {
+                        self.places[0].player_idx_fast.push(-1)
                     }
-                    self.player_idx_fast[u] = i32.wrap(i)
+                    self.places[0].player_idx_fast[u] = i32.wrap(i)
                 }
             }
-            self.player_push_boxes.push(players[i].pushable)
+            self.places[0].player_push_boxes.push(players[i].pushable)
         }
-        self.player_idx_ready = true
+        self.places[0].player_idx_ready = true
     }
 
     fn ensure_near_players_cache(mut self, players: List<Follower>) {
-        if self.near_players_ready {
+        if self.places[0].near_players_ready {
             return
         }
-        self.near_players_x.clear()
-        self.near_players_y.clear()
-        self.near_players_z.clear()
+        self.places[0].near_players_x.clear()
+        self.places[0].near_players_y.clear()
+        self.places[0].near_players_z.clear()
         var first = true
         for p in players {
             if p.spectator {
@@ -27133,39 +27563,44 @@ impl Entities {
             let py = p.y
             let pz = p.z
             if first {
-                self.near_min_x = px
-                self.near_max_x = px
-                self.near_min_y = py
-                self.near_max_y = py
-                self.near_min_z = pz
-                self.near_max_z = pz
+                self.places[0].near_min_x = px
+                self.places[0].near_max_x = px
+                self.places[0].near_min_y = py
+                self.places[0].near_max_y = py
+                self.places[0].near_min_z = pz
+                self.places[0].near_max_z = pz
                 first = false
             } else {
-                if px < self.near_min_x { self.near_min_x = px }
-                if px > self.near_max_x { self.near_max_x = px }
-                if py < self.near_min_y { self.near_min_y = py }
-                if py > self.near_max_y { self.near_max_y = py }
-                if pz < self.near_min_z { self.near_min_z = pz }
-                if pz > self.near_max_z { self.near_max_z = pz }
+                if px < self.places[0].near_min_x { self.places[0].near_min_x = px }
+                if px > self.places[0].near_max_x { self.places[0].near_max_x = px }
+                if py < self.places[0].near_min_y { self.places[0].near_min_y = py }
+                if py > self.places[0].near_max_y { self.places[0].near_max_y = py }
+                if pz < self.places[0].near_min_z { self.places[0].near_min_z = pz }
+                if pz > self.places[0].near_max_z { self.places[0].near_max_z = pz }
             }
-            var pos = self.near_players_x.len()
-            self.near_players_x.push(px)
-            self.near_players_y.push(py)
-            self.near_players_z.push(pz)
-            while pos > 0 and self.near_players_x[pos - 1] > px {
-                self.near_players_x[pos] = self.near_players_x[pos - 1]
-                self.near_players_y[pos] = self.near_players_y[pos - 1]
-                self.near_players_z[pos] = self.near_players_z[pos - 1]
+            var pos = self.places[0].near_players_x.len()
+            self.places[0].near_players_x.push(px)
+            self.places[0].near_players_y.push(py)
+            self.places[0].near_players_z.push(pz)
+            while pos > 0 and self.places[0].near_players_x[pos - 1] > px {
+                self.places[0].near_players_x[pos] = self.places[0].near_players_x[pos - 1]
+                self.places[0].near_players_y[pos] = self.places[0].near_players_y[pos - 1]
+                self.places[0].near_players_z[pos] = self.places[0].near_players_z[pos - 1]
                 pos -= 1
             }
-            self.near_players_x[pos] = px
-            self.near_players_y[pos] = py
-            self.near_players_z[pos] = pz
+            self.places[0].near_players_x[pos] = px
+            self.places[0].near_players_y[pos] = py
+            self.places[0].near_players_z[pos] = pz
         }
-        self.near_players_ready = true
+        self.places[0].near_players_ready = true
     }
 
     fn nearest_for_despawn(mut self, a: Mob, players: List<Follower>) -> f64? {
+        if let e = self.enchanted {
+            if e.id == a.living.body.id {
+                return e.nearest
+            }
+        }
         if players.len() <= 12 {
             return nearest_to(a, players)
         }
@@ -27174,18 +27609,18 @@ impl Entities {
     }
 
     fn nearest_for_despawn_cached(self, a: Mob, players: List<Follower>) -> f64? {
-        if players.len() <= 12 or not self.near_players_ready {
+        if players.len() <= 12 or not self.places[0].near_players_ready {
             return nearest_to(a, players)
         }
-        if self.near_players_x.is_empty() {
+        if self.places[0].near_players_x.is_empty() {
             return none
         }
         let ax = a.living.body.x
         let ay = a.living.body.y
         let az = a.living.body.z
-        let dx_lo = if ax < self.near_min_x { self.near_min_x - ax } else if ax > self.near_max_x { ax - self.near_max_x } else { 0.0 }
-        let dy_lo = if ay < self.near_min_y { self.near_min_y - ay } else if ay > self.near_max_y { ay - self.near_max_y } else { 0.0 }
-        let dz_lo = if az < self.near_min_z { self.near_min_z - az } else if az > self.near_max_z { az - self.near_max_z } else { 0.0 }
+        let dx_lo = if ax < self.places[0].near_min_x { self.places[0].near_min_x - ax } else if ax > self.places[0].near_max_x { ax - self.places[0].near_max_x } else { 0.0 }
+        let dy_lo = if ay < self.places[0].near_min_y { self.places[0].near_min_y - ay } else if ay > self.places[0].near_max_y { ay - self.places[0].near_max_y } else { 0.0 }
+        let dz_lo = if az < self.places[0].near_min_z { self.places[0].near_min_z - az } else if az > self.places[0].near_max_z { az - self.places[0].near_max_z } else { 0.0 }
         let lb = dx_lo * dx_lo + dy_lo * dy_lo + dz_lo * dz_lo
         let far = despawn_distance(a.category)
         let far2 = f64(far * far)
@@ -27193,9 +27628,9 @@ impl Entities {
         if lb > raider_cut and lb > 1024.0 {
             return some(lb)
         }
-        let dx_hi = (ax - self.near_min_x).abs().max((ax - self.near_max_x).abs())
-        let dy_hi = (ay - self.near_min_y).abs().max((ay - self.near_max_y).abs())
-        let dz_hi = (az - self.near_min_z).abs().max((az - self.near_max_z).abs())
+        let dx_hi = (ax - self.places[0].near_min_x).abs().max((ax - self.places[0].near_max_x).abs())
+        let dy_hi = (ay - self.places[0].near_min_y).abs().max((ay - self.places[0].near_max_y).abs())
+        let dz_hi = (az - self.places[0].near_min_z).abs().max((az - self.places[0].near_max_z).abs())
         let ub = dx_hi * dx_hi + dy_hi * dy_hi + dz_hi * dz_hi
         if ub < 1024.0 {
             return some(ub)
@@ -27211,10 +27646,10 @@ impl Entities {
     }
 
     fn nearest_xyz_cached(self, ax: f64, ay: f64, az: f64, players: List<Follower>) -> f64? {
-        if players.len() <= 12 or not self.near_players_ready {
+        if players.len() <= 12 or not self.places[0].near_players_ready {
             return nearest_player_sq_ro(ax, ay, az, players)
         }
-        let n = self.near_players_x.len()
+        let n = self.places[0].near_players_x.len()
         if n == 0 {
             return none
         }
@@ -27222,7 +27657,7 @@ impl Entities {
         var hi: usize = n
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1)
-            if self.near_players_x[mid] < ax {
+            if self.places[0].near_players_x[mid] < ax {
                 lo = mid + 1
             } else {
                 hi = mid
@@ -27232,13 +27667,13 @@ impl Entities {
         var has_best = false
         var r = lo
         while r < n {
-            let dx = self.near_players_x[r] - ax
+            let dx = self.places[0].near_players_x[r] - ax
             let dx2 = dx * dx
             if has_best and dx2 >= best {
                 break
             }
-            let dy = self.near_players_y[r] - ay
-            let dz = self.near_players_z[r] - az
+            let dy = self.places[0].near_players_y[r] - ay
+            let dz = self.places[0].near_players_z[r] - az
             let d = dx2 + dy * dy + dz * dz
             if not has_best or d < best {
                 best = d
@@ -27249,13 +27684,13 @@ impl Entities {
         var l = lo
         while l > 0 {
             l -= 1
-            let dx = ax - self.near_players_x[l]
+            let dx = ax - self.places[0].near_players_x[l]
             let dx2 = dx * dx
             if has_best and dx2 >= best {
                 break
             }
-            let dy = self.near_players_y[l] - ay
-            let dz = self.near_players_z[l] - az
+            let dy = self.places[0].near_players_y[l] - ay
+            let dz = self.places[0].near_players_z[l] - az
             let d = dx2 + dy * dy + dz * dz
             if not has_best or d < best {
                 best = d
@@ -28077,13 +28512,15 @@ impl Entities {
     // What an ender dragon's `checkCrystals` reads of its level, for the dragon `a` (D608): whether
     // the end crystal it had is gone, `isRemoved`, and the nearest end crystal whose box is within
     // 32 of its own, `getEntitiesOfClass`, by `distanceToSqr` from where it is, the first found of
-    // any as near.
+    // any as near. In an owner's turn another owner's crystals are among them, as the tick began but
+    // for those broken by what ticks before the dragon (CAL-2653).
     fn crystals_for(self, a: mut Mob) {
         var dr = a.dragon.take() else return
+        let place = self.turn_place() ?? 0usize
         dr.crystal_gone = false
         if let had = dr.nearest_crystal {
             dr.crystal_gone = true
-            if self.at.contains(had) {
+            if self.at.contains(had) and not self.crystal_broke_before(had, place) {
                 if let slot = self.stores[self.source(self.at[had])].rows[self.offset[self.at[had]]] {
                     if let Entity.Crystal(c) = slot.value {
                         dr.crystal_gone = c.body.removed
@@ -28095,7 +28532,10 @@ impl Entities {
         let area = a.living.body.bounding_box().inflate(32.0, 32.0, 32.0)
         var best = f64.MAX
         var found: i32? = none
-        for id in self.found(area, a.living.body.id, 128) {
+        for id in self.ordered_found(area, a.living.body.id, 128) {
+            if self.crystal_broke_before(id, place) {
+                continue
+            }
             let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
             let Entity.Crystal(c) = slot.value else continue
             let (dx, dy, dz) = (c.body.x - ax, c.body.y - ay, c.body.z - az)
@@ -29714,7 +30154,7 @@ impl Entities {
                     continue
                 }
                 var in_box = false
-                if not self.cut_active and row < self.hot.len() {
+                if self.reads_hot(row) {
                     let h = self.hot[row]
                     if h.valid {
                         if not (h.min_x < wide.max_x and h.max_x > wide.min_x and h.min_z < wide.max_z and h.max_z > wide.min_z and h.min_y < wide.max_y and h.max_y > wide.min_y) {
@@ -30089,12 +30529,12 @@ impl Entities {
     // Where the player `id` is among `players`, by their index where it's made, none where they
     // aren't.
     fn player_index(self, id: i32, players: List<Follower>) -> usize? {
-        if self.player_idx_ready {
-            if id >= 0 and usize.wrap(id) < self.player_idx_fast.len() {
-                let raw = self.player_idx_fast[usize.wrap(id)]
+        if self.places[0].player_idx_ready {
+            if id >= 0 and usize.wrap(id) < self.places[0].player_idx_fast.len() {
+                let raw = self.places[0].player_idx_fast[usize.wrap(id)]
                 return if raw >= 0 { some(usize.wrap(raw)) } else { none }
             }
-            return self.player_idx_by_id.get(id)
+            return self.places[0].player_idx_by_id.get(id)
         }
         for pi in 0..players.len() {
             if players[pi].id == id {
@@ -30107,8 +30547,8 @@ impl Entities {
     // What a brain mob of the species and kind reads of the player at `pi`, `Near`: a villager's
     // kept for all of them.
     fn player_near_of(self, pi: usize, players: List<Follower>, species: i32, kind: i32, tags: PlayerTags) -> Shared<Near> {
-        if species == VILLAGER and self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len() {
-            return self.villager_player_nears[pi].copy()
+        if species == VILLAGER and self.places[0].villager_player_nears_ready and self.places[0].villager_player_nears_kind == kind and self.places[0].villager_player_nears.len() == players.len() {
+            return self.places[0].villager_player_nears[pi].copy()
         }
         return Shared(player_near_tagged(players[pi], kind, tags))
     }
@@ -30705,7 +31145,7 @@ impl Entities {
         let has_players = not self.players_in.is_empty()
         for other in candidates {
             if has_players and self.players_in.contains(other) {
-                if let pi = self.player_idx_by_id.get(other) {
+                if let pi = self.places[0].player_idx_by_id.get(other) {
                     if self.team_lets_push(mine, players[pi].side.team) {
                         if let pb = players[pi].pushable {
                             if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
@@ -31822,6 +32262,97 @@ impl Entities {
             }
         }
         return out
+    }
+
+    /// The portal the entity `id` goes through in its step this tick, and where it is as it does,
+    /// none where it goes through none, for plugins to be asked about it before (CAL-2763). What's
+    /// in one as its tick begins goes, `portals_due`, but an arrow in the ground. A projectile that
+    /// moves before its portal takes it, `portals_coming`, is run ahead on a copy up to the first
+    /// entity it hits, `players` among them, which may stop it there; a shulker's bullet, which goes
+    /// through before its hit, to the end of its move, `bullet_go`; a falling block and an end
+    /// crystal, `damage` its hurts, through their whole tick. Where `on`, it's an arrow whose steps
+    /// go on, `arrow_goes_on`.
+    pub fn trip_coming<B: CollisionBlocks + Rain + Gateways>(self, id: i32, on: bool, f: Facts, m: MovementStates, t: BodyFacts, damage: DamageTypes, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>) -> PortalDue? {
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let border = self.border ?? widest_border()
+        var out = List<PortalDue>()
+        var heard = List<EntitySound>()
+        match e.value! {
+            Entity.Arrow(a) => {
+                var ahead = a.copy()
+                let owner = if self.delivering == none { self.owner_of(a.owner, players) } else { none }
+                if a.body.removed or (not on and not ahead.tick_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut heard)) or ahead.body.removed {
+                    return none
+                }
+                _ = self.arrow_step(mut ahead, owner, f, m, t, blocks, players, mut heard)
+                due_of(mut out, ahead.body, not ahead.body.removed)
+            },
+            Entity.Thrown(p) => {
+                if p.body.removed or self.pearl_vanishes(p) {
+                    return none
+                }
+                if p.rocket or p.spit or p.bobber {
+                    due_of(mut out, p.body, not p.bobber)
+                } else {
+                    var ahead = p.copy()
+                    let owner = self.owner_of(p.owner, players)
+                    ahead.tick_start(f, m, blocks, border, 0)
+                    let hit = ahead.nearest(self.thrown_targets(ahead, owner, players))
+                    ahead.go(f, t, blocks, hit, mut heard)
+                    due_of(mut out, ahead.body, true)
+                }
+            },
+            Entity.Fireball(b) => {
+                if b.body.removed or (b.kind == SHULKER_BULLET and self.peaceful) {
+                    return none
+                }
+                if b.kind == SHULKER_BULLET {
+                    var ahead = b.copy()
+                    ahead.tick_end(f, t, blocks, min_y, fast_lava, self.owner_of(b.owner, players), mut heard)
+                    ahead.bullet_start(self.homing_of(b.target, players), f, m, blocks, border)
+                    ahead.bullet_go(f, t, blocks, mut heard)
+                    return gone_through(b.body, ahead.body)
+                } else if not b.too_high(self.max_y) {
+                    var ahead = b.copy()
+                    let owner = self.owner_of(b.owner, players)
+                    ahead.tick_begin()
+                    ahead.tick_start(f, m, blocks, border)
+                    let hit = ahead.nearest(self.fireball_targets(ahead, owner, players))
+                    ahead.go(f, t, blocks, hit, mut heard)
+                    due_of(mut out, ahead.body, not ahead.body.removed)
+                }
+            },
+            Entity.Falling(p) => {
+                if p.body.removed or p.body.vehicle != none {
+                    return none
+                }
+                var ahead = p.copy()
+                let block = f.block(p.state)
+                ahead.tick(f, m, t, blocks, f.is_air(p.state), f.is_a(block, String("ConcretePowderBlock")), self.the_end, min_y, self.max_y, mut heard)
+                return gone_through(p.body, ahead.body)
+            },
+            Entity.Crystal(c) => {
+                if c.body.removed or c.body.vehicle != none {
+                    return none
+                }
+                var ahead = c.copy()
+                _ = ahead.tick(f, t, damage, blocks, self.fight, mut heard)
+                return gone_through(c.body, ahead.body)
+            },
+            _ => out = self.portals_due(id),
+        }
+        return out.pop()
+    }
+
+    // Whether the ender pearl `p` goes as its owner's dead, `ender_pearls_vanish_on_death`, before
+    // the rest of its tick, but not while they watch the credits, `wonGame` (CAL-707).
+    fn pearl_vanishes(self, p: ThrownItem) -> bool {
+        if not p.pearl or not self.pearls_vanish {
+            return false
+        }
+        let o = self.pearl_owner_of(p.owner) else return false
+        return not o.alive and not o.won_game
     }
 
     /// The pushes players took since they were last taken, `player_pushes`, which are then
@@ -33614,6 +34145,7 @@ impl Entities {
             self.far_homing.clear()
             self.at.departed_uuid.clear()
             self.at.departed.clear()
+            self.crystals_broken.clear()
             self.cut_chunks_saved.clear()
             self.cut_sections_saved.clear()
             self.left_section.clear()
@@ -36342,6 +36874,17 @@ fn box_of(e: Entity) -> Aabb {
     }
 }
 
+// The portal that took `after`, `before` a tick on, as `portal_goes` leaves a tick more of it,
+// none where none did (CAL-2763).
+fn gone_through(before: Body, after: Body) -> PortalDue? {
+    let p = after.portal_process else return none
+    let had = if let q = before.portal_process { q.time } else { 0 }
+    if p.time <= had {
+        return none
+    }
+    return some(PortalDue { id: after.id, x: after.x, y: after.y, z: after.z, width: after.width, height: after.height, fall: after.fall, portal: p, walks_on_snow: after.walks_on_snow, falling_block: after.falling_block, stands_on_lava: after.stands_on_lava })
+}
+
 // The body's nether portal, where it's in it and may go through it, `allowed`, put in `out`
 // (D578).
 fn due_of(out: mut List<PortalDue>, b: Body, allowed: bool) {
@@ -37610,6 +38153,25 @@ impl PlayerTags {
         let kind = lf.player_kind
         return PlayerTags { axolotl_hostile: lf.axolotl_hostiles.contains(kind), axolotl_prey: lf.axolotl_prey.contains(kind), frog_food: lf.frog_food.contains(kind), followable: lf.followable_friendly.contains(kind), nautilus_hostile: lf.nautilus_hostiles.contains(kind) }
     }
+}
+
+/// Whether two lists have the same players in the same order, each `same_place`.
+pub fn same_places(a: List<Follower>, b: List<Follower>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id or not same_place(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether all `PlayerPlaces` holds of a player is the same of `a` and `b`. Their motion isn't, as it
+/// holds none, and a push changes only that.
+pub fn same_place(a: Follower, b: Follower) -> bool {
+    return a.x == b.x and a.y == b.y and a.z == b.z and a.spectator == b.spectator and a.pushable == b.pushable and a.bounds == b.bounds and a.hitbox == b.hitbox and a.uuid == b.uuid and a.eyes == b.eyes and a.dead == b.dead and a.invulnerable == b.invulnerable and a.enemy == b.enemy and a.creative == b.creative and a.riding == b.riding and a.sprinting == b.sprinting and a.discrete == b.discrete and a.invisible == b.invisible and a.in_water == b.in_water and a.armor_cover == b.armor_cover and a.y_rot == b.y_rot and a.tempts == b.tempts and a.main_hand == b.main_hand and a.hand_object == b.hand_object and a.hand_left == b.hand_left and a.gold_safe == b.gold_safe and a.loved == b.loved and a.masks == b.masks and a.effects == b.effects and a.side == b.side
 }
 
 fn player_near_tagged(p: Follower, kind: i32, tags: PlayerTags) -> Near {

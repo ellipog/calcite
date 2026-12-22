@@ -643,12 +643,20 @@ struct Plan {
     need_jar: bool
     need_wasmtime: bool
     need_plugin_fixtures: bool
-    need_compiler_tests: bool
     release_shards: List<String>
 }
 
-fn plan_release_shards(run_tests: bool, mode: String, test_scope: String, test_count: usize) -> List<String> {
-    if run_tests and mode == "full" and (test_scope == "all" or test_count >= 40) {
+/// The test time from which a smart plan's release tests get jobs of their own (CAL-2854): with four
+/// tests at once, about eight minutes in the Windows build job. Splitting it in two then saves more
+/// than the two minutes the extra jobs spend on setup and on waiting for a runner.
+const RELEASE_SPLIT_MS: u64 = 1500000
+
+/// The shards of `Release tests` for a smart plan. With only one, `Build release` runs the tests
+/// itself (see plan_inline_release).
+fn plan_release_shards(run_tests: bool, test_scope: String, tests: List<String>, weights: Map<String, TestWeight>) -> List<String> {
+    var ms = 0u64
+    for stem in tests { ms += test_ms(weights, stem.copy(), true) }
+    if run_tests and (test_scope == "all" or ms >= RELEASE_SPLIT_MS) {
         return [String("1/2"), String("2/2")]
     }
     return [String("1/1")]
@@ -673,20 +681,6 @@ fn plan_need_plugin_fixtures(g: Graph, run_tests: bool, test_scope: String, test
     }
     let fixture_mods = affected_modules(g, g.fixture_seeds)
     return tests.any(|t| fixture_mods.contains("test.{t}"))
-}
-
-fn is_compiler_dependent_test(stem: String) -> bool {
-    return stem == "plugin_abi" or stem == "plugin_bans" or stem == "plugin_bundle_packs" or stem == "plugin_chatfilter" or stem == "plugin_loader" or stem == "plugin_mob_ai_showcase" or stem == "plugin_modded_showcase" or stem == "plugin_packlink" or stem == "plugin_sdk" or stem == "plugin_supplydrop" or stem == "plugin_tpa" or stem == "plugin_wasm" or stem == "plugin_wasm_bundle" or stem == "plugin_wasm_forced_replay" or stem == "plugin_worldgen_showcase" or stem == "plugin_zombieheart"
-}
-
-fn plan_need_compiler_tests(run_tests: bool, test_scope: String, tests: List<String>) -> bool {
-    if not run_tests {
-        return false
-    }
-    if test_scope == "all" {
-        return true
-    }
-    return tests.any(|t| is_compiler_dependent_test(t.copy()))
 }
 
 /// Whether a run builds release binaries at all.
@@ -860,7 +854,6 @@ fn full_plan(reason: own String) -> Plan {
         need_jar: true,
         need_wasmtime: true,
         need_plugin_fixtures: true,
-        need_compiler_tests: true,
         release_shards: [String("1/2"), String("2/2")],
     }
 }
@@ -894,7 +887,6 @@ fn empty_plan(reason: own String) -> Plan {
         need_jar: false,
         need_wasmtime: false,
         need_plugin_fixtures: false,
-        need_compiler_tests: false,
         release_shards: [String("1/1")],
     }
 }
@@ -942,7 +934,6 @@ fn apply_pr_policy(plan: own Plan, changed: List<String>) -> Plan {
         need_jar: plan.need_jar,
         need_wasmtime: plan.need_wasmtime,
         need_plugin_fixtures: plan.need_plugin_fixtures,
-        need_compiler_tests: plan.need_compiler_tests,
         release_shards: plan.release_shards,
     }
 }
@@ -1417,8 +1408,7 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
 
     let run_debug = run_tests or run_docs or run_rig_tests or run_oracle_tests or run_bot_build
     let need_plugin_fixtures = plan_need_plugin_fixtures(g, run_tests, test_scope.copy(), selected_tests.copy())
-    let need_compiler_tests = plan_need_compiler_tests(run_tests, test_scope.copy(), selected_tests.copy())
-    let release_shards = plan_release_shards(run_tests, String("smart"), test_scope.copy(), selected_tests.len())
+    let release_shards = plan_release_shards(run_tests, test_scope.copy(), selected_tests.copy(), test_weights())
 
     let tests_desc = if test_scope == "all" { String("all tests") } else { "{selected_tests.len()} tests" }
     let inline_desc = if not run_inline_tests { String("") } else if inline_test_scope == "all" { String(", all inline") } else { ", {selected_inline_tests.len()} inline" }
@@ -1452,7 +1442,6 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
         need_jar: need_jar,
         need_wasmtime: need_wasmtime,
         need_plugin_fixtures: need_plugin_fixtures,
-        need_compiler_tests: need_compiler_tests,
         release_shards: release_shards,
     }
 }
@@ -3750,7 +3739,6 @@ pub fn main() {
         "need_jar={bstr(plan.need_jar)}",
         "need_wasmtime={bstr(plan.need_wasmtime)}",
         "need_plugin_fixtures={bstr(plan.need_plugin_fixtures)}",
-        "need_compiler_tests={bstr(plan.need_compiler_tests)}",
         "need_release_bin={bstr(need_release_bin)}",
         "build_server_suite={bstr(build_server_suite)}",
         "build_unit_suite={bstr(build_unit_suite)}",
@@ -3958,7 +3946,7 @@ fn chatfilter_sample_runs_both_runtimes() {
     for file in ["chatfilter.calx", "chatfilter.toml", "calx.toml"] {
         let p = compute_pr_plan(["plugins/samples/chatfilter/{file}"], false)
         assert(p.run_tests and p.test_scope == "subset", file)
-        assert(p.tests == [String("plugin_chatfilter")] and p.need_compiler_tests, "{file}: {p.tests}")
+        assert(p.tests == [String("plugin_chatfilter")], "{file}: {p.tests}")
     }
 }
 
@@ -3967,7 +3955,7 @@ fn tpa_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/tpa/tpa.calx", "plugins/samples/tpa/tpa.toml", "plugins/samples/tpa/calx.toml", "src/test/plugin_tpa.calx"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_tpa")], "{changed}: {p.tests}")
-        assert(p.need_plugin_fixtures and p.need_compiler_tests, "{changed} needs both fixture prerequisites")
+        assert(p.need_plugin_fixtures, "{changed} needs the plugin fixtures")
     }
 }
 
@@ -3976,7 +3964,7 @@ fn packlink_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/packlink/packlink.calx", "plugins/samples/packlink/packlink.toml", "plugins/samples/packlink/calx.toml", "src/test/plugin_packlink.calx"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_packlink")], "{changed}: {p.tests}")
-        assert(p.need_plugin_fixtures and p.need_compiler_tests, "{changed} needs both fixture prerequisites")
+        assert(p.need_plugin_fixtures, "{changed} needs the plugin fixtures")
     }
 }
 
@@ -3985,7 +3973,7 @@ fn zombieheart_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/zombieheart/zombieheart.calx", "plugins/samples/zombieheart/zombieheart.toml", "plugins/samples/zombieheart/calx.toml", "src/test/plugin_zombieheart.calx"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_zombieheart")], "{changed}: {p.tests}")
-        assert(p.need_wasmtime and p.need_compiler_tests, "{changed} needs both runtimes")
+        assert(p.need_wasmtime, "{changed} needs Wasmtime")
     }
 }
 
@@ -3994,7 +3982,7 @@ fn modded_showcase_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/modded_showcase/modded_showcase.calx", "plugins/samples/modded_showcase/modded_showcase.toml", "plugins/samples/modded_showcase/calx.toml", "src/test/plugin_modded_showcase.calx"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_modded_showcase")], "{changed}: {p.tests}")
-        assert(p.need_plugin_fixtures and p.need_compiler_tests, "{changed} needs both fixture prerequisites")
+        assert(p.need_plugin_fixtures, "{changed} needs the plugin fixtures")
     }
 }
 
@@ -4006,7 +3994,7 @@ fn provider_showcase_changes_select_packaged_and_shared_fixture_tests() {
     ] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests.contains(String(showcase)) and p.tests.contains(String(fixture)), "{changed}: {p.tests}")
-        assert(p.need_jar and p.need_wasmtime and p.need_compiler_tests and p.need_plugin_fixtures, "{changed} needs the plugin test prerequisites")
+        assert(p.need_jar and p.need_wasmtime and p.need_plugin_fixtures, "{changed} needs the plugin test prerequisites")
     }
 }
 
@@ -4015,7 +4003,7 @@ fn supplydrop_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/supplydrop/supplydrop.calx", "plugins/samples/supplydrop/supplydrop.toml", "plugins/samples/supplydrop/calx.toml", "src/test/plugin_supplydrop.calx", "plugins/samples/supplydrop/data/supplydrop/loot_table/crate.json"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_supplydrop")], "{changed}: {p.tests}")
-        assert(p.need_wasmtime and p.need_compiler_tests, "{changed} needs both runtimes")
+        assert(p.need_wasmtime, "{changed} needs Wasmtime")
     }
 }
 
@@ -4784,19 +4772,16 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     assert(not anvil.run_debug, "ordinary PR defers Debug to main")
     assert(not anvil.run_stack and anvil.stack_scope == "none", "ordinary PR defers Stack depth to main")
 
-    // Single non-plugin test skips plugin fixtures and compiler-dependent tests, and uses 1 shard.
+    // Single non-plugin test skips plugin fixtures, and uses 1 shard.
     let anvil_test = compute_pr_plan([String("src/test/anvil.calx")], false)
-    assert(anvil_test.run_ci and anvil_test.run_tests and not anvil_test.need_plugin_fixtures and not anvil_test.need_compiler_tests, "anvil test needs no plugin fixtures or compiler")
+    assert(anvil_test.run_ci and anvil_test.run_tests and not anvil_test.need_plugin_fixtures, "anvil test needs no plugin fixtures")
     assert(anvil_test.release_shards == [String("1/1")], "single test uses 1 shard")
 
-    // PR touching a plugin test needs plugin fixtures; compiler-dependent plugin test sets need_compiler_tests.
+    // PR touching a plugin test needs plugin fixtures.
     let plugin_pr = compute_pr_plan([String("src/test/plugin_homes.calx")], false)
-    assert(plugin_pr.run_ci and plugin_pr.run_tests and plugin_pr.need_plugin_fixtures and not plugin_pr.need_compiler_tests, "plugin_homes needs fixtures only")
+    assert(plugin_pr.run_ci and plugin_pr.run_tests and plugin_pr.need_plugin_fixtures, "plugin_homes needs fixtures")
     assert(plugin_pr.release_shards == [String("1/1")], "small subset uses 1 shard")
     assert(not plugin_pr.run_debug and not plugin_pr.run_stack, "plugin test PR defers Debug and Stack depth")
-
-    let sdk_pr = compute_pr_plan([String("src/test/plugin_sdk.calx")], false)
-    assert(sdk_pr.run_ci and sdk_pr.run_tests and sdk_pr.need_compiler_tests, "plugin_sdk requires compiler on release test worker")
 
     let mc264_pr = compute_pr_plan([String("src/test/mc264_entities.calx")], false)
     assert(mc264_pr.run_ci and mc264_pr.run_tests and mc264_pr.run_packets, "mc264_entities enables packet check")
@@ -4838,14 +4823,20 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     let main_code = compute_main_push_plan([String("src/world/anvil.calx")])
     assert(main_code.run_ci and main_code.mode == "full" and main_code.run_debug and main_code.run_stack and main_code.test_scope == "all" and main_code.score_scope == "all", "code main push runs full matrix")
 
-    // All smart PR runs execute inline (1 job per OS, 1 shard) regardless of subset size,
-    // while full/main runs keep 2-shard parallelism unless --inline-all is requested (folded PR gate).
-    assert(anvil.release_shards == [String("1/1")], "smart PR runs inline in 1 shard even with large subsets")
-    assert(plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "smart PR runs inline")
+    // A smart plan's tests run in the build jobs while they're few, and in two shards of their own
+    // when they take long. Full and main runs always have the two shards. --inline-all, for the jobs
+    // of an ordinary PR, has none.
     assert(plan_inline_release(anvil_test.run_ci, anvil_test.mode.copy(), anvil_test.release_shards.copy(), false), "1-shard smart PR runs inline")
-    assert(plan_release_shards(true, String("smart"), String("subset"), 200) == [String("1/1")], "large smart subset stays 1 shard inline")
-    assert(plan_release_shards(true, String("smart"), String("all"), 0) == [String("1/1")], "smart mode stays 1 shard inline")
-    assert(plan_release_shards(true, String("full"), String("all"), 0) == [String("1/2"), String("2/2")], "full mode keeps 2 shards")
+    assert(anvil.mode == "smart" and anvil.release_shards == [String("1/2"), String("2/2")], "a smart PR with most of the suite uses 2 shards: {anvil.tests.len()} tests")
+    assert(not plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "a smart PR with 2 shards doesn't run them inline")
+    assert(plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), true), "--inline-all keeps a long smart plan inline")
+    let two: List<String> = [String("a"), String("b")]
+    var split = Map<String, TestWeight>()
+    for stem in two { split.insert(stem.copy(), TestWeight { release: RELEASE_SPLIT_MS / 2, debug: 0 }) }
+    assert(plan_release_shards(true, String("subset"), two.copy(), split.copy()).len() == 2, "tests as long as RELEASE_SPLIT_MS get two shards")
+    assert(plan_release_shards(true, String("subset"), [String("a")], split.copy()).len() == 1, "shorter ones stay in the build jobs")
+    assert(plan_release_shards(true, String("all"), [], split.copy()).len() == 2, "every test gets two shards")
+    assert(plan_release_shards(false, String("none"), [], split).len() == 1, "no tests need none")
     assert(not plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), false), "full PR keeps separate shards when not forced inline")
     assert(plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), true), "folded PR gate forces full PR inline so Rig gate waits for all tests")
     assert(not plan_inline_release(main_code.run_ci, main_code.mode.copy(), main_code.release_shards.copy(), false), "main push keeps separate shards")
@@ -5745,6 +5736,61 @@ fn rig_gate_passes_only_when_each_planned_pr_job_did() {
     assert(not gate_passes(script.copy(), ("success", "success", "skipped", "skipped"), "", "", same), "a plan without its outputs")
     assert(not gate_passes(script.copy(), ("success", "success", "success", "success"), two, "true", ("a1", "b2")), "two different plans")
     assert(not gate_passes(script, ("success", "success", "success", "success"), two, "true", ("", "")), "no plans")
+}
+
+/// Whether Rig gate passes a labelled pull request or a push whose builds passed and whose jobs in
+/// `jobs` ended so, where the plan asked for all of them (`planned`) or for none.
+fn release_gate_passes(script: String, jobs: List<(String, String)>, planned: bool) -> bool {
+    var cmd = Command.new("bash").args(["-c", script.copy()]).env("LINUX_RESULT", "success").env("WINDOWS_RESULT", "success").env("INLINE_REQUIRED", "true").env("INLINE_RESULT", "success")
+    for system in ["LINUX", "WINDOWS"] {
+        cmd = cmd.env("{system}_CALX_SHA", "a1").env("{system}_MODE", "smart").env("{system}_INLINE", "false").env("{system}_SUITES", "true/true")
+    }
+    var results: List<String> = [String("success"), String("success"), String("success")]
+    for i in 0..jobs.len() {
+        let (name, result) = jobs[i].copy()
+        results.push(result.copy())
+        cmd = cmd.env("{name}_PLANNED", bstr(planned)).env("{name}_RESULT", result)
+    }
+    return cmd.env("RESULTS", json_string_array(results)).output()!.status.success()
+}
+
+/// The separate release jobs as release_gate_passes takes them, each ended as `result`.
+fn release_jobs(result: str) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for name in ["LINUX_TESTS", "LINUX_CHECKS", "WINDOWS_TESTS", "WINDOWS_CHECKS"] { out.push((String(name), String(result))) }
+    return out
+}
+
+@test
+fn rig_gate_passes_only_when_each_planned_release_job_did() {
+    let names = [("LINUX_TESTS", "release-tests-linux"), ("LINUX_CHECKS", "release-checks-linux"), ("WINDOWS_TESTS", "release-tests-windows"), ("WINDOWS_CHECKS", "release-checks-windows")]
+    // The gate reads each job's own result, and expects it exactly when the job's `if` holds.
+    let rig = read_text(under(String(".github/workflows/rig.yml")))! ?? String()
+    let open = #"${{ "#
+    let close = #" }}"#
+    for (name, job) in names {
+        let (_, after) = rig.split_once("\n  {job}:\n") else panic("rig.yml has no job {job}")
+        let (_, tail) = after.split_once("\n    if: ") else panic("{job} has no if")
+        let (condition, _) = tail.split_once("\n") else panic("{job} ends at its if")
+        assert(rig.contains("\n          {name}_PLANNED: {open}{condition}{close}\n"), "{name}_PLANNED isn't {job}'s if")
+        assert(rig.contains("\n          {name}_RESULT: {open}needs.{job}.result{close}\n"), "{name}_RESULT isn't {job}'s")
+    }
+    if os() == "windows" { return }
+    let script = rig_step_script("Verify rig workflow result")
+    assert(release_gate_passes(script.copy(), release_jobs("success"), true), "every job passed")
+    assert(release_gate_passes(script.copy(), release_jobs("skipped"), false), "the build jobs ran everything")
+    for i in 0..names.len() {
+        for bad in ["failure", "cancelled", "skipped", ""] {
+            var jobs = release_jobs("success")
+            jobs[i].1 = String(bad)
+            assert(not release_gate_passes(script.copy(), jobs, true), "{names[i].1}: {bad}")
+        }
+        for bad in ["failure", "cancelled", ""] {
+            var jobs = release_jobs("skipped")
+            jobs[i].1 = String(bad)
+            assert(not release_gate_passes(script.copy(), jobs, false), "unplanned {names[i].1}: {bad}")
+        }
+    }
 }
 
 @test

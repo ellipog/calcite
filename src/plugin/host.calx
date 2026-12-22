@@ -25,15 +25,17 @@ import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
-import plugin.abi_v1.{EVENT_PLAYER_EQUIPMENT_CHANGED}
+import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
+import plugin.item_stacks.{checked_stack}
+import plugin.particles.{read_particle}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
@@ -118,6 +120,10 @@ pub const LOG_LINES: usize = 128
 // Charge staged data separately from the guest heap. Even an empty send needs
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
+
+/// The same for a load, as the server starts or the plugin is reloaded: a mod the size of Create
+/// has 32,000 block states, 256 bytes each before their shapes, and 1,500 registry entries.
+pub const LOAD_EFFECT_BYTES: usize = 64 * 1048576
 const EFFECT_OVERHEAD: usize = 256
 
 /// The most edits one call queues, for which the loader sets numbers aside.
@@ -343,6 +349,7 @@ pub struct ConnSnapshot {
     pub translator: u32? = none
     pub translate_flags: u32 = 0
     pub host: String = String()
+    pub typed_host: String = String()
     pub port: u16 = 0
     pub peer_ip: String = String()
     pub peer_port: u16 = 0
@@ -368,6 +375,7 @@ impl ConnSnapshot {
         fields.insert(String("compressed"), Tag.Byte(if self.compressed { 1i8 } else { 0i8 }))
         fields.insert(String("translated"), Tag.Byte(if self.translator != none { 1i8 } else { 0i8 }))
         fields.insert(String("host"), Tag.Str(self.host.copy()))
+        fields.insert(String("typed_host"), Tag.Str(self.typed_host.copy()))
         fields.insert(String("port"), Tag.Int(i32(self.port)))
         fields.insert(String("peer_ip"), Tag.Str(self.peer_ip.copy()))
         fields.insert(String("peer_port"), Tag.Int(i32(self.peer_port)))
@@ -748,6 +756,23 @@ pub interface MobBlocks {
     fn top(self, kind: i32, x: i32, z: i32) -> i32?
 }
 
+impl EventCall {
+    // Whether the handler can change at least one of the event's fields.
+    fn any_mutable(self) -> bool {
+        if not self.mutable { return false }
+        if self.event >= PLUGIN_EVENT_BASE {
+            for f in self.fields {
+                if f.mutable { return true }
+            }
+            return false
+        }
+        for name in event_mutable_fields(self.event) {
+            if not self.fixed.contains(String(name)) { return true }
+        }
+        return false
+    }
+}
+
 pub struct EventEntity {
     pub snapshot: EntitySnapshot
     pub region: u32
@@ -841,7 +866,13 @@ impl Fare {
 
 pub enum PacketFx {
     Sound(String, f32, f32)
-    Particles(String, Vec3, i32, f32)
+    // A particle type, its options (`End` for none), spread, count and speed, and whether it's forced.
+    Particles(String, Tag, Vec3, i32, f32, bool)
+}
+
+// Whether particles can be sent `count` at once, spread this far, at `speed`.
+fn valid_burst(spread: Vec3, count: i32, speed: f32) -> bool {
+    return count >= 0 and speed.is_finite() and speed >= 0.0f32 and f32.nearest(spread.x).is_finite() and f32.nearest(spread.y).is_finite() and f32.nearest(spread.z).is_finite()
 }
 
 /// The longest host name `player_transfer` takes, in bytes: the packet's string limit.
@@ -1366,19 +1397,8 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
 
 fn checked_result(tag: Tag, bindings: Bindings, depth: i32) -> Tag ! i32 {
     let codecs = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
-    let Tag.Compound(raw) = tag else fail STATUS_BAD_ARGUMENT
-    if let Tag.Compound(patch) = raw.find("components") {
-        for (key, _) in patch {
-            if codecs.value.wire_only(key) { fail STATUS_BAD_ARGUMENT }
-        }
-    }
-    let stack = codecs.value.stack(tag, false) else fail STATUS_BAD_ARGUMENT
-    if strict_error(codecs.value, stack.copy()) != none or not stack.fits_depth(MAX_DEPTH - depth) or not codecs.value.fits_in_save(stack, depth) {
-        fail STATUS_BAD_ARGUMENT
-    }
-    if let data = codecs.value.component(stack.copy(), String(CUSTOM_DATA)) {
-        if has_marker(data) { fail STATUS_BAD_ARGUMENT }
-    }
+    let stack = try checked_stack(tag, codecs.value)
+    if not stack.fits_depth(MAX_DEPTH - depth) or not codecs.value.fits_in_save(stack, depth) { fail STATUS_BAD_ARGUMENT }
     return stack
 }
 
@@ -2060,6 +2080,8 @@ pub struct CoreState {
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
     effect_left: usize = 0
+    // What `effect_left` started the invocation at.
+    effect_most: usize = 0
     // The token of the invocation running now, or 0 between calls.
     live: u64 = 0
     serial: u32 = 0
@@ -2187,7 +2209,8 @@ impl CoreState {
         self.live = token.raw
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
         self.scratch_left = EFFECT_BYTES
-        self.effect_left = EFFECT_BYTES
+        self.effect_most = if load { LOAD_EFFECT_BYTES } else { EFFECT_BYTES }
+        self.effect_left = self.effect_most
         if not self.input.is_empty() { self.input.clear() }
         if not input.is_empty() { self.input.extend(input) }
         if not self.out.is_empty() { self.out.clear() }
@@ -2486,7 +2509,7 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
         if keep { result = e.value.copy() }
         else { result.reload_registration_rejected = e.value.reload_registration_rejected }
     }
-    if keep { result.reserved = EFFECT_BYTES - s.value.effect_left }
+    if keep { result.reserved = s.value.effect_most - s.value.effect_left }
     unsafe { _ = s.into_ptr() }
     return result
 }
@@ -3109,13 +3132,13 @@ impl CoreHost {
     }
 
     fn queue_particles(self, player: AbiHandle?, world: AbiHandle, particle: AbiHandle, at: Vec3, spread: Vec3, count: i32, speed: f32) -> i32 {
-        if count < 0 or not speed.is_finite() or speed < 0.0f32 or not f32.nearest(spread.x).is_finite() or not f32.nearest(spread.y).is_finite() or not f32.nearest(spread.z).is_finite() { return STATUS_BAD_ARGUMENT }
+        if not valid_burst(spread, count, speed) { return STATUS_BAD_ARGUMENT }
         let name = self.entry_name(particle, REGISTRY_PARTICLE_TYPE) else return STATUS_BAD_HANDLE
         match name.trim_prefix("minecraft:") {
             "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" | "geyser" | "geyser_plume" | "geyser_base" | "geyser_poof" | "dragon_breath" | "dust" | "dust_color_transition" | "effect" | "instant_effect" | "entity_effect" | "tinted_leaves" | "flash" | "item" | "vibration" | "trail" | "shriek" | "sculk_charge" | "current_down" | "bubble_column_up" => return STATUS_UNSUPPORTED,
             _ => {},
         }
-        return self.queue_fx(player, world, at, PacketFx.Particles(name.copy(), spread, count, speed), name.len())
+        return self.queue_fx(player, world, at, PacketFx.Particles(name.copy(), Tag.End, spread, count, speed, false), name.len())
     }
 
     fn inventory_player(self, inventory: AbiHandle) -> u64 ! i32 {
@@ -3535,6 +3558,12 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         return found
+    }
+
+    // Whether `event` is `command_preprocess` for the console, whose `command` only a plugin with
+    // `console` can change, and this one doesn't have it.
+    fn console_only(self, ctx: CtxToken, event: u32) -> bool {
+        return event == EVENT_COMMAND_PREPROCESS and ctx.scope() == SCOPE_GLOBAL and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0
     }
 
     // Whether this is a `mob_ai` call, and whether it's `sense`, which changes nothing.
@@ -6569,6 +6598,26 @@ impl HostV1 for CoreHost {
         return self.queue_particles(none, world, particle, at, spread, count, speed)
     }
 
+    fn particle_show(mut self, ctx: CtxToken, world: AbiHandle, particle: List<u8>, at: Vec3, spread: Vec3, count: i32, speed: f32, flags: u32, player: AbiHandle) -> i32 {
+        if not valid_burst(spread, count, speed) { return STATUS_BAD_ARGUMENT }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        let given = match read_particle(particle, codecs.value) {
+            ok(p) => p,
+            err(status) => return status,
+        }
+        var only: AbiHandle? = none
+        if player.raw != 0 {
+            if not world.is(HANDLE_WORLD) or not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+            let p = match self.local_player(player, require_entity: true) {
+                ok(v) => v,
+                err(status) => return status,
+            }
+            if p.info.world != world.raw { return STATUS_BAD_ARGUMENT }
+            only = some(player)
+        }
+        return self.queue_fx(only, world, at, PacketFx.Particles(given.name.copy(), given.options.copy(), spread, count, speed, (flags & PARTICLE_FLAG_FORCE) != 0), given.name.len() + given.size)
+    }
+
     fn player_play_sound(mut self, ctx: CtxToken, player: AbiHandle, sound: AbiHandle, at: Vec3, volume: f32, pitch: f32) -> i32 {
         return self.queue_sound(some(player), AbiHandle { raw: 0 }, sound, at, volume, pitch)
     }
@@ -7045,13 +7094,29 @@ impl HostV1 for CoreHost {
         return leave(s, e, if cancelled { 1 } else { 0 })
     }
 
+    // What `event_cancel` and `event_set_field` would allow the handler now, by the same rules, so
+    // it can ask before it does anything else (CAL-1725).
+    fn event_flags(mut self, ctx: CtxToken, out: mut u32) -> i32 {
+        let cancelled = self.event_cancelled(ctx)
+        if cancelled < 0 { return cancelled }
+        let s = unsafe { state_at(self.state) }
+        let current = s.value.event()
+        unsafe { _ = s.into_ptr() }
+        let call = current else return STATUS_WRONG_PHASE
+        out = 0
+        if call.writable { out = out | EVENT_FLAG_CANCELLABLE }
+        if call.any_mutable() and not self.console_only(ctx, call.event) { out = out | EVENT_FLAG_WRITABLE }
+        if cancelled != 0 { out = out | EVENT_FLAG_CANCELLED }
+        return STATUS_OK
+    }
+
     fn event_set_field(mut self, ctx: CtxToken, field: String, value: List<u8>) -> i32 {
         var s = unsafe { state_at(self.state) }
         let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
-        if call.event == EVENT_COMMAND_PREPROCESS and ctx.scope() == SCOPE_GLOBAL and field == "command" and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+        if field == "command" and self.console_only(ctx, call.event) {
             unsafe { _ = s.into_ptr() }
             return STATUS_MISSING_CAPABILITY
         }
@@ -8109,8 +8174,9 @@ impl HostV1 for CoreHost {
         if mob { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         let (states, worlds) = self.virtual_limits()
+        let items = self.item_codecs()
         var h = unsafe { services_at(at) }
-        let status = h.value.stage_virtual_create(token, kind, spec, states, worlds, mut out)
+        let status = h.value.stage_virtual_create(token, kind, spec, states, worlds, items, mut out)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -8120,8 +8186,9 @@ impl HostV1 for CoreHost {
         if mob { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         let (states, worlds) = self.virtual_limits()
+        let items = self.item_codecs()
         var h = unsafe { services_at(at) }
-        let status = h.value.stage_virtual_update(token, object, spec, states, worlds)
+        let status = h.value.stage_virtual_update(token, object, spec, states, worlds, items)
         unsafe { _ = h.into_ptr() }
         return status
     }

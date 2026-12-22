@@ -66,9 +66,10 @@ import std.env.{variable}
 import std.fs.{current_dir, make_dir_all, read_text, temp_dir, write_text}
 import std.net.{Conn, Event, Net}
 import std.path.{join}
-import std.process.{Command, which}
+import std.process.{Command}
 import test.support.loopback
 import test.support.loopback.{Peer}
+import test.support.plugin_compiler.{test_calx}
 import test.support.plugin_fixture.{run_child}
 import world.pos.{BlockPos}
 
@@ -284,7 +285,8 @@ fn host_v1_calls() {
         compressed: true,
         translator: some(1u32),
         translate_flags: TRANSLATE_FLAG_OWN_LOGIN,
-        host: String("play.example.com"),
+        host: String("node1.example.com"),
+        typed_host: String("play.example.com"),
         port: 25565,
         peer_ip: String("127.0.0.1"),
         peer_port: 54321,
@@ -293,7 +295,7 @@ fn host_v1_calls() {
     let m = read_nbt_compound(snap.to_nbt_bytes()!)
     yes(m["handle"] == Tag.Long(i64.wrap(live.raw)) and m["protocol"] == Tag.Int(778i32) and m["server_protocol"] == Tag.Int(PROTOCOL_VERSION), "snapshot header fields")
     yes(m["online_mode"] == Tag.Byte(1i8) and m["translated"] == Tag.Byte(1i8) and m["compressed"] == Tag.Byte(1i8), "snapshot flags")
-    yes(m["host"] == Tag.Str(String("play.example.com")) and m["peer_ip"] == Tag.Str(String("127.0.0.1")), "snapshot strings")
+    yes(m["host"] == Tag.Str(String("node1.example.com")) and m["typed_host"] == Tag.Str(String("play.example.com")) and m["peer_ip"] == Tag.Str(String("127.0.0.1")), "snapshot strings")
 
     // Direct HostV1 call tests via HostBox.
     let granted = (1u64 << u64(CAP_RAW_PACKETS)) | (1u64 << u64(CAP_EVENTS)) | (1u64 << u64(CAP_NET_HTTP))
@@ -1861,10 +1863,17 @@ pub fn on_join(ctx: RegionCtx, e: Event) ! AbiError {
     if st == [7u8, 8, 9] and not info_bytes.is_empty() {
         if let ok(Tag.Compound(m)) = from_bytes(info_bytes) {
             if m.contains("protocol") and m["protocol"] == Tag.Int(778i32) {
+                try ctx.log(LOG_LEVEL_INFO, "region host {text_of(m, "host")} typed {text_of(m, "typed_host")}")
                 try ctx.connection_state_write(conn, [9u8, 9])
             }
         }
     }
+}
+
+fn text_of(m: LinkedMap<String, Tag>, key: str) -> String {
+    let t = m.find(key) else return String("missing")
+    let Tag.String(text) = t else return String("not text")
+    return text.copy()
 }
 
 fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
@@ -1908,6 +1917,7 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
                 try net.connection_disconnect(CURRENT, [])
                 return
             }
+            try net.log(LOG_LEVEL_INFO, "handshake host {text_of(hm, "host")} typed {text_of(hm, "typed_host")}")
             for key in ["handle", "server_protocol", "server_version", "peer_ip", "peer_port", "online_mode", "velocity_forwarding", "compression_threshold", "encrypted", "compressed"] {
                 if not hm.contains(key) {
                     try net.connection_disconnect(CURRENT, [])
@@ -2177,10 +2187,7 @@ fn on_call(ctx: u64, kind: u32, _target: u64, _input_len: u32) -> i32 {
 "#
 
 fn native_plugin_sdk_e2e() {
-    let calx = variable("CALX") ?? which("calx") else {
-        println("no calx on PATH, skipped native 1.3 SDK plugin e2e")
-        return
-    }
+    let calx = test_calx() else return
     let dir = temp_dir()!
     let src = join(dir.copy(), "refract_e2e")
     let plugins = join(dir.copy(), "plugins")
@@ -2728,7 +2735,8 @@ fn exercise_native_translator(dir: String) {
     rig.clients = [Client { conn: c3, codec: Codec.new() }]
     rig.clients[0].server_conn = some(loopback.accept(rig.net, mut rig.server, rig.now, mut rig.clients))
     rig.settle()
-    rig.send(packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    // As a client that an SRV record sent on says it (CAL-2805).
+    rig.send(packet(ClientIntention { protocol_version: 778, host_name: "localhost?_o=play.example.com%3A25565", port: 25565, intention: ClientIntent.Login }, State.Handshake))
     rig.send(packet(ServerboundHello { name: "Notch", profile_id: Uuid.new(0, 0) }, State.Login))
     rig.tick(50)
     let lf = rig.clients[0].frame() ?? panic("expected LoginFinished")
@@ -2766,6 +2774,9 @@ fn exercise_native_translator(dir: String) {
     let packs = plugin_logs(mut rig)
     yes(packs.contains("frame pack http://localhost:25565/{sha}.zip status {STATUS_NOT_FOUND}"), "a frame call reads a pack's address: {packs}")
     yes(packs.contains("region pack http://localhost:25565/{sha}.zip"), "a region call reads a pack's address: {packs}")
+    for scope in ["handshake", "region"] {
+        yes(packs.contains("{scope} host localhost typed play.example.com"), "a {scope} call reads where the client connected and what its player typed: {packs}")
+    }
     yes(rig.server.server_steers_for_test(notch) == some(true), "the server moves what a translated client's player steers, as the plugin said in the login's frame")
     yes(rig.server.clicks_by_item_for_test(notch) == some(true), "a translated client's clicks are compared by item, as the plugin said there too")
     yes(rig.server.use_once_for_test(notch) == some(true), "a translated client's click uses one thing, as the plugin said there too")
