@@ -1377,9 +1377,10 @@ impl SkinLayers {
     }
 }
 
+// What handlers of events in the middle of something changed of players, kept till that's over; the
+// stacks they put in inventories are in the host's `kept_inventory`.
 struct DeferredEffectWrites {
     players: List<(usize, PlayerChange)> = []
-    inventory: List<InventoryChange> = []
     menus: List<VirtualInventoryOpen> = []
 }
 
@@ -3502,10 +3503,8 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     turn.driver.host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
     turn.driver.host.bindings.profiles = some(frame.profiles.copy())
     turn.driver.host.bindings.inventories = some(Shared(List<PlayerItems>()))
-    let network = unsafe { network_at(turn.network) }
-    var put = network.value.deferred_effect_writes.inventory.copy()
-    unsafe { _ = network.into_ptr() }
-    put.extend(turn.driver.host.inventory_changes.copy())
+    var put = turn.driver.host.inventory_changes.copy()
+    put.extend(turn.driver.host.kept_inventory.copy())
     turn.driver.host.bindings.players = some(TurnPlayers { network: turn.network, put: put })
     let client = turn.driver.host.client
     turn.driver.host.client = 0
@@ -15042,6 +15041,7 @@ impl Network {
         for line in commands {
             self.run_console_input(line.copy())
         }
+        self.flush_effect_writes()
     }
 
     fn run_console_input(mut self, input: own String) {
@@ -30853,6 +30853,7 @@ impl Network {
                                         self.out_conns.push(conn_address(con))
                                         play_rest = self.tick_play(mut con, now)
                                         _ = self.out_conns.pop()
+                                        self.flush_effect_writes_with(mut con)
                                         self.playing_slot = none
                                         keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
                                     } else {
@@ -36511,7 +36512,7 @@ impl Network {
     // ended (CAL-2822): the IDs and seeds left of those they were lent, `draws`; what they change in
     // the level, queued behind what they asked for of the hit it's part of, where that waits,
     // `hit_orders`; and what they change of players, past the `waiting` changes there before, kept
-    // till the step ends, as those of a dose are.
+    // till the turn, packet or command is over, `flush_effect_writes`, as those of a dose are.
     fn take_asked(mut self, d: usize, draws: EntityDraws?, waiting: (usize, usize, usize)) {
         self.give_back_draws(draws)
         let queued = self.levels[d].queue.len()
@@ -36520,8 +36521,7 @@ impl Network {
         let dr = mut self.driver.value else return
         for i in waiting.0..dr.host.player_changes.len() { self.deferred_effect_writes.players.push(dr.host.player_changes[i].copy()) }
         while dr.host.player_changes.len() > waiting.0 { _ = dr.host.player_changes.pop() }
-        for i in waiting.1..dr.host.inventory_changes.len() { self.deferred_effect_writes.inventory.push(dr.host.inventory_changes[i].copy()) }
-        while dr.host.inventory_changes.len() > waiting.1 { _ = dr.host.inventory_changes.pop() }
+        dr.host.keep_inventory(waiting.1)
         for i in waiting.2..dr.host.virtual_inventory_opens.len() { self.deferred_effect_writes.menus.push(dr.host.virtual_inventory_opens[i].copy()) }
         while dr.host.virtual_inventory_opens.len() > waiting.2 { _ = dr.host.virtual_inventory_opens.pop() }
     }
@@ -36695,9 +36695,11 @@ impl Network {
         self.levels[d].schedule_block_tick(block, ask.x, ask.y, ask.z, i32.wrap(delay), 0)
     }
 
-    // The custom entities' `tick` callbacks the turn that just ended in the level `d` asked for,
-    // in order, each as generation 0, then what the turn and they queued (CAL-2160, D2371).
+    // What plugins changed of players as they heard of a hit or a heal in the turn that just ended in
+    // the level `d` (CAL-2822), then the custom entities' `tick` callbacks it asked for, in order, each
+    // as generation 0, then what the turn and they queued (CAL-2160, D2371).
     fn entity_turn_callbacks(mut self, d: usize) {
+        self.flush_effect_writes()
         if d >= self.entities.len() { return }
         if not self.hit_orders.is_empty() { self.queue_hit_orders(d) }
         let asked = if let cx_bx = self.entities[d] { let es = cx_bx.value else panic("empty es"); not es.list.entity_asks.is_empty() } else { false }
@@ -38252,7 +38254,6 @@ impl Network {
         var outcome = missed_player_event(event)
         var pending = List<(usize, PlayerChange)>()
         var effect_players = List<(usize, PlayerChange)>()
-        var effect_inventory = List<InventoryChange>()
         var effect_menus = List<VirtualInventoryOpen>()
         let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
@@ -38319,10 +38320,7 @@ impl Network {
                     effect_players.push(d.host.player_changes[i].copy())
                 }
                 while d.host.player_changes.len() > base_players { _ = d.host.player_changes.pop() }
-                for i in base_inventory..d.host.inventory_changes.len() {
-                    effect_inventory.push(d.host.inventory_changes[i].copy())
-                }
-                while d.host.inventory_changes.len() > base_inventory { _ = d.host.inventory_changes.pop() }
+                d.host.keep_inventory(base_inventory)
                 for i in base_menus..d.host.virtual_inventory_opens.len() {
                     effect_menus.push(d.host.virtual_inventory_opens[i].copy())
                 }
@@ -38337,7 +38335,6 @@ impl Network {
         self.queue_plugin_writes()
         if defers_writes(event) {
             self.deferred_effect_writes.players.extend(effect_players)
-            self.deferred_effect_writes.inventory.extend(effect_inventory)
             self.deferred_effect_writes.menus.extend(effect_menus)
         } else {
             self.apply_player_changes(pending, slots)
@@ -38580,11 +38577,15 @@ impl Network {
             let slot = self.plugin_slot(p.info.player, leaving) else continue
             let cx_cb_28126 = self.connections[slot] else continue
             let c = cx_cb_28126.value else panic("empty conn")
-            var items = seen_items(c)
-            put_stacks(self.deferred_effect_writes.inventory, mut items)
-            inventories.push(items)
+            inventories.push(seen_items(c))
         }
-        if let d = mut self.driver.value { d.host.bindings.inventories = some(Shared(inventories)) }
+        if let d = mut self.driver.value {
+            for items in mut inventories {
+                put_stacks(d.host.inventory_changes, mut items)
+                put_stacks(d.host.kept_inventory, mut items)
+            }
+            d.host.bindings.inventories = some(Shared(inventories))
+        }
     }
 
     // Kill credit may survive a later environmental killing blow. Report
@@ -38782,7 +38783,6 @@ impl Network {
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
         var effect_players = List<(usize, PlayerChange)>()
-        var effect_inventory = List<InventoryChange>()
         var effect_menus = List<VirtualInventoryOpen>()
         let conn_snaps = Shared(self.all_conn_snapshots())
         if let driver = mut self.driver.value {
@@ -38821,10 +38821,7 @@ impl Network {
                     effect_players.push(driver.host.player_changes[i].copy())
                 }
                 while driver.host.player_changes.len() > base_players { _ = driver.host.player_changes.pop() }
-                for i in base_inventory..driver.host.inventory_changes.len() {
-                    effect_inventory.push(driver.host.inventory_changes[i].copy())
-                }
-                while driver.host.inventory_changes.len() > base_inventory { _ = driver.host.inventory_changes.pop() }
+                driver.host.keep_inventory(base_inventory)
                 for i in base_menus..driver.host.virtual_inventory_opens.len() {
                     effect_menus.push(driver.host.virtual_inventory_opens[i].copy())
                 }
@@ -38835,22 +38832,19 @@ impl Network {
         self.queue_plugin_writes()
         if defers_writes(event) {
             self.deferred_effect_writes.players.extend(effect_players)
-            self.deferred_effect_writes.inventory.extend(effect_inventory)
             self.deferred_effect_writes.menus.extend(effect_menus)
         }
         return outcome
     }
 
     fn has_effect_writes(self) -> bool {
-        return not self.deferred_effect_writes.players.is_empty() or
-            not self.deferred_effect_writes.inventory.is_empty() or
-            not self.deferred_effect_writes.menus.is_empty()
+        if not self.deferred_effect_writes.players.is_empty() or not self.deferred_effect_writes.menus.is_empty() { return true }
+        return if let d = self.driver.value { not d.host.kept_inventory.is_empty() or not d.host.inventory_changes.is_empty() } else { false }
     }
 
     fn flush_effect_writes(mut self) {
         if not self.has_effect_writes() { return }
         let deferred_players = self.deferred_effect_writes.players.copy()
-        let deferred_inventory = self.deferred_effect_writes.inventory.copy()
         let deferred_menus = self.deferred_effect_writes.menus.copy()
         self.deferred_effect_writes = DeferredEffectWrites()
         var players = List<(usize, PlayerChange)>()
@@ -38859,8 +38853,11 @@ impl Network {
         if let d = mut self.driver.value {
             players = d.host.player_changes.copy()
             d.host.player_changes.clear()
+            // Those kept are what was put last in a slot others were put in too.
             inventory = d.host.inventory_changes.copy()
+            inventory.extend(d.host.kept_inventory.copy())
             d.host.inventory_changes.clear()
+            d.host.kept_inventory.clear()
             if self.applying_menus {
                 d.host.virtual_inventory_opens.extend(deferred_menus)
             } else {
@@ -38870,7 +38867,6 @@ impl Network {
             }
         }
         players.extend(deferred_players)
-        inventory.extend(deferred_inventory)
         let slots = self.by_joining()
         self.apply_player_changes_with(players, inventory, menus, slots)
     }
@@ -56234,7 +56230,7 @@ impl Network {
                 pre_dirty = s_pre_dirty
             }
             var skip_finish = false
-            if not got_pending and ghast_syncs_one.is_empty() and self.held_grants.is_empty() and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and self.levels[d].queue.is_empty() and self.hit_orders.is_empty() {
+            if not got_pending and ghast_syncs_one.is_empty() and self.held_grants.is_empty() and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and self.levels[d].queue.is_empty() and self.hit_orders.is_empty() and not self.has_effect_writes() {
                 var plain_sounds = true
                 for ps in sounds_one {
                     if ps.level_pitch != none or ps.written {
@@ -56271,7 +56267,7 @@ impl Network {
                 // Its `tick` callbacks and what it queued, as its turn ends (CAL-2160, D2371).
                 had_callbacks = {
                     let asked = if let cx_bx = self.entities[d] { let es_c = cx_bx.value else panic("empty es"); not es_c.list.entity_asks.is_empty() } else { false }
-                    asked or not self.levels[d].queue.is_empty() or not self.hit_orders.is_empty()
+                    asked or not self.levels[d].queue.is_empty() or not self.hit_orders.is_empty() or self.has_effect_writes()
                 }
                 self.entity_turn_callbacks(d)
             }
@@ -56923,7 +56919,7 @@ impl Network {
                     }
                 }
                 // A turn that asked for a plugin call isn't quiet: it ends here, for its calls (CAL-2160).
-                if ghast_sync == none and plain_sounds and is_quiet and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() and self.hit_orders.is_empty() {
+                if ghast_sync == none and plain_sounds and is_quiet and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() and self.hit_orders.is_empty() and not self.has_effect_writes() {
                     if self.levels[d].listening.is_empty() or self.listeners_hold(d, mut fast_es.list, false) {
                         if not pending_sounds.is_empty() {
                             _ = self.play_until(d, pending_sounds, 0, pending_sounds.len())
@@ -112229,6 +112225,8 @@ impl Network {
         self.out_conns.push(conn_address(con))
         let open = self.play_packet_caused(mut con, p, now)
         _ = self.out_conns.pop()
+        // What plugins changed of players as they heard of a hit in it, before anyone else acts.
+        self.flush_effect_writes_with(mut con)
         return open
     }
 

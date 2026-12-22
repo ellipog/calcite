@@ -16,7 +16,8 @@ import plugin.notices.{why}
 import plugin.service_host.{LiveInputs}
 import plugin.wasm.{WasmConfig}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundAttack, ServerboundInteract}
+import protocol.play.{ServerboundAttack, ServerboundInteract, ServerboundPlayerAction, ServerboundSetCarriedItem}
+
 import protocol.state.{Bound, State}
 import server.i18n.{Locale}
 import server.link.{Link}
@@ -30,6 +31,8 @@ import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped, use_item}
 import test.support.hurt_crowd.{same_run, scene}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child_on}
+import world.digging.{DROP_ALL_ITEMS}
+import world.pos.{BlockPos}
 
 // It has every hit north of z = 0 come to nothing, but leaves /kill alone everywhere but in lane -31.
 // In lane 17 what can be read of what hurts a player is. In lane 20 a hit deals half, in lane 21 nothing;
@@ -39,7 +42,7 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 // sets the speed of what a projectile hits as it hears of the hit, and again as it hears of the
 // damage. In lane 19 what the players of a hit have is read, and changed. A mob's heals it takes the
 // same way, and leaves players' alone. And a redstone lamp told of a change beside it says what stands
-// about it. In lane 14 what each player has then is read, and one more put in.
+// about it. In lane 14 what each player has is read as one's hurt and as one dies, and one more put in.
 const WARD: str = #"
 import calcite.{AbiError, BLOCK_RULE_ACTION_VANILLA, BlockBox, BlockNeighborCall, BlockPos, BlockRuleAnswer, Entity, EntitySnapshot, LOG_LEVEL_INFO, Player, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION, Vec3, World}
 import calcite.attrs.{Priority, on, override, plugin}
@@ -53,6 +56,7 @@ pub struct Ward {
     seen: Seen
     mend: Mend
     mended: Mended
+    died: Died
     lamp: Lamp
 }
 
@@ -119,7 +123,7 @@ fn item_in(ctx: RegionCtx, player: Player, slot: u32) -> String ! AbiError {
 fn count_held(ctx: RegionCtx) ! AbiError {
     for one in try ctx.server_players() {
         let player = Player { raw: one.player }
-        let name = String.from_utf8(one.name.copy()) ?? String("?")
+        let name = try ctx.player_name(player)
         let inventory = match ctx.player_inventory(player) {
             ok(found) => found,
             err(refused) => {
@@ -230,6 +234,11 @@ pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
         for one in try ctx.server_players() { try ctx.log(LOG_LEVEL_INFO, "then {try item_in(ctx, Player { raw: one.player }, 1)}") }
     }
     try ctx.log(LOG_LEVEL_INFO, "{who} {source} {by} {e.get<f32>("amount")!} {push} {try ctx.event_cancelled()}")
+}
+
+@on("entity_death")
+pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
+    if (try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })).z.floor() == 14.0 { try count_held(ctx) }
 }
 
 @on("entity_heal")
@@ -842,6 +851,26 @@ fn strikers(rig: mut Rig, trace: mut List<String>, steve: usize) {
     clear(mut rig, mut trace)
 }
 
+// What a handler puts in a player's inventory as they hit something is theirs before the next packet, so
+// a stack they drop then is dropped with it, and isn't put back.
+fn dropped(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    steve_to(mut rig, steve, 4.5, 14)
+    stands(mut rig, "pig", 14)
+    rig.console("item replace entity Steve hotbar.1 with minecraft:dirt")
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.tick_n(20)
+    let shown = rig.clients[steve].seen.len()
+    let pig = rig.clients[steve].seen[shown - 1]
+    rig.send(steve, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    rig.send(steve, packet(ServerboundPlayerAction { action: DROP_ALL_ITEMS, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "Steve has 1 1, pig player_attack player 1.0 40 false")
+    reads(mut rig, "@e[type=item,limit=1] Item.count", ": 2")
+    passes(mut rig, "unless items entity Steve hotbar.1 *")
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    clear(mut rig, mut trace)
+}
+
 fn session(rig: mut Rig) -> List<String> {
     var trace = List<String>()
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_drops false", "gamerule random_tick_speed 0", "gamerule natural_health_regeneration false", "time set midnight", "difficulty normal"] {
@@ -860,6 +889,7 @@ fn session(rig: mut Rig) -> List<String> {
     healed(mut rig, mut trace, steve)
     player(mut rig, mut trace, steve)
     strikers(mut rig, mut trace, steve)
+    dropped(mut rig, mut trace, steve)
     return trace
 }
 
@@ -912,25 +942,27 @@ fn before_barrier(rig: mut Rig) {
     rig.server.world_phase(rig.now)
 }
 
-// Two pigs beside each of two players burn in the same tick, twice. What the first's handler put in
-// the player's inventory is there for the second's, though not in their NBT till the tick is over, on
-// any number of workers. The player in the other region is refused.
+// Two pigs beside each of two players burn in the same tick, twice, and then one command kills both.
+// What one handler puts in the player's inventory is there for the next, and in their NBT once the
+// turn or the command is over, on any number of workers. The player in the other region is refused.
 fn moments(rig: mut Rig, trace: mut List<String>, threads: usize) {
     for name in ["West", "East"] { rig.console("item replace entity {name} hotbar.1 with minecraft:dirt") }
     rig.tick()
     _ = heard(mut rig)
     for x in [APART, 0] {
-        for _ in 0..2 { rig.console("summon pig {x + 6}.5 -50 14.5 \{NoAI:1b,NoGravity:1b,Silent:1b,Fire:50s\}") }
+        for _ in 0..2 { rig.console("summon pig {x + 6}.5 -50 14.5 \{NoAI:1b,NoGravity:1b,Silent:1b,Fire:41s,Tags:[\"held\"]\}") }
     }
     var held = List<String>()
-    for _ in 0..30 {
+    for tick in 0..32 {
+        if tick == 30 { rig.console("execute as @e[tag=held] run damage @s 100 minecraft:generic") }
         rig.tick()
         held.extend(heard(mut rig).filter(|l| l.contains(" has ") or l.contains(" is elsewhere")))
     }
     for (name, other) in [("West", "East"), ("East", "West")] {
         let theirs = held.filter(|l| l.starts_with("{name} has "))
-        check(theirs == ["{name} has 1 1", "{name} has 2 1", "{name} has 3 3", "{name} has 4 3"], "{threads} workers: what's read of {name}: {held}")
-        check(held.filter(|l| l == "{other} is elsewhere").len() == 4, "{threads} workers: how often {other} is refused: {held}")
+        check(theirs.join(", ") == ["1 1", "2 2", "3 3", "4 4", "5 5", "6 5", "7 5", "8 5"].map(|n| "{name} has {n}").join(", "), "{threads} workers: what's read of {name}: {held}")
+        check(held.filter(|l| l == "{other} is elsewhere").len() == 8, "{threads} workers: how often {other} is refused: {held}")
+        reads(mut rig, "{name} Inventory[\{Slot:1b\}].count", ": 9")
     }
     trace.extend(held)
 }
