@@ -2714,6 +2714,10 @@ pub struct Mob {
     /// Whether what its brain's searches find that way is held against going through all of
     /// `near`, as its level's `check_entities` has it.
     pub check_near: bool = false
+    /// For those checks, whether `near` has every living entity its box meets, and those it doesn't have
+    /// where it hasn't (CAL-2865).
+    pub near_whole: bool = false
+    pub near_unread: List<(i32, (i64, i64))> = List<(i32, (i64, i64))>()
     /// The players in other levels its walk and look targets follow, as they are there, which an
     /// `EntityTracker` reads wherever its entity is, `currentPosition` (CAL-1227). Only where
     /// those targets are, never seen nor sensed: `hasLineOfSight` fails across levels.
@@ -7100,6 +7104,10 @@ impl Mob {
         var found: (i32, i32, i32)? = none
         let (bx, by, bz) = self.living.body.block()
         let offsets = manhattan_box(5, 5, 5, 15)
+        if none_about(f, blocks, offsets, (bx, by, bz), (5, 5), false, lf.bee_attractive) {
+            self.bee.unreachable = kept
+            return none
+        }
         let nf = nav_facts(lf, blocks, min_y)
         var i = 0usize
         while i < offsets.len() {
@@ -15692,6 +15700,9 @@ impl Mob {
                 return some(n)
             }
         }
+        if self.check_near {
+            self.require_not_near(id, none)
+        }
         return none
     }
 
@@ -18388,7 +18399,7 @@ impl Mob {
             },
             Behavior.FindLiquid(found) => {
                 let (range, speed) = found
-                return self.find_liquid(mut brain, mut keep, now, range, speed, f, blocks)
+                return self.find_liquid(mut brain, mut keep, now, range, speed, lf, f, blocks)
             },
             // `PlayDead` in water, and `ValidatePlayDead`'s count down, its ticks forgotten with
             // what hurt it at none, back to its default activity (CAL-207).
@@ -21129,6 +21140,7 @@ impl Mob {
                 self.living.body.vz = cz
                 let b = self.living.body.bounding_box()
                 let border = self.border ?? widest_border()
+                self.require_everyone("a nautilus charges")
                 for held in self.near.copy() {
                     let n = held.value
                     if n.id == self.living.body.id or not self.attackable_near(n) or not may_charge(n, self.mob_griefing, border) {
@@ -22935,6 +22947,7 @@ impl Mob {
             return
         }
         let b = self.living.body.bounding_box()
+        self.require_everyone("a goat rams")
         for found in self.near.copy() {
             let n = found.value
             if n.id == self.living.body.id or not may_ram(n, self.mob_griefing, self.border ?? widest_border()) or self.allied_near(n) {
@@ -23222,7 +23235,7 @@ impl Mob {
     // fluid by Manhattan distance across from it, not a bubble column, which is liquid but no
     // `LiquidBlock` (CAL-1331), the first with air over it, else the first not
     // within 1.5 of it, looked and walked to, all the way; its next time 40 ticks on.
-    fn find_liquid<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, f: Facts, blocks: B) -> bool {
+    fn find_liquid<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, lf: LivingFacts, f: Facts, blocks: B) -> bool {
         let (bx, by, bz) = self.block_position()
         let here = state_at(blocks, bx, by, bz)
         if f.is_source(here) and f.fluid_in(here, String("minecraft:axolotl_tries_to_find")) {
@@ -23233,6 +23246,10 @@ impl Mob {
             return true
         }
         let offsets = manhattan_box(range, range, range, range * 3)
+        if none_about(f, blocks, offsets, (bx, by, bz), (range, range), true, lf.liquid_blocks) {
+            keep.next_ok = now + 40
+            return true
+        }
         var found: (i32, i32, i32)? = none
         var i = 0usize
         while i + 2 < offsets.len() {
@@ -24651,6 +24668,9 @@ impl Mob {
                 return some(n.value)
             }
         }
+        if self.check_near {
+            self.require_not_near(-1, some(u))
+        }
         return none
     }
 
@@ -24892,6 +24912,9 @@ impl Mob {
     fn nearest_repellent<B: CollisionBlocks>(self, f: Facts, blocks: B, set: BlockSet, soul_lit: bool) -> BlockPos? {
         let (bx, by, bz) = self.block_position()
         let offsets = manhattan_box(8, 4, 8, 20)
+        if none_about(f, blocks, offsets, (bx, by, bz), (8, 4), false, set) {
+            return none
+        }
         let soul = if soul_lit { f.block_named(String("minecraft:soul_campfire")) } else { none }
         var i = 0usize
         while i < offsets.len() {
@@ -26088,6 +26111,36 @@ impl Mob {
         }
         let b = self.live_ai[0].brain else return false
         return b.sensor_soon(SENSOR_NEAREST_LIVING) or b.sensor_soon(SENSOR_BREEZE_ATTACK) or b.sensor_soon(SENSOR_WARDEN_ENTITY)
+    }
+
+    /// Whether a behavior of its brain may read every living entity its box meets on this brain tick
+    /// (CAL-2865): a goat's ram, `ram_tick`, once it has a place to ram, and a nautilus's charge, once it
+    /// has someone to fight. The place and the enemy are in its memories as the tick begins, as no
+    /// behavior starts on the tick another gives them.
+    pub fn reads_everyone(self) -> bool {
+        self.require_live_ai("reads_everyone")
+        let b = self.live_ai[0].brain else return false
+        if self.species == GOAT {
+            return b.has(MEMORY_RAM_TARGET)
+        }
+        return nautilus_kind(self.species) and (b.has(MEMORY_ATTACK_TARGET) or b.active_non_core() == some(ACTIVITY_FIGHT))
+    }
+
+    // With `CALCITE_CHECK_ENTITIES`, that its level gathered everyone near for what reads them all.
+    fn require_everyone(self, what: str) {
+        if self.check_near and not self.near_whole {
+            panic("CALCITE_CHECK_ENTITIES (brain_near): {what} with not everyone near {self.living.body.id} looked up")
+        }
+    }
+
+    // With `CALCITE_CHECK_ENTITIES`, that the one of the ID `id` or the UUID `uuid` its brain looks for
+    // in vain isn't near it, but not looked up.
+    fn require_not_near(self, id: i32, uuid: (i64, i64)?) {
+        for (who, u) in self.near_unread {
+            if who == id or some(u) == uuid {
+                panic("CALCITE_CHECK_ENTITIES (brain_near): the brain of {self.living.body.id}, a {type_name(self.species)}, asks for {who}, which is near it and wasn't looked up")
+            }
+        }
     }
 
     /// Item entity IDs currently referenced by brain memories (`MEMORY_NEAREST_VISIBLE_WANTED_ITEM`,
@@ -49649,6 +49702,27 @@ pub fn ghast_reaches<B: CollisionBlocks>(body: Body, lf: LivingFacts, f: Facts, 
             }
         }
         last = some(b)
+    }
+    return true
+}
+
+/// Whether no block of `want` is at any of the places `offsets`, by threes, off `at`, all of them within
+/// `reach` of it across and up and down, as their sections tell (CAL-2865). Then the chunk cache was
+/// asked all that reading each would, in their order, but those straight over and under `at` where
+/// `beside`, which aren't read: till each chunk they're in is among the 4 last asked for, whose reads
+/// change nothing.
+pub fn none_about<B: CollisionBlocks>(f: Facts, blocks: B, offsets: List<i32>, at: (i32, i32, i32), reach: (i32, i32), beside: bool, want: BlockSet) -> bool {
+    let (x, y, z) = at
+    let (across, up) = reach
+    if not blocks.box_lacks(f, x - across, y - up, z - across, x + across, y + up, z + across, want) {
+        return false
+    }
+    var i = 0usize
+    while i < offsets.len() and not blocks.asks_nothing(x - across, z - across, x + across, z + across) {
+        if not beside or offsets[i] != 0 or offsets[i + 2] != 0 {
+            _ = blocks.collision_state(x + offsets[i], y + offsets[i + 1], z + offsets[i + 2])
+        }
+        i += 3
     }
     return true
 }
