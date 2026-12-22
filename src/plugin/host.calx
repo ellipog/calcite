@@ -736,6 +736,18 @@ pub interface LentRegionEntities {
     }
 }
 
+/// What a handler asked about something in the middle of a turn reads of a player past what's in
+/// the directory, as they are when it asks: each of these costs too much to make for every player
+/// ahead of a handler that may read none (CAL-2822).
+pub interface LentPlayers {
+    /// The NBT of the player whose handle is `player`, none where they aren't at hand.
+    fn nbt(self, player: u64) -> Tag?
+    /// Their inventory, with the menu a plugin has open for them.
+    fn items(self, player: u64) -> PlayerItems?
+    /// Whether they're at hand, and the stack in the slot `slot` of `items`.
+    fn stack(self, player: u64, slot: u32) -> (bool, Tag?)
+}
+
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
 /// where it is while the call runs, which nothing changes until the call returns. So every `sense`
 /// of a tick reads the blocks as they are before any entity moves, and an `act` as they are as its
@@ -1857,6 +1869,9 @@ pub struct Bindings {
     pub event: EventCall? = none
     /// The online players' own inventories, in a call that may read and change them.
     pub inventories: Shared<List<PlayerItems>>? = none
+    /// Where the players are read as they are when a handler asks: `inventories` then has only
+    /// those an earlier handler changed, and the directory no NBT.
+    pub players: dyn LentPlayers? = none
     pub grant_command: (u32, i64)? = none
     /// The item codecs, once the world has its registries.
     pub items: Shared<ItemCodecs>? = none
@@ -1894,6 +1909,18 @@ pub struct Bindings {
 }
 
 impl Bindings {
+    /// The inventory of the player `player` as earlier handlers left it, none for one who isn't
+    /// online or in a call that may read none.
+    pub fn items_of(self, player: u64) -> PlayerItems? {
+        if let all = self.inventories {
+            for p in all.value {
+                if p.player == player { return some(p.copy()) }
+            }
+        }
+        if let lent = self.players { return lent.items(player) }
+        return none
+    }
+
     // An invocation owns its bindings, not the shared directory. Publish the same
     // change to subsequent callbacks only once the loader accepts its effects.
     pub fn project_player(mut self, change: PlayerChange) {
@@ -2398,19 +2425,22 @@ impl CoreState {
     }
 
     fn grant_inventory(mut self, player: u64) -> AbiHandle ! i32 {
-        let inventories = if let b = self.bindings { b.inventories.copy() } else { none }
-        let all = inventories else fail STATUS_WRONG_PHASE
+        var here = false
+        if let b = self.bindings {
+            if b.inventories == none and b.players == none { fail STATUS_WRONG_PHASE }
+            if let all = b.inventories { here = all.value.any(|p| p.player == player) }
+            if let lent = b.players { here = here or lent.stack(player, 0).0 }
+        } else {
+            fail STATUS_WRONG_PHASE
+        }
         for (handle, owner) in self.inventory_grants {
             if owner == player { return handle }
         }
-        for p in all.value {
-            if p.player != player { continue }
-            self.next_inventory = (self.next_inventory + 1) & INVENTORY_SERIAL_MASK
-            let handle = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32))
-            self.inventory_grants.push((handle, player))
-            return handle
-        }
-        fail STATUS_STALE_HANDLE
+        if not here { fail STATUS_STALE_HANDLE }
+        self.next_inventory = (self.next_inventory + 1) & INVENTORY_SERIAL_MASK
+        let handle = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32))
+        self.inventory_grants.push((handle, player))
+        return handle
     }
 
     fn inventory_owner(self, inventory: AbiHandle) -> u64? {
@@ -2438,12 +2468,21 @@ impl CoreState {
             unsafe { _ = e.into_ptr() }
         }
         let b = self.bindings else return (STATUS_WRONG_PHASE, none)
-        let all = b.inventories else return (STATUS_WRONG_PHASE, none)
-        for p in all.value {
-            if p.player != player { continue }
-            if slot >= PLAYER_SLOTS { return (STATUS_BAD_ARGUMENT, none) }
-            if queued { return (STATUS_OK, held) }
-            return (STATUS_OK, p.slots[usize(slot)].copy())
+        if b.inventories == none and b.players == none { return (STATUS_WRONG_PHASE, none) }
+        if let all = b.inventories {
+            for p in all.value {
+                if p.player != player { continue }
+                if slot >= PLAYER_SLOTS { return (STATUS_BAD_ARGUMENT, none) }
+                if queued { return (STATUS_OK, held) }
+                return (STATUS_OK, p.slots[usize(slot)].copy())
+            }
+        }
+        if let lent = b.players {
+            let (here, stack) = lent.stack(player, slot)
+            if here {
+                if slot >= PLAYER_SLOTS { return (STATUS_BAD_ARGUMENT, none) }
+                return (STATUS_OK, if queued { held } else { stack })
+            }
         }
         return (STATUS_STALE_HANDLE, none)
     }
@@ -3184,13 +3223,9 @@ impl CoreHost {
 
     fn menu_display(self, player: u64) -> (VirtualMenu, Shared<List<Tag?>>)? {
         let s = unsafe { state_at(self.state) }
-        let inventories = if let b = s.value.bindings { b.inventories.copy() } else { none }
+        let items = if let b = s.value.bindings { b.items_of(player) } else { none }
         unsafe { _ = s.into_ptr() }
-        let all = inventories else return none
-        for p in all.value {
-            if p.player == player { return p.display.copy() }
-        }
-        return none
+        return if let p = items { p.display } else { none }
     }
 
     fn queue_menu_change(self, player: AbiHandle, view: i64, op: VirtualMenuOp, out: mut AbiHandle) -> i32 {
@@ -3386,6 +3421,17 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         return got
+    }
+
+    // The NBT of the online player `player` as it is now, where the call is lent the players.
+    fn lent_nbt(self, player: u64) -> Tag? {
+        let s = unsafe { state_at(self.state) }
+        var tag: Tag? = none
+        if let b = s.value.bindings {
+            if let lent = b.players { tag = lent.nbt(player) }
+        }
+        unsafe { _ = s.into_ptr() }
+        return tag
     }
 
     fn region_entities(self) -> (dyn LentRegionEntities, u32, u64) ! i32 {
@@ -5803,8 +5849,12 @@ impl HostV1 for CoreHost {
         if player != 0 {
             let online = self.directory() else return STATUS_STALE_HANDLE
             let p = online.value.find(|p| p.info.player == player) else return STATUS_STALE_HANDLE
-            let tag = p.nbt.copy() else return STATUS_UNSUPPORTED
-            if let err(_) = tag.value.write_any(mut out) { return STATUS_INTERNAL }
+            if let tag = p.nbt {
+                if let err(_) = tag.value.write_any(mut out) { return STATUS_INTERNAL }
+            } else {
+                let tag = self.lent_nbt(player) else return STATUS_UNSUPPORTED
+                if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
+            }
         } else {
             let (entities, _, world) = match self.region_entities() { ok(v) => v, err(e) => return e }
             let tag = match entities.entity_nbt(entity.raw, world) {
