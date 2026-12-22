@@ -5,9 +5,11 @@ import jrt.classes.{CONCURRENT_HASH_MAP, EMPTY_MAP, ENTRY_SET, FIXED_COLLECTION,
 import jrt.data.{Data}
 import jrt.iterators.{KEYS, VALUES_OF, array_items, changes_of, is_ours, new_entry, table_entry, table_iterator, unsupported, was_changed}
 import jrt.lists.{shallow}
+import jrt.jobs.{NEVER, pause, until}
 import jrt.object.{ENTRY_KEY, ENTRY_VALUE, find_hashed, find_key, hash_of, same, table_entries, table_remove, table_set, text_of}
 import jrt.table.{Table, capacity_for}
-import jrt.vm.{Vm}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{COMPUTE_FRAME, Frame, MAP_EACH_FRAME, TABLE_EACH_FRAME}
 
 // `Map` and its entries, and the maps that are hash tables. A method written for `Map` works on any
 // class through `vm.hooks`, as Java's default methods and `AbstractMap` do. TreeMap and EnumMap are
@@ -454,16 +456,36 @@ pub fn values_enumeration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/util/Map.forEach(Ljava/util/function/BiConsumer;)V
+//~ pausable
 pub fn for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    let set = try (vm.hooks.entry_set)(mut vm, this)
-    let it = try (vm.hooks.iterator)(mut vm, set)
-    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
-        let e = try (vm.hooks.next)(mut vm, it)
-        let key = try (vm.hooks.get_key)(mut vm, e)
-        let value = try (vm.hooks.get_value)(mut vm, e)
-        try (vm.hooks.accept_two)(mut vm, f, key, value)
+    var it = NULL
+    var key = NULL
+    var value = NULL
+    var has_one = false
+    if let frame = vm.back_to(MAP_EACH_FRAME) {
+        it = frame.refs[0]
+        key = frame.refs[1]
+        value = frame.refs[2]
+        has_one = true
+    } else {
+        let set = try (vm.hooks.entry_set)(mut vm, this)
+        it = try (vm.hooks.iterator)(mut vm, set)
+    }
+    loop {
+        if not has_one {
+            if (try (vm.hooks.has_next)(mut vm, it)) == 0 {
+                return
+            }
+            let one = try (vm.hooks.next)(mut vm, it)
+            key = try (vm.hooks.get_key)(mut vm, one)
+            value = try (vm.hooks.get_value)(mut vm, one)
+        }
+        has_one = false
+        if let err(e) = (vm.pausable.accept_two)(mut vm, f, key, value) {
+            fail vm.leave(e, MAP_EACH_FRAME, [it, key, value], [])
+        }
     }
 }
 
@@ -478,16 +500,46 @@ pub fn nodes_of(vm: Vm, map: Ref) -> List<(i32, Ref)> {
     return out
 }
 
+/// The nodes a function was still to go over when it stopped, from its frame, or all of a table's. The
+/// frame has the keys after its first `skip` references, and the nodes after how many changes the
+/// table had had.
+pub fn nodes_left(vm: Vm, map: Ref, frame: Frame?, skip: usize) -> (List<(i32, Ref)>, i32) {
+    let f = frame.copy() else return (nodes_of(vm, map), changes_of(vm, map))
+    var out: List<(i32, Ref)> = []
+    for i in 1..f.prims.len() {
+        out.push((i32.wrap(f.prims[i]), f.refs[skip + i - 1]))
+    }
+    return (out, i32.wrap(f.prims[0]))
+}
+
+/// A frame's references and numbers for `nodes_left`, from the one it's at.
+pub fn nodes_to_keep(first: List<Ref>, nodes: List<(i32, Ref)>, at: usize, changes: i32) -> (List<Ref>, List<i64>) {
+    var refs = first.copy()
+    var prims: List<i64> = [i64(changes)]
+    for i in at..nodes.len() {
+        refs.push(nodes[i].1)
+        prims.push(i64(nodes[i].0))
+    }
+    return (refs, prims)
+}
+
 //@ java/util/HashMap.forEach(Ljava/util/function/BiConsumer;)V
+//~ pausable
 pub fn table_for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    // Java looks for a change only once it has gone over them all.
-    let expected = changes_of(vm, this)
-    for (node, key) in nodes_of(vm, this) {
-        let value = value_at(vm, this, node)
-        try (vm.hooks.accept_two)(mut vm, f, key, value)
+    let frame = vm.back_to(TABLE_EACH_FRAME)
+    let (nodes, expected) = nodes_left(vm, this, frame, 1)
+    var had = if let kept = frame { some(kept.refs[0]) } else { none }
+    for (i, n) in nodes.enumerate() {
+        let value = had ?? value_at(vm, this, n.0)
+        had = none
+        if let err(e) = (vm.pausable.accept_two)(mut vm, f, n.1, value) {
+            let (refs, prims) = nodes_to_keep([value], nodes, i, expected)
+            fail vm.leave(e, TABLE_EACH_FRAME, refs, prims)
+        }
     }
+    // Java looks for a change only once it has gone over them all.
     if changes_of(vm, this) != expected {
         fail was_changed(mut vm)
     }
@@ -570,18 +622,38 @@ pub fn replace(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
 }
 
 //@ java/util/Map.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+//~ pausable
 pub fn compute_if_absent(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    let had = try (vm.hooks.map_get)(mut vm, this, key)
-    if had != NULL {
-        return had
+    if not vm.goes_on() {
+        let had = try (vm.hooks.map_get)(mut vm, this, key)
+        if had != NULL {
+            return had
+        }
     }
-    let made = try (vm.hooks.apply)(mut vm, f, key)
+    let made = try (vm.pausable.apply)(mut vm, f, key)
     if made != NULL {
         _ = try (vm.hooks.map_put)(mut vm, this, key, made)
     }
     return made
+}
+
+// The value a key has as a function begins to work out another, from its frame after a wait.
+fn value_before(vm: mut Vm, map: Ref, key: Ref) -> Ref ! Thrown {
+    if let frame = vm.back_to(COMPUTE_FRAME) {
+        return frame.refs[0]
+    }
+    return try (vm.hooks.map_get)(mut vm, map, key)
+}
+
+// Calls what works out a value from two.
+//~ pausable
+fn worked_out(vm: mut Vm, f: Ref, a: Ref, b: Ref, had: Ref) -> Ref ! Thrown {
+    match (vm.pausable.apply_two)(mut vm, f, a, b) {
+        ok(made) => return made,
+        err(e) => fail vm.leave(e, COMPUTE_FRAME, [had], []),
+    }
 }
 
 // Gives `key` the value `made`, or takes it out if that's null.
@@ -595,23 +667,25 @@ fn put_or_remove(vm: mut Vm, map: Ref, key: Ref, made: Ref) -> Ref ! Thrown {
 }
 
 //@ java/util/Map.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//~ pausable
 pub fn compute_if_present(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    let had = try (vm.hooks.map_get)(mut vm, this, key)
+    let had = try value_before(mut vm, this, key)
     if had == NULL {
         return NULL
     }
-    let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
+    let made = try worked_out(mut vm, f, key, had, had)
     return try put_or_remove(mut vm, this, key, made)
 }
 
 //@ java/util/Map.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//~ pausable
 pub fn compute(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    let had = try (vm.hooks.map_get)(mut vm, this, key)
-    let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
+    let had = try value_before(mut vm, this, key)
+    let made = try worked_out(mut vm, f, key, had, had)
     if made == NULL and had == NULL and (try (vm.hooks.has_key)(mut vm, this, key)) == 0 {
         return NULL
     }
@@ -619,12 +693,13 @@ pub fn compute(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
 }
 
 //@ java/util/Map.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//~ pausable
 pub fn merge(vm: mut Vm, this: Ref, key: Ref, value: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
     try vm.not_null(value)
-    let had = try (vm.hooks.map_get)(mut vm, this, key)
-    let made = if had == NULL { value } else { try (vm.hooks.apply_two)(mut vm, f, had, value) }
+    let had = try value_before(mut vm, this, key)
+    let made = if had == NULL { value } else { try worked_out(mut vm, f, had, value, had) }
     return try put_or_remove(mut vm, this, key, made)
 }
 
@@ -789,76 +864,120 @@ fn settle(vm: mut Vm, map: Ref, node: i32, hash: i32, key: Ref, made: Ref) -> Re
     return made
 }
 
+// Working a value out in the table itself. While a ConcurrentHashMap does that, Java has others that
+// want to work out the same key's wait, so nothing is loaded twice. The function can wait here, so the
+// map says which keys are being worked out by jobs that have stopped.
+
+/// What a table's function had found when it began: the key's hash, its node, its value, and how many
+/// changes the table had had.
+struct Before {
+    hash: i32
+    node: i32
+    had: Ref
+    changes: i32
+}
+
+fn is_worked_out(vm: mut Vm, map: Ref, hash: i64) -> bool {
+    vm.touch()
+    return not vm.waits.computing.any(|c| c.0 == map and i64(c.1) == hash)
+}
+
+//~ pausable
+fn before(vm: mut Vm, map: Ref, key: Ref) -> Before ! Thrown {
+    if let f = vm.back_to(COMPUTE_FRAME) {
+        let hash = i32.wrap(f.prims[0])
+        if let at = vm.waits.computing.position(|c| c.0 == map and c.1 == hash) {
+            _ = vm.waits.computing.remove(at)
+        }
+        return Before { hash: hash, node: i32.wrap(f.prims[1]), had: f.refs[0], changes: i32.wrap(f.prims[2]) }
+    }
+    try check_null(vm, map, key)
+    let hash = try hash_of(mut vm, key)
+    if vm.goes_on() or not vm.waits.computing.is_empty() {
+        let ends = until(mut vm, NEVER)
+        _ = try pause(mut vm, Want { what: "ConcurrentHashMap", check: is_worked_out, on: map, n: i64(hash), until: ends, breaks: false })
+    }
+    let node = try find_hashed(mut vm, map, key, hash)
+    return Before { hash: hash, node: node, had: value_at(vm, map, node), changes: changes_of(vm, map) }
+}
+
+// Puts the frame of one of these aside.
+fn stop_working(vm: mut Vm, e: Thrown, map: Ref, b: Before) -> Thrown {
+    if e == Thrown.Waiting and is_concurrent(vm, map) {
+        vm.waits.computing.push((map, b.hash))
+    }
+    return vm.leave(e, COMPUTE_FRAME, [b.had], [i64(b.hash), i64(b.node), i64(b.changes)])
+}
+
 //@ java/util/HashMap.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
 //@ java/util/concurrent/ConcurrentHashMap.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+//~ pausable
 pub fn table_compute_if_absent(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    try check_null(vm, this, key)
-    let hash = try hash_of(mut vm, key)
-    let node = try find_hashed(mut vm, this, key, hash)
-    let had = value_at(vm, this, node)
-    if had != NULL {
-        used(mut vm, this, node)
-        return had
+    let b = try before(mut vm, this, key)
+    if b.had != NULL {
+        used(mut vm, this, b.node)
+        return b.had
     }
-    let expected = changes_of(vm, this)
-    let made = try (vm.hooks.apply)(mut vm, f, key)
-    let now = try node_after(mut vm, this, key, node, expected)
-    // A key with a null value keeps it when there's nothing to give it.
-    return if made == NULL { NULL } else { try settle(mut vm, this, now, hash, key, made) }
+    match (vm.pausable.apply)(mut vm, f, key) {
+        ok(made) => {
+            let now = try node_after(mut vm, this, key, b.node, b.changes)
+            // A key with a null value keeps it when there's nothing to give it. One that got a value
+            // meanwhile keeps that too, as if it came right after this.
+            if made == NULL or (now != b.node and value_at(vm, this, now) != NULL) {
+                return made
+            }
+            return try settle(mut vm, this, now, b.hash, key, made)
+        },
+        err(e) => fail stop_working(mut vm, e, this, b),
+    }
+}
+
+// The rest of `compute` and its kind: calls the function, and gives the key what it made.
+//~ pausable
+fn work_out(vm: mut Vm, map: Ref, key: Ref, f: Ref, a: Ref, second: Ref, b: Before) -> Ref ! Thrown {
+    match (vm.pausable.apply_two)(mut vm, f, a, second) {
+        ok(made) => {
+            let now = try node_after(mut vm, map, key, b.node, b.changes)
+            return try settle(mut vm, map, now, b.hash, key, made)
+        },
+        err(e) => fail stop_working(mut vm, e, map, b),
+    }
 }
 
 //@ java/util/HashMap.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
 //@ java/util/concurrent/ConcurrentHashMap.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//~ pausable
 pub fn table_compute_if_present(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    try check_null(vm, this, key)
-    let hash = try hash_of(mut vm, key)
-    let node = try find_hashed(mut vm, this, key, hash)
-    let had = value_at(vm, this, node)
-    if had == NULL {
-        return NULL
-    }
-    let expected = changes_of(vm, this)
-    let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
-    let now = try node_after(mut vm, this, key, node, expected)
-    return try settle(mut vm, this, now, hash, key, made)
+    let b = try before(mut vm, this, key)
+    return if b.had == NULL { NULL } else { try work_out(mut vm, this, key, f, key, b.had, b) }
 }
 
 //@ java/util/HashMap.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
 //@ java/util/concurrent/ConcurrentHashMap.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//~ pausable
 pub fn table_compute(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    try check_null(vm, this, key)
-    let hash = try hash_of(mut vm, key)
-    let node = try find_hashed(mut vm, this, key, hash)
-    let had = value_at(vm, this, node)
-    let expected = changes_of(vm, this)
-    let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
-    let now = try node_after(mut vm, this, key, node, expected)
-    return try settle(mut vm, this, now, hash, key, made)
+    let b = try before(mut vm, this, key)
+    return try work_out(mut vm, this, key, f, key, b.had, b)
 }
 
 //@ java/util/HashMap.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
 //@ java/util/concurrent/ConcurrentHashMap.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//~ pausable
 pub fn table_merge(vm: mut Vm, this: Ref, key: Ref, value: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try vm.not_null(value)
     try vm.not_null(f)
-    try check_null(vm, this, key)
-    let hash = try hash_of(mut vm, key)
-    let node = try find_hashed(mut vm, this, key, hash)
-    let had = value_at(vm, this, node)
-    if had == NULL {
-        return try settle(mut vm, this, node, hash, key, value)
+    let b = try before(mut vm, this, key)
+    if b.had == NULL {
+        return try settle(mut vm, this, b.node, b.hash, key, value)
     }
-    let expected = changes_of(vm, this)
-    let made = try (vm.hooks.apply_two)(mut vm, f, had, value)
-    let now = try node_after(mut vm, this, key, node, expected)
-    return try settle(mut vm, this, now, hash, key, made)
+    return try work_out(mut vm, this, key, f, b.had, value, b)
 }
 
 //@ java/util/HashMap.replaceAll(Ljava/util/function/BiFunction;)V

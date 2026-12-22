@@ -5,6 +5,7 @@ import jrt.classes.{ARRAY_LIST, CONCURRENT_MODIFICATION_EXCEPTION, EMPTY_LIST, F
 import jrt.data.{Data, Items}
 import jrt.object.{ENTRY_KEY, ENTRY_VALUE, table_remove}
 import jrt.vm.{Vm}
+import jrt.waits.{FOR_EACH_FRAME, REMAINING_FRAME}
 
 // `Iterator` over the library's lists and hash tables, and what goes over any collection, whoever's
 // class it is. Java's iterators find out that the collection changed only when they're asked for
@@ -110,12 +111,36 @@ pub fn cannot_remove(vm: mut Vm, _this: Ref) ! Thrown {
 }
 
 //@ java/util/Iterator.forEachRemaining(Ljava/util/function/Consumer;)V
+//~ pausable
 pub fn for_each_remaining(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    while (try (vm.hooks.has_next)(mut vm, this)) != 0 {
-        let x = try (vm.hooks.next)(mut vm, this)
-        try (vm.hooks.accept)(mut vm, f, x)
+    try give_rest(mut vm, this, f)
+}
+
+/// Gives a `Consumer` each element an iterator still has. After a wait it goes on with the iterator and
+/// the element it was at, which its frame has, whatever `given` is then.
+//~ pausable
+pub fn give_rest(vm: mut Vm, given: Ref, f: Ref) ! Thrown {
+    var it = given
+    var x = NULL
+    var has_one = false
+    if let frame = vm.back_to(FOR_EACH_FRAME) {
+        it = frame.refs[0]
+        x = frame.refs[1]
+        has_one = true
+    }
+    loop {
+        if not has_one {
+            if (try (vm.hooks.has_next)(mut vm, it)) == 0 {
+                return
+            }
+            x = try (vm.hooks.next)(mut vm, it)
+        }
+        has_one = false
+        if let err(e) = (vm.pausable.accept)(mut vm, f, x) {
+            fail vm.leave(e, FOR_EACH_FRAME, [it, x], [])
+        }
     }
 }
 
@@ -263,25 +288,36 @@ pub fn list_add(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
 }
 
 //@ java/util/ArrayList$ListItr.forEachRemaining(Ljava/util/function/Consumer;)V
+//~ pausable
 pub fn list_for_each_remaining(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(f)
     let list = vm.peek_r(this, 0)
-    if not (vm.is_a(list, ARRAY_LIST) or vm.is_a(list, LINKED_LIST)) {
+    var x = NULL
+    var has_one = false
+    if let frame = vm.back_to(REMAINING_FRAME) {
+        x = frame.refs[0]
+        has_one = true
+    } else if not (vm.is_a(list, ARRAY_LIST) or vm.is_a(list, LINKED_LIST)) {
         try for_each_remaining(mut vm, this, f)
         return
     }
     // These two look for a change after each call, the last one too.
     let expected = vm.peek_i(this, LIST_CHANGES)
     var at = vm.peek_i(this, LIST_NEXT)
-    if at >= held(vm, list) {
+    if at >= held(vm, list) and not has_one {
         return
     }
-    while at < held(vm, list) and changes_of(vm, list) == expected {
-        let x = held_at(vm, list, at)
-        at += 1
-        vm.put_i(this, LIST_NEXT, at)
-        vm.put_i(this, LIST_LAST, at - 1)
-        try (vm.hooks.accept)(mut vm, f, x)
+    while has_one or (at < held(vm, list) and changes_of(vm, list) == expected) {
+        if not has_one {
+            x = held_at(vm, list, at)
+            at += 1
+            vm.put_i(this, LIST_NEXT, at)
+            vm.put_i(this, LIST_LAST, at - 1)
+        }
+        has_one = false
+        if let err(e) = (vm.pausable.accept)(mut vm, f, x) {
+            fail vm.leave(e, REMAINING_FRAME, [x], [])
+        }
     }
     try check_list(mut vm, this)
 }
@@ -659,6 +695,7 @@ pub fn spliterator_advance(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
 }
 
 //@ java/util/Spliterators$IteratorSpliterator.forEachRemaining(Ljava/util/function/Consumer;)V
+//~ pausable
 pub fn spliterator_for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(f)
     let it = try spliterator_iterator(mut vm, this)
