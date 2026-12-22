@@ -233,6 +233,13 @@ struct ExportSpec {
     params: List<ParamSpec> = []
 }
 
+/// Function IDs kept for open changes, whose slots in the host table are empty until they land.
+@toml
+struct ReservedSpec {
+    first: u32
+    last: u32
+}
+
 /// The whole schema, as calcite_v1.toml holds it.
 @toml
 struct Schema {
@@ -249,9 +256,24 @@ struct Schema {
     layout: List<LayoutSpec>
     group: List<GroupSpec>
     function: List<FunctionSpec>
+    reserved_function: List<ReservedSpec> = []
     event: List<EventSpec>
     provider: List<ProviderSpec>
     export: List<ExportSpec>
+}
+
+// The first function ID from `id` on that isn't reserved.
+fn unreserved(sch: Schema, id: u32) -> u32 {
+    var next = id
+    for r in sch.reserved_function {
+        if next >= r.first and next <= r.last { next = r.last + 1 }
+    }
+    return next
+}
+
+// The host table's slot count, those of the reserved IDs too.
+fn slot_count(sch: Schema) -> u32 {
+    return sch.function[sch.function.len() - 1].id + 1
 }
 
 /// A logical ABI type, as the schema writes it.
@@ -964,8 +986,19 @@ fn validate(sch: Schema) -> List<String> {
 
     var last_since: u32 = 0
     var index: u32 = 0
+    var reserved_to: u32 = 0
+    for r in sch.reserved_function {
+        if r.first > r.last or r.first < reserved_to {
+            c.wrong("reserved_function {r.first} to {r.last}: ranges go up and don't overlap")
+        }
+        if not sch.function.is_empty() and r.last >= slot_count(sch) {
+            c.wrong("reserved_function {r.first} to {r.last}: no function comes after it")
+        }
+        reserved_to = r.last + 1
+    }
     for f in sch.function {
         let what = "function {f.name}"
+        index = unreserved(sch, index)
         c.doc(what.copy(), f.doc.copy())
         c.ident(what.copy(), f.name.copy())
         c.since(what.copy(), f.since.copy(), sch)
@@ -1232,8 +1265,8 @@ fn emit_consts(lines: mut List<String>, sch: Schema, host: bool) {
     lines.push("pub const ABI_VERSION: u32 = {hex(u64((a.major << 16) | a.minor))}")
     lines.push(String("/// The first ID `event_define` gives a plugin event."))
     lines.push("pub const PLUGIN_EVENT_BASE: u32 = {a.plugin_event_base}")
-    lines.push(String("/// How many functions the ABI has, which is also the native host table's slot count."))
-    lines.push("pub const FN_COUNT: u32 = {sch.function.len()}")
+    lines.push(String("/// The native host table's slot count: how many functions the ABI has, with any reserved IDs."))
+    lines.push("pub const FN_COUNT: u32 = {slot_count(sch)}")
     lines.push(String("/// How many events the ABI defines."))
     lines.push("pub const EVENT_COUNT: u32 = {sch.event.len()}")
     lines.push(String("/// How many providers the ABI defines."))
@@ -1304,7 +1337,39 @@ fn emit_consts(lines: mut List<String>, sch: Schema, host: bool) {
     lines.push(String(""))
 }
 
-fn emit_layouts(lines: mut List<String>, sch: Schema) {
+// The two copies `emit_layouts` calls for a field of many `u32`s, which a loop over its values takes
+// most of a generation stage to do.
+fn emit_words(lines: mut List<String>) {
+    lines.push(String("/// Adds `count` little-endian `u32`s to the end of `out`: those of `values`, then zeros. Every"))
+    lines.push(String("/// target is little-endian, so they're copied as they are."))
+    lines.push(String(#"pub fn put_words(out: mut List<u8>, values: List<u32>, count: usize) {"#))
+    lines.push(String("    let held = values.len().min(count) * 4"))
+    lines.push(String("    out.reserve(count * 4)"))
+    lines.push(String(#"    unsafe {"#))
+    lines.push(String("        let start = out.len()"))
+    lines.push(String("        out.as_mut_ptr().add(start).copy_from(values.as_ptr().cast<u8>(), held)"))
+    lines.push(String("        out.set_len(start + held)"))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    for _ in held..count * 4 { out.push(0) }"#))
+    lines.push(String(#"}"#))
+    lines.push(String(""))
+    lines.push(String("/// The `count` little-endian `u32`s at byte `at` of `b`, which must hold them all."))
+    lines.push(String("@track_caller"))
+    lines.push(String(#"pub fn read_words(b: List<u8>, at: usize, count: usize) -> List<u32> {"#))
+    lines.push(String(#"    if at > b.len() or (b.len() - at) / 4 < count { panic("{b.len()} bytes don't hold {count} values from {at}") }"#))
+    lines.push(String("    var out: List<u32> = []"))
+    lines.push(String("    out.reserve(count)"))
+    lines.push(String(#"    unsafe {"#))
+    lines.push(String("        out.as_mut_ptr().cast<u8>().copy_from(b.as_ptr().add(at), count * 4)"))
+    lines.push(String("        out.set_len(count)"))
+    lines.push(String(#"    }"#))
+    lines.push(String("    return out"))
+    lines.push(String(#"}"#))
+    lines.push(String(""))
+}
+
+// `words` is what `emit_words`'s functions are called through where the records are.
+fn emit_layouts(lines: mut List<String>, sch: Schema, words: str) {
     for l in sch.layout {
         let size_const = "{upper(snake(l.name.copy()))}_SIZE"
         doc_lines(mut lines, "The size of a `{l.name}` record, in bytes.", 0)
@@ -1341,6 +1406,8 @@ fn emit_layouts(lines: mut List<String>, sch: Schema) {
                 } else {
                     lines.push("        bytes.put_{elem}_le(mut out, self.{f.name})")
                 }
+            } else if elem == "u32" {
+                lines.push("        {words}put_words(mut out, self.{f.name}, {count})")
             } else {
                 lines.push("        for i in 0..{count}usize \{")
                 let v = "if i < self.{f.name}.len() \{ self.{f.name}[i] \} else \{ {zero_of(elem.copy())} \}"
@@ -1362,6 +1429,8 @@ fn emit_layouts(lines: mut List<String>, sch: Schema) {
             if count == 1 {
                 let get = if elem == "u8" { "b[at + {f.offset}]" } else { "bytes.{elem}_le(b, at + {f.offset})" }
                 inits.push("{f.name}: {get}")
+            } else if elem == "u32" {
+                inits.push("{f.name}: {words}read_words(b, at + {f.offset}, {count})")
             } else {
                 lines.push("        var {f.name}: List<{elem}> = []")
                 lines.push("        {f.name}.reserve({count})")
@@ -1473,7 +1542,8 @@ fn gen_host(sch: Schema) -> String {
     lines.push(String("import std.bytes"))
     lines.push(String(""))
     emit_consts(mut lines, sch, true)
-    emit_layouts(mut lines, sch)
+    emit_words(mut lines)
+    emit_layouts(mut lines, sch, "")
     emit_status_name(mut lines, sch)
 
     // Handles.
@@ -1639,6 +1709,14 @@ fn gen_host(sch: Schema) -> String {
         lines.push("        {f.id} => some(FnInfo \{ id: {f.id}, name: {calx_str(f.name.copy())}, group: {calx_str(f.group.copy())}, scopes: {scope_mask(sch, f.scopes.copy())}, load_only: {f.load_only}, feature: {feature_bit(sch, f.feature.copy())}, capability: {cap}, since_minor: {since_minor(f.since.copy())}, protocol: {f.api == "protocol"}, arity: {arity}, wire: {calx_str(wire_text(f.copy()))} \}),")
     }
     lines.push(String("        _ => none,"))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"}"#))
+    lines.push(String(""))
+    lines.push(String("/// Whether function `id` is kept for a change that hasn't landed, so nothing has it yet."))
+    lines.push(String(#"pub fn fn_reserved(id: u32) -> bool {"#))
+    lines.push(String(#"    return match id {"#))
+    for r in sch.reserved_function { lines.push("        {r.first}..={r.last} => true,") }
+    lines.push(String("        _ => false,"))
     lines.push(String(#"    }"#))
     lines.push(String(#"}"#))
     lines.push(String(""))
@@ -2219,9 +2297,9 @@ fn gen_native(sch: Schema) -> String {
     lines.push(String("/// The table's header: its version, size, function count, features and `host` pointer, in words."))
     lines.push(String("pub const TABLE_HEADER_WORDS: usize = 4"))
     lines.push(String("/// The table's words, its header and then one function pointer a slot."))
-    lines.push("pub const TABLE_WORDS: usize = {4 + sch.function.len()}")
+    lines.push("pub const TABLE_WORDS: usize = {4 + slot_count(sch)}")
     lines.push(String("/// The table's size in bytes, its `struct_size`."))
-    lines.push("pub const TABLE_BYTES: u32 = {(4 + sch.function.len()) * 8}")
+    lines.push("pub const TABLE_BYTES: u32 = {(4 + slot_count(sch)) * 8}")
     lines.push(String(""))
     for f in sch.function {
         let ws = fn_wires(f.copy())
@@ -2246,7 +2324,13 @@ fn gen_native(sch: Schema) -> String {
     lines.push(String("    t.push(u64(TABLE_BYTES) | (u64(FN_COUNT) << 32))"))
     lines.push(String("    t.push(features)"))
     lines.push(String("    t.push(host)"))
+    var slot: u32 = 0
     for f in sch.function {
+        if f.id > slot {
+            lines.push("    // IDs {slot} to {f.id - 1} are reserved.")
+            lines.push("    for _ in {slot}..{f.id} \{ t.push(0) \}")
+        }
+        slot = f.id + 1
         var types: List<String> = [String("*u8"), String("u64")]
         for w in fn_wires(f.copy()) {
             types.push(calx_wire_type(w.kind.copy()))
@@ -2362,6 +2446,9 @@ fn gen_sdk_abi(sch: Schema) -> String {
     lines.push(String(#"    unsafe { out.set_len(usize.wrap(n)) }"#))
     lines.push(String("    return n"))
     lines.push(String(#"}"#))
+    lines.push(String(""))
+    emit_words(mut lines)
+    _ = lines.pop()
     for f in sch.function {
         lines.push(String(""))
         var ext: List<String> = [String("ctx: u64")]
@@ -2514,7 +2601,7 @@ fn gen_sdk_root(sch: Schema) -> String {
         lines.push(String(#"}"#))
         lines.push(String(""))
     }
-    emit_layouts(mut lines, sch)
+    emit_layouts(mut lines, sch, "abi.")
     for s in sch.scope {
         doc_lines(mut lines, "A context in the `{s.name}` scope. {s.doc}", 0)
         lines.push("pub struct {s.ctx} \{")
@@ -2688,7 +2775,7 @@ fn gen_c_header(sch: Schema) -> String {
     lines.push("#define {cp}ABI_MAJOR {a.major}u")
     lines.push("#define {cp}ABI_MINOR {a.minor}u")
     lines.push("#define {cp}ABI_VERSION {hex(u64((a.major << 16) | a.minor))}u")
-    lines.push("#define {cp}FN_COUNT {sch.function.len()}u")
+    lines.push("#define {cp}FN_COUNT {slot_count(sch)}u")
     lines.push("#define {cp}PLUGIN_EVENT_BASE {a.plugin_event_base}u")
     lines.push(String(""))
     for s in sch.status {
@@ -2752,7 +2839,10 @@ fn gen_c_header(sch: Schema) -> String {
     lines.push(String("    uint32_t fn_count;"))
     lines.push(String("    uint64_t features;"))
     lines.push(String("    void* host;"))
+    var slot: u32 = 0
     for f in sch.function {
+        if f.id > slot { lines.push("    void (*reserved_{slot}[{f.id - slot}])(void);") }
+        slot = f.id + 1
         lines.push("    int32_t (*{f.name})({c_params(fn_wires(f.copy()), [String("void* host"), String("uint64_t ctx")])});")
     }
     lines.push(String(#"} CalciteHostV1;"#))
