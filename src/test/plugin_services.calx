@@ -11,13 +11,14 @@ import command.coordinates.{Origin}
 import command.dispatcher.{Context, Tree, argument_type, entity_type_names, entity_types, finish, parse}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag as NbtTag}
 import plugin.abi_v1.{
-    AbiHandle, CAPS_GRANTED, CAP_NET_HTTP, CAP_PERSISTENCE, DATA_OWNER_CHUNK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD,
+    AbiHandle, CAPS_GRANTED, CAP_NET_HTTP, CAP_PERSISTENCE, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD,
     FEATURES_ALL, FN_ASYNC_HTTP, FN_CONFIG_READ, FN_DATA_READ, FN_DATA_WRITE, FN_PERMISSION_REGISTER, FN_RANDOM_U64, HANDLE_CHUNK, HANDLE_COMMAND,
     HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_PLAYER, Memory,
     PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3,
     REGISTRY_COMMAND_ARGUMENT_TYPE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT,
-    STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_GLOBAL,
+    STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL,
     TASK_OWNER_PLAYER, dispatch,
 }
 import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, read_suggestions}
@@ -26,7 +27,7 @@ import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.registries.{PluginRegistries}
-import plugin.service_host.{ServiceHost, Snapshot, World}
+import plugin.service_host.{Departures, ServiceHost, Snapshot, World, field_fits}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked}
@@ -39,7 +40,7 @@ import resources.identifier.{Identifier}
 import server.commands.{packet as vanilla_packet}
 import server.saving.{Saving}
 import std.bytes
-import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.net.{Net}
 import std.path
@@ -969,6 +970,27 @@ impl Finder for Joined {
     }
 }
 
+/// What's in `here` is in region 7, and nothing else is anywhere.
+struct Here {
+    here: List<Target>
+}
+
+impl Finder for Here {
+    fn place_of(self, target: Target) -> Place {
+        if self.here.contains(target) { return Place.Region(7) }
+        return if let Target.Chunk(_, _, _) = target { Place.Unloaded } else { Place.Gone }
+    }
+}
+
+/// For a barrier that has nothing to look for.
+struct Unasked {}
+
+impl Finder for Unasked {
+    fn place_of(self, target: Target) -> Place {
+        panic("asked for {target}")
+    }
+}
+
 fn message(to: own Target, channel: u32, flags: u32) -> Message {
     return Message { plugin: String("homes"), from_plugin: String("homes"), target: to, channel: channel, payload: [u8.wrap(channel)], flags: flags }
 }
@@ -1023,8 +1045,9 @@ fn deterministic() {
     check(order == [0u32, 10, 50, 51], "ascending sender, then send order: {order}")
     check(delivered[2].to == Place.Region(7) and delivered[0].to == Place.Global, String("each to where its target is"))
     check(post.dropped == 3 and post.waiting() == 2, "dropped what can't wait, kept what asked to: {post.dropped} dropped")
-    check(post.chunks_to_load() == [(String("minecraft:overworld"), 3, 4)], String("the chunk a message waits on, to load"))
+    check(post.chunks_to_load() == [(String("minecraft:overworld"), 3, 4)] and post.waits_for_chunks(), String("the chunk a message waits on, to load"))
     let later = post.deliver(Joined {})
+    check(not post.waits_for_chunks() and post.chunks_to_load().is_empty(), String("none once it's delivered"))
     for i in 0..MAX_RETAINED {
         post.send(none, message(Target.Player(uid(ALEX)), u32.wrap(i), KEEP_OFFLINE))
     }
@@ -1048,6 +1071,61 @@ fn deterministic() {
     _ = post.deliver(Places {})
     check(post.waiting() == 1, String("delivered payloads free the byte budget"))
     check(later.len() == 2 and later[0].message.channel == 11 and later[0].to == Place.Region(2) and later[1].message.channel == 30, String("kept messages delivered once their targets are there"))
+}
+
+// Mail whose target went between the barrier and the packet phase that would have delivered it is
+// kept or dropped as the barrier would have (CAL-2712).
+fn missed_mail() {
+    let chunk = Target.Chunk(String("minecraft:overworld"), 3, 4)
+    var post = Post.new()
+    var channel = 0u32
+    for flags in [0u32, KEEP_OFFLINE, LOAD_CHUNK, KEEP_OFFLINE | LOAD_CHUNK] {
+        for to in [Target.Player(uid(STEVE)), chunk.copy(), Target.Entity(uid(ALEX))] {
+            post.send(some(1), message(to.copy(), channel, flags))
+            channel += 1
+        }
+    }
+    post.send(none, message(chunk.copy(), 20, 0))
+    check(post.global_targets() == [chunk.copy()], String("the global phase's mail, before it's routed"))
+    let all = Here { here: [Target.Player(uid(STEVE)), chunk.copy(), Target.Entity(uid(ALEX))] }
+    let routed = post.deliver(all)
+    check(routed.len() == 13 and post.waiting() == 0 and post.dropped == 0, "all routed: {routed.len()}")
+    for d in routed { post.missed(d.copy()) }
+    var kept = List<u32>()
+    for d in post.deliver(all) { kept.push(d.message.channel) }
+    check(kept == [3u32, 7, 9, 10] and post.dropped == 9, "a player's with KEEP_OFFLINE and a chunk's with LOAD_CHUNK: {kept}, {post.dropped} dropped")
+}
+
+// A plugin's own event may hold a `Place`, which has to read as one (CAL-2131).
+fn place_fields() {
+    let place = "\{world: \"minecraft:overworld\", pos: [1.5d, 64.0d, -2.5d], rotation: [90.0f, 0.0f]\}"
+    let fits = [
+        place,
+        "\{world: \"minecraft:overworld\", pos: [1.5d, 64.0d, -2.5d]\}",
+    ]
+    let not_one = [
+        "\{\}",
+        "\{pos: [1.5d, 64.0d, -2.5d]\}",
+        "\{world: \"minecraft:overworld\"\}",
+        "\{world: 1, pos: [1.5d, 64.0d, -2.5d]\}",
+        "\{world: \"minecraft:overworld\", pos: [1.5d, 64.0d]\}",
+        "\{world: \"minecraft:overworld\", pos: [1, 64, -2]\}",
+        "\{world: \"minecraft:overworld\", pos: 1\}",
+        "\{world: \"minecraft:overworld\", pos: [1.5d, 64.0d, -2.5d], rotation: [90.0f]\}",
+        "\{world: \"minecraft:overworld\", pos: [1.5d, 64.0d, -2.5d], rotation: [90.0d, 0.0d]\}",
+        "\{world: \"minecraft:overworld\", pos: [1.5d, 64.0d, -2.5d], rotation: 1\}",
+    ]
+    for s in fits {
+        let tag = parse_compound(String(s))!
+        check(field_fits(String("Place"), tag, opaque: true), "a Place: {s}")
+        // Only a plugin's own events have SDK types.
+        check(not field_fits(String("Place"), tag), "not a field of a built-in event: {s}")
+    }
+    for s in not_one { check(not field_fits(String("Place"), parse_compound(String(s))!, opaque: true), "not a Place: {s}") }
+    check(not field_fits(String("Place"), NbtTag.Int(1), opaque: true) and not field_fits(String("Place"), NbtTag.Str(String("minecraft:overworld")), opaque: true), String("a Place is a compound"))
+    let two = NbtTag.List([parse_compound(String(place))!, parse_compound(String(place))!])
+    let mixed = NbtTag.List([parse_compound(String(place))!, parse_compound(String("\{\}"))!])
+    check(field_fits(String("List<Place>"), two, opaque: true) and not field_fits(String("List<Place>"), mixed, opaque: true), String("each of a list of them"))
 }
 
 fn sent_by(plugin: str, channel: u32) -> Message {
@@ -1609,7 +1687,165 @@ fn cancel_on_expiry(dir: String) {
     h.stop()
 }
 
+// A host with the handles of the chunk and the entity `TestWorld` has.
+struct Kept {
+    host: ServiceHost
+    chunk: u64
+    entity: u64
+}
+
+impl Kept {
+    fn new(dir: String) -> Kept {
+        var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+        for id in ["homes", "tpa"] { check(h.add_plugin(String(id), "{dir}/plugins/{id}", CAPS_GRANTED) == none, "{id} added") }
+        h.start_tick(1, 1, 0)
+        return Kept { host: h, chunk: AbiHandle.make(HANDLE_CHUNK, 9, 1).raw, entity: AbiHandle.make(HANDLE_ENTITY, 5, 1).raw }
+    }
+
+    // Writes a saved and a session record and schedules a task on the chunk and the entity.
+    fn attach(mut self) {
+        let ctx = self.host.begin(String("homes"), SCOPE_REGION, some(7), false, [])
+        for (owner, key) in [(DATA_OWNER_CHUNK, self.chunk), (DATA_OWNER_ENTITY, self.entity)] {
+            for lifetime in [LIFETIME_SAVED, LIFETIME_SESSION] {
+                same(self.host.data_write(ctx, owner, key, lifetime, String("mark"), record("n", 1)), STATUS_OK, "a record of an owner that's here")
+            }
+        }
+        var task = AbiHandle { raw: 0 }
+        same(self.host.task_schedule(ctx, TASK_OWNER_CHUNK, self.chunk, 5000, 0, 1, [], mut task), STATUS_OK, "a chunk's task")
+        same(self.host.task_schedule(ctx, TASK_OWNER_ENTITY, self.entity, 5000, 0, 2, [], mut task), STATUS_OK, "an entity's task")
+        _ = self.host.end(ctx)
+    }
+
+    // What's left on each: the chunk's saved and session records, then the entity's, and the tasks.
+    fn left(mut self) -> String {
+        var out = String()
+        let ctx = self.host.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+        var nbt_out = List<u8>()
+        for (owner, key) in [(DATA_OWNER_CHUNK, self.chunk), (DATA_OWNER_ENTITY, self.entity)] {
+            for lifetime in [LIFETIME_SAVED, LIFETIME_SESSION] {
+                out.push_str(if self.host.data_read(ctx, owner, key, lifetime, String("mark"), mut nbt_out) > 0 { "1" } else { "0" })
+            }
+        }
+        _ = self.host.end(ctx)
+        return "{out} {self.host.scheduler.count(String("homes"))}"
+    }
+
+    fn save(mut self, dir: String) {
+        let net = Net.new()!
+        var saving = Saving.start(PlayerFiles { folder: "{dir}/world/players/data" }, "{dir}/world", net.waker()!)
+        self.host.flush(mut saving)
+        saving.wait()
+        for lines in saving.take_done() { check(lines.is_empty(), "saved: {lines}") }
+    }
+}
+
+fn over() -> (String, i32, i32) {
+    return (String("minecraft:overworld"), 3, 4)
+}
+
+// What a plugin keeps on a chunk or an entity goes as that does (CAL-2713, CAL-2714).
+fn owners_go(dir: String) {
+    let chunk = Target.Chunk(String("minecraft:overworld"), 3, 4)
+    let entity = Target.Entity(uid(ALEX))
+    let both = Here { here: [chunk.copy(), entity.copy()] }
+    let chunk_only = Here { here: [chunk.copy()] }
+    let nothing = Here { here: [] }
+
+    // Nothing is looked for where no plugin keeps anything on one.
+    var k = Kept.new("{dir}/none")
+    let ctx = k.host.begin(String("homes"), SCOPE_REGION, some(7), false, [])
+    same(k.host.data_write(ctx, DATA_OWNER_PLAYER, pl(1), LIFETIME_SAVED, String("mark"), record("n", 1)), STATUS_OK, "a player's record")
+    same(k.host.data_write(ctx, DATA_OWNER_WORLD, AbiHandle.make(HANDLE_WORLD, 0, 1).raw, LIFETIME_SESSION, String("mark"), record("n", 1)), STATUS_OK, "a world's record")
+    _ = k.host.end(ctx)
+    check(not k.host.keeps_owners(), String("no owner to watch"))
+    _ = k.host.barrier_after(Unasked {}, Departures { destroyed: [uid(ALEX)], entities: [uid(STEVE)], chunks: [over()] })
+    k.host.stop()
+
+    // Unloaded: the saved records stay.
+    k = Kept.new("{dir}/unloaded")
+    k.attach()
+    check(k.host.keeps_owners(), String("owners to watch"))
+    _ = k.host.barrier(both)
+    check(k.left() == "1111 2", "kept while it's here: {k.left()}")
+    // Out and in again by the barrier, as an entity that changed dimension is.
+    _ = k.host.barrier_after(both, Departures { entities: [uid(ALEX)], chunks: [over()] })
+    check(k.left() == "1111 2", "kept through a dimension change: {k.left()}")
+    // Another entity's and another chunk's going is nothing to these.
+    _ = k.host.barrier_after(both, Departures { destroyed: [uid(STEVE)], chunks: [(String("minecraft:the_nether"), 3, 4)] })
+    check(k.left() == "1111 2", "kept as others go: {k.left()}")
+    _ = k.host.barrier_after(nothing, Departures { entities: [uid(ALEX)], chunks: [over()] })
+    check(k.left() == "1010 0", "the saved records alone: {k.left()}")
+    k.save("{dir}/unloaded")
+    k.host.stop()
+
+    // Dead: so do they, on the disk too, whether or not this run ever read them.
+    let file = "{dir}/unloaded/plugins-data/homes/entities/{ALEX}.dat"
+    check(is_file(file), "the entity's file: {file}")
+    k = Kept.new("{dir}/unloaded")
+    check(k.host.keeps_owners(), String("a saved entity to watch"))
+    _ = k.host.barrier_after(nothing, Departures { destroyed: [uid(ALEX)] })
+    check(not k.host.keeps_owners(), String("none left"))
+    k.save("{dir}/unloaded")
+    check(not is_file(file), String("the dead entity's file is gone"))
+    check(k.left() == "1000 0", "the chunk's saved record is still there: {k.left()}")
+    k.host.stop()
+
+    // Dead in the run that wrote them, with a write in the same tick, and never on the disk.
+    k = Kept.new("{dir}/dead")
+    k.attach()
+    _ = k.host.barrier_after(chunk_only, Departures { destroyed: [uid(ALEX)] })
+    check(k.left() == "1100 1", "the chunk's alone: {k.left()}")
+    k.save("{dir}/dead")
+    check(not is_file("{dir}/dead/plugins-data/homes/entities/{ALEX}.dat"), String("no file for the dead entity"))
+    k.host.stop()
+
+    // A file that doesn't read is logged once, reads as empty, and isn't written over or removed.
+    make_dir_all("{dir}/bad/plugins-data/homes/entities")!
+    let bad = "{dir}/bad/plugins-data/homes/entities/{ALEX}.dat"
+    write_text(bad, "not NBT")!
+    k = Kept.new("{dir}/bad")
+    check(k.left() == "0000 0" and k.left() == "0000 0", "a file that doesn't read: {k.left()}")
+    check(k.host.logs.len() == 1 and k.host.logs[0].0 == "homes" and k.host.logs[0].2.contains(ALEX), "logged once: {k.host.logs}")
+    let write = k.host.begin(String("homes"), SCOPE_REGION, some(7), false, [])
+    same(k.host.data_write(write, DATA_OWNER_ENTITY, k.entity, LIFETIME_SAVED, String("mark"), record("n", 1)), STATUS_IO_ERROR, "a write to it")
+    same(k.host.data_remove(write, DATA_OWNER_ENTITY, k.entity, LIFETIME_SAVED, String("mark")), STATUS_IO_ERROR, "a removal from it")
+    _ = k.host.end(write)
+    _ = k.host.barrier_after(nothing, Departures { destroyed: [uid(ALEX)] })
+    k.save("{dir}/bad")
+    check(read_text(bad)! == some(String("not NBT")), String("the file is as it was"))
+    k.host.stop()
+
+    // Not here yet: 600 ticks to come, as a hot restart's are.
+    k = Kept.new("{dir}/late")
+    k.attach()
+    _ = k.host.barrier(nothing)
+    k.host.start_tick(600, 600, 0)
+    _ = k.host.barrier(nothing)
+    check(k.left() == "1111 2", "still waited for: {k.left()}")
+    // The chunk comes, so its wait is over for good.
+    _ = k.host.barrier(chunk_only)
+    k.host.start_tick(601, 601, 0)
+    _ = k.host.barrier(chunk_only)
+    check(k.left() == "1110 1", "the entity never came: {k.left()}")
+    k.host.start_tick(5000, 5000, 0)
+    _ = k.host.barrier(nothing)
+    check(k.left() == "1110 1", "a chunk goes only as it unloads: {k.left()}")
+
+    // A world that closes takes its chunks, and the entities no longer anywhere.
+    k.attach()
+    _ = k.host.barrier(both)
+    check(k.left() == "1111 3", "back: {k.left()}")
+    k.host.left(Owner.World(String("minecraft:the_nether")))
+    _ = k.host.barrier(both)
+    check(k.left() == "1111 3", "another world's closing: {k.left()}")
+    k.host.left(Owner.World(String("minecraft:overworld")))
+    _ = k.host.barrier(nothing)
+    check(k.left() == "1010 0", "its own: {k.left()}")
+    k.host.stop()
+}
+
 fn service_host(dir: String) {
+    owners_go("{dir}/owners")
     cancel_on_expiry(dir)
     saved_order(dir, 7, 2)
     saved_order(dir, 2, 7)
@@ -1962,6 +2198,8 @@ pub fn main() {
     sibling_kinds()
     message_argument_names()
     deterministic()
+    missed_mail()
+    place_fields()
     restored_alone()
     service_host(dir.copy())
     through_dispatch(dir.copy())

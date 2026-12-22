@@ -1776,8 +1776,7 @@ CALCITE_V1_IMPORT("permission_register") int32_t calcite_v1_permission_register(
  */
 CALCITE_V1_IMPORT("permission_check") int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
 /* Reads a stored record. The host owns the bytes, so they move with their owner across regions and
- * survive reloads. An entity's records don't work yet: every entity key returns `stale_handle`.
- * (ID 85)
+ * survive reloads. (ID 85)
  */
 CALCITE_V1_IMPORT("data_read") int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* Writes a stored record, saved with the world's autosave and journaled in the rescue journal. (ID
@@ -1798,9 +1797,10 @@ CALCITE_V1_IMPORT("config_write_default") int32_t calcite_v1_config_write_defaul
 CALCITE_V1_IMPORT("task_schedule") int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 /* Cancels a task. (ID 91) */
 CALCITE_V1_IMPORT("task_cancel") int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
-/* Sends a message to one of the plugin's own instances, delivered at the barrier. From a net call,
- * it goes out once the call returns successfully, so a payload handler can hand work to the region
- * holding its player. (ID 92)
+/* Sends a message to one of the plugin's own instances, delivered at the barrier. Success means
+ * the message was accepted, not that it arrived: its target can still go before then. From a net
+ * call, it goes out once the call returns successfully, so a payload handler can hand work to the
+ * region holding its player. (ID 92)
  */
 CALCITE_V1_IMPORT("message_send") int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
 /* Sends a message to another plugin's global instance, delivered at the barrier. (ID 93) */

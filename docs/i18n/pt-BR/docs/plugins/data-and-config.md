@@ -64,14 +64,14 @@ Um registro é encontrado pelo seu dono, seu tempo de vida e seu nome. O dono é
 | `chunk` | Um handle de chunk | O mundo e a posição do chunk. Ele acompanha o chunk quando as regiões se dividem e se juntam. |
 | `world` | Um handle de mundo | O nome do mundo. |
 
-Os registros de entidade ainda não funcionam: as chamadas de dados não conseguem saber qual entidade um handle identifica, então toda chave `entity` falha com `stale_handle`. A tabela diz como eles serão guardados. Uma chave de chunk é um handle de [`chunk_at`](worlds-and-blocks.md#chunks) ou de um evento de chunk.
+Uma chave `entity` é o handle de uma entidade de qualquer mundo, ou de uma que a mesma chamada acabou de gerar. A entidade de um jogador conta como o jogador, e uma parte de um dragão do End como o dragão. Os registros salvos de uma entidade são removidos quando ela deixa de existir de vez: morta, sumida por despawn ou descartada. Eles ficam quando ela é descarregada com o chunk ou muda de dimensão. Um papagaio que pousa no ombro de um jogador é descartado, então os registros dele são removidos. Uma chave de chunk é um handle de [`chunk_at`](worlds-and-blocks.md#chunks) ou de um evento de chunk.
 
 O tempo de vida é um `Lifetime`:
 
 | Tempo de vida | Dura |
 | --- | --- |
 | `saved` | Até ser removido. Gravado ao lado do mundo a cada salvamento automático e no desligamento, e pelo diário de recuperação, então uma falha nunca o deixa fora de sincronia com o mundo. |
-| `session` | Na memória até seu dono deixar de existir (um jogador sai ou um mundo é descarregado) ou o servidor parar. Um reinício a quente o mantém. O de um chunk fica até o servidor parar, mesmo depois que o chunk é descarregado. |
+| `session` | Na memória até seu dono deixar de existir (um jogador sai, uma entidade some ou é descarregada, ou um chunk ou mundo é descarregado) ou o servidor parar. Um reinício a quente o mantém. O de uma entidade ou de um chunk que não está carregado nesse momento some depois de 30 segundos se ainda não estiver. |
 
 Os registros salvos ficam em `plugins-data/<id>/` ao lado da pasta do mundo, nunca dentro dela, para que os arquivos do próprio mundo fiquem como o vanilla os grava.
 
@@ -81,7 +81,7 @@ As leituras de uma chamada veem as gravações dela na hora. Em uma região, as 
 
 ## Registros com @save e @session {#records-with-save-and-session}
 
-`@save(per: Owner.Player)` vai em uma struct e a torna um registro salvo, um por dono. `@session` cria um registro de sessão. `per` é `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` ou `Owner.World`, embora os registros de entidade ainda não funcionem. Todo campo precisa de um valor padrão, já que um registro que ainda não existe é lido como um registro em branco.
+`@save(per: Owner.Player)` vai em uma struct e a torna um registro salvo, um por dono. `@session` cria um registro de sessão. `per` é `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` ou `Owner.World`. Todo campo precisa de um valor padrão, já que um registro que ainda não existe é lido como um registro em branco.
 
 A struct ganha três métodos. O parâmetro do dono é omitido para `Owner.Global`:
 
@@ -101,7 +101,7 @@ Estas funcionam em uma região e na instância global, e exigem `persistence`.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | O registro como um compound NBT, ou bytes vazios se não houver nenhum. | `bad_argument` para um dono desconhecido, ou uma chave `global` diferente de 0. `bad_handle` para uma chave que não é o tipo de handle do dono. `stale_handle` para um jogador, chunk ou mundo que o servidor não conhece, e para toda entidade. |
+| `data_read(owner, key, lifetime, name)` | O registro como um compound NBT, ou bytes vazios se não houver nenhum. | `bad_argument` para um dono desconhecido, ou uma chave `global` diferente de 0. `bad_handle` para uma chave que não é o tipo de handle do dono. `stale_handle` para um jogador, uma entidade, um chunk ou um mundo que o servidor não conhece. |
 | `data_write(owner, key, lifetime, name, nbt)` | Guarda o registro. | Como `data_read`, e `bad_argument` para um nome vazio ou com mais de 256 bytes, um registro com mais de 1 MiB ou um tempo de vida desconhecido. `bad_layout` se `nbt` não for um único compound NBT, se ao ser escrito de novo uma chave ou string passar de 65535 bytes ou o registro de 1 MiB, ou se um registro salvo tiver aninhamento profundo demais para ser salvo. `io_error` se o arquivo salvo do dono existir mas não puder ser lido. |
 | `data_remove(owner, key, lifetime, name)` | Remove o registro. | Como `data_read`, e `bad_argument` para um tempo de vida desconhecido. `io_error` como em `data_write`. Na instância global, `not_found` se não houver registro. Em uma região, remover um registro inexistente dá certo. |
 
