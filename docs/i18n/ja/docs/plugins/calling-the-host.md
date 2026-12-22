@@ -82,6 +82,48 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `text_parse` | `<green>Hi <bold>{name}` などのマークアップから作った、NBT 形式のテキストコンポーネント。`kit.Text.parse` がこれをラップしています。 | ワールド生成ワーカーでは `unsupported`。 |
 | `text_plain` | コンポーネントのプレーンテキスト。翻訳は、サーバーのログと同じく英語になります。バニラにないキーでは、コンポーネントのフォールバック、またはキーそのものになります。起動時のプラグインの読み込み中は、バニラのテキストがまだ読み込まれていないため、翻訳は常にフォールバックかキーになります。 | バイト列がテキストコンポーネントでなければ `bad_argument`。ワールド生成ワーカーでは `unsupported`。 |
 
+## ワールド全体 {#the-whole-world}
+
+プラグインの呼び出しは 1 つのリージョン内か、リージョンのないグローバルスコープで実行され、サーバーのほかの部分には[メッセージ](tasks-and-messages.md#messages)で届きます。変換した Bukkit プラグインのように、単一スレッドのサーバー向けに書かれたコードは、どの呼び出しからでも任意のプレイヤー、ブロック、エンティティに届く必要があります。その場合は `plugin.toml` で `whole_world` を要求します。
+
+```toml
+api_version = "1.16"
+capabilities = ["commands", "events", "world_write", "whole_world"]
+```
+
+すると、イベント、コマンド、タスク、メッセージ、非同期結果、ダイアログ、コールバック、RPC メソッドはサーバースコープで実行され、`ServerCtx` を受け取ります。`ServerCtx` には `RegionCtx` と `GlobalCtx` の両方の呼び出しがあります。リファレンスに「このリージョン内」とあるところは、どのリージョンやワールドでもかまいません。ロード、アンロード、プロバイダー、サービスは通常のスコープのままです。これらの呼び出しは、どのリージョンもティックしていない間にサーバーのスレッドで実行され、その合間にリージョンはこれまでどおり並列にティックします。
+
+```calx
+import calcite.{AbiError, Location, Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+pub struct VisitPlugin {
+    visit: Visit
+}
+
+@command("visit")
+pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can visit.")
+    let entity = try ctx.player_entity(target)
+    let there = try ctx.entity_snapshot(entity)
+    let world = try ctx.entity_world(entity)
+    try ctx.player_teleport(me, Location { world: world.raw, x: there.x, y: there.y, z: there.z, yaw: there.yaw, pitch: there.pitch })
+    return Text.plain("Visiting {try ctx.player_name(target)} in {try ctx.world_name(world)}.")
+}
+```
+
+呼び出しは自分が行った変更をすぐに読み取れます。移動したプレイヤーとエンティティの位置、設置したブロック、作成または削除したエンティティ、設定したアイテム、ゲームモード、能力、満腹度、経験値がその対象です。ダメージ、回復、エフェクト、ブロックエンティティのデータ、ハイトマップは、後の呼び出しで反映されます。ホストは、呼び出しが成功して戻ったあとに変更を適用し、プレイヤーは到着先のチャンクをロードしてからティックの終わりに移動させます。
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `server_worlds` | ロード済みのワールドごとの `WorldInfo`。ハンドル、最も低い Y、高さを含みます。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+| `chunk_loaded` | 任意のワールドのチャンクがロード済みかどうか。リージョンとグローバルのスコープでも使えます。ロードされていないチャンクは [`terrain_request`](worlds-and-blocks.md) で要求でき、数ティック後に届きます。 | ロードされていないワールドには `stale_handle`。 |
+| `entity_world` | エンティティがいるワールド。リージョンスコープでも使えます。 | `stale_handle` |
+| `entity_by_uuid` | ロード済みのエンティティ、またはオンラインプレイヤーのエンティティを UUID で取得します。サーバースコープ専用です。 | `not_found` |
+| `player_has_played` | プレイヤーが以前このサーバーに来たことがあるかどうか。サーバースコープ専用です。 | |
+
 まだホストにないもの：`server_protocol`、`server_game_version`、`id_in_tag`。これらは `unsupported` を返します。
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

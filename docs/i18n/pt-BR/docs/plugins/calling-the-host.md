@@ -82,6 +82,48 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
 | `text_plain` | O texto simples de um componente, com as traduções em inglês, como o servidor as escreve no log. Uma chave que o vanilla não tem dá o texto alternativo do componente, ou a própria chave. Enquanto os plugins carregam na inicialização, os textos do vanilla ainda não foram lidos, então uma tradução sempre dá o texto alternativo ou a chave dela. | `bad_argument` se os bytes não forem um componente de texto. `unsupported` nas threads de trabalho de worldgen. |
 
+## O mundo inteiro {#the-whole-world}
+
+As chamadas de um plugin rodam em uma região, ou no escopo global sem nenhuma, e alcançam o resto do servidor por [mensagens](tasks-and-messages.md#messages). Código escrito para um servidor de uma só thread, como um plugin do Bukkit convertido, precisa alcançar qualquer jogador, bloco ou entidade a partir de qualquer chamada. Para isso, ele pede `whole_world` em `plugin.toml`:
+
+```toml
+api_version = "1.16"
+capabilities = ["commands", "events", "world_write", "whole_world"]
+```
+
+Seus eventos, comandos, tarefas, mensagens, resultados assíncronos, diálogos, callbacks e métodos RPC passam a rodar no escopo do servidor e recebem um `ServerCtx`, que tem as chamadas de `RegionCtx` e de `GlobalCtx`. Onde a referência diz "nesta região", vale qualquer região e mundo. Carregamento, descarregamento, provedores e serviços mantêm seus escopos habituais. As chamadas rodam na thread do servidor enquanto nenhuma região é processada, e entre elas as regiões continuam sendo processadas em paralelo.
+
+```calx
+import calcite.{AbiError, Location, Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+pub struct VisitPlugin {
+    visit: Visit
+}
+
+@command("visit")
+pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can visit.")
+    let entity = try ctx.player_entity(target)
+    let there = try ctx.entity_snapshot(entity)
+    let world = try ctx.entity_world(entity)
+    try ctx.player_teleport(me, Location { world: world.raw, x: there.x, y: there.y, z: there.z, yaw: there.yaw, pitch: there.pitch })
+    return Text.plain("Visiting {try ctx.player_name(target)} in {try ctx.world_name(world)}.")
+}
+```
+
+Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela os moveu, blocos que colocou, entidades que criou ou removeu, e os itens, modos de jogo, habilidades, comida e experiência que definiu. Dano, cura, efeitos, dados de entidades de bloco e mapas de altura aparecem em chamadas posteriores. O host aplica as mudanças quando a chamada retorna, se ela teve sucesso, e move os jogadores no fim do tick, depois de carregar os chunks aonde eles chegam.
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `server_worlds` | Um `WorldInfo` para cada mundo carregado: seu identificador, menor Y e altura. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `chunk_loaded` | Se um chunk está carregado, em qualquer mundo. Também nos escopos de região e global. [`terrain_request`](worlds-and-blocks.md) pede um que não está, que chega alguns ticks depois. | `stale_handle` para um mundo que não está carregado. |
+| `entity_world` | O mundo em que uma entidade está. Também no escopo de região. | `stale_handle` |
+| `entity_by_uuid` | Uma entidade carregada, ou a de um jogador online, pelo UUID. Só no escopo do servidor. | `not_found` |
+| `player_has_played` | Se um jogador já esteve no servidor. Só no escopo do servidor. | |
+
 Ainda não estão no host: `server_protocol`, `server_game_version`, `id_in_tag`. Elas retornam `unsupported`.
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).

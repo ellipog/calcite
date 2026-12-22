@@ -82,6 +82,48 @@ Los registros se identifican con constantes `REGISTRY_*`. Un handle de `id_resol
 | `text_parse` | Un componente de texto, como NBT, a partir de marcado como `<green>Hi <bold>{name}`. `kit.Text.parse` lo envuelve. | `unsupported` en los hilos de trabajo de worldgen. |
 | `text_plain` | El texto plano de un componente, con las traducciones en inglés, tal como las registra el servidor. Una clave que vanilla no tiene da el texto alternativo del componente o la propia clave. Mientras se cargan los plugins al arrancar, los textos de vanilla aún no se han leído, así que una traducción siempre da su texto alternativo o su clave. | `bad_argument` si los bytes no son un componente de texto. `unsupported` en los hilos de trabajo de worldgen. |
 
+## Todo el mundo {#the-whole-world}
+
+Las llamadas de un plugin se ejecutan en una región, o en el ámbito global sin ninguna, y llegan al resto del servidor mediante [mensajes](tasks-and-messages.md#messages). El código escrito para un servidor de un solo hilo, como un plugin de Bukkit convertido, necesita llegar a cualquier jugador, bloque o entidad desde cualquier llamada. Para eso pide `whole_world` en `plugin.toml`:
+
+```toml
+api_version = "1.16"
+capabilities = ["commands", "events", "world_write", "whole_world"]
+```
+
+Sus eventos, comandos, tareas, mensajes, resultados asíncronos, diálogos, callbacks y métodos RPC se ejecutan entonces en el ámbito del servidor y reciben un `ServerCtx`, que tiene las llamadas de `RegionCtx` y de `GlobalCtx`. Donde la referencia dice "en esta región", vale cualquier región y mundo. La carga, la descarga, los proveedores y los servicios conservan sus ámbitos habituales. Las llamadas se ejecutan en el hilo del servidor mientras no se procesa ninguna región, y entre ellas las regiones siguen procesándose en paralelo.
+
+```calx
+import calcite.{AbiError, Location, Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+pub struct VisitPlugin {
+    visit: Visit
+}
+
+@command("visit")
+pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can visit.")
+    let entity = try ctx.player_entity(target)
+    let there = try ctx.entity_snapshot(entity)
+    let world = try ctx.entity_world(entity)
+    try ctx.player_teleport(me, Location { world: world.raw, x: there.x, y: there.y, z: there.z, yaw: there.yaw, pitch: there.pitch })
+    return Text.plain("Visiting {try ctx.player_name(target)} in {try ctx.world_name(world)}.")
+}
+```
+
+Una llamada ve sus propios cambios al momento: los jugadores y entidades donde los movió, los bloques que puso, las entidades que creó o eliminó, y los objetos, modos de juego, habilidades, comida y experiencia que fijó. El daño, la curación, los efectos, los datos de entidades de bloque y los mapas de altura se ven en llamadas posteriores. El host aplica los cambios cuando la llamada vuelve, si terminó bien, y mueve a los jugadores al final del tick, tras cargar los chunks a los que llegan.
+
+| Llamada | Devuelve | Falla con |
+| --- | --- | --- |
+| `server_worlds` | Un `WorldInfo` por cada mundo cargado: su identificador, su Y más baja y su altura. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
+| `chunk_loaded` | Si un chunk está cargado, en cualquier mundo. También en los ámbitos de región y global. [`terrain_request`](worlds-and-blocks.md) pide uno que no lo está, que llega unos ticks después. | `stale_handle` para un mundo que no está cargado. |
+| `entity_world` | El mundo en el que está una entidad. También en el ámbito de región. | `stale_handle` |
+| `entity_by_uuid` | Una entidad cargada, o la de un jugador conectado, por su UUID. Solo en el ámbito del servidor. | `not_found` |
+| `player_has_played` | Si un jugador ya ha estado en el servidor. Solo en el ámbito del servidor. | |
+
 Aún no están en el host: `server_protocol`, `server_game_version`, `id_in_tag`. Devuelven `unsupported`.
 
 Las firmas, los ámbitos y las disposiciones de datos están en la referencia (en inglés): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tiempo y aleatoriedad](../../../../../docs/plugins/api/server.md), [IDs con espacio de nombres](../../../../../docs/plugins/api/id.md) y [Texto](../../../../../docs/plugins/api/text.md).
