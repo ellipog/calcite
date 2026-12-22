@@ -181,6 +181,8 @@ export interface ClientDict {
 		availabilityUnknown: string;
 		macosQuarantineBefore: string;
 		macosQuarantineAfter: string;
+		oneCommand: string;
+		oneCommandNote: string;
 		howToStart: string;
 		allBuilds: string;
 		colSystem: string;
@@ -450,7 +452,7 @@ export const CLIENT_EN: ClientDict = {
 		run: 'Run',
 		findDocs: 'Search docs', noDocs: 'No matching pages or sections.',
 		options: 'Settings', review: 'Review', appearance: 'Server message and icon',
-		eula: 'The first run stops. If you agree to Minecraft’s EULA, set eula=true in eula.txt and start Calcite again.',
+		eula: 'The first start needs you to agree to Minecraft’s EULA. On Windows, start.cmd asks. Elsewhere it stops: set eula=true in eula.txt and start Calcite again.',
 		sdk: 'Calx SDK', simulation: 'Try the SDK test for /sethome. This browser simulation saves up to three names for Alex.',
 		permission: 'Allow Alex to set homes', denied: 'Alex cannot use /sethome.', full: 'You already have 3 homes.', saved: 'Home {name} set.', source: 'SDK test source',
 	},
@@ -573,6 +575,8 @@ export const CLIENT_EN: ClientDict = {
 		availabilityUnknown: 'Could not verify download availability.',
 		macosQuarantineBefore: 'Signed ad hoc: clear quarantine with ',
 		macosQuarantineAfter: ' if downloaded in a browser.',
+		oneCommand: 'Install it with one command',
+		oneCommandNote: 'It checks the download, asks a few questions and sets the server up.',
 		howToStart: 'How to start it',
 		allBuilds: 'All builds',
 		colSystem: 'System',

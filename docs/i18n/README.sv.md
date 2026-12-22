@@ -32,6 +32,22 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 
 ## Kör en server
 
+Ett kommando laddar ner den senaste nightlyn, kontrollerar den och ställer in den med några frågor på engelska, även den om Minecrafts EULA.
+
+På Windows, i PowerShell:
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+På Linux:
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+[Spela med vänner](sv/docs/guide/friends.md) förklarar hur andra ansluter. Stegen nedan gör samma sak för hand.
+
 `eula=true` i de här kommandona betyder att du godkänner [Minecrafts EULA](https://aka.ms/MinecraftEULA).
 
 **Linux och macOS**
@@ -149,7 +165,7 @@ Calcite ska göra det vanilla gör överallt där en spelare, en farm eller ett 
 
 ## Dokumentation
 
-**Kör en server:** [Kom igång](sv/docs/guide/start.md) · [Inställningar](sv/docs/guide/configuration.md) · [Docker och hostingpaneler](sv/docs/guide/docker.md) · [Omstarter, krascher och drift](sv/docs/hosting.md) · [Förgenerera chunkar](sv/docs/pregen.md) · [Bakom en proxy](sv/docs/guide/proxies.md) · [Konsolen](sv/docs/guide/console.md) · [Profilering](sv/docs/guide/profiling.md) · [Inspelning och uppspelning](sv/docs/guide/recording.md) · [Världar och vanilla](sv/docs/guide/vanilla.md)
+**Kör en server:** [Kom igång](sv/docs/guide/start.md) · [Spela med vänner](sv/docs/guide/friends.md) · [Inställningar](sv/docs/guide/configuration.md) · [Docker och hostingpaneler](sv/docs/guide/docker.md) · [Omstarter, krascher och drift](sv/docs/hosting.md) · [Förgenerera chunkar](sv/docs/pregen.md) · [Bakom en proxy](sv/docs/guide/proxies.md) · [Konsolen](sv/docs/guide/console.md) · [Profilering](sv/docs/guide/profiling.md) · [Inspelning och uppspelning](sv/docs/guide/recording.md) · [Världar och vanilla](sv/docs/guide/vanilla.md)
 
 **Skriv pluginer:** [Din första plugin](sv/docs/plugins/first-plugin.md) · [Plugin-API:t, med alla guider](sv/plugins/api/HOST_API.md) · [API-referens](sv/docs/plugins/api/README.md) · [Paketering](sv/docs/plugins/packaging.md) · [WebAssembly](sv/docs/plugins/wasm.md) · [Testning](sv/docs/plugins/testing.md) · [Exempel](sv/plugins/samples/README.md)
 

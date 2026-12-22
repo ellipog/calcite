@@ -386,6 +386,9 @@ pub enum Notice {
     Log(String, u32, String)
     /// A fault in a plugin's call.
     Faulted(Fault)
+    /// How many more faults a plugin that's never disabled had in the window, past those with lines of
+    /// their own.
+    MoreFaults(String, u64)
     /// A protection handler was disabled. Its checks now refuse every break.
     MiningBlocked(String)
     /// Deferred work ran after the server started listening: its name and microseconds.
@@ -1390,6 +1393,7 @@ fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! 
             fail settled_damaged("no terrain provider of plugin {id} was selected at {plugin}")
         }
         let limit = plugins[plugin].guard.fault_limit()
+        let most = if limit == 0 { usize.wrap(i32.MAX) } else { limit }
         var stage = StageSettled {}
         stage.calls = try read_unsigned(mut r)
         stage.faults = try read_unsigned(mut r)
@@ -1404,7 +1408,7 @@ fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! 
         if stage.nanos < minimum or (stage.calls <= u64.MAX / 999 and stage.nanos - minimum > stage.calls * 999) {
             fail settled_damaged("plugin {id}'s timings don't add up")
         }
-        stage.records = try read_number(mut r, limit)
+        stage.records = try read_number(mut r, most)
         if (stage.calls == 0 and (not (stage.heap_unavailable or stage.owner_trip) or stage.nanos != 0)) or u64(stage.records) > stage.faults or stage.hits > stage.faults or stage.faults > stage.calls {
             fail settled_damaged("plugin {id}'s counts don't add up")
         }
@@ -1460,12 +1464,12 @@ fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! 
                     if kind == FaultKind.Failed { fail settled_damaged("a failed status has a crash report") }
                     report = some(try r.raw_string(MAX_SETTLED_TEXT))
                 }
-                let count = try read_number(mut r, limit)
+                let count = try read_number(mut r, most)
                 let disabled = try read_flag(mut r)
-                if disabled and (count != limit or stage.records == 0) {
+                if disabled and (limit == 0 or count != limit or stage.records == 0) {
                     fail settled_damaged("plugin {id} disabled without reaching its fault limit")
                 }
-                fault = some(Fault { plugin: owner, handler: handler, kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled })
+                fault = some(Fault { plugin: owner, handler: handler, kind: kind, message: message, micros: micros, report: report, count: count, limit: limit, disabled: disabled })
             } else if logs.is_empty() {
                 fail settled_damaged("empty report for {id}")
             }
@@ -1539,7 +1543,7 @@ impl Plugin {
         return some(TerrainSlot {
             account: self.guard.share_stages(), claim: claim, id: self.manifest.id.copy(), runner: runner, terrain_inputs: settings.terrain_inputs,
             features: features, granted: self.granted, budgets: self.guard.budgets,
-            limit: settings.fault_limit, seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
+            limit: i32.wrap(self.guard.fault_limit()), seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
             reports_out: self.guard.reports_out.copy(),
             deadline_watch: self.guard.deadline_watch.copy(),
             vanilla: b.vanilla, items: b.items, states: b.states, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
@@ -1682,6 +1686,7 @@ impl TerrainSlot {
         guard.reports = self.reports.copy()
         guard.reports_out = self.reports_out.copy()
         guard.deadline_watch = self.deadline_watch.copy()
+        if self.terrain_inputs and self.limit == 0 { guard.unsettled = some(self.account.copy()) }
         match self.runner {
             StageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
             StageRunner.Wasm(_) => guard.as_worker(),
@@ -1910,8 +1915,9 @@ impl PermissionProvider for Voter {
 impl ProviderFrame {
     fn vote(mut self, p: mut Plugin, player: u64, uuid: Uuid, node: String) -> Answer {
         // Whether it has time left to be asked, and what the clock decides of the call, are
-        // recorded, and a replay forces them (CAL-1737).
-        if p.guard.disabled or not gate(self.bindings.clocks, p.guard.tick_below_percent(90)) { return Answer.Default }
+        // recorded, and a replay forces them (CAL-1737). A provider that can't answer has said
+        // nothing, which isn't no opinion: the default could let in a player it denies.
+        if p.guard.disabled or not gate(self.bindings.clocks, p.guard.tick_below_percent(90)) { return Answer.Denied }
         var b = self.bindings.copy()
         b.unrouted = true
         var subject = PermissionSubject { player: player, mode: 0, uuid: PluginUuid { most: u64.wrap(uuid.most), least: u64.wrap(uuid.least) }, location: Location {}, dimension: String() }
@@ -1946,7 +1952,7 @@ impl ProviderFrame {
         if success { _ = resumed.value.end(token) } else { resumed.value.abort(token) }
         unsafe { _ = resumed.into_ptr() }
         if let f = out.fault { self.faults.push(f.copy()) }
-        if not success { return Answer.Default }
+        if not success { return Answer.Denied }
         let data = plugin_output(p)
         return if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default }
     }
@@ -4209,7 +4215,7 @@ impl PluginHost {
             c.micros += unsafe { Instant.now() }.nanos_since(start) / 1000
         }
         let budgets = policy.budgets(id.copy())
-        var guard = Guard.new(id.copy(), budgets, self.settings.fault_limit, self.settings.fault_window_seconds, native != none) else {
+        var guard = Guard.new(id.copy(), budgets, policy.fault_limit(id.copy(), self.settings.fault_limit), self.settings.fault_window_seconds, native != none) else {
             self.notices.push(Notice.Refused(id.copy(), Problem.HeapUnavailable))
             return false
         }
@@ -4965,7 +4971,7 @@ impl PluginHost {
     }
 
     fn storage_factory_for(mut self, index: usize, claim: StorageClaim, root: String) -> StorageFactory ! String {
-        let limit = self.settings.fault_limit
+        let limit = i32.wrap(self.plugins[index].guard.fault_limit())
         let seconds = self.settings.fault_window_seconds
         let (runner, features) = match self.plugins[index].backend {
             Backend.Native(lib) => {
@@ -5349,6 +5355,7 @@ impl PluginHost {
                 self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), line.level, line.text.copy()))
             }
             if let fault = report.fault {
+                self.plugins[i].guard.count_told(fault)
                 self.notices.push(Notice.Faulted(fault.copy()))
             }
         }
@@ -6476,8 +6483,10 @@ impl PluginHost {
             for _ in 0..count { self.ready_restores.push(self.restores.remove(0)) }
         }
         self.waiting_clients.clear()
+        let window = u64.wrap(self.settings.fault_window_seconds) * 20
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
+            if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
         }
         if self.late.is_empty() { self.late_full = false }
         // They go ahead of what was sent since, so each sender's messages stay in order.
@@ -6723,6 +6732,7 @@ impl PluginHost {
             let i = self.find(self.load_order[at].copy()) else continue
             self.plugins[i].stop_terrain()
             if let pool = self.plugins[i].pool.take() { pool.release(false) }
+            self.tell_untold(i)
             if self.plugins[i].enabled {
                 var p = self.plugins.remove(i)
                 self.drop_services(p.manifest.id)
@@ -7704,12 +7714,23 @@ impl PluginHost {
         return not self.notices.is_empty()
     }
 
-    /// The notices since this was last asked, oldest first.
+    /// The notices since this was last asked, oldest first, without the faults that are only counted.
     pub fn take_notices(mut self) -> List<Notice> {
         self.collect_terrain()
-        let out = self.notices.copy()
+        var out = List<Notice>()
+        for n in self.notices {
+            if let Notice.Faulted(f) = n {
+                if f.held() { continue }
+            }
+            out.push(n.copy())
+        }
         self.notices.clear()
         return out
+    }
+
+    // Says how many faults plugin `i` had that the log hasn't told of, before its guard goes.
+    fn tell_untold(mut self, i: usize) {
+        if let more = self.plugins[i].guard.take_untold() { self.notices.push(Notice.MoreFaults(self.plugins[i].manifest.id.copy(), more)) }
     }
 
     // Each line `p` logged, as a notice.
@@ -8350,6 +8371,8 @@ struct Readied {
     trusted: bool = false
     granted: u64 = 0
     budgets: Budgets = Budgets {}
+    // How many faults disable it, 0 for never.
+    faults: i32 = 0
     // The copy of its native library to map, or none for one a runtime loads.
     input: NativeInput? = none
     // A loose library without a manifest, which says its version itself once it's mapped, at the
@@ -8519,6 +8542,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     r.granted = d.granted
     r.trusted = c.trusted
     r.budgets = policy.budgets(id.copy())
+    r.faults = policy.fault_limit(id.copy(), s.fault_limit)
     r.foreign = c.foreign
     r.cache_entry = c.cache_entry.copy()
     r.problem = c.problem.copy()
@@ -8771,7 +8795,7 @@ impl PluginHost {
         } else {
             return self.not_reloaded(id, from, Problem.NoRuntime(String(a.kind.name())))
         }
-        var guard = Guard.new(id.copy(), r.budgets, self.settings.fault_limit, self.settings.fault_window_seconds, native) else {
+        var guard = Guard.new(id.copy(), r.budgets, r.faults, self.settings.fault_window_seconds, native) else {
             self.retire(backend)
             return self.not_reloaded(id, from, Problem.HeapUnavailable)
         }
@@ -9151,6 +9175,7 @@ impl PluginHost {
         if let f = out.fault {
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
         }
+        self.tell_untold(i)
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
         self.plugins.insert(i, p)

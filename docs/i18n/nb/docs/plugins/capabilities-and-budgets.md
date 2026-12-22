@@ -87,6 +87,10 @@ Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<
 
 Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig.
 
+Sett `plugin-fault-limit=0` for aldri å slå av en plugin på grunn av feil, for eksempel en oversetter som alle spillere på en eldre versjon er avhengige av. For én enkelt plugin setter du `fault-limit` (0 til 1 000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gjelder da i stedet for serverens grense.
+
+Med grensen 0 blir et kall som gir feil, fortsatt stoppet, og en klient kobles fortsatt fra når oversetteren får feil på en av rammene. I hvert tidsrom får bare de 5 første feilene en linje i loggen og en krasjrapport. Deretter sier én linje hvor mange flere det var. En WebAssembly-plugin som har sluttet å svare etter en panikk, gir feil helt til den lastes på nytt.
+
 ## Karantene {#quarantine}
 
 Isolasjonen kan ikke fange opp alt en betrodd native plugin gjør. Et krasj i `unsafe`-koden, for eksempel en segmenteringsfeil, avslutter serveren. Hvert kall kjører med konteksten `plugin:<id>:<handler>`. Derfor står pluginens navn i krasjrapporten, og serveren setter den i [karantene](../hosting.md#the-crash-report-and-the-quarantine). Den lastes ikke ved neste oppstart før en operatør fjerner oppføringen med `quarantine release` og nummeret fra `quarantine list`.

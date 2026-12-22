@@ -88,7 +88,8 @@ export const STORE_ES: StoreDict = {
 		copied: 'copiado',
 		copyFailed: 'no se pudo copiar',
 		copyNamed: 'Copiar el comando {cmd}',
-		preview: 'Solo es una vista previa. Las instalaciones y actualizaciones aún no funcionan.',
+		older: '¿Comando desconocido? Ejecuta antes /update.',
+		guide: 'Instalar plugins',
 		trust: 'Confianza',
 		means: {
 			'WASM Sandboxed': 'Se ejecuta aislado, con memoria limitada y solo con las capacidades que declara, menos las que deniegues.',
