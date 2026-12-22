@@ -1,12 +1,12 @@
 module jrt.maps
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CONCURRENT_HASH_MAP, EMPTY_MAP, ENTRY_SET, FIXED_COLLECTION, FIXED_ENTRIES, FIXED_ENTRY, FIXED_MAP, FIXED_SET, FIXED_SORTED_MAP, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, KEY_SET, KEY_SET_VIEW, KEY_VALUE_HOLDER, LINKED_HASH_MAP, MAP, MAP_ENTRY, MAP_N, SINGLETON_MAP, UNSUPPORTED_OPERATION_EXCEPTION, VALUES}
+import jrt.classes.{EMPTY_MAP, ENTRY_SET, FIXED_COLLECTION, FIXED_ENTRIES, FIXED_ENTRY, FIXED_MAP, FIXED_SET, FIXED_SORTED_MAP, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, KEY_SET, KEY_SET_VIEW, KEY_VALUE_HOLDER, LINKED_HASH_MAP, MAP, MAP_ENTRY, MAP_N, SINGLETON_MAP, UNSUPPORTED_OPERATION_EXCEPTION, VALUES}
 import jrt.data.{Data}
 import jrt.iterators.{KEYS, VALUES_OF, array_items, changes_of, is_ours, new_entry, table_entry, table_iterator, unsupported, was_changed}
 import jrt.lists.{shallow}
 import jrt.jobs.{NEVER, pause, until}
-import jrt.object.{ENTRY_KEY, ENTRY_VALUE, find_hashed, find_key, hash_of, same, table_entries, table_remove, table_set, text_of}
+import jrt.object.{ENTRY_KEY, ENTRY_VALUE, find_hashed, find_key, hash_of, key_hash, same, table_entries, table_remove, table_set, text_of}
 import jrt.table.{Table, capacity_for}
 import jrt.vm.{Vm, Want}
 import jrt.waits.{COMPUTE_FRAME, Frame, MAP_EACH_FRAME, TABLE_EACH_FRAME}
@@ -42,14 +42,23 @@ fn has_table(vm: Vm, o: Ref) -> bool {
     }
 }
 
-fn is_concurrent(vm: Vm, o: Ref) -> bool {
-    return vm.is_a(o, CONCURRENT_HASH_MAP)
+/// Whether a map works as ConcurrentHashMap does: other threads can change it as it's gone over.
+pub fn is_concurrent(vm: Vm, o: Ref) -> bool {
+    if let Table(t) = vm.objects[usize(o.id)].data {
+        return t.is_concurrent()
+    }
+    return false
 }
 
 // Throws for a null these maps don't take, even when they're only asked about it.
 fn check_null(vm: Vm, map: Ref, x: Ref) ! Thrown {
-    if x == NULL and (is_concurrent(vm, map) or vm.is_a(map, MAP_N)) {
-        fail Thrown.NullPointer
+    if x != NULL {
+        return
+    }
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        if t.is_concurrent() or t.is_old() or vm.is_a(map, MAP_N) {
+            fail Thrown.NullPointer
+        }
     }
 }
 
@@ -94,7 +103,8 @@ fn put_new(vm: mut Vm, map: Ref, hash: i32, key: Ref, value: Ref, at_front: bool
 
 // Constructors.
 
-fn put_table(vm: mut Vm, this: Ref, table: own Table) {
+/// Makes `table` what a map holds.
+pub fn put_table(vm: mut Vm, this: Ref, table: own Table) {
     vm.objects[usize(this.id)].data = Data.Table(table)
 }
 
@@ -207,8 +217,8 @@ pub fn new_linked_hash_map(vm: mut Vm, n: i32) -> Ref ! Thrown {
     return vm.new_with(LINKED_HASH_MAP, Data.Table(Table.new(true, capacity_for(n))))
 }
 
-// Puts everything in `m` in a hash table with none of the plugin's code asked about it.
-fn copy_in(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+/// Puts everything in `m` in a hash table with none of the plugin's code asked about it.
+pub fn copy_in(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
     let pairs = try pairs_of(mut vm, m)
     if let Table(t) = mut vm.objects[usize(this.id)].data {
         t.reserve(i32.wrap(pairs.len()))
@@ -216,7 +226,7 @@ fn copy_in(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
     for (key, value) in pairs {
         try check_null(vm, this, key)
         try check_null(vm, this, value)
-        let hash = try hash_of(mut vm, key)
+        let hash = try key_hash(mut vm, this, key)
         let node = try find_hashed(mut vm, this, key, hash)
         if node >= 0 {
             table_set(mut vm, this, node, value)
@@ -227,15 +237,16 @@ fn copy_in(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
 }
 
 //@ java/util/HashMap.clone()Ljava/lang/Object;
+//@ java/util/IdentityHashMap.clone()Ljava/lang/Object;
+//@ java/util/Hashtable.clone()Ljava/lang/Object;
 pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    var linked = false
-    var by_access = false
+    try vm.not_null(this)
+    var table = Table.new(false, -1)
     if let Table(t) = vm.objects[usize(this.id)].data {
-        linked = t.is_linked()
-        by_access = t.is_by_access()
+        table = t.new_like()
     }
     let made = shallow(mut vm, this)
-    put_table(mut vm, made, Table.with_load(linked, -1, 0.75, by_access))
+    put_table(mut vm, made, table)
     try copy_in(mut vm, made, this)
     return made
 }
@@ -308,11 +319,12 @@ pub fn contains_key(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
 
 //@ java/util/Map.containsValue(Ljava/lang/Object;)Z
 //@ java/util/concurrent/ConcurrentHashMap.contains(Ljava/lang/Object;)Z
+//@ java/util/Hashtable.contains(Ljava/lang/Object;)Z
 pub fn contains_value(vm: mut Vm, this: Ref, value: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     try check_null(vm, this, value)
     for (_, there) in try pairs_of(mut vm, this) {
-        if try same(mut vm, value, there) {
+        if try same_value(mut vm, this, value, there) {
             return true
         }
     }
@@ -329,8 +341,7 @@ pub fn get_or_default(vm: mut Vm, this: Ref, key: Ref, other: Ref) -> Ref ! Thro
     return other
 }
 
-//@ java/util/HashMap.getOrDefault(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.getOrDefault(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ calcite/TableMap.getOrDefault(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 pub fn table_get_or_default(vm: mut Vm, this: Ref, key: Ref, other: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try check_null(vm, this, key)
@@ -433,8 +444,7 @@ pub fn values(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return try view(mut vm, VALUES, this)
 }
 
-//@ java/util/HashMap.entrySet()Ljava/util/Set;
-//@ java/util/concurrent/ConcurrentHashMap.entrySet()Ljava/util/Set;
+//@ calcite/TableMap.entrySet()Ljava/util/Set;
 //@ java/util/ImmutableCollections$MapN.entrySet()Ljava/util/Set;
 //@ java/util/Collections$EmptyMap.entrySet()Ljava/util/Set;
 //@ java/util/Collections$SingletonMap.entrySet()Ljava/util/Set;
@@ -456,6 +466,7 @@ pub fn values_enumeration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/util/Map.forEach(Ljava/util/function/BiConsumer;)V
+//@ java/util/concurrent/ConcurrentSkipListMap.forEach(Ljava/util/function/BiConsumer;)V
 //~ pausable
 pub fn for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
@@ -523,11 +534,24 @@ pub fn nodes_to_keep(first: List<Ref>, nodes: List<(i32, Ref)>, at: usize, chang
     return (refs, prims)
 }
 
+/// Whether a map is a hash table that isn't `HashMap`'s or `LinkedHashMap`'s, whose iterators are the
+/// only way to go over it, or that looks for a change after each step.
+pub fn is_special(vm: Vm, map: Ref) -> bool {
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        return t.is_concurrent() or t.is_old() or t.is_weak() or t.is_by_identity()
+    }
+    return false
+}
+
 //@ java/util/HashMap.forEach(Ljava/util/function/BiConsumer;)V
+//@ java/util/IdentityHashMap.forEach(Ljava/util/function/BiConsumer;)V
+//@ java/util/WeakHashMap.forEach(Ljava/util/function/BiConsumer;)V
+//@ java/util/Hashtable.forEach(Ljava/util/function/BiConsumer;)V
 //~ pausable
 pub fn table_for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
+    let looks_each_time = is_special(vm, this)
     let frame = vm.back_to(TABLE_EACH_FRAME)
     let (nodes, expected) = nodes_left(vm, this, frame, 1)
     var had = if let kept = frame { some(kept.refs[0]) } else { none }
@@ -538,8 +562,11 @@ pub fn table_for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
             let (refs, prims) = nodes_to_keep([value], nodes, i, expected)
             fail vm.leave(e, TABLE_EACH_FRAME, refs, prims)
         }
+        if looks_each_time and changes_of(vm, this) != expected {
+            fail was_changed(mut vm)
+        }
     }
-    // Java looks for a change only once it has gone over them all.
+    // A HashMap looks for a change only once it has gone over them all.
     if changes_of(vm, this) != expected {
         fail was_changed(mut vm)
     }
@@ -728,11 +755,10 @@ fn check_new(vm: Vm, map: Ref, key: Ref, value: Ref) ! Thrown {
     try check_null(vm, map, value)
 }
 
-//@ java/util/HashMap.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ calcite/TableMap.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 pub fn put(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
     try check_new(vm, this, key, value)
-    let hash = try hash_of(mut vm, key)
+    let hash = try key_hash(mut vm, this, key)
     let node = try find_hashed(mut vm, this, key, hash)
     if node < 0 {
         try put_new(mut vm, this, hash, key, value, false)
@@ -744,11 +770,10 @@ pub fn put(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
     return had
 }
 
-//@ java/util/HashMap.putIfAbsent(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.putIfAbsent(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ calcite/TableMap.putIfAbsent(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 pub fn table_put_if_absent(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
     try check_new(vm, this, key, value)
-    let hash = try hash_of(mut vm, key)
+    let hash = try key_hash(mut vm, this, key)
     let node = try find_hashed(mut vm, this, key, hash)
     if node < 0 {
         try put_new(mut vm, this, hash, key, value, false)
@@ -762,8 +787,7 @@ pub fn table_put_if_absent(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref !
     return had
 }
 
-//@ java/util/HashMap.putAll(Ljava/util/Map;)V
-//@ java/util/concurrent/ConcurrentHashMap.putAll(Ljava/util/Map;)V
+//@ calcite/TableMap.putAll(Ljava/util/Map;)V
 pub fn table_put_all(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
     try vm.not_null(this)
     let pairs = try pairs_of(mut vm, m)
@@ -775,16 +799,14 @@ pub fn table_put_all(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
     }
 }
 
-//@ java/util/HashMap.remove(Ljava/lang/Object;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.remove(Ljava/lang/Object;)Ljava/lang/Object;
+//@ calcite/TableMap.remove(Ljava/lang/Object;)Ljava/lang/Object;
 pub fn table_take(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     try check_null(vm, this, key)
     return try table_remove(mut vm, this, key)
 }
 
-//@ java/util/HashMap.clear()V
-//@ java/util/concurrent/ConcurrentHashMap.clear()V
+//@ calcite/TableMap.clear()V
 pub fn table_clear(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     if let Table(t) = mut vm.objects[usize(this.id)].data {
@@ -796,11 +818,20 @@ pub fn table_clear(vm: mut Vm, this: Ref) ! Thrown {
 fn pair_node(vm: mut Vm, map: Ref, key: Ref, value: Ref) -> i32 ! Thrown {
     let node = try find_key(mut vm, map, key)
     let had = value_at(vm, map, node)
-    return if node >= 0 and (try same(mut vm, value, had)) { node } else { -1 }
+    return if node >= 0 and (try same_value(mut vm, map, value, had)) { node } else { -1 }
 }
 
-//@ java/util/HashMap.remove(Ljava/lang/Object;Ljava/lang/Object;)Z
-//@ java/util/concurrent/ConcurrentHashMap.remove(Ljava/lang/Object;Ljava/lang/Object;)Z
+/// Whether two values of a map are the same to it, which an IdentityHashMap decides by the object.
+pub fn same_value(vm: mut Vm, map: Ref, a: Ref, b: Ref) -> bool ! Thrown {
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        if t.is_by_identity() {
+            return a == b
+        }
+    }
+    return try same(mut vm, a, b)
+}
+
+//@ calcite/TableMap.remove(Ljava/lang/Object;Ljava/lang/Object;)Z
 pub fn table_remove_pair(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     try check_null(vm, this, key)
@@ -809,8 +840,7 @@ pub fn table_remove_pair(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> bool ! 
     return node >= 0
 }
 
-//@ java/util/HashMap.replace(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z
-//@ java/util/concurrent/ConcurrentHashMap.replace(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z
+//@ calcite/TableMap.replace(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z
 pub fn table_replace_pair(vm: mut Vm, this: Ref, key: Ref, from: Ref, to: Ref) -> bool ! Thrown {
     try check_new(vm, this, key, to)
     try check_null(vm, this, from)
@@ -823,8 +853,7 @@ pub fn table_replace_pair(vm: mut Vm, this: Ref, key: Ref, from: Ref, to: Ref) -
     return true
 }
 
-//@ java/util/HashMap.replace(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.replace(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ calcite/TableMap.replace(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 pub fn table_replace(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
     try check_new(vm, this, key, value)
     let node = try find_key(mut vm, this, key)
@@ -892,7 +921,7 @@ fn before(vm: mut Vm, map: Ref, key: Ref) -> Before ! Thrown {
         return Before { hash: hash, node: i32.wrap(f.prims[1]), had: f.refs[0], changes: i32.wrap(f.prims[2]) }
     }
     try check_null(vm, map, key)
-    let hash = try hash_of(mut vm, key)
+    let hash = try key_hash(mut vm, map, key)
     if vm.goes_on() or not vm.waits.computing.is_empty() {
         let ends = until(mut vm, NEVER)
         _ = try pause(mut vm, Want { what: "ConcurrentHashMap", check: is_worked_out, on: map, n: i64(hash), until: ends, breaks: false })
@@ -909,8 +938,7 @@ fn stop_working(vm: mut Vm, e: Thrown, map: Ref, b: Before) -> Thrown {
     return vm.leave(e, COMPUTE_FRAME, [b.had], [i64(b.hash), i64(b.node), i64(b.changes)])
 }
 
-//@ java/util/HashMap.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+//@ calcite/TableMap.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
 //~ pausable
 pub fn table_compute_if_absent(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -946,8 +974,7 @@ fn work_out(vm: mut Vm, map: Ref, key: Ref, f: Ref, a: Ref, second: Ref, b: Befo
     }
 }
 
-//@ java/util/HashMap.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ calcite/TableMap.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
 //~ pausable
 pub fn table_compute_if_present(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -956,8 +983,7 @@ pub fn table_compute_if_present(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref 
     return if b.had == NULL { NULL } else { try work_out(mut vm, this, key, f, key, b.had, b) }
 }
 
-//@ java/util/HashMap.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ calcite/TableMap.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
 //~ pausable
 pub fn table_compute(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -966,8 +992,7 @@ pub fn table_compute(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
     return try work_out(mut vm, this, key, f, key, b.had, b)
 }
 
-//@ java/util/HashMap.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
-//@ java/util/concurrent/ConcurrentHashMap.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ calcite/TableMap.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
 //~ pausable
 pub fn table_merge(vm: mut Vm, this: Ref, key: Ref, value: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -980,8 +1005,7 @@ pub fn table_merge(vm: mut Vm, this: Ref, key: Ref, value: Ref, f: Ref) -> Ref !
     return try work_out(mut vm, this, key, f, b.had, value, b)
 }
 
-//@ java/util/HashMap.replaceAll(Ljava/util/function/BiFunction;)V
-//@ java/util/concurrent/ConcurrentHashMap.replaceAll(Ljava/util/function/BiFunction;)V
+//@ calcite/TableMap.replaceAll(Ljava/util/function/BiFunction;)V
 pub fn table_replace_all(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)

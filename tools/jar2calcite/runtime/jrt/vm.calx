@@ -1,7 +1,7 @@
 module jrt.vm
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, ILLEGAL_STATE_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, SERIALIZABLE, STRING}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, ILLEGAL_STATE_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, SERIALIZABLE, SOFT_REFERENCE, STRING}
 import jrt.data.{Data, Items, Str}
 import jrt.host.{Host}
 import jrt.waits.{Frame, Waits}
@@ -327,9 +327,12 @@ pub struct Vm {
     static_prims: List<i64> = []
     started: List<Setup> = []
     class_objects: Map<i32, Ref> = Map()
-    singles: Map<i32, Ref> = Map()
+    pub singles: Map<i32, Ref> = Map()
     /// Objects the library keeps outside any other object. `keep` and `release` change it.
     kept: Map<u32, i32> = Map()
+    /// What doesn't keep what it points to: each `WeakHashMap`, and each `Reference` with the number of
+    /// what it refers to in its first number and its queue in its first reference.
+    pub weak: List<Ref> = []
     /// How many objects were there after the last collection.
     settled: usize = 0
     /// The files in the plugin's jar that aren't classes, by their path there.
@@ -387,6 +390,9 @@ pub struct Stopped {
 enum Setup { Unused, Used, Broken }
 
 /// Where a `Class` has what stopped its class from being set up, or null.
+/// So many live objects that a plugin is about to run out of memory.
+const MANY_OBJECTS: usize = 500000
+
 const SETUP_FAILURE: usize = 0
 
 impl Vm {
@@ -1157,8 +1163,64 @@ impl Vm {
         }
     }
 
+    // What's about to go leaves the maps and references that don't keep it. A reference whose object
+    // went goes on its queue.
+    fn let_go(mut self) {
+        var left: List<Ref> = []
+        for o in self.weak.copy() {
+            let at = usize(o.id)
+            if not self.objects[at].marked {
+                continue
+            }
+            left.push(o)
+            var lost: List<i32> = []
+            var stale: List<i32> = []
+            if let Table(t) = self.objects[at].data {
+                for node in t.all() {
+                    let key = t.key(node)
+                    let entry = t.entry(node)
+                    if key != NULL and not self.objects[usize(key.id)].marked {
+                        lost.push(node)
+                    } else if entry != NULL and not self.objects[usize(entry.id)].marked {
+                        stale.push(node)
+                    }
+                }
+            } else {
+                let to = Ref { id: u32.wrap(self.objects[at].prims[0]) }
+                if to == NULL {
+                    // It was cleared, so there's nothing left to look at.
+                    _ = left.pop()
+                } else if not self.objects[usize(to.id)].marked {
+                    self.objects[at].prims[0] = 0
+                    self.objects[at].prims[1] = 1
+                    _ = left.pop()
+                    let queue = self.objects[at].refs[0]
+                    if let Items(xs) = mut self.objects[usize(queue.id)].data {
+                        xs.list.push(o)
+                    }
+                }
+            }
+            if let Table(t) = mut self.objects[at].data {
+                t.drop_lost(lost, stale)
+            }
+        }
+        self.weak = left
+    }
+
+    // Has every `SoftReference` let go of what nothing else has, as Java does when it's short of memory.
+    fn soften(mut self) {
+        for o in self.weak.copy() {
+            if self.is_a(o, SOFT_REFERENCE) {
+                self.put_r(o, 1, NULL)
+            }
+        }
+    }
+
     /// Frees every object nothing reaches. Only between calls.
     pub fn collect(mut self) {
+        if self.live_count() > MANY_OBJECTS {
+            self.soften()
+        }
         var waiting: List<Ref> = []
         waiting.extend(self.texts)
         waiting.extend(self.static_refs)
@@ -1187,6 +1249,9 @@ impl Vm {
             self.objects[at].marked = true
             waiting.extend(self.objects[at].refs)
             self.objects[at].data.refs(mut waiting)
+        }
+        if not self.weak.is_empty() {
+            self.let_go()
         }
         for i in 1..self.objects.len() {
             if self.objects[i].marked {

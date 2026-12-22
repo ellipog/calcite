@@ -1,0 +1,169 @@
+module jrt.hashtables
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, MAP}
+import jrt.iterators.{KEYS, VALUES_OF, enumeration, table_iterator}
+import jrt.maps.{copy_in, equals as map_equals, is_concurrent, pairs_of, put_table, same_value}
+import jrt.object.{find_key, identity_hash}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+
+// `IdentityHashMap`, `WeakHashMap` and `Hashtable`: hash tables with rules of their own, which
+// `jrt.table` follows. The methods of `calcite/TableMap` do the rest.
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+// `IdentityHashMap`. Java's goes over its keys in the order of a number each object gets at random, so
+// no plugin can count on one.
+
+//@ java/util/IdentityHashMap.<init>()V
+pub fn identity_init(vm: mut Vm, this: Ref) {
+    put_table(mut vm, this, Table.new_identity())
+}
+
+//@ java/util/IdentityHashMap.<init>(I)V
+pub fn identity_init_sized(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    if size < 0 {
+        fail illegal(mut vm, "expectedMaxSize is negative: {size}")
+    }
+    identity_init(mut vm, this)
+}
+
+//@ java/util/IdentityHashMap.<init>(Ljava/util/Map;)V
+pub fn identity_init_copy(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    identity_init(mut vm, this)
+    try copy_in(mut vm, this, m)
+}
+
+fn number_of(o: Ref) -> i32 {
+    return if o == NULL { 0 } else { identity_hash(o) }
+}
+
+//@ java/util/IdentityHashMap.hashCode()I
+pub fn identity_map_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var h = 0
+    for (key, value) in try pairs_of(mut vm, this) {
+        h += number_of(key) ^ number_of(value)
+    }
+    return h
+}
+
+//@ java/util/IdentityHashMap.equals(Ljava/lang/Object;)Z
+pub fn identity_map_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, MAP) or (try (vm.hooks.map_size)(mut vm, other)) != (try (vm.hooks.map_size)(mut vm, this)) {
+        return false
+    }
+    for (key, value) in try pairs_of(mut vm, other) {
+        let node = try find_key(mut vm, this, key)
+        var had = NULL
+        if let Table(t) = vm.objects[usize(this.id)].data {
+            had = t.value(node)
+        }
+        if node < 0 or not (try same_value(mut vm, this, had, value)) {
+            return false
+        }
+    }
+    return true
+}
+
+// `WeakHashMap`. `Vm.collect` takes a key out once nothing else has it.
+
+fn weak_table(vm: mut Vm, this: Ref, table: own Table) {
+    put_table(mut vm, this, table)
+    vm.weak.push(this)
+}
+
+//@ java/util/WeakHashMap.<init>()V
+pub fn weak_init(vm: mut Vm, this: Ref) {
+    weak_table(mut vm, this, Table.new_weak(16, 0.75))
+}
+
+//@ java/util/WeakHashMap.<init>(IF)V
+pub fn weak_init_load(vm: mut Vm, this: Ref, capacity: i32, load: f32) ! Thrown {
+    if capacity < 0 {
+        fail illegal(mut vm, "Illegal Initial Capacity: {capacity}")
+    }
+    if not (load > 0.0) {
+        fail illegal(mut vm, "Illegal Load factor: {load}")
+    }
+    weak_table(mut vm, this, Table.new_weak(capacity, load))
+}
+
+//@ java/util/WeakHashMap.<init>(I)V
+pub fn weak_init_sized(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try weak_init_load(mut vm, this, capacity, 0.75)
+}
+
+//@ java/util/WeakHashMap.<init>(Ljava/util/Map;)V
+pub fn weak_init_copy(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    try vm.not_null(m)
+    let n = try (vm.hooks.map_size)(mut vm, m)
+    let room = i32.saturate((f64(n) / 0.75).ceil())
+    weak_table(mut vm, this, Table.new_weak(if room < 16 { 16 } else { room }, 0.75))
+    try copy_in(mut vm, this, m)
+}
+
+// `Hashtable`.
+
+//@ java/util/Hashtable.<init>()V
+pub fn old_init(vm: mut Vm, this: Ref) {
+    put_table(mut vm, this, Table.new_old(11, 0.75))
+}
+
+//@ java/util/Hashtable.<init>(IF)V
+pub fn old_init_load(vm: mut Vm, this: Ref, capacity: i32, load: f32) ! Thrown {
+    if capacity < 0 {
+        fail illegal(mut vm, "Illegal Capacity: {capacity}")
+    }
+    if not (load > 0.0) {
+        fail illegal(mut vm, "Illegal Load: {load}")
+    }
+    put_table(mut vm, this, Table.new_old(capacity, load))
+}
+
+//@ java/util/Hashtable.<init>(I)V
+pub fn old_init_sized(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try old_init_load(mut vm, this, capacity, 0.75)
+}
+
+//@ java/util/Hashtable.<init>(Ljava/util/Map;)V
+pub fn old_init_copy(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    try vm.not_null(m)
+    let n = i64(try (vm.hooks.map_size)(mut vm, m)) * 2
+    put_table(mut vm, this, Table.new_old(if n < 11 { 11 } else if n > i64(i32.MAX) { i32.MAX } else { i32.wrap(n) }, 0.75))
+    try copy_in(mut vm, this, m)
+}
+
+//@ java/util/Hashtable.equals(Ljava/lang/Object;)Z
+pub fn old_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return try map_equals(mut vm, this, other)
+}
+
+// Java's `Enumeration` never looks for a change. This one goes over what was there at the start.
+fn enumerated(vm: mut Vm, this: Ref, what: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if is_concurrent(vm, this) {
+        return table_iterator(mut vm, this, what)
+    }
+    var xs: List<Ref> = []
+    for (key, value) in try pairs_of(mut vm, this) {
+        xs.push(if what == KEYS { key } else { value })
+    }
+    let list = vm.new_list(xs)
+    return try enumeration(mut vm, list)
+}
+
+//@ java/util/Dictionary.keys()Ljava/util/Enumeration;
+pub fn old_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try enumerated(mut vm, this, KEYS)
+}
+
+//@ java/util/Dictionary.elements()Ljava/util/Enumeration;
+pub fn old_elements(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try enumerated(mut vm, this, VALUES_OF)
+}

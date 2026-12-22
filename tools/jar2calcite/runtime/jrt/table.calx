@@ -6,7 +6,8 @@ import jrt.base.{NULL, Ref}
 // plugin's own code may know how. A caller goes over the nodes with a key's hash and compares them
 // itself. Bins grow and split as Java's do, so going over the keys gives Java's order. Once there
 // are 64 bins, Java turns one with more than 8 keys into a tree, which this doesn't, so only then
-// can its keys come in another order.
+// can its keys come in another order. `WeakHashMap` and `Hashtable` have rules of their own, which
+// `Kind` tells apart.
 //
 // A caller can hold a node's number while the plugin's code changes the table, so a number that's
 // no longer there is never a panic.
@@ -30,6 +31,18 @@ struct Node {
     after: i32 = -1
 }
 
+/// Whose rules a table follows for where a key goes, when it grows, and which end it's gone over from.
+pub enum Kind {
+    /// `HashMap` and what's built on it.
+    Hash,
+    /// `ConcurrentHashMap`.
+    Shared,
+    /// `WeakHashMap`: a new key goes first in its bin, and its iterators begin at the last bin.
+    Weak,
+    /// `Hashtable`: the same, and its bins are any number, not a power of two.
+    Old,
+}
+
 pub struct Table {
     bins: List<i32> = []
     nodes: List<Node> = []
@@ -41,16 +54,13 @@ pub struct Table {
     linked: bool
     /// Whether a `LinkedHashMap` moves a key to the end when it's used.
     by_access: bool = false
-    /// Whether it grows as `ConcurrentHashMap` does.
-    concurrent: bool = false
+    kind: Kind = Kind.Hash
+    /// Whether two keys are the same only if they're one object, as `IdentityHashMap` has it.
+    identity: bool = false
     head: i32 = -1
     tail: i32 = -1
     /// Counts the keys added and removed, for Java's `ConcurrentModificationException`.
     changed: i32 = 0
-}
-
-fn spread(hash: i32) -> i32 {
-    return hash ^ (hash >>> 16)
 }
 
 fn power_of_two(n: i32) -> i32 {
@@ -84,11 +94,60 @@ impl Table {
     /// A `ConcurrentHashMap`'s. `capacity` is how many keys it should hold, or -1 for none.
     pub fn new_concurrent(capacity: i32, load: f32) -> Table {
         var t = Table.new(false, -1)
-        t.concurrent = true
+        t.kind = Kind.Shared
         if capacity >= 0 {
             t.threshold = power_of_two(i32.saturate(1.0f32 + f32.nearest(capacity) / load))
         }
         return t
+    }
+
+    /// A `WeakHashMap`'s, for the capacity and load its constructor takes.
+    pub fn new_weak(capacity: i32, load: f32) -> Table {
+        var t = Table.with_load(false, -1, load, false)
+        t.kind = Kind.Weak
+        t.set_bins(power_of_two(capacity))
+        return t
+    }
+
+    /// A `Hashtable`'s, for the capacity and load its constructor takes.
+    pub fn new_old(capacity: i32, load: f32) -> Table {
+        var t = Table.with_load(false, -1, load, false)
+        t.kind = Kind.Old
+        t.set_bins(if capacity < 1 { 1 } else { capacity })
+        return t
+    }
+
+    /// An `IdentityHashMap`'s.
+    pub fn new_identity() -> Table {
+        var t = Table.new(false, -1)
+        t.identity = true
+        return t
+    }
+
+    /// An empty one that works as this one does, with room for no keys yet.
+    pub fn new_like(self) -> Table {
+        var t = Table.with_load(self.linked, -1, 0.75, self.by_access)
+        t.kind = self.kind
+        t.identity = self.identity
+        if self.from_the_end() {
+            t.load = self.load
+            t.set_bins(i32.wrap(self.bins.len()))
+        }
+        return t
+    }
+
+    // Begins with this many bins, for the two that make them right away.
+    fn set_bins(mut self, size: i32) {
+        self.bins = []
+        // Java makes room for as many as it's asked for. A plugin that asks for millions gets them as
+        // the keys come.
+        let most = 1 << 20
+        let n = if size > most { most } else { size }
+        self.bins.reserve(usize.wrap(n))
+        for _ in 0..n {
+            self.bins.push(-1)
+        }
+        self.threshold = i32.saturate(f32.nearest(n) * self.load)
     }
 
     pub fn len(self) -> i32 {
@@ -108,10 +167,41 @@ impl Table {
     }
 
     pub fn is_concurrent(self) -> bool {
-        return self.concurrent
+        return self.kind == Kind.Shared
+    }
+
+    pub fn is_weak(self) -> bool {
+        return self.kind == Kind.Weak
+    }
+
+    pub fn is_old(self) -> bool {
+        return self.kind == Kind.Old
+    }
+
+    pub fn is_by_identity(self) -> bool {
+        return self.identity
+    }
+
+    // Whether it puts new keys first in their bins and is gone over from its last bin.
+    fn from_the_end(self) -> bool {
+        return self.kind == Kind.Weak or self.kind == Kind.Old
+    }
+
+    fn spread(self, hash: i32) -> i32 {
+        return match self.kind {
+            Old => hash,
+            Weak => {
+                let h = hash ^ (hash >>> 20) ^ (hash >>> 12)
+                h ^ (h >>> 7) ^ (h >>> 4)
+            },
+            _ => hash ^ (hash >>> 16),
+        }
     }
 
     fn bin(self, spread_hash: i32) -> usize {
+        if self.kind == Kind.Old {
+            return usize.wrap(spread_hash & i32.MAX) % self.bins.len()
+        }
         return usize.wrap(spread_hash & (i32.wrap(self.bins.len()) - 1))
     }
 
@@ -132,7 +222,7 @@ impl Table {
         if self.bins.is_empty() {
             return -1
         }
-        let h = spread(hash)
+        let h = self.spread(hash)
         return self.matching(self.bins[self.bin(h)], h)
     }
 
@@ -173,9 +263,12 @@ impl Table {
 
     /// Adds a key that isn't there. `at_front` puts it first in its bin, as `computeIfAbsent` does.
     pub fn insert(mut self, hash: i32, key: Ref, value: Ref, at_front: bool) -> i32 {
-        let h = spread(hash)
+        let h = self.spread(hash)
+        if self.from_the_end() {
+            return self.insert_first(h, key, value)
+        }
         // `ConcurrentHashMap` adds at the end whichever method it is.
-        let front = at_front and not self.concurrent
+        let front = at_front and self.kind != Kind.Shared
         if self.bins.is_empty() or (front and self.count > self.threshold) {
             self.grow()
         }
@@ -218,7 +311,7 @@ impl Table {
         }
         self.count += 1
         self.changed += 1
-        if self.concurrent {
+        if self.kind == Kind.Shared {
             while self.count >= self.threshold and self.bins.len() < usize.wrap(MOST_BINS) {
                 self.grow()
             }
@@ -226,6 +319,58 @@ impl Table {
             self.grow()
         }
         return node
+    }
+
+    // `insert` for a `WeakHashMap`, which grows after it, and a `Hashtable`, which does before.
+    fn insert_first(mut self, h: i32, key: Ref, value: Ref) -> i32 {
+        if self.kind == Kind.Old and self.count >= self.threshold {
+            self.grow_old()
+        }
+        let bin = self.bin(h)
+        let made = Node { hash: h, key: key, value: value, next: self.bins[bin] }
+        var node = i32.wrap(self.nodes.len())
+        if let used = self.free.pop() {
+            node = used
+            self.nodes[usize.wrap(node)] = made
+        } else {
+            self.nodes.push(made)
+        }
+        self.bins[bin] = node
+        self.count += 1
+        self.changed += 1
+        if self.kind == Kind.Weak and self.count > self.threshold {
+            self.grow_old()
+        }
+        return node
+    }
+
+    // Gives a `WeakHashMap` twice the bins, or a `Hashtable` one more than that. Each key goes first in
+    // its new bin, taking the old bins from the first one, or from the last.
+    fn grow_old(mut self) {
+        let old = self.bins.copy()
+        if old.len() >= usize.wrap(MOST_BINS) {
+            self.threshold = i32.MAX
+            return
+        }
+        let is_old = self.kind == Kind.Old
+        let size = i32.wrap(old.len()) * 2 + (if is_old { 1 } else { 0 })
+        self.bins = []
+        self.bins.reserve(usize.wrap(size))
+        for _ in 0..size {
+            self.bins.push(-1)
+        }
+        self.threshold = i32.saturate(f32.nearest(size) * self.load)
+        for i in 0..old.len() {
+            var at = old[if is_old { old.len() - 1 - i } else { i }]
+            while at >= 0 {
+                let n = usize.wrap(at)
+                let next = self.nodes[n].next
+                let bin = self.bin(self.nodes[n].hash)
+                self.nodes[n].next = self.bins[bin]
+                self.bins[bin] = at
+                at = next
+            }
+        }
     }
 
     // Puts `node` last in its bin, and gives how many were there before it.
@@ -246,7 +391,7 @@ impl Table {
 
     // What a long bin does to a small table. `ConcurrentHashMap` makes room for four times as many.
     fn widen(mut self) {
-        if not self.concurrent {
+        if self.kind != Kind.Shared {
             self.grow()
             return
         }
@@ -339,10 +484,11 @@ impl Table {
 
     /// Makes the room Java makes before `putAll` adds `n` keys.
     pub fn reserve(mut self, n: i32) {
-        if n <= 0 {
+        // A `Hashtable` makes none, and a `WeakHashMap` that has grown for it would have as many.
+        if n <= 0 or self.from_the_end() {
             return
         }
-        if self.concurrent {
+        if self.kind == Kind.Shared {
             if self.bins.is_empty() {
                 return
             }
@@ -380,7 +526,7 @@ impl Table {
         for _ in 0..size {
             self.bins.push(-1)
         }
-        if self.concurrent {
+        if self.kind == Kind.Shared {
             self.threshold = size - (size >>> 2)
         } else if old.len() >= 16 {
             self.threshold *= 2
@@ -403,7 +549,7 @@ impl Table {
         // `ConcurrentHashMap` keeps the last nodes that all go the same way as they are, and puts
         // the ones before them in front, one at a time.
         var kept: usize = 0
-        if self.concurrent {
+        if self.kind == Kind.Shared {
             for i in 1..chain.len() {
                 if self.bin(self.nodes[usize.wrap(chain[i])].hash) != self.bin(self.nodes[usize.wrap(chain[i - 1])].hash) {
                     kept = i
@@ -429,7 +575,7 @@ impl Table {
         if self.linked {
             return self.head
         }
-        return self.from_bin(0)
+        return if self.from_the_end() { self.up_to_bin(self.bins.len()) } else { self.from_bin(0) }
     }
 
     /// The last key that went in, or -1. Only for a linked one.
@@ -449,7 +595,20 @@ impl Table {
         if self.nodes[n].next >= 0 {
             return self.nodes[n].next
         }
-        return self.from_bin(self.bin(self.nodes[n].hash) + 1)
+        let bin = self.bin(self.nodes[n].hash)
+        return if self.from_the_end() { self.up_to_bin(bin) } else { self.from_bin(bin + 1) }
+    }
+
+    // The first node of the last bin before `bin` that has any.
+    fn up_to_bin(self, bin: usize) -> i32 {
+        var at = bin
+        while at > 0 {
+            at -= 1
+            if self.bins[at] >= 0 {
+                return self.bins[at]
+            }
+        }
+        return -1
     }
 
     fn from_bin(self, bin: usize) -> i32 {
@@ -480,10 +639,16 @@ impl Table {
         return out
     }
 
-    /// Every node in the order Java goes over them.
+    /// Every node in the order Java's `forEach` goes over them, which is always from the first bin.
     pub fn all(self) -> List<i32> {
         var out: List<i32> = []
         out.reserve(usize.wrap(self.count))
+        if self.from_the_end() {
+            for bin in 0..self.bins.len() {
+                out.extend(self.in_bin(bin))
+            }
+            return out
+        }
         var node = self.start()
         while node >= 0 {
             out.push(node)
@@ -492,8 +657,28 @@ impl Table {
         return out
     }
 
-    /// Adds every key and value to `out`, for the garbage collector.
+    /// For a weak table: takes the nodes in `lost` out, whose keys nothing else has, and forgets the
+    /// entries of those in `stale`. Java doesn't count that as a change, so its iterators go on.
+    pub fn drop_lost(mut self, lost: List<i32>, stale: List<i32>) {
+        let before = self.changed
+        for node in stale {
+            self.set_entry(node, NULL)
+        }
+        for node in lost {
+            self.remove(node)
+        }
+        self.changed = before
+    }
+
+    /// Adds every key and value to `out`, for the garbage collector. A weak table's keys aren't kept
+    /// by being in it.
     pub fn refs(self, out: mut List<Ref>) {
+        if self.kind == Kind.Weak {
+            for n in self.nodes {
+                out.push(n.value)
+            }
+            return
+        }
         for n in self.nodes {
             out.push(n.key)
             out.push(n.value)
