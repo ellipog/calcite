@@ -499,6 +499,41 @@ fn issue_times() {
     remove_dir_all(dir)!
 }
 
+// After a rollback fails, the catalog saves and signs nothing until it's mended. Whatever it said
+// it saved would go with the transaction that's still open, and so would the sequence of an index,
+// which the next one would then have too (CAL-2816).
+fn failed_rollback() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys, 7, "online-1", list.copy(), NOW)
+    var store = DirectoryStore.open("{dir}/store")!
+    let r = staged(store, upload("sample", "1.0.0", "kept"), alice())
+    check(approve(store, r) and store.publish(r.sha256, signer, NOW)!, "published")
+    let before = match verify_text(trusting(1), list.copy(), store.sign_index(signer, NOW, 3600)!, NOW, Seen()) {
+        ok(i) => i,
+        err(e) => panic("the index before: {e.describe()}"),
+    }
+    store.jam()!
+    check(match store.sign_index(signer, NOW, 3600) { err(StoreError.Catalog(_)) => true, _ => false }, "no index is signed")
+    check(match store.revoke(r.sha256, admin(), none, NOW) { err(StoreError.Catalog(_)) => true, _ => false }, "a revoke isn't saved, and says so")
+    check(match store.take_down(r.sha256, admin(), String("Malware"), NOW) { err(StoreError.Catalog(_)) => true, _ => false }, "nor is a takedown")
+
+    store.mend()
+    let after = match verify_text(trusting(1), list, store.sign_index(signer, NOW, 3600)!, NOW, before.seen.copy()) {
+        ok(i) => i,
+        err(e) => panic("the index after: {e.describe()}"),
+    }
+    check(after.sequence == before.sequence + 1 and after.release_count() == 1, "the next index lists the release, which the failed transaction had hidden")
+    check(store.revoke(r.sha256, admin(), none, NOW + 1)!, "a revoke")
+    store.close()!
+    let again = DirectoryStore.open("{dir}/store")!
+    check((again.details(r.sha256)! ?? panic("no release")).revoked_at == some(NOW + 1), "is saved")
+    again.close()!
+    remove_dir_all(dir)!
+}
+
 // The store signs an entry only when no build's badge in it is stronger than the one inspection
 // gives the staged bytes, whatever the catalog's draft says (CAL-1837).
 fn stronger_badges() {
@@ -601,6 +636,7 @@ pub fn main() {
     signing_times()
     entry_members_checked()
     issue_times()
+    failed_rollback()
     stronger_badges()
     pages_and_downloads()
     visits()
