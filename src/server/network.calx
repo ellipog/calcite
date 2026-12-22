@@ -106233,7 +106233,13 @@ impl Network {
                         }
                     }
                 }
-                for r in found { self.levels[d].edits.jobs[i].add_row(r) }
+                for r in found {
+                    if self.levels[d].edits.jobs[i].held() >= limit {
+                        self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
+                        return
+                    }
+                    self.levels[d].edits.jobs[i].add_row(r)
+                }
             }
             var next = (cx + 1, cz)
             if cx + 1 > x1 >> 4 { next = (x0 >> 4, cz + 1) }
@@ -107469,7 +107475,9 @@ impl Network {
         }
         // One a plugin mines for them, or a box put there as they dug.
         var guarded = self.kept_from(con, ACT_BREAK, x, y, z)
-        if let (hx, hy, hz) = paired_half(f, state, x, y, z, false) { guarded = guarded or self.kept_from(con, ACT_BREAK, hx, hy, hz) }
+        if not guarded and not self.levels[d].guards_idle(ACT_BREAK) {
+            if let (hx, hy, hz) = paired_half(f, state, x, y, z, false) { guarded = self.kept_from(con, ACT_BREAK, hx, hy, hz) }
+        }
         if guarded {
             cancelled = true
             if attempt.origin == 0 { self.reject_break(mut con, f, x, y, z, delayed) }
@@ -117186,7 +117194,12 @@ impl Network {
                 message.filter_mask = mask
                 open = self.chat_filtered(mut con, message, relay)
             },
-            Then.Sign(s) => self.update_sign_text(mut con, s, results),
+            Then.Sign(s) => {
+                let d = con.player.dim
+                let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLAYER, actor: event_source_of(con).uuid, by: String("minecraft:player") })
+                self.update_sign_text(mut con, s, results)
+                self.levels[d].end_cause(was)
+            },
             Then.Book(b) => edit_book(mut con, b, results),
             Then.Command(_, _, _) => {},
             Then.Session(_) => {},
@@ -118881,11 +118894,15 @@ impl Network {
             Output.Cart(_, _) => 5,
         }
         push_context_values("command {input}", [kind])
-        // A command may change any level, so each is told who gave it.
-        var was = List<(usize, ChangeCause)>()
+        // A command may change any level, so each is told who gave it, which is read from them all
+        // first.
+        var told = List<(usize, ChangeCause)>()
         for d in 0..self.levels.len() {
-            if not self.levels[d].causing { continue }
-            if let outer = self.levels[d].begin_cause(self.command_cause(source, d)) { was.push((d, outer)) }
+            if self.levels[d].causing { told.push((d, self.command_cause(source, d))) }
+        }
+        var was = List<(usize, ChangeCause)>()
+        for (d, cause) in told {
+            if let outer = self.levels[d].begin_cause(cause.copy()) { was.push((d, outer)) }
         }
         self.run_command_in(source, input, signed)
         for (d, outer) in was { self.levels[d].end_cause(some(outer.copy())) }
@@ -147386,21 +147403,18 @@ impl Network {
         let shared = self.levels[d].shared_env() else return false
         let ticks = self.world.random_ticks.take() else return false
         let (x, y, z) = (c.clicked_x, c.clicked_y, c.clicked_z)
-        if self.levels[d].guarded(CAUSE_GROWTH, x, y, z, some((x, y, z))) {
-            self.world.random_ticks = some(ticks)
-            return false
+        // What a guard keeps from growing may still have water beside it that none does.
+        var meal = Meal.No
+        if not self.levels[d].guarded(CAUSE_GROWTH, x, y, z, some((x, y, z))) {
+            let lent_maps = self.maps_acquire(d)
+            let was = self.growth_begins(d, x, y, z)
+            match grow_crop(shared.value, ticks, mut self.levels[d], x, y, z) {
+                ok(m) => meal = m,
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+            self.levels[d].end_cause(was)
+            self.maps_release(d, lent_maps)
         }
-        let lent_maps = self.maps_acquire(d)
-        let was = self.growth_begins(d, x, y, z)
-        let meal = match grow_crop(shared.value, ticks, mut self.levels[d], x, y, z) {
-            ok(m) => m,
-            err(thrown) => {
-                self.levels[d].unimplemented(thrown.message)
-                Meal.No
-            },
-        }
-        self.levels[d].end_cause(was)
-        self.maps_release(d, lent_maps)
         self.world.random_ticks = some(ticks)
         // What it dropped, a flower bed's or a tall flower's, is added as it's popped, before the
         // level event after it.
