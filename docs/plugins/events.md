@@ -455,7 +455,7 @@ For a saved player track, give `progression.Track` a stable key and increasing c
 
 Hits, hurts, heals and entities' trips fire on the server's thread, one at a time. Within a region they fire in the order its entities tick. Don't rely on the order between regions.
 
-While a plugin handles `"entity_damage"` or `"entity_heal"`, each mob's turn on a worker thread costs a little more, and a turn in which the mob is hurt or heals runs again on the server's thread. In a mob's turn, handlers read players as they were when the tick began, other entities in its world as they are now, and the NBT of that mob only. What a handler changes applies after the turn.
+While a plugin handles `"entity_damage"` or `"entity_heal"`, entities take about a third longer to tick where worker threads tick a world's regions, and a mob's turn in which it's hurt or heals runs again on the server's thread. In a mob's turn, handlers read players as they were when the tick began, other entities in its world as they are now, and the NBT of that mob only. What a handler changes applies after the turn.
 
 `"effect_apply"` runs once per effect and target for consumed items, splash potions, area effect clouds (including lingering potions) and tipped arrows hitting players or mobs. `cause` is `drink`, `consume`, `splash`, `cloud` or `arrow`. `potion` distinguishes `minecraft:swiftness`, `minecraft:long_swiftness` and `minecraft:strong_swiftness` even though all give speed. A custom mixture may have no base potion. For `cloud` doses, `cloud_uuid` identifies the cloud and `source_uuid` identifies its owner when known. If a bonus should apply only once per cloud, track the cloud, target and effect together. Two clouds can have the same owner.
 

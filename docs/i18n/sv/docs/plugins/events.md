@@ -455,7 +455,7 @@ Ge `progression.Track` en stabil nyckel och stigande kumulativa trösklar för s
 
 Träffar, skador, läkningar och entiteters resor utlöses på serverns tråd, en i taget. Inom en region kommer de i den ordning entiteterna tickar. Förlita dig inte på ordningen mellan regioner.
 
-Medan en plugin hanterar `"entity_damage"` eller `"entity_heal"` kostar varje mobbs tur på en arbetartråd lite mer, och en tur där mobben skadas eller läker körs om på serverns tråd. I en mobbs tur läser hanterare spelare som de var när ticken började, andra entiteter i världen som de är nu, och NBT bara för den mobben. Det en hanterare ändrar ändras efter turen.
+Medan en plugin hanterar `"entity_damage"` eller `"entity_heal"` tar entiteternas tick ungefär en tredjedel längre tid där arbetartrådar kör en världs regioner, och en tur där en mobb skadas eller läker körs om på serverns tråd. I en mobbs tur läser hanterare spelare som de var när ticken började, andra entiteter i världen som de är nu, och NBT bara för den mobben. Det en hanterare ändrar ändras efter turen.
 
 `"effect_apply"` körs en gång per effekt och mål för förbrukade föremål, stänkbrygder, effektmoln (inklusive dröjande brygder) och doppade pilar som träffar spelare eller mobbar. `cause` är `drink`, `consume`, `splash`, `cloud` eller `arrow`. `potion` skiljer på `minecraft:swiftness`, `minecraft:long_swiftness` och `minecraft:strong_swiftness` även om alla ger snabbhet. En egen blandning kan sakna grundbrygd. För `cloud`-doser identifierar `cloud_uuid` molnet och `source_uuid` identifierar dess ägare när den är känd. Om en bonus bara ska gälla en gång per moln spårar du molnet, målet och effekten tillsammans. Två moln kan ha samma ägare.
 
