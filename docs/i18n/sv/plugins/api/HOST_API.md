@@ -97,11 +97,11 @@ I det läget får ett id i `trusted-plugins` dem utan att operatören beviljar d
 
 ## Versioner {#versions}
 
-ABI:t har version 1.7. En plugin som byggts för `calcite_v1` laddas på varje Calcite med ABI-huvudversion 1: servern kontrollerar bara huvudversionen i `api_version`, så `"1.0"` är rätt för varje plugin. Minorversioner lägger bara till funktioner, händelser och leverantörer, och referensen anger vilken version var och en kom i. På en äldre server returnerar en nyare funktion `unsupported`, så en plugin kontrollerar `has_feature` eller `abi_version` innan den förlitar sig på en. Id:n slås upp via namn vid laddningen, kompileras aldrig in, så pluginer fortsätter att fungera över Minecraft-uppdateringar.
+ABI:t har version 1.8. En plugin som byggts för `calcite_v1` laddas på varje Calcite med ABI-huvudversion 1: servern kontrollerar bara huvudversionen i `api_version`, så `"1.0"` är rätt för varje plugin. Minorversioner lägger bara till funktioner, händelser och leverantörer, och referensen anger vilken version var och en kom i. På en äldre server returnerar en nyare funktion `unsupported`, så en plugin kontrollerar `has_feature` eller `abi_version` innan den förlitar sig på en. Id:n slås upp via namn vid laddningen, kompileras aldrig in, så pluginer fortsätter att fungera över Minecraft-uppdateringar.
 
 ## Status {#status}
 
-Sidorna beskriver ABI 1.7. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
+Sidorna beskriver ABI 1.8. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
 
 ## Sidor {#pages}
 
