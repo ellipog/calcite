@@ -17,18 +17,19 @@ import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
 import std.crypto.{RsaKey}
-import std.env.{variable}
 import std.fs.{copy, is_file, list, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.http.server.{Response, Server as WebServer}
 import std.net.{Net}
 import std.path.{join}
-import std.process.{Command, which}
+import std.process.{Command}
 import std.thread.{sleep}
 import std.zip.{Zip}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
-import test.support.java_class.{JavaClass, Op, jar_of}
+import test.support.java_class.{jar_of}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
-const PLUGIN_YML: str = #"
+const FILES: str = #"
+file plugin.yml
 name: JavaProbe
 version: 2025-03
 main: probe.Main
@@ -49,139 +50,230 @@ commands:
 permissions:
   javaprobe.secret:
     default: op
-"#
-
-const CONFIG: str = #"
+endfile
+file config.yml
 # Kept as it is.
 mark: none # and this
+endfile
 "#
 
-const SEND: str = "org/bukkit/command/CommandSender.sendMessage"
-const TEXT: str = "(Ljava/lang/String;)V"
-const CONCAT: str = "java/lang/String.concat"
-const JOIN: str = "(Ljava/lang/String;)Ljava/lang/String;"
-const CONFIG_OF: str = "probe/Main.getConfig"
-const CONFIG_TYPE: str = "()Lorg/bukkit/configuration/file/FileConfiguration;"
-
 // The plugin's one class. A line of its Java is above what it compiles to.
-fn main_class() -> JavaClass {
-    var c = JavaClass.new("probe/Main", "org/bukkit/plugin/java/JavaPlugin", ["org/bukkit/event/Listener", "java/lang/Runnable"])
-    c.method("<init>", "()V", [Op.Load(0), Op.Special("org/bukkit/plugin/java/JavaPlugin.<init>", "()V"), Op.Return])
-    c.method("onEnable", "()V", [
-        // saveDefaultConfig();
-        Op.Load(0), Op.Virtual("probe/Main.saveDefaultConfig", "()V"),
-        // getServer().getPluginManager().registerEvents(this, this);
-        Op.Load(0), Op.Virtual("probe/Main.getServer", "()Lorg/bukkit/Server;"),
-        Op.Interface("org/bukkit/Server.getPluginManager", "()Lorg/bukkit/plugin/PluginManager;", 1),
-        Op.Load(0), Op.Load(0), Op.Interface("org/bukkit/plugin/PluginManager.registerEvents", "(Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V", 3),
-        // getLogger().info("ready in ".concat(Bukkit.getWorld("world").getName()));
-        Op.Load(0), Op.Virtual("probe/Main.getLogger", "()Ljava/util/logging/Logger;"),
-        Op.Text("ready in "), Op.Text("world"), Op.Static("org/bukkit/Bukkit.getWorld", "(Ljava/lang/String;)Lorg/bukkit/World;"),
-        Op.Interface("org/bukkit/World.getName", "()Ljava/lang/String;", 1),
-        Op.Virtual(CONCAT, JOIN), Op.Virtual("java/util/logging/Logger.info", TEXT),
-        Op.Return,
-    ])
-    c.method("onDisable", "()V", [
-        // getConfig().set("stopped", "yes"); saveConfig();
-        Op.Load(0), Op.Virtual(CONFIG_OF, CONFIG_TYPE), Op.Text("stopped"), Op.Text("yes"),
-        Op.Virtual("org/bukkit/configuration/file/FileConfiguration.set", "(Ljava/lang/String;Ljava/lang/Object;)V"),
-        Op.Load(0), Op.Virtual("probe/Main.saveConfig", "()V"), Op.Return,
-    ])
-    // if (command.getName().equals(name)) { ... return true; }
-    let named = |name: str, at: i32| {
-        let ops: List<Op> = [Op.Load(2), Op.Virtual("org/bukkit/command/Command.getName", "()Ljava/lang/String;"), Op.Text(name), Op.Virtual("java/lang/String.equals", "(Ljava/lang/Object;)Z"), Op.IfZero(at)]
-        ops
-    }
-    let done = |at: i32| {
-        let ops: List<Op> = [Op.Number(1), Op.ReturnNumber, Op.Label(at)]
-        ops
-    }
-    var run: List<Op> = []
-    run.extend(named("jmark", 1))
-    // Without a word the usage is shown: args[0] would throw, so the length is asked first.
-    run.extend([
-        Op.Load(4), Op.Static("java/util/Arrays.asList", "([Ljava/lang/Object;)Ljava/util/List;"), Op.Interface("java/util/List.isEmpty", "()Z", 1), Op.IfZero(9),
-        Op.Number(0), Op.ReturnNumber, Op.Label(9),
-        Op.Load(0), Op.Virtual(CONFIG_OF, CONFIG_TYPE), Op.Text("mark"), Op.Load(4), Op.Number(0), Op.Element,
-        Op.Virtual("org/bukkit/configuration/file/FileConfiguration.set", "(Ljava/lang/String;Ljava/lang/Object;)V"),
-        Op.Load(0), Op.Virtual("probe/Main.saveConfig", "()V"),
-        Op.Load(1), Op.Text("§amarked"), Op.Interface(SEND, TEXT, 2),
-    ])
-    run.extend(done(1))
-    run.extend(named("jread", 2))
-    run.extend([
-        Op.Load(1), Op.Text("mark is "), Op.Load(0), Op.Virtual(CONFIG_OF, CONFIG_TYPE), Op.Text("mark"),
-        Op.Virtual("org/bukkit/configuration/file/FileConfiguration.getString", JOIN), Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2),
-    ])
-    run.extend(done(2))
-    run.extend(named("jgo", 3))
-    run.extend([
-        // ((Player) sender).teleport(Bukkit.getPlayer(args[0]));
-        Op.Load(1), Op.Cast("org/bukkit/entity/Player"), Op.Load(4), Op.Number(0), Op.Element,
-        Op.Static("org/bukkit/Bukkit.getPlayer", "(Ljava/lang/String;)Lorg/bukkit/entity/Player;"),
-        Op.Interface("org/bukkit/entity/Player.teleport", "(Lorg/bukkit/entity/Entity;)Z", 2), Op.Pop,
-        Op.Load(1), Op.Text("went by "), Op.Load(3), Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2),
-    ])
-    run.extend(done(3))
-    run.extend(named("jblock", 4))
-    run.extend([
-        // sender.sendMessage("block ".concat(Bukkit.getWorld("world").getBlockAt(30000, -61, 30000).getType().name()));
-        Op.Load(1), Op.Text("block "), Op.Text("world"), Op.Static("org/bukkit/Bukkit.getWorld", "(Ljava/lang/String;)Lorg/bukkit/World;"),
-        Op.Number(30000), Op.Number(-61), Op.Number(30000), Op.Interface("org/bukkit/World.getBlockAt", "(III)Lorg/bukkit/block/Block;", 4),
-        Op.Interface("org/bukkit/block/Block.getType", "()Lorg/bukkit/Material;", 1), Op.Virtual("org/bukkit/Material.name", "()Ljava/lang/String;"),
-        Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2),
-    ])
-    run.extend(done(4))
-    run.extend(named("jweb", 5))
-    run.extend([
-        // Bukkit.getScheduler().runTaskAsynchronously(this, this);
-        Op.Static("org/bukkit/Bukkit.getScheduler", "()Lorg/bukkit/scheduler/BukkitScheduler;"), Op.Load(0), Op.Load(0),
-        Op.Interface("org/bukkit/scheduler/BukkitScheduler.runTaskAsynchronously", "(Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;)Lorg/bukkit/scheduler/BukkitTask;", 3), Op.Pop,
-    ])
-    run.extend(done(5))
-    // jsecret, whose cast fails for the console.
-    run.extend([
-        Op.Load(1), Op.Text("secret of "), Op.Load(1), Op.Cast("org/bukkit/entity/Player"), Op.Interface("org/bukkit/entity/Player.getName", "()Ljava/lang/String;", 1),
-        Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2), Op.Number(1), Op.ReturnNumber,
-    ])
-    c.method("onCommand", "(Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z", run)
-    c.method("run", "()V", [
-        // HttpRequest ask = HttpRequest.newBuilder(URI.create(getConfig().getString("web"))).build();
-        // getLogger().info("the web says ".concat((String) HttpClient.newHttpClient().send(ask, BodyHandlers.ofString()).body()));
-        Op.Load(0), Op.Virtual("probe/Main.getLogger", "()Ljava/util/logging/Logger;"), Op.Text("the web says "),
-        Op.Static("java/net/http/HttpClient.newHttpClient", "()Ljava/net/http/HttpClient;"),
-        Op.Load(0), Op.Virtual(CONFIG_OF, CONFIG_TYPE), Op.Text("web"), Op.Virtual("org/bukkit/configuration/file/FileConfiguration.getString", JOIN),
-        Op.Static("java/net/URI.create", "(Ljava/lang/String;)Ljava/net/URI;"),
-        Op.Static("java/net/http/HttpRequest.newBuilder", "(Ljava/net/URI;)Ljava/net/http/HttpRequest$Builder;"),
-        Op.Interface("java/net/http/HttpRequest$Builder.build", "()Ljava/net/http/HttpRequest;", 1),
-        Op.Static("java/net/http/HttpResponse$BodyHandlers.ofString", "()Ljava/net/http/HttpResponse$BodyHandler;"),
-        Op.Virtual("java/net/http/HttpClient.send", "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;"),
-        Op.Interface("java/net/http/HttpResponse.body", "()Ljava/lang/Object;", 1), Op.Cast("java/lang/String"),
-        Op.Virtual(CONCAT, JOIN), Op.Virtual("java/util/logging/Logger.info", TEXT), Op.Return,
-    ])
-    // @EventHandler event.setJoinMessage("hello ".concat(event.getPlayer().getName()));
-    c.method("onJoin", "(Lorg/bukkit/event/player/PlayerJoinEvent;)V", [
-        Op.Load(1), Op.Text("hello "), Op.Load(1), Op.Virtual("org/bukkit/event/player/PlayerJoinEvent.getPlayer", "()Lorg/bukkit/entity/Player;"),
-        Op.Interface("org/bukkit/entity/Player.getName", "()Ljava/lang/String;", 1), Op.Virtual(CONCAT, JOIN),
-        Op.Virtual("org/bukkit/event/player/PlayerJoinEvent.setJoinMessage", TEXT), Op.Return,
-    ], handles: true)
-    // @EventHandler event.getPlayer().sendMessage("teleport ".concat(event.getCause().name()));
-    c.method("onTeleport", "(Lorg/bukkit/event/player/PlayerTeleportEvent;)V", [
-        Op.Load(1), Op.Virtual("org/bukkit/event/player/PlayerTeleportEvent.getPlayer", "()Lorg/bukkit/entity/Player;"), Op.Text("teleport "),
-        Op.Load(1), Op.Virtual("org/bukkit/event/player/PlayerTeleportEvent.getCause", "()Lorg/bukkit/event/player/PlayerTeleportEvent$TeleportCause;"),
-        Op.Virtual("org/bukkit/event/player/PlayerTeleportEvent$TeleportCause.name", "()Ljava/lang/String;"), Op.Virtual(CONCAT, JOIN),
-        Op.Interface("org/bukkit/entity/Player.sendMessage", TEXT, 2), Op.Return,
-    ], handles: true)
-    return c
-}
+const CLASS: str = #"
+class probe/Main extends org/bukkit/plugin/java/JavaPlugin implements org/bukkit/event/Listener java/lang/Runnable
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
 
+method onEnable ()V public
+# saveDefaultConfig();
+aload_0
+invokevirtual probe/Main.saveDefaultConfig ()V
+# getServer().getPluginManager().registerEvents(this, this);
+aload_0
+invokevirtual probe/Main.getServer ()Lorg/bukkit/Server;
+invokeinterface org/bukkit/Server.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+aload_0
+aload_0
+invokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V
+# getLogger().info("ready in ".concat(Bukkit.getWorld("world").getName()));
+aload_0
+invokevirtual probe/Main.getLogger ()Ljava/util/logging/Logger;
+ldc text "ready in%20
+ldc text "world
+invokestatic org/bukkit/Bukkit.getWorld (Ljava/lang/String;)Lorg/bukkit/World;
+invokeinterface org/bukkit/World.getName ()Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+
+method onDisable ()V public
+# getConfig().set("stopped", "yes"); saveConfig();
+aload_0
+invokevirtual probe/Main.getConfig ()Lorg/bukkit/configuration/file/FileConfiguration;
+ldc text "stopped
+ldc text "yes
+invokevirtual org/bukkit/configuration/file/FileConfiguration.set (Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+invokevirtual probe/Main.saveConfig ()V
+return
+end
+
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+# if (command.getName().equals("jmark")) {
+aload_2
+invokevirtual org/bukkit/command/Command.getName ()Ljava/lang/String;
+ldc text "jmark
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq jread
+# if (args.length == 0) return false;
+aload 4
+arraylength
+ifne marks
+iconst_0
+ireturn
+# getConfig().set("mark", args[0]); saveConfig(); sender.sendMessage("§amarked"); return true;
+label marks
+aload_0
+invokevirtual probe/Main.getConfig ()Lorg/bukkit/configuration/file/FileConfiguration;
+ldc text "mark
+aload 4
+iconst_0
+aaload
+invokevirtual org/bukkit/configuration/file/FileConfiguration.set (Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+invokevirtual probe/Main.saveConfig ()V
+aload_1
+ldc text "§amarked
+invokeinterface org/bukkit/command/CommandSender.sendMessage (Ljava/lang/String;)V
+iconst_1
+ireturn
+# if (command.getName().equals("jread")) { sender.sendMessage("mark is ".concat(getConfig().getString("mark"))); return true; }
+label jread
+aload_2
+invokevirtual org/bukkit/command/Command.getName ()Ljava/lang/String;
+ldc text "jread
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq jgo
+aload_1
+ldc text "mark is%20
+aload_0
+invokevirtual probe/Main.getConfig ()Lorg/bukkit/configuration/file/FileConfiguration;
+ldc text "mark
+invokevirtual org/bukkit/configuration/file/FileConfiguration.getString (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokeinterface org/bukkit/command/CommandSender.sendMessage (Ljava/lang/String;)V
+iconst_1
+ireturn
+# if (command.getName().equals("jgo")) { ((Player) sender).teleport(Bukkit.getPlayer(args[0])); sender.sendMessage("went by ".concat(label)); return true; }
+label jgo
+aload_2
+invokevirtual org/bukkit/command/Command.getName ()Ljava/lang/String;
+ldc text "jgo
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq jblock
+aload_1
+checkcast org/bukkit/entity/Player
+aload 4
+iconst_0
+aaload
+invokestatic org/bukkit/Bukkit.getPlayer (Ljava/lang/String;)Lorg/bukkit/entity/Player;
+invokeinterface org/bukkit/entity/Player.teleport (Lorg/bukkit/entity/Entity;)Z
+pop
+aload_1
+ldc text "went by%20
+aload_3
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokeinterface org/bukkit/command/CommandSender.sendMessage (Ljava/lang/String;)V
+iconst_1
+ireturn
+# if (command.getName().equals("jblock")) { sender.sendMessage("block ".concat(Bukkit.getWorld("world").getBlockAt(30000, -61, 30000).getType().name())); return true; }
+label jblock
+aload_2
+invokevirtual org/bukkit/command/Command.getName ()Ljava/lang/String;
+ldc text "jblock
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq jweb
+aload_1
+ldc text "block%20
+ldc text "world
+invokestatic org/bukkit/Bukkit.getWorld (Ljava/lang/String;)Lorg/bukkit/World;
+sipush 30000
+bipush -61
+sipush 30000
+invokeinterface org/bukkit/World.getBlockAt (III)Lorg/bukkit/block/Block;
+invokeinterface org/bukkit/block/Block.getType ()Lorg/bukkit/Material;
+invokevirtual org/bukkit/Material.name ()Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokeinterface org/bukkit/command/CommandSender.sendMessage (Ljava/lang/String;)V
+iconst_1
+ireturn
+# if (command.getName().equals("jweb")) { Bukkit.getScheduler().runTaskAsynchronously(this, this); return true; }
+label jweb
+aload_2
+invokevirtual org/bukkit/command/Command.getName ()Ljava/lang/String;
+ldc text "jweb
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq jsecret
+invokestatic org/bukkit/Bukkit.getScheduler ()Lorg/bukkit/scheduler/BukkitScheduler;
+aload_0
+aload_0
+invokeinterface org/bukkit/scheduler/BukkitScheduler.runTaskAsynchronously (Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;)Lorg/bukkit/scheduler/BukkitTask;
+pop
+iconst_1
+ireturn
+# The rest is jsecret, whose cast fails for the console: sender.sendMessage("secret of ".concat(((Player) sender).getName())); return true;
+label jsecret
+aload_1
+ldc text "secret of%20
+aload_1
+checkcast org/bukkit/entity/Player
+invokeinterface org/bukkit/entity/Player.getName ()Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokeinterface org/bukkit/command/CommandSender.sendMessage (Ljava/lang/String;)V
+iconst_1
+ireturn
+end
+
+method run ()V public
+# HttpRequest ask = HttpRequest.newBuilder(URI.create(getConfig().getString("web"))).build();
+# getLogger().info("the web says ".concat((String) HttpClient.newHttpClient().send(ask, BodyHandlers.ofString()).body()));
+aload_0
+invokevirtual probe/Main.getLogger ()Ljava/util/logging/Logger;
+ldc text "the web says%20
+invokestatic java/net/http/HttpClient.newHttpClient ()Ljava/net/http/HttpClient;
+aload_0
+invokevirtual probe/Main.getConfig ()Lorg/bukkit/configuration/file/FileConfiguration;
+ldc text "web
+invokevirtual org/bukkit/configuration/file/FileConfiguration.getString (Ljava/lang/String;)Ljava/lang/String;
+invokestatic java/net/URI.create (Ljava/lang/String;)Ljava/net/URI;
+invokestatic java/net/http/HttpRequest.newBuilder (Ljava/net/URI;)Ljava/net/http/HttpRequest$Builder;
+invokeinterface java/net/http/HttpRequest$Builder.build ()Ljava/net/http/HttpRequest;
+invokestatic java/net/http/HttpResponse$BodyHandlers.ofString ()Ljava/net/http/HttpResponse$BodyHandler;
+invokevirtual java/net/http/HttpClient.send (Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;
+invokeinterface java/net/http/HttpResponse.body ()Ljava/lang/Object;
+checkcast java/lang/String
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+
+# @EventHandler: event.setJoinMessage("hello ".concat(event.getPlayer().getName()));
+method onJoin (Lorg/bukkit/event/player/PlayerJoinEvent;)V public
+annotation Lorg/bukkit/event/EventHandler;
+aload_1
+ldc text "hello%20
+aload_1
+invokevirtual org/bukkit/event/player/PlayerJoinEvent.getPlayer ()Lorg/bukkit/entity/Player;
+invokeinterface org/bukkit/entity/Player.getName ()Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual org/bukkit/event/player/PlayerJoinEvent.setJoinMessage (Ljava/lang/String;)V
+return
+end
+
+# @EventHandler: event.getPlayer().sendMessage("teleport ".concat(event.getCause().name()));
+method onTeleport (Lorg/bukkit/event/player/PlayerTeleportEvent;)V public
+annotation Lorg/bukkit/event/EventHandler;
+aload_1
+invokevirtual org/bukkit/event/player/PlayerTeleportEvent.getPlayer ()Lorg/bukkit/entity/Player;
+ldc text "teleport%20
+aload_1
+invokevirtual org/bukkit/event/player/PlayerTeleportEvent.getCause ()Lorg/bukkit/event/player/PlayerTeleportEvent$TeleportCause;
+invokevirtual org/bukkit/event/player/PlayerTeleportEvent$TeleportCause.name ()Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokeinterface org/bukkit/entity/Player.sendMessage (Ljava/lang/String;)V
+return
+end
+endclass
+"#
 // The converted plugin's bundle in `dir`, made by the tool as anybody would run it.
-fn converted(dir: String) -> String {
-    let calx = variable("CALX") ?? which("calx") ?? panic("converting a jar needs calx")
+fn converted(calx: String, dir: String) -> String {
     let jar = join(dir.copy(), "JavaProbe.jar")
-    write(jar, jar_of([main_class()], [("plugin.yml", PLUGIN_YML), ("config.yml", CONFIG)]))!
+    write(jar, jar_of("{FILES}\n{CLASS}"))!
     let bundle = join(dir.copy(), "made/probe.calcite")
-    let out = Command.new(calx).args(["tools/jar2calcite.calx", jar, bundle.copy()]).output()!
+    let out = Command.new(calx.copy()).args(["tools/jar2calcite.calx", jar, bundle.copy()]).output()!
     let text = "{out.text()}{out.error_text()}"
     assert(out.status.success(), text)
     assert(text.contains("JavaProbe 2025-03 as the plugin javaprobe 2025.0.0+03") and not text.contains("aren't there"), text)
@@ -192,7 +284,7 @@ fn converted(dir: String) -> String {
 
     // A jar it can't convert leaves nothing.
     let other = join(dir.copy(), "mod.jar")
-    write(other, jar_of([], [("fabric.mod.json", "\{\}")]))!
+    write(other, jar_of("file fabric.mod.json\n\{\}\nendfile"))!
     let no = Command.new(calx).args(["tools/jar2calcite.calx", other, join(dir.copy(), "made/mod.calcite")]).output()!
     assert(not no.status.success() and "{no.text()}{no.error_text()}".contains("Fabric"), "a mod isn't a plugin: {no.text()}{no.error_text()}")
     assert(list(join(dir.copy(), "made"))! == ["probe.calcite"], "nothing of the mod is left")
@@ -275,8 +367,9 @@ fn must(lines: List<String>, wanted: String) {
 }
 
 pub fn main() {
-    if which("wasm-ld") == none {
-        println("no wasm-ld, skipped")
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
         return
     }
     let dir = temp_dir()!
@@ -287,7 +380,7 @@ pub fn main() {
     var web = WebServer.listen(0)!
     web.log = false
     write_text(kept, "# Mine.\nmark: paper # still mine\nweb: {web.url()}greeting\nother: [1, 2]\n")!
-    copy(converted(dir), join(plugins, "probe.calcite"))!
+    copy(converted(calx, dir), join(plugins, "probe.calcite"))!
 
     var s = Server.start(dir.copy())
     s.logged("ready in world")

@@ -1,22 +1,30 @@
 module jrt.data
 
 import java.regex.{Matcher, Pattern}
-import jrt.base.{Ref}
+import jrt.base.{Ref, taken}
 import jrt.chat.{Node}
+import jrt.memory.{end_of, end_of_text, make_zeros}
 import jrt.table.{Table}
 
 // What an object holds besides its fields. A payload with a type of its own has it in a module that
 // doesn't import `jrt.vm`, and adds the references it holds in `refs`.
+//
+// Every object has room for the largest of these, so none may be over 20 bytes as WebAssembly, where
+// a `List` is 12. A larger one goes in a `Box`.
 
 /// Text with its length as Java counts it, in UTF-16 units. The two lengths are the same exactly
 /// when it's all ASCII, and then `charAt` is one byte.
 pub struct Str {
     pub text: String
     pub units: i32
-    /// Every unit, for text with half a surrogate pair on its own, which `text` can't hold and has a
-    /// `?` for. Otherwise empty. A plugin that goes over a text by `charAt` and puts it together
-    /// again makes one for a moment at each emoji.
-    pub exact: List<u16> = []
+    pub exact: Halves = Halves()
+}
+
+/// Every unit, for text with half a surrogate pair on its own, which `Str.text` can't hold and has a
+/// `?` for. Otherwise empty. A plugin that goes over a text by `charAt` and puts it together again
+/// makes one for a moment at each emoji.
+pub struct Halves {
+    units: Box<List<u16>>? = none
 }
 
 /// A list's elements, with the count of times it grew or shrank for `ConcurrentModificationException`.
@@ -41,10 +49,28 @@ pub enum Data {
     Items(Items)
     Table(Table)
     /// A `java.util.regex.Pattern`, and a `Matcher`, which is `none` only while it searches.
-    Regex(Pattern)
-    Search(Matcher?)
+    Regex(Box<Pattern>)
+    Search(Box<Matcher>?)
     /// A component, or a style, an event or a builder of one.
-    Chat(Node)
+    Chat(Box<Node>)
+}
+
+impl Halves {
+    pub fn new(units: own List<u16>) -> Halves {
+        return Halves { units: if units.is_empty() { none } else { some(Box(units)) } }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.units == none
+    }
+
+    pub fn all(self) -> List<u16> {
+        return if let units = self.units { units.value.copy() } else { [] }
+    }
+
+    pub fn at(self, i: usize) -> u16 {
+        return if let units = self.units { units.value[i] } else { 0 }
+    }
 }
 
 impl Str {
@@ -53,18 +79,132 @@ impl Str {
         return Str { text: text, units: units }
     }
 
+    /// `String.hashCode()`.
+    pub fn hash(self) -> i32 {
+        if self.exact.is_empty() {
+            return self.text.java_hash()
+        }
+        var h = 0
+        for c in self.exact.all() {
+            h = h * 31 + i32(c)
+        }
+        return h
+    }
+
+    /// `String.equals`, with another's text.
+    pub fn is_like(self, other: Str) -> bool {
+        return self.text == other.text and self.exact == other.exact
+    }
+
     pub fn is_ascii(self) -> bool {
         return usize.wrap(self.units) == self.text.len() and self.exact.is_empty()
     }
 }
 
+// How many references `Data.refs` gives at once.
+const AT_ONCE: usize = 1024
+
+fn part_of(xs: List<Ref>, at: usize, out: mut List<Ref>) -> usize {
+    if xs.len() - at <= AT_ONCE {
+        if at == 0 {
+            out.extend(xs)
+        } else {
+            out.extend(xs[at..])
+        }
+        return 0
+    }
+    out.extend(xs[at..at + AT_ONCE])
+    return at + AT_ONCE
+}
+
 impl Data {
-    pub fn refs(self, out: mut List<Ref>) {
-        match self {
-            Refs(xs) => out.extend(xs),
-            Items(xs) => out.extend(xs.list),
-            Table(t) => t.refs(mut out),
-            Nothing | Text(_) | Bytes(_) | Shorts(_) | Chars(_) | Ints(_) | Longs(_) | Floats(_) | Doubles(_) | Regex(_) | Search(_) | Chat(_) => {},
+    /// Adds the references it holds from the place `at` on to `out`, and gives where to go on, or 0
+    /// after the last. It's only so many at once: a large list would take as much memory again.
+    pub fn refs(self, at: usize, out: mut List<Ref>) -> usize {
+        return match self {
+            Refs(xs) => part_of(xs, at, mut out),
+            Items(xs) => part_of(xs.list, at, mut out),
+            Table(t) => t.refs(at, mut out),
+            Nothing | Text(_) | Bytes(_) | Shorts(_) | Chars(_) | Ints(_) | Longs(_) | Floats(_) | Doubles(_) | Regex(_) | Search(_) | Chat(_) => 0,
+        }
+    }
+
+    /// Whether it's an array of the same kind as `like`, with room for `n` and not for more than twice
+    /// as many.
+    pub fn has_room(self, like: Data, n: usize) -> bool {
+        let (kind, room) = self.kind()
+        return kind == like.kind().0 and n <= room and room / 2 <= n
+    }
+
+    // A number for each kind of array, 0 for anything else, and how many it has room for.
+    fn kind(self) -> (i32, usize) {
+        return match self {
+            Bytes(xs) => (1, xs.capacity()),
+            Shorts(xs) => (2, xs.capacity()),
+            Chars(xs) => (3, xs.capacity()),
+            Ints(xs) => (4, xs.capacity()),
+            Longs(xs) => (5, xs.capacity()),
+            Floats(xs) => (6, xs.capacity()),
+            Doubles(xs) => (7, xs.capacity()),
+            Refs(xs) => (8, xs.capacity()),
+            _ => (0, 0),
+        }
+    }
+
+    /// Makes an array `n` zeros, which it has room for.
+    pub fn clear_to(mut self, n: usize) {
+        match mut self {
+            Bytes(xs) => make_zeros(mut xs, n, 1),
+            Shorts(xs) => make_zeros(mut xs, n, 2),
+            Chars(xs) => make_zeros(mut xs, n, 2),
+            Ints(xs) => make_zeros(mut xs, n, 4),
+            Longs(xs) => make_zeros(mut xs, n, 8),
+            Floats(xs) => make_zeros(mut xs, n, 4),
+            Doubles(xs) => make_zeros(mut xs, n, 8),
+            Refs(xs) => make_zeros(mut xs, n, 4),
+            _ => {},
+        }
+    }
+
+    pub fn is_array(self) -> bool {
+        return self.kind().0 != 0
+    }
+
+    /// Where a large payload ends, as WebAssembly, or 0.
+    pub fn end(self) -> usize {
+        return match self {
+            Bytes(xs) => end_of(xs, xs.capacity()),
+            Shorts(xs) => end_of(xs, xs.capacity() * 2),
+            Chars(xs) => end_of(xs, xs.capacity() * 2),
+            Ints(xs) => end_of(xs, xs.capacity() * 4),
+            Longs(xs) => end_of(xs, xs.capacity() * 8),
+            Floats(xs) => end_of(xs, xs.capacity() * 4),
+            Doubles(xs) => end_of(xs, xs.capacity() * 8),
+            Refs(xs) => end_of(xs, xs.capacity() * 4),
+            Items(xs) => end_of(xs.list, xs.list.capacity() * 4),
+            Text(s) => end_of_text(s.text),
+            _ => 0,
+        }
+    }
+
+    /// About how much memory it takes apart from its place in the object, for the garbage collector.
+    /// What's in a pattern or a component isn't counted out: few are large.
+    pub fn bytes(self) -> usize {
+        return match self {
+            Nothing => 0,
+            Text(s) => taken(s.text.len()) + (if s.exact.is_empty() { 0 } else { 16 + taken(usize.wrap(s.units) * 2) }),
+            Bytes(xs) => taken(xs.capacity()),
+            Shorts(xs) => taken(xs.capacity() * 2),
+            Chars(xs) => taken(xs.capacity() * 2),
+            Ints(xs) => taken(xs.capacity() * 4),
+            Longs(xs) => taken(xs.capacity() * 8),
+            Floats(xs) => taken(xs.capacity() * 4),
+            Doubles(xs) => taken(xs.capacity() * 8),
+            Refs(xs) => taken(xs.capacity() * 4),
+            Items(xs) => taken(xs.list.capacity() * 4),
+            Table(t) => t.bytes(),
+            Regex(_) | Search(_) => 2048,
+            Chat(_) => 512,
         }
     }
 }

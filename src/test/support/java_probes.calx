@@ -1,0 +1,326 @@
+/// Small Java plugins from text, converted and run on the converter's stand-in for a server, each line
+/// they print checked against what Java prints (CAL-2839). A plugin is as many probes as it needs, so
+/// a hundred of them take one build:
+///
+///     plugin sums
+///     class probe/Other ... endclass         its other classes, as `test.support.java_class` reads them
+///     main                                   more fields and methods of its main class
+///     method twice (I)I static ... end
+///     endmain
+///     probe adding
+///     iconst_1
+///     iconst_2
+///     iadd
+///     show I
+///     want 3
+///
+/// A probe is a static method of `probe/Main`, the plugin's main class. In it `say` prints the string
+/// on the stack and `show TYPE` any value, and what it throws is printed too. `want` lines, after the
+/// code, are all it prints, in order. `listens` before the probes has the main class implement more
+/// interfaces, and `missing TEXT` is something the converter has to list as missing. With `wasm` it runs
+/// as WebAssembly too, which takes a few seconds more, so it's for plugins with many probes.
+///
+/// `waits WHY` after a probe's or a plugin's name marks one that's known to fail until something is
+/// fixed. The test then fails once it's right, so the mark goes with the fix.
+module test.support.java_probes
+
+import std.fs.{read, write, write_text}
+import std.path.{join}
+import std.process.{Command, Output, output_all}
+import test.support.java_class.{jar_of}
+import test.support.wasm_program.{HOOKS, Runner}
+
+pub struct Probe {
+    name: String
+    waits: String
+    code: List<String> = []
+    wants: List<String> = []
+}
+
+pub struct Plugin {
+    name: String
+    waits: String
+    classes: List<String> = []
+    main: List<String> = []
+    interfaces: String = ""
+    probes: List<Probe> = []
+    missing: List<String> = []
+    wasm: bool = false
+}
+
+/// The main program of a converted plugin: it makes the plugin, enables it and prints what it logged.
+const DRIVER: str = #"
+import code.{make_plugin, start}
+import jrt.plugins.{enable, load}
+
+fn main() {
+    var vm = start()
+    match make_plugin(mut vm) {
+        ok(plugin) => {
+            load(mut vm, plugin)
+            _ = enable(mut vm, plugin)
+        },
+        err(e) => println("log ERROR the main class can't be made: {e}"),
+    }
+    for line in vm.host.done {
+        println(line)
+    }
+}
+"#
+
+const LOG: str = "log INFO [Probe] "
+
+// `probe NAME waits WHY`, without its first word.
+fn title(line: String) -> (String, String) {
+    let rest = line[(line.find(" ") ?? panic("{line} has no name"))..].trim().copy()
+    let (name, why) = rest.split_once(" waits ") ?? (rest.copy(), String())
+    return (name.trim().copy(), why.trim().copy())
+}
+
+/// The plugins a text describes.
+pub fn read_plugins(text: String) -> List<Plugin> {
+    var out: List<Plugin> = []
+    // What the lines belong to until the word that ends it.
+    var inside = String()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() or line.starts_with("#") {
+            continue
+        }
+        let word = line[..line.find(" ") ?? line.len()]
+        if word == "plugin" {
+            let (name, waits) = title(line)
+            out.push(Plugin { name: name, waits: waits })
+            inside = String()
+            continue
+        }
+        assert(not out.is_empty(), "a line before the first plugin: {line}")
+        let p = out.len() - 1
+        if inside == "class" {
+            out[p].classes.push(line.copy())
+            if word == "endclass" {
+                inside = String()
+            }
+        } else if inside == "main" {
+            if word == "endmain" {
+                inside = String()
+            } else {
+                out[p].main.push(line.copy())
+            }
+        } else if word == "class" {
+            out[p].classes.push(line.copy())
+            inside = "class"
+        } else if word == "main" {
+            inside = "main"
+        } else if word == "wasm" {
+            out[p].wasm = true
+        } else if word == "listens" {
+            out[p].interfaces = line[7..].copy()
+        } else if word == "missing" {
+            out[p].missing.push(line[8..].copy())
+        } else if word == "probe" {
+            let (name, waits) = title(line)
+            out[p].probes.push(Probe { name: name, waits: waits })
+        } else {
+            assert(not out[p].probes.is_empty(), "a line outside a probe: {line}")
+            let last = out[p].probes.len() - 1
+            if word == "want" {
+                out[p].probes[last].wants.push(if line.len() > 5 { line[5..].copy() } else { String() })
+            } else {
+                out[p].probes[last].code.push(line.copy())
+            }
+        }
+    }
+    return out
+}
+
+// `thrown NAME` is any exception of that class, whatever it says. Java's own null pointers say what
+// was null, in words the library doesn't have.
+fn fits(line: String, want: String) -> bool {
+    if not want.starts_with("thrown ") {
+        return line == want
+    }
+    let class = line[..line.find(":") ?? line.len()]
+    return class.ends_with(".{want[7..]}")
+}
+
+impl Plugin {
+    fn text(self) -> String {
+        var t = String("file plugin.yml\nname: Probe\nversion: 1.0\nmain: probe.Main\napi-version: '1.21'\nendfile\n")
+        t.push_str("{self.classes.join("\n")}\nclass probe/Main extends org/bukkit/plugin/java/JavaPlugin")
+        if not self.interfaces.is_empty() {
+            t.push_str(" implements {self.interfaces}")
+        }
+        t.push_str("\nfield me Lprobe/Main; public static\n{self.main.join("\n")}\n")
+        t.push_str("method <init> ()V public\naload_0\ninvokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V\naload_0\nputstatic probe/Main.me Lprobe/Main;\nreturn\nend\n")
+        t.push_str("method say (Ljava/lang/String;)V public static\ngetstatic probe/Main.me Lprobe/Main;\ninvokevirtual probe/Main.getLogger ()Ljava/util/logging/Logger;\naload_0\ninvokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V\nreturn\nend\n")
+        t.push_str("method onEnable ()V public\n")
+        for p in self.probes {
+            t.push_str("invokestatic probe/Main.{p.name} ()V\n")
+        }
+        t.push_str("return\nend\n")
+        for p in self.probes {
+            t.push_str("method {p.name} ()V public static\nldc_w text \"== {p.name}\ninvokestatic probe/Main.say (Ljava/lang/String;)V\nlabel __from\n")
+            for line in p.code {
+                if line == "say" {
+                    t.push_str("invokestatic probe/Main.say (Ljava/lang/String;)V\n")
+                } else if line.starts_with("show ") {
+                    t.push_str("invokestatic java/lang/String.valueOf ({line[5..]})Ljava/lang/String;\ninvokestatic probe/Main.say (Ljava/lang/String;)V\n")
+                } else {
+                    t.push_str("{line}\n")
+                }
+            }
+            t.push_str("label __to\nreturn\nlabel __thrown\ninvokestatic java/lang/String.valueOf (Ljava/lang/Object;)Ljava/lang/String;\ninvokestatic probe/Main.say (Ljava/lang/String;)V\nreturn\ncatch __from __to __thrown any\nend\n")
+        }
+        t.push_str("endclass\n")
+        return t
+    }
+
+    // What each probe printed that it shouldn't have, or an empty text for one that's right.
+    fn compare(self, output: String) -> List<String> {
+        var got = Map<String, List<String>>()
+        var now = String()
+        var other: List<String> = []
+        for line in output.lines() {
+            if line.starts_with("{LOG}== ") {
+                now = line[LOG.len() + 3..].copy()
+                got.insert(now.copy(), [])
+            } else if line.starts_with(LOG) and not now.is_empty() {
+                got[now].push(line[LOG.len()..].copy())
+            } else if not line.starts_with(LOG) {
+                other.push(line.copy())
+            }
+        }
+        var out: List<String> = []
+        for p in self.probes {
+            if let lines = got.find(p.name) {
+                var right = lines.len() == p.wants.len()
+                for (i, line) in lines.enumerate() {
+                    right = right and fits(line, p.wants[i])
+                }
+                out.push(if right { String() } else { "printed {lines}, and Java prints {p.wants}" })
+            } else {
+                out.push("never ran. The program said: {other.join("\n")}")
+            }
+        }
+        return out
+    }
+}
+
+/// What came of the plugins: what's wrong, and what waits for a fix.
+pub struct Report {
+    pub wrong: List<String> = []
+    pub waiting: List<String> = []
+}
+
+impl Report {
+    fn note(mut self, what: String, waits: String, problem: String) {
+        if waits.is_empty() {
+            if not problem.is_empty() {
+                self.wrong.push("{what}: {problem}")
+            }
+        } else if problem.is_empty() {
+            self.wrong.push("{what} is right now: take `waits {waits}` off it")
+        } else {
+            self.waiting.push("{what} waits for {waits}: {if problem.len() > 300 { "{problem[..300]}..." } else { problem.copy() }}")
+        }
+    }
+
+    // A plugin's probes, from what the program printed, or `problem` if it never got that far.
+    fn judge(mut self, p: Plugin, how: str, output: String, problem: String) {
+        if not p.waits.is_empty() {
+            var all: List<String> = []
+            if not problem.is_empty() {
+                all.push(problem.copy())
+            } else {
+                all = p.compare(output).filter(|x| not x.is_empty())
+            }
+            self.note("{p.name}{how}", p.waits, all.join("; "))
+            return
+        }
+        if not problem.is_empty() {
+            self.wrong.push("{p.name}{how}: {problem}")
+            return
+        }
+        for (i, found) in p.compare(output).enumerate() {
+            self.note("{p.name}.{p.probes[i].name}{how}", p.probes[i].waits, found)
+        }
+    }
+}
+
+fn said(out: Output) -> String {
+    return "{out.text()}{out.error_text()}".trim()
+}
+
+/// Builds the converter in `dir`, as anybody runs it, and gives its path.
+pub fn build_converter(calx: String, dir: String) -> String {
+    let converter = join(dir.copy(), "jar2calcite")
+    let built = Command.new(calx.copy()).args(["build", "tools/jar2calcite.calx", "-o", converter.copy()]).output()!
+    assert(built.status.success(), "the converter doesn't build:\n{said(built)}")
+    return converter
+}
+
+/// Converts each plugin and runs it natively, and those that ask for it as WebAssembly if there's a
+/// linker for that, `with_wasm`.
+pub fn run_plugins(calx: String, converter: String, dir: String, plugins: List<Plugin>, with_wasm: bool) -> Report {
+    var report = Report {}
+    var conversions: List<Command> = []
+    for p in plugins {
+        let jar = join(dir.copy(), "{p.name}.jar")
+        write(jar, jar_of(p.text()))!
+        conversions.push(Command.new(converter.copy()).args(["--calx", jar, join(dir.copy(), p.name)]))
+    }
+    // Each build's plugin, and whether it's the WebAssembly one.
+    var ready: List<(usize, bool)> = []
+    var builds: List<Command> = []
+    for (i, out) in output_all(conversions, 4)!.enumerate() {
+        let p = plugins[i].copy()
+        let text = said(out)
+
+        if not out.status.success() {
+            report.judge(p, "", "", "it isn't converted: {text}")
+            continue
+        }
+        let unlisted = p.missing.filter(|m| not text.contains(m))
+        if not unlisted.is_empty() {
+            report.judge(p, "", "", "{unlisted.join(", ")} isn't listed as missing: {text}")
+            continue
+        }
+        let out_dir = join(dir.copy(), p.name)
+        write_text(join(out_dir.copy(), "drive.calx"), DRIVER)!
+        write_text(join(out_dir.copy(), "drive_wasm.calx"), "{DRIVER}{HOOKS}")!
+        ready.push((i, false))
+        builds.push(Command.new(calx.copy()).args(["build", "drive.calx", "-o", "drive"]).dir(out_dir.copy()))
+        if with_wasm and p.wasm {
+            ready.push((i, true))
+            builds.push(Command.new(calx.copy()).args(["build", "--target", "wasm32", "drive_wasm.calx", "-o", "drive.wasm"]).dir(out_dir))
+        }
+    }
+    var runs: List<Command> = []
+    var built: List<usize> = []
+    var modules: List<(usize, List<u8>)> = []
+    for (n, out) in output_all(builds, 2)!.enumerate() {
+        let (i, as_wasm) = ready[n]
+        if not out.status.success() {
+            report.judge(plugins[i], if as_wasm { " as WebAssembly" } else { "" }, "", "its program doesn't build: {said(out)}")
+        } else if as_wasm {
+            modules.push((i, read(join(join(dir.copy(), plugins[i].name), "drive.wasm"))!))
+        } else {
+            built.push(i)
+            runs.push(Command.new(join(join(dir.copy(), plugins[i].name), "drive")).timeout(120000))
+        }
+    }
+    for (n, out) in output_all(runs, 4)!.enumerate() {
+        let p = plugins[built[n]].copy()
+        report.judge(p, "", said(out), if out.status.success() { String() } else { "its program {out.status}: {said(out)}" })
+    }
+    if not modules.is_empty() {
+        let runner = Runner.open()
+        for (i, bytes) in modules {
+            let ran = runner.run(bytes, ["main"])
+            report.judge(plugins[i], " as WebAssembly", ran[0].text, if ran[0].ok { String() } else { "its program stopped: {ran[0].text}" })
+        }
+        runner.close()
+    }
+    return report
+}

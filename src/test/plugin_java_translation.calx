@@ -1,0 +1,865 @@
+/// What `tools/jar2calcite.calx` once got wrong about Java, and what javac writes most, each as a
+/// small plugin that prints what Java does (CAL-2839). `test.plugin_java_instructions` has the
+/// instructions one by one, and `test.plugin_java_hostile` the jars made to do harm.
+module test.plugin_java_translation
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// Static fields that are set up by the first use of their class, whatever that use is. Each of these
+/// is a plugin of its own, as nothing else in it may use the class.
+const SET_UP: str = #"
+plugin set_up_by_a_method_reference
+class probe/Util
+field PRE Ljava/lang/String; static
+method <clinit> ()V static
+ldc text "twice%20
+putstatic probe/Util.PRE Ljava/lang/String;
+return
+end
+method twice (Ljava/lang/String;)Ljava/lang/String; public static
+getstatic probe/Util.PRE Ljava/lang/String;
+aload_0
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+probe uses
+lambda java/util/function/Function.apply () (Ljava/lang/Object;)Ljava/lang/Object; static probe/Util.twice (Ljava/lang/String;)Ljava/lang/String; (Ljava/lang/String;)Ljava/lang/String;
+ldc text "x
+invokeinterface java/util/function/Function.apply (Ljava/lang/Object;)Ljava/lang/Object;
+show Ljava/lang/Object;
+want twice x
+
+plugin set_up_by_a_constructor_reference
+class probe/Maker
+field made I static
+method <clinit> ()V static
+bipush 10
+putstatic probe/Maker.made I
+return
+end
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+getstatic probe/Maker.made I
+iconst_1
+iadd
+putstatic probe/Maker.made I
+return
+end
+endclass
+probe makes
+lambda java/util/function/Supplier.get () ()Ljava/lang/Object; new probe/Maker.<init> ()V ()Lprobe/Maker;
+invokeinterface java/util/function/Supplier.get ()Ljava/lang/Object;
+pop
+getstatic probe/Maker.made I
+show I
+want 11
+
+plugin set_up_by_an_interface_constant
+listens probe/Constants
+class probe/Constants flags public interface
+field PREFIX Ljava/lang/String; public static final
+method <clinit> ()V static
+ldc text "[Homes]
+putstatic probe/Constants.PREFIX Ljava/lang/String;
+return
+end
+endclass
+probe through_the_class_that_has_it
+getstatic probe/Main.PREFIX Ljava/lang/String;
+say
+getstatic probe/Constants.PREFIX Ljava/lang/String;
+say
+want [Homes]
+want [Homes]
+
+plugin set_up_that_throws
+class probe/Bad
+field WORD Ljava/lang/String; static
+method <clinit> ()V static
+new java/lang/IllegalStateException
+dup
+ldc text "bad start
+invokespecial java/lang/IllegalStateException.<init> (Ljava/lang/String;)V
+athrow
+end
+endclass
+probe first_use
+getstatic probe/Bad.WORD Ljava/lang/String;
+say
+want java.lang.ExceptionInInitializerError
+probe next_use
+getstatic probe/Bad.WORD Ljava/lang/String;
+say
+want java.lang.NoClassDefFoundError: Could not initialize class probe.Bad
+"#
+
+/// Names Java takes and Calx doesn't.
+const NAMES: str = #"
+plugin a_space_in_a_class_name
+class a%20b
+field n I public
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+endclass
+probe uses
+new a%20b
+dup
+invokespecial a%20b.<init> ()V
+dup
+iconst_5
+putfield a%20b.n I
+getfield a%20b.n I
+show I
+want 5
+
+plugin a_class_called_1
+class 1
+method one ()I static
+iconst_1
+ireturn
+end
+endclass
+probe uses
+invokestatic 1.one ()I
+show I
+want 1
+"#
+
+/// Things that aren't there: the rest of the plugin still runs, and they're listed.
+const NOT_THERE: str = #"
+plugin a_field_of_a_class_that_is_not_there
+missing net/other/Hook
+probe before
+ldc text "fine
+say
+want fine
+probe reaches_it
+new net/other/Hook
+dup
+invokespecial net/other/Hook.<init> ()V
+getfield net/other/Hook.level I
+show I
+want thrown NoSuchMethodError
+
+plugin a_method_of_java_plugin_that_is_not_there
+missing getLifecycleManager
+probe before
+ldc text "fine
+say
+want fine
+probe reaches_it
+getstatic probe/Main.me Lprobe/Main;
+invokevirtual probe/Main.getLifecycleManager ()Lio/papermc/paper/plugin/lifecycle/event/LifecycleEventManager;
+pop
+want thrown NoSuchMethodError
+
+plugin instructions_java_dropped
+missing which Java stopped using in version 7
+probe before
+ldc text "fine
+say
+want fine
+probe uses
+invokestatic probe/Main.old ()V
+want thrown NoSuchMethodError
+main
+method old ()V static
+jsr sub
+return
+label sub
+astore_1
+ret 1
+end
+endmain
+"#
+
+const LAMBDAS: str = #"
+plugin a_lambda_that_unboxes
+probe map_to_int
+new java/util/HashMap
+dup
+invokespecial java/util/HashMap.<init> ()V
+astore_0
+aload_0
+ldc text "a
+bipush 7
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+invokevirtual java/util/HashMap.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+aload_0
+lambda java/util/function/ToIntFunction.applyAsInt (Ljava/util/Map;) (Ljava/lang/Object;)I interface java/util/Map.get (Ljava/lang/Object;)Ljava/lang/Object; (Ljava/lang/String;)I
+ldc text "a
+invokeinterface java/util/function/ToIntFunction.applyAsInt (Ljava/lang/Object;)I
+show I
+want 7
+
+plugin a_lambda_with_a_bridge
+class probe/Maker flags public interface
+method make (Ljava/lang/Object;)Ljava/lang/Object; public abstract
+end
+endclass
+class probe/TextMaker implements probe/Maker flags public interface
+method make (Ljava/lang/String;)Ljava/lang/String; public abstract
+end
+endclass
+main
+method loud (Ljava/lang/String;)Ljava/lang/String; static
+aload_0
+ldc text "!
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endmain
+probe called_both_ways
+lambda probe/TextMaker.make () (Ljava/lang/String;)Ljava/lang/String; static probe/Main.loud (Ljava/lang/String;)Ljava/lang/String; (Ljava/lang/String;)Ljava/lang/String; bridge (Ljava/lang/Object;)Ljava/lang/Object;
+astore_0
+aload_0
+ldc text "its own
+invokeinterface probe/TextMaker.make (Ljava/lang/String;)Ljava/lang/String;
+say
+aload_0
+ldc text "above
+invokeinterface probe/Maker.make (Ljava/lang/Object;)Ljava/lang/Object;
+show Ljava/lang/Object;
+want its own!
+want above!
+"#
+
+/// Sums of constants alone, which javac works out but other compilers leave.
+const CONSTANTS: str = #"
+plugin sums_of_constants
+probe overflows
+ldc int 2147483647
+iconst_1
+iadd
+show I
+ldc int -2147483648
+ineg
+show I
+ldc int 65535
+ldc int 65537
+imul
+show I
+ldc int -2147483648
+iconst_m1
+idiv
+show I
+ldc2_w long 9223372036854775807
+lconst_1
+ladd
+show J
+ldc2_w long -9223372036854775808
+lneg
+show J
+iconst_1
+bipush 40
+ishl
+show I
+ldc_w int 300
+i2b
+show I
+want -2147483648
+want -2147483648
+want -1
+want -2147483648
+want -9223372036854775808
+want -9223372036854775808
+want 256
+want 44
+probe divides_by_nothing
+iconst_1
+iconst_0
+idiv
+show I
+want java.lang.ArithmeticException: / by zero
+"#
+
+const TYPES: str = #"
+plugin types
+wasm
+listens org/bukkit/event/Listener
+class probe/A flags public interface
+method who ()Ljava/lang/String; public
+ldc text "A
+areturn
+end
+endclass
+class probe/B implements probe/A flags public interface
+method who ()Ljava/lang/String; public
+ldc text "B
+areturn
+end
+endclass
+class probe/C implements probe/A probe/B
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+endclass
+class probe/D implements probe/A probe/B
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method who ()Ljava/lang/String; public
+aload_0
+invokespecial probe/B.who ()Ljava/lang/String; interface
+ldc text " from D
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+class probe/Point extends java/lang/Record flags final
+field x I private final
+field name Ljava/lang/String; private final
+method <init> (ILjava/lang/String;)V public
+aload_0
+invokespecial java/lang/Record.<init> ()V
+aload_0
+iload_1
+putfield probe/Point.x I
+aload_0
+aload_2
+putfield probe/Point.name Ljava/lang/String;
+return
+end
+method toString ()Ljava/lang/String; public final
+aload_0
+record toString probe/Point x:I name:Ljava/lang/String;
+areturn
+end
+method hashCode ()I public final
+aload_0
+record hashCode probe/Point x:I name:Ljava/lang/String;
+ireturn
+end
+method equals (Ljava/lang/Object;)Z public final
+aload_0
+aload_1
+record equals probe/Point x:I name:Ljava/lang/String;
+ireturn
+end
+endclass
+class probe/Quiet extends java/lang/Enum flags final enum
+field ONE Lprobe/Quiet; public static final enum
+field TWO Lprobe/Quiet; public static final enum
+field $VALUES [Lprobe/Quiet; private static final synthetic
+method <init> (Ljava/lang/String;I)V private
+aload_0
+aload_1
+iload_2
+invokespecial java/lang/Enum.<init> (Ljava/lang/String;I)V
+return
+end
+method values ()[Lprobe/Quiet; public static
+getstatic probe/Quiet.$VALUES [Lprobe/Quiet;
+invokevirtual [Lprobe/Quiet;.clone ()Ljava/lang/Object;
+checkcast [Lprobe/Quiet;
+areturn
+end
+method <clinit> ()V static
+new probe/Quiet
+dup
+ldc text "ONE
+iconst_0
+invokespecial probe/Quiet.<init> (Ljava/lang/String;I)V
+putstatic probe/Quiet.ONE Lprobe/Quiet;
+new probe/Quiet
+dup
+ldc text "TWO
+iconst_1
+invokespecial probe/Quiet.<init> (Ljava/lang/String;I)V
+putstatic probe/Quiet.TWO Lprobe/Quiet;
+iconst_2
+anewarray probe/Quiet
+dup
+iconst_0
+getstatic probe/Quiet.ONE Lprobe/Quiet;
+aastore
+dup
+iconst_1
+getstatic probe/Quiet.TWO Lprobe/Quiet;
+aastore
+putstatic probe/Quiet.$VALUES [Lprobe/Quiet;
+return
+end
+endclass
+class probe/Ping extends org/bukkit/event/Event
+field ALL Lorg/bukkit/event/HandlerList; private static final
+method <clinit> ()V static
+new org/bukkit/event/HandlerList
+dup
+invokespecial org/bukkit/event/HandlerList.<init> ()V
+putstatic probe/Ping.ALL Lorg/bukkit/event/HandlerList;
+return
+end
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/event/Event.<init> ()V
+return
+end
+method getHandlers ()Lorg/bukkit/event/HandlerList; public
+getstatic probe/Ping.ALL Lorg/bukkit/event/HandlerList;
+areturn
+end
+method getHandlerList ()Lorg/bukkit/event/HandlerList; public static
+getstatic probe/Ping.ALL Lorg/bukkit/event/HandlerList;
+areturn
+end
+endclass
+main
+method first (Lprobe/Ping;)V public
+annotation Lorg/bukkit/event/EventHandler; priority=e:Lorg/bukkit/event/EventPriority;:LOWEST
+ldc text "first
+invokestatic probe/Main.say (Ljava/lang/String;)V
+return
+end
+method second (Lprobe/Ping;)V public static
+annotation Lorg/bukkit/event/EventHandler;
+ldc text "static
+invokestatic probe/Main.say (Ljava/lang/String;)V
+return
+end
+method third (Lprobe/Ping;)Z public
+annotation Lorg/bukkit/event/EventHandler; priority=e:Lorg/bukkit/event/EventPriority;:HIGHEST ignoreCancelled=Z:1
+ldc text "gives something
+invokestatic probe/Main.say (Ljava/lang/String;)V
+iconst_1
+ireturn
+end
+endmain
+
+probe default_methods
+new probe/C
+dup
+invokespecial probe/C.<init> ()V
+invokeinterface probe/A.who ()Ljava/lang/String;
+say
+want B
+
+probe an_interfaces_own_method
+new probe/D
+dup
+invokespecial probe/D.<init> ()V
+invokeinterface probe/A.who ()Ljava/lang/String;
+say
+want B from D
+
+probe arrays_of_what_they_hold
+iconst_1
+anewarray java/lang/Integer
+instanceof [Ljava/lang/Number;
+show I
+iconst_1
+anewarray java/lang/Integer
+instanceof [Ljava/lang/String;
+show I
+iconst_1
+anewarray java/lang/String
+checkcast [Ljava/lang/CharSequence;
+arraylength
+show I
+iconst_1
+iconst_1
+multianewarray [[Ljava/lang/String; 2
+instanceof [Ljava/lang/Object;
+show I
+iconst_1
+newarray int
+instanceof [Ljava/lang/Object;
+show I
+want 1
+want 0
+want 1
+want 1
+want 0
+
+probe records
+new probe/Point
+dup
+iconst_1
+ldc text "a
+invokespecial probe/Point.<init> (ILjava/lang/String;)V
+astore_0
+aload_0
+show Ljava/lang/Object;
+aload_0
+invokevirtual java/lang/Object.hashCode ()I
+show I
+aload_0
+new probe/Point
+dup
+iconst_1
+ldc text "a
+invokespecial probe/Point.<init> (ILjava/lang/String;)V
+invokevirtual java/lang/Object.equals (Ljava/lang/Object;)Z
+show Z
+aload_0
+new probe/Point
+dup
+iconst_1
+aconst_null
+invokespecial probe/Point.<init> (ILjava/lang/String;)V
+dup
+show Ljava/lang/Object;
+invokevirtual java/lang/Object.equals (Ljava/lang/Object;)Z
+show Z
+want Point[x=1, name=a]
+want 128
+want true
+want Point[x=1, name=null]
+want false
+
+probe an_enum_nothing_has_used
+ldc class probe/Quiet
+invokevirtual java/lang/Class.getEnumConstants ()[Ljava/lang/Object;
+dup
+arraylength
+show I
+iconst_1
+aaload
+show Ljava/lang/Object;
+want 2
+want TWO
+
+probe handlers_of_every_kind
+invokestatic org/bukkit/Bukkit.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+getstatic probe/Main.me Lprobe/Main;
+getstatic probe/Main.me Lprobe/Main;
+invokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V
+invokestatic org/bukkit/Bukkit.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+new probe/Ping
+dup
+invokespecial probe/Ping.<init> ()V
+invokeinterface org/bukkit/plugin/PluginManager.callEvent (Lorg/bukkit/event/Event;)V
+want first
+want static
+want gives something
+"#
+
+/// What javac makes of everyday Java.
+const EVERYDAY: str = #"
+plugin everyday
+wasm
+class probe/Color extends java/lang/Enum flags final enum
+field RED Lprobe/Color; public static final enum
+field BLUE Lprobe/Color; public static final enum
+field $VALUES [Lprobe/Color; private static final synthetic
+method <init> (Ljava/lang/String;I)V private
+aload_0
+aload_1
+iload_2
+invokespecial java/lang/Enum.<init> (Ljava/lang/String;I)V
+return
+end
+method values ()[Lprobe/Color; public static
+getstatic probe/Color.$VALUES [Lprobe/Color;
+invokevirtual [Lprobe/Color;.clone ()Ljava/lang/Object;
+checkcast [Lprobe/Color;
+areturn
+end
+method valueOf (Ljava/lang/String;)Lprobe/Color; public static
+ldc class probe/Color
+aload_0
+invokestatic java/lang/Enum.valueOf (Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;
+checkcast probe/Color
+areturn
+end
+method <clinit> ()V static
+new probe/Color
+dup
+ldc text "RED
+iconst_0
+invokespecial probe/Color.<init> (Ljava/lang/String;I)V
+putstatic probe/Color.RED Lprobe/Color;
+new probe/Color
+dup
+ldc text "BLUE
+iconst_1
+invokespecial probe/Color.<init> (Ljava/lang/String;I)V
+putstatic probe/Color.BLUE Lprobe/Color;
+iconst_2
+anewarray probe/Color
+dup
+iconst_0
+getstatic probe/Color.RED Lprobe/Color;
+aastore
+dup
+iconst_1
+getstatic probe/Color.BLUE Lprobe/Color;
+aastore
+putstatic probe/Color.$VALUES [Lprobe/Color;
+return
+end
+endclass
+class probe/Main$1
+field $SwitchMap [I static final synthetic
+method <clinit> ()V static
+invokestatic probe/Color.values ()[Lprobe/Color;
+arraylength
+newarray int
+putstatic probe/Main$1.$SwitchMap [I
+label from
+getstatic probe/Main$1.$SwitchMap [I
+getstatic probe/Color.BLUE Lprobe/Color;
+invokevirtual probe/Color.ordinal ()I
+iconst_1
+iastore
+label to
+goto done
+label missing
+pop
+label done
+return
+catch from to missing java/lang/NoSuchFieldError
+end
+endclass
+class probe/Outer
+field word Ljava/lang/String; private
+method <init> (Ljava/lang/String;)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+aload_0
+aload_1
+putfield probe/Outer.word Ljava/lang/String;
+return
+end
+endclass
+class probe/Outer$Inner implements java/util/Comparator
+field this$0 Lprobe/Outer; final synthetic
+method <init> (Lprobe/Outer;)V public
+aload_0
+aload_1
+putfield probe/Outer$Inner.this$0 Lprobe/Outer;
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method word ()Ljava/lang/String; public
+aload_0
+getfield probe/Outer$Inner.this$0 Lprobe/Outer;
+getfield probe/Outer.word Ljava/lang/String;
+areturn
+end
+method compare (Ljava/lang/String;Ljava/lang/String;)I public
+aload_2
+aload_1
+invokevirtual java/lang/String.compareTo (Ljava/lang/String;)I
+ireturn
+end
+method compare (Ljava/lang/Object;Ljava/lang/Object;)I public bridge synthetic
+aload_0
+aload_1
+checkcast java/lang/String
+aload_2
+checkcast java/lang/String
+invokevirtual probe/Outer$Inner.compare (Ljava/lang/String;Ljava/lang/String;)I
+ireturn
+end
+endclass
+class probe/Door implements java/lang/AutoCloseable
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method close ()V public
+new java/lang/IllegalStateException
+dup
+ldc text "while closing
+invokespecial java/lang/IllegalStateException.<init> (Ljava/lang/String;)V
+athrow
+end
+endclass
+
+probe enum_switch
+getstatic probe/Main$1.$SwitchMap [I
+ldc text "BLUE
+invokestatic probe/Color.valueOf (Ljava/lang/String;)Lprobe/Color;
+invokevirtual probe/Color.ordinal ()I
+iaload
+lookupswitch other 1:blue
+label blue
+ldc text "blue
+say
+goto done
+label other
+ldc text "other
+say
+label done
+ldc text "GREEN
+invokestatic probe/Color.valueOf (Ljava/lang/String;)Lprobe/Color;
+show Ljava/lang/Object;
+want blue
+want java.lang.IllegalArgumentException: No enum constant probe.Color.GREEN
+
+# "Ea" and "FB" have the same hash.
+probe string_switch
+ldc text "Ea
+astore_0
+iconst_m1
+istore_1
+aload_0
+invokevirtual java/lang/String.hashCode ()I
+lookupswitch chosen 2236:same
+label same
+aload_0
+ldc text "FB
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq not_fb
+iconst_0
+istore_1
+goto chosen
+label not_fb
+aload_0
+ldc text "Ea
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq chosen
+iconst_1
+istore_1
+label chosen
+iload_1
+show I
+want 1
+
+probe inner_classes_and_bridges
+new probe/Outer$Inner
+dup
+new probe/Outer
+dup
+ldc text "the outer's
+invokespecial probe/Outer.<init> (Ljava/lang/String;)V
+invokespecial probe/Outer$Inner.<init> (Lprobe/Outer;)V
+astore_0
+aload_0
+invokevirtual probe/Outer$Inner.word ()Ljava/lang/String;
+say
+new java/util/ArrayList
+dup
+invokespecial java/util/ArrayList.<init> ()V
+astore_1
+aload_1
+ldc text "a
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+aload_1
+ldc text "c
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+aload_1
+ldc text "b
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+aload_1
+aload_0
+invokeinterface java/util/List.sort (Ljava/util/Comparator;)V
+aload_1
+show Ljava/lang/Object;
+want the outer's
+want [c, b, a]
+
+probe try_with_resources
+new probe/Door
+dup
+invokespecial probe/Door.<init> ()V
+astore_0
+label from
+new java/lang/RuntimeException
+dup
+ldc text "inside
+invokespecial java/lang/RuntimeException.<init> (Ljava/lang/String;)V
+athrow
+label to
+label thrown
+astore_1
+label closing
+aload_0
+invokevirtual probe/Door.close ()V
+label closed
+goto rethrow
+label also
+astore_2
+aload_1
+aload_2
+invokevirtual java/lang/Throwable.addSuppressed (Ljava/lang/Throwable;)V
+label rethrow
+aload_1
+invokevirtual java/lang/Throwable.getMessage ()Ljava/lang/String;
+say
+aload_1
+invokevirtual java/lang/Throwable.getSuppressed ()[Ljava/lang/Throwable;
+iconst_0
+aaload
+invokevirtual java/lang/Throwable.getMessage ()Ljava/lang/String;
+say
+catch from to thrown java/lang/Throwable
+catch closing closed also java/lang/Throwable
+want inside
+want while closing
+
+probe loop_over_a_list
+iconst_3
+anewarray java/lang/Integer
+dup
+iconst_0
+iconst_1
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+aastore
+dup
+iconst_1
+iconst_2
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+aastore
+dup
+iconst_2
+iconst_3
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+aastore
+invokestatic java/util/Arrays.asList ([Ljava/lang/Object;)Ljava/util/List;
+invokeinterface java/util/List.iterator ()Ljava/util/Iterator;
+astore_0
+iconst_0
+istore_1
+label next
+aload_0
+invokeinterface java/util/Iterator.hasNext ()Z
+ifeq done
+iload_1
+aload_0
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+checkcast java/lang/Integer
+invokevirtual java/lang/Integer.intValue ()I
+iadd
+istore_1
+goto next
+label done
+iload_1
+show I
+want 6
+"#
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let plugins = read_plugins([SET_UP, NAMES, NOT_THERE, LAMBDAS, CONSTANTS, TYPES, EVERYDAY].join("\n"))
+    let report = run_plugins(calx, converter, dir, plugins, has_wasm_ld())
+    for w in report.waiting {
+        println(w)
+    }
+    assert(report.wrong.is_empty(), "{report.wrong.len()} wrong:\n{report.wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

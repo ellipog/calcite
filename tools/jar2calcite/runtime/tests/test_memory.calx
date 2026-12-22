@@ -1,0 +1,330 @@
+// How much memory the machine takes, what it frees and when, and what it throws when it runs out.
+// A loop here does what the converter writes for one in a plugin's method: `began` before it, and at
+// the start of each pass `clean` with the references in its locals.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.builder.{joiner_length, joiner_to_string}
+import jrt.classes.{ARRAY_LIST, BYTE_ARRAY, HASH_MAP, OBJECT, OBJECT_ARRAY, OUT_OF_MEMORY_ERROR, STACK_OVERFLOW_ERROR}
+import jrt.lists
+import jrt.maps
+import jrt.net
+import jrt.object.{box_int, hash_of, new_table, table_get, table_put, table_remove, text_of}
+import jrt.queues
+import jrt.sets
+import jrt.trees
+import jrt.vm.{Vm}
+
+const MIB: usize = 1048576
+
+fn main() {
+    // These two have a limit, so they come before anything else has made WebAssembly's memory grow.
+    no_more_memory()
+    too_much_at_once()
+    one_call()
+    what_a_loop_keeps()
+    a_task_that_starts_again()
+    many_calls()
+    large_arrays()
+    sizes_that_differ()
+    an_hour()
+    too_deep()
+    nulls()
+    println("memory: all passed")
+}
+
+// Whether it has about as much memory as before. The cases share WebAssembly's memory, so one can
+// first go past what the others left when it's well on its way: they all fit in 64 MiB. Natively
+// it's what the machine counts, which goes up until it collects, and then down.
+fn is_level(vm: Vm, before: usize) -> bool {
+    return vm.used() <= before + 2 * MIB or vm.used() < 64 * MIB
+}
+
+fn new_list_of(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    let list = try vm.create(ARRAY_LIST)
+    lists.init(mut vm, list)
+    let one = box_int(mut vm, n)
+    _ = try lists.add(mut vm, list, one)
+    return list
+}
+
+// A list, a number and a text in each of 350,000 passes, over a million objects in one call.
+fn one_call() {
+    var vm = start()
+    let since = vm.began()
+    var last = NULL
+    var early: usize = 0
+    for i in 0..350000 {
+        if vm.is_full() {
+            vm.clean(since, [last])
+        }
+        if i == 150000 {
+            early = vm.used()
+        }
+        last = new_list_of(mut vm, i)!
+        _ = vm.join("block {i}")!
+    }
+    assert(text_of(mut vm, last)! == "[349999]", "the last list is as it was made")
+    assert(is_level(vm, early), "{early} bytes after 150,000 passes and {vm.used()} after 350,000")
+    vm.tidy()
+    assert(vm.live_count() < 10000, "and are gone after the call")
+}
+
+// What a loop holds stays, by its own locals or an older object, and so does all that's older, since
+// a method that waits may have it.
+fn what_a_loop_keeps() {
+    var vm = start()
+    let older = vm.new_text("older")
+    let box = vm.new_refs(OBJECT_ARRAY, 2)!
+    vm.keep(box)
+    vm.collect()
+    let waits = vm.new_text("a method that waits has it")
+    let since = vm.began()
+    let mine = vm.new_text("in a local")
+    let inside = new_list_of(mut vm, 7000)!
+    vm.store_r(box, 0, inside)!
+    let lost = vm.new_text("lost")
+    let there = vm.live_count()
+    vm.clean(since, [mine])
+    assert(vm.live_count() == there - 1, "one object is gone")
+    assert(vm.new_text("in its place") == lost, "and its place is free")
+    assert(vm.text(mine)! == "in a local" and vm.text(waits)! == "a method that waits has it", "the others stay")
+    assert(text_of(mut vm, inside)! == "[7000]", "with what they hold")
+    // Once it has collected, what stayed counts as older too.
+    vm.clean(since, [])
+    assert(vm.text(mine)! == "in a local", "what stayed once stays until the call ends")
+    vm.collect()
+    assert(vm.live_count() < there - 2 and vm.class_at(older) != OBJECT, "and then it goes")
+    vm.release(box)
+}
+
+fn a_task_that_starts_again() {
+    var vm = start()
+    let kept = vm.new_refs(OBJECT_ARRAY, 1)!
+    let word = vm.new_text("before")
+    vm.store_r(kept, 0, word)!
+    vm.keep(kept)
+    for i in 0..5000 {
+        _ = box_int(mut vm, i + 1000)
+    }
+    vm.collect()
+    let there = vm.live_count()
+    let was = vm.save()
+    let since = vm.began()
+    for i in 0..300000 {
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
+        let list = new_list_of(mut vm, i)!
+        vm.store_r(kept, 0, list)!
+    }
+    vm.restore(was)
+    assert(vm.live_count() == there and vm.load_r(kept, 0)! == word and vm.text(word)! == "before", "it finds what it began with")
+    let list = new_list_of(mut vm, 12345)!
+    vm.collect()
+    assert(vm.live_count() == there and vm.class_at(list) != ARRAY_LIST, "and goes on as before")
+}
+
+// 200,000 objects that stay, 1,000 a tick, among five times as many that don't.
+fn many_calls() {
+    var vm = start()
+    let all = new_table(mut vm, HASH_MAP, false)
+    vm.keep(all)
+    for tick in 0..100 {
+        for i in 0..1000 {
+            let key = box_int(mut vm, tick * 1000 + i)
+            let value = vm.new_text("value {tick * 1000 + i}")
+            _ = table_put(mut vm, all, key, value)!
+        }
+        for i in 0..10000 {
+            _ = vm.new_text("{i}")
+        }
+        vm.tidy()
+    }
+    vm.collect()
+    assert(vm.live_count() >= 199000, "{vm.live_count()} objects are there")
+    for i in 0..1000 {
+        let key = box_int(mut vm, i * 100)
+        let value = table_get(mut vm, all, key)!
+        assert(vm.text(value)! == "value {i * 100}", "each is as it was")
+    }
+    assert(vm.last_id() < 450000, "in {vm.last_id()} places, of 1,200,000 made")
+}
+
+fn large_arrays() {
+    var vm = start()
+    let since = vm.began()
+    var early: usize = 0
+    for tick in 0..2000 {
+        let xs = vm.new_bytes(BYTE_ARRAY, 262144)!
+        vm.store_b(xs, 262143, tick)!
+        vm.tidy()
+        if tick == 200 {
+            early = vm.used()
+        }
+    }
+    assert(is_level(vm, early), "an array of 256 KiB a tick: {early} bytes after 200, {vm.used()} after 2,000")
+    for i in 0..2000 {
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
+        let xs = vm.new_bytes(BYTE_ARRAY, 262144)!
+        assert(vm.load_b(xs, 262143)! == 0, "each starts empty")
+        vm.store_b(xs, 262143, 1)!
+        if i == 200 {
+            early = vm.used()
+        }
+    }
+    assert(is_level(vm, early), "and in one call: {early} bytes after 200, {vm.used()} after 2,000")
+}
+
+// The allocator splits a large block for a smaller one, and doesn't join them again (CLX-825), so an
+// array takes over the block of one that's gone.
+fn sizes_that_differ() {
+    var vm = start()
+    var r: u32 = 12345
+    var early: usize = 0
+    for tick in 0..20000 {
+        r = r * 1103515245 + 12345
+        _ = vm.new_bytes(BYTE_ARRAY, i32.wrap(r >> 14) % 240000 + 36000)!
+        vm.tidy()
+        if tick == 4000 {
+            early = vm.used()
+        }
+    }
+    assert(is_level(vm, early), "{early} bytes after 4,000 arrays and {vm.used()} after 20,000")
+}
+
+// 100,000 ticks of a small plugin's work, over an hour of a server's.
+fn an_hour() {
+    var vm = start()
+    let scores = new_table(mut vm, HASH_MAP, false)
+    vm.keep(scores)
+    var early: usize = 0
+    for tick in 0..100000 {
+        let name = vm.new_text("player{tick % 50}")
+        let score = box_int(mut vm, tick)
+        _ = table_put(mut vm, scores, name, score)!
+        let list = new_list_of(mut vm, tick)!
+        _ = lists.add(mut vm, list, name)!
+        if tick % 7 == 0 {
+            _ = table_remove(mut vm, scores, name)!
+        }
+        vm.tidy()
+        if tick == 20000 {
+            early = vm.used()
+        }
+    }
+    vm.collect()
+    assert(vm.live_count() < 2000 and is_level(vm, early), "{early} bytes after 20,000 ticks and {vm.used()} after 100,000")
+}
+
+fn thrown_by(vm: mut Vm, e: Thrown) -> i32 {
+    let o = vm.caught(e)
+    return vm.class_at(o)
+}
+
+// A plugin that keeps everything gets an error it can catch, and goes on once it has let go.
+fn no_more_memory() {
+    var vm = start()
+    vm.memory_limit = 24 * MIB
+    for _ in 0..3 {
+        let all = vm.new_list([])
+        vm.keep(all)
+        var made = 0
+        var why: Thrown? = none
+        while why == none and made < 3000000 {
+            match vm.create(OBJECT) {
+                ok(o) => {
+                    if let err(e) = lists.add(mut vm, all, o) {
+                        why = some(e)
+                    }
+                },
+                err(e) => why = some(e),
+            }
+            made += 1
+        }
+        let e = why ?? Thrown.NullPointer
+        assert(thrown_by(mut vm, e) == OUT_OF_MEMORY_ERROR and made > 200000, "it runs out after {made}")
+        assert(lists.size(mut vm, all)! >= made - 1, "with all it made")
+        vm.release(all)
+        vm.tidy()
+        assert(vm.live_count() < 10000, "and lets go of it")
+        for i in 0..20000 {
+            _ = new_list_of(mut vm, i)!
+        }
+    }
+}
+
+fn too_much_at_once() {
+    var vm = start()
+    vm.memory_limit = 32 * MIB
+    if let err(e) = vm.new_longs(BYTE_ARRAY, 2147483647) {
+        assert(e == Thrown.OutOfMemory, "an array that can't be")
+    } else {
+        panic("16 GiB in one array")
+    }
+    var text = vm.new_text("x")
+    var why: Thrown? = none
+    while why == none {
+        match vm.piece(text) {
+            ok(a) => match vm.join("{a}{a}") {
+                ok(t) => text = t,
+                err(e) => why = some(e),
+            },
+            err(e) => why = some(e),
+        }
+    }
+    assert(why == some(Thrown.OutOfMemory) and vm.text(text)!.len() >= 1048576, "a text that doubles for ever")
+    let list = vm.new_list([])
+    why = none
+    while why == none {
+        if let err(e) = lists.add_all_held(mut vm, list, list) {
+            why = some(e)
+        } else if lists.size(mut vm, list)! == 0 {
+            _ = lists.add(mut vm, list, NULL)!
+        }
+    }
+    assert(why == some(Thrown.OutOfMemory), "and a list that does")
+    _ = vm.new_text("it goes on")
+}
+
+// Java's lists don't look for one that's in itself by way of another.
+fn too_deep() {
+    var vm = start()
+    // A debug build has larger frames than the converter's own.
+    vm.stack_limit = 65536
+    let a = vm.new_list([])
+    let b = vm.new_list([a])
+    vm.keep(b)
+    _ = lists.add(mut vm, a, b)!
+    for _ in 0..200 {
+        if let err(e) = hash_of(mut vm, a) {
+            assert(thrown_by(mut vm, e) == STACK_OVERFLOW_ERROR, "it throws Java's error")
+        } else {
+            panic("a hash without end")
+        }
+        if let err(e) = text_of(mut vm, a) {
+            assert(e == Thrown.TooDeep, "and a text without end does")
+        } else {
+            panic("a text without end")
+        }
+    }
+    assert(vm.how_deep() == 0, "each time it comes all the way back")
+}
+
+fn nulls() {
+    var vm = start()
+    var bad: List<str> = []
+    if let ok(_) = joiner_to_string(mut vm, NULL) { bad.push("StringJoiner.toString") }
+    if let ok(_) = joiner_length(vm, NULL) { bad.push("StringJoiner.length") }
+    if let ok(_) = net.get_header_field(mut vm, NULL, NULL) { bad.push("URLConnection.getHeaderField") }
+    if let ok(_) = net.get_header_at(mut vm, NULL, 0) { bad.push("URLConnection.getHeaderField(int)") }
+    if let ok(_) = net.get_header_name_at(mut vm, NULL, 1) { bad.push("URLConnection.getHeaderFieldKey") }
+    if let ok(_) = net.get_header_fields(mut vm, NULL) { bad.push("URLConnection.getHeaderFields") }
+    if let ok(_) = lists.clone(mut vm, NULL) { bad.push("ArrayList.clone") }
+    if let ok(_) = maps.clone(mut vm, NULL) { bad.push("HashMap.clone") }
+    if let ok(_) = sets.clone(mut vm, NULL) { bad.push("HashSet.clone") }
+    if let ok(_) = queues.clone(mut vm, NULL) { bad.push("ArrayDeque.clone") }
+    if let ok(_) = trees.clone(mut vm, NULL) { bad.push("TreeMap.clone") }
+    assert(bad.is_empty(), "{bad} of null don't throw")
+}

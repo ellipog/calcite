@@ -1,0 +1,131 @@
+/// The Java and Bukkit library that `tools/jar2calcite.calx` gives a converted plugin (CAL-2839):
+/// every test in `tools/jar2calcite/runtime/tests`, natively and as the WebAssembly a server runs.
+/// The tool puts the library together first, which checks each `//@` line against its function.
+///
+/// The tests go in one program, built once for each of the two, and then run at the same time, each
+/// in a process or a machine of its own. The one that reads jars gets a jar made here, and runs
+/// natively only, as a WebAssembly program has no files.
+module test.plugin_java_library
+
+import std.fs.{list, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, Output, output_all, processors}
+import test.support.java_class.{jar_of}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.wasm_program.{HOOKS, Runner}
+
+/// The test that takes jars, which is a program of its own.
+const JARS: str = "test_config_jars"
+
+/// YAML files as plugins have them, for the test that takes jars.
+const JAR: str = #"
+file plugin.yml
+name: Sample
+version: 1.0
+main: sample.Main
+endfile
+file config.yml
+# How far somebody may go.
+range: 50.5
+worlds: [world, 'world_nether']
+# Messages
+messages:
+  # Shown on joining.
+  hello: "&aHi, %player%!"
+  lines:
+    - one
+    - "two: 2"
+enabled: true
+endfile
+file lang/nb.yml
+# Bokmål
+hei: 'Hei på deg'
+tall: 12
+endfile
+"#
+
+fn check(out: Output, what: String) -> String {
+    let text = "{out.text()}{out.error_text()}"
+    assert(out.status.success(), "{what}:\n{text}")
+    return text
+}
+
+fn at_once() -> usize {
+    return usize(unsafe { processors() }).max(2).min(8)
+}
+
+// Whether what a test said ends as each of them does, such as `core: all passed`.
+fn passed(text: String) -> bool {
+    let lines = text.lines()
+    return not lines.is_empty() and lines[lines.len() - 1].contains(": all passed")
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let lib = join(dir.copy(), "lib")
+    _ = check(Command.new(calx.copy()).args(["tools/jar2calcite.calx", "--runtime", lib.copy()]).output()!, "the library can't be put together")
+
+    // One program of them all, which runs the test it's told to.
+    var names: List<String> = []
+    for file in list("tools/jar2calcite/runtime/tests")! {
+        if file.ends_with(".calx") {
+            names.push(file.trim_suffix(".calx"))
+        }
+    }
+    names.sort()
+    assert(names.len() >= 16 and names.contains(JARS), "the library's tests are missing: {names}")
+    let mine = names.filter(|n| n != JARS)
+    var imports = String()
+    var arms = String()
+    var exports = String()
+    for n in mine {
+        let file = join(lib.copy(), "{n}.calx")
+        let text = (read_text(file)!)!
+        assert(text.contains("\nfn main() \{"), "{n} has no `fn main()`")
+        write_text(file, text.replace("\nfn main() \{", "\npub fn main() \{"))!
+        imports.push_str("import {n}\n")
+        arms.push_str("        \"{n}\" => {n}.main(),\n")
+        exports.push_str("@export_c(\"run_{n}\")\nfn run_{n}() \{\n    {n}.main()\n\}\n\n")
+    }
+    write_text(join(lib.copy(), "all_native.calx"), "import std.env.\{args\}\n{imports}\nfn main() \{\n    let which = args()[0].copy()\n    match which \{\n{arms}        _ => panic(\"no such test\"),\n    \}\n\}\n")!
+    write_text(join(lib.copy(), "all_wasm.calx"), "{imports}{HOOKS}\n{exports}fn main() \{\}\n")!
+    write(join(dir.copy(), "sample.jar"), jar_of(JAR))!
+
+    let with_wasm = has_wasm_ld()
+    var builds: List<Command> = [Command.new(calx.copy()).args(["build", "all_native.calx", "-o", "all_native"]).dir(lib.copy())]
+    if with_wasm {
+        builds.push(Command.new(calx.copy()).args(["build", "--target", "wasm32", "all_wasm.calx", "-o", "all.wasm"]).dir(lib.copy()))
+    }
+    for (i, out) in output_all(builds, 2)!.enumerate() {
+        _ = check(out, "the library's tests don't build {if i == 0 { "natively" } else { "for wasm32" }}")
+    }
+
+    var runs: List<Command> = [Command.new(calx).args(["{JARS}.calx", join(dir.copy(), "sample.jar")]).dir(lib.copy())]
+    for n in mine {
+        runs.push(Command.new(join(lib.copy(), "all_native")).arg(n.copy()).timeout(120000))
+    }
+    var failed: List<String> = []
+    for (i, out) in output_all(runs, at_once())!.enumerate() {
+        let name = if i == 0 { String(JARS) } else { mine[i - 1].copy() }
+        let text = "{out.text()}{out.error_text()}"
+        if not out.status.success() or not passed(text) {
+            failed.push("{name}, natively: {out.status}\n{text}")
+        }
+    }
+    if with_wasm {
+        let runner = Runner.open()
+        for (i, ran) in runner.run(read(join(lib, "all.wasm"))!, mine.map(|n| "run_{n}")).enumerate() {
+            if not ran.ok or not passed(ran.text) {
+                failed.push("{mine[i]}, as WebAssembly:\n{ran.text}")
+            }
+        }
+        runner.close()
+    }
+    assert(failed.is_empty(), "{failed.len()} of the library's tests failed\n{failed.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

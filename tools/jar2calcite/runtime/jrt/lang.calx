@@ -31,13 +31,9 @@ pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if not name.starts_with("[") and not vm.extends(class, CLONEABLE) {
         fail vm.raise(CLONE_NOT_SUPPORTED_EXCEPTION, name.replace("/", "."))
     }
-    let from = usize(this.id)
-    let data = vm.objects[from].data.copy()
-    let refs = vm.objects[from].refs.copy()
-    let prims = vm.objects[from].prims.copy()
-    let made = vm.new_with(class, data)
-    vm.objects[usize(made.id)].refs = refs
-    vm.objects[usize(made.id)].prims = prims
+    let data = vm.objects[this.page()].value[this.slot()].data.copy()
+    let made = vm.new_like(class, this)
+    vm.set_data(made, data)
     return made
 }
 
@@ -161,25 +157,25 @@ pub fn check_index(vm: mut Vm, i: i32, n: i32) -> i32 ! Thrown {
 /// The constant at `ordinal` of a library enum, made when it's first asked for and the same one
 /// after that. For an enum with a class in `classes/` that extends `java/lang/Enum`.
 pub fn library_enum(vm: mut Vm, class: i32, ordinal: i32, name: String) -> Ref {
-    let holder = usize(vm.single(ENUM).id)
+    let holder = vm.single(ENUM)
     let hash = class * 4099 + ordinal
-    if let Table(t) = vm.objects[holder].data {
+    if let Table(t) = vm.objects[holder.page()].value[holder.slot()].data {
         var node = t.first(hash)
         while node >= 0 {
             let had = t.value(node)
-            if vm.objects[usize(had.id)].class == class and vm.peek_i(had, 0) == ordinal {
+            if vm.class_at(had) == class and vm.peek_i(had, 0) == ordinal {
                 return had
             }
             node = t.next_same(node)
         }
     } else {
-        vm.objects[holder].data = Data.Table(Table.new(false, -1))
+        vm.set_data(holder, Data.Table(Table.new(false, -1)))
     }
     let made = vm.new_object(class)
     let text = vm.new_text(name.copy())
     vm.put_r(made, 0, text)
     vm.put_i(made, 0, ordinal)
-    if let Table(t) = mut vm.objects[holder].data {
+    if let Table(t) = mut vm.objects[holder.page()].value[holder.slot()].data {
         _ = t.insert(hash, NULL, made, false)
     }
     return made
@@ -239,13 +235,29 @@ pub fn enum_declaring(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.class_object(class)
 }
 
+/// `enum_constants`, or none if the program can't set the enum up. Java sets it up here if nothing has
+/// used it yet.
+pub fn all_constants(vm: mut Vm, class: i32) -> List<Ref>? ! Thrown {
+    let made = enum_constants(vm, class)
+    if not made.is_empty() {
+        return some(made)
+    }
+    let set_up = vm.set_up
+    if not (try set_up(mut vm, class)) {
+        return none
+    }
+    return some(enum_constants(vm, class))
+}
+
 /// The constants a class has made, in their order. Nothing else can make one, so every object of
 /// the class is a constant. Empty if the class hasn't been used yet.
 pub fn enum_constants(vm: Vm, class: i32) -> List<Ref> {
     var found: List<(i32, Ref)> = []
-    for (i, o) in vm.objects.enumerate() {
-        if o.refs.len() > 0 and vm.extends(o.class, class) and vm.extends(o.class, ENUM) {
-            found.push((i32.wrap(o.prims[0]), Ref { id: u32.wrap(i) }))
+    for id in 1u32..vm.last_id() {
+        let o = Ref { id: id }
+        let of = vm.class_at(o)
+        if of >= 0 and vm.extends(of, class) and vm.extends(of, ENUM) {
+            found.push((vm.peek_i(o, 0), o))
         }
     }
     found.sort_by_key(|f| f.0)
@@ -259,11 +271,7 @@ pub fn enum_value_of(vm: mut Vm, of: Ref, name: Ref) -> Ref ! Thrown {
         fail vm.raise(NULL_POINTER_EXCEPTION, "Name is null")
     }
     let wanted = try vm.text(name)
-    let all = enum_constants(vm, class)
-    if all.is_empty() {
-        // Java would set the class up here, which only generated code can.
-        return try absent<Ref>(mut vm, "java/lang/Enum.valueOf of an enum nothing has used yet")
-    }
+    let all = (try all_constants(mut vm, class)) else return try absent<Ref>(mut vm, "java/lang/Enum.valueOf of an enum nothing has used yet")
     for c in all {
         if (try vm.text(vm.peek_r(c, 0))) == wanted {
             return c
@@ -757,7 +765,7 @@ fn check_property_name(vm: mut Vm, name: Ref) -> String ! Thrown {
 // The ones the plugin set, as a name and then its value.
 fn set_properties(vm: mut Vm) -> List<Ref> {
     let holder = vm.single(SYSTEM)
-    if let Refs(xs) = vm.objects[usize(holder.id)].data {
+    if let Refs(xs) = vm.objects[holder.page()].value[holder.slot()].data {
         return xs.copy()
     }
     return []
@@ -801,7 +809,7 @@ pub fn set_property(vm: mut Vm, name: Ref, value: Ref) -> Ref ! Thrown {
         given.push(value)
     }
     let holder = vm.single(SYSTEM)
-    vm.objects[usize(holder.id)].data = Data.Refs(given)
+    vm.set_data(holder, Data.Refs(given))
     return before
 }
 
@@ -836,7 +844,7 @@ fn is_array(data: Data) -> bool {
 
 // `int[` and so on, as the messages have it. Every array of objects is an `object array[`.
 fn array_words(vm: Vm, o: Ref) -> String {
-    let name = vm.classes[usize.wrap(vm.objects[usize(o.id)].class)].name.copy()
+    let name = vm.classes[usize.wrap(vm.class_at(o))].name.copy()
     return match name {
         "[Z" => "boolean",
         "[B" => "byte",
@@ -855,8 +863,8 @@ pub fn array_copy(vm: mut Vm, from: Ref, from_at: i32, to: Ref, to_at: i32, n: i
     try vm.not_null(from)
     try vm.not_null(to)
     for (o, which) in [(from, "source"), (to, "destination")] {
-        if not is_array(vm.objects[usize(o.id)].data) {
-            let class = vm.class_name(vm.objects[usize(o.id)].class)
+        if not is_array(vm.objects[o.page()].value[o.slot()].data) {
+            let class = vm.class_name(vm.class_at(o))
             fail vm.raise(ARRAY_STORE_EXCEPTION, "arraycopy: {which} type {class} is not an array")
         }
     }
@@ -885,47 +893,47 @@ pub fn array_copy(vm: mut Vm, from: Ref, from_at: i32, to: Ref, to_at: i32, n: i
         fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "arraycopy: last destination index {i64(to_at) + i64(n)} out of bounds for {b}[{to_len}]")
     }
     let start = usize.wrap(from_at)
-    let part = part_of(vm.objects[usize(from.id)].data, start, start + usize.wrap(n))
+    let part = part_of(vm.objects[from.page()].value[from.slot()].data, start, start + usize.wrap(n))
     let at = usize.wrap(to_at)
-    let target = usize(to.id)
+    let target = to
     match part {
         Bytes(p) => {
-            if let Bytes(xs) = mut vm.objects[target].data {
+            if let Bytes(xs) = mut vm.objects[target.page()].value[target.slot()].data {
                 put_part(mut xs, at, p)
             }
         },
         Shorts(p) => {
-            if let Shorts(xs) = mut vm.objects[target].data {
+            if let Shorts(xs) = mut vm.objects[target.page()].value[target.slot()].data {
                 put_part(mut xs, at, p)
             }
         },
         Chars(p) => {
-            if let Chars(xs) = mut vm.objects[target].data {
+            if let Chars(xs) = mut vm.objects[target.page()].value[target.slot()].data {
                 put_part(mut xs, at, p)
             }
         },
         Ints(p) => {
-            if let Ints(xs) = mut vm.objects[target].data {
+            if let Ints(xs) = mut vm.objects[target.page()].value[target.slot()].data {
                 put_part(mut xs, at, p)
             }
         },
         Longs(p) => {
-            if let Longs(xs) = mut vm.objects[target].data {
+            if let Longs(xs) = mut vm.objects[target.page()].value[target.slot()].data {
                 put_part(mut xs, at, p)
             }
         },
         Floats(p) => {
-            if let Floats(xs) = mut vm.objects[target].data {
+            if let Floats(xs) = mut vm.objects[target.page()].value[target.slot()].data {
                 put_part(mut xs, at, p)
             }
         },
         Doubles(p) => {
-            if let Doubles(xs) = mut vm.objects[target].data {
+            if let Doubles(xs) = mut vm.objects[target.page()].value[target.slot()].data {
                 put_part(mut xs, at, p)
             }
         },
         Refs(p) => {
-            if let Refs(xs) = mut vm.objects[target].data {
+            if let Refs(xs) = mut vm.objects[target.page()].value[target.slot()].data {
                 put_part(mut xs, at, p)
             }
         },
@@ -942,13 +950,13 @@ fn shown_kind(words: String) -> String {
 fn stream(vm: mut Vm, is_err: bool) -> Ref {
     // The two are the elements of one shared object's payload.
     let holder = vm.single(LOG_STREAM)
-    if let Refs(xs) = vm.objects[usize(holder.id)].data {
+    if let Refs(xs) = vm.objects[holder.page()].value[holder.slot()].data {
         return if is_err { xs[1] } else { xs[0] }
     }
     let out = vm.new_object(LOG_STREAM)
     let error_stream = vm.new_object(LOG_STREAM)
     vm.put_i(error_stream, 0, 1)
-    vm.objects[usize(holder.id)].data = Data.Refs([out, error_stream])
+    vm.set_data(holder, Data.Refs([out, error_stream]))
     return if is_err { error_stream } else { out }
 }
 
