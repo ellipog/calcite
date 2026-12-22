@@ -3,6 +3,7 @@ module tools.jar2calcite.emit
 import tools.jar2calcite.classfile.{Member, Signature, signature}
 import tools.jar2calcite.ir.{Block, Body, CallKind, Kind, Stmt, Val, kind_of}
 import tools.jar2calcite.library.{LibFn, VmUse}
+import tools.jar2calcite.loaders.{shown_text}
 import tools.jar2calcite.program.{Program, Target, check_lambda, given_by, is_library, is_nothing, is_unseen, lambda_trouble, number_method, plain, primitive_of, taken_by}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
@@ -60,8 +61,9 @@ struct Writer {
     indent: str = "    "
 }
 
-/// `p` as Calx, starting from its `main_class`.
-pub fn write(p: own Program, main_class: String, resources: List<(String, List<u8>)>) -> Written ! String {
+/// `p` as Calx, starting from `mains`, the main class of each plugin. `resources` is the files of each
+/// jar, by the names the machine has for them.
+pub fn write(p: own Program, mains: List<String>, resources: List<(String, List<u8>)>) -> Written ! String {
     let empty = Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: [] }
     var w = Writer { p: p, body: empty }
     for i in 0..w.p.functions.len() {
@@ -87,7 +89,7 @@ pub fn write(p: own Program, main_class: String, resources: List<(String, List<u
         try w.record_function(n)
     }
     w.enum_setup()
-    if not main_class.is_empty() {
+    for main_class in mains {
         let main_id = w.p.class_id(main_class)
         if w.p.has_setup(main_id) {
             w.need_ready(main_id)
@@ -99,7 +101,7 @@ pub fn write(p: own Program, main_class: String, resources: List<(String, List<u
         w.set_up(c)
         set_up += 1
     }
-    try w.start(main_class)
+    try w.start(mains)
     let functions = w.p.functions.len()
     return Written { files: [("jrt/classes.calx", class_constants(w.p)), ("resources.calx", resource_module(resources)), ("code.calx", w.whole())], functions: functions }
 }
@@ -872,7 +874,8 @@ impl Writer {
     }
 
     // Something the runtime doesn't have, which throws when Java gets to it.
-    fn absent(mut self, what: String, desc: String) -> Call {
+    fn absent(mut self, name: String, desc: String) -> Call {
+        let what = if self.p.world.shared.is_empty() { name.copy() } else { shown_text(name) }
         _ = self.from_vm("absent")
         let kind = if desc == "V" { "i32" } else { calx_type(kind_of(desc)) }
         if kind == "Ref" {
@@ -939,6 +942,10 @@ impl Writer {
         if how == CallKind.Static {
             let has_it = self.p.method_class(self.p.exact_target(m.owner, m.name, m.desc))
             self.class_ready(has_it, s.landing)
+        }
+        if self.p.world.plugin_count() > 1 and asks_who(m) {
+            let id = self.p.class_ids.get(self.p.files[self.p.functions[self.at].class].name) ?? 0
+            self.line("_vm.caller = {id}")
         }
         // Java's own `Object()` does nothing.
         if m.name == "<init>" and m.owner == "java/lang/Object" {
@@ -1397,7 +1404,7 @@ impl Writer {
     }
 
     // Everything the machine needs before the plugin runs.
-    fn start(mut self, main_class: String) ! String {
+    fn start(mut self, mains: List<String>) ! String {
         var constants = String()
         for i in 0..self.p.files.len() {
             let owner = self.p.files[i].name.copy()
@@ -1422,8 +1429,7 @@ impl Writer {
                 constants.push_str("    vm.set_static_{how}({place.at}, {value})\n")
             }
         }
-        let network = if self.p.uses_network or main_class.is_empty() { "" } else { "    vm.uses_network = false\n" }
-        let main_id = if main_class.is_empty() { 0 } else { self.p.class_id(main_class) }
+        let network = if self.p.uses_network or mains.is_empty() { "" } else { "    vm.uses_network = false\n" }
         var rows = String()
         // Writing the code can name an array the program didn't have.
         self.p.link_arrays()
@@ -1445,6 +1451,7 @@ impl Writer {
         if not self.p.enums.is_empty() {
             rows.push_str("    vm.set_up = set_up_enum\n")
         }
+        rows.push_str(self.owners())
         for (n, h) in self.p.handlers.copy().enumerate() {
             _ = self.from_vm("Handler")
             let (run, _) = self.handler_name(n)
@@ -1467,15 +1474,41 @@ impl Writer {
         }
         self.out.push_str("    \})\n    for t in TEXTS \{\n        vm.add_text(t)\n    \}\n    add_resources(mut vm)\n{constants}{rows}{network}    return vm\n\}\n")
         // The library on its own, for its tests, has no plugin to make.
-        if main_class.is_empty() {
-            return
+        var makers: List<String> = []
+        for (n, main_class) in mains.enumerate() {
+            let main_id = self.p.class_id(main_class)
+            let made = self.p.exact_target(main_class, "<init>", "()V")
+            let c = self.target_call(made, try signature("()V"), ["plugin"], "{main_class}'s constructor")
+            let unused = if is_nothing(made) { "_ = " } else { "" }
+            let setup = if self.p.has_setup(main_id) { "    try ready_{main_id}(mut _vm)\n" } else { "" }
+            _ = self.from_vm("Ref")
+            let name = if mains.len() == 1 { String("make_plugin") } else { "make_plugin_{n}" }
+            self.out.push_str("\n/// Makes the main class of {escaped(main_class)}'s plugin.\npub fn {name}(_vm: mut Vm) -> Ref ! Thrown \{\n{setup}    let plugin = _vm.new_object({main_id})\n    {unused}try {c.text}\n    return plugin\n\}\n")
+            makers.push(name)
         }
-        let made = self.p.exact_target(main_class, "<init>", "()V")
-        let c = self.target_call(made, try signature("()V"), ["plugin"], "{main_class}'s constructor")
-        let unused = if is_nothing(made) { "_ = " } else { "" }
-        let setup = if self.p.has_setup(main_id) { "    try ready_{main_id}(mut _vm)\n" } else { "" }
-        _ = self.from_vm("Ref")
-        self.out.push_str("\n/// Makes the plugin's main class.\npub fn make_plugin(_vm: mut Vm) -> Ref ! Thrown \{\n{setup}    let plugin = _vm.new_object({main_id})\n    {unused}try {c.text}\n    return plugin\n\}\n")
+        if not makers.is_empty() {
+            self.out.push_str("\n/// What makes each plugin, in the order they load.\npub fn plugin_makers() -> List<fn(mut Vm) -> Ref ! Thrown> \{\n    return [{makers.join(", ")}]\n\}\n")
+        }
+    }
+
+    // Whose jar each class is from, where there's more than one: from which number on it's which jar.
+    fn owners(self) -> String {
+        var runs: List<(usize, i32)> = []
+        for (i, c) in self.p.classes.enumerate() {
+            // An array is from where what's in it is, and nothing asks.
+            if let Array | Unknown = c.origin {
+                continue
+            }
+            let from = self.p.source_of(i32.wrap(i))
+            if runs.is_empty() or runs[runs.len() - 1].1 != from {
+                runs.push((i, from))
+            }
+        }
+        // Java's classes and then one plugin's is what the machine takes it for.
+        if runs.len() < 3 {
+            return ""
+        }
+        return "    vm.owners = [{runs.map(|r| "({r.0}, {r.1})").join(", ")}]\n"
     }
 
     fn whole(mut self) -> String {
@@ -1505,6 +1538,11 @@ impl Writer {
         out.push_str(self.out)
         return out
     }
+}
+
+// Whether Java looks at whose code calls the method `m`.
+fn asks_who(m: Member) -> bool {
+    return (m.owner == "java/lang/Class" and m.name == "forName") or (m.name == "println" and m.desc == "(Ljava/lang/String;)V" and m.owner == "java/io/PrintStream")
 }
 
 // Whether a class's name has only what javac and most compilers give one.
