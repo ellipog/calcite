@@ -26,19 +26,19 @@ Den laster ned den nyeste nightlyen for prosessoren din, kontrollerer SHA-256-su
 - På Windows havner serveren i `calcite` i brukermappen din, med en snarvei på skrivebordet og i Start-menyen. Den trenger ikke administratorrettigheter.
 - På Linux havner den i `~/calcite`, og den kan kjøre i bakgrunnen med systemd og starte sammen med maskinen. `~/calcite/manage` starter og stopper den, følger loggen og kjører konsollkommandoer. Som root får serveren sin egen bruker, `calcite`, og en systemtjeneste med filene i `/opt/calcite`, og kommandoen er `sudo /usr/local/bin/calcite`.
 
-Kjør den samme kommandoen igjen for å oppdatere programmet. Verdenen, innstillingene, spillerlistene og pluginene dine blir aldri erstattet. Du kan også skrive `update` i serverens konsoll. Sier du ja til automatiske oppdateringer, installeres nye versjoner av Calcite for samme Minecraft-versjon mens ingen er pålogget. En ny Minecraft-versjon installeres aldri av seg selv, siden plugins og datapakker kanskje ikke virker med den: `upgrade` bytter til en ny ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)).
+Kjør den samme kommandoen igjen for å oppdatere programmet. På Windows må du stoppe serveren først. Verdenen, innstillingene, spillerlistene og pluginene dine blir aldri erstattet. Du kan også skrive `update` i serverens konsoll. Sier du ja til automatiske oppdateringer, installeres nye versjoner av Calcite for samme Minecraft-versjon mens ingen er pålogget. En ny Minecraft-versjon installeres aldri av seg selv, siden plugins og datapakker kanskje ikke virker med den: `upgrade` bytter til en ny ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)).
 
-Vil du sette den opp uten spørsmål, eller med en hvilken som helst innstilling fra `server.properties`, gir du den valg. `--help` på Linux, eller toppen av [Windows-skriptet](https://calcitemc.com/install.ps1), lister dem opp:
+Vil du sette den opp uten spørsmål, eller med en hvilken som helst innstilling fra `server.properties`, gir du den valg. `-AcceptEula` og `--accept-eula` betyr at du godtar [Minecrafts EULA](https://aka.ms/MinecraftEULA). `--help` på Linux, eller toppen av [Windows-skriptet](https://calcitemc.com/install.ps1), lister dem opp:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Yes -AcceptEula -Dir D:\server -Set max-players=8,gamemode=creative
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir ~/server --set max-players=8 --set gamemode=creative
 ```
 
-For å avinstallere kjører du `~/calcite/manage uninstall` på Linux. På Windows stopper du serveren og åpner `uninstall.cmd` i mappen, eller kjører dette, med `-Dir` og mappen hvis du valgte en annen:
+For å avinstallere kjører du `~/calcite/manage uninstall` på Linux, eller `sudo /usr/local/bin/calcite uninstall` hvis du installerte som root. På Windows stopper du serveren og åpner `uninstall.cmd` i mappen, eller kjører dette, med `-Dir` og mappen hvis du valgte en annen:
 
 ```powershell
 & ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall

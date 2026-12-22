@@ -5,7 +5,7 @@ description: La andre koble til serveren din fra samme nettverk eller over inter
 
 # Spill med venner
 
-En server på din egen datamaskin når du fra den samme maskinen på `localhost`. Andre trenger adressen dens og en vei gjennom brannmuren og ruteren. Alle trenger Minecraft: Java Edition i versjonen serveren viser når den starter.
+En server på din egen datamaskin når du fra den samme maskinen på `localhost`. Andre trenger adressen dens og en vei gjennom brannmuren og ruteren. Alle trenger Minecraft: Java Edition i versjonen serveren viser når den starter. Har serveren din en annen `server-port` enn 25565, bruker du den i stegene her og setter den etter adressen, som i `192.168.1.20:25570`.
 
 ## På samme nettverk {#on-the-same-network}
 
@@ -28,7 +28,7 @@ Ruteren må sende Minecraft-tilkoblingene videre til datamaskinen serveren kjør
 
 1. Gi datamaskinen en fast adresse på nettverket i ruterens innstillinger, ofte kalt en DHCP-reservasjon.
 2. Legg til en regel for portvideresending: TCP, port 25565, til den adressen og samme port.
-3. Finn den offentlige adressen din ved å søke på nettet etter «hva er min IP», og send den til vennene dine. De legger den til i Flerspiller.
+3. Finn den offentlige adressen din ved å søke på nettet etter «hva er min IP» (IPv4-adressen, den med punktum), og send den til vennene dine. De legger den til i Flerspiller.
 
 Be en venn prøve. Mange rutere lar deg ikke koble til med din egen offentlige adresse fra innsiden av nettverket.
 
@@ -48,4 +48,4 @@ Er ikke ruterens egen internettadresse den samme som den offentlige du fant, del
 | Connection refused | Kjører serveren, og er porten riktig? Med en annen `server-port` enn 25565 slutter adressen med den, som i `203.0.113.5:25570`. |
 | Connection timed out | Brannmuren eller portvideresendingen slipper den ikke inn, eller adressen har endret seg. |
 | You are not white-listed on this server! | Skriv `whitelist add <navn>` i konsollen. |
-| Outdated client eller Outdated server | De trenger Minecraft-versjonen serveren er laget for. |
+| Incompatible client eller Outdated client | De trenger Minecraft-versjonen serveren er laget for. |

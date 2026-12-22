@@ -6,7 +6,8 @@
 set -euo pipefail
 install="$(cd "$(dirname "$0")/.." && pwd)/install.sh"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+ports=""
+trap '[ -z "$ports" ] || kill "$ports"; rm -rf "$work"' EXIT
 export HOME="$work/home" TERM=dumb
 mkdir "$HOME"
 
@@ -73,6 +74,8 @@ check "replaces the program" line "$a/README.txt" "nightly-2000-01-02 README.txt
 check "leaves the settings" [ "$(cat "$a/server.properties")" = motd=mine ]
 check "leaves the world" [ "$(cat "$a/world/level.dat")" = precious ]
 check "takes --accept-eula" line "$a/eula.txt" eula=true
+check "takes a folder with /. after it" run --yes --no-service --dir "$a/.//"
+check "as the folder itself" line "$a/manage" "DIR='$a'"
 check "leaves nothing of its own behind" [ -z "$(find "$a" -name '.calcite-*')" ]
 
 before=$(prints "$a")
@@ -87,6 +90,9 @@ mkdir "$work/other"; echo x > "$work/other/file"
 refused "refuses a folder with someone's files" --yes --no-service --dir "$work/other"
 refused "refuses a path that could break a unit" --yes --no-service --dir "$work/a b"
 refused "refuses a setting without a value" --yes --no-service --dir "$work/none" --set nonsense
+refused "refuses a setting with another line in it" --yes --no-service --dir "$work/none" --set "$(printf 'motd=hi\rwhite-list=false')"
+for port in 0 08 65536; do refused "refuses port $port" --yes --no-service --dir "$work/none" --set "server-port=$port"; done
+refused "refuses a build with another line in it" --yes --no-service --dir "$work/none" --build "$(printf 'nightly-2000-01-01\n../x')"
 refused "refuses an unknown option" --yes --wat
 check "makes no folder then" [ ! -e "$work/none" ]
 
@@ -144,6 +150,7 @@ print("up", flush=True); time.sleep(600)' > "$work/ports" 2>&1 &
     check "asks for a port when the usual one is taken" line "$work/third/server.properties" server-port=25570
     check "and again when that's taken too" said "Port 25566 is already in use too"
     kill "$ports"
+    ports=""
 fi
 
 "$a/manage" uninstall < /dev/null > "$work/log" || bad "uninstalls"

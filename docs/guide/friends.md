@@ -5,7 +5,7 @@ description: Let others join your server from the same network or over the inter
 
 # Playing with friends
 
-A server on your own computer can be joined from that computer at `localhost`. Others need its address, and a way through the firewall and the router. Everyone needs Minecraft: Java Edition in the version the server's start shows.
+A server on your own computer can be joined from that computer at `localhost`. Others need its address, and a way through the firewall and the router. Everyone needs Minecraft: Java Edition in the version the server's start shows. If your server has another `server-port` than 25565, use that one in the steps here, and put it after the address, as in `192.168.1.20:25570`.
 
 ## On the same network
 
@@ -28,7 +28,7 @@ Your router has to pass Minecraft's connections on to the computer the server ru
 
 1. In the router's settings, give the computer a fixed address on your network, often called a DHCP reservation.
 2. Add a port forwarding rule: TCP, port 25565, to that address and the same port.
-3. Look up your public address by searching the web for "what is my IP", and send it to your friends. They add it in Multiplayer.
+3. Look up your public address by searching the web for "what is my IP" (the IPv4 one, with dots), and send it to your friends. They add it in Multiplayer.
 
 Ask a friend to try it. Many routers don't let you join by your own public address from inside your network.
 
@@ -48,4 +48,4 @@ If the router's own internet address isn't the public one you looked up, your pr
 | Connection refused | Is the server running, and is the port right? With another `server-port` than 25565, the address ends in it, as in `203.0.113.5:25570`. |
 | Connection timed out | The firewall or the port forwarding isn't letting it in, or the address has changed. |
 | You are not white-listed on this server! | Type `whitelist add <name>` in the console. |
-| Outdated client, or Outdated server | They need the Minecraft version the server is for. |
+| Incompatible client, or Outdated client | They need the Minecraft version the server is for. |

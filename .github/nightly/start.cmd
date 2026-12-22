@@ -29,8 +29,10 @@ echo Cannot find "%exe%" or recover it from an interrupted update. 1>&2
 
 rem Double-clicked, the window would close before its last lines could be read. Explorer starts this
 rem as cmd /c ""...start.cmd" ". The wait ends by itself, and at once where there's no keyboard, so
-rem it can't hold up for long whatever starts the server again after it stops.
+rem it can't hold up for long whatever starts the server again after it stops. With arguments it
+rem wasn't a double-click.
 :end
+if not "%~1"=="" goto done
 setlocal EnableDelayedExpansion
 set "line=!cmdcmdline:"=~!"
 if "!line:/c ~~=!"=="!line!" goto done

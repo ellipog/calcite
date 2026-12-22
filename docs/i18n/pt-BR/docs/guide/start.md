@@ -26,19 +26,19 @@ Ele baixa a nightly mais recente para o seu processador, confere o SHA-256 e per
 - No Windows, o servidor fica em `calcite`, na sua pasta de usuário, com um atalho na área de trabalho e no menu Iniciar. Não precisa de direitos de administrador.
 - No Linux, fica em `~/calcite`, e pode rodar em segundo plano com o systemd e iniciar junto com a máquina. O `~/calcite/manage` inicia e para o servidor, acompanha o log e executa comandos do console. Como root, o servidor ganha um usuário próprio, `calcite`, e um serviço do sistema com os arquivos em `/opt/calcite`, e o comando é `sudo /usr/local/bin/calcite`.
 
-Rode o mesmo comando de novo para atualizar o programa. Seu mundo, as configurações, as listas de jogadores e os plugins nunca são substituídos. Ou digite `update` no console do servidor. Se você aceitar as atualizações automáticas, as novas builds para a mesma versão do Minecraft são instaladas quando ninguém está online. Uma versão nova do Minecraft nunca é instalada sozinha, porque plugins e pacotes de dados podem não funcionar com ela: para mudar, use `upgrade` ([Atualizações e upgrades](configuration.md#updates-and-upgrades)).
+Rode o mesmo comando de novo para atualizar o programa. No Windows, pare o servidor antes. Seu mundo, as configurações, as listas de jogadores e os plugins nunca são substituídos. Ou digite `update` no console do servidor. Se você aceitar as atualizações automáticas, as novas builds para a mesma versão do Minecraft são instaladas quando ninguém está online. Uma versão nova do Minecraft nunca é instalada sozinha, porque plugins e pacotes de dados podem não funcionar com ela: para mudar, use `upgrade` ([Atualizações e upgrades](configuration.md#updates-and-upgrades)).
 
-Para configurar sem perguntas, ou com qualquer opção do `server.properties`, passe parâmetros. O `--help` no Linux, ou o começo [do script do Windows](https://calcitemc.com/install.ps1), lista todos:
+Para configurar sem perguntas, ou com qualquer opção do `server.properties`, passe parâmetros. `-AcceptEula` e `--accept-eula` significam que você aceita o [EULA do Minecraft](https://aka.ms/MinecraftEULA). O `--help` no Linux, ou o começo [do script do Windows](https://calcitemc.com/install.ps1), lista todos:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Yes -AcceptEula -Dir D:\server -Set max-players=8,gamemode=creative
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir ~/server --set max-players=8 --set gamemode=creative
 ```
 
-Para desinstalar, rode `~/calcite/manage uninstall` no Linux. No Windows, pare o servidor e abra o `uninstall.cmd` na pasta dele, ou rode isto, com `-Dir` e a pasta se você escolheu outra:
+Para desinstalar, rode `~/calcite/manage uninstall` no Linux, ou `sudo /usr/local/bin/calcite uninstall` se você instalou como root. No Windows, pare o servidor e abra o `uninstall.cmd` na pasta dele, ou rode isto, com `-Dir` e a pasta se você escolheu outra:
 
 ```powershell
 & ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall

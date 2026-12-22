@@ -26,19 +26,19 @@ curl -fsSL https://calcitemc.com/install.sh | sh
 - Windows では、ユーザーフォルダ内の `calcite` にサーバーが置かれ、デスクトップとスタートメニューにショートカットが作られます。管理者権限は不要です。
 - Linux では `~/calcite` に置かれ、systemd でバックグラウンド動作させたり、マシンと同時に起動させたりできます。`~/calcite/manage` で起動と停止、ログの表示、コンソールコマンドの実行ができます。root で実行した場合は、専用ユーザー `calcite` とシステムサービスが作られ、ファイルは `/opt/calcite` に置かれます。コマンドは `sudo /usr/local/bin/calcite` です。
 
-プログラムを更新するには、同じコマンドをもう一度実行します。ワールド、設定、プレイヤーリスト、プラグインが置き換えられることはありません。サーバーのコンソールで `update` と入力しても更新できます。自動更新を有効にすると、同じ Minecraft バージョン向けの新しいビルドが、誰も接続していないときに適用されます。プラグインやデータパックが動かなくなる可能性があるため、新しい Minecraft バージョンへ自動で移行することはありません。移行するには `upgrade` を使います（[アップデートとアップグレード](configuration.md#updates-and-upgrades)）。
+プログラムを更新するには、同じコマンドをもう一度実行します。Windows では先にサーバーを停止してください。ワールド、設定、プレイヤーリスト、プラグインが置き換えられることはありません。サーバーのコンソールで `update` と入力しても更新できます。自動更新を有効にすると、同じ Minecraft バージョン向けの新しいビルドが、誰も接続していないときに適用されます。プラグインやデータパックが動かなくなる可能性があるため、新しい Minecraft バージョンへ自動で移行することはありません。移行するには `upgrade` を使います（[アップデートとアップグレード](configuration.md#updates-and-upgrades)）。
 
-質問なしで設定する場合や、`server.properties` の任意の項目を指定する場合は、オプションを渡します。一覧は、Linux では `--help`、Windows では[スクリプト](https://calcitemc.com/install.ps1)の先頭にあります。
+質問なしで設定する場合や、`server.properties` の任意の項目を指定する場合は、オプションを渡します。`-AcceptEula` と `--accept-eula` は、[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意することを意味します。一覧は、Linux では `--help`、Windows では[スクリプト](https://calcitemc.com/install.ps1)の先頭にあります。
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Yes -AcceptEula -Dir D:\server -Set max-players=8,gamemode=creative
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir ~/server --set max-players=8 --set gamemode=creative
 ```
 
-アンインストールするには、Linux では `~/calcite/manage uninstall` を実行します。Windows ではサーバーを停止してから、サーバーのフォルダにある `uninstall.cmd` を開くか、次を実行します。別のフォルダを選んだ場合は `-Dir` でそのフォルダを指定します。
+アンインストールするには、Linux では `~/calcite/manage uninstall` を、root でインストールした場合は `sudo /usr/local/bin/calcite uninstall` を実行します。Windows ではサーバーを停止してから、サーバーのフォルダにある `uninstall.cmd` を開くか、次を実行します。別のフォルダを選んだ場合は `-Dir` でそのフォルダを指定します。
 
 ```powershell
 & ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall

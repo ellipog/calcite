@@ -5,7 +5,7 @@ description: Deja que otros entren en tu servidor desde la misma red o por inter
 
 # Jugar con amigos
 
-A un servidor en tu propio ordenador se entra desde ese ordenador con `localhost`. Los demás necesitan su dirección y paso por el firewall y el router. Todos necesitan Minecraft: Java Edition en la versión que muestra el servidor al iniciarse.
+A un servidor en tu propio ordenador se entra desde ese ordenador con `localhost`. Los demás necesitan su dirección y paso por el firewall y el router. Todos necesitan Minecraft: Java Edition en la versión que muestra el servidor al iniciarse. Si tu servidor tiene un `server-port` distinto de 25565, usa ese en estos pasos y ponlo detrás de la dirección, como en `192.168.1.20:25570`.
 
 ## En la misma red {#on-the-same-network}
 
@@ -28,7 +28,7 @@ Tu router tiene que pasar las conexiones de Minecraft al ordenador donde funcion
 
 1. En los ajustes del router, da al ordenador una dirección fija en tu red, a menudo llamada reserva DHCP.
 2. Añade una regla de redirección de puertos: TCP, puerto 25565, a esa dirección y al mismo puerto.
-3. Busca en la web «cuál es mi IP» para saber tu dirección pública y envíasela a tus amigos. Ellos la añaden en Multijugador.
+3. Busca en la web «cuál es mi IP» para saber tu dirección pública (la IPv4, con puntos) y envíasela a tus amigos. Ellos la añaden en Multijugador.
 
 Pide a un amigo que lo pruebe. Muchos routers no dejan entrar con tu propia dirección pública desde dentro de tu red.
 
@@ -48,4 +48,4 @@ Si la dirección de internet del propio router no es la pública que has buscado
 | Connection refused | ¿Está el servidor en marcha y es correcto el puerto? Con un `server-port` distinto de 25565, la dirección termina en él, como en `203.0.113.5:25570`. |
 | Connection timed out | El firewall o la redirección de puertos no lo dejan pasar, o la dirección ha cambiado. |
 | You are not white-listed on this server! | Escribe `whitelist add <nombre>` en la consola. |
-| Outdated client u Outdated server | Necesita la versión de Minecraft para la que es el servidor. |
+| Incompatible client u Outdated client | Necesita la versión de Minecraft para la que es el servidor. |

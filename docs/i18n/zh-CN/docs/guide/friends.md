@@ -5,7 +5,7 @@ description: 让其他人从同一网络或互联网加入你的服务器，以�
 
 # 与好友一起玩
 
-对于运行在自己电脑上的服务器，在这台电脑上用 `localhost` 即可加入。其他人需要知道它的地址，并且要能通过防火墙和路由器。所有人都需要使用服务端启动时显示的版本的 Minecraft: Java Edition。
+对于运行在自己电脑上的服务器，在这台电脑上用 `localhost` 即可加入。其他人需要知道它的地址，并且要能通过防火墙和路由器。所有人都需要使用服务端启动时显示的版本的 Minecraft: Java Edition。如果 `server-port` 不是 25565，请在以下步骤中改用你的端口，并把它加在地址后面，例如 `192.168.1.20:25570`。
 
 ## 同一网络 {#on-the-same-network}
 
@@ -28,7 +28,7 @@ description: 让其他人从同一网络或互联网加入你的服务器，以�
 
 1. 在路由器设置中，为这台电脑分配固定的内网地址，通常称为 DHCP 保留或静态地址分配。
 2. 添加端口转发规则：TCP，端口 25565，转发到该地址的相同端口。
-3. 在网上搜索“我的 IP”查到公网地址，发给好友。好友在“多人游戏”中添加它。
+3. 在网上搜索“我的 IP”查到公网地址（带点的 IPv4 地址），发给好友。好友在“多人游戏”中添加它。
 
 请让好友来测试。许多路由器不允许从自己的网络内部通过自己的公网地址加入。
 
@@ -48,4 +48,4 @@ description: 让其他人从同一网络或互联网加入你的服务器，以�
 | Connection refused | 服务端是否在运行，端口是否正确？如果 `server-port` 不是 25565，地址末尾要加上端口，例如 `203.0.113.5:25570`。 |
 | Connection timed out | 防火墙或端口转发没有放行，或者地址已经改变。 |
 | You are not white-listed on this server! | 在控制台输入 `whitelist add <玩家名>`。 |
-| Outdated client 或 Outdated server | 好友需要使用服务端对应的 Minecraft 版本。 |
+| Incompatible client 或 Outdated client | 好友需要使用服务端对应的 Minecraft 版本。 |

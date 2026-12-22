@@ -5,7 +5,7 @@ description: Låt andra ansluta till din server från samma nätverk eller över
 
 # Spela med vänner
 
-En server på din egen dator når du från samma dator på `localhost`. Andra behöver dess adress och en väg genom brandväggen och routern. Alla behöver Minecraft: Java Edition i den version som servern visar när den startar.
+En server på din egen dator når du från samma dator på `localhost`. Andra behöver dess adress och en väg genom brandväggen och routern. Alla behöver Minecraft: Java Edition i den version som servern visar när den startar. Har din server en annan `server-port` än 25565 använder du den i stegen här och skriver den efter adressen, som i `192.168.1.20:25570`.
 
 ## På samma nätverk {#on-the-same-network}
 
@@ -28,7 +28,7 @@ Din router måste skicka Minecrafts anslutningar vidare till datorn som servern 
 
 1. Ge datorn en fast adress i ditt nätverk i routerns inställningar, ofta kallat en DHCP-reservation.
 2. Lägg till en regel för portvidarebefordran: TCP, port 25565, till den adressen och samma port.
-3. Ta reda på din publika adress genom att söka på webben efter ”vad är min IP”, och skicka den till dina vänner. De lägger till den i Flerspelarläge.
+3. Ta reda på din publika adress genom att söka på webben efter ”vad är min IP” (IPv4-adressen, den med punkter), och skicka den till dina vänner. De lägger till den i Flerspelarläge.
 
 Be en vän prova. Många routrar låter dig inte ansluta via din egen publika adress inifrån ditt nätverk.
 
@@ -48,4 +48,4 @@ Om routerns egen internetadress inte är den publika du hittade delar din levera
 | Connection refused | Körs servern, och är porten rätt? Med en annan `server-port` än 25565 slutar adressen med den, som i `203.0.113.5:25570`. |
 | Connection timed out | Brandväggen eller portvidarebefordran släpper inte in den, eller så har adressen ändrats. |
 | You are not white-listed on this server! | Skriv `whitelist add <namn>` i konsolen. |
-| Outdated client eller Outdated server | De behöver den Minecraft-version som servern är till för. |
+| Incompatible client eller Outdated client | De behöver den Minecraft-version som servern är till för. |

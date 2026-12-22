@@ -26,19 +26,19 @@ curl -fsSL https://calcitemc.com/install.sh | sh
 - 在 Windows 上，服务端安装在用户文件夹下的 `calcite` 中，并在桌面和“开始”菜单创建快捷方式，不需要管理员权限。
 - 在 Linux 上，服务端安装在 `~/calcite`，可以通过 systemd 在后台运行并随系统启动。`~/calcite/manage` 用于启动和停止、查看日志以及执行控制台命令。以 root 身份安装时，会创建专用用户 `calcite` 和系统服务，文件位于 `/opt/calcite`，命令为 `sudo /usr/local/bin/calcite`。
 
-再次运行同一条命令即可更新程序。你的世界、设置、玩家名单和插件绝不会被替换。也可以在服务端控制台输入 `update`。如果选择自动更新，适用于同一 Minecraft 版本的新构建会在无人在线时安装。由于插件和数据包可能不兼容，绝不会自动切换到新的 Minecraft 版本：需要时请使用 `upgrade`（[更新与跨版本升级](configuration.md#updates-and-upgrades)）。
+再次运行同一条命令即可更新程序。在 Windows 上，请先停止服务端。你的世界、设置、玩家名单和插件绝不会被替换。也可以在服务端控制台输入 `update`。如果选择自动更新，适用于同一 Minecraft 版本的新构建会在无人在线时安装。由于插件和数据包可能不兼容，绝不会自动切换到新的 Minecraft 版本：需要时请使用 `upgrade`（[更新与跨版本升级](configuration.md#updates-and-upgrades)）。
 
-如需跳过提问，或指定 `server.properties` 中的任意设置，可以传入选项。在 Linux 上用 `--help` 查看，在 Windows 上见[脚本](https://calcitemc.com/install.ps1)开头：
+如需跳过提问，或指定 `server.properties` 中的任意设置，可以传入选项。`-AcceptEula` 和 `--accept-eula` 表示你同意 [Minecraft 的 EULA](https://aka.ms/MinecraftEULA)。在 Linux 上用 `--help` 查看，在 Windows 上见[脚本](https://calcitemc.com/install.ps1)开头：
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Yes -AcceptEula -Dir D:\server -Set max-players=8,gamemode=creative
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir ~/server --set max-players=8 --set gamemode=creative
 ```
 
-卸载时，在 Linux 上运行 `~/calcite/manage uninstall`。在 Windows 上，先停止服务端，再打开其文件夹中的 `uninstall.cmd`，或运行以下命令；如果选择了其他文件夹，请用 `-Dir` 指定：
+卸载时，在 Linux 上运行 `~/calcite/manage uninstall`；如果是以 root 身份安装的，则运行 `sudo /usr/local/bin/calcite uninstall`。在 Windows 上，先停止服务端，再打开其文件夹中的 `uninstall.cmd`，或运行以下命令；如果选择了其他文件夹，请用 `-Dir` 指定：
 
 ```powershell
 & ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall

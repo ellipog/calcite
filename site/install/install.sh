@@ -91,6 +91,7 @@ fail() {
 
 cleanup() {
     trap '' INT TERM HUP
+    set +e
     if $SWITCHING; then
         say "Putting the previous program back." >&2
         for f in $PROGRAM; do
@@ -116,7 +117,7 @@ has() { command -v "$1" > /dev/null 2>&1; }
 # Downloads $1 to the file $2.
 fetch() {
     if has curl; then
-        curl -fsSL --retry 3 --max-time 600 -o "$2" "$1"
+        curl -fsSL --proto-redir =https --retry 3 --max-time 600 -o "$2" "$1"
     else
         wget -q --tries=3 --timeout=60 -O "$2" "$1"
     fi
@@ -181,7 +182,7 @@ valid_player() {
 
 valid_setting() {
     case "$1" in
-        *"$NL"*) return 1 ;;
+        *[[:cntrl:]]*) return 1 ;;
         *=*) ;;
         *) return 1 ;;
     esac
@@ -239,6 +240,7 @@ parse() {
 # A release tag: nightly-YYYY-MM-DD (with .N for a later one that day), VERSION-YYYY-MM-DD or
 # nightly-VERSION.
 valid_tag() {
+    case "$1" in *"$NL"*) return 1 ;; esac
     printf '%s\n' "$1" | grep -qE '^(nightly|[0-9]{1,4}(\.[0-9]{1,4}){1,2})-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$|^nightly-[0-9]{1,4}(\.[0-9]{1,4}){1,2}$'
 }
 
@@ -361,7 +363,7 @@ take_folder() {
     # shellcheck disable=SC2088 # a ~ typed as an answer, which no shell has expanded
     case "$DIR" in "~") DIR=${HOME:?} ;; "~/"*) DIR=${HOME:?}/${DIR#??} ;; esac
     case "$DIR" in /*) ;; *) DIR=$(pwd)/$DIR ;; esac
-    DIR=${DIR%/}
+    while :; do case "$DIR" in */ | */.) DIR=${DIR%/*} ;; *) break ;; esac; done
     PROBLEM=""
     case "$DIR" in
         *[!A-Za-z0-9._/@+-]* | */../* | */..) PROBLEM="The path can only have letters, digits and . _ - / in it, not \"$DIR\"." ;;
@@ -430,7 +432,7 @@ download() {
     mkdir "$WORK/new"
     for f in calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt; do
         tar -xzf "$WORK/$ASSET" -C "$WORK/new" --no-same-owner "calcite/$f" 2> /dev/null || true
-        if [ -L "$WORK/new/calcite/$f" ]; then fail "$f in $ASSET isn't a plain file."; fi
+        if [ -L "$WORK/new/calcite/$f" ] || { [ -e "$WORK/new/calcite/$f" ] && [ ! -f "$WORK/new/calcite/$f" ]; }; then fail "$f in $ASSET isn't a plain file."; fi
     done
     [ -f "$WORK/new/calcite/calcite" ] || fail "$ASSET has no server in it."
     chmod 0755 "$WORK/new/calcite/calcite"
@@ -674,6 +676,9 @@ elif [ -f "$USER_UNITS/$NAME.service" ] && grep -qxF "WorkingDirectory=$DIR" "$U
 else
     UNITS=""
 fi
+# Reads a file of the server's as the server's user, who could have made it a link to one that only
+# root can read.
+own() { if [ "$COMMAND" != "$DIR/manage" ]; then runuser -u calcite -- "$@"; else "$@"; fi; }
 # Starts the service and waits until the server says it's ready, or ends.
 begin() {
     log=$DIR/logs/latest.log
@@ -693,7 +698,7 @@ begin() {
         if ! ctl is-active --quiet "$NAME.service"; then
             ctl stop "$NAME.service" 2> /dev/null || true
             rm -f -- "$mark"
-            tail -n 12 "$log" 2> /dev/null || true
+            own tail -n 12 "$log" 2> /dev/null || true
             fail "The server didn't start. The lines above are the end of its log, $log"
         fi
     done
@@ -702,7 +707,11 @@ begin() {
 }
 case "${1:-}" in
     start)
-        if [ -z "$UNITS" ]; then cd "$DIR"; exec ./calcite; fi
+        if [ -z "$UNITS" ]; then
+            if [ "$COMMAND" != "$DIR/manage" ]; then fail "Its service is gone. Run the installer again to set it up."; fi
+            cd "$DIR"
+            exec ./calcite
+        fi
         if ctl is-active --quiet "$NAME.service"; then echo "It's already running."; exit 0; fi
         begin
         ;;
@@ -721,17 +730,17 @@ case "${1:-}" in
         ctl status --no-pager "$NAME.service"
         ;;
     logs)
-        exec tail -n 50 -F "$DIR/logs/latest.log"
+        own tail -n 50 -F "$DIR/logs/latest.log"
         ;;
     console)
         shift
         [ "$#" -gt 0 ] || fail "Give it a command, as in: $COMMAND console \"whitelist add Steve\""
         [ -n "$UNITS" ] || fail "It isn't a service. Type commands in the window the server runs in."
         # Writing to the pipe of a stopped server would start it.
-        ctl is-active --quiet "$NAME.service" || fail "The server isn't running. Start it with $COMMAND start"
+        { ctl is-active --quiet "$NAME.service" && [ -p "$FIFO" ]; } || fail "The server isn't running. Start it with $COMMAND start"
         printf '%s\n' "$*" > "$FIFO"
         sleep 1
-        tail -n 5 "$DIR/logs/latest.log"
+        own tail -n 5 "$DIR/logs/latest.log"
         ;;
     uninstall)
         if [ -z "$UNITS" ]; then
@@ -754,7 +763,7 @@ case "${1:-}" in
         if [ -t 0 ]; then
             echo
             echo "Your world, settings and plugins are still in $DIR:"
-            ls -A | head -n 20 | sed 's/^/  /'
+            ls -Aq | head -n 20 | sed 's/^/  /'
             echo
             echo "Delete all of that folder too? It can't be undone."
             printf '  Type delete, or press Enter to keep it: '
@@ -823,10 +832,13 @@ SocketMode=0600$socket_owner
 RemoveOnStop=true
 Service=$NAME.service
 EOF
-    # Calcite saves the world on SIGTERM and starts itself again after a crash.
+    # Calcite saves the world on SIGTERM and starts itself again after a crash. A server that ends
+    # five times in five minutes can't run, and is left stopped.
     cat > "$UNITS/$NAME.service" << EOF
 [Unit]
 Description=Calcite Minecraft server in $DIR
+StartLimitIntervalSec=300
+StartLimitBurst=5
 $after
 
 [Service]
@@ -917,7 +929,7 @@ why_not() {
         fi
         say ""
         say "The end of its log:"
-        tail -n 12 "$log" | sed 's/^/  /'
+        own tail -n 12 "$log" | sed 's/^/  /'
     else
         WHY="$WHY This says more: $SYSTEMCTL status $NAME"
     fi
@@ -1044,7 +1056,8 @@ main() {
     FREE=$(free_port 25565)
     given=$(printf '%s' "$SETS" | sed -n 's/^server-port=//p')
     if [ -n "$given" ] && [ ! -e "$DIR/server.properties" ]; then
-        case "$given" in *[!0-9]* | ??????*) fail "\"$given\" isn't a port." ;; esac
+        case "$given" in *[!0-9]* | 0* | ??????*) fail "\"$given\" isn't a port." ;; esac
+        if [ "$given" -gt 65535 ]; then fail "\"$given\" isn't a port."; fi
         if taken "$given"; then fail "port $given is already in use on this machine. Port $(free_port "$given") is free."; fi
     fi
     need_libcurl

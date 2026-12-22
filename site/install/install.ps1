@@ -470,8 +470,10 @@ param(
         $answer = ''
         $left = @(Get-ChildItem -LiteralPath $folder -Force)
         # A zip unpacked straight into one of these shares it with everything else a person has there.
-        $shared = @('UserProfile', 'DesktopDirectory', 'MyDocuments' | ForEach-Object { [Environment]::GetFolderPath($_) }) + (Join-Path $env:USERPROFILE 'Downloads')
-        $own = $folder -notmatch '\A[A-Za-z]:\z' -and $shared -notcontains $folder
+        $shared = @('UserProfile', 'DesktopDirectory', 'MyDocuments', 'CommonDesktopDirectory', 'CommonDocuments', 'CommonApplicationData' | ForEach-Object { [Environment]::GetFolderPath($_) }) +
+            (Join-Path $env:USERPROFILE 'Downloads') + (Split-Path $env:USERPROFILE) + $env:PUBLIC + $env:OneDrive + ([IO.Path]::GetTempPath().TrimEnd('\'))
+        # Nor a whole drive, or a whole share on the network.
+        $own = $folder -notmatch '\A([A-Za-z]:|\\\\[^\\]+\\[^\\]+)\z' -and $shared -notcontains $folder
         if ($left -and $own -and -not $Yes -and -not [Console]::IsInputRedirected) {
             Write-Host ''
             Write-Host "Your world, settings and plugins are still in ${folder}:"
@@ -528,7 +530,7 @@ param(
         }
         $given = (ConvertFrom-Setting '-Set' $Set)['server-port']
         if ($given -and -not (Test-Path -LiteralPath (Join-Path $folder 'server.properties'))) {
-            if ($given -notmatch '\A\d{1,5}\z' -or [int]$given -gt 65535) { throw "`"$given`" isn't a port." }
+            if ($given -notmatch '\A\d{1,5}\z' -or [int]$given -lt 1 -or [int]$given -gt 65535) { throw "`"$given`" isn't a port." }
             if (Test-Taken $given) { throw "port $given is already in use on this PC. Port $(Get-FreePort $given) is free." }
         }
         if (Test-Running $folder) { throw 'the server is running. Type stop in its window first, then run this again.' }
@@ -593,7 +595,8 @@ param(
                 Remove-Item -LiteralPath $old
                 throw
             }
-            Remove-Item -Recurse -Force -LiteralPath $old
+            # The new ones are in place by now, so an old one something still holds on to is no failure.
+            try { Remove-Item -Recurse -Force -LiteralPath $old } catch { Write-Host "Couldn't delete the previous program. It's in $old, which you can delete." }
             Write-Done "Installed Calcite $tag in $folder"
         } finally { Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue }
 

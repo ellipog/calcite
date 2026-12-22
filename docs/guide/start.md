@@ -26,19 +26,19 @@ It downloads the newest nightly for your processor, checks its SHA-256, and asks
 - On Windows, the server goes in `calcite` in your user folder, with a shortcut on the desktop and in the Start menu. It needs no administrator rights.
 - On Linux, it goes in `~/calcite`, and it can run in the background with systemd and start with the machine. `~/calcite/manage` starts and stops it, follows its log and runs console commands. As root, the server gets a user of its own, `calcite`, and a system service with its files in `/opt/calcite`, and the command is `sudo /usr/local/bin/calcite`.
 
-Run the same command again to update the program. Your world, settings, player lists and plugins are never replaced. Or type `update` in the server's console. If you say yes to automatic updates, new builds for the same Minecraft version go in while nobody is online. A new Minecraft version never does by itself, since plugins and data packs may not work with it: `upgrade` moves to one ([Updates and upgrades](configuration.md#updates-and-upgrades)).
+Run the same command again to update the program. On Windows, stop the server first. Your world, settings, player lists and plugins are never replaced. Or type `update` in the server's console. If you say yes to automatic updates, new builds for the same Minecraft version go in while nobody is online. A new Minecraft version never does by itself, since plugins and data packs may not work with it: `upgrade` moves to one ([Updates and upgrades](configuration.md#updates-and-upgrades)).
 
-To set it up without questions, or with any setting of `server.properties`, give it options. `--help` on Linux, or the top of [the Windows script](https://calcitemc.com/install.ps1), lists them:
+To set it up without questions, or with any setting of `server.properties`, give it options. `-AcceptEula` and `--accept-eula` mean you agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA). `--help` on Linux, or the top of [the Windows script](https://calcitemc.com/install.ps1), lists them:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Yes -AcceptEula -Dir D:\server -Set max-players=8,gamemode=creative
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir ~/server --set max-players=8 --set gamemode=creative
 ```
 
-To uninstall, run `~/calcite/manage uninstall` on Linux. On Windows, stop the server and open `uninstall.cmd` in its folder, or run this, with `-Dir` and the folder if you picked another one:
+To uninstall, run `~/calcite/manage uninstall` on Linux, or `sudo /usr/local/bin/calcite uninstall` if you installed it as root. On Windows, stop the server and open `uninstall.cmd` in its folder, or run this, with `-Dir` and the folder if you picked another one:
 
 ```powershell
 & ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall
